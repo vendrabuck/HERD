@@ -117,7 +117,8 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | null or in the past | now plus the claim budget (an L3 pin's sized for its whole drive) | `WiringRowClaims.claim` | row status `FAILED`, and the direction the call site drives is admitted (the row intends it, or it is a release on a frozen reservation) | nothing | WIRE-CLAIM-1, WIRE-CLAIM-3 |
-| null or in the past | the park's time plus the hold: the terminal teardown's, its layer's walk (`layer_walk_budget`); the reconcile's, one row's claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
+| null or in the past | the park's time plus the hold: the terminal teardown's, one switch's walk of its layer's largest switch (`switch_walk_budget`); the reconcile's, one row's claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
+| the stamp the terminal teardown last wrote on a row it has not reached | the renewal's time plus one switch's walk (`switch_walk_budget` of the switch about to be driven) | `ParkHolds.renew`, called by the shared apply at the start of each switch (L3: each deprovision) with that switch and every switch not started yet, one compare-and-swap UPDATE per row; a row it matches nothing on is no longer the pass's (`ParkHolds.is_lost`) and the apply drives and writes nothing for it | `claimed_until` still equals the stamp this pass last wrote | nothing | WIRE-TEARDOWN-6 |
 | the stamp a pass's park wrote | null | `ParkHolds.clear`, when that teardown or reconcile pass ends (it returned, raised an Exception, or was cancelled; `park_holds_cleared_at_end`) | `claimed_until` still equals that exact stamp | nothing | WIRE-CLAIM-2, WIRE-STALE-4, WIRE-TEARDOWN-6 |
 | any | null | every success flip and release (the reconcile's, the teardown's, and a retry holder's alike), every key-based failure write the reconcile makes, and a park with `hold` (the reconcile's on every layer, the teardown's on L3) of a row still intended `ACTIVE` that a retry pass holds a live claim on | none | nothing | WIRE-CLAIM-2 |
 | the writing retry pass's own stamp, null, or in the past | null | a retry pass's failure write by row id, stale park, or supersession, nil-allocation, or unapplied-pin release | the row's `claimed_until` equals the stamp in the pass's `WiringRowClaims.held`, or (for a row the pass does not hold) is null or in the past, and the failure write's direction is admitted (WIRE-CLAIM-10); for the L3 holder's write after a partly failed switch, the stamp or null or in the past | nothing | WIRE-CLAIM-2, WIRE-CLAIM-8, WIRE-CLAIM-9, WIRE-CLAIM-10 |
@@ -595,12 +596,15 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   with no claim, are the exception: the terminal teardown's (#1814) and the
   wiring_changed reconcile's stale parks (#1823). Called with `hold` (the pass's
   `ParkHolds`), a park of a row no other pass holds sets `claimed_until` to the park's
-  time plus the hold (the teardown's layer walk, WIRE-TEARDOWN-6; the reconcile's one
-  row's claim budget, WIRE-CLAIM-3, WIRE-STALE-1) and records the row and that stamp;
+  time plus the hold (the teardown's one switch walk, renewed switch by switch,
+  WIRE-TEARDOWN-6; the reconcile's one row's claim budget, WIRE-CLAIM-3,
+  WIRE-STALE-1) and records the row and that stamp;
   a park with `hold` of a FAILED row already intended `RELEASED` under another pass's
   live claim writes nothing and answers None, and one of a row still intended `ACTIVE`
   under a retry pass's live build claim clears that claim and writes no hold, as every
-  park did before #1814. The release or key-based failure write of the removal the
+  park did before #1814. The teardown's renewal (`ParkHolds.renew`) writes a new stamp
+  only over the stamp the pass last wrote, so it never extends or overwrites another
+  pass's. The release or key-based failure write of the removal the
   pass then drives sets the stamp to null, and when the pass ends for any reason (it
   returned, raised an Exception, or was cancelled) `ParkHolds.clear` sets each recorded
   row's `claimed_until` to null where it still equals that exact stamp, so a stamp a
@@ -654,10 +658,12 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   stale park, made at the row's own step, holds a pin for `l3_pin_claim_budget` of its
   recorded routes, the budget of the same deprovision, and an L1 row or L2 membership
   for the three-action budget (#1823, WIRE-STALE-1 to WIRE-STALE-3), while the terminal
-  teardown's park, made before its layer's first driver call, holds a row for the
-  layer's whole walk (`layer_walk_budget`: the worst case of every driver action the
-  layer drives, each with the per-action allowance, plus each switch's two reads and
-  driver load, `switch_preparation_ms`, 251.6 s at the defaults; WIRE-TEARDOWN-6). So
+  teardown's park, made before its layer's first driver call, holds a row one switch's
+  walk at a time (`switch_walk_budget`: the worst case of the switch's login, removals,
+  and logout, each with the per-action allowance, plus two switches' reads and driver
+  load, `switch_preparation_ms`, 251.6 s at the defaults; 13 minutes for a switch of
+  one row, 88 for one of 50, 1,539 for an L3 pin of 1,000 routes), renewed at the start
+  of every switch (WIRE-TEARDOWN-6). So
   at the defaults a retry
   provision that removes nothing holds its claim at most 1,530 minutes (about 25.5
   hours), and one that removes a residue of 1,000 routes and configures a disjoint
@@ -667,8 +673,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   limit when the pin was stored before the limit existed, and can grow past it because
   each failed provision records its own set plus the removals that did not confirm (a
   known limit). \
-  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`, `layer_walk_budget`, `switch_preparation_ms`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_layer_walk_budget_at_the_defaults`, `test_the_layer_walk_budget_covers_the_walk_and_never_less_than_a_row`)
+  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`, `switch_walk_budget`, `switch_preparation_ms`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
+  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_switch_walk_budget_at_the_defaults`, `test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row`)
 
 ## 5. API surface
 
@@ -1636,31 +1642,44 @@ switch.
   the budget has passed; the manual retry reports it `in_progress` meanwhile. A park
   that finds the row already intended `RELEASED` and unclaimed (a retry's intent
   revalidation parked it since the read) holds it with its values kept; one that finds
-  it under another pass's live claim in that direction, or no longer FAILED, is
-  declined, and the pass drives and writes nothing for the pair. A row still intended
-  `ACTIVE` under a retry pass's live build claim is parked with that claim cleared and
-  no hold, as before (section 13). \
+  it under another pass's live claim in that direction, gone, or `RELEASED` is
+  declined, and the pass drives and writes nothing for the pair. One that finds it
+  `ACTIVE` (a retry that read the intent before the save built it since the read) parks
+  and holds nothing, and the pair goes through the `pair_needs_release` gate, which
+  admits it, so the reconcile disconnects it and releases the row, as before #1823; no
+  retry channel selects or claims an ACTIVE row, so nothing else drives it meanwhile.
+  On a switch that cannot be driven or whose login failed, the parked row's failure
+  write records the load's or the login's reason and attempts (the park reset the
+  build's), with no hold, due for the next tick. A row still intended `ACTIVE` under a
+  retry pass's live build claim is parked with that claim cleared and no hold, as
+  before (section 13). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_apply_wiring_pairs`, `NON_RETRYABLE_REASON_PREFIXES`); `services/execution/app/services/wiring_claim.py` (`RemovalParks`, `park_planned`, `park_holds_cleared_at_end`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_full_reconcile_settles_stale_failed_build_through_release`, `test_full_reconcile_still_rebuilds_failed_build_that_is_still_intended`, `test_stale_pinned_reason_build_row_is_not_release_driven`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_tick_ahead_of_the_reconciles_step_leaves_one_removal`, `test_a_pass_whose_read_another_pass_then_parked_drives_nothing_for_it`, `test_a_holding_park_over_an_unclaimed_release_row_keeps_its_values`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_reconciles_removal_of_a_stale_row_drives_nothing`, `test_a_claim_landing_inside_a_holding_l1_or_l2_park_waits_and_then_loses`); `tests/integration/test_wiring_changed_reconcile.py` (`test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnected_once`)
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_full_reconcile_settles_stale_failed_build_through_release`, `test_full_reconcile_still_rebuilds_failed_build_that_is_still_intended`, `test_stale_pinned_reason_build_row_is_not_release_driven`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_tick_ahead_of_the_reconciles_step_leaves_one_removal`, `test_a_pass_whose_read_another_pass_then_parked_drives_nothing_for_it`, `test_a_holding_park_over_an_unclaimed_release_row_keeps_its_values`, `test_a_stale_row_built_since_the_reconciles_read_is_removed_once`, `test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels`, `test_a_stale_row_on_a_switch_whose_login_fails_goes_to_the_retry_channels`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_reconciles_removal_of_a_stale_row_drives_nothing`, `test_a_claim_landing_inside_a_holding_l1_or_l2_park_waits_and_then_loses`, `test_a_holding_park_of_an_active_row_answers_it_and_releases_its_lock`); `tests/integration/test_wiring_changed_reconcile.py` (`test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnected_once`)
 - **WIRE-STALE-2.** The L2 reconcile does the same for memberships, parking and holding
   each stale join right before its `membership_needs_remove` gate on its switch (after
   the define pre-pass, the switch's login, and the removes ahead of it); a declined park
   drives and writes nothing for that remove, and its allocation joins the pass's
   emptied-allocation check only through another remove of the pass (the reservation-wide
-  check that follows still sees it). A stale row with a nil or unknown allocation is
-  released directly with no driver call, whatever its reason. \
+  check that follows still sees it). A row found `ACTIVE` at the park is removed
+  through the `membership_needs_remove` gate, unheld, and its allocation is checked, as
+  before #1823; the failure branches record as on L1. A stale row with a nil or unknown
+  allocation is released directly with no driver call, whatever its reason. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`, `_apply_l2_memberships`); `services/execution/app/services/l2_membership_service.py` (`park_stale_l2_build`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_settles_stale_failed_join_through_remove`, `test_reconcile_still_rebuilds_failed_join_that_is_still_intended`, `test_reconcile_stale_nil_allocation_join_flips_released_with_no_driver_call`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_declined_l2_park_does_not_bring_its_allocation_into_the_pass_check`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_settles_stale_failed_join_through_remove`, `test_reconcile_still_rebuilds_failed_join_that_is_still_intended`, `test_reconcile_stale_nil_allocation_join_flips_released_with_no_driver_call`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_declined_l2_park_does_not_bring_its_allocation_into_the_pass_check`, `test_a_stale_row_built_since_the_reconciles_read_is_removed_once`, `test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels`, `test_a_stale_row_on_a_switch_whose_login_fails_goes_to_the_retry_channels`)
 - **WIRE-STALE-3.** The L3 reconcile does the same for pins of switches no longer
   adjacent, removing the routes the pin records when it is parked. The pin is parked
   and held (for `l3_pin_claim_budget` of its routes) right after its switch's reads and
   driver load, where a retry pass would claim it, before the failure write of an
   undrivable switch or the login; its deprovision skips the `route_needs_remove` gate
-  (the pin is still intended `ACTIVE` until the park). A pin no longer intended
-  `ACTIVE` at the park (another pass parked it first) is declined and left to that pass
-  or the retry channels. \
+  (the pin is still intended `ACTIVE` until the park). A pin still FAILED but no longer
+  intended `ACTIVE` at the park (another pass parked it first), gone, or `RELEASED` is
+  declined and left to that pass or the retry channels. A pin found `ACTIVE` (a retry
+  built it since the read) is answered as it is, after a commit that releases its row
+  lock, unparked and unheld, and deprovisioned with the routes it records, as before
+  #1823. On a switch whose driver cannot load, the parked pin's failure write records
+  the load's reason and attempts, with no hold. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l3_adjacency`, `_apply_l3_adjacency`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_settles_stale_failed_provision_through_remove`, `test_reconcile_still_rebuilds_failed_provision_that_is_still_intended`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_the_reconciles_l3_park_removes_the_routes_the_parked_pin_records`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_settles_stale_failed_provision_through_remove`, `test_reconcile_still_rebuilds_failed_provision_that_is_still_intended`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_the_reconciles_l3_park_removes_the_routes_the_parked_pin_records`, `test_a_stale_row_built_since_the_reconciles_read_is_removed_once`, `test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels`)
 - **WIRE-STALE-4.** A settlement whose removal fails leaves the row FAILED intended
   `RELEASED` with no hold (the failure write clears it), which the retry channels
   retry from the next tick. A reconcile that ends after a park without recording the
@@ -1729,12 +1748,21 @@ WIRE-FREEZE-1.
   the layer's first driver call (so a pass that dies before it reaches a row still
   leaves that row in the shape the retry channels finish on a frozen reservation), and
   the layer is then driven switch by switch, so a row may be reached only after every
-  other switch of its layer: `claimed_until` is the park's time plus the layer's walk
-  (#1823, `layer_walk_budget`, WIRE-CLAIM-3: every login, removal, and logout the
-  layer may drive at its worst case, plus each switch's reads and driver load), sized
-  before the parks from every row the layer may remove, whatever order the apply takes
-  the switches in. While the hold lasts the retry tick's due select and every
-  claim skip the row, and the manual retry reports it `in_progress`. The removal's
+  other switch of its layer. The hold is kept one switch at a time (#1823): the park
+  writes the park's time plus one switch's walk of the layer's largest switch
+  (`switch_walk_budget`, WIRE-CLAIM-3: that switch's login, removals, and logout at
+  their worst case plus two switches' reads and driver load, counted from every row
+  the layer may remove there, an L2 switch's owed rows included), and the shared apply,
+  handed the pass's `ParkHolds`, renews at the start of every switch (on L3, every
+  deprovision) the holds of the rows on that switch and every switch not started yet
+  to the renewal's time plus that switch's walk (`ParkHolds.renew`), by a
+  compare-and-swap on the stamp the pass last wrote. A renewal that matches nothing
+  means the row is no longer this pass's (its hold lapsed and another pass claimed or
+  parked it, or a writer changed its stamp): the stamp is left as it is, and the apply
+  drives and writes nothing for that row (`ParkHolds.is_lost`; on L2 it does not bring
+  its allocation into the emptied-allocation check). While the hold lasts the retry
+  tick's due select and every claim skip the row, and the manual retry reports it
+  `in_progress`. The removal's
   release, or its key-based failure write, clears the stamp (WIRE-CLAIM-2), so a failed
   removal is due for the next tick. Each park records the row and its exact stamp in the
   pass's `ParkHolds`, and when the pass ends for any reason (it returned, raised an
@@ -1746,7 +1774,11 @@ WIRE-FREEZE-1.
   (`park_hold_clear_failed`, class name only) and raises nothing. Only a process
   that dies mid-pass (or a coroutine closed with GeneratorExit, KeyboardInterrupt, or
   SystemExit, which run no clear) leaves a hold, and the tick drives the row once it
-  expires, at most one layer walk after its park. On L2 a FAILED row another writer
+  expires: at most one switch's walk after the start of the switch the pass died on,
+  or after the park when it died before its layer's first switch (at the defaults 13
+  minutes for a switch of one row, 88 for a switch of 50 rows, about 25.7 hours for an
+  L3 pin of 1,000 routes), with the manual retry reporting the row `in_progress`
+  meanwhile. On L2 a FAILED row another writer
   moved into the release direction between
   the teardown's read and its park, and a row that owes a lost join's removal, keeps its
   direction, attempts, and reason, is held the same way (inside `write_guard` with an
@@ -1793,8 +1825,8 @@ WIRE-FREEZE-1.
   them, so it makes no driver call for it. L1 and L2 rows are covered since #1501;
   before, they stayed FAILED intended `ACTIVE`, which no pass drives on a frozen
   reservation. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`, `TEARDOWN_PENDING_DISCONNECT`); `services/execution/app/services/l2_membership_service.py` (`park_stale_l2_build`, `release_l2_membership`, `TEARDOWN_PENDING_VLAN_REMOVAL`); `services/execution/app/services/route_service.py` (`park_stale_route_build`, `TEARDOWN_PENDING_REMOVAL`); `services/execution/app/services/wiring_claim.py` (`write_guard`, `park_hold_stamp`, `ParkHolds`, `park_holds_cleared_at_end`, `layer_walk_budget`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_removes_every_route_a_failed_delta_may_have_left`, `test_teardown_removal_failure_parks_release_direction_and_tick_finishes_it`, `test_teardown_parks_failed_build_with_the_teardown_reason_before_driving`, `test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_call`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_teardown_releases_a_failed_build_row`, `test_teardown_park_before_the_driver_call_is_durable`, `test_a_failed_teardown_removal_counts_only_its_own_attempts`, `test_teardown_park_survives_an_undrivable_switch`, `test_a_failed_teardown_removal_is_finished_by_the_tick`, `test_a_redelivered_teardown_is_a_no_op`, `test_teardown_leaves_a_pinned_reason_build_row_alone`, `test_teardown_releases_an_unresolvable_allocation_join_without_a_driver_call`, `test_teardown_removes_a_failed_and_an_active_l1_row_in_one_login`, `test_after_the_teardown_and_a_tick_every_row_is_released`, `test_a_held_build_whose_failure_lands_late_is_left_failed_as_before`, `test_a_held_build_whose_success_lands_late_is_a_pending_release`, `test_a_build_whose_claim_expired_is_parked_and_removed`, `test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone`, `test_an_l2_failed_build_on_another_allocation_of_an_active_port_is_removed`, `test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it`, `test_a_teardown_that_raised_after_its_park_leaves_the_row_due_at_once`, `test_a_hold_nobody_cleared_expires_by_time`, `test_a_cancelled_teardown_clears_the_holds_it_wrote`, `test_the_teardowns_clear_leaves_a_stamp_it_did_not_write`, `test_a_teardown_clears_the_hold_its_release_did_not_reach`, `test_a_failed_teardown_removal_clears_the_hold_for_the_next_tick`, `test_only_a_holding_park_keeps_the_row_held`, `test_an_l3_teardown_park_of_a_pin_another_pass_holds_clears_its_claim`, `test_an_l3_teardown_park_leaves_a_pin_already_intended_released`, `test_a_teardown_that_read_a_pin_another_teardown_then_parked_drives_nothing`, `test_the_teardown_leaves_an_owed_l2_row_a_retry_pass_holds`, `test_an_l2_park_of_a_row_already_in_the_release_direction`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_teardowns_hold_outlasts_one_row_budget_of_removals_ahead`, `test_a_pass_whose_read_another_pass_then_parked_drives_nothing_for_it`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_nothing`, `test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses`); `services/execution/tests/test_wiring_retry_l2.py` (`test_the_teardown_removes_a_port_that_owes_a_removal`); `tests/integration/test_l3_intent_execution.py` (`test_cancel_after_a_failed_route_change_removes_every_route_ever_configured`); `tests/integration/test_ledger_teardown.py` (`test_cancel_while_every_build_is_failed_releases_every_row`); `tests/integration/test_failed_teardown.py` (`test_l1_failed_event_disconnects_applied_pairs_and_failed_builds`)
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`, `TEARDOWN_PENDING_DISCONNECT`); `services/execution/app/services/l2_membership_service.py` (`park_stale_l2_build`, `release_l2_membership`, `TEARDOWN_PENDING_VLAN_REMOVAL`); `services/execution/app/services/route_service.py` (`park_stale_route_build`, `TEARDOWN_PENDING_REMOVAL`); `services/execution/app/services/wiring_claim.py` (`write_guard`, `park_hold_stamp`, `ParkHolds`, `park_holds_cleared_at_end`, `switch_walk_budget`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_apply_l3_adjacency`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_removes_every_route_a_failed_delta_may_have_left`, `test_teardown_removal_failure_parks_release_direction_and_tick_finishes_it`, `test_teardown_parks_failed_build_with_the_teardown_reason_before_driving`, `test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_call`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_teardown_releases_a_failed_build_row`, `test_teardown_park_before_the_driver_call_is_durable`, `test_a_failed_teardown_removal_counts_only_its_own_attempts`, `test_teardown_park_survives_an_undrivable_switch`, `test_a_failed_teardown_removal_is_finished_by_the_tick`, `test_a_redelivered_teardown_is_a_no_op`, `test_teardown_leaves_a_pinned_reason_build_row_alone`, `test_teardown_releases_an_unresolvable_allocation_join_without_a_driver_call`, `test_teardown_removes_a_failed_and_an_active_l1_row_in_one_login`, `test_after_the_teardown_and_a_tick_every_row_is_released`, `test_a_held_build_whose_failure_lands_late_is_left_failed_as_before`, `test_a_held_build_whose_success_lands_late_is_a_pending_release`, `test_a_build_whose_claim_expired_is_parked_and_removed`, `test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone`, `test_an_l2_failed_build_on_another_allocation_of_an_active_port_is_removed`, `test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it`, `test_a_teardown_that_raised_after_its_park_leaves_the_row_due_at_once`, `test_a_hold_nobody_cleared_expires_by_time`, `test_a_cancelled_teardown_clears_the_holds_it_wrote`, `test_the_teardowns_clear_leaves_a_stamp_it_did_not_write`, `test_a_teardown_clears_the_hold_its_release_did_not_reach`, `test_a_failed_teardown_removal_clears_the_hold_for_the_next_tick`, `test_only_a_holding_park_keeps_the_row_held`, `test_an_l3_teardown_park_of_a_pin_another_pass_holds_clears_its_claim`, `test_an_l3_teardown_park_leaves_a_pin_already_intended_released`, `test_a_teardown_that_read_a_pin_another_teardown_then_parked_drives_nothing`, `test_the_teardown_leaves_an_owed_l2_row_a_retry_pass_holds`, `test_an_l2_park_of_a_row_already_in_the_release_direction`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_teardowns_hold_outlasts_one_row_budget_of_removals_ahead`, `test_a_pass_whose_read_another_pass_then_parked_drives_nothing_for_it`, `test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch`, `test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_switch_walk`, `test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_last_row`, `test_a_teardowns_renewal_leaves_a_stamp_another_pass_wrote`, `test_a_renewal_compares_the_stamp_this_pass_wrote`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_teardowns_removal_of_a_row_it_parked_drives_nothing`, `test_a_claim_landing_inside_the_l3_teardown_park_waits_and_then_loses`, `test_a_tick_between_two_switches_of_a_teardown_drives_nothing`, `test_a_teardown_killed_mid_switch_leaves_its_rows_to_the_tick_after_one_switch_walk`); `services/execution/tests/test_wiring_retry_l2.py` (`test_the_teardown_removes_a_port_that_owes_a_removal`); `tests/integration/test_l3_intent_execution.py` (`test_cancel_after_a_failed_route_change_removes_every_route_ever_configured`); `tests/integration/test_ledger_teardown.py` (`test_cancel_while_every_build_is_failed_releases_every_row`); `tests/integration/test_failed_teardown.py` (`test_l1_failed_event_disconnects_applied_pairs_and_failed_builds`)
 
 **Out of scope.** Dynamic-instance teardown, which runs after this (`dynamic-resources.md`);
 the fork archive (`reservations.md`, RES-FORK-11).
@@ -2677,19 +2709,49 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     and drive the same removal. A row the reconcile itself parks at its own step is
     held (#1823), and a row another pass already holds in the release direction is
     left to that pass.
-  - The teardown's hold is sized from worst cases (`layer_walk_budget`): a layer whose
-    actions spend longer outside their timers than the per-action allowance, or a
-    database far slower than the allowance assumes, can outlast it, as a claim can
-    (WIRE-CLAIM-3). A process that dies mid-teardown leaves its parked rows held for up
-    to one layer walk (at the defaults, 9 minutes for one switch with one row, and
-    longer with every switch and removal of the layer), and the tick removes them only
-    then.
+  - Moving the reconcile's park to the row's own step (#1823) widens that build-claim
+    window (the #1481 limit). Before, the park at the start of the pass flipped the row
+    to the release direction, so a retry that read the intent before the save could
+    claim it as a build only before the pass started; now the row stays a FAILED
+    build, unclaimed, until the reconcile reaches its step, and such a retry can claim
+    and connect it any time before that. The window is everything the reconcile does
+    ahead of the row, with no fixed bound: at the defaults each switch ahead costs up
+    to 251.6 s of reads and driver load and 90.6 s per login, removal, build, and
+    logout, so an L1 row reached last on the tenth of ten switches of 50 pairs waits up
+    to about 13.7 hours (49,446.8 s), and an L2 or L3 row also waits for the whole L1
+    pass, and the L2 pass, ahead of it. The outcome: a build that finishes before the
+    step leaves the row `ACTIVE`, and the reconcile's park answers it as it is and the
+    pass removes it through the release gate (one connect, then one removal, the row
+    `RELEASED`; before the fix for this the park declined an `ACTIVE` row and the wire,
+    membership, or route stayed on the switch). A build still running at the step is
+    the case above: its claim is cleared, the row is parked with no hold, the reconcile
+    removes it, and the retry's success flip, which compares no direction (#1481), can
+    land after that removal and record the pair `ACTIVE` again with its intent gone,
+    for the next full reconcile or the reservation's teardown to remove.
+  - The teardown's hold is kept one switch's walk at a time, sized from worst cases
+    (`switch_walk_budget`, renewed at the start of each switch by `ParkHolds.renew`): a
+    switch whose actions spend longer outside their timers than the per-action
+    allowance, or a database far slower than the allowance assumes, can outlast it, as
+    a claim can (WIRE-CLAIM-3), and a renewal then finds the rows another pass took
+    and skips them. A process that dies mid-teardown leaves the rows it had not
+    finished held until one switch's walk after the start of the switch it died on (or
+    after the park, before the layer's first switch), and the tick removes them only
+    then, while the manual retry reports them `in_progress`. At the defaults that is 13
+    minutes for a switch of one row and 88 minutes for a switch of 50 rows (where one
+    hold for a layer of ten such switches was about 14 hours), and 1,539 minutes, about
+    25.7 hours, for an L3 pin of 1,000 routes (where ten such pins were held about 10.7
+    days).
   - The reconcile parks a stale row only when it reaches the row (#1823), so a pass
     that ends before that leaves the row FAILED intended `ACTIVE` with its attempts.
     The redelivered reconcile settles it again, and so does a retry's intent
-    revalidation while the row is under the tick's attempts cap; a row at or over the
-    cap is then settled only by a later full reconcile or the manual retry. Before
-    #1823 the park at the start of the pass reset its attempts first.
+    revalidation while the row is under the tick's attempts cap. A row at or over the
+    cap is settled by the next wiring_changed reconcile that reaches it (on L2 and L3
+    any save, on L1 only a full reconcile: a delta-less event, a missed version, or a
+    first apply), by the manual retry (which ignores the cap), or, when the reservation
+    ends, by the terminal teardown, which parks and removes it (WIRE-TEARDOWN-6, unless
+    its reason is a pinned one). So no automatic path settles it only while the
+    reservation stays active and no such reconcile comes. Before #1823 the park at the
+    start of the pass reset its attempts first.
   - A removal doubled in either of these windows (the held L3 pin of the teardown, and
     a held build the reconcile parks) is idempotent on the device. When the
     pass that takes no claim (the teardown or the reconcile) is the later of the two

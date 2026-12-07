@@ -62,10 +62,11 @@ checked against the merged code or the specification on main, not against this r
   longer drives that removal at the same time. The teardown still takes no claim
   through `WiringRowClaims`, and it still parks an L3 pin a retry pass holds for a
   build, clearing that claim, so "Checks the claim" in the Teardown row of "What the
-  reconcile does to a FAILED row today" is still "no". Issue #1823 sized the
-  teardown's hold for its layer's whole walk and made the wiring_changed reconcile's
-  stale parks hold the row the same way, each parked at the row's own step in the
-  apply, so no retry drives that removal at the same time either. The reconcile still
+  reconcile does to a FAILED row today" is still "no". Issue #1823 kept the
+  teardown's hold one switch's walk at a time, renewed at the start of every switch,
+  and made the wiring_changed reconcile's stale parks hold the row the same way, each
+  parked at the row's own step in the apply, so no retry drives that removal at the
+  same time either. The reconcile still
   takes no claim through `WiringRowClaims`, and its park still clears a retry pass's
   live build claim (section 13 of the wiring specification), so "Checks the claim" in
   its row of that table is still "no"; a stale park of a row another pass holds in the

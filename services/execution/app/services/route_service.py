@@ -857,11 +857,16 @@ async def park_stale_route_build(
     then read under its lock (nothing on SQLite), and the answer is the parked row or
     None:
 
-      - a pin that is gone, no longer FAILED, or no longer intended ACTIVE (another
-        pass parked it first and may hold it, or another writer moved it into the
-        release direction) is left as it is and None is answered, so this pass does
-        not deprovision it: that is the other pass's work, or release-direction work
-        for the retry channels;
+      - a pin that is gone, RELEASED, or FAILED and no longer intended ACTIVE
+        (another pass parked it first and may hold it, or another writer moved it
+        into the release direction) is left as it is and None is answered, so this
+        pass does not deprovision it: that is the other pass's work, or
+        release-direction work for the retry channels;
+      - an ACTIVE pin (a retry that read the intent before the reconcile's save built
+        it since the pass read it, issue #1823) is answered as it is, after a commit
+        that releases its lock, unparked and unheld: the reconcile deprovisions the
+        routes it records, as before #1823 (no retry channel selects or claims an
+        ACTIVE pin); the teardown never parks an ACTIVE pin;
       - a pin still intended ACTIVE that no pass holds is parked and left held for the
         deprovision's drive (`claimed_until` now plus `hold_budget`, or, when none is
         given, `wiring_claim.l3_pin_claim_budget` of its recorded routes, the budget a
@@ -885,6 +890,11 @@ async def park_stale_route_build(
         stmt = stmt.with_for_update()
     result = await db.execute(stmt)
     row = result.scalar_one_or_none()
+    if hold is not None and row is not None and row.status == "ACTIVE":
+        # Release the row lock now (a commit keeps the returned row loaded; a rollback
+        # would expire it): the caller removes the ACTIVE pin's routes next (#1823).
+        await db.commit()
+        return row
     if hold is not None and (row is None or row.status != "FAILED" or row.intended != "ACTIVE"):
         await db.rollback()
         return None
@@ -898,7 +908,7 @@ async def park_stale_route_build(
     row.claimed_until = stamp
     await db.commit()
     if hold is not None and stamp is not None:
-        hold.record(RouteAssignment, row.id, stamp)
+        hold.record(RouteAssignment, row.id, stamp, (str(row.device_id), str(row.id)))
     logger.warning(
         "Build intent gone for L3 route pin %s (switch %s, reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",

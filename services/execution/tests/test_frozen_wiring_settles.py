@@ -1092,14 +1092,15 @@ def _transient_reader(before_raise=None) -> StubUpstreamReader:
 @pytest.mark.parametrize("case", CASES)
 async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case):
     """Inside the teardown's removal driver call of a row it parked (or, for an owed
-    row, held), the row is held for the layer's walk (issue #1823; one switch, a login,
-    the row's removal, a logout): the tick's due select does not
-    answer it (while it answers another reservation's due release row), a claim of it is
-    lost, and the manual retry reports it `in_progress` with no driver call. The
-    removal's release then clears the stamp."""
+    row, held), the row is held for one switch's walk (issue #1823; a login, the
+    row's removal, a logout), renewed at the start of its switch, so the stamp lies
+    between the pass's start and the row's removal call plus that walk: the tick's due
+    select does not answer it (while it answers another reservation's due release
+    row), a claim of it is lost, and the manual retry reports it `in_progress` with no
+    driver call. The removal's release then clears the stamp."""
     from datetime import datetime, timezone
 
-    from app.services.wiring_claim import WiringRowClaims, layer_walk_budget
+    from app.services.wiring_claim import WiringRowClaims, switch_walk_budget
 
     layer = _layer(case)
     model = MODEL[layer]
@@ -1125,6 +1126,7 @@ async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case)
         return True, 1, None, SUCCESS
 
     execute_fn, _calls = _recorder()
+    started = datetime.now(timezone.utc)
     with ExitStack() as stack:
         reader = _patches(execute_fn, stack)
         stack.enter_context(
@@ -1139,7 +1141,8 @@ async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case)
     assert (observed["claimed"], observed["lost"]) == (False, True)
     assert observed["manual"][str(row_id)] == "in_progress"
     now, stamp = observed["now"], observed["stamp"]
-    assert stamp is not None and now < stamp <= now + layer_walk_budget(3, 1)
+    walk = switch_walk_budget(3)
+    assert stamp is not None and started + walk <= stamp <= now + walk
     assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
     assert await _stamp(layer, row_id) is None, "the release clears the hold"
     assert await _foreign_snapshot() == foreign_before
@@ -1430,7 +1433,7 @@ async def test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes():
     """With no `hold_budget` (the reconcile's park, at the pin's own step), an L3 pin's
     hold is sized as a retry's claim of the same deprovision: the pin's recorded routes
     (here ten, 19 minutes at the defaults), not one row's three actions. The teardown
-    passes its layer's walk instead (issue #1823)."""
+    passes one switch's walk instead and renews it switch by switch (issue #1823)."""
     from datetime import datetime, timezone
 
     from app.services.wiring_claim import claim_budget, l3_pin_claim_budget

@@ -67,7 +67,7 @@ from ._stale_writer import (
     wiring_row,
 )
 from ._topology_teardown import delete_topology_checked
-from ._wiring_retry import poll_wiring_retry
+from ._wiring_retry import poll_wiring_retry, retire_failed_rows_from_the_tick
 from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -1536,7 +1536,7 @@ async def _settled_switch_runs(
     action: str,
     *,
     settle: float = 5.0,
-    timeout: float = 150.0,
+    timeout: float = 60.0,
 ) -> list[dict]:
     """Every run of `action` on one switch for the reservation, once there is at least
     one, none is PENDING or RUNNING, and the same set of run ids reads again `settle`
@@ -1558,22 +1558,31 @@ async def _settled_switch_runs(
     return runs
 
 
-@pytest.mark.timeout(240)
+@pytest.mark.timeout(300)
 async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnected_once(
     admin_client, l1_template, fresh_devices
 ):
-    """Issue #1823. A reservation wires two pairs through two switches; the build on the
-    broken switch fails (`mock_fail_actions=connect_ports`) and lands a FAILED row,
-    while the healthy switch's pair is ACTIVE. A fork save then removes the broken
-    switch's wire. The failed build's removal is driven by exactly one pass: the
-    reconcile when it settles the stale build itself (a full reconcile parks it at its
-    own step and holds it through its disconnect), or the retry channels when the save's
-    carried delta leaves the row to them (the tick revalidates the build's intent, parks
-    it, and a later tick disconnects it). Before #1823 a tick that fired between a
-    reconcile's park and its disconnect could drive the same disconnect a second time.
-    So the broken switch sees exactly one disconnect_ports run, a SUCCESS (the stateless
-    mock acknowledges a disconnect of a pair it never connected), once the runs stop
-    changing; the healthy switch's pair is not disconnected."""
+    """Issue #1823, WIRE-STALE-1 end to end. A reservation wires two pairs through two
+    switches; the build on the broken switch fails (`mock_fail_actions=connect_ports`)
+    and lands a FAILED row, while the healthy switch's pair is ACTIVE. Manual retries
+    then push that row past the tick's attempts cap, so the background tick never
+    selects it (the cap is the seam `_wiring_retry.retire_failed_rows_from_the_tick`
+    gives the teardown tests). A fork save removes the broken switch's wire; that save
+    is applied as a carried delta, whose release gate does not admit a FAILED build, so
+    nothing is disconnected yet (checked once the save's version is applied). A
+    delta-less wiring_changed at the next version (the stale-replay test's seam) then
+    makes execution full-reconcile against the fork, which settles the stale build:
+    the reconcile parks it at its own step on its switch (after the healthy switch, or
+    before it) and disconnects it. So the broken switch sees exactly one
+    disconnect_ports run, a SUCCESS (the stateless mock acknowledges a disconnect of a
+    pair it never connected), once the runs stop changing; the row leaves FAILED; and
+    the healthy switch's pair is not disconnected.
+
+    What this cannot show: the tick racing the reconcile's removal (the double drive
+    #1823 fixed). With the row past the cap the tick is kept off it on purpose, and the
+    reconcile's drive takes milliseconds on the mock; the race is staged directly by
+    `test_a_retry_inside_the_reconciles_removal_of_a_stale_row_drives_nothing` in
+    services/execution/tests/test_wiring_retry_claim_race_live_pg.py."""
     nats_err = await probe_nats()
     if nats_err:
         pytest.skip(f"NATS not reachable from host: {nats_err}")
@@ -1610,29 +1619,64 @@ async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnecte
             admin_client,
             reservation_id,
             lambda c: c["status"] == "FAILED" and str(c.get("switch_device_id")) == sw_broken["id"],
+            timeout=60.0,
         )
         assert failed is not None, "the broken switch's build never surfaced FAILED"
         assert await _poll_wiring_conn(
             admin_client,
             reservation_id,
             lambda c: c["status"] == "ACTIVE" and str(c.get("switch_device_id")) == sw_ok["id"],
+            timeout=60.0,
         ), "the healthy switch's pair never read back ACTIVE"
 
-        # Remove the broken switch's wire; keep the healthy one.
+        # Keep the background tick off the failed build for the rest of the test.
+        retired = await retire_failed_rows_from_the_tick(admin_client, reservation_id)
+        assert retired is not None, "the failed build never reached the tick's cap"
+
+        # Remove the broken switch's wire; keep the healthy one. The save's carried
+        # delta drives nothing for the FAILED build.
         only_ok = _canvas_edges([(dut_a["id"], dut_b["id"])])
         saved = await admin_client.post(
             f"/reservations/{reservation_id}/fork/save", json={"canvas_data": only_ok}
         )
         assert saved.status_code == 200, saved.text
+        save_version = await _fork_version(admin_client, reservation_id)
+        assert await _poll_wiring_version(
+            admin_client, reservation_id, save_version, timeout=60.0
+        ), "execution never applied the removing save"
+        assert (
+            await _switch_runs(admin_client, reservation_id, sw_broken["id"], "disconnect_ports")
+            == []
+        ), "the carried delta must leave the failed build to the full reconcile"
+
+        # A delta-less event at the next version: execution full-reconciles.
+        payload = {
+            "event": "reservation.wiring_changed",
+            "reservation_id": reservation_id,
+            "fork_version": save_version + 1,
+            "released": None,
+            "built": None,
+            "event_id": str(uuid.uuid4()),
+        }
+        await publish_raw(_WIRING_CHANGED_SUBJECT, json.dumps(payload).encode())
 
         disconnects = await _settled_switch_runs(
-            admin_client, reservation_id, sw_broken["id"], "disconnect_ports"
+            admin_client, reservation_id, sw_broken["id"], "disconnect_ports", timeout=60.0
         )
         assert len(disconnects) == 1, (
             "the removed failed build must be disconnected exactly once (a second run "
             f"means two passes drove the same removal): {disconnects}"
         )
         assert disconnects[0]["status"] == "SUCCESS", disconnects
+        assert await _poll_wiring_version(
+            admin_client, reservation_id, save_version + 1, timeout=60.0
+        ), "execution never applied the delta-less event"
+        status = await _wiring_status(admin_client, reservation_id)
+        assert not [
+            c
+            for c in status["connections"]
+            if c["status"] == "FAILED" and str(c.get("switch_device_id")) == sw_broken["id"]
+        ], f"the settled build must leave FAILED: {status}"
         assert (
             await _switch_runs(admin_client, reservation_id, sw_ok["id"], "disconnect_ports") == []
         )

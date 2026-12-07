@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -1972,6 +1973,7 @@ async def _apply_wiring_pairs(
     retry_row_ids: dict[tuple[str, str, str], uuid.UUID] | None = None,
     claims: "WiringRowClaims | None" = None,
     parks: "RemovalParks | None" = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply an L1 reconcile: release the released pairs, then build the built ones.
 
@@ -2012,6 +2014,14 @@ async def _apply_wiring_pairs(
     driven or whose login failed), and a declined park drives and writes nothing for
     the pair. So the hold covers the row's own removal, however long the switches
     ahead of it took.
+
+    `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
+    before this apply: at the start of each switch, before its reads, the holds of the
+    rows on that switch and the switches not started yet are renewed for this switch's
+    walk (`wiring_claim.ParkHolds.renew`, `switch_walk_budget` of its login, pairs,
+    and logout), and a pair whose row the renewal found no longer held by this pass
+    (`ParkHolds.is_lost`) is driven and written nothing for, at the same step as a
+    declined park.
     """
     from datetime import datetime, timezone
 
@@ -2029,7 +2039,7 @@ async def _apply_wiring_pairs(
         pair_needs_release,
         record_l1_failed,
     )
-    from app.services.wiring_claim import park_planned
+    from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
@@ -2037,8 +2047,14 @@ async def _apply_wiring_pairs(
     def _retry_id(switch_id: str, port_a: str, port_b: str) -> uuid.UUID | None:
         return retry_ids.get((switch_id, *canonical_port_pair(port_a, port_b)))
 
-    async def _parked_if_planned(db, switch_id: str, port_a: str, port_b: str) -> bool:
-        return await park_planned(parks, db, (switch_id, *canonical_port_pair(port_a, port_b)))
+    async def _may_remove(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        return await park_planned(
+            parks,
+            db,
+            (switch_id, *canonical_port_pair(port_a, port_b)),
+            holds=holds,
+            model=L1ConnectionAssignment,
+        )
 
     # Unresolvable hops (Decision 5): a recorded endpoint is gone, or the hop set is
     # not a simple chain so its pairing is unrecoverable. A verbatim apply cannot
@@ -2059,10 +2075,17 @@ async def _apply_wiring_pairs(
             )
 
     switch_ids = list({*release_by_switch.keys(), *build_by_switch.keys()})
-    for switch_id in switch_ids:
+    for index, switch_id in enumerate(switch_ids):
         release_pairs = release_by_switch.get(switch_id, [])
         build_pairs = build_by_switch.get(switch_id, [])
         switch_uuid = uuid.UUID(switch_id)
+        if holds is not None:
+            await holds.renew(
+                get_db_session,
+                L1ConnectionAssignment,
+                switch_ids[index:],
+                switch_walk_budget(2 + len(release_pairs) + len(build_pairs)),
+            )
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
@@ -2116,7 +2139,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _parked_if_planned(db, switch_id, port_a, port_b):
+                    if not await _may_remove(db, switch_id, port_a, port_b):
                         continue
                     if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
                         await record_l1_failed(
@@ -2184,7 +2207,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _parked_if_planned(db, switch_id, port_a, port_b):
+                    if not await _may_remove(db, switch_id, port_a, port_b):
                         continue
                     if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
                         await record_l1_failed(
@@ -2207,7 +2230,7 @@ async def _apply_wiring_pairs(
             for port_a, port_b, phys in release_pairs:
                 # Issue #1823: a stale build the reconcile settles is parked and held
                 # here, at its own step, so its hold starts at its own removal.
-                if not await _parked_if_planned(db, switch_id, port_a, port_b):
+                if not await _may_remove(db, switch_id, port_a, port_b):
                     continue
                 if not await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
                     # Nothing believed live for this pair (already released, never
@@ -3220,6 +3243,7 @@ async def _apply_l2_memberships(
     retry_row_ids: dict[tuple[str, str], uuid.UUID] | None = None,
     claims: "WiringRowClaims | None" = None,
     parks: "RemovalParks | None" = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply an L2 membership reconcile: leave the removed ports, then join the added ones.
 
@@ -3275,6 +3299,14 @@ async def _apply_l2_memberships(
     writes nothing for that remove, and its allocation joins the emptied-allocation
     check only through another remove of the pass (the caller's reservation-wide check
     still covers it).
+
+    `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
+    before this apply: at the start of each switch, before its reads, the holds of the
+    rows on that switch and the switches not started yet are renewed for this switch's
+    walk (`wiring_claim.ParkHolds.renew`, `switch_walk_budget` of its login, removes,
+    adds with their possible undo, and logout), and a remove whose row the renewal
+    found no longer held by this pass (`ParkHolds.is_lost`) is treated as a declined
+    park.
     """
     from datetime import datetime, timezone
 
@@ -3293,7 +3325,7 @@ async def _apply_l2_memberships(
         membership_owes_undo,
         record_l2_failed,
     )
-    from app.services.wiring_claim import park_planned
+    from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
@@ -3303,6 +3335,9 @@ async def _apply_l2_memberships(
 
     def _park_key(r: dict) -> tuple[str, str, str]:
         return (str(r["switch_device_id"]), r["port"], str(r["vlan_assignment_id"]))
+
+    async def _may_remove(db, r: dict) -> bool:
+        return await park_planned(parks, db, _park_key(r), holds=holds, model=L2PortAssignment)
 
     # Issue #1413: a port whose row still owes the removal of a lost join's add from a
     # released number gets no add, no define, and no build write here: its row cannot
@@ -3365,10 +3400,17 @@ async def _apply_l2_memberships(
         adds_by_switch.setdefault(str(a["switch_device_id"]), []).append(a)
 
     switch_ids = list({*removes_by_switch.keys(), *adds_by_switch.keys()})
-    for switch_id in switch_ids:
+    for index, switch_id in enumerate(switch_ids):
         switch_uuid = uuid.UUID(switch_id)
         switch_removes = removes_by_switch.get(switch_id, [])
         switch_adds = adds_by_switch.get(switch_id, [])
+        if holds is not None:
+            await holds.renew(
+                get_db_session,
+                L2PortAssignment,
+                switch_ids[index:],
+                switch_walk_budget(2 + len(switch_removes) + 2 * len(switch_adds)),
+            )
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
@@ -3417,7 +3459,7 @@ async def _apply_l2_memberships(
                         claims=claims,
                     )
                 for r in switch_removes:
-                    if not await park_planned(parks, db, _park_key(r)):
+                    if not await _may_remove(db, r):
                         continue
                     if await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
                         await record_l2_failed(
@@ -3478,7 +3520,7 @@ async def _apply_l2_memberships(
                         claims=claims,
                     )
                 for r in switch_removes:
-                    if not await park_planned(parks, db, _park_key(r)):
+                    if not await _may_remove(db, r):
                         continue
                     if await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
                         await record_l2_failed(
@@ -3499,7 +3541,7 @@ async def _apply_l2_memberships(
             for r in switch_removes:
                 # Issue #1823: a stale join the reconcile settles is parked and held
                 # here, at its own step, so its hold starts at its own removal.
-                if not await park_planned(parks, db, _park_key(r)):
+                if not await _may_remove(db, r):
                     continue
                 if not await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
                     continue
@@ -3568,9 +3610,14 @@ async def _apply_l2_memberships(
             )
 
     # The allocations this pass's removes named, less those of a remove whose planned
-    # park was declined (issue #1823): that row was left to another pass, so it does
-    # not itself bring its allocation into this check.
-    declined = parks.declined if parks is not None else set()
+    # park was declined, or whose row the teardown's renewal lost (issue #1823): that
+    # row was left to another pass, so it does not itself bring its allocation into
+    # this check.
+    declined = set(parks.declined) if parks is not None else set()
+    if holds is not None:
+        declined.update(
+            _park_key(r) for r in removes if holds.is_lost(L2PortAssignment, _park_key(r))
+        )
     touched_allocations: set[uuid.UUID] = {
         uuid.UUID(str(r["vlan_assignment_id"])) for r in removes if _park_key(r) not in declined
     }
@@ -4453,6 +4500,7 @@ async def _apply_l3_adjacency(
     retry_row_ids: dict[str, uuid.UUID] | None = None,
     claims: "WiringRowClaims | None" = None,
     parks: "RemovalParks | None" = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply an L3 adjacency reconcile: deprovision departed switches, provision new
     ones, and reconcile the route-set delta on switches that stayed adjacent but
@@ -4551,7 +4599,17 @@ async def _apply_l3_adjacency(
     switch's reads and driver load, where a retry pass would claim it, before the
     failure write of an undrivable switch or the login. The deprovision then removes
     the routes the parked pin records. A declined park drives and writes nothing for
-    the switch.
+    the switch. A pin that has become ACTIVE since the reconcile read it (a retry
+    built it meanwhile) is answered by the park as it is and deprovisioned with the
+    routes it records, unheld, as before #1823.
+
+    `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
+    before this apply and whose deprovision of a parked pin carries the pin's id
+    (`row_id`): at the start of each work item, after its gate and before its reads,
+    the holds of the pins of that item and the items not started yet are renewed for
+    this item's walk (`wiring_claim.ParkHolds.renew`, `switch_walk_budget` of its
+    login, route operations, and logout), and an item whose pin the renewal found no
+    longer held by this pass (`ParkHolds.is_lost`) is driven and written nothing for.
     """
     from datetime import datetime, timezone
 
@@ -4575,7 +4633,7 @@ async def _apply_l3_adjacency(
         routes_not_in,
         union_routes,
     )
-    from app.services.wiring_claim import l3_pin_claim_budget
+    from app.services.wiring_claim import l3_pin_claim_budget, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
@@ -4585,7 +4643,7 @@ async def _apply_l3_adjacency(
         + [("reconcile", r) for r in (reconciles or [])]
     )
 
-    for direction, item in work:
+    for index, (direction, item) in enumerate(work):
         switch_id = str(item["device_id"])
         switch_uuid = uuid.UUID(switch_id)
 
@@ -4684,6 +4742,20 @@ async def _apply_l3_adjacency(
                     residue = routes_not_in(
                         await possibly_installed_routes(db, res_uuid, switch_id), routes
                     )
+
+        # Issue #1823: the terminal teardown's held pins are renewed at the start of
+        # each item, for this item's walk, and a pin no longer held is left alone.
+        if holds is not None:
+            operations = len(routes) + len(residue) + len(remove_routes) + len(add_routes)
+            await holds.renew(
+                get_db_session,
+                RouteAssignment,
+                {str(later["device_id"]) for _direction, later in work[index:]},
+                switch_walk_budget(2 + operations),
+            )
+            held_id = item.get("row_id")
+            if held_id is not None and holds.is_lost(RouteAssignment, (switch_id, str(held_id))):
+                continue
 
         switch_data = await ctx.get_device(switch_id)
         template_data = (
@@ -5440,17 +5512,23 @@ async def _teardown_from_ledgers(
     driver call (so a pass that dies before reaching a row still leaves it in the shape
     the retry channels finish on a frozen reservation), and the pass then drives the
     layer switch by switch, so a row may be reached only after every other switch of
-    its layer. The hold is therefore sized for the layer's whole walk (issue #1823,
-    `wiring_claim.layer_walk_budget`: every switch's reads and driver load and every
-    driver action the layer drives, each at its worst case), not for one row's drive,
-    and it covers the row until its removal however the apply orders the switches.
+    its layer. So the hold is kept alive one switch at a time (issue #1823): the park
+    writes one switch's walk (`wiring_claim.switch_walk_budget` of the layer's largest
+    switch: its login, removals, and logout at their worst case, plus two switches'
+    reads and driver load), and the apply, given this pass's ledger, renews the holds
+    of the rows on each switch and the switches after it at that switch's start, to
+    that switch's walk (`ParkHolds.renew`, a compare-and-swap on the stamp this pass
+    last wrote). A row whose renewal matches nothing is no longer this pass's (its
+    hold lapsed and another pass took it, or a writer changed its stamp), and the apply
+    drives and writes nothing for it (`ParkHolds.is_lost`).
     This pass's release or failure write clears the stamp; and when the pass ends, by
     returning, by an exception, or by a cancellation, `ParkHolds.clear` sets each stamp
     this pass wrote back to null where it is still that stamp
     (`park_holds_cleared_at_end`), so a row the pass did not reach (an upstream read
     that raised, the message nacked) is due for the next tick at once. Only a process
-    that dies mid-pass leaves a hold, which then expires by time, at most one walk
-    budget after its park. GeneratorExit, KeyboardInterrupt, and SystemExit run no
+    that dies mid-pass leaves a hold, which then expires by time: at most one switch's
+    walk after the start of the switch it died on (or after the park, when it died
+    before its layer's first switch). GeneratorExit, KeyboardInterrupt, and SystemExit run no
     clear (the coroutine is being closed or the process is ending; nothing may be
     awaited), as in `record_l2_membership_active`'s owed-removal write.
 
@@ -5502,7 +5580,7 @@ async def _teardown_ledger_rows(
         park_stale_route_build,
         release_route_membership,
     )
-    from app.services.wiring_claim import WiringRowClaims, layer_walk_budget, write_guard
+    from app.services.wiring_claim import WiringRowClaims, switch_walk_budget, write_guard
 
     res_str = str(reservation_id)
 
@@ -5537,9 +5615,11 @@ async def _teardown_ledger_rows(
     # Issue #1814: the park leaves the row held (`hold`) until this pass's release or
     # failure write, or the caller's clear of `holds`, so the tick cannot select and
     # drive the same disconnect meanwhile. Issue #1823: the rows are parked before the
-    # layer's first driver call and a row may be disconnected last, so the hold is the
-    # layer's walk (`layer_walk_budget`), sized before the parks from every pair this
-    # layer may disconnect (a park that is refused only shortens the walk).
+    # layer's first driver call, held for one switch's walk (`switch_walk_budget` of
+    # the layer's largest switch, counted from every pair this layer may disconnect),
+    # and the apply renews the holds of the rows it has not reached at the start of
+    # every switch (`holds`), so a row disconnected last stays held and a process that
+    # dies leaves its rows held for one switch's walk, not the layer's.
     active_l1_keys = {
         (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b)) for row in l1_rows
     }
@@ -5551,10 +5631,8 @@ async def _teardown_ledger_rows(
         and (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b))
         not in active_l1_keys
     ]
-    l1_switches = {str(row.switch_device_id) for row in [*l1_rows, *l1_to_park]}
-    l1_hold = layer_walk_budget(
-        2 * len(l1_switches) + len(l1_rows) + len(l1_to_park), len(l1_switches)
-    )
+    l1_per_switch = Counter(str(row.switch_device_id) for row in [*l1_rows, *l1_to_park])
+    l1_hold = switch_walk_budget(2 + max(l1_per_switch.values(), default=0))
     for row in l1_to_park:
         parked = None
         async with (
@@ -5572,7 +5650,9 @@ async def _teardown_ledger_rows(
             (parked.port_a, parked.port_b, phys)
         )
     if release_by_switch:
-        await _apply_wiring_pairs(res_str, release_by_switch, {}, [], ctx, get_db_session)
+        await _apply_wiring_pairs(
+            res_str, release_by_switch, {}, [], ctx, get_db_session, holds=holds
+        )
 
     # L2: remove every ACTIVE membership, then release each now-orphaned allocation. The
     # allocation coupling runs inside _apply_l2_memberships after the whole membership pass,
@@ -5619,8 +5699,9 @@ async def _teardown_ledger_rows(
             va_id = row.vlan_assignment_id
             return va_id is not None and va_id != _nil and va_id in vlan_by_alloc
 
-        # Issue #1823: every row this layer parks is held for the layer's walk (as on
-        # L1), sized before the parks from every remove the layer may drive.
+        # Issue #1823: every row this layer parks is held for one switch's walk and
+        # renewed by the apply (as on L1), the first hold sized for the layer's largest
+        # switch, counted from every remove the layer may drive (owed rows included).
         l2_to_park = [
             row
             for row in l2_failed
@@ -5628,11 +5709,10 @@ async def _teardown_ledger_rows(
             and _resolvable(row)
             and not (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES)
         ]
-        l2_switches = {str(row.switch_device_id) for row in [*l2_rows, *l2_owed, *l2_to_park]}
-        l2_hold = layer_walk_budget(
-            2 * len(l2_switches) + len(l2_rows) + len(l2_owed) + len(l2_to_park),
-            len(l2_switches),
+        l2_per_switch = Counter(
+            str(row.switch_device_id) for row in [*l2_rows, *l2_owed, *l2_to_park]
         )
+        l2_hold = switch_walk_budget(2 + max(l2_per_switch.values(), default=0))
         # Issue #1814: an owed row is FAILED intended RELEASED, which the retry tick
         # drives on a frozen reservation, so it is held for this pass's removal as a
         # parked row is: inside write_guard with an empty claim ledger (a row a retry
@@ -5729,7 +5809,7 @@ async def _teardown_ledger_rows(
                 }
             )
         if removes:
-            await _apply_l2_memberships(res_str, removes, [], ctx, get_db_session)
+            await _apply_l2_memberships(res_str, removes, [], ctx, get_db_session, holds=holds)
     # The reservation-wide check (issue #1497, ADR 0018 D11), run even when the ledger
     # held no L2 row: a teardown that raised after removing a membership is redelivered
     # with that membership already RELEASED, and its allocation is released here.
@@ -5762,14 +5842,16 @@ async def _teardown_ledger_rows(
     # teardown of the reservation parked it first and holds it, issue #1814): the park
     # answers None for it. Issue #1814: the park leaves the pin held for its
     # deprovision, as on L1, unless a retry pass holds a live build claim on it, whose
-    # claim is cleared as before. Issue #1823: held for the layer's walk, as on L1,
-    # sized from every deprovision the layer may drive (each pin's login, routes, and
-    # logout, and its switch's reads and driver load).
+    # claim is cleared as before. Issue #1823: held for one switch's walk and renewed
+    # by the apply at the start of every deprovision, as on L1; the first hold is sized
+    # for the largest deprovision the layer may drive (its login, routes, and logout).
+    # A parked pin's deprovision carries its id, so a renewal that loses the pin skips
+    # exactly that deprovision.
     l3_to_park = [row for row in l3_failed if row.intended == "ACTIVE"]
     l3_routes = [len(item["routes"] or []) for item in deprovisions] + [
         len(row.routes or []) for row in l3_to_park
     ]
-    l3_hold = layer_walk_budget(sum(r + 2 for r in l3_routes), len(l3_routes))
+    l3_hold = switch_walk_budget(2 + max(l3_routes, default=0))
     for row in l3_to_park:
         async with get_db_session() as db:
             parked = await park_stale_route_build(
@@ -5780,9 +5862,11 @@ async def _teardown_ledger_rows(
             if not parked.routes:
                 await release_route_membership(db, res_str, str(row.device_id))
                 continue
-        deprovisions.append({"device_id": str(row.device_id), "routes": parked.routes})
+        deprovisions.append(
+            {"device_id": str(row.device_id), "routes": parked.routes, "row_id": parked.id}
+        )
     if deprovisions:
-        await _apply_l3_adjacency(res_str, deprovisions, [], ctx, get_db_session)
+        await _apply_l3_adjacency(res_str, deprovisions, [], ctx, get_db_session, holds=holds)
 
 
 async def handle_reservation_event(

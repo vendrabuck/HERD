@@ -20,7 +20,10 @@ L1 and L2, on another switch on L3), so "ahead of the row" is a real driver call
     it), held for one row's budget, so a slow pass ahead of the row cannot outlast it.
   - The teardown parks a layer's rows before the layer's first driver call (a dying
     pass must leave them in a shape the retry channels finish on a frozen
-    reservation), held for the layer's whole walk (`layer_walk_budget`).
+    reservation), held for one switch's walk (`switch_walk_budget`), and renews the
+    holds of the rows it has not reached at the start of every switch
+    (`ParkHolds.renew`), so a dead pass leaves them held one switch's walk, not the
+    layer's.
 
 In-memory SQLite; the Postgres staging is in tests/test_wiring_retry_claim_race_live_pg.py.
 """
@@ -49,7 +52,7 @@ from app.services.wiring_claim import (
     WiringRowClaims,
     claim_budget,
     l3_pin_claim_budget,
-    layer_walk_budget,
+    switch_walk_budget,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -115,9 +118,16 @@ TEARDOWN_REASON = {
 LAYERS = ["l1", "l2", "l3"]
 
 
+# The teardown's walk (issue #1823): three switches per layer, one parked row on each.
+WALK = {layer: [uuid.uuid4(), uuid.uuid4(), uuid.uuid4()] for layer in LAYERS}
+
+
 def _layer_of(device_id) -> str | None:
     for layer, switch in SWITCH.items():
         if str(device_id) == str(switch):
+            return layer
+    for layer, switches in WALK.items():
+        if str(device_id) in {str(switch) for switch in switches}:
             return layer
     return "l3" if str(device_id) == str(L3_AHEAD) else None
 
@@ -311,12 +321,12 @@ def _row_budget(layer: str) -> timedelta:
 
 
 def _walk_budget(layer: str) -> timedelta:
-    """The teardown's hold for the seeded layer: the ACTIVE row and the parked row,
-    one switch on L1 and L2 (a login, two removals, a logout), two switches of one
-    route each on L3."""
+    """The teardown's hold of the seeded parked row at its own switch: one switch's
+    walk, the ACTIVE row and the parked row on one switch on L1 and L2 (a login, two
+    removals, a logout), the parked pin's own switch of one route on L3."""
     if layer == "l3":
-        return layer_walk_budget(2 * (1 + 2), 2)
-    return layer_walk_budget(2 + 2, 1)
+        return switch_walk_budget(1 + 2)
+    return switch_walk_budget(2 + 2)
 
 
 def _parked(pass_name: str, layer: str) -> tuple:
@@ -345,8 +355,9 @@ async def test_a_row_a_pass_parked_is_held_through_its_own_removal(pass_name, la
     answers another reservation's due release row), a claim of it is lost, and the
     manual retry reports it `in_progress` with no driver call. The hold is the
     reconcile's one row budget, starting at the row's own step (after the removal ahead
-    of it returned), or the teardown's layer walk, starting at its park before the
-    layer's first driver call. The removal's release then clears the stamp."""
+    of it returned), or the teardown's one switch walk, renewed at the start of the
+    row's switch (after the pass started, before the row's first driver call). The
+    removal's release then clears the stamp."""
     foreign = await _seed(layer, ahead=False, reservation=FOREIGN, intended="RELEASED")
     row_id = await _seed_case(pass_name, layer)
     started = datetime.now(timezone.utc)
@@ -377,7 +388,7 @@ async def test_a_row_a_pass_parked_is_held_through_its_own_removal(pass_name, la
         assert observed["ahead_done"] + _row_budget(layer) <= stamp <= now + _row_budget(layer)
     else:
         walk = _walk_budget(layer)
-        assert started + walk <= stamp <= observed["first_call"] + walk
+        assert started + walk <= stamp <= now + walk
     assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
     assert await _stamp(layer, row_id) is None, "the release clears the hold"
 
@@ -411,7 +422,8 @@ async def test_the_teardowns_hold_outlasts_one_row_budget_of_removals_ahead(laye
     """The teardown parks before the layer's first driver call, so a row reached last
     must stay held for everything the layer drives ahead of it. At the instant a hold
     of one row's budget would have lapsed (one row budget and a second after the row's
-    own call began), the due select still leaves the row out."""
+    own call began), the due select still leaves the row out. (Hours of switches ahead
+    of the row, beyond a hold written once, are the renewal tests below.)"""
     row_id = await _seed_case("teardown", layer)
     observed: dict = {}
 
@@ -697,32 +709,33 @@ async def test_a_reconcile_that_raised_ahead_of_the_row_leaves_it_unparked(layer
     assert await _stamp(layer, row_id) is None
 
 
-# --- The walk budget ------------------------------------------------------------------
+# --- The switch walk budget -----------------------------------------------------------
 
 
-def test_the_layer_walk_budget_at_the_defaults():
+def test_the_switch_walk_budget_at_the_defaults():
     """At the defaults (a 30 s driver timeout, no pip install) one action's worst case
     is 90.6 s plus the one-second allowance, and one switch's preparation is two
     20 s reads, the 120 s download deadline, and one action: 251.6 s. One switch with
-    one row (three actions) is then 526.4 s, nine minutes; a teardown hold of one row's
-    budget (five minutes) would lapse inside that walk."""
+    one row (three actions) and two preparations is then 778.0 s, 13 minutes; a
+    teardown hold of one row's budget (five minutes) would lapse inside that walk. The
+    worked figures of section 13: a switch of 50 rows (52 actions) is 5,266.4 s, 88
+    minutes, and an L3 pin of 1,000 routes (1,002 actions) 92,286.4 s, 1,539 minutes,
+    where a hold of the whole layer (before #1823's renewal) left ten such switches
+    held about 14 hours and ten such pins about 10.7 days."""
     from app.services.wiring_claim import switch_preparation_ms
 
     assert switch_preparation_ms() == 251_600
-    assert layer_walk_budget(3, 1) == timedelta(minutes=9)
     assert claim_budget() == timedelta(minutes=5)
-    # Two switches of one route each on L3: six actions (549.6 s) and two
-    # preparations (503.2 s), 1,052.8 s, eighteen minutes.
-    assert layer_walk_budget(6, 2) == timedelta(minutes=18)
+    assert switch_walk_budget(3) == timedelta(minutes=13)
+    assert switch_walk_budget(52) == timedelta(minutes=88)
+    assert switch_walk_budget(1002) == timedelta(minutes=1539)
 
 
-@pytest.mark.parametrize(
-    ("actions", "switches"), [(3, 1), (4, 1), (5, 2), (12, 3), (102, 1), (1002, 4)]
-)
-def test_the_layer_walk_budget_covers_the_walk_and_never_less_than_a_row(actions, switches):
-    """The walk budget is strictly after the summed worst case of the walk (every
-    action at its worst case with the allowance, every switch's preparation), by at
-    most one minute, and never shorter than one row's budget."""
+@pytest.mark.parametrize("actions", [0, 1, 3, 4, 5, 12, 52, 102, 1002])
+def test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row(actions):
+    """The budget is strictly after the summed worst case of one switch's walk (every
+    action at its worst case with the allowance, and two switch preparations), by at
+    most one minute, never shorter than one row's budget, and grows with the actions."""
     from app.services.wiring_claim import (
         L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS,
         _worst_case_ms,
@@ -731,14 +744,13 @@ def test_the_layer_walk_budget_covers_the_walk_and_never_less_than_a_row(actions
 
     walk_ms = (
         _worst_case_ms(actions, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS)
-        + switches * switch_preparation_ms()
+        + 2 * switch_preparation_ms()
     )
-    budget = layer_walk_budget(actions, switches)
+    budget = switch_walk_budget(actions)
     assert budget > timedelta(milliseconds=walk_ms)
     assert budget <= timedelta(milliseconds=walk_ms) + timedelta(minutes=1)
     assert budget >= claim_budget()
-    assert layer_walk_budget(actions + 1, switches) >= budget
-    assert layer_walk_budget(actions, switches + 1) > budget
+    assert switch_walk_budget(actions + 1) >= budget
 
 
 async def test_a_declined_l2_park_does_not_bring_its_allocation_into_the_pass_check():
@@ -832,3 +844,441 @@ async def test_the_reconciles_l3_park_removes_the_routes_the_parked_pin_records(
         await _run_pass("reconcile", on_call)
     assert removed == [AHEAD_ROUTE["destination"], ROW_ROUTE["destination"], extra["destination"]]
     assert (await _row("l3", row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+# --- A stale row a retry built after the reconcile read it ------------------------------
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_a_stale_row_built_since_the_reconciles_read_is_removed_once(layer):
+    """Right after the reconcile reads the FAILED rows, a retry that read the intent
+    before the save finishes the stale row's build: the row is ACTIVE with no claim.
+    The reconcile reaches the row's step: its park answers the ACTIVE row as it is
+    (nothing parked, nothing held), and the apply removes it through its ordinary
+    release gate, as before #1823. Exactly one removal call for the row, and the row
+    ends RELEASED with no stamp. A park answer declined for an ACTIVE row would leave
+    the wire, membership, or route on the switch after its intent is gone."""
+    import importlib
+
+    row_id = await _seed_case("reconcile", layer)
+    module_name, reader_name = READER[layer]
+    module = importlib.import_module(module_name)
+    real_read = getattr(module, reader_name)
+    built: list = []
+
+    async def _read_then_a_retry_builds_the_row(db, reservation_id):
+        rows = await real_read(db, reservation_id)
+        if not built and any(r.id == row_id for r in rows):
+            async with TestSessionLocal() as s:
+                row = await s.get(MODEL[layer], row_id)
+                row.status, row.intended, row.attempts = "ACTIVE", "ACTIVE", 0
+                row.last_error, row.claimed_until = None, None
+                await s.commit()
+            built.append(await _row(layer, row_id))
+        return rows
+
+    calls: list[str] = []
+
+    async def on_call(action, method_kwargs):
+        if _is_row_call(layer, action, method_kwargs):
+            calls.append(action)
+
+    with patch.object(module, reader_name, new=_read_then_a_retry_builds_the_row):
+        await _run_pass("reconcile", on_call)
+    assert built == [("ACTIVE", "ACTIVE", 0, None)]
+    assert calls == [RELEASE_ACTION[layer]]
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+    assert await _stamp(layer, row_id) is None
+
+
+# --- The reconcile's park on a switch it cannot drive -----------------------------------
+
+
+async def _reconcile_lone_stale_row(layer: str, *, load_error=None, login_error=None):
+    """The reconcile of RES with only the stale row seeded; `load_driver` raises
+    `load_error`, or every login answers a driver failure with `login_error`. Answers
+    (the stale row's id, the driver actions called)."""
+    row_id = await _seed(layer, ahead=False)
+    calls: list[str] = []
+
+    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+        calls.append(action)
+        if action == "login" and login_error is not None:
+            return False, 3, login_error, None
+        return True, 1, None, SUCCESS
+
+    with ExitStack() as stack:
+        _base_patches(stack)
+        if load_error is not None:
+            stack.enter_context(
+                patch(
+                    "app.services.driver_loader.load_driver",
+                    new=AsyncMock(side_effect=load_error),
+                )
+            )
+        stack.enter_context(
+            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
+        )
+        await handle_wiring_changed(
+            {"reservation_id": str(RES), "fork_version": 1},
+            _db_session_factory(),
+            reader=_reader(),
+        )
+    return row_id, calls
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels(
+    layer,
+):
+    """The stale row's switch cannot be driven (its driver load raises a transient
+    error). The reconcile still parks the row at its step, before the failure write,
+    so the row ends FAILED intended RELEASED with the load's reason and only the load's
+    one attempt (the park reset the build's three), no hold (the failure write clears
+    it), and due for the next tick. Without the park the row would stay a FAILED build
+    (L1, L2: no release gate admits it) or carry the build's attempts on (L3)."""
+    from app.services.driver_loader import driver_load_failure_text
+
+    error = RuntimeError("package store unreachable")
+    row_id, calls = await _reconcile_lone_stale_row(layer, load_error=error)
+    assert RELEASE_ACTION[layer] not in calls
+    assert await _row(layer, row_id) == ("FAILED", "RELEASED", 1, driver_load_failure_text(error))
+    assert await _stamp(layer, row_id) is None
+    assert row_id in await _due_ids(layer)
+
+
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+async def test_a_stale_row_on_a_switch_whose_login_fails_goes_to_the_retry_channels(layer):
+    """The stale row's switch refuses the login (three attempts). The reconcile parks
+    the row at its step before the failure write, so the row ends FAILED intended
+    RELEASED with the login's reason and its three attempts, no hold, and due for the
+    next tick; no removal is driven. (On L3 the park precedes the login whatever its
+    outcome, so the load case above covers its only branch before the drive.)"""
+    row_id, calls = await _reconcile_lone_stale_row(layer, login_error="login refused")
+    assert RELEASE_ACTION[layer] not in calls
+    assert await _row(layer, row_id) == (
+        "FAILED",
+        "RELEASED",
+        3,
+        "driver login failed: login refused",
+    )
+    assert await _stamp(layer, row_id) is None
+    assert row_id in await _due_ids(layer)
+
+
+# --- The teardown's hold, one switch at a time ------------------------------------------
+
+
+async def _seed_row(layer: str, switch, *, key: int = 0, routes: int = 1, **values):
+    """A FAILED intended-ACTIVE row of RES (attempts 3, a retryable reason) on `switch`,
+    with `values` overriding any column; `key` varies the pair, port, or route."""
+    common = {
+        "reservation_id": RES,
+        "status": "FAILED",
+        "intended": "ACTIVE",
+        "attempts": 3,
+        "last_error": "driver timeout",
+    }
+    common.update(values)
+    if layer == "l1":
+        row = L1ConnectionAssignment(
+            switch_device_id=switch, port_a=f"1/{key}/1", port_b=f"1/{key}/2", **common
+        )
+    elif layer == "l2":
+        async with TestSessionLocal() as s:
+            alloc = (
+                await s.execute(
+                    select(VlanAssignment.id).where(VlanAssignment.reservation_id == RES)
+                )
+            ).scalar()
+        row = L2PortAssignment(
+            switch_device_id=switch,
+            port=f"1/{key}/9",
+            vlan_assignment_id=alloc or await _allocation(),
+            **common,
+        )
+    else:
+        row = RouteAssignment(
+            device_id=switch,
+            routes=[
+                {"destination": f"10.{key}.{n}.0/24", "next_hop": f"10.{key}.{n}.1"}
+                for n in range(routes)
+            ],
+            **common,
+        )
+    async with TestSessionLocal() as s:
+        s.add(row)
+        await s.commit()
+        return row.id
+
+
+async def _seed_walk(layer: str) -> dict[str, uuid.UUID]:
+    """One FAILED build row on each of the layer's three walk switches, on a frozen
+    reservation. Answers {switch id: row id}."""
+    rows = {str(switch): await _seed_row(layer, switch) for switch in WALK[layer]}
+    await _freeze()
+    return rows
+
+
+def _switch_of(context) -> str:
+    return str(context.get("HERD_device_id"))
+
+
+async def _run_teardown(on_call) -> None:
+    """The terminal teardown of RES, with `_run_driver_with_retry` answered by
+    `on_call(action, method_kwargs, switch id)` before the call succeeds."""
+
+    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+        await on_call(action, method_kwargs, _switch_of(context))
+        return True, 1, None, SUCCESS
+
+    with ExitStack() as stack:
+        _base_patches(stack)
+        stack.enter_context(
+            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
+        )
+        await _teardown_from_ledgers(str(RES), _reader(), _db_session_factory())
+
+
+async def _stamps(layer: str, row_ids) -> dict:
+    return {row_id: await _stamp(layer, row_id) for row_id in row_ids}
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(layer):
+    """The park's hold, read when the apply makes its first renewal (before any driver
+    call of the layer), is one switch's walk of the layer's largest switch, counted
+    from every row the layer may remove there: on L1 an ACTIVE pair and a parked build
+    on one switch and a lone build on another (four actions); on L2 an ACTIVE
+    membership, a parked build, and three rows that owe a lost join's removal on one
+    switch (seven actions: the owed rows count) and a lone build on another; on L3 a
+    pin of one route and a pin of four (six actions). Not the sum of the layer, not the
+    smaller switch. The renewal at each switch's start then sizes its own walk."""
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+
+    big, small = WALK[layer][0], WALK[layer][1]
+    if layer == "l1":
+        parked = [await _seed_row(layer, big, key=1), await _seed_row(layer, small, key=2)]
+        await _seed_row(layer, big, key=3, status="ACTIVE", attempts=0, last_error=None)
+        actions = 4
+    elif layer == "l2":
+        parked = [await _seed_row(layer, big, key=1), await _seed_row(layer, small, key=2)]
+        await _seed_row(layer, big, key=3, status="ACTIVE", attempts=0, last_error=None)
+        for key in (4, 5, 6):
+            await _seed_row(
+                layer,
+                big,
+                key=key,
+                intended="RELEASED",
+                attempts=0,
+                last_error=JOIN_UNDO_PENDING_REMOVAL,
+            )
+        actions = 7
+    else:
+        parked = [await _seed_row(layer, small, key=1), await _seed_row(layer, big, routes=4)]
+        actions = 6
+    await _freeze()
+    real_renew = ParkHolds.renew
+    observed: dict = {}
+
+    async def _renew(self, get_db_session, model, switch_ids, budget):
+        if model is MODEL[layer] and "stamps" not in observed:
+            observed["now"] = datetime.now(timezone.utc)
+            observed["stamps"] = await _stamps(layer, parked)
+        return await real_renew(self, get_db_session, model, switch_ids, budget)
+
+    async def on_call(action, method_kwargs, switch):
+        return None
+
+    started = datetime.now(timezone.utc)
+    with patch.object(ParkHolds, "renew", new=_renew):
+        await _run_teardown(on_call)
+    walk = switch_walk_budget(actions)
+    assert walk > switch_walk_budget(actions - 1)
+    for stamp in observed["stamps"].values():
+        assert started + walk <= stamp <= observed["now"] + walk
+    for row_id in parked:
+        assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_switch_walk(
+    layer,
+):
+    """Three switches, one parked row on each. The process dies inside the removal on
+    the second switch (simulated: the call raises and the end-of-pass clear does
+    nothing, as for a dead process). The first switch's row is RELEASED. The two rows
+    it had not finished (the dying switch's own and the third switch's) are parked and
+    held by the one renewal made at the dying switch's start: the same stamp on both, at
+    most one switch's walk (three actions, 13 minutes) after the death, not a walk of
+    the layer. The due select leaves them out until that stamp and answers both from
+    it on."""
+    rows = await _seed_walk(layer)
+    removed: list[str] = []
+    observed: dict = {}
+
+    async def on_call(action, method_kwargs, switch):
+        if action != RELEASE_ACTION[layer]:
+            return
+        removed.append(switch)
+        if len(removed) == 2:
+            observed["death"] = datetime.now(timezone.utc)
+            raise RuntimeError("process died")
+
+    with patch.object(ParkHolds, "clear", new=AsyncMock(return_value=0)):
+        with pytest.raises(RuntimeError):
+            await _run_teardown(on_call)
+    first, dying = removed
+    (third,) = set(rows) - {first, dying}
+    assert (await _row(layer, rows[first]))[:2] == ("RELEASED", "RELEASED")
+    ahead = [rows[dying], rows[third]]
+    stamps = await _stamps(layer, ahead)
+    assert len(set(stamps.values())) == 1, "one renewal at the dying switch's start"
+    (stamp,) = set(stamps.values())
+    assert observed["death"] < stamp <= observed["death"] + switch_walk_budget(3)
+    for row_id in ahead:
+        assert await _row(layer, row_id) == ("FAILED", "RELEASED", 0, TEARDOWN_REASON[layer])
+    assert not set(ahead) & await _due_ids(layer, now=stamp - timedelta(microseconds=1))
+    assert set(ahead) <= await _due_ids(layer, now=stamp)
+
+
+class _Clock(datetime):
+    """`wiring_claim`'s clock, moved forward by `offset`: the teardown's renewals and
+    parks and every claim read it, so a switch can take minutes of this clock."""
+
+    offset = timedelta(0)
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + cls.offset
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_last_row(layer):
+    """Three switches, one parked row on each. Each of the first two switches takes ten
+    minutes of the claims' clock inside its removal, longer than one row's budget (five
+    minutes) and under one switch's walk (13), so the pass reaches the third switch
+    twenty minutes after its parks, past the park's own hold. The third switch's row is
+    still held when its removal starts: renewed at that switch's start (after the second
+    switch's removal ended), the due select at that instant leaves it out and a claim
+    of it is lost. The row is then removed once and released."""
+    rows = await _seed_walk(layer)
+    removed: list[str] = []
+    observed: dict = {}
+
+    async def on_call(action, method_kwargs, switch):
+        if action != RELEASE_ACTION[layer]:
+            return
+        removed.append(switch)
+        if len(removed) < 3:
+            _Clock.offset += timedelta(minutes=10)
+            observed["ahead_done"] = _Clock.now(timezone.utc)
+            return
+        now = _Clock.now(timezone.utc)
+        row_id = rows[switch]
+        observed["offset"] = _Clock.offset
+        observed["now"] = now
+        observed["stamp"] = await _stamp(layer, row_id)
+        observed["due"] = await _due_ids(layer, now=now)
+        observed["claim"] = await _claim(layer, row_id)
+
+    _Clock.offset = timedelta(0)
+    with patch("app.services.wiring_claim.datetime", _Clock):
+        await _run_teardown(on_call)
+    walk = switch_walk_budget(3)
+    last = rows[removed[2]]
+    assert len(set(removed)) == 3
+    assert observed["offset"] == timedelta(minutes=20), "the switches ahead took 20 minutes"
+    assert observed["ahead_done"] + walk <= observed["stamp"] <= observed["now"] + walk
+    assert last not in observed["due"]
+    assert observed["claim"] == (False, True)
+    for row_id in rows.values():
+        assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_a_teardowns_renewal_leaves_a_stamp_another_pass_wrote(layer):
+    """Three switches, one parked row on each. Inside the first switch's removal,
+    another pass takes one of the rows ahead (its stamp replaced by that pass's live
+    claim, as when this pass's hold lapsed and a retry claimed the row). The teardown's
+    renewal compares the stamp it wrote, so it leaves that stamp as it is and finds the
+    row no longer its own: the row gets no removal call and no write from this pass
+    (its park values and the other pass's stamp stay, the end-of-pass clear leaves it
+    too), while the other row ahead is removed as usual."""
+    rows = await _seed_walk(layer)
+    removed: list[str] = []
+    observed: dict = {}
+    other = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async def on_call(action, method_kwargs, switch):
+        if action != RELEASE_ACTION[layer]:
+            return
+        removed.append(switch)
+        if len(removed) == 1:
+            taken = next(s for s in rows if s != switch)
+            observed["taken"] = taken
+            async with TestSessionLocal() as s:
+                (await s.get(MODEL[layer], rows[taken])).claimed_until = other
+                await s.commit()
+
+    await _run_teardown(on_call)
+    taken = observed["taken"]
+    assert taken not in removed
+    assert len(removed) == 2
+    assert await _row(layer, rows[taken]) == ("FAILED", "RELEASED", 0, TEARDOWN_REASON[layer])
+    assert await _stamp(layer, rows[taken]) == other
+    for switch, row_id in rows.items():
+        if switch != taken:
+            assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+async def test_a_renewal_compares_the_stamp_this_pass_wrote():
+    """`ParkHolds.renew` on its own: of three rows this pass holds, the one on a switch
+    not named is left as it is; the one whose stamp is still this pass's gets the new
+    stamp, in the database and in the ledger (so the end-of-pass clear matches it); the
+    one whose stamp another pass replaced keeps that stamp, leaves the ledger, and its
+    key is lost. The clear then frees only the renewed row."""
+    first, second, elsewhere = WALK["l1"]
+    ids = [
+        await _seed_row("l1", first, key=1),
+        await _seed_row("l1", second, key=2),
+        await _seed_row("l1", elsewhere, key=3),
+    ]
+    mine = datetime.now(timezone.utc) + timedelta(minutes=5)
+    other = datetime.now(timezone.utc) + timedelta(hours=1)
+    holds = ParkHolds()
+    keys = {}
+    async with TestSessionLocal() as s:
+        for row_id in ids:
+            row = await s.get(L1ConnectionAssignment, row_id)
+            row.claimed_until = mine
+            keys[row_id] = (str(row.switch_device_id), row.port_a, row.port_b)
+            holds.record(L1ConnectionAssignment, row_id, mine, keys[row_id])
+        await s.commit()
+    async with TestSessionLocal() as s:
+        (await s.get(L1ConnectionAssignment, ids[1])).claimed_until = other
+        await s.commit()
+
+    before = datetime.now(timezone.utc)
+    await holds.renew(
+        _db_session_factory(),
+        L1ConnectionAssignment,
+        [str(first), str(second)],
+        timedelta(minutes=13),
+    )
+    renewed = await _stamp("l1", ids[0])
+    assert (
+        before + timedelta(minutes=13)
+        <= renewed
+        <= datetime.now(timezone.utc) + timedelta(minutes=13)
+    )
+    assert await _stamp("l1", ids[1]) == other
+    assert await _stamp("l1", ids[2]) == mine
+    assert holds.is_lost(L1ConnectionAssignment, keys[ids[1]])
+    assert not holds.is_lost(L1ConnectionAssignment, keys[ids[0]])
+    assert sorted((row_id, _utc(stamp)) for _m, row_id, stamp in holds.held) == sorted(
+        [(ids[0], renewed), (ids[2], mine)]
+    )
+    assert await holds.clear(_db_session_factory()) == 2
+    assert await _stamp("l1", ids[0]) is None
+    assert await _stamp("l1", ids[1]) == other

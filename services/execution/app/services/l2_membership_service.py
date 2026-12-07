@@ -1134,10 +1134,15 @@ async def park_stale_l2_build(
     (JOIN_UNDO_PENDING_REMOVAL), so with `hold` such a row is held the same way, with
     its direction, attempts, and reason kept; under another pass's live claim it is
     left as it is and None is answered (issue #1823), since that pass is driving the
-    same removal. Each stamp is recorded in `hold` after the commit. The pass's release
-    or failure write clears the stamp, and so does `ParkHolds.clear` when the pass ends
-    before either. Every other caller hands the row to the release channels and drops
-    the claim (issue #817).
+    same removal. A row no longer FAILED is answered as it is after a commit that
+    releases its lock (every caller): the reconcile removes an ACTIVE one (a retry
+    built it since the pass read it) through its ordinary remove gate, unheld, as
+    before #1823, since no retry channel selects or claims an ACTIVE row. Each stamp is
+    recorded in `hold` after the commit, with the row's key (switch id, port, and
+    allocation id), which the teardown's renewals use (`ParkHolds.renew`). The pass's
+    release or failure write clears the stamp, and so does `ParkHolds.clear` when the
+    pass ends before either. Every other caller hands the row to the release channels
+    and drops the claim (issue #817).
     """
     # Issue #1413: read under the row lock (nothing on SQLite), and park only a row that
     # is still a pending build: one another writer moved into the release direction
@@ -1147,9 +1152,14 @@ async def park_stale_l2_build(
     )
     row = result.scalar_one_or_none()
     if row is None or row.status != "FAILED":
+        # Release the row lock now (a commit keeps the returned row loaded; a rollback
+        # would expire it): the caller may drive an ACTIVE row's removal next, for
+        # minutes, in this session.
+        await db.commit()
         return row
     budget = hold_budget if hold_budget is not None else claim_budget()
     stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
+    key = (str(row.switch_device_id), row.port, str(row.vlan_assignment_id))
     if row.intended != "ACTIVE":
         if hold is not None and stamp is None:
             await db.rollback()
@@ -1157,7 +1167,7 @@ async def park_stale_l2_build(
         if stamp is not None:
             row.claimed_until = stamp
             await db.commit()
-            hold.record(L2PortAssignment, row.id, stamp)
+            hold.record(L2PortAssignment, row.id, stamp, key)
         return row
     row.intended = "RELEASED"
     row.attempts = 0
@@ -1165,7 +1175,7 @@ async def park_stale_l2_build(
     row.claimed_until = stamp
     await db.commit()
     if hold is not None and stamp is not None:
-        hold.record(L2PortAssignment, row.id, stamp)
+        hold.record(L2PortAssignment, row.id, stamp, key)
     logger.warning(
         "Build intent gone for L2 membership %s (switch %s port %s, reservation %s); "
         "parked FAILED intended RELEASED for the release-direction channels",
