@@ -4,7 +4,12 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
+from herd_common.driver_context import (
+    case_colliding_field_keys,
+    case_colliding_field_keys_detail,
+    reserved_field_keys,
+    reserved_field_keys_detail,
+)
 from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
 from app.schemas.column_bounds import NON_FINITE_NUMBER_MESSAGE, ColumnText, column_string
@@ -197,6 +202,17 @@ class TemplateCreate(BaseModel):
         refused = reserved_field_keys(keys, self.template_type)
         if refused:
             raise ValueError(reserved_field_keys_detail(refused))
+        return self
+
+    @model_validator(mode="after")
+    def refuse_case_colliding_field_keys(self):
+        # Two field keys that differ only in case, in one section or in two, would be
+        # one variable in the driver child's environment (INV-TPL-32). Runs after the
+        # key format and reserved-key refusals, so a body has one refusal. An update
+        # refuses only a group holding a key it adds (template_service.update_template).
+        groups = case_colliding_field_keys(section_field_keys(self.sections), self.template_type)
+        if groups:
+            raise ValueError(case_colliding_field_keys_detail(groups))
         return self
 
 

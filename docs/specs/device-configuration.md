@@ -991,15 +991,30 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `driver_raised_text`) \
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_run_driver_action_raised_exception_logs_full_text_with_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
 - **CFG-EXEC-12.** A failure to store the command transcript is logged and does not
-  change the run's outcome. The transcript rows are flushed in a savepoint, so a row
-  the database refuses (a value its column cannot take) takes back the transcript
-  alone and the session still records the run's outcome, never leaving the run
-  `RUNNING`; before issue #1764 the failed flush left the session unusable and the run
-  ended `FAILED` with `execution failed: PendingRollbackError`. The warning names the
-  error's class only (`error_class`), never its text, which can quote a value of the
-  row. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `insert_command_log`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`); `services/execution/tests/test_driver_text_nul.py` (`test_a_transcript_the_database_refuses_leaves_the_run_its_own_outcome`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_transcript_row_postgres_refuses_leaves_the_run_success_not_running`)
+  change the run's outcome, and a transcript row the database refuses costs only that
+  row. The rows are flushed together in a savepoint; when the database refuses that
+  flush, the savepoint alone is rolled back and each row is flushed again in a savepoint
+  of its own, so every row that can be stored is kept, a refused row's `seq` is left as
+  a gap, and the session still records the run's outcome, never leaving the run
+  `RUNNING`. The retry is logged at INFO (`Command-log batch the database refused is
+  retried row by row`, with `row_count` and the batch error's class, `error_class`);
+  when at least one row is then refused, and only then, a WARNING
+  (`Command-log rows the database refused were not stored`) gives the counts
+  (`row_count`, `refused_count`) and the refused rows' error class names
+  (`error_classes`), never a value; a
+  failure that still escapes the insert is logged by the run with the error's class
+  only (`error_class`), never its text, which can quote a value of the row. A row
+  that is not an object, or whose `command` is missing or falsy, is skipped with a
+  warning naming the row's type, never its content; a transcript line that is not one
+  JSON document (a decode error, an integer past the digit limit, nesting past the
+  recursion limit) is skipped with a warning naming its line number and the error's
+  class; a byte that is not UTF-8 is read as a surrogate code point, which CFG-EXEC-15
+  escapes. Before issue #1764 a failed flush left the session unusable and the run
+  ended `FAILED` with `execution failed: PendingRollbackError`; before issue #1804 one
+  refused row took the whole transcript back, and a transcript file that was not UTF-8
+  or held a line nested past the recursion limit failed the run. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `insert_command_log`); `services/execution/app/services/driver_sandbox.py` (`_read_transcript`) \
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_command_log_failure_swallowed`); `services/execution/tests/test_driver_values_storable.py` (`test_a_row_the_database_refuses_costs_only_itself`, `test_a_refused_batch_whose_rows_all_store_logs_the_retry_and_no_refusal`, `test_a_row_with_no_command_or_that_is_not_an_object_is_skipped`, `test_a_transcript_file_that_is_not_utf8_or_not_json_costs_only_its_own_lines`, `test_a_transcript_of_every_value_class_keeps_every_row_it_can`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_row_postgres_refuses_costs_only_itself`, `test_a_transcript_of_every_value_class_keeps_every_row_on_postgres`)
 - **CFG-EXEC-13.** The start-of-run log line carries the context's key names and the
   keyword arguments' key names, never their values. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`) \
@@ -1020,6 +1035,41 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   version's `config` (INV-COL-6) and a commit device's `config` (AI-TEXT-1). \
   Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/routers/executions.py` (`list_runs`, `get_driver_config_schema_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul_deep`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
   Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_execute_with_a_nul_is_a_422_before_any_run`, `test_a_filter_holding_a_nul_is_a_422_naming_it`, `test_method_kwargs_holding_a_nul_anywhere_is_a_422_before_any_run`)
+- **CFG-EXEC-15.** Every value a driver produces that a column stores is made storable
+  there by one conversion, `driver_sandbox.storable_driver_value(value, column)`,
+  whatever its type (issue #1804): in a text column a string is kept, any other value
+  is stored as its JSON text (`json.dumps` with its ASCII escapes, as the run's
+  `output` is stored), each NUL character becomes the six characters `\u0000`
+  (`NUL_MARKER`, its JSON escape) and each surrogate code point its six-character JSON
+  escape (`\ud800`), and a value longer than a `varchar` column's width n is then cut
+  after the last whole piece that fits in n, a piece being one character or one escape
+  (the helper's own or one `json.dumps` wrote), so the cut never splits an escape and
+  the value may be shorter than n: in `exit_status` (`varchar(20)`) `"x" * 14` and a NUL
+  is stored whole, 20 characters, and `"x" * 15` and a NUL, or `"x" * 19` and a NUL or
+  a surrogate, is stored as its x characters alone. The escape comes before the cut,
+  since an escape after it would make a value at the width longer than the column; in an
+  `integer` column an int within PostgreSQL's `integer` range is kept, a finite float is
+  rounded and kept when the result is in that range, and every other value (a bool,
+  text, an object, a number past the range) is stored as null. The values are the
+  `error` a driver returned with a falsy `success`, which a run, a recipe step's run,
+  and a wiring row's `last_error` store (a missing or falsy one, None, an empty string,
+  0, false, or an empty list or object, is `driver reported failure`), and each field of
+  a transcript row: `command`, `response`, `exit_status` (a missing or falsy one is
+  `ok`), and `duration_ms`. A driver builds that text itself (a
+  command from its arguments, a device's own answer), so no request refusal can stop
+  it, and PostgreSQL refuses a NUL in a text value (SQLSTATE 22021) while asyncpg
+  refuses a lone surrogate, an object, a list, and a number for a text column and a
+  number past the range for an `integer` one; before issue #1764 such a run ended
+  `FAILED` with `execution failed: <ClassName>` in place of its outcome and its text,
+  and before issue #1804 so did a driver error that was not a string or held a lone
+  surrogate. The run's `output` is stored as JSON, whose escapes store every value. A
+  driver-produced value the package validation report sends gets the same escapes and
+  no cut (CFG-VAL-9). An
+  `instance_ref` is an identity and is never converted: one the column cannot store
+  unchanged is no ref (DYN-RESULT-2). A dynamic instance's `error` is never written
+  with a driver value. \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`NUL_MARKER`, `INTEGER_COLUMN_MIN`, `INTEGER_COLUMN_MAX`, `storable_driver_value`); `services/execution/app/services/execution_service.py` (`driver_result_failed`, `insert_command_log`) \
+  Pinned by: `services/execution/tests/test_driver_text_nul.py` (`test_the_marker_is_the_json_escape_of_a_nul`, `test_driver_text_has_each_nul_replaced_and_nothing_else`, `test_a_transcript_row_is_read_as_parsed`, `test_the_error_a_driver_returned_comes_back_with_each_nul_replaced`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_failure_whose_driver_error_holds_a_nul_ends_failed_with_the_marker`, `test_a_response_that_is_not_text_is_stored_as_its_json_text`); `services/execution/tests/test_driver_values_storable.py` (`test_every_sink_gets_a_storable_value_of_every_class`, `test_the_sinks_are_every_text_and_integer_column_a_driver_value_reaches`, `test_the_error_a_driver_returned_is_storable_text_of_every_class`, `test_a_falsy_driver_error_is_the_fixed_text`, `test_insert_command_log_stores_a_row_of_every_value_class`, `test_a_driver_error_of_any_class_fails_the_run_with_the_drivers_text`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_a_driver_error_that_is_not_storable_text_lands_as_text_on_the_failed_row`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_postgres_refuses_a_nul_in_a_transcript_command`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_driver_error_holding_a_nul_is_stored_with_the_marker`, `test_a_driver_error_of_any_class_is_stored_as_text_on_postgres`, `test_each_sink_refuses_the_raw_value_and_takes_the_converted_one`)
 - **CFG-EXEC-16.** `POST /execute` and `POST /execute/internal` whose `action` is longer
   than 50 characters, or whose `port_a` or `port_b` is longer than 255, answer 422 with
   one item `{"type": "string_too_long", "loc": ["body", "<field>"], "msg": "String
@@ -1032,18 +1082,6 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   not bounded: an over-long value matches no run. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/models/execution_run.py` (`ACTION_MAX_LENGTH`, `PORT_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
   Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_field_at_its_column_length_passes_and_one_more_is_the_one_item`, `test_an_execute_one_past_a_column_is_a_422_before_any_run`, `test_an_execute_at_each_column_length_reaches_the_run_unchanged`); `services/execution/tests/test_request_column_bounds_live_pg.py` (`test_an_execute_one_past_a_column_is_a_422_with_no_statement`, `test_postgres_takes_a_run_at_the_column_length_and_refuses_one_more`, `test_an_over_long_status_filter_matches_no_run`)
-- **CFG-EXEC-15.** Text a driver produces is stored with each NUL character replaced by
-  the six characters `\u0000` (`NUL_MARKER`, the JSON escape of a NUL): each string of
-  a transcript row (its command, response, and exit status), and the `error` a driver
-  returned with a falsy `success`, which a run, a recipe step's run, and a wiring
-  row's `last_error` store. A driver builds that text itself (a command from its
-  arguments, a device's own answer), so no request refusal can stop it, and
-  PostgreSQL refuses a NUL in a text column (SQLSTATE 22021); before issue #1764 such
-  a run ended `FAILED` with `execution failed: <ClassName>` in place of its outcome
-  and its text. The run's `output` is stored as JSON, which escapes a NUL itself. An
-  `instance_ref` holding a NUL is not rewritten: it is an identity (DYN-RESULT-2). \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`NUL_MARKER`, `storable_driver_text`, `_read_transcript`); `services/execution/app/services/execution_service.py` (`driver_result_failed`) \
-  Pinned by: `services/execution/tests/test_driver_text_nul.py` (`test_the_marker_is_the_json_escape_of_a_nul`, `test_driver_text_has_each_nul_replaced_and_nothing_else`, `test_a_value_that_is_not_text_is_left_as_it_is`, `test_a_transcript_row_is_read_with_each_nul_replaced`, `test_the_error_a_driver_returned_comes_back_with_each_nul_replaced`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_failure_whose_driver_error_holds_a_nul_ends_failed_with_the_marker`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_postgres_refuses_a_nul_in_a_transcript_command`, `test_a_dry_run_whose_driver_builds_a_nul_ends_success_with_the_marker_stored`, `test_a_driver_error_holding_a_nul_is_stored_with_the_marker`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1154,7 +1192,8 @@ which drivers import; `GET /runs/{id}/commands`.
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_read_transcript`) \
   Pinned by: `services/execution/tests/test_command_log.py` (`test_sandbox_captures_transcript`, `test_sandbox_empty_transcript_when_driver_silent`, `test_sandbox_cleans_up_transcript_file`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_read_transcript_parses_and_skips_malformed`, `test_read_transcript_missing_path_returns_empty`, `test_read_transcript_oserror_returns_empty`)
 - **CFG-TX-3.** Stored rows skip any entry without a `command`, are numbered from 1 in
-  the order recorded, and keep `exit_status` (`ok` when empty) cut to 20 characters. \
+  the order recorded, and keep `exit_status` (`ok` when empty) within 20 characters,
+  cut after the last whole character or escape that fits (CFG-EXEC-15). \
   Enforced in: `services/execution/app/services/execution_service.py` (`insert_command_log`) \
   Pinned by: `services/execution/tests/test_command_log.py` (`test_insert_command_log_inserts_rows_in_order`, `test_insert_command_log_skips_rows_missing_command`, `test_insert_command_log_empty_rows_is_noop`); `services/execution/tests/test_execution_service_edges.py` (`test_insert_command_log_all_rows_without_command_returns_zero`, `test_manual_run_stores_the_transcript_rows_with_their_exit_status`)
 - **CFG-TX-4.** A run's rows are deleted with the run. \
@@ -1944,9 +1983,14 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-9.** A broken package answers 200 with a failing report, never an error
   status; the report is `{valid, structural, policy, schema, dry_run}`, each step of
   `dry_run.methods` carrying its action, verdict, output, error, duration, and
-  transcript. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  transcript. What a driver produced in it (each step's output, transcript rows, and
+  error, the schema, and the schema's error) carries each NUL and surrogate code point
+  (a byte that is not UTF-8 is read as one, CFG-EXEC-12) as its six-character JSON
+  escape, as a run stores it (CFG-EXEC-15), in every string and key at any depth, never
+  cut, so the report can always be sent; before issue #1804 a surrogate answered 500
+  and a NUL in an output went out raw. \
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.

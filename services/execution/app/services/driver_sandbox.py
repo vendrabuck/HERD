@@ -5,8 +5,10 @@ import copy
 import errno
 import json
 import logging
+import math
 import os
 import queue
+import re
 import selectors
 import signal
 import subprocess
@@ -16,6 +18,7 @@ import time
 from pathlib import Path
 
 from herd_common.field_masking import any_case_match, folded_key
+from sqlalchemy import Integer, String
 
 from app.config import settings
 
@@ -1005,20 +1008,139 @@ def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:
 # fail the write that records the run (issue #1764, CFG-EXEC-15).
 NUL_MARKER = "\\u0000"
 
+# A character no text column can take as it is: a NUL (PostgreSQL refuses one,
+# SQLSTATE 22021) or a surrogate code point, U+D800 to U+DFFF (issue #1804). A Python
+# string can hold a surrogate (JSON's `"\ud800"` decodes to one) but no UTF-8 text
+# can, so asyncpg cannot send it. Each becomes its six-character JSON escape, which
+# for a NUL is `NUL_MARKER`.
+_UNSTORABLE_CHARACTER = re.compile("[\x00\ud800-\udfff]")
 
-def storable_driver_text(value: object) -> object:
-    """`value` with each NUL character replaced by `NUL_MARKER` when it is a string;
-    any other value unchanged.
+# One piece of the JSON text `json.dumps` writes with its ASCII escapes: an escape
+# (`\u` and four hex digits, or a backslash and one character) or one character.
+_JSON_PIECE = re.compile(r"\\u[0-9a-fA-F]{4}|\\.|.", re.DOTALL)
 
-    The one cleaning of driver-produced text bound for a text column: a transcript
-    row's strings (`_read_transcript`) and the error a driver returned
-    (`execution_service.driver_result_failed`), which a run, a recipe step, and a
-    wiring row store. A driver writes what it likes into both (a command it builds
-    from its arguments, a device's own answer).
+# The values an `integer` column takes (PostgreSQL's int4).
+INTEGER_COLUMN_MIN = -(2**31)
+INTEGER_COLUMN_MAX = 2**31 - 1
+
+
+def storable_driver_value(value: object, column) -> object:
+    """`value`, which a driver produced, made storable in `column` whatever its type.
+
+    The ONE conversion of a driver-produced value bound for a database column (issue
+    #1804, CFG-EXEC-15). A driver writes what it likes into its transcript and the
+    error it returns, and the JSON it is read from can carry any of its types, a
+    string holding a NUL or a lone surrogate included. `column` is the model's mapped
+    column (`ExecutionCommand.duration_ms`), whose type decides:
+
+    - a text column (`Text`, `String(n)`): None stays None; a string is kept; any
+      other value becomes its JSON text (`json.dumps` with its default ASCII escapes,
+      as a run's `output` is stored). Each NUL becomes `NUL_MARKER` and each surrogate
+      code point its six-character JSON escape (`\\ud800`). A `String(n)` column's
+      value longer than n characters is then cut after the last whole piece that
+      fits in n: a piece is one character of the text or one escape, the helper's
+      own or one `json.dumps` wrote, so the cut never splits an escape and the value
+      may be shorter than n (`"x" * 19 + NUL` in a `String(20)` is `"x" * 19`);
+    - an `integer` column: an int (never a bool) within `INTEGER_COLUMN_MIN` and
+      `INTEGER_COLUMN_MAX` is kept, a finite float is rounded to the nearest int and
+      kept when that is within them, and every other value becomes None.
+
+    Any other column type raises TypeError. A caller that must store a value exactly
+    or not at all (an identity) compares the result with the value instead. A value
+    that is sent rather than stored takes `driver_value_text` or
+    `sendable_driver_value`, which give the same escapes and never cut.
     """
-    if isinstance(value, str) and "\x00" in value:
-        return value.replace("\x00", NUL_MARKER)
-    return value
+    column_type = column.type
+    if type(column_type) is Integer:
+        return _storable_integer(value)
+    if isinstance(column_type, String):
+        return _storable_text(value, column_type.length)
+    raise TypeError(f"no driver value conversion for a {type(column_type).__name__} column")
+
+
+def driver_value_text(value: object) -> str | None:
+    """`value`, which a driver produced, as the text a `Text` column stores for it
+    (`storable_driver_value`): None stays None, a string is kept, any other value is
+    its JSON text, and each NUL and surrogate code point is its JSON escape. Never
+    cut: the text-only entry for a value sent in a response rather than stored (the
+    package validation report's errors, CFG-VAL-9)."""
+    return _storable_text(value, None)
+
+
+def sendable_driver_value(value: object) -> object:
+    """`value`, which a driver produced, with every string in it, a dict's keys
+    included, at any depth, given the escapes `driver_value_text` gives (each NUL and
+    surrogate code point as its JSON escape) and everything else kept as it is, so
+    the structure is unchanged and a response can always encode it as UTF-8 (the
+    package validation report's outputs, transcripts, and schema, CFG-VAL-9).
+
+    Iterative, so a value as deep as the JSON decoder allows never meets the
+    recursion limit here."""
+    if not isinstance(value, (dict, list)):
+        return _sendable_leaf(value)
+    root: dict | list = {} if isinstance(value, dict) else []
+    pending: list[tuple[dict | list, dict | list]] = [(value, root)]
+    while pending:
+        source, target = pending.pop()
+        items = source.items() if isinstance(source, dict) else enumerate(source)
+        for key, item in items:
+            if isinstance(item, (dict, list)):
+                converted: object = {} if isinstance(item, dict) else []
+                pending.append((item, converted))
+            else:
+                converted = _sendable_leaf(item)
+            if isinstance(target, dict):
+                target[_sendable_leaf(key)] = converted
+            else:
+                target.append(converted)
+    return root
+
+
+def _sendable_leaf(value: object) -> object:
+    return _escaped(value) if isinstance(value, str) else value
+
+
+def _json_escape(match: re.Match) -> str:
+    return f"\\u{ord(match.group()):04x}"
+
+
+def _escaped(text: str) -> str:
+    return _UNSTORABLE_CHARACTER.sub(_json_escape, text)
+
+
+def _storable_text(value: object, length: int | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = _escaped(value)
+        if length is None or len(text) <= length:
+            return text
+        pieces = map(_escaped, value)
+    else:
+        text = json.dumps(value, default=str)
+        if length is None or len(text) <= length:
+            return text
+        pieces = (match.group() for match in _JSON_PIECE.finditer(text))
+    kept: list[str] = []
+    used = 0
+    for piece in pieces:
+        used += len(piece)
+        if used > length:
+            break
+        kept.append(piece)
+    return "".join(kept)
+
+
+def _storable_integer(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = round(value)
+    if isinstance(value, int) and INTEGER_COLUMN_MIN <= value <= INTEGER_COLUMN_MAX:
+        return value
+    return None
 
 
 def driver_raised_text(exception_class: str) -> str:
@@ -1097,27 +1219,33 @@ def _parse_failure_answer(stdout: str | None) -> dict | None:
 def _read_transcript(path: str | None) -> list[dict]:
     """Parse the transcript JSONL file the subprocess wrote to.
 
-    Each line is one command-response row from `driver_transcript.record_command`.
-    Malformed lines are skipped with a warning; the transcript is observational
-    and must not fail a run. Each string value of a row has its NUL characters
-    replaced (`storable_driver_text`), since the rows go to text columns.
+    Each line is one command-response row from `driver_transcript.record_command`;
+    a driver may also write the file itself. The transcript is observational and
+    must not fail a run (issue #1804): a byte that is not UTF-8 is read as a
+    surrogate code point (`surrogateescape`), and a line that is not one JSON
+    document (a decode error, an integer past the digit limit, nesting past the
+    recursion limit) is skipped with a warning naming its line number and the
+    error's class, never its text. A row is returned as parsed: `insert_command_log`
+    makes each value storable in its column (`storable_driver_value`).
     """
     if not path or not os.path.exists(path):
         return []
     rows: list[dict] = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            for number, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     row = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning("Skipping malformed transcript line: %r", line[:200])
+                except (ValueError, RecursionError) as exc:
+                    logger.warning(
+                        "Skipping transcript line %d that is not JSON (%s)",
+                        number,
+                        type(exc).__name__,
+                    )
                     continue
-                if isinstance(row, dict):
-                    row = {key: storable_driver_text(value) for key, value in row.items()}
                 rows.append(row)
     except OSError as exc:
         logger.warning("Failed to read transcript file %s: %s", path, exc)

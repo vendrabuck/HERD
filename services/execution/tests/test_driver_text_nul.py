@@ -4,11 +4,11 @@ and CFG-EXEC-15).
 A driver writes what it likes into its transcript (a command it builds, a device's own
 answer) and into the error it returns. PostgreSQL refuses a NUL character in a text
 value (SQLSTATE 22021), so each NUL in that text is replaced by
-`driver_sandbox.NUL_MARKER` (`storable_driver_text`) before a column stores it: in
-`_read_transcript` for transcript rows, and in `driver_result_failed` for the error a
-run row and a wiring row store. A transcript row the database refuses anyway (here a
-response that is not text) is flushed in a savepoint (`insert_command_log`), so the
-run's own outcome is still recorded.
+`driver_sandbox.NUL_MARKER` (`storable_driver_value`) before a column stores it: in
+`insert_command_log` for transcript rows, and in `driver_result_failed` for the error a
+run row and a wiring row store. A transcript value that is not text (here a response
+that is an object) is stored as its JSON text. Every other value class, and a row the
+database refuses anyway, is `test_driver_values_storable.py` (issue #1804).
 
 These tests run the real sandbox and a real driver through `POST /execute` on SQLite,
 which stores a NUL, so they pin the replacement and the savepoint, not the database's
@@ -29,7 +29,7 @@ from app.models.execution_run import ExecutionRun
 from app.routers import executions as ex_router
 from app.routers.executions import _require_internal_token, get_current_user_payload
 from app.services import execution_service as ex_service
-from app.services.driver_sandbox import NUL_MARKER, _read_transcript, storable_driver_text
+from app.services.driver_sandbox import NUL_MARKER, _read_transcript, storable_driver_value
 from app.services.execution_service import driver_result_failed
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -86,15 +86,12 @@ def test_the_marker_is_the_json_escape_of_a_nul():
     ],
 )
 def test_driver_text_has_each_nul_replaced_and_nothing_else(text, stored):
-    assert storable_driver_text(text) == stored
+    assert storable_driver_value(text, ExecutionCommand.command) == stored
 
 
-@pytest.mark.parametrize("value", [None, 0, 5, True, {"k": "\x00"}, ["\x00"]])
-def test_a_value_that_is_not_text_is_left_as_it_is(value):
-    assert storable_driver_text(value) == value
-
-
-def test_a_transcript_row_is_read_with_each_nul_replaced(tmp_path):
+def test_a_transcript_row_is_read_as_parsed(tmp_path):
+    """The rows come back as the driver wrote them; `insert_command_log` makes each
+    value storable in its column."""
     path = tmp_path / "tx.jsonl"
     rows = [
         {
@@ -106,15 +103,7 @@ def test_a_transcript_row_is_read_with_each_nul_replaced(tmp_path):
         {"command": "show", "response": None, "duration_ms": None, "exit_status": "ok"},
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    assert _read_transcript(str(path)) == [
-        {
-            "command": "hostname a\\u0000b",
-            "response": "ok\\u0000",
-            "duration_ms": 3,
-            "exit_status": "o\\u0000k",
-        },
-        rows[1],
-    ]
+    assert _read_transcript(str(path)) == rows
 
 
 @pytest.mark.parametrize(
@@ -262,13 +251,9 @@ async def test_a_failure_whose_driver_error_holds_a_nul_ends_failed_with_the_mar
     assert await _commands(resp.json()["id"]) == [("show\\u0000", "\\u0000", "ok")]
 
 
-async def test_a_transcript_the_database_refuses_leaves_the_run_its_own_outcome(
-    admin_client, real_sandbox, caplog
-):
-    """A response that is not text is refused by the database driver at the flush
-    (SQLite cannot bind a dict; PostgreSQL's driver refuses it too). The savepoint
-    takes the transcript back alone: the run still ends SUCCESS with the driver's
-    output, and the warning names the error's class only."""
+async def test_a_response_that_is_not_text_is_stored_as_its_json_text(admin_client, real_sandbox):
+    """Before issue #1804 the object reached the column as it was, the database driver
+    refused the flush, and the savepoint took the whole transcript back."""
     resp = await admin_client.post(
         "/execute",
         json={"device_id": DEVICE_ID, "user_id": ADMIN_PAYLOAD["sub"], "action": "backup"},
@@ -278,9 +263,7 @@ async def test_a_transcript_the_database_refuses_leaves_the_run_its_own_outcome(
     assert run.status == "SUCCESS"
     assert json.loads(run.output) == {"data": "ok"}
     assert run.completed_at is not None
-    assert await _commands(resp.json()["id"]) == []
-    [record] = [r for r in caplog.records if r.getMessage() == "Failed to persist command-log rows"]
-    assert record.run_id == resp.json()["id"]
-    assert record.row_count == 2
-    assert record.error_class == "ProgrammingError"
-    assert not hasattr(record, "error")
+    assert await _commands(resp.json()["id"]) == [
+        ("show running", '{"not": "text"}', "ok"),
+        ("show version", "v1", "ok"),
+    ]

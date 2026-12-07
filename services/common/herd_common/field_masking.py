@@ -36,7 +36,10 @@ together are one environment variable there; `casefold` also joins keys `str.upp
 keeps apart (the Kelvin sign and `k`), and `str.upper` joins keys `casefold` keeps
 apart (a dotless i and `i`), so the decision is at least as strict as either fold.
 `folded_key` stays the environment's naming; a masking decision never compares keys
-by it alone.
+by it alone. `keys_differing_only_in_case` groups keys by the same comparison: inventory
+refuses a `device` or `dynamic` template that adds a field key in such a group
+(`herd_common.driver_context.case_colliding_field_keys`, INV-TPL-32), so two fields of
+one template are never one environment variable and never one key to the masking.
 
 A dynamic template's password field cannot be removed, renamed, or retyped while an
 instance device of it exists (`password_keys_not_kept`, asked by inventory's
@@ -84,6 +87,37 @@ def any_case_match(keys: Iterable[str]) -> Callable[[str], bool]:
     upper_forms = {folded_key(key) for key in keys}
     casefold_forms = {key.casefold() for key in keys}
     return lambda key: folded_key(key) in upper_forms or key.casefold() in casefold_forms
+
+
+def keys_differing_only_in_case(keys: Iterable[str]) -> list[list[str]]:
+    """The groups of different keys among `keys` that `any_case_match` joins.
+
+    Two different keys are in one group when one matches the other in another case
+    (`folded_key` gives them one form, or `str.casefold` does), or when a chain of
+    such matches links them. A key repeated exactly counts once. Each group holds at
+    least two keys, each once, in the order they first appear; the groups are in the
+    order of their first key. Keys `folded_key` joins are always in one group, so two
+    keys in different groups are never one variable in the driver child's environment.
+    """
+    distinct = list(dict.fromkeys(keys))
+    parent = list(range(len(distinct)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    first_with_form: dict[tuple[str, str], int] = {}
+    for index, key in enumerate(distinct):
+        for form in (("upper", folded_key(key)), ("casefold", key.casefold())):
+            other = first_with_form.setdefault(form, index)
+            low, high = sorted((root(index), root(other)))
+            parent[high] = low
+    groups: dict[int, list[str]] = {}
+    for index, key in enumerate(distinct):
+        groups.setdefault(root(index), []).append(key)
+    return [group for group in groups.values() if len(group) > 1]
 
 
 def defined_field_types(sections: Any) -> dict[str, Any]:

@@ -26,7 +26,7 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.template import DeviceTemplate
-from app.services.template_service import report_reserved_field_keys
+from app.services.template_service import report_stored_field_keys
 from herd_common.driver_context import RESERVED_FIELD_KEYS
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -469,7 +469,7 @@ async def test_startup_reports_each_stored_template_holding_a_reserved_key(clien
     port = await _stored_template(client, "port", ("device_id",))
     before = {t: (await client.get(f"/templates/{t}")).json() for t in (none, one, two, port)}
     with caplog.at_level(logging.WARNING, logger="app.services.template_service"):
-        await report_reserved_field_keys(TestSessionLocal)
+        await report_stored_field_keys(TestSessionLocal)
     reported = {
         r.template_id: (r.template_type, r.field_keys)
         for r in caplog.records
@@ -480,7 +480,16 @@ async def test_startup_reports_each_stored_template_holding_a_reserved_key(clien
         two: ("dynamic", ["user_id", "secret_token", "USER_ID"]),
     }
     mine = [r for r in caplog.records if r.name == "app.services.template_service"]
-    assert [r.levelno for r in mine] == [logging.WARNING, logging.WARNING]
+    # `user_id` and `USER_ID` also differ only in case: that rule's own warning
+    # (INV-TPL-32, test_template_case_colliding_field_keys.py) is the third.
+    assert sorted((r.action, r.template_id) for r in mine) == sorted(
+        [
+            ("template_reserved_field_keys", one),
+            ("template_reserved_field_keys", two),
+            ("template_case_colliding_field_keys", two),
+        ]
+    )
+    assert [r.levelno for r in mine] == [logging.WARNING] * 3
     assert "Template " + one in caplog.text and "device_id" in caplog.text
     after = {t: (await client.get(f"/templates/{t}")).json() for t in before}
     assert after == before
@@ -492,9 +501,9 @@ async def test_startup_report_never_raises_on_a_database_error(caplog):
         raise OSError("database unreachable at db.internal:5432")
 
     with caplog.at_level(logging.WARNING, logger="app.services.template_service"):
-        await report_reserved_field_keys(broken_session)
+        await report_stored_field_keys(broken_session)
     [record] = [r for r in caplog.records if r.name == "app.services.template_service"]
-    assert record.getMessage() == "Reserved field key check skipped (OSError)"
+    assert record.getMessage() == "Stored field key check skipped (OSError)"
     assert "db.internal" not in caplog.text
 
 
@@ -516,17 +525,17 @@ async def test_a_malformed_stored_template_is_skipped_and_the_check_goes_on(clie
     ]
     before, bad, after = ids
     with caplog.at_level(logging.WARNING, logger="app.services.template_service"):
-        await report_reserved_field_keys(TestSessionLocal)
+        await report_stored_field_keys(TestSessionLocal)
     mine = [r for r in caplog.records if r.name == "app.services.template_service"]
     by_action = {(r.action, r.template_id) for r in mine}
     assert by_action == {
         ("template_reserved_field_keys", before),
-        ("template_reserved_field_keys_unreadable", bad),
+        ("template_field_keys_unreadable", bad),
         ("template_reserved_field_keys", after),
     }
-    [skipped] = [r for r in mine if r.action == "template_reserved_field_keys_unreadable"]
+    [skipped] = [r for r in mine if r.action == "template_field_keys_unreadable"]
     assert skipped.getMessage() == (
-        f"Reserved field key check skipped template {bad} (AttributeError)"
+        f"Stored field key check skipped template {bad} (AttributeError)"
     )
     assert "not-a-list" not in caplog.text
 

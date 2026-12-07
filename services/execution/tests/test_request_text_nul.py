@@ -86,9 +86,15 @@ COLUMN_EXEMPTIONS = {
     "device_health_status.poll_tier": "the poll tier the scheduler assigns",
     "driver_cache.local_path": "a path the service builds under its own cache directory",
     "driver_cache.sha256": "the archive's SHA-256 as inventory reports it, 64 hex digits",
-    "dynamic_instances.instance_ref": "the handle a hypervisor driver's create returns",
+    "dynamic_instances.instance_ref": (
+        "the handle a hypervisor driver's create returns, taken only when this column "
+        "stores it unchanged (`recipe_result.created_instance_ref`, DYN-RESULT-2)"
+    ),
     "dynamic_instances.status": _STATUS,
-    "execution_command_log.exit_status": "a driver's exit status, cut to 20 characters",
+    "execution_command_log.exit_status": (
+        "a driver's exit status, made storable in this column by "
+        "`driver_sandbox.storable_driver_value` (CFG-EXEC-15)"
+    ),
     "execution_runs.dedupe_key": "the NATS event's dedupe key (event_dedupe_key)",
     "execution_runs.driver_sha256": "the driver archive's SHA-256, 64 hex digits",
     "execution_runs.status": _STATUS,

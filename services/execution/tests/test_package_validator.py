@@ -902,3 +902,135 @@ def test_driver_py_is_parsed_once_per_validation():
         report = run(good_package_b64(**{"helper.py": "VALUE = 1\n"}))
     assert report["valid"] is True
     assert sorted(parsed_names) == ["driver.py", "helper.py"]
+
+
+# --- driver text in the report is always sendable (issue #1804, CFG-VAL-9) ---
+
+# A driver whose schema, output, transcript, and raised error each carry DRIVER_TEXT,
+# and whose transcript file also holds a line with a byte that is not UTF-8.
+_DRIVER_TEXT_DRIVER = """
+import os
+
+from driver_transcript import record_command
+
+DRIVER_TEXT = {expression}
+
+
+class Driver:
+    def __init__(self, context):
+        self.dry_run = bool(context.get("dry_run", False))
+
+    @classmethod
+    def config_schema(cls):
+        return {{"type": "object", "description": "d" + DRIVER_TEXT}}
+
+    def login(self):
+        return {{"success": True, "text": "t" + DRIVER_TEXT, "k" + DRIVER_TEXT: "key"}}
+
+    def logout(self):
+        return {{"success": True}}
+
+    def create_instance(self, **_):
+        return {{"success": True, "instance_ref": "sim-1"}}
+
+    def status(self):
+        record_command("show " + DRIVER_TEXT, response="r" + DRIVER_TEXT)
+        with open(os.environ["HERD_TRANSCRIPT_PATH"], "ab") as f:
+            f.write(b'{{"command": "raw \\xff"}}\\n')
+        raise RuntimeError("device said " + DRIVER_TEXT)
+
+    def destroy_instance(self, instance_ref=None, **_):
+        return {{"success": True}}
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "escaped"),
+    [
+        ("chr(0)", "\\u0000"),
+        ("chr(0xD800)", "\\ud800"),
+        ("bytes([0xFF]).decode('utf-8', 'surrogateescape')", "\\udcff"),
+    ],
+    ids=["nul", "lone-surrogate", "non-utf8-byte"],
+)
+async def test_driver_text_in_the_report_carries_the_escapes_a_run_stores(
+    client, expression, escaped
+):
+    """A NUL, a lone surrogate, or a byte that is not UTF-8 (read as a surrogate) in a
+    driver's output, transcript, raised error, or schema reaches the report as its JSON
+    escape, as a run stores it (CFG-EXEC-15), never cut. Before issue #1804 a surrogate
+    in any of them answered 500, since no response can encode one, and a NUL went out
+    raw."""
+    package = good_package_b64(**{"driver.py": _DRIVER_TEXT_DRIVER.format(expression=expression)})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["schema"] == {
+        "present": True,
+        "schema": {"type": "object", "description": "d" + escaped},
+        "error": None,
+    }
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["login"]["output"] == {
+        "success": True,
+        "text": "t" + escaped,
+        "k" + escaped: "key",
+    }
+    status = by_action["status"]
+    assert status["error"] == "RuntimeError: device said " + escaped
+    assert status["transcript"] == [
+        {
+            "command": "show " + escaped,
+            "response": "r" + escaped,
+            "duration_ms": None,
+            "exit_status": "ok",
+        },
+        {"command": "raw \\udcff"},
+    ]
+    assert (status["passed"], report["valid"]) == (False, False)
+
+
+@pytest.mark.parametrize(
+    ("expression", "escaped"),
+    [
+        ("chr(0)", "\\u0000"),
+        ("chr(0xD800)", "\\ud800"),
+        ("bytes([0xFF]).decode('utf-8', 'surrogateescape')", "\\udcff"),
+    ],
+    ids=["nul", "lone-surrogate", "non-utf8-byte"],
+)
+def test_a_schema_error_carries_the_escapes_a_run_stores(expression, escaped):
+    raising = GOOD_DRIVER.replace(
+        "    @classmethod\n    def config_schema(cls):\n",
+        f"    @classmethod\n    def config_schema(cls):\n"
+        f"        raise RuntimeError('schema ' + {expression})\n",
+    )
+    report = run(good_package_b64(**{"driver.py": raising}))
+    assert report["schema"] == {
+        "present": False,
+        "schema": None,
+        "error": "RuntimeError: schema " + escaped,
+    }
+    json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+
+def test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores():
+    """A step whose driver exits with no answer reports the sandbox's error and the
+    child's stderr, which is driver text: a NUL in it is its JSON escape (stderr is
+    decoded with replacement characters, so it holds no surrogate)."""
+    exiting = GOOD_DRIVER.replace(
+        '        return {"success": True, "state": "simulated"}',
+        "        import sys\n"
+        "        sys.stderr.write('device said ' + chr(0) + ' then left')\n"
+        "        sys.stderr.flush()\n"
+        "        import os\n"
+        "        os._exit(3)",
+    )
+    report = run(good_package_b64(**{"driver.py": exiting}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["status"]["error"] == (
+        "driver process exited with status 3: device said \\u0000 then left"
+    )

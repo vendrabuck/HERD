@@ -1,18 +1,27 @@
-"""Postgres-live proof that driver-produced text never fails a run or leaves it RUNNING
-(issue #1764, CFG-EXEC-12 and CFG-EXEC-15).
+"""Postgres-live proof that a driver-produced value never fails a run or leaves it
+RUNNING, and that a value that still cannot be stored costs only itself (issues #1764
+and #1804, CFG-EXEC-12 and CFG-EXEC-15).
 
-The unit suite (`tests/test_driver_text_nul.py`) runs on SQLite, which stores a NUL
-character like any other. Here `POST /execute` runs on PostgreSQL, with the real
-sandbox and a real driver child that builds its own text:
+The unit suites (`tests/test_driver_text_nul.py`, `tests/test_driver_values_storable.py`)
+run on SQLite, which stores a NUL character and an integer past PostgreSQL's `integer`.
+Here each column's real verdict is shown on PostgreSQL:
 
-- a NUL bound into `execution_command_log.command` is refused by PostgreSQL with
-  SQLSTATE 22021, the refusal the replacement stands in front of;
-- a dry run whose driver builds a NUL into its transcript ends SUCCESS with
-  `driver_sandbox.NUL_MARKER` stored in each row, and a status call whose driver
-  returns an error holding a NUL ends FAILED with the marker in `execution_runs.error`;
-- a transcript row PostgreSQL refuses for another reason (a duration past `integer`)
-  is taken back by `insert_command_log`'s savepoint alone: the run ends SUCCESS with
-  the driver's output and no transcript row, never RUNNING.
+- every sink column (`tests/_driver_values.py`: a run's `error`, each wiring
+  row's `last_error`, a dynamic instance's `error` and `instance_ref`, each transcript
+  column) refuses the raw value of each class the conversion exists for (a NUL with
+  SQLSTATE 22021, a lone surrogate, an object, a list, a number in a text column, text
+  or a number past the range in an `integer` column, text past a `varchar` width with
+  22001) and takes what `driver_sandbox.storable_driver_value` makes of every class,
+  a NUL or a surrogate at a `varchar` width included, which fits only when it is
+  escaped before the cut;
+- through `POST /execute` with the real sandbox and a driver child that builds its own
+  text: a dry run whose transcript holds a NUL ends SUCCESS with
+  `driver_sandbox.NUL_MARKER` in each row; a driver error holding a NUL, a lone
+  surrogate, an object, or a list ends FAILED with that error as text in
+  `execution_runs.error`; a transcript of every value class (an object response, a
+  lone surrogate, a float duration, a duration past `integer`, a byte that is not
+  UTF-8) keeps every row; and a row PostgreSQL refuses anyway (a trigger stands in)
+  is the only row lost, the run still ending SUCCESS.
 
 Used ledger (docs/specs/TESTING.md): each test seeds a FOREIGN run with two transcript
 rows under another random device, snapshots every `execution_runs` and
@@ -40,16 +49,21 @@ from unittest.mock import AsyncMock
 import pytest
 from app.database import get_db
 from app.main import app
+from app.models.dynamic_instance import DynamicInstance
 from app.models.execution_command import ExecutionCommand
 from app.models.execution_run import ExecutionRun
 from app.routers import executions as ex_router
 from app.routers.executions import _require_internal_token, get_current_user_payload
 from app.services import execution_service as ex_service
+from app.services.driver_sandbox import storable_driver_value
+from app.services.recipe_result import created_instance_ref
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select
+from sqlalchemy import Integer, delete, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._driver_values import IDS, SINKS, VALUE_CLASSES
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -70,9 +84,19 @@ EXECUTION_SCHEMA = "execution"
 ADMIN_PAYLOAD = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
 # Past PostgreSQL's `integer`, which `execution_command_log.duration_ms` is.
 PAST_INTEGER = 2**31
+# The transcript command the test trigger refuses (one row the database refuses).
+REFUSED_COMMAND = f"refuse-{uuid.uuid4().hex}"
 
 DRIVER_BUILT_TEXT = f"""
+import os
+
 from driver_transcript import record_command
+
+ERRORS = {{
+    "error:dict": {{"code": 7, "detail": "port down" + chr(0)}},
+    "error:list": ["a", chr(0xD800)],
+    "error:surrogate": "device said " + chr(0xD800),
+}}
 
 
 class Driver:
@@ -80,9 +104,15 @@ class Driver:
         self.dry_run = bool(context.get("dry_run", False))
 
     def configure(self, **kwargs):
-        for line in kwargs.get("commands", []):
+        commands = kwargs.get("commands", [])
+        if commands and commands[0] in ERRORS:
+            record_command(commands[0], response="answer " + chr(0xDC80))
+            return {{"success": False, "error": ERRORS[commands[0]]}}
+        for line in commands:
             record_command(line + chr(0) + "!", response="would apply" + chr(0),
                            exit_status="simulated")
+        if commands and commands[0] == REFUSED_COMMAND:
+            record_command("show after")
         return {{"success": True, "simulated": self.dry_run}}
 
     def status(self):
@@ -91,7 +121,15 @@ class Driver:
 
     def backup(self):
         record_command("show running", response="ok", duration_ms={PAST_INTEGER})
+        record_command("show object", response={{"lines": ["a", chr(0xD800)]}}, duration_ms=1.4)
+        record_command("show number", response=7, duration_ms="12")
+        with open(os.environ["HERD_TRANSCRIPT_PATH"], "ab") as f:
+            f.write(b'{{"command": "raw \\xff byte", "exit_status": "' + b"s" * 40 + b'"}}\\n')
+        record_command("show version", response="v1", duration_ms=5)
         return {{"data": "ok"}}
+
+
+REFUSED_COMMAND = "{REFUSED_COMMAND}"
 """
 
 COMMANDS_SCHEMA = {
@@ -312,11 +350,192 @@ async def test_a_driver_error_holding_a_nul_is_stored_with_the_marker(client, le
     assert commands == [("show\\u0000", "\\u0000", None)]
 
 
-async def test_a_transcript_row_postgres_refuses_leaves_the_run_success_not_running(client, ledger):
+async def test_a_transcript_of_every_value_class_keeps_every_row_on_postgres(client, ledger):
+    """Before issue #1804 the first row (a duration past `integer`) was refused, and the
+    savepoint took the whole transcript back with it."""
     answer = await _execute(client, ledger, "backup")
     assert answer["status"] == "SUCCESS"
-    run, commands = await _stored(ledger, answer["id"])
+    run, _ = await _stored(ledger, answer["id"])
     assert run.status == "SUCCESS"
     assert json.loads(run.output) == {"data": "ok"}
     assert run.completed_at is not None
-    assert commands == []
+    assert await _stored_rows(ledger, answer["id"]) == [
+        (1, "show running", "ok", None, "ok"),
+        (2, "show object", '{"lines": ["a", "\\ud800"]}', 1, "ok"),
+        (3, "show number", "7", None, "ok"),
+        (4, "raw \\udcff byte", None, None, "s" * 20),
+        (5, "show version", "v1", 5, "ok"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("error:dict", '{"code": 7, "detail": "port down\\u0000"}'),
+        ("error:list", '["a", "\\ud800"]'),
+        ("error:surrogate", "device said \\ud800"),
+    ],
+)
+async def test_a_driver_error_of_any_class_is_stored_as_text_on_postgres(
+    client, ledger, kind, error
+):
+    """Before issue #1804 each reached `execution_runs.error` unconverted and the run
+    ended `execution failed: DBAPIError` in place of the driver's words."""
+    answer = await _execute(
+        client, ledger, "configure", method_kwargs={"commands": [kind]}, dry_run=True
+    )
+    assert (answer["status"], answer["error"]) == ("FAILED", error)
+    run, _ = await _stored(ledger, answer["id"])
+    assert (run.status, run.error) == ("FAILED", error)
+    assert await _stored_rows(ledger, answer["id"]) == [(1, kind, "answer \\udc80", None, "ok")]
+
+
+_TRIGGER_NAME = f"refuse_{REFUSED_COMMAND.replace('-', '_')}"
+
+
+async def test_a_row_postgres_refuses_costs_only_itself(client, ledger):
+    """A trigger refuses the rows that start with this test's own marker, as PostgreSQL
+    refuses a value its column cannot take: the other row of the transcript is stored,
+    the refused row's seq is a gap, and the run ends SUCCESS, never RUNNING. The
+    trigger matches no other row and is dropped in a finally."""
+    async with ledger.session_factory() as session:
+        await session.execute(
+            text(
+                f"CREATE FUNCTION {_TRIGGER_NAME}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                f"BEGIN IF NEW.command LIKE '{REFUSED_COMMAND}%' THEN "
+                "RAISE EXCEPTION 'refused by the test trigger' USING ERRCODE = '22023'; "
+                "END IF; RETURN NEW; END $$"
+            )
+        )
+        await session.execute(
+            text(
+                f"CREATE TRIGGER {_TRIGGER_NAME} BEFORE INSERT ON execution_command_log "
+                f"FOR EACH ROW EXECUTE FUNCTION {_TRIGGER_NAME}()"
+            )
+        )
+        await session.commit()
+    try:
+        answer = await _execute(
+            client,
+            ledger,
+            "configure",
+            method_kwargs={"commands": [REFUSED_COMMAND]},
+            dry_run=True,
+        )
+    finally:
+        async with ledger.session_factory() as session:
+            await session.execute(
+                text(f"DROP TRIGGER IF EXISTS {_TRIGGER_NAME} ON execution_command_log")
+            )
+            await session.execute(text(f"DROP FUNCTION IF EXISTS {_TRIGGER_NAME}()"))
+            await session.commit()
+    assert answer["status"] == "SUCCESS"
+    run, _ = await _stored(ledger, answer["id"])
+    assert run.status == "SUCCESS"
+    assert await _stored_rows(ledger, answer["id"]) == [(2, "show after", None, None, "ok")]
+
+
+async def _stored_rows(ledger, run_id: str) -> list[tuple]:
+    async with ledger.session_factory() as session:
+        rows = (
+            await session.execute(
+                select(
+                    ExecutionCommand.seq,
+                    ExecutionCommand.command,
+                    ExecutionCommand.response,
+                    ExecutionCommand.duration_ms,
+                    ExecutionCommand.exit_status,
+                )
+                .where(ExecutionCommand.run_id == uuid.UUID(run_id))
+                .order_by(ExecutionCommand.seq)
+            )
+        ).all()
+    return [tuple(row) for row in rows]
+
+
+# Each sink column's verdict: the raw value of each class, and the converted one ----------
+
+# The SQLSTATE PostgreSQL (or asyncpg, before the statement is sent) gives the raw value
+# of each class, by the column's kind; None when the column takes it as it is.
+_TEXT_VERDICTS = {
+    "str": None,
+    "str-empty": None,
+    "str-nul": "22021",
+    "str-lone-surrogate": "22000",
+    "str-surrogate-halves": "22000",
+    "str-non-ascii": None,
+    "dict": "22000",
+    "list": "22000",
+    "int": "22000",
+    "int-min": "22000",
+    "int-max": "22000",
+    "int-past-range": "22000",
+    "int-below-range": "22000",
+    "float": "22000",
+    "float-past-range": "22000",
+    "float-nan": "22000",
+    "float-inf": "22000",
+    "bool": "22000",
+    "none": None,
+    "text-past-width": None,
+    "str-nul-at-20": "22021",
+    "str-surrogate-at-20": "22000",
+    "str-nul-at-255": "22021",
+    "str-surrogate-at-255": "22000",
+    "str-escape-fills-20": "22021",
+    "str-escape-one-past-20": "22021",
+    "str-escape-fills-255": "22021",
+    "str-escape-one-past-255": "22021",
+    "list-escape-at-20": "22000",
+    "dict-non-ascii": "22000",
+}
+_INTEGER_VERDICTS = {
+    case: "22000"
+    for case in _TEXT_VERDICTS
+    if case not in ("int", "int-min", "int-max", "float", "bool", "none")
+} | {"int": None, "int-min": None, "int-max": None, "float": None, "bool": None, "none": None}
+
+
+def _raw_verdict(column, case: str) -> str | None:
+    if type(column.type) is Integer:
+        return _INTEGER_VERDICTS[case]
+    if case == "text-past-width" and column.type.length is not None:
+        return "22001"
+    return _TEXT_VERDICTS[case]
+
+
+async def _verdict(session_factory, column, value) -> str | None:
+    """Bind `value` to `column` in an UPDATE that matches no row: the parameter is
+    encoded and coerced to the column's type, a `varchar` width included, and nothing
+    is written. The SQLSTATE of a refusal, or None."""
+    table = column.class_.__tablename__
+    async with session_factory() as session:
+        try:
+            await session.execute(
+                text(f"UPDATE {table} SET {column.key} = :value WHERE false"), {"value": value}
+            )
+        except DBAPIError as exc:
+            await session.rollback()
+            return getattr(exc.orig, "sqlstate", None) or type(exc.orig).__name__
+        await session.rollback()
+    return None
+
+
+@pytest.mark.parametrize("column", SINKS, ids=lambda c: f"{c.class_.__tablename__}.{c.key}")
+@pytest.mark.parametrize(("case", "value"), [(c[0], c[1]) for c in VALUE_CLASSES], ids=IDS)
+async def test_each_sink_refuses_the_raw_value_and_takes_the_converted_one(
+    session_factory, ledger, column, case, value
+):
+    assert await _verdict(session_factory, column, value) == _raw_verdict(column, case)
+    assert await _verdict(session_factory, column, storable_driver_value(value, column)) is None
+
+
+async def test_a_256_character_instance_ref_is_refused_by_its_column_and_is_no_ref(
+    session_factory, ledger
+):
+    """DYN-RESULT-2: the ref the issue named, at the column's real width."""
+    column = DynamicInstance.instance_ref
+    assert await _verdict(session_factory, column, "x" * 255) is None
+    assert await _verdict(session_factory, column, "x" * 256) == "22001"
+    result = {"success": True, "output": {"success": True, "instance_ref": "x" * 256}}
+    assert created_instance_ref(result) is None

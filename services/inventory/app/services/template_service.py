@@ -2,7 +2,12 @@ import logging
 import uuid
 
 from fastapi import HTTPException
-from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
+from herd_common.driver_context import (
+    case_colliding_field_keys,
+    case_colliding_field_keys_detail,
+    reserved_field_keys,
+    reserved_field_keys_detail,
+)
 from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -194,22 +199,28 @@ def stored_field_keys(sections: list | None) -> list[str]:
 
 
 def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> None:
-    """422 when the new sections add a field key that create would refuse (#1785).
+    """422 when the new sections add a field key that create would refuse (#1785, #1802).
 
-    Two rules of INV-TPL-5 are checked here rather than in the update schema: a key
-    ending in a newline, and a key the driver's context reserves. A key the stored
-    sections already hold, in any section, compared exactly, is not refused: a template
-    stored before those rules keeps loading and stays editable, and an edit can rename
-    the key away. Any other such key is refused with the create path's words.
+    Three rules are checked here rather than in the update schema: a key ending in a
+    newline and a key the driver's context reserves (INV-TPL-5), and a key that differs
+    only in case from another key of the new sections (INV-TPL-32). A key the stored
+    sections already hold, in any section, compared exactly, is not an added key: a
+    template stored before those rules keeps loading and stays editable, a pair of
+    stored keys that differ only in case may be kept, and an edit can rename a key
+    away. An added key is refused with the create path's words, in that order of rules.
     """
     stored = set(stored_field_keys(template.sections))
-    added = [key for key in section_field_keys(data.sections) if key not in stored]
+    keys = section_field_keys(data.sections)
+    added = [key for key in keys if key not in stored]
     invalid = [key for key in added if not field_key_is_valid(key)]
     if invalid:
         raise HTTPException(status_code=422, detail=field_key_characters_detail(invalid))
     refused = reserved_field_keys(added, template.template_type)
     if refused:
         raise HTTPException(status_code=422, detail=reserved_field_keys_detail(refused))
+    colliding = case_colliding_field_keys(keys, template.template_type, added=set(added))
+    if colliding:
+        raise HTTPException(status_code=422, detail=case_colliding_field_keys_detail(colliding))
 
 
 # INV-TPL-31: the one refusal text of a dynamic template update that does not keep a
@@ -267,17 +278,17 @@ async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> Device
     return result.scalar_one_or_none()
 
 
-async def report_reserved_field_keys(session_factory) -> None:
-    """Log one warning per stored template that holds a reserved field key (#1785).
+async def report_stored_field_keys(session_factory) -> None:
+    """Log one warning per stored template for each field key rule it breaks.
 
-    Run once at startup (INV-TPL-5). A `device` or `dynamic` template stored before
-    the rule may hold a key the driver's context reserves; each such template gets
-    one WARNING naming its id, its type, and the keys, never a value. Nothing is
-    changed. A template whose stored sections cannot be read as sections of fields
-    is skipped with one WARNING naming its id and the error's class name, and the
-    check goes on to the next. A failure to read the templates at all (a database
-    error) is logged by its class name and ends the check. Startup never fails
-    because of it.
+    Run once at startup. A `device` or `dynamic` template stored before the rules may
+    hold a key the driver's context reserves (INV-TPL-5, #1785) or two keys that
+    differ only in case (INV-TPL-32, #1802); each such template gets one WARNING per
+    rule, naming its id, its type, and the keys, never a value. Nothing is changed. A
+    template whose stored sections cannot be read as sections of fields is skipped
+    with one WARNING naming its id and the error's class name, and the check goes on
+    to the next. A failure to read the templates at all (a database error) is logged
+    by its class name and ends the check. Startup never fails because of it.
     """
     try:
         async with session_factory() as db:
@@ -290,36 +301,51 @@ async def report_reserved_field_keys(session_factory) -> None:
             ).all()
     except Exception as exc:
         logger.warning(
-            "Reserved field key check skipped (%s)",
+            "Stored field key check skipped (%s)",
             type(exc).__name__,
-            extra={"action": "template_reserved_field_keys_skipped"},
+            extra={"action": "template_field_keys_check_skipped"},
         )
         return
     for template_id, template_type, sections in rows:
         try:
-            keys = reserved_field_keys(stored_field_keys(sections), template_type)
+            keys = stored_field_keys(sections)
+            reserved = reserved_field_keys(keys, template_type)
+            colliding = case_colliding_field_keys(keys, template_type)
         except Exception as exc:
             logger.warning(
-                "Reserved field key check skipped template %s (%s)",
+                "Stored field key check skipped template %s (%s)",
                 template_id,
                 type(exc).__name__,
                 extra={
-                    "action": "template_reserved_field_keys_unreadable",
+                    "action": "template_field_keys_unreadable",
                     "template_id": str(template_id),
                 },
             )
             continue
-        if keys:
+        if reserved:
             logger.warning(
                 "Template %s (%s) holds field keys reserved for driver context: %s",
                 template_id,
                 template_type,
-                ", ".join(keys),
+                ", ".join(reserved),
                 extra={
                     "action": "template_reserved_field_keys",
                     "template_id": str(template_id),
                     "template_type": template_type,
-                    "field_keys": keys,
+                    "field_keys": reserved,
+                },
+            )
+        if colliding:
+            logger.warning(
+                "Template %s (%s) holds field keys that differ only in case: %s",
+                template_id,
+                template_type,
+                "; ".join(", ".join(group) for group in colliding),
+                extra={
+                    "action": "template_case_colliding_field_keys",
+                    "template_id": str(template_id),
+                    "template_type": template_type,
+                    "field_keys": colliding,
                 },
             )
 
