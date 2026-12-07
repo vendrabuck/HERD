@@ -16,13 +16,18 @@ import { DeviceSearchResults } from "@/components/devices/DeviceSearchResults";
 import { cn } from "@/lib/cn";
 import type { ConnectionCreate } from "@/types/connection.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 // The multi-connection dialog is the default create surface; the original
 // single-pair modal survives behind this toggle, the same way the topology
 // editor keeps QuickConnectPopover alongside its wiring dialog.
 type CreateMode = "multi" | "single";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the connection may have been deleted. Check the list before trying again.";
 
 export function ConnectionsPage() {
   const [skip, setSkip] = useState(0);
@@ -31,6 +36,11 @@ export function ConnectionsPage() {
   const [filterDeviceId, setFilterDeviceId] = useState<string | undefined>(undefined);
 
   const connectionsQuery = usePaginatedConnections(skip, limit, filterDeviceId);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(connectionsQuery, ["connections"]);
   const { data } = connectionsQuery;
   const state = loadState(connectionsQuery, noItems);
   const connections = data?.items ?? [];
@@ -127,10 +137,10 @@ export function ConnectionsPage() {
     if (!deleteId) return;
     try {
       await deleteConnection.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Connection deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete connection");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete connection");
     }
     setDeleteId(null);
   };
@@ -300,8 +310,8 @@ export function ConnectionsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteId(conn.id)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          {...listRead.hold(() => setDeleteId(conn.id))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

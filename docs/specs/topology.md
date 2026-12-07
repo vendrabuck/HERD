@@ -1503,15 +1503,45 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   shared by the row button and the bulk action. \
   Enforced in: `frontend/src/lib/topologyBulk.ts` (`canDeleteTopologyAs`, `partitionTopologies`) \
   Pinned by: `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`the row Delete and the bulk eligibility share one rule: a non-admin non-owner gets neither`); `frontend/src/test/pages/TopologyPage.test.tsx` (`a non-admin sees Delete only on their own topology row`, `an admin sees Delete on every row regardless of owner`); `frontend/src/test/lib/topologyBulk.test.ts` (`undefined user is refused`, `an empty user id never matches an empty created_by`)
-- **TOPO-UILIST-6.** Bulk delete sends one DELETE per eligible row; a failed row stays
-  selected with the server's reason, the in-use refusal is worded from its reservation
-  ids, and the summary quotes one shared reason or else gives counts only. \
-  Enforced in: `frontend/src/lib/topologyBulk.ts` (`summarizeDelete`); `frontend/src/lib/errors.ts` (`topologyDeleteErrorText`, `topologyInUseDetail`) \
-  Pinned by: `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`a partial failure keeps the failed row selected with the server's reason; invalidates once`, `a topology in use by a live reservation stays selected with the in-use reason (#977)`, `different failure reasons give counts only and keep every failed row`); `frontend/src/test/lib/topologyBulk.test.ts` (`a shared reason is quoted`)
+- **TOPO-UILIST-6.** Bulk delete sends one DELETE per eligible row and folds each row by
+  the delete route's rule (TOPO-UILIST-8): a refused row (a 4xx, a 503) stays selected
+  with the server's reason, the in-use refusal worded from its reservation ids; a row
+  with no usable answer (no answer, an unreadable one, a 500, a gateway 502 or 504)
+  stays selected, counted apart. The summary quotes one shared reason or else gives
+  counts only (`Deleted 2, failed 1: reason`), and, for rows with no usable answer,
+  adds `No usable answer came back for 1 topology, so it may have been deleted. Check
+  the list before trying again.` in a toast that stays until dismissed (issue #1782).
+  The list is read again whatever the outcome, and the summary does not wait for that
+  read (issue #1799). After a bulk delete that took at least one topology, Delete
+  selected is held (`aria-disabled`, its click ignored) from that success until the list
+  read after it (the one it started, or the next one when the page was left before the
+  answer) has landed or failed, whenever the rows shown were stored before that success,
+  the page left and opened again meanwhile included, so a deleted topology is never sent
+  again from the old list; before a success, and after that read, no read of the list
+  holds it (`useReadAfterAction`, issue #1799). \
+  Enforced in: `frontend/src/lib/topologyBulk.ts` (`summarizeDelete`); `frontend/src/lib/reservationBulk.ts` (`applySettled`, `summarizeBulk`); `frontend/src/lib/removalOutcome.ts` (`toastBulkOutcome`); `frontend/src/api/topologies.ts` (`useBulkDeleteTopologies`); `frontend/src/lib/errors.ts` (`topologyDeleteErrorText`, `topologyInUseDetail`); `frontend/src/pages/TopologyPage.tsx` (`listRead`) \
+  Pinned by: `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`a partial failure keeps the failed row selected with the server's reason; invalidates once`, `a topology in use by a live reservation stays selected with the in-use reason (#977)`, `different failure reasons give counts only and keep every failed row`); `frontend/src/test/lib/topologyBulk.test.ts` (`a shared reason is quoted`, `a topology with no usable answer may have been deleted (issue #1782)`); `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/refetchWait.test.tsx` (`a success settles, and leaves isPending, while the read it starts is still held`, `a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
 - **TOPO-UILIST-7.** Clone pre-fills `<name> (copy)` and opens the new topology on
   success. \
   Enforced in: `frontend/src/pages/TopologyPage.tsx` (`TopologyPage`) \
   Pinned by: `frontend/src/test/pages/TopologyPage.test.tsx` (`pre-fills the clone name as '<name> (copy)' and submits it`, `keeps the clone modal open and does not navigate when clone fails`)
+- **TOPO-UILIST-8.** A row's Delete shows its outcome and then what is stored (issue
+  #1782). Cabling answers its 401, 403, 404, 409 `topology_in_use`, 422, and fail-closed
+  503 before it deletes, and deletes in one commit, so a refusal shows the server's text
+  (`Topology not deleted.` and the in-use reason for the structured 409, else `Failed to
+  delete topology` when it has none), and a delete with no usable answer says, in a toast
+  that stays until dismissed, `No usable answer came back, so the topology may have been
+  deleted. Check the list before trying again.` The confirmation closes after any
+  outcome, and the list is read again whatever the outcome, without the message waiting
+  for it. After a delete the server took (this one or a bulk one), every row's Clone and
+  Delete are held (`aria-disabled`, their click ignored) from that success until the
+  list read after it (the one it started, or the next one when the page was left before
+  the answer) has landed or failed, whenever the rows shown were stored before that
+  success, the page left and opened again meanwhile included, so a deleted topology is
+  never deleted or cloned again from the old list; before a success, and after that
+  read, no read of the list holds them (`useReadAfterAction`, issue #1799). \
+  Enforced in: `frontend/src/api/topologies.ts` (`useDeleteTopology`, `TOPOLOGY_DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/TopologyPage.tsx` (`handleDelete`); `frontend/src/pages/TopologyPage.tsx` (`TopologyRow`, `listRead`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/pages/TopologyPage.test.tsx` (`closes the confirm dialog when the delete mutation fails, as after a success (issue #1782)`); `frontend/src/test/api/topologies.test.tsx` (`useDeleteTopology toasts on failure`, `useDeleteTopology toasts the in-use reason for the structured 409 (#977)`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`after a delete the server took, Clone on the deleted row and on the others is held until the read lands`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
 
 **Out of scope.** The shared left filter panel component is
 `frontend/src/components/ui/ListFilterPanel.tsx`, specified with the other list pages.
@@ -1808,9 +1838,15 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   with both buttons disabled; it closes once the answer is in, whatever the outcome, as
   on the device templates page. The list is refetched whatever the outcome, so a refused
   row stays and a template already gone (a 404, another tab deleted it) or deleted
-  behind a lost answer leaves the list (issue #1765). \
-  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/topologyTemplates.ts` (`useDeleteTopologyTemplate`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`) \
-  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.delete.test.tsx` (`a delete the server takes removes the row, shows no error, and leaves no unhandled rejection`, `the confirmation stays open, its buttons waiting, until the server answers, and closes after`, `a delete refused with %s shows the server's text, closes the confirmation, keeps the row, and leaves no unhandled rejection`, `a refusal with no text of its own (%s) shows the fallback and keeps the row`, `a 404 (another tab deleted it) shows the server's text and refetches the list, so the stale row goes`, `a refused delete refetches the list too`, `a delete with no usable answer (%s) says it may have happened, until dismissed, refetches the list, and leaves no unhandled rejection`)
+  behind a lost answer leaves the list (issue #1765). After a delete the server took,
+  every row's Delete is held (`aria-disabled`, its click ignored) from that success
+  until the list read after it (the one it started, or the next one when the page was
+  left before the answer) has landed or failed, whenever the rows shown were stored
+  before that success, the page left and opened again meanwhile included, so a deleted
+  template is never deleted again from the old list; before a success, and after that
+  read, no read of the list holds it (`useReadAfterAction`, issue #1799). \
+  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/topologyTemplates.ts` (`useDeleteTopologyTemplate`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`listRead`) \
+  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.delete.test.tsx` (`a delete the server takes removes the row, shows no error, and leaves no unhandled rejection`, `the confirmation stays open, its buttons waiting, until the server answers, and closes after`, `a delete refused with %s shows the server's text, closes the confirmation, keeps the row, and leaves no unhandled rejection`, `a refusal with no text of its own (%s) shows the fallback and keeps the row`, `a 404 (another tab deleted it) shows the server's text and refetches the list, so the stale row goes`, `a refused delete refetches the list too`, `a delete with no usable answer (%s) says it may have happened, until dismissed, refetches the list, and leaves no unhandled rejection`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
 - **TOPO-UI-24.** The plain editor counts its canvas as unsaved exactly when Save would
   store something the user changed in it: `canvasHasUnsavedEdits` finds the canvas a save
   would send differs from the stored one by a node added or removed (by id); a line added
@@ -2127,6 +2163,22 @@ creating them in one batch, or one pair at a time.
   (issue #1590). \
   Enforced in: `frontend/src/components/devices/DeviceSearchResults.tsx` (`DeviceSearchResults`); `frontend/src/api/inventory.ts` (`useDeviceSearch`, `DEVICE_SEARCH_LIMIT`); `frontend/src/components/ui/MoreMatchesNotice.tsx` (`MoreMatchesNotice`); `frontend/src/components/admin/connections/DeviceSearchPicker.tsx` (`DeviceSearchPicker`); `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`) \
   Pinned by: `frontend/src/test/components/DeviceSearchResults.test.tsx` (`asks for one page of DEVICE_SEARCH_LIMIT and says how many more match`, `says nothing more when the page holds every match`, `a one-character search sends no request and shows nothing`, `a search still on its way shows nothing, never No devices match`, `searches for the trimmed text`, `while a new term is on its way, the previous rows stay and the notice is hidden`, `the device filter says how many more match`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`, `Retry after a failure loads the rows and clears the alert`, `only a successful empty answer shows the empty text, with no alert`)
+- **TOPO-ADMINUI-7.** A connection delete shows its outcome and then what is stored
+  (issue #1782). The route answers its 401, 403, 404, and 422 before it deletes, has no
+  503 of its own, and deletes in one commit, so a refusal (a 4xx, a 503) shows the
+  server's text (`Failed to delete connection` when it has none), and a delete with no
+  usable answer says, in a toast that stays until dismissed, `No usable answer came
+  back, so the connection may have been deleted. Check the list before trying again.`
+  The list is read again whatever the outcome, without the message waiting for it. After
+  a delete the server took, every row's Delete is held (`aria-disabled`, its click
+  ignored) from that success until the list read after it (the one it started, or the
+  next one when the page was left before the answer) has landed or failed, whenever the
+  rows shown were stored before that success, the page left and opened again meanwhile
+  included, so a deleted connection is never deleted again from the old list; before a
+  success, and after that read, no read of the list holds it (`useReadAfterAction`,
+  issue #1799). \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/connections.ts` (`useDeleteConnection`); `frontend/src/pages/admin/ConnectionsPage.tsx` (`listRead`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
 
 **Out of scope.** Inventory's device and port pages.
 
@@ -2189,12 +2241,19 @@ reservation's fork opens read-only.
   (TOPO-UIFORK-7), and a restore confirmed while the view's own fetch of that version is
   still out does not share that fetch. A version fetch that fails shows its text through
   `errorDetail` (`Failed to restore version` when it has none), once, and sends no
-  restore; a restore that fails is shown by `useRestoreForkVersion`'s `onError` with the
-  same fallback, once. A failed restore changes nothing: the canvas, any preview or diff,
+  restore; a restore that fails is shown by `useRestoreForkVersion`'s `onError`, once:
+  a 4xx shows its text (the same fallback when it has none), and any other failure, a
+  503 included, says, in a toast that stays until dismissed, `No usable answer came
+  back, so the draft may have been replaced with the restored version. Reload the page
+  before editing to see the stored draft.`, since the reservations service answers 503
+  for a cabling 5xx or a lost cabling answer, either of which may follow a restore
+  cabling made (`REFUSES_WITH_4XX_ONLY`, issue #1782). The fork is read again after any
+  failed restore, without the message waiting for it, so the panel's restored-draft chip
+  shows what is stored. A failed restore changes nothing: the canvas, any preview or diff,
   and the view stay as they were (a view whose own load fails still exits as
   TOPO-UIFORK-7 says) (issue #1765). \
-  Enforced in: `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`) \
-  Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
+  Enforced in: `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`, `FORK_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_4XX_ONLY`) \
+  Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
   canvas, and exit restores the live draft; closing the panel exits the preview, and a
   failed fetch exits with a toast. \

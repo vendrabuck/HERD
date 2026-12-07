@@ -13,6 +13,7 @@ import {
 } from "@/api/ldapSync";
 import { useGroups } from "@/api/groups";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
 import { Modal } from "@/components/ui/Modal";
@@ -20,6 +21,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import type { LdapGroupMapping, LdapSyncRun } from "@/types/ldapSync.types";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function errorStatusCode(err: unknown): number | undefined {
   return (err as { response?: { status?: number } })?.response?.status;
@@ -41,6 +43,9 @@ const STALE_RUNNING_TITLE =
   'This run has been "running" for over 30 minutes and may belong to a crashed process; its counts may not be reliable.';
 
 const limit = 50;
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the mapping may have been deleted. Check the list before trying again.";
 
 export function LdapSyncPage() {
   const statusQuery = useLdapSyncStatus();
@@ -64,6 +69,11 @@ export function LdapSyncPage() {
   // --- Mappings section ---
   const [mappingsSkip, setMappingsSkip] = useState(0);
   const mappingsQuery = usePaginatedMappings(mappingsSkip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(mappingsQuery, ["ldap-sync", "mappings"]);
   const { data: mappingsPage, isLoading: mappingsLoading } = mappingsQuery;
   const mappingsState = loadState(mappingsQuery, noItems);
   const mappings = mappingsPage?.items ?? [];
@@ -159,6 +169,7 @@ export function LdapSyncPage() {
     if (!deleteTarget) return;
     try {
       await deleteMapping.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       // The warning banner refers to a specific mapping; once it's deleted
       // the warning no longer describes anything on screen.
       setCreateWarning((current) =>
@@ -166,7 +177,7 @@ export function LdapSyncPage() {
       );
       toast.success("Mapping deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete mapping"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete mapping");
     }
     setDeleteTarget(null);
   };
@@ -297,8 +308,8 @@ export function LdapSyncPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteTarget(m)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          {...listRead.hold(() => setDeleteTarget(m))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

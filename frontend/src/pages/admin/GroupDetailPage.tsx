@@ -8,8 +8,13 @@ import { useAllUsers } from "@/api/admin";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const REMOVE_MEMBERS_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the members may have been removed from the group. Check the list before trying again.";
 
 export function GroupDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -19,6 +24,12 @@ export function GroupDetailPage() {
 
   const groupQuery = useGroup(id);
   const { data: group } = groupQuery;
+  // A move reads the group again without waiting for that read (issue
+  // #1799), so the transfer list shows Loading after a move until that read
+  // lands or fails (useReadAfterAction): a moved user is never shown, or sent again, from the old member
+  // list. Any other read of the group (a window-focus refetch) leaves it as
+  // it is.
+  const membersRead = useReadAfterAction(groupQuery, ["groups", id]);
   // Issue #1320: an existing group whose fetch failed renders no form, so a
   // save can never overwrite a group the page never loaded.
   const groupState = isNew ? "loaded" : loadState(groupQuery, undefined, isPlainObject);
@@ -128,6 +139,7 @@ export function GroupDetailPage() {
   const handleAssign = async (ids: string[]) => {
     try {
       const result = await bulkAdd.mutateAsync({ groupId: id!, userIds: ids });
+      membersRead.succeeded();
       toast.success(`${result.added} member(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to add members");
@@ -138,10 +150,10 @@ export function GroupDetailPage() {
   const handleUnassign = async (ids: string[]) => {
     try {
       const result = await bulkRemove.mutateAsync({ groupId: id!, userIds: ids });
+      membersRead.succeeded();
       toast.success(`${result.removed} member(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove members");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_MEMBERS_ANSWER_LOST_TEXT, "Failed to remove members");
     }
   };
 
@@ -230,7 +242,7 @@ export function GroupDetailPage() {
               onUnassign={handleUnassign}
               availableLabel="Available Users"
               assignedLabel="Members"
-              isLoading={bulkAdd.isPending || bulkRemove.isPending}
+              isLoading={bulkAdd.isPending || bulkRemove.isPending || membersRead.waiting}
             />
           </div>
         )}

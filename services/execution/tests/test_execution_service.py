@@ -74,13 +74,57 @@ def test_extract_password_keys():
             },
         ]
     }
-    keys = extract_password_keys(template_data)
+    keys = extract_password_keys(template_data, {})
     assert keys == {"HERD_password", "HERD_enable_password"}
+    context = build_context(
+        {"field_data": {"username": "u", "password": "p", "ip_address": "i", "port": 22}},
+        uuid.uuid4(),
+        uuid.uuid4(),
+    )
+    assert extract_password_keys(template_data, context) == keys
 
 
 def test_extract_password_keys_empty():
-    assert extract_password_keys({}) == set()
-    assert extract_password_keys({"sections": []}) == set()
+    assert extract_password_keys({}, {}) == set()
+    assert extract_password_keys({"sections": []}, {}) == set()
+
+
+def test_extract_password_keys_names_every_field_entry_the_template_does_not_type():
+    """A device field the template does not define as a field of another type (a
+    renamed, re-cased, or removed field, a key never in any template) is withheld like
+    a password field; a key the template types otherwise, and every entry the builder
+    wrote, is not. A dynamic template's undefined keys are a recipe's returned
+    attributes and are withheld only when they spell a password field's key."""
+    sections = [
+        {
+            "fields": [
+                {"key": "admin_password", "type": "password"},
+                {"key": "host", "type": "string"},
+                {"key": "retyped", "type": "string"},
+            ]
+        }
+    ]
+    field_data = {
+        "admin_password": "a",
+        "host": "h",
+        "retyped": "r",
+        "password": "renamed",
+        "Admin_Password": "recased",
+        "legacy": "removed",
+        "never_typed": "n",
+    }
+    context = build_context({"name": "d", "field_data": field_data}, uuid.uuid4(), uuid.uuid4())
+    untyped = {"HERD_password", "HERD_Admin_Password", "HERD_legacy", "HERD_never_typed"}
+    for template_type in ("device", None):
+        template = {"sections": sections, "template_type": template_type}
+        assert extract_password_keys(template, context) == {"HERD_admin_password", *untyped}
+    dynamic = {"sections": sections, "template_type": "dynamic"}
+    assert extract_password_keys(dynamic, context) == {
+        "HERD_admin_password",
+        "HERD_Admin_Password",
+    }
+    # No template sections: every field entry, none of the builder's own.
+    assert extract_password_keys({}, context) == {f"HERD_{k}" for k in field_data}
 
 
 def test_redact_context():

@@ -2,9 +2,9 @@
 the config service writes them (ADR 0016 phase 6, OPS-CONFIG-35).
 
 The config service imports no herd_common and cannot import auth's app.config (the
-two services are both the package `app`), so this module is a standard-library copy
-of what auth does with these values, judged on the values auth would run with once
-the save makes config.json outrank the environment (OPS-SET-1):
+two services are both the package `app`), so this module is a copy of what auth does
+with these values, judged on the values auth would run with once the save makes
+config.json outrank the environment (OPS-SET-1):
 
 - the effective value of a key is the saved value, unless that is missing, null, or
   a string of white space only (auth's config loader then falls through to the
@@ -31,6 +31,10 @@ table of values and pins this module's verdict equal to theirs.
 from collections.abc import Mapping
 from string import ascii_letters, digits
 from urllib.parse import unquote, urlsplit
+
+from pydantic import TypeAdapter, ValidationError
+
+from app.config_schema import is_unset
 
 AUTH_METHODS = ("local", "ldap", "oidc")
 ID_TOKEN_ALGORITHMS = (
@@ -67,9 +71,8 @@ BOOLEAN_KEYS = ("OIDC_REQUIRE_HTTPS", "OIDC_BREAK_GLASS_LOCAL_SUPERADMIN")
 CHOICE_KEYS = {"AUTH_METHOD": AUTH_METHODS, "OIDC_ID_TOKEN_ALGORITHM": ID_TOKEN_ALGORITHMS}
 TEXT_KEYS = tuple(k for k in DEFAULTS if k not in BOOLEAN_KEYS and k not in CHOICE_KEYS)
 
-# pydantic's lax boolean: these strings, compared without case and without trimming.
-_TRUE_TEXT = frozenset({"1", "on", "t", "true", "y", "yes"})
-_FALSE_TEXT = frozenset({"0", "off", "f", "false", "n", "no"})
+# BOOLEAN_KEYS are `bool` fields in auth's Settings: read here as pydantic reads one.
+_BOOLEAN = TypeAdapter(bool)
 
 _CALLBACK_SUFFIX = "/oidc/callback"
 _REDIRECT_PATH_CHARACTERS = frozenset(ascii_letters + digits + "-._~/%")
@@ -103,17 +106,12 @@ USABILITY_MESSAGES = {
 }
 
 
-def _unset(value: object) -> bool:
-    """True where auth's config loader falls through to the environment."""
-    return value is None or (isinstance(value, str) and value.strip() == "")
-
-
 def effective_values(values: Mapping, env: Mapping[str, str]) -> dict:
     """The value auth runs with for each judged key, once `values` is the saved file."""
     resolved = {}
     for key, default in DEFAULTS.items():
         value = values.get(key)
-        if _unset(value):
+        if is_unset(value):
             value = env[key] if key in env else default
         resolved[key] = value
     return resolved
@@ -121,17 +119,10 @@ def effective_values(values: Mapping, env: Mapping[str, str]) -> dict:
 
 def read_boolean(value: object) -> bool | None:
     """pydantic's lax boolean reading of `value`, or None where it refuses one."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int | float):
-        return {0: False, 1: True}.get(value)
-    if isinstance(value, str):
-        lowered = value.lower()
-        if lowered in _TRUE_TEXT:
-            return True
-        if lowered in _FALSE_TEXT:
-            return False
-    return None
+    try:
+        return _BOOLEAN.validate_python(value)
+    except ValidationError:
+        return None
 
 
 def load_refusals(effective: Mapping) -> dict[str, str]:

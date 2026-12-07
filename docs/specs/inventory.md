@@ -189,7 +189,7 @@ in the same order (INV-STATUS-11).
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5 |
 | POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5 |
 | DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
@@ -515,6 +515,42 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   is left out of the body (issue #1654). \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`) \
   Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`an untouched description is sent as stored, with every other key as stored (#1654)`, `clearing the description on edit sends null and leaves every other key as before (#1654)`); `frontend/src/test/pages/TemplateEditorPage.UnsavedChanges.test.tsx` (`after an update that cleared the description the next Edit is clean and empty before a keystroke`)
+- **INV-TPL-31.** An update of a `dynamic` template whose sections do not keep one of
+  its password fields is refused with 409 `A password field of a dynamic template cannot
+  be removed, renamed, or retyped while instance devices of the template exist; wait for
+  those instances to be torn down, or end the reservations that hold them, then edit the
+  template` while any device of the template exists (an instance device row exists
+  until teardown deletes it, INV-DYN-7; the admin create refuses a dynamic template,
+  INV-DYN-8, so every such row is an instance; the count is the one INV-TPL-19 makes). A
+  password field is kept when the new sections still define that exact key, in any
+  section, as a field that counts as `password` (INV-RED-4): removing it, renaming it,
+  re-casing it (another key), or retyping it to `string`, `number`, `boolean`, or
+  `dropdown` does not keep it; moving it between sections, reordering, changing its
+  label, default, or `required`, adding a field, and editing, retyping, or removing a
+  non-password field all keep it. The refused update changes nothing, other fields of
+  the same body included. A template import that updates the template through the
+  same update rejects the row with the same words as its reason. With no instance
+  device, and on a `device` or `port` template, the update is not refused. The rule
+  keeps an instance's stored password value under a key the template types as
+  `password`: on a dynamic template a key the template does not define is kept as
+  stored (INV-RED-4). The update and an instance create are serialized on the template
+  row: a dynamic template update with sections reads the row `FOR UPDATE`, its stored
+  sections refreshed, before it judges the sections and counts the instances, and the
+  instance create (INV-DYN-1) reads it `FOR SHARE` before it validates the instance's
+  `field_data` and copies the template's defaults in, holding it until its insert
+  commits or rolls back; after a refused insert of a generated name it reads the row
+  again before the next name. So an update counts every instance whose create read the
+  row before it, and a create that reads the row after an update stores against the
+  updated sections. Each takes the template row before any other row and holds no other
+  template row. The other writers that lock the row: a template update without sections,
+  or of another type, locks it with its own UPDATE at commit; a template delete
+  (INV-TPL-19) with its DELETE at commit, after its unlocked counts; a device or port
+  insert takes a key-share lock on its template as its foreign key check (the admin
+  device create and a device import row refuse a dynamic template before inserting);
+  a template import updates each row through `update_template` and commits it on its
+  own, while a dry run holds every row it updated until the rehearsal ends. \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
+  Pinned by: `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_the_update_wait_and_then_refuse_it`, `test_an_open_update_makes_the_instance_create_wait_and_store_the_new_fields`, `test_a_generated_name_retry_reads_the_template_again_after_its_rollback`, `test_an_update_that_waited_judges_the_sections_stored_while_it_waited`); `services/common/tests/test_field_masking.py` (`test_each_change_to_a_templates_fields_keeps_or_drops_its_password_keys`, `test_a_duplicate_stored_key_is_one_password_key`, `test_a_stored_template_with_no_password_field_keeps_everything`); `services/inventory/tests/test_dynamic_template_password_fields.py` (`test_a_password_field_change_is_refused_while_an_instance_exists`, `test_a_password_field_change_is_allowed_with_no_instance`, `test_a_password_field_change_is_allowed_once_the_instances_are_torn_down`, `test_an_edit_that_keeps_every_password_field_is_allowed_with_an_instance`, `test_an_update_without_sections_is_allowed_with_an_instance`, `test_a_device_templates_password_field_change_is_not_refused`, `test_a_template_import_row_that_renames_a_password_field_is_rejected`, `test_the_refusal_text_is_the_one_the_service_raises`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).
@@ -613,6 +649,16 @@ deleted, and can be booked.
   Enforced in: `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders an error state when the device is not found`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the device`, `a failed template load says so where the device's fields would be`, `DevicePage: a refresh Retry reads Retrying..., is aria-disabled, and keeps focus`, `a refresh that answers 404 shows Device not found, not the stale device`, `keeps the record on screen and says the refresh failed, with Retry`)
 
+- **INV-DEV-17.** On a device whose template is not dynamic, the device page lists each
+  stored key the template does not define as a field under `Values with no template
+  field`, sorted, its value shown as `********` (an empty or null value as `-`), never
+  the stored text, for every role; the edit form lists them with a Remove button each,
+  and Save then sends the field data without the removed keys, while the keys left in
+  place are sent back unchanged (INV-FIELD-1). A dynamic instance's page lists none
+  (INV-RED-4). \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`UntypedFieldValues`, `DevicePage`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`, `withoutFieldKey`) \
+  Pinned by: `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`lists each untyped key with its value masked like a password field`, `lists nothing for a dynamic template, whose instance keeps a recipe's attributes`, `Remove drops the key from the field data Save sends`, `a Save that changes a typed field sends every untyped key back unchanged`, `names only keys no section defines, sorted, and keeps a key named like an inherited member`, `a %s sees each untyped key masked, whatever the answer holds (%s)`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_value_left_under_a_renamed_field_is_listed_masked_and_can_be_removed`)
+
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
 config actions (`device-configuration.md`); the health badge
@@ -629,9 +675,14 @@ dynamic-instance create.
 **Rules.**
 
 - **INV-FIELD-1.** A key the template does not define is refused with 422
-  `Unknown fields: <keys>`, except on the internal dynamic-instance create (INV-DYN-3). \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
-  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`)
+  `Unknown fields: <keys>`, except on the internal dynamic-instance create (INV-DYN-3).
+  A device or port update may carry such a key only with the very JSON value the row
+  already stores under it (the template changed after the value was written), which
+  keeps it; an update that leaves the key out removes it, and any other value (another
+  value, another JSON type, the key in another case, a key the row does not hold) is
+  the same 422 and writes nothing. \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `_same_json`, `update_device`); `services/inventory/app/services/port_service.py` (`update_port`) \
+  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_left_out`, `test_an_update_that_changes_or_adds_an_untyped_key_is_refused`, `test_a_kept_value_is_compared_as_json`)
 - **INV-FIELD-2.** A field that is missing, null, or the empty string takes its default
   when it has one. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
@@ -738,32 +789,63 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`, `_fetch_held_device_ids`); `services/inventory/app/routers/device_groups.py` (`get_visible_devices_endpoint`) \
   Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`)
 - **INV-RED-1.** Every non-admin device and port read (list, batch, single device, port
-  list, single port) replaces the value of each field the template declares as a
-  `password` field with `********`, keeping the key. \
-  Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`, `redact_field_data`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/routers/ports.py` (`_port_to_response`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`)
+  list, single port) replaces with `********` the value of each stored key treated as
+  password-typed (INV-RED-4), keeping the key. Every answer that carries a stored
+  `field_data` is built by `_device_to_response` or `_port_to_response`, which mask
+  through `redact_row_field_data`; a new route whose response carries `field_data`
+  fails `test_field_data_read_guard.py` until it is listed as an admin write, an
+  internal-token route, or a non-admin read, each checked against the route (the
+  guard's docstring states what each check sees), and a non-admin read must be one
+  the masking matrix of `test_field_data_untyped_keys.py` requests. \
+  Enforced in: `services/inventory/app/services/field_redaction.py` (`masked_field_keys`, `redact_row_field_data`, `redact_field_data`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/routers/ports.py` (`_port_to_response`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_get_device_masks_password_fields`, `test_non_admin_list_devices_masks_password_fields`, `test_batch_non_admin_gets_only_visible_with_passwords_redacted`); `services/inventory/tests/test_ports.py` (`test_port_password_field_redacted_for_non_admin`); `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`); `services/inventory/tests/test_field_data_read_guard.py` (`test_every_route_that_answers_field_data_is_listed_as_the_kind_it_is`, `test_every_non_admin_field_data_route_is_driven_by_the_matrix`, `test_the_route_check_fails_on_a_new_route_or_a_kind_the_route_is_not`, `test_every_answer_with_field_data_is_built_through_the_masking_rule`, `test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasses_it`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_the_matrix_drives_each_route_it_names`)
 - **INV-RED-2.** An empty or null password value is left as it is, so a masked value
   always means a secret is set. \
   Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_field_data`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_non_admin_empty_password_value_not_falsely_masked`)
-- **INV-RED-3.** Admin reads and the internal device read return password values in
-  clear. \
+- **INV-RED-3.** Admin reads and the internal device read return password values, and
+  every other stored value, in clear. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id`, `get_device_by_id_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_admin_get_device_returns_password_fields_unmasked`, `test_internal_get_device_returns_password_fields_unmasked`, `test_batch_admin_passwords_not_redacted`)
-- **INV-RED-4.** Redaction reads the device's current template: a value stored under a
-  key the template does not declare as `password` is returned as stored. \
-  Enforced in: `services/inventory/app/services/field_redaction.py` (`password_field_keys`) \
-  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_masking_follows_the_template_as_it_is_now`, `test_password_field_keys_names_only_password_typed_keys`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_admin_get_device_returns_password_fields_unmasked`, `test_internal_get_device_returns_password_fields_unmasked`, `test_batch_admin_passwords_not_redacted`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_admin_and_internal_reads_return_every_stored_value_in_clear`)
+- **INV-RED-4.** Redaction reads the row's current template, and a stored value is
+  treated as password-typed unless the template defines that exact key as a field of a
+  known type that is not `password` (`string`, `number`, `boolean`, `dropdown`): a key
+  the template defines as `password`, a key whose field has no type or a type outside
+  that set, and a key it does not define at all (a field renamed, re-cased, or removed
+  after the value was stored, or a key never in any template), are masked; a key the
+  template defines as a known non-password type (a field retyped from `password`
+  included) is returned as stored. A row whose template defines no field has every
+  non-empty value masked. On a dynamic template's instance device a key the template
+  does not define is the recipe's returned attribute (INV-DYN-3) and is returned as
+  stored, unless it equals a password field's key in another case (`docs/DRIVERS.md`,
+  Credentials in returned field_data). A dynamic template's password field cannot be
+  removed, renamed, re-cased, or retyped while an instance device of it exists, and the
+  update and an instance create are serialized on the template row (INV-TPL-31), so an
+  instance row holds a former password field's key only when it was stored before that
+  rule, or when the recipe itself returned that key after the field changed (a recipe
+  returns a credential only under a key the template declares as `password`,
+  `docs/DRIVERS.md`); the read rule for such a row is unchanged. "In another case" is one
+  comparison on every surface, `herd_common.field_masking.any_case_match`: two keys are
+  the same key in another case when `str.upper` (the form the driver child's environment
+  names a key by) gives them one form or `str.casefold` does, so a key spelled with a
+  dotless i (U+0131) where `pin` has an i is `pin` in another case (joined by
+  `str.upper`), and so is a key spelled with the Kelvin sign (U+212A) where `key` has a
+  k (joined by `str.casefold`). The rule is
+  `herd_common.field_masking.keys_treated_as_password`, the one execution and the
+  assistant's tools also ask. \
+  Enforced in: `services/common/herd_common/field_masking.py` (`keys_treated_as_password`, `defined_field_types`, `is_password_type`, `any_case_match`, `NON_PASSWORD_FIELD_TYPES`); `services/inventory/app/services/field_redaction.py` (`masked_field_keys`) \
+  Pinned by: `services/inventory/tests/test_device_read_visibility_gate.py` (`test_every_non_admin_read_masks_each_devices_own_password_fields`, `test_masking_follows_the_template_as_it_is_now`, `test_password_field_keys_names_only_password_typed_keys`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_every_non_admin_read_masks_each_stored_key_the_template_does_not_type`, `test_against_main_every_read_only_adds_masking_and_keeps_typed_fields`, `test_admin_and_internal_reads_return_every_stored_value_in_clear`, `test_a_row_with_no_template_masks_every_non_empty_value`, `test_a_template_rename_through_the_api_masks_the_value_left_under_the_old_key`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_masked`, `test_a_field_whose_type_is_missing_or_unknown_is_masked_like_a_password`, `test_the_known_non_password_types_are_the_template_schemas_other_types`); `services/common/tests/test_field_masking.py` (`test_every_key_history_on_a_device_or_port_template`, `test_a_field_retyped_from_password_to_text_is_shown_as_text`, `test_on_a_dynamic_template_an_undefined_key_is_kept_as_stored_unless_it_spells_a_password_key`, `test_a_template_that_defines_no_field_treats_every_key_as_password`, `test_malformed_sections_and_fields_define_nothing`, `test_a_key_defined_twice_is_password_if_either_definition_is`, `test_a_field_whose_type_is_missing_or_not_a_known_type_counts_as_password`, `test_each_known_non_password_type_is_shown`, `test_the_known_non_password_types`, `test_a_key_defined_twice_keeps_a_definition_with_no_type_as_password`, `test_a_key_that_either_fold_joins_to_a_password_fields_key_is_that_key_in_another_case`, `test_a_key_that_neither_fold_joins_is_another_key`, `test_each_fold_alone_misses_a_key_the_other_joins`, `test_any_case_match_reads_its_keys_once_and_matches_a_key_itself`, `test_folded_key_is_the_environment_variable_form`); `tests/integration/test_field_data_untyped_keys.py` (`test_a_renamed_password_field_keeps_the_stored_value_masked_for_a_non_admin`)
 - **INV-RED-5.** A non-admin template read (`GET /templates`, `GET /templates/{id}`)
-  replaces the `default` of every `password` field with `********` when it is a
-  non-empty string, because a device created without a value for the field stores that
-  default (INV-FIELD-2). An empty or null default and every non-password field are
+  replaces the `default` of every `password` field, and of every field whose type is
+  missing or outside the known non-password types (INV-RED-4), with `********` when it
+  is a non-empty string, because a device created without a value for the field stores
+  that default (INV-FIELD-2). An empty or null default and every other field are
   returned as stored, the sections are a copy (the stored template is never changed),
   and a payload with no role counts as a user. Admin, superadmin, create, update, and
   internal template reads return the default in clear; the template export is
   admin-only. \
-  Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_template_sections`); `services/inventory/app/routers/templates.py` (`_template_to_response`, `get_templates`, `get_template_by_id`) \
-  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`, `test_admin_template_create_and_update_answer_password_defaults_in_clear`, `test_every_template_of_a_non_admin_read_masks_its_own_password_defaults`)
+  Enforced in: `services/inventory/app/services/field_redaction.py` (`redact_template_sections`); `services/common/herd_common/field_masking.py` (`is_password_type`); `services/inventory/app/routers/templates.py` (`_template_to_response`, `get_templates`, `get_template_by_id`) \
+  Pinned by: `services/inventory/tests/test_template_default_redaction.py` (`test_non_admin_get_template_masks_password_defaults`, `test_non_admin_list_templates_masks_password_defaults`, `test_template_read_without_a_role_claim_is_masked`, `test_admin_template_reads_return_password_defaults_in_clear`, `test_internal_template_read_returns_password_defaults_in_clear`, `test_non_admin_read_does_not_rewrite_the_stored_default`, `test_redact_template_sections_never_mutates_its_input`, `test_redact_template_sections_masks_only_non_empty_password_defaults`, `test_admin_template_create_and_update_answer_password_defaults_in_clear`, `test_every_template_of_a_non_admin_read_masks_its_own_password_defaults`, `test_redact_template_sections_masks_a_default_whose_field_type_is_missing_or_unknown`)
 
 **Out of scope.** Cabling's and reservations' use of visibility (`topology.md`,
 `reservations.md`); granting user groups to device groups is section 8.9.
@@ -840,10 +922,12 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`PAGE_SIZE_OPTIONS`, `InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`changing the page-size selector updates the store, resets to the first page, and debounces a preferences patch`)
 - **INV-LIST-12.** When the listed rows change, an expanded row that is still listed
-  stays expanded, an expanded row that left the list is dropped, and the bulk selection
-  is cleared. \
+  stays expanded and an expanded row that left the list is dropped. The bulk selection
+  is tagged with the view it was made in (page, rows per page, applied search, and
+  filters): another view clears it, and under its own view it holds only listed rows,
+  so a row that left the list leaves it (issue #1782). \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`)
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`); `frontend/src/test/pages/InventoryPage.test.tsx` (`prunes expansion and clears selection when a filter changes the list`, `keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`)
 - **INV-LIST-13.** An expanded row lists the device's ports and, per port, the device
   and port it is cabled to, matched by port name. When the ports fetch fails, the row
   shows `Could not load this device's ports.` and the server's reason with Retry in place
@@ -1228,16 +1312,56 @@ download, delete); routes under `/drivers`. The package format is in
   Hypervisor-type driver`. Nothing is changed on a refusal. \
   Enforced in: `services/inventory/app/services/driver_service.py` (`update_driver`, `_assert_templates_allow_connection_type`) \
   Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_update_driver_used_by_device_template_to_hypervisor_is_409`, `test_update_recipe_used_by_dynamic_template_to_non_hypervisor_is_409`, `test_update_driver_connection_type_within_contract_still_succeeds`); `services/inventory/tests/test_driver_service_unit.py` (`test_driver_checks_read_only_the_templates_of_that_driver`)
-- **INV-DRV-12.** Replacing the file stores the new archive, deletes the old one when its
-  key differs (a failed delete is ignored), and updates the file name, size, and
-  SHA256. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_same_name_replace_keeps_the_archive_it_just_stored`)
+- **INV-DRV-12.** Replacing the file stores the new archive under a key of its own,
+  `<driver id>/<32 random hex digits>/<file name>` (issue #1811), so it never
+  overwrites the archive the row names, even under the same file name or the same
+  bytes; its last path component is the file name alone, as an upload's is, so a file
+  name an upload can store a replace can store too (on local storage with a 255-byte
+  name limit, at most 233 bytes, since the atomic write's temporary name adds 22), and
+  one an upload cannot store is refused by both with the same 500. Then one UPDATE
+  writes every column the replace owns (key, file name, size, SHA256, uploader, and
+  both capability flags) only while the row still has the key this request read: a
+  compare-and-swap, with no row lock held over the upload. When it matches no row,
+  nothing is committed, the new archive is deleted again, and the replace answers 404
+  `Driver package not found` when the driver is gone and 409 `Driver file was replaced
+  by another request during this upload; this file was not applied, upload it again`
+  when another replace committed first; so one row never mixes two uploads. After the
+  commit the old archive is deleted. Until the commit the row names the old archive,
+  which is still stored with the bytes its SHA256 describes. A failed UPDATE, and a
+  commit the database refuses (a constraint, or a value it will not store), answer
+  500 and delete the new archive again; a commit that fails any other way (a lost
+  connection, whose outcome is unknown) answers 500 and keeps both archives, so
+  whichever the row names is stored, and logs a warning with action
+  `driver_archive_kept`. A delete that fails, of the old archive after the commit or
+  of the new one after a refusal, leaves that archive as an orphan and logs a warning
+  with action `driver_archive_orphaned`. Both warnings carry the driver id and the
+  error's class name only, never a key, a file name, or the error's text. On local
+  storage a deleted replacement archive's `<32 hex>` directory is removed with it
+  when empty (it belongs to that one archive); a top-level `<driver id>` directory is
+  kept. The row's key is read as stored, so a row from before #1811, on an upload's
+  `<driver id>/<file name>` key, downloads, replaces, and deletes the same way, with no
+  migration. A download reads the row before it reads the archive, so one that read
+  the row just before a replacement committed can find the old archive already
+  deleted and answer 500; a retry reads the new row. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`replace_driver_file`, `replacement_storage_key`, `DRIVER_FILE_CHANGED_DETAIL`, `_remove_archive`, `_log_kept_archives`); `services/inventory/app/storage.py` (`delete_object`, `_remove_own_directory`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_replace_driver_file`); `services/inventory/tests/test_driver_service_unit.py` (`test_replace_driver_file_success`, `test_replace_driver_file_swallows_delete_error_for_old_key`); `tests/integration/test_driver_flow.py` (`test_replace_driver_file_updates_sha256`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_replace_moves_the_row_to_a_new_key_and_removes_the_old_archive`, `test_the_old_archive_is_still_stored_when_the_replace_commits`, `test_every_replace_stores_under_a_fresh_key_even_for_the_same_bytes`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_an_old_archive_that_cannot_be_removed_after_a_replace_is_logged_by_class_only`, `test_a_new_archive_that_cannot_be_removed_after_a_refused_replace_is_logged`, `test_a_file_name_an_upload_stores_is_replaced_under_the_same_name`, `test_a_file_name_one_byte_past_the_bound_is_refused_alike_by_upload_and_replace`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_overlapping_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_replace_that_read_the_row_before_a_delete_answers_404_and_stores_nothing`); `services/inventory/tests/test_driver_storage_offload.py` (`test_file_replace_parses_stores_and_deletes_off_the_event_loop`)
 - **INV-DRV-13.** A package any template references cannot be deleted (409
-  `Cannot delete driver: templates still reference it`); otherwise the archive delete
-  is attempted, its failure ignored, and the row removed. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`delete_driver`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`, `test_driver_checks_read_only_the_templates_of_that_driver`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`)
+  `Cannot delete driver: templates still reference it`). Otherwise one DELETE removes
+  the row and returns the key it held at that moment, the commit follows, and only
+  after the commit is that archive deleted (issue #1811): the archive the row named
+  when it was deleted, so a replace committed after this request read the row loses
+  no archive to it. A template committed by another request after the reference count
+  makes PostgreSQL's foreign key refuse the row delete (at the statement or the
+  commit); that answers the same 409. A DELETE that matches no row (another delete
+  committed first) answers 404 `Driver package not found`. Any other failure answers
+  500; when the DELETE or the commit failed with nothing committed, the row and its
+  archive stay and the driver still downloads, and a commit of unknown outcome keeps
+  the archive and logs a warning with action `driver_archive_kept`. An archive delete
+  that fails after the commit leaves the archive as an orphan and logs a warning with
+  action `driver_archive_orphaned`; the delete still answers 204. Both warnings carry
+  the driver id and the error's class name only. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`delete_driver`, `DRIVER_IN_USE_DETAIL`, `_remove_archive`, `_log_kept_archives`) \
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_delete_driver_referenced_by_template`, `test_delete_driver`); `services/inventory/tests/test_driver_service_unit.py` (`test_delete_driver_swallows_storage_delete_error`, `test_driver_checks_read_only_the_templates_of_that_driver`); `services/inventory/tests/test_driver_storage_offload.py` (`test_a_driver_referenced_by_a_template_is_refused_before_any_storage_call`); `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_delete_commits_the_row_delete_before_it_removes_the_archive`, `test_a_refused_row_delete_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_row_delete_answers_500_and_keeps_row_and_archive`, `test_a_delete_commit_of_unknown_outcome_keeps_the_archive_and_logs`, `test_an_archive_that_cannot_be_removed_after_a_delete_is_logged_by_class_only`, `test_each_replace_removes_the_archive_the_previous_one_stored`, `test_a_delete_overlapping_a_replace_removes_the_archive_the_row_named_last`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`, `test_a_delete_that_read_the_row_before_a_replace_removes_the_replacement`)
 - **INV-DRV-14.** Storage is MinIO when `MINIO_ENDPOINT` is set (the bucket is created
   at startup when missing) and the local directory `DRIVER_STORAGE_PATH` otherwise. \
   Enforced in: `services/inventory/app/storage.py` (`init_storage`) \
@@ -1264,10 +1388,11 @@ download, delete); routes under `/drivers`. The package format is in
   object store can hold those four threads, and the up to `MINIO_PART_THREADS` (3)
   threads the MinIO client starts for each multipart upload in addition to them, and
   so delay other driver uploads, replacements, downloads, and deletes, but not name
-  resolution, the event loop, or any other worker thread. Replacements and deletes
-  keep their pooled database connection while they wait on storage; create and
-  download hold none (a download gives its connection back before it waits for a
-  storage thread). When the app stops, the pool is shut down: a call still waiting
+  resolution, the event loop, or any other worker thread. A replacement keeps its
+  pooled database connection while it stores the new archive; create and download
+  hold none (a download gives its connection back before it waits for a storage
+  thread), and neither does an archive delete after a commit (a replacement's or a
+  delete's), since the commit gives the connection back. When the app stops, the pool is shut down: a call still waiting
   for a thread is cancelled and never runs, and the shutdown does not wait for a
   running call. \
   Enforced in: `services/inventory/app/storage.py` (`DRIVER_STORAGE_THREADS`, `storage_executor`, `run_on_storage_thread`, `shutdown_storage_executor`, `MINIO_PART_THREADS`); `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`, `download_driver`, `delete_driver`); `services/inventory/app/main.py` (`lifespan`) \
@@ -1305,12 +1430,20 @@ download, delete); routes under `/drivers`. The package format is in
   INV-DRV-20 and section 10 say. \
   Enforced in: `services/inventory/app/storage.py` (`_minio_http_client`, `init_storage`, `upload_object`, `MINIO_CONNECT_TIMEOUT_SECONDS`, `MINIO_READ_TIMEOUT_SECONDS`, `MINIO_RETRIES`, `MINIO_RETRY_STATUSES`, `MINIO_PART_THREADS`, `MINIO_POOL_CONNECTIONS`); `services/execution/app/services/driver_loader.py` (`download_driver_package`) \
   Pinned by: `services/inventory/tests/test_driver_storage_threads.py` (`test_the_minio_client_sends_through_a_pool_with_the_named_bounds`, `test_a_store_that_never_answers_is_given_up_after_the_retries`, `test_a_long_retry_after_is_not_waited_out`, `test_over_plain_http_a_whole_body_send_must_end_within_the_connect_timeout`, `test_each_request_of_a_storage_call_is_tried_as_its_method_allows`, `test_concurrent_multipart_uploads_never_overflow_the_connection_pool`)
-- **INV-DRV-20.** The archive is stored before the row changes: a storage failure on
-  create answers 500 and commits no row, and a storage failure on file replace answers
-  500 and leaves the row naming the old archive, which is still stored and still
-  downloads. \
-  Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`) \
-  Pinned by: `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_storage_failure_on_create_commits_no_row`, `test_a_storage_failure_on_replace_leaves_the_row_on_the_old_archive`)
+- **INV-DRV-20.** A committed driver row always names an archive that is stored and
+  holds the bytes its SHA256 describes, with that archive's size, file name, and
+  capability flags (issue #1811); a failure or a race at any step may leave an orphan
+  archive, never a row without its archive or a row describing other bytes. So the
+  archive is stored before the row changes, a replace writes the row only by the
+  compare-and-swap of INV-DRV-12, and an archive is deleted only once no committed row
+  names it: a storage failure on create answers 500 and commits no row; a
+  duplicate-name refusal of the create's commit deletes the archive it stored
+  (INV-DRV-9); a storage failure on file replace answers 500 and leaves the row naming
+  the old archive, which is still stored and still downloads; the replace's commit and
+  the old archive's delete are ordered as INV-DRV-12 says, and the delete's as
+  INV-DRV-13 says. \
+  Enforced in: `services/inventory/app/services/driver_service.py` (`create_driver`, `replace_driver_file`, `delete_driver`) \
+  Pinned by: `services/inventory/tests/test_driver_storage_consistency.py` (`test_a_storage_failure_on_create_commits_no_row`, `test_a_storage_failure_on_replace_leaves_the_row_on_the_old_archive`, `test_a_refused_replace_leaves_the_row_on_its_archive_and_removes_the_new_one`, `test_a_replace_commit_of_unknown_outcome_keeps_both_archives_and_logs`, `test_a_refused_row_delete_answers_the_in_use_409_and_keeps_row_and_archive`, `test_a_failed_row_delete_answers_500_and_keeps_row_and_archive`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_delete_overlapping_a_replace_removes_the_archive_the_row_named_last`); `services/inventory/tests/test_driver_archive_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_delete_answer_409_and_keep_both`, `test_overlapping_replaces_never_mix_two_uploads_in_one_row`, `test_a_delete_that_read_the_row_before_a_replace_removes_the_replacement`)
 - **INV-DRV-21.** On local storage a write replaces the object atomically (issue
   #1327 review): the bytes go to a dot-prefixed `.tmp` file in the same directory,
   which is renamed onto the key, so a read concurrent with any number of writes of the
@@ -1828,6 +1961,49 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
 `delete_device_checked` in `tests/integration/_device_teardown.py`; that is a test
 convention, not a service rule.
 
+- **INV-DEL-10.** A removal on an inventory page shows its outcome and then what is
+  stored (issue #1782). Every route behind them answers its 4xx and its 503 before it
+  removes anything and removes in one commit (the removal route table,
+  `frontend/src/test/removal/removalRoutes.ts`, gives each route's reason), so a refusal
+  (a 4xx, a 503) shows the server's text in a toast, or the page's fallback when it has
+  none; a removal with no usable answer (no answer, an unreadable one, a 500, a gateway
+  502 or 504) says it may have happened, in a toast that stays until dismissed: the
+  device page's delete (refusals worded by `deleteDeviceErrorMessage`, `No usable answer came back, so the device may have been deleted. Check the list before trying again.`),
+  the ports section's delete (refusals worded by `deletePortErrorText`, `No usable answer came back, so the port may have been deleted. Check the list before trying again.`),
+  and the deletes on the Templates, Drivers, Hypervisors, and Device Groups pages and the
+  device group page (`Failed to delete template`, `driver`, `hypervisor`, `device group`,
+  with the matching lost text), and the device group page's removal of devices and of
+  user groups (`Failed to remove devices`, `Failed to remove user groups`;
+  `No usable answer came back, so the devices may have been removed from the group. Check the list before trying again.`,
+  `No usable answer came back, so the user groups may have been removed from the device group. Check the list before trying again.`). The Inventory page's
+  Delete Selected sends one delete per device and folds each by the same rule: `Deleted
+  N device(s)`; `Deleted N, failed M` for refusals, with `K still cabled: remove their
+  cables first` when any was refused as cabled; and, for rows with no usable answer,
+  `No usable answer came back for K device(s), so it (they) may have been deleted. Check
+  the list before trying again.`, in a toast that stays until dismissed; Delete Selected
+  is disabled while its deletes are out. Whatever the outcome the page's list (and, for
+  the device page, the device) is read again, and no message waits for that read. After
+  a removal the server took (on the Hypervisors page, an edit too), nothing on the page
+  acts again on the old view, and before a success, or after the read after it, no read
+  holds anything (`useReadAfterAction`, issue #1799): every row's Delete on the
+  Templates, Drivers, and Device Groups pages and in the ports section, every row's Edit
+  and Delete on the Hypervisors page, and the Inventory page's Delete Selected after a
+  delete that took at least one device, are held (`aria-disabled`, their click ignored,
+  focus kept, so the Edit an edit dialog gives focus back to keeps it) from that success
+  until the list read after it (the one it started, or the next one when the page was
+  left before the answer) has landed or failed, whenever the rows shown were stored
+  before that success, the page left and opened again meanwhile included; when that read
+  fails they are free again and the page shows its load error, and a later read holds
+  nothing. After its own move the server took, either way, each of the device group
+  page's transfer lists shows `Loading...` in place of its items and arrows until the
+  group read after it has landed or failed, by the same rule. The device page and the
+  device group page leave for their list. The Inventory page's summary is built by
+  `summarizeBulk`, and a refused row and a row with no usable answer stay selected while
+  a deleted row leaves the selection with the list read (INV-LIST-12), as on the
+  Topologies and Reservations pages. \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/components/devices/PortsSection.tsx` (`handleDelete`); `frontend/src/pages/TemplatesPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DriversPage.tsx` (`handleDelete`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleDelete`, `handleRemoveDevices`, `handleRemovePermissions`); `frontend/src/pages/InventoryPage.tsx` (`handleBulkDelete`, `bulkDeletingRef`); `frontend/src/api/inventory.ts` (`useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`, `bulkAnswerLostSentence`, `toastBulkOutcome`); `frontend/src/pages/InventoryPage.tsx` (`listRead`); `frontend/src/lib/reservationBulk.ts` (`summarizeBulk`); `frontend/src/components/ui/TransferList.tsx` (`TransferList`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`, `the Inventory page's Delete Selected is disabled while its deletes are out, and a repeat sends nothing`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`, `says they may have been deleted, in the plural, when two rows get no usable answer`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`a window-focus refetch leaves the row actions free, and focus stays on the one the user is on`, `an invalidation by another component leaves the row actions free`, `a page change leaves the shown rows' actions free while the next page is read`, `after a delete the server took, the rows' Edit and Delete are held until its read lands, and a click or Enter does nothing`, `after an edit the server took, the Edit that opened the dialog keeps focus when it gets it back, and ignores Enter until the read lands`, `when the read after a success fails, the row actions come back and the page shows its load error`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`%s`, `holds data stored in the same millisecond as the success (it counts as before), and nothing stored after`, `from a success until the read it started lands, and not after: a later refetch holds nothing`, `held: aria-disabled, never disabled, and a click reaches neither the handler, nor an ancestor, nor a default action`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`); `frontend/src/test/removal/readAfterAction.test.tsx` (`leaving the page and coming back before the delete's read lands shows the old rows held: the second DELETE is never sent`, `leaving the page while the DELETE is out: when it is taken, the page shown again holds the old rows until its read lands`, `after the read a delete started has landed, a page change holds nothing while the next page is read`, `after the failed read, a later read holds nothing while it is out and replaces the rows when it lands`)
+
 ### 8.14 Dynamic-instance devices
 
 **What it does.** When a booking asks for a virtual instance, execution creates it on a
@@ -2069,7 +2245,7 @@ other error carries `detail` as a string or as the object shown.
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
 | 404 | `Template not found` | unknown template on read, update, or delete | INV-TPL-1, INV-TPL-15, INV-TPL-19 |
-| 404 | `Driver package not found` | unknown driver package | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
+| 404 | `Driver package not found` | unknown driver package, one deleted while a file replace or a delete of it was under way included | INV-DRV-1, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
 | 404 | `Hypervisor not found` | unknown hypervisor | INV-HYP-5, INV-HYP-7, INV-HYP-8 |
 | 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route | INV-GRP-1, INV-GRP-3, INV-GRP-4, INV-GRP-8, INV-GRP-9 |
 | 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids"}` | delete of a device a live reservation depends on | INV-DEL-3 |
@@ -2081,8 +2257,10 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Device is not a dynamic instance` | internal delete of a non-dynamic device | INV-DYN-7 |
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
 | 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced | INV-TPL-19 |
+| 409 | `A password field of a dynamic template cannot be removed, renamed, or retyped while instance devices of the template exist; ...` | a dynamic template update that does not keep a password field while an instance device of it exists | INV-TPL-31 |
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename | INV-DRV-8, INV-DRV-10 |
-| 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced | INV-DRV-13 |
+| 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
+| 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
 | 409 | `Cannot change connection_type: device templates use this driver, ...` or `Cannot change connection_type: dynamic templates use this driver, ...` | a driver connection-type change that breaks a template using it | INV-DRV-11 |
 | 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
@@ -2109,6 +2287,7 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
 | 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the driver archive could not be stored on upload or file replace; no row is committed or changed | INV-DRV-20 |
+| 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's UPDATE or commit failed, or a driver delete's DELETE or commit failed other than by the foreign key; whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit; no row is changed | INV-STATUS-10 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
 | 503 | `auth service unreachable while fetching group names` or `auth service returned <status> when fetching group names` | by-device group name lookup failed | INV-GRP-11 |
@@ -2131,7 +2310,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | inventory to cabling | cabling | `GET /internal/forks/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: fork wiring and connections naming the device | fail closed: 503 (INV-DEL-5) |
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |
 | inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code and, on a 200, `managed_by` are read | hypervisor secret exists and no service manages it | fail closed: 404 and 409 are 422, a managed secret is 422, a 200 without a readable `managed_by` and anything else 503 (INV-HYP-3, INV-HYP-4, INV-HYP-17) |
-| inventory to storage | local disk or MinIO | put, get, remove object, on the storage threads (INV-DRV-22), each MinIO request bounded by INV-DRV-23 | driver archives | upload or download failure, a MinIO timeout included, is unhandled (500); a delete failure is ignored (INV-DRV-12, INV-DRV-13) |
+| inventory to storage | local disk or MinIO | put, get, remove object, on the storage threads (INV-DRV-22), each MinIO request bounded by INV-DRV-23 | driver archives | upload or download failure, a MinIO timeout included, is unhandled (500); a delete, which comes only after the row's commit, that fails leaves an orphan archive and logs its error's class name only (INV-DRV-12, INV-DRV-13) |
 | inventory to execution, acl, reservations | | config schema, apply, and fire-time checks | device configuration | specified in `device-configuration.md` |
 
 The calls other services make to inventory are section 7.

@@ -5,6 +5,7 @@ import type {
   HypervisorUpdate,
 } from "@/types/hypervisor.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 
@@ -85,5 +86,8 @@ export function useDeleteHypervisor() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["hypervisors"] });
     },
+    // Whatever the failure, the list is read again, without making the
+    // caller's message wait for it (issue #1782).
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["hypervisors"] }),
   });
 }

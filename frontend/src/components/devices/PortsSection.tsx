@@ -9,18 +9,28 @@ import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer"
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 interface PortsSectionProps {
   deviceId: string;
   isAdmin?: boolean;
 }
 
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the port may have been deleted. Check the list before trying again.";
+
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(portsQuery, ["ports", deviceId]);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
   const portTemplatesQuery = useTemplates("port");
@@ -146,9 +156,10 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
     if (!deleteTarget) return;
     try {
       await deletePort.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Port deleted");
     } catch (err: unknown) {
-      toast.error(deletePortErrorText(err));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deletePortErrorText);
     }
     setDeleteTarget(null);
   };
@@ -255,8 +266,8 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                   <td className="px-3 py-1.5">
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(p)}
-                      className="text-red-500 hover:text-red-700"
+                      {...listRead.hold(() => setDeleteTarget(p))}
+                      className={`text-red-500 hover:text-red-700 ${HELD_CONTROL_CLASS}`}
                     >
                       Delete
                     </button>

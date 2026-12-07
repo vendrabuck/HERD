@@ -68,7 +68,7 @@ async def update_port(db: AsyncSession, port_id: uuid.UUID, data: PortUpdate) ->
         )
         template = template_result.scalar_one_or_none()
         if template:
-            validate_field_data(template, update_data["field_data"])
+            validate_field_data(template, update_data["field_data"], stored=port.field_data)
 
     # issue #1023: cabling names a port by its name, so a rename is refused
     # while any connection names the old one (409 port_cabled, 503 when

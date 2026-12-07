@@ -52,7 +52,6 @@ vi.mock("@/api/topologies", () => ({
   useBulkDeleteTopologies: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
-import { flushPending } from "../flushPending";
 import { TopologyPage } from "@/pages/TopologyPage";
 import type { TopologyListItem } from "@/types/topology.types";
 
@@ -295,7 +294,7 @@ describe("TopologyPage delete flow", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
-  it("keeps the confirm dialog open (deleteId retained) when the delete mutation fails", async () => {
+  it("closes the confirm dialog when the delete mutation fails, as after a success (issue #1782)", async () => {
     mockDeleteTopology.mutateAsync.mockRejectedValueOnce(new Error("boom"));
     renderPage();
     const rows = screen.getAllByRole("row").slice(1);
@@ -306,11 +305,11 @@ describe("TopologyPage delete flow", () => {
 
     await waitFor(() => expect(mockDeleteTopology.mutateAsync).toHaveBeenCalledTimes(1));
     // Issue #1142: the dialog stays MOUNTED (and keeps its title) when closed,
-    // so the title text proves nothing. Let the rejection settle, then read
-    // the dialog's own open state: still open for a retry, unlike a
-    // successful delete which closes it.
-    await flushPending();
-    expect(dialog).toHaveAttribute("open");
+    // so the title text proves nothing; read the dialog's own open state. A
+    // failure may have deleted the topology (a lost answer), so the dialog
+    // does not invite a retry; the hook has shown the failure and the list
+    // is read again (issue #1782).
+    await waitFor(() => expect(dialog).not.toHaveAttribute("open"));
   });
 });
 

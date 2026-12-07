@@ -13,8 +13,10 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Hypervisor } from "@/types/hypervisor.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 interface FormState {
   name: string;
@@ -38,10 +40,19 @@ const EMPTY_FORM: FormState = {
   deviceGroupId: "",
 };
 
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the hypervisor may have been deleted. Check the list before trying again.";
+
 export function HypervisorsPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const hypervisorsQuery = usePaginatedHypervisors(skip, limit);
+  // An edit or a delete reads the list again without waiting for that read
+  // (issue #1799), so the rows' Edit and Delete are held until it lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a row the server already changed is never acted on again from the old
+  // list.
+  const listRead = useReadAfterAction(hypervisorsQuery, ["hypervisors"]);
   const { data } = hypervisorsQuery;
   const state = loadState(hypervisorsQuery, noItems);
   const hypervisors = data?.items ?? [];
@@ -140,6 +151,7 @@ export function HypervisorsPage() {
           device_group_id: form.deviceGroupId || null,
         },
       });
+      listRead.succeeded();
       toast.success("Hypervisor updated");
       closeEditModal();
     } catch (err: unknown) {
@@ -151,9 +163,10 @@ export function HypervisorsPage() {
     if (!deleteTarget) return;
     try {
       await deleteHypervisor.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Hypervisor deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete hypervisor"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete hypervisor");
     }
     setDeleteTarget(null);
   };
@@ -439,14 +452,14 @@ export function HypervisorsPage() {
                       <td className="px-4 py-3">
                         <div className="flex gap-2">
                           <button
-                            onClick={() => openEditModal(h)}
-                            className="text-xs text-blue-600 hover:text-blue-800"
+                            {...listRead.hold(() => openEditModal(h))}
+                            className={`text-xs text-blue-600 hover:text-blue-800 ${HELD_CONTROL_CLASS}`}
                           >
                             Edit
                           </button>
                           <button
-                            onClick={() => setDeleteTarget(h)}
-                            className="text-xs text-red-600 hover:text-red-800"
+                            {...listRead.hold(() => setDeleteTarget(h))}
+                            className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                           >
                             Delete
                           </button>

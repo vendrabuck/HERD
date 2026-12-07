@@ -7,13 +7,18 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Grant, GrantCreate } from "@/types/acl.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reservation", "secret"];
 const PERMISSIONS: Grant["permission"][] = ["view", "manage"];
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the grant may have been deleted. Check the list before trying again.";
 
 export function GrantsPage() {
   const [skip, setSkip] = useState(0);
@@ -37,6 +42,11 @@ export function GrantsPage() {
     skip,
     limit,
   );
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(grantsQuery, ["grants"]);
   const { data } = grantsQuery;
   const state = loadState(grantsQuery, noItems);
   const grants = data?.items ?? [];
@@ -100,9 +110,10 @@ export function GrantsPage() {
     if (!deleteId) return;
     try {
       await deleteGrant.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Grant deleted");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to delete grant"));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete grant");
     }
     setDeleteId(null);
   };
@@ -253,8 +264,8 @@ export function GrantsPage() {
                       </td>
                       <td className="px-4 py-3">
                         <button
-                          onClick={() => setDeleteId(grant.id)}
-                          className="text-xs text-red-600 hover:text-red-800"
+                          {...listRead.hold(() => setDeleteId(grant.id))}
+                          className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

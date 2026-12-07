@@ -3,6 +3,7 @@ import uuid
 
 from fastapi import HTTPException
 from herd_common.driver_context import reserved_field_keys, reserved_field_keys_detail
+from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -211,6 +212,61 @@ def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> 
         raise HTTPException(status_code=422, detail=reserved_field_keys_detail(refused))
 
 
+# INV-TPL-31: the one refusal text of a dynamic template update that does not keep a
+# password field while instance devices of the template exist.
+PASSWORD_FIELD_IN_USE_DETAIL = (
+    "A password field of a dynamic template cannot be removed, renamed, or retyped "
+    "while instance devices of the template exist; wait for those instances to be "
+    "torn down, or end the reservations that hold them, then edit the template"
+)
+
+
+async def _refuse_password_field_change_with_instances(
+    db: AsyncSession, template: DeviceTemplate, data: TemplateUpdate
+) -> None:
+    """409 when an update of a dynamic template does not keep one of its password
+    fields while any instance device of the template exists (INV-TPL-31).
+
+    `password_keys_not_kept` decides what counts: a stored password field's key that
+    the new sections no longer define, exactly, as a field that counts as `password`
+    (removed, renamed, re-cased, or retyped). An instance device is any device row of
+    the template: teardown deletes the row (`delete_dynamic_instance_device`), so a
+    row that exists is a live instance, the same count `delete_template` makes.
+    The caller holds the template row `FOR UPDATE` (`_lock_template_row`), so an
+    instance create, which reads the row `FOR SHARE`, either committed before the
+    count or reads the updated row.
+    """
+    if template.template_type != DYNAMIC_TEMPLATE_TYPE:
+        return
+    new_sections = [section.model_dump() for section in data.sections]
+    if not password_keys_not_kept(template.sections, new_sections):
+        return
+    count = await db.execute(
+        select(func.count()).select_from(Device).where(Device.template_id == template.id)
+    )
+    if count.scalar():
+        raise HTTPException(status_code=409, detail=PASSWORD_FIELD_IN_USE_DETAIL)
+
+
+async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> DeviceTemplate | None:
+    """Read the template row again `FOR UPDATE`, its stored values refreshed; None
+    when the row is gone.
+
+    A dynamic template update with sections takes it before it reads the instance
+    count (INV-TPL-31): `create_dynamic_instance_device` reads the same row
+    `FOR SHARE` before it validates and stores an instance, so the two are serialized
+    on that row, each taking it before any other row. SQLite has no row locks and
+    ignores the clause.
+    """
+    result = await db.execute(
+        select(DeviceTemplate)
+        .where(DeviceTemplate.id == template_id)
+        .with_for_update(of=DeviceTemplate)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def report_reserved_field_keys(session_factory) -> None:
     """Log one warning per stored template that holds a reserved field key (#1785).
 
@@ -289,7 +345,12 @@ async def update_template(
         _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
         await _validate_driver_connection_type(db, template.template_type, driver_id)
     if data.sections is not None:
+        if template.template_type == DYNAMIC_TEMPLATE_TYPE:
+            template = await _lock_template_row(db, template_id)
+            if template is None:
+                return None
         _refuse_added_field_keys(template, data)
+        await _refuse_password_field_change_with_instances(db, template, data)
     if modified_by is not None:
         template.modified_by = modified_by
     if "sections" in update_data and update_data["sections"] is not None:

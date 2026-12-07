@@ -5,6 +5,7 @@ import { EditProfileDialog } from "@/components/admin/EditProfileDialog";
 import { displayName } from "@/lib/profileEdit";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import type { User } from "@/types/auth.types";
 
 interface UserManagementTableProps {
@@ -19,6 +20,11 @@ export function UserManagementTable({ currentUserId, showRoleControls = true }: 
   const { data } = usersQuery;
   const state = loadState(usersQuery, noItems);
   const setRole = useSetUserRole();
+  // A role change reads the list again without waiting for that read (issue
+  // #1799), so after one the role buttons are held until that read lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a role is never sent from the old row.
+  const listRead = useReadAfterAction(usersQuery, ["adminUsers"]);
   // The account whose Edit profile dialog is open (issue #1252), or null.
   const [editing, setEditing] = useState<User | null>(null);
 
@@ -110,14 +116,17 @@ export function UserManagementTable({ currentUserId, showRoleControls = true }: 
                   <td className="px-4 py-3">
                     {!isSuperadmin && !isSelf && (
                       <button
-                        onClick={() =>
-                          setRole.mutate({
-                            userId: user.id,
-                            role: user.role === "admin" ? "user" : "admin",
-                          })
-                        }
+                        {...listRead.hold(() =>
+                          setRole.mutate(
+                            {
+                              userId: user.id,
+                              role: user.role === "admin" ? "user" : "admin",
+                            },
+                            { onSuccess: listRead.succeeded },
+                          ),
+                        )}
                         disabled={disabled}
-                        className="text-xs text-blue-600 hover:text-blue-800 disabled:opacity-50"
+                        className={`text-xs text-blue-600 hover:text-blue-800 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                       >
                         {user.role === "admin" ? "Demote to user" : "Promote to admin"}
                       </button>

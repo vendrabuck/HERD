@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tansta
 import type { ProfileUpdate, User } from "@/types/auth.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages } from "./paging";
 
 async function fetchPaginatedUsers(skip = 0, limit = 50): Promise<PaginatedResponse<User>> {
@@ -53,7 +54,7 @@ export function useSetUserRole() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: setUserRole,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["adminUsers"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
   });
 }
 

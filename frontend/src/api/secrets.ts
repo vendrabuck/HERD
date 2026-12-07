@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SecretCreate, SecretRotateResult, SecretSummary, SecretUpdate } from "@/types/secret.types";
 import { hasFields, isString } from "@/lib/errors";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -95,7 +96,10 @@ export function useDeleteSecret() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteSecret,
-    onSettled: () => queryClient.invalidateQueries({ queryKey: SECRETS_KEY }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: SECRETS_KEY }),
   });
 }
 
@@ -107,6 +111,9 @@ export function useRotateSecretKeys() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: rotateSecretKeys,
-    onSettled: () => queryClient.invalidateQueries({ queryKey: SECRETS_KEY }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: SECRETS_KEY }),
   });
 }

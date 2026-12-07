@@ -17,19 +17,17 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pytest
-import yaml
 from app import config_store
 from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS
 from app.config_store import bootstrap_from_env, load_config
 from app.main import app
 from httpx import ASGITransport, AsyncClient
 
-CFG_PASSWORD = "test-config-pass"
-SERVICES_DIR = Path(__file__).resolve().parents[2]
-REPO_ROOT = SERVICES_DIR.parent
+from tests._compose import REPO_ROOT, load_compose, service_environment, tracked_compose_files
+
+SERVICES_DIR = REPO_ROOT / "services"
 DATABASE_KEYS = ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB")
 GOOD = {
     "AUTH_SECRET_KEY": "0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -44,14 +42,6 @@ OLD_FILE = {
     "POSTGRES_DB": "page-db",
 }
 DOT_ENV = {"POSTGRES_USER": "herd", "POSTGRES_PASSWORD": "env-password", "POSTGRES_DB": "herd"}
-
-
-@pytest.fixture
-async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
-        resp = await c.post("/login", json={"password": CFG_PASSWORD})
-        c.headers["Authorization"] = f"Bearer {resp.json()['token']}"
-        yield c
 
 
 def _write(values: dict) -> bytes:
@@ -188,7 +178,7 @@ print(json.dumps({"database_url": Settings().database_url}))
 
 
 def _compose() -> dict:
-    return yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    return load_compose("docker-compose.yml")
 
 
 def _render(line: str, env: dict) -> str:
@@ -202,10 +192,8 @@ def _database_url_line(service: str) -> str:
 
 DATABASE_SERVICES = sorted(
     name
-    for name, block in yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())[
-        "services"
-    ].items()
-    if "DATABASE_URL" in ((block or {}).get("environment") or {})
+    for name, block in _compose()["services"].items()
+    if "DATABASE_URL" in service_environment(block)
 )
 
 
@@ -274,42 +262,12 @@ def test_outside_compose_a_service_derives_the_url_from_the_files_database_value
 # --- compose ---
 
 
-def _compose_files() -> list[Path]:
-    out = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "ls-files", "-z"], capture_output=True, check=True
-    ).stdout.decode()
-    names = [p for p in out.split("\0") if p]
-    pattern = re.compile(r"(docker-)?compose[\w.-]*\.ya?ml")
-    return [REPO_ROOT / p for p in names if pattern.fullmatch(Path(p).name)]
-
-
-class _Loader(yaml.SafeLoader):
-    """Reads compose's `!override` and `!reset` tags as their plain values."""
-
-
-for _tag in ("!override", "!reset"):
-    _Loader.add_constructor(
-        _tag,
-        lambda loader, node: (
-            loader.construct_mapping(node, deep=True)
-            if isinstance(node, yaml.MappingNode)
-            else loader.construct_sequence(node, deep=True)
-            if isinstance(node, yaml.SequenceNode)
-            else loader.construct_scalar(node)
-        ),
-    )
-
-
 def test_no_compose_file_hands_the_config_service_a_database_credential():
     """The config service neither shows nor uses the database credentials, so no
     compose file gives its container one."""
-    files = _compose_files()
-    assert REPO_ROOT / "docker-compose.yml" in files
-    for path in files:
-        compose = yaml.load(path.read_text(), Loader=_Loader) or {}
-        config = ((compose.get("services") or {}).get("config")) or {}
-        environment = config.get("environment") or {}
-        if isinstance(environment, list):
-            environment = dict(e.split("=", 1) if "=" in e else (e, None) for e in environment)
-        held = set(environment) & {*DATABASE_KEYS, "DATABASE_URL"}
-        assert held == set(), (path.name, held)
+    files = tracked_compose_files()
+    assert "docker-compose.yml" in files
+    for name in files:
+        config = (load_compose(name).get("services") or {}).get("config")
+        held = set(service_environment(config)) & {*DATABASE_KEYS, "DATABASE_URL"}
+        assert held == set(), (name, held)
