@@ -1015,3 +1015,22 @@ def test_a_schema_error_carries_the_escapes_a_run_stores(expression, escaped):
         "error": "RuntimeError: schema " + escaped,
     }
     json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+
+def test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores():
+    """A step whose driver exits with no answer reports the sandbox's error and the
+    child's stderr, which is driver text: a NUL in it is its JSON escape (stderr is
+    decoded with replacement characters, so it holds no surrogate)."""
+    exiting = GOOD_DRIVER.replace(
+        '        return {"success": True, "state": "simulated"}',
+        "        import sys\n"
+        "        sys.stderr.write('device said ' + chr(0) + ' then left')\n"
+        "        sys.stderr.flush()\n"
+        "        import os\n"
+        "        os._exit(3)",
+    )
+    report = run(good_package_b64(**{"driver.py": exiting}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["status"]["error"] == (
+        "driver process exited with status 3: device said \\u0000 then left"
+    )

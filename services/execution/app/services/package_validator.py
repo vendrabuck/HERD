@@ -407,9 +407,10 @@ def _validation_error_text(result: dict) -> str | None:
     model (ADR 0005). So rebuild "Class: message" here from the fields the
     sandbox passes alongside the sanitized error.
 
-    The message and stderr are driver text, so the text comes back with each NUL and
+    The message and stderr are driver text, so that text comes back with each NUL and
     surrogate code point as its JSON escape (`driver_sandbox.driver_value_text`, as a
-    run's stored error has them), and the report can always be sent (CFG-VAL-9).
+    run's stored error has them), and the report can always be sent (CFG-VAL-9). The
+    sandbox's own `error` is fixed text the service wrote and is returned as it is.
     """
     exception_class = result.get("exception_class")
     if exception_class:
@@ -417,7 +418,7 @@ def _validation_error_text(result: dict) -> str | None:
     error = result.get("error")
     if not result.get("success") and error and result.get("stderr"):
         return driver_value_text(f"{error}: {result['stderr'].strip()}")
-    return driver_value_text(error)
+    return error
 
 
 def _run_dry_run_lifecycle(package_dir: Path) -> dict:
