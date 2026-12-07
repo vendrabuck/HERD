@@ -12,14 +12,20 @@ the context the site actually runs, and to keeping it:
 - an AST scan of `app/`, over every function and method (a function nested in another
   is scanned on its own too): in a function that binds a name to a call of a context
   builder (`build_context`, `_build_recipe_context`), `extract_password_keys` is called
-  with that name as its second argument;
+  with that name as its context (the second positional argument, or else the `context`
+  keyword);
 - every call of `extract_password_keys` is the value of an assignment to one name, on
   its own or joined with `|` (a recipe's secret keys); that name is read after the
   call, and no statement after the call, in source order within the function, binds it
   again (an assignment, an annotated assignment with a value, an augmented assignment
   other than `|=`, a `for` or `with` target, or `:=`) or calls a method on it that
   removes members (`clear`, `discard`, `remove`, `pop`, `difference_update`,
-  `intersection_update`, `symmetric_difference_update`);
+  `intersection_update`, `symmetric_difference_update`). `|=` is accepted: the keys are
+  a `driver_sandbox.PasswordKeys`, a `frozenset`, so `keys |= other` rebinds the name
+  to `PasswordKeys.__or__`'s result, which holds every key it held. A method that adds
+  members (`add`, `update`) is not looked for, and neither it nor a removing method
+  exists on a `PasswordKeys`, so such a call also fails when it runs; the scan reports
+  a removing one before that;
 - the device's `field_data` is read (the string constant `field_data`, or an attribute
   named `field_data`) only in the places `FIELD_DATA_READS` lists with their reason, each
   named by its file and its outermost function, a method as `Class.method`, and code
@@ -39,6 +45,7 @@ import ast
 import inspect
 from pathlib import Path
 
+import pytest
 from app.services import execution_service
 
 APP_DIR = Path(execution_service.__file__).resolve().parents[1]
@@ -81,13 +88,17 @@ def _builder_names(function: ast.AST) -> set[str]:
 
 
 def _exclusion_contexts(function: ast.AST) -> set[str]:
-    """The names passed as the context to `extract_password_keys` in `function`."""
+    """The names passed as the context to `extract_password_keys` in `function`: the
+    second positional argument, or else the `context` keyword."""
     names = set()
     for node in ast.walk(function):
         if isinstance(node, ast.Call) and _called_name(node) == "extract_password_keys":
-            args = list(node.args) + [k.value for k in node.keywords if k.arg == "context"]
-            if len(args) >= 2 and isinstance(args[1], ast.Name):
-                names.add(args[1].id)
+            if len(node.args) >= 2:
+                context = node.args[1]
+            else:
+                context = next((k.value for k in node.keywords if k.arg == "context"), None)
+            if isinstance(context, ast.Name):
+                names.add(context.id)
     return names
 
 
@@ -303,6 +314,16 @@ def test_the_scan_fails_on_a_site_that_judges_another_context_or_reads_field_dat
             _SITE + "    password_keys: set = set()\n",
         ),
         "the computed keys are emptied": (_SITE, _SITE + "    password_keys.clear()\n"),
+        "a member is discarded": (_SITE, _SITE + "    password_keys.discard('HERD_x')\n"),
+        "the computed keys are bound again by a for loop": (
+            _SITE,
+            _SITE + "    for password_keys in [set()]:\n        pass\n",
+        ),
+        "a keyword call judges another context": (
+            "password_keys = extract_password_keys(template_data, context)",
+            "password_keys = extract_password_keys(template_data=template_data, "
+            "context=dict(context))",
+        ),
         "the computed keys are narrowed": (_SITE, _SITE + "    password_keys &= set()\n"),
         "the computed keys are discarded unbound": (
             _SITE,
@@ -323,16 +344,35 @@ def test_the_scan_fails_on_a_site_that_judges_another_context_or_reads_field_dat
 
 def test_a_union_with_the_secret_keys_and_a_later_union_are_kept():
     """The recipe sites' shape (`extract_password_keys(...) | secret_keys`) and an added
-    `|=` keep the keys; the honest tree has both shapes or neither, and the scan
-    accepts them."""
+    `|=`, which rebinds the name to a `PasswordKeys` holding every key it held, are
+    accepted; so is an added `.add`, which the scan does not look for and which a
+    `PasswordKeys` does not have (`test_untyped_field_entries.py` pins that)."""
+    source = (APP_DIR / "services" / "execution_service.py").read_text()
+    for added in ("    password_keys |= set()\n", "    password_keys.add('HERD_x')\n"):
+        mutated = dict(_trees())
+        mutated["services/execution_service.py"] = ast.parse(
+            source.replace(
+                _SITE,
+                "    password_keys = extract_password_keys(template_data, context) | set()\n"
+                + added,
+                1,
+            )
+        )
+        assert _scan(mutated) == [], added
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "extract_password_keys(template_data=template_data, context=context)",
+        "extract_password_keys(template_data, context=context)",
+        "extract_password_keys(context=context, template_data=template_data)",
+    ],
+)
+def test_the_scan_accepts_the_context_passed_by_keyword(call):
     source = (APP_DIR / "services" / "execution_service.py").read_text()
     mutated = dict(_trees())
     mutated["services/execution_service.py"] = ast.parse(
-        source.replace(
-            _SITE,
-            "    password_keys = extract_password_keys(template_data, context) | set()\n"
-            "    password_keys |= set()\n",
-            1,
-        )
+        source.replace(_SITE, f"    password_keys = {call}\n", 1)
     )
     assert _scan(mutated) == []

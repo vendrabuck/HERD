@@ -20,14 +20,20 @@ A non-admin read masks the stored values `field_redaction.masked_field_keys` nam
   one (`DeviceResponse(...)`, `DeviceResponse.model_validate(...)`, an alias, a
   subclass); each builder calls `redact_row_field_data`; `field_redaction` itself masks
   only through `masked_field_keys`; and nothing in `app/routers` reads a `.field_data`
-  attribute outside those two builders.
+  attribute outside those two builders, except the places `OTHER_FIELD_DATA_READS`
+  lists with their reason (a request body's `field_data`, read to store it). A response
+  class is seen by its name or as an attribute (`module.DeviceResponse`); outside an
+  annotation, every use counts, a keyword argument other than `response_model=`
+  included.
 
 Limits: the walk sees a route's declared `response_model` only, so a route that returns
 a plain dict or a `Response` holding a device's `field_data` without a response model is
 not seen. The `admin write` check sees the dependency, not that the route answers only
 after it; the `internal token` check sees that the endpoint names the token check, not
 that the check guards the answer. The AST scan sees names, so a response class reached
-through `getattr` or another module's attribute under another name is not seen. The
+through `getattr` or another module's attribute under another name is not seen, and a
+read of `field_data` through `getattr(device, "field_data")` or another computed name
+is not seen. The
 bulk export is a file answer with no response model: it is admin-only and returns values
 in clear by rule (INV-BULK-3).
 """
@@ -298,6 +304,21 @@ def test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasse
             "    answer = DeviceResponse\n"
             + _INTERNAL_READ_RETURN.replace(
                 "_device_to_response(device)", "answer(**vars(device))"
+            ),
+        ),
+        "a route validates through a module attribute": (
+            devices,
+            _INTERNAL_READ_RETURN,
+            _INTERNAL_READ_RETURN.replace(
+                "_device_to_response(device)",
+                "schemas_device.DeviceResponse.model_validate(device, from_attributes=True)",
+            ),
+        ),
+        "a route passes the class as a keyword argument": (
+            devices,
+            _INTERNAL_READ_RETURN,
+            _INTERNAL_READ_RETURN.replace(
+                "_device_to_response(device)", "_answer(device, model=DeviceResponse)"
             ),
         ),
         "a subclass of the response": (

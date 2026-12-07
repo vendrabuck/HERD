@@ -537,19 +537,29 @@ def test_a_kept_value_is_compared_as_json(kept, sent, same):
 # --- one comparison for "in another case", and field types that count as password ---
 
 
-def test_a_recipe_attribute_spelled_with_a_dotless_i_is_masked_like_its_password_field():
-    """`pın` folds to `PIN` (`herd_common.field_masking.folded_key`, the driver
-    environment's naming), so on a dynamic instance it is the `pin` password field's key
-    in another case and is masked, as execution withholds it and the assistant's tools
-    drop it."""
+# A spelling of a password field's key that one fold joins to it and the other keeps
+# apart: `str.upper` joins a dotless i (U+0131) to `i`, `str.casefold` joins the Kelvin
+# sign (U+212A) to `k`. `herd_common.field_masking.any_case_match` matches under either.
+OTHER_SPELLINGS = {
+    "dotless i, joined by upper": ("pin", "p\u0131n"),
+    "Kelvin sign, joined by casefold": ("key", "\u212aey"),
+}
+
+
+@pytest.mark.parametrize("case", list(OTHER_SPELLINGS))
+def test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_masked(case):
+    """On a dynamic instance a stored key the template does not define is masked when it
+    is a password field's key in another case under `str.upper` or `str.casefold`, as
+    execution withholds it and the assistant's tools drop it."""
+    field, spelling = OTHER_SPELLINGS[case]
     template = DeviceTemplate(
         template_type="dynamic",
-        sections=[{"name": "S", "fields": [{"key": "pin", "label": "P", "type": "password"}]}],
+        sections=[{"name": "S", "fields": [{"key": field, "label": "P", "type": "password"}]}],
     )
-    stored = {"pin": "1234", "pın": "5678", "mgmt": "10.0.0.9"}
+    stored = {field: "1234", spelling: "5678", "mgmt": "10.0.0.9"}
     assert field_redaction.redact_row_field_data(template, stored) == {
-        "pin": MASK,
-        "pın": MASK,
+        field: MASK,
+        spelling: MASK,
         "mgmt": "10.0.0.9",
     }
 

@@ -341,6 +341,34 @@ async def _holder_of_request_id(db: AsyncSession, request_id: uuid.UUID | None) 
     return await _get_device_by_request_id(db, request_id)
 
 
+async def _dynamic_template_and_field_data(
+    db: AsyncSession, template_id: uuid.UUID, given: dict[str, Any] | None
+) -> tuple[DeviceTemplate, dict[str, Any]]:
+    """The dynamic template, read `FOR SHARE`, and a copy of `given` validated
+    against it with the template's defaults filled in.
+
+    The shared lock is held until the instance's insert commits or rolls back, so a
+    dynamic template update with sections, which reads the row `FOR UPDATE` before it
+    counts the template's instances (`template_service._lock_template_row`,
+    INV-TPL-31), waits for this create and then counts its row, and a create that
+    starts while such an update is open waits for it and validates against the
+    updated sections. SQLite has no row locks and ignores the clause.
+    """
+    result = await db.execute(
+        select(DeviceTemplate)
+        .where(DeviceTemplate.id == template_id)
+        .with_for_update(read=True, of=DeviceTemplate)
+    )
+    template = result.scalar_one_or_none()
+    if not template:
+        raise HTTPException(status_code=422, detail="Template not found")
+    if template.template_type != "dynamic":
+        raise HTTPException(status_code=422, detail="Template is not a dynamic template")
+    field_data = dict(given or {})
+    validate_field_data(template, field_data, allow_unknown=True)
+    return template, field_data
+
+
 async def create_dynamic_instance_device(
     db: AsyncSession,
     template_id: uuid.UUID,
@@ -365,15 +393,8 @@ async def create_dynamic_instance_device(
     return-existing cases: the response body is the same device shape either way,
     so the consumer needs no branching on a 200-vs-201 distinction.
     """
-    result = await db.execute(select(DeviceTemplate).where(DeviceTemplate.id == template_id))
-    template = result.scalar_one_or_none()
-    if not template:
-        raise HTTPException(status_code=422, detail="Template not found")
-    if template.template_type != "dynamic":
-        raise HTTPException(status_code=422, detail="Template is not a dynamic template")
-
-    field_data = dict(field_data or {})
-    validate_field_data(template, field_data, allow_unknown=True)
+    given = field_data
+    template, field_data = await _dynamic_template_and_field_data(db, template_id, given)
 
     # Fast path: a redelivery whose request_id already has a device converges on
     # it without re-inserting. The insert paths below look again after a unique
@@ -419,6 +440,9 @@ async def create_dynamic_instance_device(
                 if existing is not None:
                     return existing
                 n += 1
+                # The refused insert rolled back, which let go of the template row:
+                # read it again FOR SHARE and validate against what it holds now.
+                _, field_data = await _dynamic_template_and_field_data(db, template_id, given)
         if device is None:
             raise HTTPException(
                 status_code=409,

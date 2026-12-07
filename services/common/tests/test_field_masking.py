@@ -10,6 +10,7 @@ port, and a dynamic template, and over malformed templates.
 import pytest
 from herd_common.field_masking import (
     NON_PASSWORD_FIELD_TYPES,
+    any_case_match,
     defined_field_types,
     folded_key,
     is_password_type,
@@ -169,30 +170,60 @@ def test_a_key_defined_twice_keeps_a_definition_with_no_type_as_password():
         assert keys_treated_as_password([{"fields": fields}], "device", ["k"]) == {"k"}
 
 
-# --- "in another case" is one comparison: the environment's own --------------------
+# --- "in another case" is one comparison, under either fold -----------------------
 #
-# `folded_key` is `str.upper`. Dotless i (U+0131) and long s (U+017F) upper-case to I
-# and S, so `p\u0131n` and `pa\u017f\u017fword` are `pin` and `password` in another
-# case; `casefold` and `lower` keep them apart. The Kelvin sign (U+212A) upper-cases to
-# itself, so `\u212aey` is not `key` in another case, though `casefold` and `lower`
-# fold it to `k`.
+# `any_case_match` joins two keys when `str.upper` gives them one form or `str.casefold`
+# does. `str.upper` maps dotless i (U+0131) to I, which `str.casefold` keeps; it maps
+# long s (U+017F) to S, as `str.casefold` maps it to s; and it keeps the Kelvin sign
+# (U+212A) as it is, which `str.casefold` maps to k. So `p\u0131n` is `pin` in another
+# case by `str.upper` alone, `\u212aey` is `key` by `str.casefold` alone, and
+# `pa\u017f\u017fword` is `password` by both. A capital I with a dot (U+0130) is `I` or
+# `i` under neither fold, so `p\u0130n` is another key than `pin`.
 
-ONE_KEY = [("p\u0131n", "pin"), ("pa\u017f\u017fword", "password"), ("PaSsWoRd", "password")]
-TWO_KEYS = [("\u212aey", "key"), ("pin2", "pin")]
+ONE_KEY = {
+    "dotless i, joined by upper only": ("p\u0131n", "pin"),
+    "Kelvin sign, joined by casefold only": ("\u212aey", "key"),
+    "long s, joined by both": ("pa\u017f\u017fword", "password"),
+    "sharp s, joined by both": ("pa\u00dfword", "password"),
+    "ASCII case, joined by both": ("PaSsWoRd", "password"),
+}
+TWO_KEYS = {
+    "capital I with a dot, joined by neither": ("p\u0130n", "pin"),
+    "another key": ("pin2", "pin"),
+}
 
 
-@pytest.mark.parametrize(("stored", "field"), ONE_KEY)
-def test_a_key_that_folds_to_a_password_fields_key_is_that_key_in_another_case(stored, field):
-    assert folded_key(stored) == folded_key(field)
+@pytest.mark.parametrize("case", list(ONE_KEY))
+def test_a_key_that_either_fold_joins_to_a_password_fields_key_is_that_key_in_another_case(
+    case,
+):
+    stored, field = ONE_KEY[case]
+    assert any_case_match([field])(stored)
     sections = [{"fields": [{"key": field, "type": "password"}]}]
     assert keys_treated_as_password(sections, "dynamic", [stored]) == {stored}
 
 
-@pytest.mark.parametrize(("stored", "field"), TWO_KEYS)
-def test_a_key_that_folds_otherwise_is_another_key(stored, field):
-    assert folded_key(stored) != folded_key(field)
+@pytest.mark.parametrize("case", list(TWO_KEYS))
+def test_a_key_that_neither_fold_joins_is_another_key(case):
+    stored, field = TWO_KEYS[case]
+    assert not any_case_match([field])(stored)
     sections = [{"fields": [{"key": field, "type": "password"}]}]
     assert keys_treated_as_password(sections, "dynamic", [stored]) == set()
+
+
+def test_each_fold_alone_misses_a_key_the_other_joins():
+    """Why the comparison takes both: neither fold alone joins every case above."""
+    assert folded_key("p\u0131n") == folded_key("pin")
+    assert "p\u0131n".casefold() != "pin".casefold()
+    assert "\u212aey".casefold() == "key".casefold()
+    assert folded_key("\u212aey") != folded_key("key")
+
+
+def test_any_case_match_reads_its_keys_once_and_matches_a_key_itself():
+    match = any_case_match(key for key in ["pin", "key"])
+    assert match("pin") and match("PIN") and match("Key")
+    assert not match("pins")
+    assert not any_case_match([])("pin")
 
 
 def test_folded_key_is_the_environment_variable_form():

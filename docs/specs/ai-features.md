@@ -1205,11 +1205,11 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   field whose type is missing or outside the known non-password types, and a key the
   template does not define as a field at all, except that on a dynamic template a key the
   template does not define is kept unless it equals a password field's key in another
-  case (`herd_common.field_masking.folded_key`, the comparison inventory and execution
-  use). A row with no template id has every key dropped, on any template type; when the
+  case (`herd_common.field_masking.any_case_match`: the same key under `str.upper` or
+  under `str.casefold`, the comparison inventory and execution use). A row with no template id has every key dropped, on any template type; when the
   template cannot be read, `field_data` is emptied entirely. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_spelled_with_a_dotless_i_is_dropped_like_its_password_field`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`)
 - **AI-TOOL-5.** `get_device_current_config` answers `{has_config: false}` when the
   device has no config version. Otherwise it reads the newest version's id from
   inventory's listing (`limit=1`), refuses a listing item without an id as a tool error,

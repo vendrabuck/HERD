@@ -28,21 +28,26 @@ under one. On a dynamic template a key the template does not define is therefore
 treated as password-typed only when it equals one of the template's password field
 keys in another case.
 
-"In another case" is one comparison everywhere: two keys are the same key in another
-case when `folded_key` gives them the same form. `folded_key` is `str.upper`, the form
-under which the driver child's environment names a context entry
-(`driver_sandbox.context_to_env_vars`), so two keys it folds together are one
-environment variable there.
+"In another case" is one comparison everywhere, `any_case_match`: two keys are the
+same key in another case when `str.upper` gives them the same form or `str.casefold`
+does. `folded_key` is `str.upper`, the form under which the driver child's environment
+names a context entry (`driver_sandbox.context_to_env_vars`), so two keys it folds
+together are one environment variable there; `casefold` also joins keys `str.upper`
+keeps apart (the Kelvin sign and `k`), and `str.upper` joins keys `casefold` keeps
+apart (a dotless i and `i`), so the decision is at least as strict as either fold.
+`folded_key` stays the environment's naming; a masking decision never compares keys
+by it alone.
 
 A dynamic template's password field cannot be removed, renamed, or retyped while an
 instance device of it exists (`password_keys_not_kept`, asked by inventory's
-`template_service.update_template`, INV-TPL-31), so an instance's stored password
-value stays under a key its template types as `password`.
+`template_service.update_template`, INV-TPL-31), and that update and an instance
+create are serialized on the template row, so a value an instance stores under one of
+its template's password field keys stays under a key the template types as `password`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 DYNAMIC_TEMPLATE_TYPE = "dynamic"
@@ -58,12 +63,27 @@ def is_password_type(field_type: Any) -> bool:
 
 
 def folded_key(key: str) -> str:
-    """The form two keys share when they are the same key in another case.
+    """The form the driver child's environment names a context entry by: `str.upper`,
+    so keys it folds together are one environment variable there.
 
-    `str.upper`: the driver child's environment names every context entry by this
-    form, so keys it folds together are one environment variable there.
+    Whether a key is another spelling of a password field's key is `any_case_match`,
+    which also joins keys this form keeps apart.
     """
     return key.upper()
+
+
+def any_case_match(keys: Iterable[str]) -> Callable[[str], bool]:
+    """A test of whether a key is one of `keys`, in the same or in another case.
+
+    THE comparison for "in another case" on every masking surface: a key matches when
+    `folded_key` (`str.upper`) gives it the form of one of `keys`, or `str.casefold`
+    does. Each fold joins some keys the other keeps apart (`str.upper` a dotless i and
+    `i`, `str.casefold` the Kelvin sign and `k`), so a match under either is a match.
+    """
+    keys = list(keys)
+    upper_forms = {folded_key(key) for key in keys}
+    casefold_forms = {key.casefold() for key in keys}
+    return lambda key: folded_key(key) in upper_forms or key.casefold() in casefold_forms
 
 
 def defined_field_types(sections: Any) -> dict[str, Any]:
@@ -109,9 +129,9 @@ def keys_treated_as_password(
     one device's or port's `field_data`. See the module docstring for the rule.
     """
     types = defined_field_types(sections)
-    folded_password_keys = {
-        folded_key(key) for key, ftype in types.items() if is_password_type(ftype)
-    }
+    spells_a_password_key = any_case_match(
+        key for key, ftype in types.items() if is_password_type(ftype)
+    )
     dynamic = template_type == DYNAMIC_TEMPLATE_TYPE
     treated: set[str] = set()
     for key in keys:
@@ -119,7 +139,7 @@ def keys_treated_as_password(
             if is_password_type(types[key]):
                 treated.add(key)
             continue
-        if not dynamic or folded_key(key) in folded_password_keys:
+        if not dynamic or spells_a_password_key(key):
             treated.add(key)
     return treated
 

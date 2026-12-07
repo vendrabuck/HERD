@@ -164,23 +164,34 @@ def test_a_password_field_still_withholds_every_spelling_of_its_key():
     }
 
 
-def test_a_recipe_attribute_spelled_with_a_dotless_i_is_one_key_with_a_password_field():
-    """`folded_key` is `str.upper`, the environment's own naming: `pın` and `pin`
-    are one variable, so on a dynamic template `pın` is withheld and masked like the
-    `pin` password field, as inventory and the assistant's tools treat it."""
+# A spelling of a password field's key that one fold joins to it and the other keeps
+# apart: `str.upper` joins a dotless i (U+0131) to `i`, `str.casefold` joins the Kelvin
+# sign (U+212A) to `k`. `herd_common.field_masking.any_case_match` matches under either.
+OTHER_SPELLINGS = {
+    "dotless i, joined by upper": ("pin", "p\u0131n"),
+    "Kelvin sign, joined by casefold": ("key", "\u212aey"),
+}
+
+
+@pytest.mark.parametrize("case", list(OTHER_SPELLINGS))
+def test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_withheld(case):
+    """On a dynamic template a stored key the template does not define is withheld and
+    masked when it is a password field's key in another case under `str.upper` or
+    `str.casefold`, as inventory masks it and the assistant's tools drop it."""
+    field, spelling = OTHER_SPELLINGS[case]
     template = {
         "template_type": "dynamic",
-        "sections": [{"fields": [{"key": "pin", "type": "password"}]}],
+        "sections": [{"fields": [{"key": field, "type": "password"}]}],
     }
     context = build_context(
-        {"field_data": {"pin": "1234", "pın": "5678", "mgmt": "10.0.0.9"}},
+        {"field_data": {field: "1234", spelling: "5678", "mgmt": "10.0.0.9"}},
         uuid.uuid4(),
         uuid.uuid4(),
     )
     keys = extract_password_keys(template, context)
     stored = redact_context_for_logging(context, keys)
     env = context_to_env_vars(context, exclude=keys)
-    assert (stored["HERD_pin"], stored["HERD_pın"], stored["HERD_mgmt"]) == (
+    assert (stored[f"HERD_{field}"], stored[f"HERD_{spelling}"], stored["HERD_mgmt"]) == (
         MASK,
         MASK,
         "10.0.0.9",
@@ -189,16 +200,95 @@ def test_a_recipe_attribute_spelled_with_a_dotless_i_is_one_key_with_a_password_
     assert env["HERD_MGMT"] == "10.0.0.9"
 
 
+@pytest.mark.parametrize("case", list(OTHER_SPELLINGS))
+def test_a_password_fields_key_matches_a_typed_field_either_fold_joins_to_it(case):
+    """A `password` field's key is matched in any case (#1796) under either fold, a
+    field the template types as text under that other spelling included."""
+    field, spelling = OTHER_SPELLINGS[case]
+    template = {
+        "sections": [
+            {"fields": [{"key": field, "type": "password"}, {"key": spelling, "type": "string"}]}
+        ]
+    }
+    context = build_context(
+        {"field_data": {field: "p1", spelling: "p2"}}, uuid.uuid4(), uuid.uuid4()
+    )
+    keys = extract_password_keys(template, context)
+    assert withheld_context_keys(context, keys) == {f"HERD_{field}", f"HERD_{spelling}"}
+
+
+def test_a_field_with_no_type_withholds_a_typed_field_spelled_like_it_in_another_case():
+    """A field whose type is missing counts as `password`, so its key withholds every
+    entry whose key matches it in any case: template `host` (no type) beside `HOST`
+    (`string`), stored `{host, HOST}`, withholds and masks both."""
+    template = {
+        "template_type": "device",
+        "sections": [{"fields": [{"key": "host"}, {"key": "HOST", "type": "string"}]}],
+    }
+    context = build_context(
+        {"field_data": {"host": "no-type-value", "HOST": "10.0.0.5"}},
+        uuid.uuid4(),
+        uuid.uuid4(),
+    )
+    keys = extract_password_keys(template, context)
+    assert keys.any_case() == {"HERD_host"}
+    assert withheld_context_keys(context, keys) == {"HERD_host", "HERD_HOST"}
+    env = context_to_env_vars(context, exclude=keys)
+    stored = redact_context_for_logging(context, keys)
+    assert (stored["HERD_host"], stored["HERD_HOST"]) == (MASK, MASK)
+    assert "HERD_HOST" not in env
+    assert {"no-type-value", "10.0.0.5"}.isdisjoint(env.values())
+
+
 # --- PasswordKeys: what each set operation keeps ------------------------------------
 
+# Three spellings of one variable: a typed field's entry, and two the template does not
+# define.
+SPELLINGS = {"HERD_host": "typed", "HERD_HOST": "untyped", "HERD_Host": "u2"}
 
-def test_password_keys_keeps_exact_through_a_union_either_way():
+
+def test_password_keys_keeps_exact_through_a_union_with_it_on_the_left_or_a_frozenset():
     keys = PasswordKeys({"HERD_pw"}, {"HERD_HOST"})
-    for union in (keys | {"HERD_secret_x"}, {"HERD_secret_x"} | keys, keys | frozenset()):
+    for union in (keys | {"HERD_secret_x"}, frozenset({"HERD_secret_x"}) | keys, keys | set()):
         assert isinstance(union, PasswordKeys)
         assert union.exact == {"HERD_HOST"}
     assert (keys | {"HERD_secret_x"}).any_case() == {"HERD_pw", "HERD_secret_x"}
     assert set(keys) == {"HERD_pw", "HERD_HOST"}
+
+
+def test_a_union_assignment_rebinds_to_a_union_that_matches_the_added_keys_in_any_case():
+    """`keys |= other` rebinds through `PasswordKeys.__or__`: an added key given exact
+    before is matched in any case after, so every spelling of it is withheld."""
+    keys = original = PasswordKeys({"HERD_pw"}, {"HERD_HOST"})
+    assert withheld_context_keys(SPELLINGS, keys) == {"HERD_HOST"}
+    keys |= {"HERD_HOST"}
+    assert keys is not original and original.exact == {"HERD_HOST"}
+    assert isinstance(keys, PasswordKeys) and keys.exact == frozenset()
+    assert withheld_context_keys(SPELLINGS, keys) == set(SPELLINGS)
+    assert withheld_context_keys(SPELLINGS, keys) == withheld_context_keys(
+        SPELLINGS, original | {"HERD_HOST"}
+    )
+
+
+def test_password_keys_has_no_method_that_changes_it_in_place():
+    keys = PasswordKeys({"HERD_pw"}, {"HERD_HOST"})
+    for method in (
+        "add",
+        "update",
+        "discard",
+        "remove",
+        "pop",
+        "clear",
+        "difference_update",
+        "intersection_update",
+        "symmetric_difference_update",
+        "__ior__",
+        "__iand__",
+        "__isub__",
+        "__ixor__",
+    ):
+        assert not hasattr(keys, method), method
+    assert isinstance(keys, frozenset)
 
 
 def test_a_key_given_both_ways_is_matched_in_any_case():
@@ -212,10 +302,17 @@ def test_a_key_given_both_ways_is_matched_in_any_case():
 
 
 def test_any_other_set_operation_matches_every_member_in_any_case():
-    """A plain set made from it withholds more, never less."""
-    context = {"HERD_host": "typed", "HERD_HOST": "untyped"}
+    """A plain set or frozenset made from it, a plain set on the left of `|` included,
+    withholds more, never less."""
     keys = PasswordKeys((), {"HERD_HOST"})
-    assert withheld_context_keys(context, keys) == {"HERD_HOST"}
-    for plain in (set(keys), keys.copy(), keys & {"HERD_HOST"}, keys - set()):
+    assert withheld_context_keys(SPELLINGS, keys) == {"HERD_HOST"}
+    for plain in (
+        set(keys),
+        keys.copy(),
+        keys & {"HERD_HOST"},
+        keys - set(),
+        {"HERD_x"} | keys,
+        keys.union({"HERD_x"}),
+    ):
         assert not isinstance(plain, PasswordKeys)
-        assert withheld_context_keys(context, plain) == {"HERD_host", "HERD_HOST"}
+        assert withheld_context_keys(SPELLINGS, plain) == set(SPELLINGS)

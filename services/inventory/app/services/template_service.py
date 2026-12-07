@@ -232,6 +232,9 @@ async def _refuse_password_field_change_with_instances(
     (removed, renamed, re-cased, or retyped). An instance device is any device row of
     the template: teardown deletes the row (`delete_dynamic_instance_device`), so a
     row that exists is a live instance, the same count `delete_template` makes.
+    The caller holds the template row `FOR UPDATE` (`_lock_template_row`), so an
+    instance create, which reads the row `FOR SHARE`, either committed before the
+    count or reads the updated row.
     """
     if template.template_type != DYNAMIC_TEMPLATE_TYPE:
         return
@@ -243,6 +246,25 @@ async def _refuse_password_field_change_with_instances(
     )
     if count.scalar():
         raise HTTPException(status_code=409, detail=PASSWORD_FIELD_IN_USE_DETAIL)
+
+
+async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> DeviceTemplate | None:
+    """Read the template row again `FOR UPDATE`, its stored values refreshed; None
+    when the row is gone.
+
+    A dynamic template update with sections takes it before it reads the instance
+    count (INV-TPL-31): `create_dynamic_instance_device` reads the same row
+    `FOR SHARE` before it validates and stores an instance, so the two are serialized
+    on that row, each taking it before any other row. SQLite has no row locks and
+    ignores the clause.
+    """
+    result = await db.execute(
+        select(DeviceTemplate)
+        .where(DeviceTemplate.id == template_id)
+        .with_for_update(of=DeviceTemplate)
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
 
 
 async def report_reserved_field_keys(session_factory) -> None:
@@ -323,6 +345,10 @@ async def update_template(
         _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
         await _validate_driver_connection_type(db, template.template_type, driver_id)
     if data.sections is not None:
+        if template.template_type == DYNAMIC_TEMPLATE_TYPE:
+            template = await _lock_template_row(db, template_id)
+            if template is None:
+                return None
         _refuse_added_field_keys(template, data)
         await _refuse_password_field_change_with_instances(db, template, data)
     if modified_by is not None:

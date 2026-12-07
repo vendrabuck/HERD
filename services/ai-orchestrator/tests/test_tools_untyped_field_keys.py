@@ -149,16 +149,25 @@ async def test_a_row_with_no_template_id_has_every_key_dropped(tool):
         assert json.dumps(value) not in content
 
 
+# A spelling of a password field's key that one fold joins to it and the other keeps
+# apart: `str.upper` joins a dotless i (U+0131) to `i`, `str.casefold` joins the Kelvin
+# sign (U+212A) to `k`. `herd_common.field_masking.any_case_match` matches under either.
+OTHER_SPELLINGS = {
+    "dotless i, joined by upper": ("pin", "p\u0131n"),
+    "Kelvin sign, joined by casefold": ("key", "\u212aey"),
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
-async def test_a_recipe_attribute_spelled_with_a_dotless_i_is_dropped_like_its_password_field(
-    tool,
-):
-    """`p\u0131n` folds to `PIN` (`herd_common.field_masking.folded_key`, the driver
-    environment's naming), so on a dynamic template it is the `pin` password field's key
-    in another case and is dropped, as inventory masks it and execution withholds it."""
-    sections = [{"name": "S", "fields": [{"key": "pin", "type": "password"}]}]
-    stored = {"pin": "1234", "p\u0131n": "5678", "mgmt": "10.0.0.9"}
+@pytest.mark.parametrize("case", list(OTHER_SPELLINGS))
+async def test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped(tool, case):
+    """On a dynamic template a stored key the template does not define is dropped when
+    it is a password field's key in another case under `str.upper` or `str.casefold`,
+    as inventory masks it and execution withholds it."""
+    field, spelling = OTHER_SPELLINGS[case]
+    sections = [{"name": "S", "fields": [{"key": field, "type": "password"}]}]
+    stored = {field: "1234", spelling: "5678", "mgmt": "10.0.0.9"}
     field_data, _ = await _tool_field_data("dynamic", tool, sections=sections, stored=stored)
     assert field_data == {"mgmt": "10.0.0.9"}
 
