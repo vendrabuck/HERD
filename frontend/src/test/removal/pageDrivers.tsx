@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { expect } from "vitest";
 import { http, HttpResponse, type HttpHandler } from "msw";
 
 import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
@@ -21,6 +22,8 @@ import { ApiTokensPage } from "@/pages/admin/ApiTokensPage";
 import { SecretsPage } from "@/pages/admin/SecretsPage";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 import { WebhooksPage } from "@/pages/admin/WebhooksPage";
+import { ApplyJobsPanel } from "@/components/device-config/ApplyJobsPanel";
+import { AIApplyConfirmModal } from "@/components/reservations/AIApplyConfirmModal";
 
 /**
  * How `removalPages.test.tsx` drives one row of the removal route table
@@ -756,6 +759,102 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     fallback: "Failed to delete webhook",
     lost: lostText("the webhook"),
   },
+  // The job cancelled is the second of two rows, so a cache write that
+  // reaches only the first row fails the repeat case.
+  "components/device-config/ApplyJobsPanel.tsx#useCancelApplyJob": {
+    element: () => <ApplyJobsPanel deviceId="dev-1" />,
+    path: "/inventory/:id",
+    entry: "/inventory/dev-1",
+    read: {
+      path: "/api/inventory/devices/dev-1/apply-jobs",
+      answer: () => page([OTHER_APPLY_JOB, APPLY_JOB]),
+      after: () => page([OTHER_APPLY_JOB, { ...APPLY_JOB, status: "cancelled" }]),
+    },
+    others: () => [],
+    removal: { method: "delete", path: "/api/inventory/apply-jobs/:id", ok: noContent },
+    start: async (repeat) => {
+      const cell = repeat ? screen.queryByText("admin") : await screen.findByText("admin");
+      const button = cell ? within(cell.closest("tr") as HTMLElement).queryByRole("button", { name: "Cancel" }) : null;
+      if (button) fireEvent.click(button);
+    },
+    done: { toast: "Cancelled" },
+    shown: () => {
+      const row = screen.getByText("admin").closest("tr") as HTMLElement;
+      return within(row).queryByText("cancelled") !== null && within(row).queryByRole("button", { name: "Cancel" }) === null;
+    },
+    fallback: "Cancel failed",
+    lost: lostText("the scheduled apply", "cancelled"),
+  },
+  "components/reservations/AIApplyConfirmModal.tsx#useCancelApplyJobById": {
+    element: () => (
+      <AIApplyConfirmModal
+        pendingApply={{
+          job_id: "job-1",
+          version_id: "ver-1",
+          device_id: "dev-1",
+          dry_run: true,
+          scheduled_for: NOW,
+        }}
+        planText="Add a route."
+        onClose={() => {}}
+      />
+    ),
+    path: "/reservations",
+    entry: "/reservations",
+    read: {
+      path: "/api/inventory/apply-jobs/job-1",
+      answer: () => ({ ...APPLY_JOB, dry_run: true }),
+      after: () => ({ ...APPLY_JOB, dry_run: true, status: "cancelled" }),
+    },
+    others: () => [],
+    removal: { method: "delete", path: "/api/inventory/apply-jobs/:id", ok: noContent },
+    start: async (repeat) => {
+      // A disabled Cancel dry-run ignores the click, as a user's would be.
+      const button = repeat
+        ? screen.queryByRole("button", { name: "Cancel dry-run" })
+        : await screen.findByRole("button", { name: "Cancel dry-run" });
+      if (!button) return;
+      if (!repeat) await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+    },
+    done: { toast: "Dry-run cancelled." },
+    // The harness's onClose leaves the review open: it shows the stored status.
+    shown: () => screen.queryByText("Dry-run cancelled.") !== null,
+    fallback: "Failed to cancel dry-run",
+    lost: "No usable answer came back, so the dry-run may have been cancelled. Check its status here before trying again.",
+  },
+};
+
+const OTHER_APPLY_JOB = {
+  id: "job-0",
+  device_id: "dev-1",
+  version_id: "ver-1",
+  scheduled_for: "2030-01-02T00:00:00Z",
+  reservation_id: null,
+  dry_run: false,
+  status: "pending",
+  run_id: null,
+  error: null,
+  created_by: "user-1",
+  author_name: "operator",
+  created_at: NOW,
+  fired_at: null,
+};
+
+const APPLY_JOB = {
+  id: "job-1",
+  device_id: "dev-1",
+  version_id: "ver-1",
+  scheduled_for: "2030-01-01T00:00:00Z",
+  reservation_id: null,
+  dry_run: false,
+  status: "pending",
+  run_id: null,
+  error: null,
+  created_by: "user-1",
+  author_name: "admin",
+  created_at: NOW,
+  fired_at: null,
 };
 
 const LATER = "2026-01-01T00:05:00Z";

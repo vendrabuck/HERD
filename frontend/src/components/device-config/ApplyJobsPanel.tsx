@@ -1,11 +1,25 @@
 import toast from "react-hot-toast";
-import { APPLY_JOBS_PAGE_SIZE, useApplyJobs, useCancelApplyJob } from "@/api/deviceConfigJobs";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  APPLY_JOBS_PAGE_SIZE,
+  useApplyJobs,
+  isCancelOut,
+  useCancelApplyJob,
+  useCancelsOut,
+} from "@/api/deviceConfigJobs";
 import type { ApplyJob } from "@/api/deviceConfigJobs";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { PageCapNotice } from "@/components/ui/PageCapNotice";
-import { errorDetail } from "@/lib/errors";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
+
+/** A cancel with no usable answer (CFG-UI-5): the route may have committed it. */
+const CANCEL_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the scheduled apply may have been cancelled. Check the list before trying again.";
 
 const STATUS_COLORS: Record<string, string> = {
   pending: "text-yellow-700",
@@ -20,7 +34,15 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   // One page on each 10-second poll, never a walk of every page (issue #1590);
   // PageCapNotice says when more jobs exist than the page holds.
   const query = useApplyJobs(deviceId, 0, APPLY_JOBS_PAGE_SIZE);
-  const cancelJob = useCancelApplyJob(deviceId);
+  const queryClient = useQueryClient();
+  const cancelJob = useCancelApplyJob();
+  const cancelsOut = useCancelsOut();
+  const user = useAuthStore((s) => s.user);
+  // The route's own rule (CFG-JOB-10): only the job's creator, or an admin or
+  // superadmin, may cancel; it checks no device grant and no visibility, so
+  // this is exactly the set it accepts and the Cancel of any other job, which
+  // would always answer 403, is not offered.
+  const mayCancel = (job: ApplyJob) => isAdminRole(user?.role) || job.created_by === user?.id;
   const state = loadState(query, noItems);
 
   // Hidden only on an answered empty list: a failed read shows LoadError, and a
@@ -32,12 +54,24 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
   const page = state === "loaded" ? query.data : undefined;
   const jobs = page?.items ?? [];
 
+  // A job's Cancel is held while a cancel of that job is out, from this panel
+  // or from anywhere else under the QueryClient (useCancelsOut), and its click
+  // checks the mutation cache itself (isCancelOut), so a repeat sends nothing
+  // even before the held state is drawn. A 204, or the route's 409 for a job
+  // already cancelled (isAlreadyCancelled, which the hook reads as done), shows
+  // the job cancelled before the mutation settles, so its Cancel is gone, not
+  // held, from then on (issue #1812). The route refuses (403, 404, 409, 422)
+  // before its compare-and-swap changes anything, a 409 after it only when the
+  // swap changed nothing, and it has no 503 of its own, so the shared outcome
+  // rule holds: a refusal shows the server's detail, any other failure says
+  // the cancel may have happened.
   const handleCancel = async (job: ApplyJob) => {
+    if (isCancelOut(queryClient, job.id)) return;
     try {
       await cancelJob.mutateAsync(job.id);
       toast.success("Cancelled");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Cancel failed"));
+      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Cancel failed");
     }
   };
 
@@ -87,11 +121,11 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
                       {j.run_id ? j.run_id.slice(0, 8) : "-"}
                     </td>
                     <td className="py-1 text-right">
-                      {j.status === "pending" && (
+                      {j.status === "pending" && mayCancel(j) && (
                         <button
                           type="button"
-                          onClick={() => handleCancel(j)}
-                          className="text-xs text-red-600 hover:text-red-800 px-2 py-0.5 rounded hover:bg-red-50"
+                          {...holdControl(cancelsOut.has(j.id), () => void handleCancel(j))}
+                          className={`text-xs text-red-600 hover:text-red-800 px-2 py-0.5 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
                         >
                           Cancel
                         </button>
