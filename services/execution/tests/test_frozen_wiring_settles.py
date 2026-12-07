@@ -966,3 +966,619 @@ async def test_an_l2_build_failure_with_no_new_allocation_keeps_the_rows_own():
         0,
         allocation,
     )
+
+
+# --- Issue #1814: the teardown's park keeps the row held for its own removal -------
+#
+# The teardown parks a FAILED intended-ACTIVE row and then drives its removal with no
+# claim. A parked row is FAILED intended RELEASED with attempts 0, which the retry
+# tick's due select and the claim's compare-and-swap admit on a frozen reservation, so
+# a park that cleared the stamp let the tick drive the same removal during the
+# teardown's own. The park now leaves the row held; the teardown's release or failure
+# write clears the stamp, and a teardown that stops before either leaves a stamp that
+# expires by itself. Every layer the teardown parks is covered: L1, L2, and L3.
+
+
+def _utc(stamp):
+    """A `claimed_until` read back from SQLite has no time zone; it is UTC."""
+    from datetime import timezone
+
+    if stamp is not None and stamp.tzinfo is None:
+        return stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+async def _stamp(layer: str, row_id):
+    async with TestSessionLocal() as s:
+        return _utc((await s.get(MODEL[layer], row_id)).claimed_until)
+
+
+def _hold_budget(layer: str, routes: int = 1):
+    """The hold a teardown park writes: one row's claim budget on L1 and L2, the
+    budget of a deprovision of the pin's routes on L3."""
+    from app.services.wiring_claim import claim_budget, l3_pin_claim_budget
+
+    return l3_pin_claim_budget(routes) if layer == "l3" else claim_budget()
+
+
+async def _due_ids(layer: str, now=None) -> set:
+    """The ids the retry tick's real due select of `layer` answers (cap 10)."""
+    from app.services.l1_assignment_service import due_failed_rows
+    from app.services.l2_membership_service import due_failed_l2_rows
+    from app.services.route_service import due_failed_route_rows
+
+    due = {"l1": due_failed_rows, "l2": due_failed_l2_rows, "l3": due_failed_route_rows}[layer]
+    async with TestSessionLocal() as s:
+        ids = {r.id for r in await due(s, 1000, 10, now)}
+        await s.rollback()
+    return ids
+
+
+async def _manual_retry() -> dict:
+    from app.services.wiring_retry_service import reattempt_reservation
+
+    with ExitStack() as stack:
+        reader = _patches(_recorder()[0], stack)
+        result = await reattempt_reservation(RES, _db_session_factory(), reader=reader)
+    return {r["id"]: r["outcome"] for r in result["results"]}
+
+
+async def _foreign_release_row(layer: str):
+    """Another reservation's FAILED release row, unclaimed and due: the tick's select
+    must still answer it, so a select that answers nothing at all cannot pass."""
+    return await _seed(layer, "FAILED", "RELEASED", reservation=FOREIGN, port="0/0/44", attempts=0)
+
+
+# The rows the teardown holds for its own removal: a FAILED intended-ACTIVE build on
+# each layer, which it parks, and an L2 row that owes a lost join's removal, FAILED
+# intended RELEASED already, which it holds through the same park without changing it.
+CASES = ("l1", "l2", "l3", "l2_owed")
+
+
+def _layer(case: str) -> str:
+    return "l2" if case == "l2_owed" else case
+
+
+async def _seed_case(case: str):
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+
+    if case == "l2_owed":
+        return await _seed(
+            "l2", "FAILED", "RELEASED", attempts=2, last_error=JOIN_UNDO_PENDING_REMOVAL
+        )
+    return await _seed(case, "FAILED", "ACTIVE")
+
+
+def _after_park(case: str) -> tuple:
+    """(status, intended, attempts, last_error) of the case's row once the teardown has
+    parked it: a build is parked with the teardown reason and attempts 0, an owed row
+    keeps its values."""
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+    from app.services.route_service import TEARDOWN_PENDING_REMOVAL
+
+    if case == "l2_owed":
+        return ("FAILED", "RELEASED", 2, JOIN_UNDO_PENDING_REMOVAL)
+    reason = TEARDOWN_REASON.get(case, TEARDOWN_PENDING_REMOVAL)
+    return ("FAILED", "RELEASED", 0, reason)
+
+
+async def _foreign_held_row(layer: str, stamp):
+    """Another reservation's FAILED release row under a live claim: a teardown's clear
+    that is not limited to the holds it wrote shows up against it."""
+    return await _seed(
+        layer,
+        "FAILED",
+        "RELEASED",
+        reservation=FOREIGN,
+        port="0/0/45",
+        attempts=0,
+        claimed_until=stamp,
+    )
+
+
+def _transient_reader(before_raise=None) -> StubUpstreamReader:
+    """A reader whose switch read raises TransientUpstreamError (an upstream outage,
+    the message is nacked and redelivered), after awaiting `before_raise` if given."""
+    from app.services.wiring.upstream import TransientUpstreamError
+
+    async def _devices(device_id, client=None):
+        if before_raise is not None:
+            await before_raise()
+        raise TransientUpstreamError("inventory 503")
+
+    return StubUpstreamReader(devices=_devices, templates=always(TEMPLATE))
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case):
+    """Inside the teardown's removal driver call of a row it parked (or, for an owed
+    row, held), the row is held for the park's budget: the tick's due select does not
+    answer it (while it answers another reservation's due release row), a claim of it is
+    lost, and the manual retry reports it `in_progress` with no driver call. The
+    removal's release then clears the stamp."""
+    from datetime import datetime, timezone
+
+    from app.services.wiring_claim import WiringRowClaims
+
+    layer = _layer(case)
+    model = MODEL[layer]
+    foreign_row = await _foreign_release_row(layer)
+    foreign_before = await _foreign_snapshot()
+    row_id = await _seed_case(case)
+    await _freeze()
+    observed: dict = {}
+    driven: list[str] = []
+
+    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+        driven.append(action)
+        if action == RELEASE_ACTION[layer] and "stamp" not in observed:
+            observed["now"] = datetime.now(timezone.utc)
+            observed["row"] = await _row(layer, row_id)
+            observed["stamp"] = await _stamp(layer, row_id)
+            observed["due"] = await _due_ids(layer)
+            claims = WiringRowClaims()
+            async with TestSessionLocal() as s:
+                observed["claimed"] = await claims.claim(s, model, row_id, intended="RELEASED")
+            observed["lost"] = row_id in claims.lost
+            observed["manual"] = await _manual_retry()
+        return True, 1, None, SUCCESS
+
+    execute_fn, _calls = _recorder()
+    with ExitStack() as stack:
+        reader = _patches(execute_fn, stack)
+        stack.enter_context(
+            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
+        )
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
+
+    assert driven == ["login", RELEASE_ACTION[layer], "logout"]
+    assert observed["row"] == _after_park(case)
+    assert foreign_row in observed["due"], "the select answers a due release row"
+    assert row_id not in observed["due"], "the tick does not select the held row"
+    assert (observed["claimed"], observed["lost"]) == (False, True)
+    assert observed["manual"][str(row_id)] == "in_progress"
+    now, stamp = observed["now"], observed["stamp"]
+    assert stamp is not None and now < stamp <= now + _hold_budget(layer)
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+    assert await _stamp(layer, row_id) is None, "the release clears the hold"
+    assert await _foreign_snapshot() == foreign_before
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_a_teardown_that_raised_after_its_park_leaves_the_row_due_at_once(case):
+    """The teardown parks the row and then raises on its switch read (an upstream
+    outage; the message is nacked), so no removal records anything for the row. The
+    teardown clears the hold it wrote on its way out: the row is parked (FAILED
+    intended RELEASED), unclaimed, and due, and the very next tick removes it. A row of
+    another reservation under a live claim keeps its stamp. Before the clear, the hold
+    kept the row from the tick and the manual retry for its whole budget."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.wiring.upstream import TransientUpstreamError
+
+    layer = _layer(case)
+    foreign_stamp = datetime.now(timezone.utc) + timedelta(minutes=3)
+    foreign_row = await _foreign_held_row(layer, foreign_stamp)
+    row_id = await _seed_case(case)
+    await _freeze()
+    execute_fn, calls = _recorder()
+    with ExitStack() as stack:
+        _patches(execute_fn, stack)
+        with pytest.raises(TransientUpstreamError):
+            await _teardown_from_ledgers(str(RES), _transient_reader(), _db_session_factory())
+    assert calls == []
+    assert await _row(layer, row_id) == _after_park(case)
+    assert await _stamp(layer, row_id) is None
+    assert row_id in await _due_ids(layer)
+    assert await _stamp(layer, foreign_row) == foreign_stamp
+
+    stats = await _tick(execute_fn)
+    assert calls == ["login", RELEASE_ACTION[layer], "logout"]
+    assert stats["released"] == 1
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_a_hold_nobody_cleared_expires_by_time(case):
+    """A process that dies after the park runs no clear: simulated here by a teardown
+    whose clear does nothing. The stamp keeps the manual retry (`in_progress`) and the
+    tick (nothing due, no driver call) off the row until it expires: the due select
+    answers the row at the stamp's instant and not a microsecond before. Once it has
+    expired, the tick removes the row."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.wiring.upstream import TransientUpstreamError
+    from app.services.wiring_claim import TeardownHolds
+
+    layer = _layer(case)
+    row_id = await _seed_case(case)
+    await _freeze()
+    execute_fn, calls = _recorder()
+    with ExitStack() as stack:
+        _patches(execute_fn, stack)
+        stack.enter_context(patch.object(TeardownHolds, "clear", new=AsyncMock(return_value=0)))
+        with pytest.raises(TransientUpstreamError):
+            await _teardown_from_ledgers(str(RES), _transient_reader(), _db_session_factory())
+    assert calls == []
+    assert await _row(layer, row_id) == _after_park(case)
+    stamp = await _stamp(layer, row_id)
+    assert stamp is not None and stamp > datetime.now(timezone.utc)
+
+    assert await _manual_retry() == {str(row_id): "in_progress"}
+    stats = await _tick(execute_fn)
+    assert calls == []
+    assert stats["rows_due"] == 0
+
+    assert row_id not in await _due_ids(layer, now=stamp - timedelta(microseconds=1))
+    assert row_id in await _due_ids(layer, now=stamp)
+
+    async with TestSessionLocal() as s:
+        row = await s.get(MODEL[layer], row_id)
+        row.claimed_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await s.commit()
+    stats = await _tick(execute_fn)
+    assert calls == ["login", RELEASE_ACTION[layer], "logout"]
+    assert stats["released"] == 1
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+@pytest.mark.parametrize("case", CASES)
+async def test_a_cancelled_teardown_clears_the_holds_it_wrote(case):
+    """The teardown task is cancelled while its removal of the held row is inside the
+    driver call (a shutdown, a handler timeout). The cancellation goes on, and on its
+    way out the teardown clears its hold: the row is left parked, unclaimed, and due
+    for the next tick."""
+    import asyncio
+
+    layer = _layer(case)
+    row_id = await _seed_case(case)
+    await _freeze()
+    entered = asyncio.Event()
+    observed: dict = {}
+
+    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+        if action == RELEASE_ACTION[layer]:
+            observed["stamp"] = await _stamp(layer, row_id)
+            entered.set()
+            await asyncio.Event().wait()  # only the cancellation ends this call
+        return True, 1, None, SUCCESS
+
+    execute_fn, _calls = _recorder()
+    with ExitStack() as stack:
+        reader = _patches(execute_fn, stack)
+        stack.enter_context(
+            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
+        )
+        task = asyncio.create_task(_teardown_from_ledgers(str(RES), reader, _db_session_factory()))
+        await asyncio.wait_for(entered.wait(), 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 30)
+
+    assert observed["stamp"] is not None, "the row was held inside its removal"
+    assert await _row(layer, row_id) == _after_park(case)
+    assert await _stamp(layer, row_id) is None
+    assert row_id in await _due_ids(layer)
+
+
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_the_teardowns_clear_leaves_a_stamp_it_did_not_write(layer):
+    """The clear is a compare-and-swap on the exact stamp the park wrote. Here the row's
+    stamp is replaced after the park (a later claim, after the hold was cleared or had
+    expired), then the teardown raises: its clear finds one hold recorded, clears no
+    row, and the later stamp stays."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.wiring.upstream import TransientUpstreamError
+    from app.services.wiring_claim import TeardownHolds
+
+    row_id = await _seed(layer, "FAILED", "ACTIVE")
+    await _freeze()
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async def _replace_the_stamp():
+        async with TestSessionLocal() as s:
+            row = await s.get(MODEL[layer], row_id)
+            row.claimed_until = later
+            await s.commit()
+
+    real_clear = TeardownHolds.clear
+    cleared: list[tuple[int, int]] = []
+
+    async def _clear(self, get_db_session):
+        count = await real_clear(self, get_db_session)
+        cleared.append((len(self.held), count))
+        return count
+
+    execute_fn, calls = _recorder()
+    with ExitStack() as stack:
+        _patches(execute_fn, stack)
+        stack.enter_context(patch.object(TeardownHolds, "clear", new=_clear))
+        with pytest.raises(TransientUpstreamError):
+            await _teardown_from_ledgers(
+                str(RES), _transient_reader(_replace_the_stamp), _db_session_factory()
+            )
+    assert calls == []
+    assert cleared == [(1, 0)]
+    assert await _stamp(layer, row_id) == later
+
+
+async def test_a_teardown_clears_the_hold_its_release_did_not_reach():
+    """The teardown's removal of a held L2 row succeeds, but another writer re-pointed
+    the row to another allocation during the driver call, so the release (which acts
+    only on the allocation it removed) matches nothing and the row stays FAILED. The
+    teardown returned normally, and its clear still sets the hold back to null, so the
+    row's own pending removal is due for the next tick rather than after the hold's
+    budget."""
+    row_id = await _seed("l2", "FAILED", "ACTIVE")
+    await _freeze()
+    other = await _allocation(vlan=VLAN + 1)
+
+    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+        if action == "remove_from_vlan":
+            async with TestSessionLocal() as s:
+                (await s.get(L2PortAssignment, row_id)).vlan_assignment_id = other
+                await s.commit()
+        return True, 1, None, SUCCESS
+
+    execute_fn, _calls = _recorder()
+    with ExitStack() as stack:
+        reader = _patches(execute_fn, stack)
+        stack.enter_context(
+            patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver)
+        )
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
+    assert (await _row("l2", row_id))[:2] == ("FAILED", "RELEASED")
+    assert await _stamp("l2", row_id) is None
+    assert row_id in await _due_ids("l2")
+
+
+async def test_a_teardown_clear_that_fails_is_logged_and_raises_nothing(caplog):
+    """A clear whose database write fails logs one line with the class name and the
+    action `teardown_hold_clear_failed`, answers 0, and raises nothing, so the
+    teardown's own outcome (often an exception being raised) is not replaced; the
+    holds then expire by time."""
+    import logging
+    from datetime import datetime, timezone
+
+    from app.services.wiring_claim import TeardownHolds
+
+    holds = TeardownHolds()
+    holds.record(L1ConnectionAssignment, uuid.uuid4(), datetime.now(timezone.utc))
+
+    class _Broken:
+        async def __aenter__(self):
+            raise ConnectionResetError("database gone")
+
+        async def __aexit__(self, *args):
+            return False
+
+    with caplog.at_level(logging.ERROR, logger="app.services.wiring_claim"):
+        assert await holds.clear(lambda: _Broken()) == 0
+    (record,) = [r for r in caplog.records if getattr(r, "action", None)]
+    assert record.action == "teardown_hold_clear_failed"
+    assert record.error_class == "ConnectionResetError"
+    assert "database gone" not in record.getMessage()
+
+
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_a_failed_teardown_removal_clears_the_hold_for_the_next_tick(layer):
+    """The teardown's removal fails: its failure write (by key) clears the park's hold,
+    so the row is due for the very next tick, which removes it, rather than after a
+    whole claim budget."""
+    row_id = await _seed(layer, "FAILED", "ACTIVE")
+    failing, _ = _recorder(fail={RELEASE_ACTION[layer]})
+    await _terminal_event(failing)
+    assert (await _row(layer, row_id))[:2] == ("FAILED", "RELEASED")
+    assert await _stamp(layer, row_id) is None
+    assert row_id in await _due_ids(layer)
+
+    execute_fn, calls = _recorder()
+    stats = await _tick(execute_fn)
+    assert calls == ["login", RELEASE_ACTION[layer], "logout"]
+    assert stats["released"] == 1
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+async def _park(layer: str, row_id, *, hold: bool):
+    """The layer's park, as the teardown calls it (`hold`: a fresh TeardownHolds) or as
+    every other caller does (no ledger). Answers (the park's answer, the ledger)."""
+    from app.services.l1_assignment_service import park_stale_l1_build
+    from app.services.l2_membership_service import park_stale_l2_build
+    from app.services.route_service import park_stale_route_build
+    from app.services.wiring_claim import TeardownHolds
+
+    park = {"l1": park_stale_l1_build, "l2": park_stale_l2_build, "l3": park_stale_route_build}
+    holds = TeardownHolds() if hold else None
+    async with TestSessionLocal() as s:
+        return await park[layer](s, row_id, "parked", hold=holds), holds
+
+
+@pytest.mark.parametrize("prior", ["never_claimed", "claim_expired"])
+@pytest.mark.parametrize("hold", [True, False], ids=["teardown", "other_callers"])
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_only_the_teardowns_park_keeps_the_row_held(layer, hold, prior):
+    """A park with `hold` (the teardown's) stamps now plus the hold budget over an
+    unclaimed row, never claimed or expired, and records the row and that exact stamp
+    in the teardown's ledger; a park without it (the reconcile's and the retry's stale
+    parks) clears the stamp, as since #817. Both park the row FAILED intended RELEASED,
+    attempts 0, with the reason given."""
+    from datetime import datetime, timedelta, timezone
+
+    expired = datetime.now(timezone.utc) - timedelta(minutes=1)
+    row_id = await _seed(
+        layer, "FAILED", "ACTIVE", claimed_until=expired if prior == "claim_expired" else None
+    )
+    before = datetime.now(timezone.utc)
+    parked, holds = await _park(layer, row_id, hold=hold)
+    after = datetime.now(timezone.utc)
+    assert parked is not None and parked.id == row_id
+    assert await _row(layer, row_id) == ("FAILED", "RELEASED", 0, "parked")
+    stamp = await _stamp(layer, row_id)
+    if hold:
+        assert stamp is not None
+        assert before + _hold_budget(layer) <= stamp <= after + _hold_budget(layer)
+        assert holds.held == [(MODEL[layer], row_id, stamp)]
+    else:
+        assert stamp is None
+
+
+async def test_an_l3_teardown_park_is_held_for_the_deprovision_of_its_routes():
+    """An L3 pin's hold is sized as a retry's claim of the same deprovision: the
+    pin's recorded routes (here ten, 19 minutes at the defaults), not one row's
+    three actions."""
+    from datetime import datetime, timezone
+
+    from app.services.wiring_claim import claim_budget, l3_pin_claim_budget
+
+    routes = [{"destination": f"10.8.{i}.0/24", "next_hop": "10.8.0.1"} for i in range(10)]
+    row_id = await _seed("l3", "FAILED", "ACTIVE")
+    async with TestSessionLocal() as s:
+        (await s.get(RouteAssignment, row_id)).routes = routes
+        await s.commit()
+    before = datetime.now(timezone.utc)
+    await _park("l3", row_id, hold=True)
+    stamp = await _stamp("l3", row_id)
+    assert l3_pin_claim_budget(10) > claim_budget()
+    assert stamp is not None and stamp >= before + l3_pin_claim_budget(10)
+
+
+async def test_an_l3_teardown_park_of_a_pin_another_pass_holds_clears_its_claim():
+    """The L3 teardown parks a pin a retry pass holds for a build, still intended
+    ACTIVE (WIRE-TEARDOWN-6, as before #1501). The holder's live claim is cleared as
+    before #1814, not replaced by a teardown hold, and nothing is recorded for the
+    teardown to clear, so the holder's partial-failure write still lands over the pin
+    (WIRE-CLAIM-8's wider condition, section 13)."""
+    from datetime import datetime, timedelta, timezone
+
+    held = datetime.now(timezone.utc) + timedelta(minutes=3)
+    row_id = await _seed("l3", "FAILED", "ACTIVE", claimed_until=held)
+    parked, holds = await _park("l3", row_id, hold=True)
+    assert parked is not None and parked.id == row_id
+    assert await _row("l3", row_id) == ("FAILED", "RELEASED", 0, "parked")
+    assert await _stamp("l3", row_id) is None
+    assert holds.held == []
+
+
+@pytest.mark.parametrize("prior", ["held_by_the_other_teardown", "unclaimed"])
+async def test_an_l3_teardown_park_leaves_a_pin_already_intended_released(prior):
+    """Two terminal events of one reservation run two teardowns (two replicas); the
+    second read the pin intended ACTIVE before the first parked it. The first park
+    holds the pin; the second park finds it intended RELEASED and answers None,
+    writing nothing: the first teardown's hold, attempts, and reason stay, and the
+    second records no hold. So the pin stays off the tick until the first teardown
+    settles it. The same holds for a pin another writer moved into the release
+    direction with no claim: it is left to the retry channels."""
+    from datetime import datetime, timezone
+
+    from app.services.route_service import record_route_failed
+
+    row_id = await _seed("l3", "FAILED", "ACTIVE")
+    if prior == "held_by_the_other_teardown":
+        await _park("l3", row_id, hold=True)
+    else:
+        async with TestSessionLocal() as s:
+            await record_route_failed(
+                s, RES, str(SWITCH["l3"]), [ROUTE], 1, "driver timeout", intended="RELEASED"
+            )
+    before_row = await _row("l3", row_id)
+    before_stamp = await _stamp("l3", row_id)
+    assert before_row[:2] == ("FAILED", "RELEASED")
+
+    parked, holds = await _park("l3", row_id, hold=True)
+    assert parked is None
+    assert holds.held == []
+    assert await _row("l3", row_id) == before_row
+    assert await _stamp("l3", row_id) == before_stamp
+    if prior == "held_by_the_other_teardown":
+        assert before_stamp is not None and before_stamp > datetime.now(timezone.utc)
+        assert row_id not in await _due_ids("l3")
+    else:
+        assert before_stamp is None
+        assert row_id in await _due_ids("l3")
+
+
+async def test_a_teardown_that_read_a_pin_another_teardown_then_parked_drives_nothing():
+    """Through the real teardown: its read of FAILED pins answers the pin intended
+    ACTIVE, and another teardown of the reservation parks and holds it right after that
+    read. This teardown's park answers None, so it makes no driver call for the pin
+    and leaves the other teardown's hold as it was."""
+    from app.services import route_service
+
+    row_id = await _seed("l3", "FAILED", "ACTIVE")
+    await _freeze()
+    real_read = route_service.failed_route_assignments_for_reservation
+    sibling: dict = {}
+
+    async def _read_then_sibling_parks(db, reservation_id):
+        rows = await real_read(db, reservation_id)
+        assert [r.intended for r in rows] == ["ACTIVE"]
+        await _park("l3", row_id, hold=True)
+        sibling["stamp"] = await _stamp("l3", row_id)
+        return rows
+
+    execute_fn, calls = _recorder()
+    with ExitStack() as stack:
+        reader = _patches(execute_fn, stack)
+        stack.enter_context(
+            patch.object(
+                route_service,
+                "failed_route_assignments_for_reservation",
+                new=_read_then_sibling_parks,
+            )
+        )
+        await _teardown_from_ledgers(str(RES), reader, _db_session_factory())
+    assert calls == []
+    assert await _row("l3", row_id) == ("FAILED", "RELEASED", 0, "parked")
+    assert sibling["stamp"] is not None
+    assert await _stamp("l3", row_id) == sibling["stamp"]
+
+
+async def test_the_teardown_leaves_an_owed_l2_row_a_retry_pass_holds():
+    """An L2 row owing a lost join's removal that a retry pass holds is left to that
+    pass, as a held build is on L1 and L2: the teardown makes no driver call for it
+    and changes none of its values, the claim included."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+
+    held = datetime.now(timezone.utc) + timedelta(minutes=3)
+    row_id = await _seed(
+        "l2",
+        "FAILED",
+        "RELEASED",
+        attempts=2,
+        last_error=JOIN_UNDO_PENDING_REMOVAL,
+        claimed_until=held,
+    )
+    await _freeze()
+    execute_fn, calls = _recorder()
+    await _teardown(execute_fn)
+    assert "remove_from_vlan" not in calls
+    assert await _row("l2", row_id) == ("FAILED", "RELEASED", 2, JOIN_UNDO_PENDING_REMOVAL)
+    assert await _stamp("l2", row_id) == held
+
+
+@pytest.mark.parametrize("hold", [True, False], ids=["teardown", "other_callers"])
+async def test_an_l2_park_of_a_row_already_in_the_release_direction(hold):
+    """A FAILED L2 row another writer moved into the release direction before the park
+    (here a lost join's owed removal) keeps its direction, attempts, and reason. The
+    teardown removes it all the same, so its park leaves it held; any other park
+    writes nothing."""
+    from datetime import datetime, timezone
+
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+
+    row_id = await _seed(
+        "l2", "FAILED", "RELEASED", attempts=2, last_error=JOIN_UNDO_PENDING_REMOVAL
+    )
+    before = datetime.now(timezone.utc)
+    parked, holds = await _park("l2", row_id, hold=hold)
+    assert parked is not None and parked.id == row_id
+    assert await _row("l2", row_id) == ("FAILED", "RELEASED", 2, JOIN_UNDO_PENDING_REMOVAL)
+    stamp = await _stamp("l2", row_id)
+    if hold:
+        assert stamp is not None and stamp >= before + _hold_budget("l2")
+        assert holds.held == [(L2PortAssignment, row_id, stamp)]
+    else:
+        assert stamp is None

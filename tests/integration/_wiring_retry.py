@@ -88,7 +88,10 @@ async def retire_failed_rows_from_the_tick(
     of an ACTIVE reservation, so a cancel that lands inside a tick's drive would see
     the held-row outcome instead of the parked one. Each manual retry adds its driver
     attempts to every row it drives, and the tick never selects a row whose attempts
-    reached `WIRING_RETRY_MAX_ATTEMPTS` (`cap`, 10 by default, the stack default). So
+    reached `WIRING_RETRY_MAX_ATTEMPTS` (`cap`, 10 by default, the stack default), until
+    a park resets them to 0: the terminal teardown's park of a FAILED build does, and
+    since issue #1814 leaves the row held until the teardown's own removal is recorded,
+    so the tick still does not drive it during the teardown. So
     this POSTs wiring/retry, with the failure knobs still armed, until every row it
     names reads `still_failed` with attempts at or over `cap` (an `in_progress` row is
     another pass's drive: ask again), then waits `settle` seconds, so a tick that
