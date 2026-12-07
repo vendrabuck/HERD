@@ -908,7 +908,7 @@ runtime of section 8.5 (issue #1350); startup in `services/notifications/app/mai
   are refused on every delivery (#1822). Any other error is raised at once as before, so
   a recipient after it waits for the redelivery. \
   Enforced in: `services/notifications/app/services/nats_consumer.py` (`_dispatch`, `handle_event`, `REFUSED_BY_DATABASE_TEXT`); `services/common/herd_common/db_refusal.py` (`is_data_exception`, `sqlstate_of`, `DATA_EXCEPTION_CLASS`); `services/common/herd_common/jetstream.py` (`PermanentMessageError`, `process_durable_message`) \
-  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_a_refused_write_costs_only_that_recipients_channel`, `test_every_data_exception_is_permanent`, `test_another_database_error_propagates_at_once`, `test_a_refused_delivery_is_dead_lettered_on_its_first_delivery`); `services/notifications/tests/test_notification_title_width_live_pg.py` (`test_a_refused_in_app_row_is_read_as_a_data_exception`); `services/common/tests/test_db_refusal.py` (`test_every_class_22_sqlstate_is_a_data_exception`, `test_another_sqlstate_is_not_a_data_exception`, `test_no_sqlstate_from_the_driver_is_not_a_data_exception`); `services/common/tests/test_durable_consumer_runtime.py` (`test_a_permanent_failure_is_dead_lettered_on_the_delivery_it_is_raised`)
+  Pinned by: `services/notifications/tests/test_nats_consumer.py` (`test_a_refused_write_costs_only_that_recipients_channel`, `test_every_data_exception_is_permanent`, `test_another_database_error_propagates_at_once`, `test_a_refused_delivery_is_dead_lettered_on_its_first_delivery`); `services/notifications/tests/test_notification_title_width_live_pg.py` (`test_a_refused_in_app_row_is_read_as_a_data_exception`, `test_a_refused_recipient_leaves_the_next_recipients_rows_committed`); `services/common/tests/test_db_refusal.py` (`test_every_class_22_sqlstate_is_a_data_exception`, `test_another_sqlstate_is_not_a_data_exception`, `test_no_sqlstate_from_the_driver_is_not_a_data_exception`); `services/common/tests/test_durable_consumer_runtime.py` (`test_a_permanent_failure_is_dead_lettered_on_the_delivery_it_is_raised`)
 
 **Out of scope.** The shared helpers' own behavior (`operations-and-observability.md`).
 
@@ -1051,9 +1051,13 @@ ones, and can mark one or all read and delete one.
 
 - **INTEG-INAPP-1.** The in-app channel stores at most one notification per (user, event
   key): a duplicate insert is rolled back and logged `notification_deduped`; distinct
-  users each get a row for the same event; a message with no key is never deduplicated. \
-  Enforced in: `services/notifications/app/services/notification_service.py` (`create`); `services/notifications/app/models/notification.py` (`uq_notifications_user_dedupe`); `services/notifications/app/services/dispatchers/in_app.py` (`InAppDispatcher`) \
-  Pinned by: `services/notifications/tests/test_in_app_dispatcher.py` (`test_redelivery_is_idempotent`, `test_same_key_different_users_each_get_a_row`, `test_null_dedupe_keys_are_unconstrained`, `test_distinct_dedupe_keys_create_distinct_rows`)
+  users each get a row for the same event; a message with no key is never deduplicated.
+  Only a unique violation (SQLSTATE 23505, read through
+  `herd_common.db_refusal.sqlstate_of`) is a duplicate: any other integrity refusal (a
+  NOT NULL violation, for one) is rolled back and raised, never logged as a duplicate
+  (#1822). \
+  Enforced in: `services/notifications/app/services/notification_service.py` (`create`); `services/notifications/app/models/notification.py` (`uq_notifications_user_dedupe`); `services/notifications/app/services/dispatchers/in_app.py` (`InAppDispatcher`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `UNIQUE_VIOLATION`) \
+  Pinned by: `services/notifications/tests/test_in_app_dispatcher.py` (`test_redelivery_is_idempotent`, `test_same_key_different_users_each_get_a_row`, `test_null_dedupe_keys_are_unconstrained`, `test_distinct_dedupe_keys_create_distinct_rows`, `test_only_a_unique_violation_is_a_duplicate`, `test_the_dispatcher_raises_a_refusal_that_is_not_a_duplicate`); `services/notifications/tests/test_notification_title_width_live_pg.py` (`test_only_a_unique_violation_is_a_duplicate_on_postgres`)
 - **INTEG-INAPP-2.** Every notification route needs a valid access token and acts only on
   rows whose `user_id` is the caller's `sub` (IAM-CLAIM-3 in `identity-and-access.md`);
   another user's row answers as if absent. \
@@ -1187,9 +1191,13 @@ others or the bell.
   key); a claim that already exists skips the send, and a send that fails releases the
   claim so a redelivery retries. A crash between the claim and the send's end suppresses
   that notification for good, so outbound delivery is at most once. By decision; see
-  issue #83 and the docstring of `OutboundDelivery`. \
-  Enforced in: `services/notifications/app/services/dispatchers/outbound.py` (`run_outbound`, `already_delivered`, `_release`); `services/notifications/app/models/outbound_delivery.py` (`OutboundDelivery`) \
-  Pinned by: `services/notifications/tests/test_outbound_dispatchers.py` (`test_email_redelivery_does_not_resend`, `test_webhook_redelivery_does_not_repost`, `test_email_send_failure_releases_ledger_for_retry`, `test_run_outbound_releases_reserved_slot_on_send_failure`)
+  issue #83 and the docstring of `OutboundDelivery`. Only a unique violation (SQLSTATE
+  23505, read through `herd_common.db_refusal.sqlstate_of`) is an existing claim: any
+  other integrity refusal of the claim (a NOT NULL violation, for one) is rolled back
+  and raised from `run_outbound`, with no send and no `notification_deduped` line
+  (#1822). \
+  Enforced in: `services/notifications/app/services/dispatchers/outbound.py` (`run_outbound`, `already_delivered`, `_release`); `services/notifications/app/models/outbound_delivery.py` (`OutboundDelivery`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `UNIQUE_VIOLATION`) \
+  Pinned by: `services/notifications/tests/test_outbound_dispatchers.py` (`test_email_redelivery_does_not_resend`, `test_webhook_redelivery_does_not_repost`, `test_email_send_failure_releases_ledger_for_retry`, `test_run_outbound_releases_reserved_slot_on_send_failure`, `test_only_a_unique_violation_is_an_earlier_claim`, `test_run_outbound_raises_a_claim_refusal_that_is_not_a_duplicate`)
 - **INTEG-OUT-4.** A failed outbound send is logged `outbound_dispatch_failed` and
   swallowed: the other channels still run and the message is acked, so that channel is
   retried only by a redelivery. \

@@ -8,13 +8,17 @@ pass stopped and the cross-connect or VLAN membership the driver made had no row
 the teardown to remove. The columns now match `PORT_MAX_LENGTH` (255), the width of
 `execution_runs.port_a` and `port_b`.
 
-Upgrade: raising a `varchar` limit changes only the catalog on PostgreSQL; no row is
-rewritten and no index is rebuilt, so every stored row keeps its value.
+Upgrade: on PostgreSQL no row is rewritten; the two partial unique indexes over the
+port columns (`uq_l1_active_per_switch_pair`, `uq_l2_active_per_switch_port_vlan`) are
+rebuilt under the ALTER's ACCESS EXCLUSIVE lock, over their ACTIVE rows only; every
+other index is kept. Every stored row keeps its value.
 
 Downgrade: narrows the three columns back to `varchar(128)`. PostgreSQL checks every
 stored value against the narrower type, so while any row holds a port name longer than
-128 characters the downgrade fails with SQLSTATE 22001 and, in its transaction,
-changes nothing; such rows must be removed or renamed by hand first. No value is cut.
+128 characters once its trailing spaces are dropped, the downgrade fails with SQLSTATE
+22001 and, in its transaction, changes nothing; such rows must be removed or renamed by
+hand first. No value is cut, except that trailing spaces past 128 characters are
+dropped, as PostgreSQL's cast to varchar(n) does.
 
 Revision ID: 0025
 Revises: 0024

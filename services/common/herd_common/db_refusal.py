@@ -21,6 +21,9 @@ SQLITE_SQLSTATES = {
     "SQLITE_TOOBIG": "22001",
 }
 
+# A unique constraint refused the row.
+UNIQUE_VIOLATION = "23505"
+
 # SQLSTATE class 22, "data exception": the database refused a value of the statement
 # itself (22001 a string longer than its column, 22003 a number out of range, 22021 a
 # character the encoding cannot hold, 22P05 one jsonb cannot hold, and the rest of

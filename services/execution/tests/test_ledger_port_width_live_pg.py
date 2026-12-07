@@ -14,8 +14,12 @@ before the fix:
 - Migration 0025, run in a scratch schema of its own whose two ledger tables are first
   brought to the 0024 shape and filled with rows of every status and port names up to
   128 characters: the upgrade leaves every row exactly as it was and takes a 255-character
-  name after; a downgrade while a row holds a name longer than 128 characters fails
-  with SQLSTATE 22001 and changes nothing; with no such row it narrows the columns back.
+  name after; it rewrites neither table (each keeps its `pg_class.relfilenode`), rebuilds
+  the two partial unique indexes over the port columns (`uq_l1_active_per_switch_pair`,
+  `uq_l2_active_per_switch_port_vlan`, a new relfilenode each), and keeps every other
+  index's file; a downgrade while a row holds a name longer than 128 characters fails
+  with SQLSTATE 22001 and changes nothing; with no such row it narrows the columns back,
+  dropping only the trailing spaces past 128 characters of a name longer by its spaces.
   The whole test runs in one transaction that is rolled back, scratch schema included.
 - The execution schema the suite connects to (migrated by the chain) has the three
   columns at the model's width.
@@ -262,6 +266,26 @@ async def _rows(conn) -> list:
     return out
 
 
+# The indexes over a ledger port column; partial, so PostgreSQL rebuilds them when the
+# column's type changes (a partial index is never reused across a type change).
+_REBUILT_INDEXES = {"uq_l1_active_per_switch_pair", "uq_l2_active_per_switch_port_vlan"}
+_LEDGER_TABLES = {"l1_connection_assignments", "l2_port_assignments"}
+
+
+async def _relfilenodes(conn, schema: str) -> dict[str, tuple[str, int]]:
+    """name to (relkind, relfilenode) of every table and index in `schema`: the file
+    a relation's rows live in, which changes when the relation is rewritten or rebuilt."""
+    rows = await conn.execute(
+        text(
+            "SELECT c.relname, c.relkind, c.relfilenode FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = :s AND c.relkind IN ('r', 'i')"
+        ),
+        {"s": schema},
+    )
+    return {name: (kind, node) for name, kind, node in rows}
+
+
 def _run(sync_conn, step) -> None:
     with Operations.context(MigrationContext.configure(sync_conn)):
         step()
@@ -324,8 +348,17 @@ async def test_migration_0025_widens_a_populated_ledger_and_leaves_every_row(pg_
                 )
             before = await _rows(conn)
             assert [len(t) for t in before] == [15, 15]
+            files_before = await _relfilenodes(conn, scratch)
+            assert _REBUILT_INDEXES | _LEDGER_TABLES <= set(files_before)
 
             await conn.run_sync(_run, _migration.upgrade)
+            # No row is rewritten: each ledger table keeps its file. The two partial
+            # unique indexes over the port columns are rebuilt (a new file each); every
+            # other index keeps its file.
+            files_after = await _relfilenodes(conn, scratch)
+            assert set(files_after) == set(files_before)
+            changed = {name for name in files_before if files_after[name] != files_before[name]}
+            assert changed == _REBUILT_INDEXES
             assert set((await _widths(conn, scratch)).values()) == {255}
             assert await _rows(conn) == before
 
@@ -350,10 +383,36 @@ async def test_migration_0025_widens_a_populated_ledger_and_leaves_every_row(pg_
             assert set((await _widths(conn, scratch)).values()) == {255}
             assert await _rows(conn) == after_wide
 
-            # With no such row it narrows the columns back, every row kept.
+            # With no such row it narrows the columns back, every row kept, except that
+            # trailing spaces past 128 characters are dropped (a name longer than 128
+            # only by its trailing spaces does not stop the downgrade).
             await conn.execute(text("DELETE FROM l2_port_assignments WHERE port = :p"), {"p": wide})
+            spaced_id = uuid.uuid4()
+            await conn.execute(
+                text(
+                    "INSERT INTO l2_port_assignments (id, reservation_id, vlan_assignment_id, "
+                    "switch_device_id, port, intended, status, attempts) "
+                    "VALUES (:id, :r, :v, :s, :p, 'ACTIVE', 'RELEASED', 0)"
+                ),
+                {
+                    "id": spaced_id,
+                    "r": reservation,
+                    "v": uuid.uuid4(),
+                    "s": switch,
+                    "p": "s" * 128 + "  ",
+                },
+            )
             await conn.run_sync(_run, _migration.downgrade)
             assert set((await _widths(conn, scratch)).values()) == {128}
+            spaced = (
+                await conn.execute(
+                    text("SELECT port FROM l2_port_assignments WHERE id = :id"), {"id": spaced_id}
+                )
+            ).scalar_one()
+            assert spaced == "s" * 128
+            await conn.execute(
+                text("DELETE FROM l2_port_assignments WHERE id = :id"), {"id": spaced_id}
+            )
             assert await _rows(conn) == before
         finally:
             await trans.rollback()
