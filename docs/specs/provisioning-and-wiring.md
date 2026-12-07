@@ -334,13 +334,20 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   port the API accepts is stored. Before #1822 they were `varchar(128)`: a port name of
   129 characters or more had its row refused (SQLSTATE 22001) after the switch call
   succeeded, which stopped the wiring pass and left the cross-connect or VLAN membership
-  with no row for the teardown. Migration 0025 widened them; on PostgreSQL that changes
-  only the catalog, so stored rows keep their values. Its downgrade fails with SQLSTATE
-  22001, changing nothing, while any row holds a port name longer than 128 characters.
+  with no row for the teardown. Migration 0025 widened them, and every stored row keeps
+  its value: on PostgreSQL no row is rewritten; the two partial unique indexes over the
+  port columns (`uq_l1_active_per_switch_pair`, `uq_l2_active_per_switch_port_vlan`) are
+  rebuilt under the ALTER's ACCESS EXCLUSIVE lock, over their ACTIVE rows only; every
+  other index is kept. Its downgrade fails with SQLSTATE 22001, changing nothing, while
+  any row holds a port name longer than 128 characters once its trailing spaces are
+  dropped. No value is cut, except that trailing spaces past 128 characters are dropped,
+  as PostgreSQL's cast to varchar(n) does.
   `tests/unit/test_derived_column_widths.py` holds every column a copied name is written
-  to at least as wide as each column the name comes from. \
+  to at least as wide as each column the name comes from (the fork's connections, which
+  cabling copies from its connections over inventory's ports), and a route run's `port_b`
+  (`_route_run_identity`) at least as wide as its three route fields and separators. \
   Enforced in: `services/execution/app/models/execution_run.py` (`PORT_MAX_LENGTH`); `services/execution/app/models/l1_connection_assignment.py` (`PORT_MAX_LENGTH`); `services/execution/app/models/l2_port_assignment.py` (`PORT_MAX_LENGTH`); `services/execution/migrations/versions/0025_ledger_port_columns_255.py` (`LEDGER_PORT_COLUMNS`, `NEW_LENGTH`) \
-  Pinned by: `tests/unit/test_derived_column_widths.py` (`test_a_copied_name_fits_the_column_it_is_copied_to`, `test_the_width_reader_resolves_each_shape_it_claims`); `services/execution/tests/test_ledger_port_width_live_pg.py` (`test_the_execution_schema_has_the_ledger_port_columns_at_the_model_width`, `test_l1_connect_and_failure_store_port_names_of_the_full_width`, `test_an_l2_join_stores_a_port_name_of_the_full_width`, `test_migration_0025_widens_a_populated_ledger_and_leaves_every_row`); `tests/integration/test_ledger_teardown.py` (`test_wiring_with_port_names_of_the_full_width_applies_and_tears_down`)
+  Pinned by: `tests/unit/test_derived_column_widths.py` (`test_a_copied_name_fits_the_column_it_is_copied_to`, `test_the_width_reader_resolves_each_shape_it_claims`, `test_the_width_reader_takes_an_annotated_constant`, `test_the_width_reader_refuses_a_width_name_bound_twice`, `test_a_templated_sentence_fits_its_column`); `services/execution/tests/test_ledger_port_width_live_pg.py` (`test_the_execution_schema_has_the_ledger_port_columns_at_the_model_width`, `test_l1_connect_and_failure_store_port_names_of_the_full_width`, `test_an_l2_join_stores_a_port_name_of_the_full_width`, `test_migration_0025_widens_a_populated_ledger_and_leaves_every_row`); `tests/integration/test_ledger_teardown.py` (`test_wiring_with_port_names_of_the_full_width_applies_and_tears_down`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one

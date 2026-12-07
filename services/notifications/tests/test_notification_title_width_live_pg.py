@@ -13,7 +13,13 @@ so only PostgreSQL shows the refusal (SQLSTATE 22001):
   255-character device, stores one row per recipient with the cut title;
 - `_dispatch` with the real in-app dispatcher and a title one character over the
   column returns True (refused) and logs SQLSTATE 22001: asyncpg's refusal, through
-  SQLAlchemy, is read by `herd_common.db_refusal.sqlstate_of` as class 22.
+  SQLAlchemy, is read by `herd_common.db_refusal.sqlstate_of` as class 22;
+- `handle_event` with the real in-app dispatcher and the consumer's own session factory
+  shape, for one refused recipient followed by two good ones, raises
+  `PermanentMessageError` and leaves both later recipients' rows committed;
+- `notification_service.create` returns None for a second row of one (user, dedupe key)
+  (SQLSTATE 23505 from asyncpg) and raises any other integrity refusal (a NULL
+  `event_type`, 23502).
 
 Used database (issue #819, docs/specs/TESTING.md): every row this suite writes belongs
 to random user ids and is deleted in a finally; every other row of `notifications` is
@@ -37,9 +43,10 @@ from app.services.dispatchers.base import DispatchMessage
 from app.services.dispatchers.in_app import InAppDispatcher
 from app.services.preferences_client import PreferencesClient, set_preferences_client
 from herd_common.db_refusal import sqlstate_of
+from herd_common.jetstream import PermanentMessageError
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -190,3 +197,74 @@ async def test_a_refused_in_app_row_is_read_as_a_data_exception(factory, own_use
     assert refused is True
     [record] = [r for r in caplog.records if r.name == nats_consumer.logger.name]
     assert (record.action, record.sqlstate) == ("notification_refused_by_database", "22001")
+
+
+def _consumer_session_factory(factory):
+    """The session factory in the shape `start_nats_consumer` hands `handle_event`
+    (`_get_db_session`): a fresh session per call, closed on exit."""
+
+    def _get_db_session():
+        class _SessionCtx:
+            async def __aenter__(self):
+                self._session = factory()
+                return self._session
+
+            async def __aexit__(self, *args):
+                await self._session.close()
+
+        return _SessionCtx()
+
+    return _get_db_session
+
+
+async def test_a_refused_recipient_leaves_the_next_recipients_rows_committed(
+    factory, own_users, monkeypatch
+):
+    """The first recipient's row is refused by PostgreSQL (a title one character over
+    the column, SQLSTATE 22001); the two recipients after it still get their rows
+    committed, in their own sessions, and the message is then raised permanent."""
+    refused, *later = own_users
+    messages = [
+        DispatchMessage(refused, "device.health_transition", "t" * 257, "b"),
+        *(DispatchMessage(user, "device.health_transition", "fits", "b") for user in later),
+    ]
+    monkeypatch.setattr(event_router, "build_messages", AsyncMock(return_value=messages))
+    with pytest.raises(PermanentMessageError):
+        await nats_consumer.handle_event(
+            {"event": "device.health_transition"},
+            _consumer_session_factory(factory),
+            f"k-{uuid.uuid4()}",
+            dispatchers=[InAppDispatcher()],
+        )
+    async with factory() as s:
+        rows = (
+            await s.execute(
+                select(Notification.user_id, Notification.title).where(
+                    Notification.user_id.in_(own_users)
+                )
+            )
+        ).all()
+    assert sorted(rows) == sorted((user, "fits") for user in later)
+
+
+async def test_only_a_unique_violation_is_a_duplicate_on_postgres(factory, own_users):
+    """asyncpg's unique violation (23505) is a duplicate, None; a NULL event type
+    (23502) is raised, not read as one (issue #1822)."""
+    key = f"d-{uuid.uuid4()}"
+
+    async def _create(event_type, dedupe_key):
+        async with factory() as s:
+            return await notification_service.create(
+                s,
+                user_id=own_users[0],
+                event_type=event_type,
+                title="t",
+                body="b",
+                dedupe_key=dedupe_key,
+            )
+
+    assert await _create("device.health_transition", key) is not None
+    assert await _create("device.health_transition", key) is None
+    with pytest.raises(IntegrityError) as caught:
+        await _create(None, f"d-{uuid.uuid4()}")
+    assert sqlstate_of(caught.value) == "23502"

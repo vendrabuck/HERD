@@ -8,13 +8,11 @@ bulk importer's row reasons (INV-BULK-28), the device create and update answers
 (INV-DEV-11), the dynamic-instance create (INV-DYN-4, INV-DYN-10), and the template
 and device config writes (``template_service._integrity_kind``) all classify through
 ``sqlstate_of``, which lives in ``herd_common.db_refusal`` (issue #1822) and is
-imported here with ``SQLITE_SQLSTATES``.
+imported here with ``SQLITE_SQLSTATES`` and ``UNIQUE_VIOLATION``.
 """
 
-from herd_common.db_refusal import SQLITE_SQLSTATES, sqlstate_of
+from herd_common.db_refusal import SQLITE_SQLSTATES, UNIQUE_VIOLATION, sqlstate_of
 
-# A unique constraint refused the row.
-UNIQUE_VIOLATION = "23505"
 # A foreign key refused the row.
 FOREIGN_KEY_VIOLATION = "23503"
 

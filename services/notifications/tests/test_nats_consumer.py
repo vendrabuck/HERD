@@ -482,7 +482,10 @@ async def test_a_refused_write_costs_only_that_recipients_channel(
         str(users[refused_index]),
         "22001",
     )
-    assert "character varying" not in record.getMessage()
+    # Never the error text: the fake refusal's text names the column type, and no
+    # attribute of the record (message, args, extras) carries it.
+    assert "character varying" in str(_db_refusal("22001"))
+    assert not any("character varying" in str(v) for v in vars(record).values())
 
 
 @pytest.mark.parametrize("sqlstate", ["22001", "22021", "22P05", "22003"])
