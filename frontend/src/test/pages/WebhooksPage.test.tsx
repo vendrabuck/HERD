@@ -1178,6 +1178,72 @@ describe("WebhooksPage pause, resume, and delete (INTEG-UI-6)", () => {
     expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
   });
 
+  it("after a resume the server took, the row's actions wait for the list read it starts (issue #1799)", async () => {
+    webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: false })];
+    let releaseRead: () => void = () => {};
+    let holdReads = false;
+    server.use(
+      http.get("/api/v1/webhooks", async () => {
+        if (holdReads) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return HttpResponse.json(webhooks);
+      }),
+    );
+    renderPage();
+    const resume = await screen.findByRole("button", { name: "Resume webhook billing-receiver" });
+    holdReads = true;
+    fireEvent.click(resume);
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook resumed"));
+    // The resume settled; the list still shows the webhook as paused, and its
+    // Resume and Delete are held (aria-disabled, their clicks ignored) until
+    // the read lands.
+    expect(resume).toHaveAttribute("aria-disabled", "true");
+    expect(resume).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete webhook billing-receiver" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.click(resume);
+    fireEvent.click(screen.getByRole("button", { name: "Delete webhook billing-receiver" }));
+    expect(screen.queryByRole("dialog", { name: "Delete webhook" })).not.toBeInTheDocument();
+    await act(async () => {
+      releaseRead();
+    });
+    const pause = await screen.findByRole("button", { name: "Pause webhook billing-receiver" });
+    expect(pause).not.toHaveAttribute("aria-disabled");
+    expect(patches).toEqual([{ id: "w-1", body: { is_active: true } }]);
+  });
+
+  it("after a pause the server took, the row's Pause waits for the list read it starts: its click opens no confirmation (issue #1799)", async () => {
+    webhooks = [webhook({ id: "w-1", description: "billing-receiver", is_active: true })];
+    let releaseRead: () => void = () => {};
+    let holdReads = false;
+    server.use(
+      http.get("/api/v1/webhooks", async () => {
+        if (holdReads) await new Promise<void>((resolve) => (releaseRead = resolve));
+        return HttpResponse.json(webhooks);
+      }),
+    );
+    renderPage();
+    const pause = await screen.findByRole("button", { name: "Pause webhook billing-receiver" });
+    holdReads = true;
+    fireEvent.click(pause);
+    await confirmIn("Pause webhook", "Pause");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Webhook paused"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Pause webhook" })).not.toBeInTheDocument());
+    // The pause settled; the list still shows the webhook as active, and its
+    // Pause is held (aria-disabled, its click ignored) until the read lands.
+    expect(pause).toHaveAttribute("aria-disabled", "true");
+    expect(pause).toBeEnabled();
+    fireEvent.click(pause);
+    expect(screen.queryByRole("dialog", { name: "Pause webhook" })).not.toBeInTheDocument();
+    await act(async () => {
+      releaseRead();
+    });
+    const resume = await screen.findByRole("button", { name: "Resume webhook billing-receiver" });
+    expect(resume).not.toHaveAttribute("aria-disabled");
+    expect(patches).toEqual([{ id: "w-1", body: { is_active: false } }]);
+  });
+
   // The PATCH or DELETE is held until the returned function is called.
   function holdRowRequests(): () => Promise<void> {
     let release: () => void = () => {};

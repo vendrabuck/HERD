@@ -9,6 +9,7 @@ import type {
   BulkRemoveResult,
 } from "@/types/deviceGroup.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 
@@ -147,7 +148,7 @@ export function useCreateDeviceGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createDeviceGroup,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -155,7 +156,7 @@ export function useUpdateDeviceGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateDeviceGroup,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -163,7 +164,10 @@ export function useDeleteDeviceGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteDeviceGroup,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -171,7 +175,7 @@ export function useBulkAddDevices() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddDevices,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -179,7 +183,10 @@ export function useBulkRemoveDevices() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkRemoveDevices,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -187,7 +194,7 @@ export function useBulkAddUserGroups() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddUserGroups,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -195,6 +202,9 @@ export function useBulkRemoveUserGroups() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkRemoveUserGroups,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["deviceGroups"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }

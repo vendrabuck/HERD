@@ -11,6 +11,7 @@ import type { PaginatedResponse } from "@/types/pagination.types";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 import apiClient, { withClientTimeout } from "./client";
 import { fetchAllPages } from "./paging";
+import { readAgainWithoutWaiting } from "./readAgain";
 import { detailText, responseDetail } from "@/lib/errors";
 import { isNetworkElement } from "@/lib/canvasNodes";
 
@@ -31,6 +32,9 @@ const deviceKeys = {
   details: () => [...deviceKeys.all, "detail"] as const,
   detail: (id: string) => [...deviceKeys.details(), id] as const,
 };
+
+/** The key every device list is kept under: what a device action reads again (`useReadAfterAction`). */
+export const DEVICE_LISTS_KEY = deviceKeys.lists();
 
 async function fetchPaginatedDevices(
   filters?: DeviceFilters,
@@ -344,17 +348,46 @@ export function deleteDeviceErrorMessage(err: unknown): string {
   return detailText(detail, "Failed to delete device");
 }
 
+async function deleteDevice(id: string): Promise<string> {
+  await apiClient.delete(`/inventory/devices/${id}`);
+  return id;
+}
+
 export function useDeleteDevice() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (id: string) => {
-      await apiClient.delete(`/inventory/devices/${id}`);
-      return id;
-    },
+    mutationFn: deleteDevice,
     onSuccess: (deletedId) => {
       queryClient.removeQueries({ queryKey: deviceKeys.detail(deletedId) });
       queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
     },
+    // Whatever the failure, the lists and the device are read again, without
+    // making the caller's message wait for them (issue #1782): a device
+    // deleted behind a lost answer then reads as not found on its own page.
+    onError: (_err, id) => {
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() });
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.detail(id) });
+    },
+  });
+}
+
+/**
+ * The Inventory page's Delete Selected (issue #1782): one DELETE per id,
+ * settled independently, so one refusal never sinks the rest; no toast per
+ * row, the page summarizes the settled results once. A deleted device's
+ * detail query is dropped; the lists are read again whatever the outcome and
+ * the read is never returned, so the summary does not wait for it.
+ */
+export function useBulkDeleteDevices() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => Promise.allSettled(ids.map((id) => deleteDevice(id))),
+    onSuccess: (results, ids) => {
+      results.forEach((result, i) => {
+        if (result.status === "fulfilled") queryClient.removeQueries({ queryKey: deviceKeys.detail(ids[i]) });
+      });
+    },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() }),
   });
 }
 

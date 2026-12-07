@@ -29,6 +29,8 @@ import type {
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
+import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import {
   FirstSeenInFlight,
   newestInFlightSince,
@@ -117,7 +119,10 @@ export function useBulkReservationAction() {
       Promise.allSettled(
         ids.map((id) => (action === "cancel" ? cancelReservation(id) : releaseReservation(id))),
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+    // Every row's failure arrives on the success path (allSettled), so the
+    // read is started and never returned: the page's summary does not wait
+    // for it (issue #1782).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }
 
@@ -207,9 +212,14 @@ export function useCreateReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createReservation,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }
+
+export const CANCEL_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the reservation may have been cancelled. Check the list before trying again.";
+export const RELEASE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the reservation may have been released. Check the list before trying again.";
 
 export function useCancelReservation() {
   const queryClient = useQueryClient();
@@ -219,7 +229,13 @@ export function useCancelReservation() {
       queryClient.invalidateQueries({ queryKey: ["reservations"] });
       toast.success("Reservation cancelled");
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to cancel reservation")),
+    // The route refuses with its 401, 404, and 422 before it acts and has no
+    // 503 of its own, so the shared rule holds; the list is read again
+    // whatever the failure, without making the message wait (issue #1782).
+    onError: (err) => {
+      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel reservation");
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
   });
 }
 
@@ -231,7 +247,11 @@ export function useReleaseReservation() {
       queryClient.invalidateQueries({ queryKey: ["reservations"] });
       toast.success("Reservation released");
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to release reservation")),
+    // As for a cancel (issue #1782).
+    onError: (err) => {
+      toastRemovalFailure(err, RELEASE_ANSWER_LOST_TEXT, "Failed to release reservation");
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
   });
 }
 
@@ -244,7 +264,15 @@ export function useUpdateReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateReservation,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+    // The answer is the stored reservation: it goes into the reservation's
+    // own cache entry before the update settles, so a caller that reads that
+    // entry next (the editor's commit computes its device diff from it, the
+    // detail modal shows it) never acts on the old one while the lists are
+    // read again without waiting (issue #1799).
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
   });
 }
 
@@ -287,7 +315,7 @@ export function useSetPurposeCategory() {
   return useMutation({
     mutationFn: ({ id, purposeCategory }: { id: string; purposeCategory: string | null }) =>
       setPurposeCategory(id, purposeCategory),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }
 
@@ -355,7 +383,7 @@ export function useDismissPurposeSuggestion() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => dismissPurposeSuggestion(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: purposeReviewQueryKey }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
   });
 }
 
@@ -370,7 +398,7 @@ export function useBackfillPurposeClassification() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: backfillPurposeClassification,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: purposeReviewQueryKey }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
   });
 }
 
@@ -486,6 +514,9 @@ export function useForkVersion(
   });
 }
 
+export const FORK_RESTORE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the draft may have been replaced with the restored version. Reload the page before editing to see the stored draft.";
+
 export function useRestoreForkVersion(reservationId: string) {
   const queryClient = useQueryClient();
   return useMutation({
@@ -500,7 +531,15 @@ export function useRestoreForkVersion(reservationId: string) {
       queryClient.invalidateQueries({ queryKey: forkKey(reservationId) });
       toast.success("Draft replaced with the restored version. Nothing is wired until you Save.");
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to restore version")),
+    // The route answers 503 for a cabling 5xx or a lost cabling answer, both
+    // of which may follow a restore cabling made, so only a 4xx means the
+    // draft is unchanged (REFUSES_WITH_4XX_ONLY, issue #1782). The fork is
+    // read again whatever the failure, without making the message wait, so
+    // the panel's restored-draft chip shows what is stored.
+    onError: (err) => {
+      toastRemovalFailure(err, FORK_RESTORE_ANSWER_LOST_TEXT, "Failed to restore version", REFUSES_WITH_4XX_ONLY);
+      readAgainWithoutWaiting(queryClient, { queryKey: forkKey(reservationId) });
+    },
   });
 }
 
@@ -758,6 +797,9 @@ export function useClassifyPurpose() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => classifyPurposeNow(id),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["reservations"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }

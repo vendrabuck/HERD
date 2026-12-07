@@ -18,8 +18,17 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
+const REMOVE_DEVICES_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the devices may have been removed from the group. Check the list before trying again.";
+const REMOVE_USER_GROUPS_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the user groups may have been removed from the device group. Check the list before trying again.";
 
 export function DeviceGroupDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -28,6 +37,13 @@ export function DeviceGroupDetailPage() {
 
   const groupQuery = useDeviceGroup(id);
   const { data: group } = groupQuery;
+  // A move reads the group again without waiting for that read (issue
+  // #1799), so each transfer list shows Loading after its own move until that
+  // read lands or fails (useReadAfterAction): a moved item is never shown, or sent again, from the old
+  // group. Any other read of the group (a window-focus refetch, the other
+  // list's move) leaves it as it is.
+  const devicesRead = useReadAfterAction(groupQuery, ["deviceGroups", id], "devices");
+  const permissionsRead = useReadAfterAction(groupQuery, ["deviceGroups", id], "user groups");
   // Issue #1320: an existing device group whose fetch failed renders no form
   // and no Delete, so neither can act on a group the page never loaded.
   const groupState = isNew ? "loaded" : loadState(groupQuery, undefined, isPlainObject);
@@ -181,8 +197,7 @@ export function DeviceGroupDetailPage() {
       toast.success("Device group deleted");
       navigate("/admin/device-groups");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete device group");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
     }
     setShowDeleteConfirm(false);
   };
@@ -190,6 +205,7 @@ export function DeviceGroupDetailPage() {
   const handleAddDevices = async (ids: string[]) => {
     try {
       const result = await bulkAddDevices.mutateAsync({ groupId: id!, deviceIds: ids });
+      devicesRead.succeeded();
       toast.success(`${result.added} device(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to add devices");
@@ -200,16 +216,17 @@ export function DeviceGroupDetailPage() {
   const handleRemoveDevices = async (ids: string[]) => {
     try {
       const result = await bulkRemoveDevices.mutateAsync({ groupId: id!, deviceIds: ids });
+      devicesRead.succeeded();
       toast.success(`${result.removed} device(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove devices");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_DEVICES_ANSWER_LOST_TEXT, "Failed to remove devices");
     }
   };
 
   const handleAddPermissions = async (ids: string[]) => {
     try {
       const result = await bulkAddUG.mutateAsync({ groupId: id!, userGroupIds: ids });
+      permissionsRead.succeeded();
       toast.success(`${result.added} user group(s) assigned${result.skipped ? `, ${result.skipped} skipped` : ""}`);
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to assign user groups");
@@ -220,10 +237,10 @@ export function DeviceGroupDetailPage() {
   const handleRemovePermissions = async (ids: string[]) => {
     try {
       const result = await bulkRemoveUG.mutateAsync({ groupId: id!, userGroupIds: ids });
+      permissionsRead.succeeded();
       toast.success(`${result.removed} user group(s) removed`);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to remove user groups");
-      toast.error(msg);
+      toastRemovalFailure(err, REMOVE_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to remove user groups");
     }
   };
 
@@ -415,7 +432,7 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemoveDevices}
           availableLabel="Available Devices"
           assignedLabel="Group Devices"
-          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending}
+          isLoading={bulkAddDevices.isPending || bulkRemoveDevices.isPending || devicesRead.waiting}
         />
       </Modal>
 
@@ -442,7 +459,7 @@ export function DeviceGroupDetailPage() {
           onUnassign={handleRemovePermissions}
           availableLabel="Available User Groups"
           assignedLabel="Assigned User Groups"
-          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending}
+          isLoading={bulkAddUG.isPending || bulkRemoveUG.isPending || permissionsRead.waiting}
         />
       </Modal>
 

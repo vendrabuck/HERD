@@ -922,10 +922,12 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`PAGE_SIZE_OPTIONS`, `InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`changing the page-size selector updates the store, resets to the first page, and debounces a preferences patch`)
 - **INV-LIST-12.** When the listed rows change, an expanded row that is still listed
-  stays expanded, an expanded row that left the list is dropped, and the bulk selection
-  is cleared. \
+  stays expanded and an expanded row that left the list is dropped. The bulk selection
+  is tagged with the view it was made in (page, rows per page, applied search, and
+  filters): another view clears it, and under its own view it holds only listed rows,
+  so a row that left the list leaves it (issue #1782). \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`)
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`); `frontend/src/test/pages/InventoryPage.test.tsx` (`prunes expansion and clears selection when a filter changes the list`, `keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`)
 - **INV-LIST-13.** An expanded row lists the device's ports and, per port, the device
   and port it is cabled to, matched by port name. When the ports fetch fails, the row
   shows `Could not load this device's ports.` and the server's reason with Retry in place
@@ -1958,6 +1960,49 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
 **Out of scope.** Integration tests delete a device's cables before the device through
 `delete_device_checked` in `tests/integration/_device_teardown.py`; that is a test
 convention, not a service rule.
+
+- **INV-DEL-10.** A removal on an inventory page shows its outcome and then what is
+  stored (issue #1782). Every route behind them answers its 4xx and its 503 before it
+  removes anything and removes in one commit (the removal route table,
+  `frontend/src/test/removal/removalRoutes.ts`, gives each route's reason), so a refusal
+  (a 4xx, a 503) shows the server's text in a toast, or the page's fallback when it has
+  none; a removal with no usable answer (no answer, an unreadable one, a 500, a gateway
+  502 or 504) says it may have happened, in a toast that stays until dismissed: the
+  device page's delete (refusals worded by `deleteDeviceErrorMessage`, `No usable answer came back, so the device may have been deleted. Check the list before trying again.`),
+  the ports section's delete (refusals worded by `deletePortErrorText`, `No usable answer came back, so the port may have been deleted. Check the list before trying again.`),
+  and the deletes on the Templates, Drivers, Hypervisors, and Device Groups pages and the
+  device group page (`Failed to delete template`, `driver`, `hypervisor`, `device group`,
+  with the matching lost text), and the device group page's removal of devices and of
+  user groups (`Failed to remove devices`, `Failed to remove user groups`;
+  `No usable answer came back, so the devices may have been removed from the group. Check the list before trying again.`,
+  `No usable answer came back, so the user groups may have been removed from the device group. Check the list before trying again.`). The Inventory page's
+  Delete Selected sends one delete per device and folds each by the same rule: `Deleted
+  N device(s)`; `Deleted N, failed M` for refusals, with `K still cabled: remove their
+  cables first` when any was refused as cabled; and, for rows with no usable answer,
+  `No usable answer came back for K device(s), so it (they) may have been deleted. Check
+  the list before trying again.`, in a toast that stays until dismissed; Delete Selected
+  is disabled while its deletes are out. Whatever the outcome the page's list (and, for
+  the device page, the device) is read again, and no message waits for that read. After
+  a removal the server took (on the Hypervisors page, an edit too), nothing on the page
+  acts again on the old view, and before a success, or after the read after it, no read
+  holds anything (`useReadAfterAction`, issue #1799): every row's Delete on the
+  Templates, Drivers, and Device Groups pages and in the ports section, every row's Edit
+  and Delete on the Hypervisors page, and the Inventory page's Delete Selected after a
+  delete that took at least one device, are held (`aria-disabled`, their click ignored,
+  focus kept, so the Edit an edit dialog gives focus back to keeps it) from that success
+  until the list read after it (the one it started, or the next one when the page was
+  left before the answer) has landed or failed, whenever the rows shown were stored
+  before that success, the page left and opened again meanwhile included; when that read
+  fails they are free again and the page shows its load error, and a later read holds
+  nothing. After its own move the server took, either way, each of the device group
+  page's transfer lists shows `Loading...` in place of its items and arrows until the
+  group read after it has landed or failed, by the same rule. The device page and the
+  device group page leave for their list. The Inventory page's summary is built by
+  `summarizeBulk`, and a refused row and a row with no usable answer stay selected while
+  a deleted row leaves the selection with the list read (INV-LIST-12), as on the
+  Topologies and Reservations pages. \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/components/devices/PortsSection.tsx` (`handleDelete`); `frontend/src/pages/TemplatesPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DriversPage.tsx` (`handleDelete`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleDelete`, `handleRemoveDevices`, `handleRemovePermissions`); `frontend/src/pages/InventoryPage.tsx` (`handleBulkDelete`, `bulkDeletingRef`); `frontend/src/api/inventory.ts` (`useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`, `bulkAnswerLostSentence`, `toastBulkOutcome`); `frontend/src/pages/InventoryPage.tsx` (`listRead`); `frontend/src/lib/reservationBulk.ts` (`summarizeBulk`); `frontend/src/components/ui/TransferList.tsx` (`TransferList`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`, `the Inventory page's Delete Selected is disabled while its deletes are out, and a repeat sends nothing`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`, `says they may have been deleted, in the plural, when two rows get no usable answer`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`a window-focus refetch leaves the row actions free, and focus stays on the one the user is on`, `an invalidation by another component leaves the row actions free`, `a page change leaves the shown rows' actions free while the next page is read`, `after a delete the server took, the rows' Edit and Delete are held until its read lands, and a click or Enter does nothing`, `after an edit the server took, the Edit that opened the dialog keeps focus when it gets it back, and ignores Enter until the read lands`, `when the read after a success fails, the row actions come back and the page shows its load error`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`%s`, `holds data stored in the same millisecond as the success (it counts as before), and nothing stored after`, `from a success until the read it started lands, and not after: a later refetch holds nothing`, `held: aria-disabled, never disabled, and a click reaches neither the handler, nor an ancestor, nor a default action`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`); `frontend/src/test/removal/readAfterAction.test.tsx` (`leaving the page and coming back before the delete's read lands shows the old rows held: the second DELETE is never sent`, `leaving the page while the DELETE is out: when it is taken, the page shown again holds the old rows until its read lands`, `after the read a delete started has landed, a page change holds nothing while the next page is read`, `after the failed read, a later read holds nothing while it is out and replaces the rows when it lands`)
 
 ### 8.14 Dynamic-instance devices
 

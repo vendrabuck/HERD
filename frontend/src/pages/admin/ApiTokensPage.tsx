@@ -1,7 +1,7 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
-import { useApiTokens, useRevokeApiToken } from "@/api/apiTokens";
+import { API_TOKENS_KEY, useApiTokens, useRevokeApiToken } from "@/api/apiTokens";
 import { CreateApiTokenDialog } from "@/components/admin/CreateApiTokenDialog";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -11,6 +11,7 @@ import { loadState, noEntries } from "@/lib/loadState";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { useAuthStore } from "@/stores/authStore";
 import type { ApiToken } from "@/types/apiToken.types";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 // The badge for each derived status: the status key picks the color in
 // StatusBadge, the label is the text.
@@ -37,6 +38,11 @@ function when(value: string | null, none: string): string {
 export function ApiTokensPage() {
   const callerRole = useAuthStore((s) => s.user?.role);
   const tokensQuery = useApiTokens();
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(tokensQuery, API_TOKENS_KEY);
   const state = loadState(tokensQuery, noEntries);
   const tokens = tokensQuery.data ?? [];
 
@@ -51,6 +57,7 @@ export function ApiTokensPage() {
     if (!revokeTarget) return;
     try {
       await revoke.mutateAsync(revokeTarget.id);
+      listRead.succeeded();
       toast.success("API token revoked");
     } catch (err: unknown) {
       toastRemovalFailure(err, REVOKE_ANSWER_LOST_TEXT, "Failed to revoke API token");
@@ -140,9 +147,9 @@ export function ApiTokensPage() {
                           {status !== "revoked" && (
                             <button
                               type="button"
-                              onClick={() => setRevokeTarget(token)}
+                              {...listRead.hold(() => setRevokeTarget(token))}
                               aria-label={`Revoke API token ${token.name}`}
-                              className="text-xs text-red-600 hover:text-red-800"
+                              className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                             >
                               Revoke
                             </button>

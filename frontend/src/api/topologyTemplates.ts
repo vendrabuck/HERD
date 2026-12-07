@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { TopologyDetail } from "@/types/topology.types";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 
 export interface TopologyTemplate {
@@ -86,7 +87,7 @@ export function useCreateTemplateFromTopology() {
       name: string;
       description?: string;
     }) => createFromTopology(topologyId, body),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["topology-templates"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topology-templates"] }),
   });
 }
 
@@ -94,9 +95,10 @@ export function useDeleteTopologyTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteTemplate,
-    // Whatever the outcome: a 404 means the template is already gone, and a
-    // failure with no usable answer may have deleted it (TOPO-UI-34).
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["topology-templates"] }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topology-templates"] }),
   });
 }
 
@@ -111,6 +113,6 @@ export function useInstantiateTemplate() {
       name: string;
       role_assignments: Record<string, string>;
     }) => instantiateTemplate(id, body),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["topologies"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
   });
 }

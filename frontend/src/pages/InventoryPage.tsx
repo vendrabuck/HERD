@@ -5,9 +5,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   usePaginatedDevices,
   useCreateDevice,
-  useDeleteDevice,
+  useBulkDeleteDevices,
   useAllDeviceNames,
   deviceCabledCount,
+  DEVICE_LISTS_KEY,
 } from "@/api/inventory";
 import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportDevices, importDevices } from "@/api/bulk";
@@ -38,9 +39,13 @@ import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmpty
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
+import { toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
+const NO_SELECTION: ReadonlySet<string> = new Set();
 
 function SelectAllCheckbox({ checked, indeterminate, onChange }: { checked: boolean; indeterminate: boolean; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
@@ -263,7 +268,7 @@ export function InventoryPage() {
   const navigate = useNavigate();
   const createDevice = useCreateDevice();
   const createPort = useCreatePort();
-  const deleteDevice = useDeleteDevice();
+  const bulkDelete = useBulkDeleteDevices();
   const user = useAuthStore((s) => s.user);
   const isAdmin = isAdminRole(user?.role);
   const queryClient = useQueryClient();
@@ -360,6 +365,12 @@ export function InventoryPage() {
     enabled: !templatePending,
   });
   const { data, isLoading } = devicesQuery;
+  // A bulk delete reads the list again without waiting for that read (issue
+  // #1799), so after one that deleted a device Delete Selected is held until
+  // that read lands or fails, also across leaving the page and coming back
+  // (useReadAfterAction): a device the server already took is never sent
+  // again from the old list.
+  const listRead = useReadAfterAction(devicesQuery, DEVICE_LISTS_KEY);
 
   const changeStatus = (value: string) => {
     const next = DEVICE_STATUSES.find((v) => v === value) ?? "";
@@ -393,7 +404,22 @@ export function InventoryPage() {
   const total = data?.total ?? 0;
   const { data: deviceNameMap } = useAllDeviceNames();
 
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  // The bulk selection is tagged with the view it was made in (page, page
+  // size, applied search, and filters) and dropped under any other view; under
+  // its own view it holds only the rows the list shows, so a row a bulk delete
+  // took leaves it when the list is read again, while a refused row or one with
+  // no usable answer stays selected (the Topologies and Reservations pages'
+  // rule, issue #1782).
+  const viewKey = [skip, limit, debouncedSearch, status, templateId, topologyType].join("|");
+  const [selection, setSelection] = useState<{ key: string; ids: ReadonlySet<string> }>({
+    key: viewKey,
+    ids: NO_SELECTION,
+  });
+  if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
+  const selected: ReadonlySet<string> = new Set(
+    (devices ?? []).filter((d) => selection.key === viewKey && selection.ids.has(d.id)).map((d) => d.id),
+  );
+  const setSelected = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
@@ -401,7 +427,6 @@ export function InventoryPage() {
   const deviceIds = devices?.map((d) => d.id).join(",") ?? "";
   if (deviceIds !== prevDeviceIdsRef.current) {
     prevDeviceIdsRef.current = deviceIds;
-    if (selected.size > 0) setSelected(new Set());
     // Expanded rows are pruned, not cleared: a row still on the page keeps its
     // panel open (the debounced search refetch lands while a user may already
     // have expanded a row), only ids that left the list are dropped. The set
@@ -415,19 +440,17 @@ export function InventoryPage() {
   }
 
   const toggleOne = (id: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    const next = new Set(selected);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelected(next);
   };
 
   const toggleAll = () => {
     if (!devices) return;
     const allSelected = devices.every((d) => selected.has(d.id));
     if (allSelected) {
-      setSelected(new Set());
+      setSelected(NO_SELECTION);
     } else {
       setSelected(new Set(devices.map((d) => d.id)));
     }
@@ -442,29 +465,36 @@ export function InventoryPage() {
     });
   };
 
+  // A Delete Selected whose requests are out ignores a repeat, so a fast
+  // second confirm never sends the same deletes again (issue #1782).
+  const bulkDeletingRef = useRef(false);
   const handleBulkDelete = async () => {
     setShowDeleteConfirm(false);
+    if (bulkDeletingRef.current) return;
+    bulkDeletingRef.current = true;
     const ids = Array.from(selected);
-    const results = await Promise.allSettled(
-      ids.map((id) => deleteDevice.mutateAsync(id))
-    );
-    const failed = results.filter((r) => r.status === "rejected").length;
-    const succeeded = results.length - failed;
+    let results: PromiseSettledResult<unknown>[];
+    try {
+      results = await bulkDelete.mutateAsync(ids);
+    } catch {
+      results = [];
+    } finally {
+      bulkDeletingRef.current = false;
+    }
+    // Per row, by the device delete route's rule: a refusal (a 4xx, the
+    // fail-closed 503) deleted nothing; any other failure may have deleted
+    // the device (issue #1782). A deleted row leaves the selection; a refused
+    // row and one with no usable answer stay selected.
+    const outcome = applySettled(selected, ids, results, () => null);
+    if (outcome.succeeded > 0) listRead.succeeded();
     // Issue #940: a device that cabling still names is refused with device_cabled;
     // say so, since "failed 2" gives the admin nothing to act on.
     const cabled = results.filter(
       (r) => r.status === "rejected" && deviceCabledCount(r.reason) !== null,
     ).length;
-    if (failed === 0) {
-      toast.success(`Deleted ${succeeded} device(s)`);
-    } else if (cabled > 0) {
-      toast.error(
-        `Deleted ${succeeded}, failed ${failed}. ${cabled} still cabled: remove their cables first`,
-      );
-    } else {
-      toast.error(`Deleted ${succeeded}, failed ${failed}`);
-    }
-    setSelected(new Set());
+    const refusedNote = cabled > 0 ? `${cabled} still cabled: remove their cables first` : undefined;
+    toastBulkOutcome(summarizeBulk(outcome, "Deleted", (n) => `${n} device(s)`, refusedNote), outcome);
+    setSelected(outcome.remaining);
   };
 
   const handleCopy = async (device: Device) => {
@@ -566,13 +596,14 @@ export function InventoryPage() {
               <div className="flex items-center gap-3 mb-3 px-1">
                 <span className="text-sm text-gray-700 font-medium">{selected.size} selected</span>
                 <button
-                  onClick={() => setShowDeleteConfirm(true)}
-                  className="px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors"
+                  {...listRead.hold(() => setShowDeleteConfirm(true))}
+                  disabled={bulkDelete.isPending}
+                  className={`px-3 py-1.5 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                 >
                   Delete Selected
                 </button>
                 <button
-                  onClick={() => setSelected(new Set())}
+                  onClick={() => setSelected(NO_SELECTION)}
                   className="px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
                 >
                   Clear

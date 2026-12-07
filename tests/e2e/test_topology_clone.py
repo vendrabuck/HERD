@@ -62,6 +62,9 @@ def test_topology_clone_via_ui(logged_in_browser, base_url, source_topology):
     # Click that row's Clone button. Use stopPropagation expectation: this
     # opens the modal rather than navigating to the editor.
     clone_btn = row.find_element(By.XPATH, ".//button[normalize-space()='Clone']")
+    # A held Clone (issue #1799: after a delete, until the list read it started
+    # lands) is aria-disabled and ignores the click, which Selenium still sends.
+    wait.until(lambda d: clone_btn.get_attribute("aria-disabled") is None)
     clone_btn.click()
 
     # Modal appears with the clone-name input prefilled.

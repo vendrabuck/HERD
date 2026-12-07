@@ -26,6 +26,7 @@ import {
   NO_TOPOLOGY_TEMPLATES_REST,
   TOPOLOGIES_PATH,
 } from "@/lib/topologyTemplateLinks";
+import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the template may have been deleted. Check the list before trying again.";
@@ -38,6 +39,11 @@ export function TopologyTemplatesPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const templatesQuery = useTopologyTemplates(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(templatesQuery, ["topology-templates"]);
   const { data } = templatesQuery;
   const state = loadState(templatesQuery, noItems);
   const templates = data?.items ?? [];
@@ -53,6 +59,7 @@ export function TopologyTemplatesPage() {
     if (!deleteId) return;
     try {
       await deleteTemplate.mutateAsync(deleteId);
+      listRead.succeeded();
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
     }
@@ -118,7 +125,7 @@ export function TopologyTemplatesPage() {
                     t={t}
                     canManage={isAdmin || t.created_by === user?.id}
                     onUse={() => setUseTemplateId(t.id)}
-                    onDelete={() => setDeleteId(t.id)}
+                    deleteHold={listRead.hold(() => setDeleteId(t.id))}
                   />
                 ))}
               </tbody>
@@ -156,12 +163,13 @@ function TemplateRow({
   t,
   canManage,
   onUse,
-  onDelete,
+  deleteHold,
 }: {
   t: TopologyTemplate;
   canManage: boolean;
   onUse: () => void;
-  onDelete: () => void;
+  /** Delete's click and its held state (`useReadAfterAction`'s `hold`). */
+  deleteHold: ReturnType<ReadAfterAction["hold"]>;
 }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50">
@@ -180,8 +188,8 @@ function TemplateRow({
           {canManage && (
             <button
               type="button"
-              onClick={onDelete}
-              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
+              {...deleteHold}
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
             >
               Delete
             </button>

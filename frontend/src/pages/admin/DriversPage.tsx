@@ -13,8 +13,10 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { ConnectionType } from "@/types/driver.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const CONNECTION_TYPES: ConnectionType[] = [
   "Management",
@@ -30,10 +32,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the driver may have been deleted. Check the list before trying again.";
+
 export function DriversPage() {
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const driversQuery = usePaginatedDrivers(skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(driversQuery, ["drivers"]);
   const { data } = driversQuery;
   const state = loadState(driversQuery, noItems);
   const drivers = data?.items ?? [];
@@ -92,10 +102,10 @@ export function DriversPage() {
     if (!deleteId) return;
     try {
       await deleteDriver.mutateAsync(deleteId);
+      listRead.succeeded();
       toast.success("Driver deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete driver");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete driver");
     }
     setDeleteId(null);
   };
@@ -209,8 +219,8 @@ export function DriversPage() {
                             Download
                           </button>
                           <button
-                            onClick={() => setDeleteId(driver.id)}
-                            className="text-xs text-red-600 hover:text-red-800"
+                            {...listRead.hold(() => setDeleteId(driver.id))}
+                            className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
                           >
                             Delete
                           </button>

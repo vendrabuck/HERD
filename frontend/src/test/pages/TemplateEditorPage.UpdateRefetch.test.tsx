@@ -85,6 +85,8 @@ const QUESTION = { name: "Leave without saving?" };
 // refetch after an update) answers as `laterReads` says.
 let stored: typeof PORT_TEMPLATE;
 let reads = 0;
+// Reads the handler has answered (a held read counts once it is released).
+let answered = 0;
 let laterReads: "stored" | "503" | "network error" | "held" = "stored";
 let releaseRead: () => void = () => {};
 let puts: Record<string, unknown>[] = [];
@@ -96,15 +98,16 @@ function handlers() {
   return [
     http.get(TEMPLATE_URL, async () => {
       reads += 1;
-      if (reads > 1 && laterReads === "503") {
-        return HttpResponse.json({ detail: "Service unavailable" }, { status: 503 });
-      }
-      if (reads > 1 && laterReads === "network error") return HttpResponse.error();
       if (reads > 1 && laterReads === "held") {
         await new Promise<void>((resolve) => {
           releaseRead = resolve;
         });
       }
+      answered += 1;
+      if (reads > 1 && laterReads === "503") {
+        return HttpResponse.json({ detail: "Service unavailable" }, { status: 503 });
+      }
+      if (reads > 1 && laterReads === "network error") return HttpResponse.error();
       return HttpResponse.json(stored);
     }),
     // The PUT answers what it stored, as inventory does: a trimmed name.
@@ -188,6 +191,7 @@ async function openAndEditName(name: string) {
 beforeEach(() => {
   stored = PORT_TEMPLATE;
   reads = 0;
+  answered = 0;
   laterReads = "stored";
   releaseRead = () => {};
   puts = [];
@@ -226,8 +230,13 @@ describe("TemplateEditorPage after an update: the baseline is what the server an
       await openAndEditName("  SFP28 v2  ");
       fireEvent.click(saveButton());
       await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
-      // The refetch after the update ran (and, but for "stored", failed).
+      // The update settles without waiting for its refetch (issue #1799), so
+      // wait for that refetch to settle: answered, and, but for "stored",
+      // failed, before the page is used.
+      await waitFor(() => expect(answered).toBe(2));
+      await waitFor(() => expect(client.getQueryState(["templates", "tmpl-1"])?.fetchStatus).toBe("idle"));
       expect(reads).toBe(2);
+      expect(client.getQueryState(["templates", "tmpl-1"])?.status).toBe(refetch === "stored" ? "success" : "error");
       expect(stored.name).toBe("SFP28 v2");
       await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument());
 
@@ -255,23 +264,27 @@ describe("TemplateEditorPage after an update: the baseline is what the server an
     laterReads = "held";
     await openAndEditName("SFP28 v2");
     fireEvent.click(saveButton());
-    // The update settles only after its refetch, so the page is still saving.
+    // The update settles without waiting for its refetch (issue #1799): the
+    // success shows while the refetch is still held.
     await waitFor(() => expect(reads).toBe(2));
-    expect(saveButton()).toHaveTextContent("Saving...");
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
     expect(puts).toHaveLength(1);
     // The update's answer is the baseline already: nothing is unsaved.
     await waitFor(() => expect(beforeUnloadPrevented()).toBe(false));
 
-    // Cancel while the refetch is still in flight puts back the stored name,
-    // and an Edit then opens clean.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // An Edit while the refetch is still in flight opens on the stored name,
+    // clean, and Cancel puts it back.
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(nameInput()).toHaveValue("SFP28 v2");
     expect(beforeUnloadPrevented()).toBe(false);
-    expect(toastSuccess).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
+    // The held refetch answers, and the page reads what it answered.
+    expect(answered).toBe(1);
+    const updates = client.getQueryState(["templates", "tmpl-1"])?.dataUpdateCount ?? 0;
     releaseRead();
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Template updated"));
+    await waitFor(() => expect(answered).toBe(2));
+    await waitFor(() => expect(client.getQueryState(["templates", "tmpl-1"])?.dataUpdateCount).toBe(updates + 1));
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(nameInput()).toHaveValue("SFP28 v2");
     expect(beforeUnloadPrevented()).toBe(false);

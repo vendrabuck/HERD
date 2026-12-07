@@ -178,7 +178,7 @@ describe("GroupsPage", () => {
   it("falls back to a generic message when delete fails with no detail", async () => {
     server.use(
       groupsHandler(GROUPS),
-      http.delete("/api/auth/groups/g-1", () => new HttpResponse(null, { status: 500 })),
+      http.delete("/api/auth/groups/g-1", () => new HttpResponse(null, { status: 403 })),
     );
     renderWithProviders(<GroupsPage />);
     await screen.findByText("Network Team");

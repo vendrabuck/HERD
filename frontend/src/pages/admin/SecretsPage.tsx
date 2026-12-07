@@ -1,7 +1,7 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
 import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
-import { useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
+import { SECRETS_KEY, useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
 import { CreateSecretDialog } from "@/components/admin/CreateSecretDialog";
 import { EditSecretDialog } from "@/components/admin/EditSecretDialog";
 import { SecretName } from "@/components/admin/SecretName";
@@ -9,13 +9,14 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { adminSecrets, secretInUseHypervisors, secretTypeLabel } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import type { SecretSummary } from "@/types/secret.types";
 
-const ACTION_CLASS = "text-xs disabled:opacity-50";
+const ACTION_CLASS = `text-xs disabled:opacity-50 ${HELD_CONTROL_CLASS}`;
 
 /**
  * The rotation failed without a refusal from the server: it may have
@@ -55,6 +56,12 @@ function inUseText(secret: SecretSummary, hypervisors: string[]): string {
  */
 export function SecretsPage() {
   const secretsQuery = useSecrets();
+  // An edit or a delete reads the list again without waiting for that read
+  // (issue #1799), so the rows' Edit and Delete are held until it lands or
+  // fails, also across leaving the page and coming back (useReadAfterAction):
+  // a row the server already changed is never acted on again from the old
+  // list.
+  const listRead = useReadAfterAction(secretsQuery, SECRETS_KEY);
   const state = loadState(secretsQuery, noAdminSecrets);
   const secrets = state === "loaded" ? adminSecrets(secretsQuery.data ?? []) : [];
 
@@ -69,6 +76,7 @@ export function SecretsPage() {
     if (!deleteTarget) return;
     try {
       await remove.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Secret deleted");
     } catch (err: unknown) {
       const hypervisors = secretInUseHypervisors(err);
@@ -170,7 +178,7 @@ export function SecretsPage() {
                           <div className="flex flex-wrap gap-3">
                             <button
                               type="button"
-                              onClick={() => setEditTarget(secret)}
+                              {...listRead.hold(() => setEditTarget(secret))}
                               disabled={deleting}
                               aria-label={`Edit secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-blue-600 hover:text-blue-800`}
@@ -179,7 +187,7 @@ export function SecretsPage() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeleteTarget(secret)}
+                              {...listRead.hold(() => setDeleteTarget(secret))}
                               disabled={deleting}
                               aria-label={`Delete secret ${secret.name}`}
                               className={`${ACTION_CLASS} text-red-600 hover:text-red-800`}
@@ -200,7 +208,7 @@ export function SecretsPage() {
 
       <CreateSecretDialog open={showCreate} onClose={() => setShowCreate(false)} />
 
-      <EditSecretDialog secret={editTarget} onClose={() => setEditTarget(null)} />
+      <EditSecretDialog secret={editTarget} onClose={() => setEditTarget(null)} onSaved={listRead.succeeded} />
 
       <ConfirmDialog
         open={deleteTarget !== null}

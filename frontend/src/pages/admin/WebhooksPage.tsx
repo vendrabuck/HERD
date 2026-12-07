@@ -1,6 +1,6 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
-import { useDeleteWebhook, useSetWebhookActive, useWebhooks } from "@/api/webhooks";
+import { WEBHOOKS_KEY, useDeleteWebhook, useSetWebhookActive, useWebhooks } from "@/api/webhooks";
 import { RegisterWebhookDialog } from "@/components/admin/RegisterWebhookDialog";
 import { WebhookDeliveriesDialog } from "@/components/admin/WebhookDeliveriesDialog";
 import { WebhookName } from "@/components/admin/WebhookName";
@@ -9,11 +9,12 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { errorDetail } from "@/lib/errors";
 import { loadState, noEntries } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { webhookName } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
-const ACTION_CLASS = "text-xs disabled:opacity-50";
+const ACTION_CLASS = `text-xs disabled:opacity-50 ${HELD_CONTROL_CLASS}`;
 
 /** The delete failed without a refusal from the server: the webhook may be gone. */
 const DELETE_ANSWER_LOST_TEXT =
@@ -35,6 +36,12 @@ const DELETE_ANSWER_LOST_TEXT =
  */
 export function WebhooksPage() {
   const webhooksQuery = useWebhooks();
+  // A pause, a resume, or a delete reads the list again without waiting for
+  // that read (issue #1799), so the rows' Pause, Resume, and Delete are held
+  // until it lands or fails, also across leaving the page and coming back
+  // (useReadAfterAction): a row the server already changed is never acted on
+  // again from the old list.
+  const listRead = useReadAfterAction(webhooksQuery, WEBHOOKS_KEY);
   const state = loadState(webhooksQuery, noEntries);
   const webhooks = webhooksQuery.data ?? [];
 
@@ -56,6 +63,7 @@ export function WebhooksPage() {
     setChanging((current) => new Set(current).add(webhook.id));
     try {
       await setActive.mutateAsync({ id: webhook.id, isActive });
+      listRead.succeeded();
       toast.success(isActive ? "Webhook resumed" : "Webhook paused");
     } catch (err: unknown) {
       toast.error(errorDetail(err, isActive ? "Failed to resume webhook" : "Failed to pause webhook"));
@@ -78,6 +86,7 @@ export function WebhooksPage() {
     if (!deleteTarget) return;
     try {
       await remove.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Webhook deleted");
     } catch (err: unknown) {
       toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete webhook");
@@ -177,7 +186,7 @@ export function WebhooksPage() {
                             {webhook.delete_pending ? null : webhook.is_active ? (
                               <button
                                 type="button"
-                                onClick={() => setPauseTarget(webhook)}
+                                {...listRead.hold(() => setPauseTarget(webhook))}
                                 disabled={busy}
                                 aria-label={`Pause webhook ${name}`}
                                 className={`${ACTION_CLASS} text-gray-700 hover:text-gray-900`}
@@ -187,7 +196,7 @@ export function WebhooksPage() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => void changeActive(webhook, true)}
+                                {...listRead.hold(() => void changeActive(webhook, true))}
                                 disabled={busy}
                                 aria-label={`Resume webhook ${name}`}
                                 className={`${ACTION_CLASS} text-gray-700 hover:text-gray-900`}
@@ -197,7 +206,7 @@ export function WebhooksPage() {
                             )}
                             <button
                               type="button"
-                              onClick={() => setDeleteTarget(webhook)}
+                              {...listRead.hold(() => setDeleteTarget(webhook))}
                               aria-label={`Delete webhook ${name}`}
                               className={`${ACTION_CLASS} text-red-600 hover:text-red-800`}
                             >
