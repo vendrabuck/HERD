@@ -19,6 +19,12 @@ The ports section shows a port's values by the same rule (INV-PORT-11, issue #18
 the second test adds a port template with a `password` field and a port on the device,
 then checks, as an admin (whose port read answers every value in clear, INV-RED-3), that
 the Fields column shows the password value as `********` and the text field in clear.
+
+Duplicate on the Inventory page leaves such keys out of the copy (INV-LIST-20, issue
+#1827): a create refuses every key the template does not define. The third test renames
+a field on the device template and on the port template, duplicates the device from the
+Inventory page, and checks the toast that names the keys left out and the copy read back
+through the API. Its preference writes are refused, so the search it types is never saved.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ from pathlib import Path
 from playwright.sync_api import expect
 
 from .conftest import log_cleanup_failure, pw_api, pw_click_for_response, pw_login
+
+TOAST_BARS = "[data-rht-toaster] [role='status']"
 
 HOST_BASE_URL = os.environ.get("E2E_HOST_BASE_URL", "https://localhost")
 FRR_MGMT_DIR = Path(__file__).resolve().parents[2] / "drivers" / "frr_mgmt"
@@ -149,9 +157,10 @@ def _seed(page, suffix: str) -> dict:
 
 
 def _teardown(page, seed: dict) -> None:
-    """Delete device (its ports go with it), port template, template, and driver, in
-    that order. Each refusal is printed, never hidden."""
+    """Delete the copy and the device (their ports go with them), port template,
+    template, and driver, in that order. Each refusal is printed, never hidden."""
     for kind, key, path in (
+        ("device copy", "copy_device_id", "/inventory/devices/"),
         ("device", "device_id", "/inventory/devices/"),
         ("port template", "port_template_id", "/inventory/templates/"),
         ("template", "template_id", "/inventory/templates/"),
@@ -227,4 +236,71 @@ def test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own(pw_p
         expect(body).not_to_contain_text(PORT_SECRET)
         expect(body).not_to_contain_text(STORED_VALUE)
     finally:
+        _teardown(pw_page, seed)
+
+
+def _refuse_preference_writes(route):
+    if route.request.method == "GET":
+        route.continue_()
+    else:
+        route.abort()
+
+
+def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page):
+    """INV-LIST-20 in the browser: after a field is renamed on the device template and
+    on the port template, Duplicate creates the copy without the values left under the
+    old keys (a create refuses them, INV-FIELD-1), names those keys in a toast, and
+    copies every other value, the port included."""
+    pw_login(pw_page)
+    suffix = uuid.uuid4().hex[:8]
+    seed: dict = {}
+    pw_page.route("**/api/user-profile/preferences**", _refuse_preference_writes)
+    try:
+        seed = _seed(pw_page, suffix)
+        _seed_port(pw_page, seed, suffix, {"speed": "10G", "community": PORT_SECRET})
+        pw_api(
+            pw_page,
+            "PUT",
+            f"/inventory/templates/{seed['template_id']}",
+            json={"sections": _section("admin_password")},
+        )
+        pw_api(
+            pw_page,
+            "PUT",
+            f"/inventory/templates/{seed['port_template_id']}",
+            json={"sections": _port_section("snmp_community")},
+        )
+        device_name = f"pw-untyped-dev-{suffix}"
+
+        pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        pw_page.get_by_placeholder("Search devices by name...").fill(device_name)
+        row = pw_page.get_by_role("row").filter(has_text=device_name)
+        expect(row).to_have_count(1, timeout=WAIT_MS)
+        response = pw_click_for_response(
+            pw_page,
+            row.get_by_role("button", name="Duplicate device"),
+            "POST",
+            "/inventory/devices",
+            status=201,
+        )
+        copy = response.json()
+        seed["copy_device_id"] = copy["id"]
+        assert copy["name"] == f"Copy of {device_name}"
+        assert copy["field_data"] == {"host": "e2e-host"}
+
+        # The toast comes after the last port create, so the ports are read after it.
+        expect(
+            pw_page.locator(TOAST_BARS).filter(
+                has_text=(
+                    "Device duplicated with 1 port(s). Values with no template field were "
+                    f"left out: the device: password; port {PORT_NAME}: community."
+                )
+            )
+        ).to_be_visible(timeout=WAIT_MS)
+        ports = pw_api(pw_page, "GET", f"/inventory/devices/{copy['id']}/ports").json()
+        assert [(p["name"], p["field_data"]) for p in ports] == [(PORT_NAME, {"speed": "10G"})]
+        expect(pw_page.locator("body")).not_to_contain_text(PORT_SECRET)
+        expect(pw_page.locator("body")).not_to_contain_text(STORED_VALUE)
+    finally:
+        pw_page.unroute("**/api/user-profile/preferences**", _refuse_preference_writes)
         _teardown(pw_page, seed)

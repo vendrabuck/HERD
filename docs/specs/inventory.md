@@ -899,7 +899,8 @@ size per user. Admins can also copy and bulk-delete devices.
 `frontend/src/lib/deviceEmptyState.ts`; route `GET /devices` (and the port and cabling
 connection reads for an expanded row). Import and export controls and Copy render for
 admins only. Copy names the new device `Copy of <name>` (cut to fit, INV-LIST-16) and sends the source's template,
-topology type, and `field_data`, leaving the status to the default; the Template
+topology type, and `field_data` without the keys its template does not define
+(INV-LIST-20), leaving the status to the default; the Template
 filter pages through the device templates instead of stopping at the first 500
 (issue #1336).
 
@@ -996,6 +997,31 @@ filter pages through the device templates instead of stopping at the first 500
   INV-TPL-21 says. \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`); `frontend/src/lib/copyName.ts` (`copyName`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`duplicates a device with its ports and reports the count`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`, `cuts a long device name of %s so the copy's name fits its column`)
+- **INV-LIST-20.** Copy reads everything it needs before it writes anything: the
+  source's ports, then the device's template and each distinct port template, each
+  read fresh by id. A ports read that fails copies nothing and says `Could not read
+  the device's ports, so nothing was copied.` with the reason (`loadFailureDetail`).
+  The device and each port are created without the keys their template does not
+  define, compared exactly as a create's check compares them (INV-FIELD-1), so a
+  value left under a renamed, re-cased, or removed field never makes the copy answer
+  `Unknown fields`; every other value is sent as stored. A template whose read fails
+  leaves nothing out: the values are sent as stored and inventory's own check judges
+  them, so no key is dropped on a guess and a refusal is reported with its reason. A
+  device create that is refused shows the server's text through `errorDetail`
+  (fallback `Failed to duplicate device`). When no port was refused and nothing was
+  left out, the toast is INV-LIST-16's count. When ports were refused, an error toast
+  that stays until dismissed reads `Device duplicated, but <failed> of <total>
+  port(s) failed to copy:` naming each refused port with the server's reason in
+  parentheses; otherwise, when keys were left out, a success toast that stays until
+  dismissed reads `Device duplicated with <total> port(s).` (or `Device
+  duplicated.`). Either adds, when keys were left out, `Values with no template field
+  were left out:` naming `the device` and each port copied (`port <name>`) with its
+  keys, sorted; a refused port's keys are not listed. Each list names at most `COPY_ENTRIES_SHOWN` (3) devices, ports,
+  or failures and each entry at most `COPY_KEYS_SHOWN` (3) keys, each followed by `and
+  <N> more`, and each list is cut to `COPY_LIST_MAX_LENGTH` (300) characters with
+  `...`, so a long list cannot overflow the toast (issue #1827). \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
+  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`); `frontend/src/test/pages/InventoryPage.test.tsx` (`leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`)
 - **INV-LIST-18.** When the list answers no device at all (`total` 0) and no search or
   filter is applied, the message depends on the viewer's role (issue #1334): any role
   other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.
