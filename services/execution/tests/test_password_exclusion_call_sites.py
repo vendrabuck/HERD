@@ -19,6 +19,15 @@ child's environment, while the builder's value under that key is in every child'
 environment and stored unmasked: a site that handed the sandbox a plain dict in place
 of the builder's `DriverContext` would lose that value to the field's exclusion. A
 recipe's secret entries are masked in every stored input too.
+
+On the five device sites the device also stores values under keys its template does not
+define (a renamed, a re-cased, and a removed field, and a key never in any template):
+the exclusion withholds them like a password field's, while the template's text field
+`ip` is carried into the environment and stored unmasked. Two more runs of
+`run_driver_action` pin that such a key is withheld by its own key only (a text field
+`host` beside a stored `HOST` keeps its variable and its stored value), and that a
+dynamic instance's stored keys the template does not define, a recipe's attributes,
+are carried and stored unmasked.
 """
 
 import json
@@ -130,7 +139,18 @@ def _password_template(names, **extra) -> dict:
         {"key": name, "type": "password", "default": value}
         for name, value in _guarded(names).items()
     ]
+    fields.append({"key": "ip", "type": "string"})
     return {"id": "tmpl-1", "name": "T", "sections": [{"name": "S", "fields": fields}], **extra}
+
+
+# Stored device keys the template does not define: a password field renamed away, one
+# re-cased, one removed, and a key never in any template.
+UNTYPED = ["password", "Admin_Password", "legacy_secret", "never_typed"]
+TYPED = {"HERD_ip": "10.0.0.1"}
+
+
+def _untyped_values() -> dict[str, str]:
+    return {name: f"untyped-value-of-{name}" for name in UNTYPED}
 
 
 def _switch(connection_type: str) -> dict:
@@ -142,7 +162,7 @@ def _switch(connection_type: str) -> dict:
         "driver_sha256": "sha256abc",
         "driver_filename": "driver.zip",
         "connection_type": connection_type,
-        "field_data": {"ip": "10.0.0.1", **_guarded(DEVICE_FIELDS)},
+        "field_data": {"ip": "10.0.0.1", **_guarded(DEVICE_FIELDS), **_untyped_values()},
     }
 
 
@@ -183,18 +203,28 @@ async def _stored_inputs() -> list[dict]:
     return [run.input_params for run in runs]
 
 
-def _assert_kept_out(envs, stored, names, written: dict[str, str], *, children=3, runs=3):
+def _assert_kept_out(
+    envs, stored, names, written: dict[str, str], *, children=3, runs=3, untyped=False
+):
     """`names` are the password fields' keys; `written` the builder's own entries the
-    site must carry, under the builder's spelling."""
+    site must carry, under the builder's spelling. With `untyped`, the device's values
+    under keys its template does not define are withheld too, and its text field is
+    carried and stored as it is."""
     values = _guarded(names)
-    expected_env = {key.upper(): value for key, value in written.items()}
+    carried = dict(written)
+    masked = [f"HERD_{name}" for name in names]
+    if untyped:
+        values.update(_untyped_values())
+        carried.update(TYPED)
+        masked += [f"HERD_{name}" for name in UNTYPED]
+    expected_env = {key.upper(): value for key, value in carried.items()}
     assert (len(envs), len(stored)) == (children, runs), "the site did not run its session"
     for env in envs:
         assert set(values.values()).isdisjoint(env.values())
         assert {key: env.get(key) for key in expected_env} == expected_env
     for params in stored:
-        assert {params[f"HERD_{name}"] for name in names} == {MASK}
-        assert {key: params.get(key) for key in written} == written
+        assert {params[key] for key in masked} == {MASK}
+        assert {key: params.get(key) for key in carried} == carried
         text = json.dumps(params)
         assert not [value for value in values.values() if value in text]
 
@@ -212,9 +242,19 @@ async def test_run_driver_action_keeps_password_fields_named_like_recipe_keys_ou
     assert run.status == "SUCCESS", run.error
     stored = await _stored_inputs()
     _assert_kept_out(
-        children, stored, DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID}, children=1, runs=1
+        children,
+        stored,
+        DEVICE_FIELDS,
+        {"HERD_device_id": SWITCH_ID},
+        children=1,
+        runs=1,
+        untyped=True,
     )
-    assert not [v for v in _guarded(DEVICE_FIELDS).values() if v in caplog.text]
+    assert not [
+        v
+        for v in [*_guarded(DEVICE_FIELDS).values(), *_untyped_values().values()]
+        if v in caplog.text
+    ]
 
 
 async def test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -227,7 +267,13 @@ async def test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_
         _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )
-    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
+    _assert_kept_out(
+        children,
+        await _stored_inputs(),
+        DEVICE_FIELDS,
+        {"HERD_device_id": SWITCH_ID},
+        untyped=True,
+    )
 
 
 async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -242,7 +288,9 @@ async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_ke
     )
     assert ok, error
     stored = await _stored_inputs()
-    _assert_kept_out(children, stored, DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID}, runs=1)
+    _assert_kept_out(
+        children, stored, DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID}, runs=1, untyped=True
+    )
 
 
 async def test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_keys_out(
@@ -275,7 +323,13 @@ async def test_the_l2_membership_apply_keeps_password_fields_named_like_recipe_k
             _reader(device, _password_template(DEVICE_FIELDS)),
             _db_session_factory(),
         )
-    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
+    _assert_kept_out(
+        children,
+        await _stored_inputs(),
+        DEVICE_FIELDS,
+        {"HERD_device_id": SWITCH_ID},
+        untyped=True,
+    )
 
 
 async def test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_out(children):
@@ -288,7 +342,63 @@ async def test_the_l3_route_apply_keeps_password_fields_named_like_recipe_keys_o
         _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )
-    _assert_kept_out(children, await _stored_inputs(), DEVICE_FIELDS, {"HERD_device_id": SWITCH_ID})
+    _assert_kept_out(
+        children,
+        await _stored_inputs(),
+        DEVICE_FIELDS,
+        {"HERD_device_id": SWITCH_ID},
+        untyped=True,
+    )
+
+
+async def test_run_driver_action_carries_a_text_field_beside_its_key_upper_cased(children):
+    """Template field `host` (string), stored `{host, HOST}`: the stored key the template
+    does not define is withheld by its own key only, so the child's `HERD_HOST` holds
+    the text field's value and the stored input keeps it, while `HOST` is masked."""
+    device = {**_switch("Management"), "field_data": {"host": "10.0.0.5", "HOST": "v-old"}}
+    template = {
+        "id": "tmpl-1",
+        "sections": [{"name": "S", "fields": [{"key": "host", "type": "string"}]}],
+    }
+    async with TestSessionLocal() as db:
+        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+    assert run.status == "SUCCESS", run.error
+    [env] = children
+    assert env["HERD_HOST"] == "10.0.0.5"
+    assert "v-old" not in env.values()
+    [params] = await _stored_inputs()
+    assert (params["HERD_host"], params["HERD_HOST"]) == ("10.0.0.5", MASK)
+
+
+async def test_run_driver_action_on_a_dynamic_instance_carries_its_recipe_attributes(children):
+    """A dynamic instance device's stored keys its template does not define are the
+    recipe's returned attributes: the child's environment carries them and the stored
+    input keeps them, while the template's password field and that field's key in
+    another case are withheld and masked."""
+    device = {
+        **_switch("Hypervisor"),
+        "field_data": {
+            "root_password": "v-root",
+            "Root_Password": "v-root-recased",
+            "mgmt_address": "10.9.9.9",
+            "image": "debian-12",
+        },
+    }
+    template = {
+        "id": "tmpl-1",
+        "template_type": "dynamic",
+        "sections": [{"name": "S", "fields": [{"key": "root_password", "type": "password"}]}],
+    }
+    async with TestSessionLocal() as db:
+        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+    assert run.status == "SUCCESS", run.error
+    [env] = children
+    assert (env["HERD_MGMT_ADDRESS"], env["HERD_IMAGE"]) == ("10.9.9.9", "debian-12")
+    assert {"v-root", "v-root-recased"}.isdisjoint(env.values())
+    [params] = await _stored_inputs()
+    assert params["HERD_mgmt_address"] == "10.9.9.9"
+    assert params["HERD_image"] == "debian-12"
+    assert (params["HERD_root_password"], params["HERD_Root_Password"]) == (MASK, MASK)
 
 
 # --- the two recipe sites: fields named like a device's keys -------------------------

@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from typing import Any
@@ -37,15 +38,28 @@ def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     return HTTPException(status_code=409, detail=DEVICE_CONSTRAINT_DETAIL)
 
 
+def _same_json(a: Any, b: Any) -> bool:
+    """True when two JSON values are the same value of the same JSON type (so
+    `true` is not `1`, and `1` is not `1.0`)."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 def validate_field_data(
-    template: DeviceTemplate, field_data: dict[str, Any], allow_unknown: bool = False
+    template: DeviceTemplate,
+    field_data: dict[str, Any],
+    allow_unknown: bool = False,
+    stored: dict[str, Any] | None = None,
 ) -> None:
     """Validate field_data against the template's section/field definitions.
 
     allow_unknown is set only on the internal dynamic-instance create path: a
     recipe's create_instance result contributes instance attributes (management
     address, instance ref, etc.) that are not template fields, so unknown keys
-    must be tolerated there. Every other caller rejects unknown keys.
+    must be tolerated there. Every other caller rejects unknown keys, except
+    that an update (which passes the row's `stored` field_data) may carry a key
+    the template does not define with the very value the row already stores
+    under it: the template changed after the value was written, and the update
+    keeps it unchanged. An update that leaves such a key out removes it.
     """
     all_fields: dict[str, dict] = {}
     for section in template.sections:
@@ -54,7 +68,12 @@ def validate_field_data(
 
     # Check for unknown keys
     if not allow_unknown:
-        unknown = set(field_data.keys()) - set(all_fields.keys())
+        kept = stored or {}
+        unknown = {
+            key
+            for key in set(field_data.keys()) - set(all_fields.keys())
+            if key not in kept or not _same_json(kept[key], field_data[key])
+        }
         if unknown:
             raise HTTPException(
                 status_code=422,
@@ -223,7 +242,7 @@ async def update_device(
         )
         template = result.scalar_one_or_none()
         if template:
-            validate_field_data(template, update_data["field_data"])
+            validate_field_data(template, update_data["field_data"], stored=device.field_data)
 
     device_name = update_data.get("name", device.name)
     for field, value in update_data.items():
@@ -322,6 +341,34 @@ async def _holder_of_request_id(db: AsyncSession, request_id: uuid.UUID | None) 
     return await _get_device_by_request_id(db, request_id)
 
 
+async def _dynamic_template_and_field_data(
+    db: AsyncSession, template_id: uuid.UUID, given: dict[str, Any] | None
+) -> tuple[DeviceTemplate, dict[str, Any]]:
+    """The dynamic template, read `FOR SHARE`, and a copy of `given` validated
+    against it with the template's defaults filled in.
+
+    The shared lock is held until the instance's insert commits or rolls back, so a
+    dynamic template update with sections, which reads the row `FOR UPDATE` before it
+    counts the template's instances (`template_service._lock_template_row`,
+    INV-TPL-31), waits for this create and then counts its row, and a create that
+    starts while such an update is open waits for it and validates against the
+    updated sections. SQLite has no row locks and ignores the clause.
+    """
+    result = await db.execute(
+        select(DeviceTemplate)
+        .where(DeviceTemplate.id == template_id)
+        .with_for_update(read=True, of=DeviceTemplate)
+    )
+    template = result.scalar_one_or_none()
+    if not template:
+        raise HTTPException(status_code=422, detail="Template not found")
+    if template.template_type != "dynamic":
+        raise HTTPException(status_code=422, detail="Template is not a dynamic template")
+    field_data = dict(given or {})
+    validate_field_data(template, field_data, allow_unknown=True)
+    return template, field_data
+
+
 async def create_dynamic_instance_device(
     db: AsyncSession,
     template_id: uuid.UUID,
@@ -346,15 +393,8 @@ async def create_dynamic_instance_device(
     return-existing cases: the response body is the same device shape either way,
     so the consumer needs no branching on a 200-vs-201 distinction.
     """
-    result = await db.execute(select(DeviceTemplate).where(DeviceTemplate.id == template_id))
-    template = result.scalar_one_or_none()
-    if not template:
-        raise HTTPException(status_code=422, detail="Template not found")
-    if template.template_type != "dynamic":
-        raise HTTPException(status_code=422, detail="Template is not a dynamic template")
-
-    field_data = dict(field_data or {})
-    validate_field_data(template, field_data, allow_unknown=True)
+    given = field_data
+    template, field_data = await _dynamic_template_and_field_data(db, template_id, given)
 
     # Fast path: a redelivery whose request_id already has a device converges on
     # it without re-inserting. The insert paths below look again after a unique
@@ -400,6 +440,9 @@ async def create_dynamic_instance_device(
                 if existing is not None:
                     return existing
                 n += 1
+                # The refused insert rolled back, which let go of the template row:
+                # read it again FOR SHARE and validate against what it holds now.
+                _, field_data = await _dynamic_template_and_field_data(db, template_id, given)
         if device is None:
             raise HTTPException(
                 status_code=409,

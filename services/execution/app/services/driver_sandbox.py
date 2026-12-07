@@ -15,6 +15,8 @@ import threading
 import time
 from pathlib import Path
 
+from herd_common.field_masking import any_case_match, folded_key
+
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -399,31 +401,81 @@ def written_context_keys(context: dict) -> frozenset[str]:
     return context.written if isinstance(context, DriverContext) else frozenset()
 
 
+class PasswordKeys(frozenset):
+    """The HERD_-prefixed keys the password exclusion withholds, with the ones it
+    matches by their own key only.
+
+    `execution_service.extract_password_keys` builds it. A member is matched in any
+    case (`withheld_context_keys`), except a member of `exact`: a field entry of the
+    context whose stored key the template does not define as a field, which is
+    withheld by its own key only, so a field the template defines as another type,
+    under a key that differs from it only in case, keeps its value. A key given as both
+    is matched in any case.
+
+    It is a `frozenset`, so it has no method that changes it in place. `keys | other`
+    is a `PasswordKeys` whose exact members are those of `keys.exact`, and of
+    `other.exact` when `other` is one, that neither side matches in any case; every
+    other member of `other` is matched in any case. `keys |= other` rebinds the name to
+    that result, and `frozenset | keys` is that result too. Any other set operation, a
+    plain `set` on the left of `|` included, and `set(keys)` give a plain set or
+    frozenset, whose members are all matched in any case: it withholds more entries,
+    never fewer.
+    """
+
+    exact: frozenset[str]
+
+    def __new__(cls, any_case=(), exact=()):
+        any_case = frozenset(any_case)
+        exact = frozenset(exact) - any_case
+        keys = super().__new__(cls, any_case | exact)
+        keys.exact = exact
+        return keys
+
+    def any_case(self) -> frozenset[str]:
+        """The members matched in any case."""
+        return frozenset(self) - self.exact
+
+    def __or__(self, other):
+        if not isinstance(other, set | frozenset):
+            return NotImplemented
+        other_exact = other.exact if isinstance(other, PasswordKeys) else frozenset()
+        return PasswordKeys(self.any_case() | (other - other_exact), self.exact | other_exact)
+
+    __ror__ = __or__
+
+
 def withheld_context_keys(context: dict, password_keys) -> set[str]:
     """The context keys kept out of the driver child's environment and masked in a
     run's stored input.
 
     `password_keys` are the HERD_-prefixed keys of the template's password-typed
-    fields and a recipe's secret entries. An entry is withheld when its key matches
-    one of them in any case (the environment carries every key upper-cased, so
-    `HERD_Password` and `HERD_password` are one variable there), unless the context's
+    fields, the field entries the template does not type (`PasswordKeys.exact`), and
+    a recipe's secret entries. An entry is withheld when its key matches one of them in
+    any case, as `herd_common.field_masking.any_case_match` compares keys (`str.upper`,
+    the form the environment names every entry by, so `HERD_Password` and
+    `HERD_password` are one variable there, or `str.casefold`), or, for a member of
+    `PasswordKeys.exact`, when its key is that member exactly; never when the context's
     builder wrote it (`DriverContext.written`): that entry holds the builder's own
     value (issue #1785).
     """
-    folded = {key.upper() for key in password_keys or ()}
+    exact = password_keys.exact if isinstance(password_keys, PasswordKeys) else frozenset()
+    matches = any_case_match(key for key in password_keys or () if key not in exact)
     written = written_context_keys(context)
-    return {key for key in context if key not in written and key.upper() in folded}
+    return {key for key in context if key not in written and (key in exact or matches(key))}
 
 
 def context_to_env_vars(context: dict, exclude: set[str] | None = None) -> dict[str, str]:
     """Convert HERD context dict to uppercase env-var strings.
 
-    All keys are uppercased (e.g. HERD_ip becomes HERD_IP). Values are
-    coerced to strings so they are valid OS environment variable values.
+    All keys are uppercased (e.g. HERD_ip becomes HERD_IP) by
+    `herd_common.field_masking.folded_key`, one of the two folds the password
+    exclusion's "in another case" joins keys by. Values are coerced to strings so they
+    are valid OS environment variable values.
 
     The entries `withheld_context_keys(context, exclude)` names are dropped from the
-    env copy: the password exclusion matches a field's entry in any case and never
-    removes a value the context builder wrote. The builder's entries are copied
+    env copy: the password exclusion matches a field's entry in any case (an entry the
+    template does not define as a field, by its own key only) and never removes a value
+    the context builder wrote. The builder's entries are copied
     after every other entry, so a variable two entries share holds the builder's
     value (issue #1785). The driver still receives every value via the context temp
     file; this only prevents secrets from being duplicated into the child
@@ -437,7 +489,7 @@ def context_to_env_vars(context: dict, exclude: set[str] | None = None) -> dict[
     for key, value in entries:
         if key in withheld:
             continue
-        env_key = key.upper()
+        env_key = folded_key(key)
         if value is None:
             env_vars[env_key] = ""
         elif isinstance(value, bool):
