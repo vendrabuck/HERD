@@ -12,6 +12,7 @@ import { deletePortErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { definedFieldTypes, fieldValueText } from "@/lib/untypedFieldKeys";
 import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -35,6 +36,13 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsState = loadState(portsQuery, noEntries);
   const portTemplatesQuery = useTemplates("port");
   const { data: portTemplates } = portTemplatesQuery;
+  // Each loaded port template's field types, by template id: a port's values
+  // show by the device page's rule (fieldValueText, INV-PORT-11), so a port
+  // whose template is not in the loaded list shows every value masked.
+  const portFieldTypes = useMemo(
+    () => new Map((portTemplates ?? []).map((t) => [t.id, definedFieldTypes(t.sections)])),
+    [portTemplates],
+  );
   const createPort = useCreatePort();
   const createPortsBulk = useCreatePortsBulk();
   const deletePort = useDeletePort();
@@ -247,7 +255,10 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">
                   {Object.entries(p.field_data)
-                    .map(([k, v]) => `${k}: ${v}`)
+                    .map(
+                      ([k, v]) =>
+                        `${k}: ${fieldValueText(portFieldTypes.get(p.template_id) ?? null, k, v)}`,
+                    )
                     .join(", ") || "-"}
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">

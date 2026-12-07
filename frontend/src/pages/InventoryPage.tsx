@@ -14,9 +14,20 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportDevices, importDevices } from "@/api/bulk";
 import { fetchPorts, useCreatePort, usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
-import { useTemplates } from "@/api/templates";
+import { fetchTemplate, useTemplates } from "@/api/templates";
 import { useAuthStore } from "@/stores/authStore";
 import { copyName } from "@/lib/copyName";
+import {
+  copyOutcomeText,
+  copySections,
+  fieldDataForCopy,
+  portsForCopy,
+  type DroppedKeys,
+  type PortCopyFailure,
+} from "@/lib/deviceCopy";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { errorDetail, loadFailureDetail } from "@/lib/errors";
+import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 import { isAdminRole } from "@/lib/roles";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
 import {
@@ -43,6 +54,8 @@ import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterActi
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
+import type { Port } from "@/types/port.types";
+import type { SectionDefinition } from "@/types/template.types";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
@@ -256,6 +269,25 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
         </td>
       )}
     </tr>
+  );
+}
+
+/**
+ * Each template's sections by id, read fresh (`GET /templates/{id}`), one read
+ * per distinct id, all at once. A read that fails, or answers something that is
+ * not of a template's shape (`copySections`), maps to null: the copy then
+ * leaves nothing out (INV-LIST-20).
+ */
+async function readTemplateSections(
+  ids: readonly string[],
+): Promise<Map<string, SectionDefinition[] | null>> {
+  const distinct = [...new Set(ids)];
+  const reads = await Promise.allSettled(distinct.map((id) => fetchTemplate(id)));
+  return new Map(
+    distinct.map((id, i) => {
+      const read = reads[i];
+      return [id, read.status === "fulfilled" ? copySections(read.value) : null];
+    }),
   );
 }
 
@@ -497,42 +529,76 @@ export function InventoryPage() {
     setSelected(outcome.remaining);
   };
 
+  // Duplicate (INV-LIST-16, INV-LIST-20). Everything the copy needs is read
+  // before anything is written: the source's ports, then the device's
+  // template and each port's template, read fresh by id since a create is
+  // judged against the template as it is now. Each copy leaves out the keys
+  // its template does not define, which a create refuses (INV-FIELD-1); a
+  // template that cannot be read leaves out nothing, so inventory judges the
+  // values as stored and a refusal is reported with its reason. A failure
+  // before the device create writes nothing and says so; a failure while a
+  // port is copied counts as that port's failure.
   const handleCopy = async (device: Device) => {
+    let ports: Port[];
     try {
-      const newDevice = await createDevice.mutateAsync({
+      ports = portsForCopy(await fetchPorts(device.id));
+    } catch (err) {
+      toast.error(`Could not read the device's ports, so nothing was copied. ${loadFailureDetail(err)}`);
+      return;
+    }
+    let sections: Map<string, SectionDefinition[] | null>;
+    let deviceCopy: ReturnType<typeof fieldDataForCopy>;
+    try {
+      sections = await readTemplateSections([
+        device.template_id,
+        ...ports.map((port) => port.template_id),
+      ]);
+      deviceCopy = fieldDataForCopy(device.field_data, sections.get(device.template_id) ?? null);
+    } catch (err) {
+      toast.error(`Could not read the device's values, so nothing was copied. ${loadFailureDetail(err)}`);
+      return;
+    }
+
+    let newDevice: Device;
+    try {
+      newDevice = await createDevice.mutateAsync({
         name: copyName(device.name),
         template_id: device.template_id,
         topology_type: device.topology_type,
-        field_data: device.field_data,
+        field_data: deviceCopy.fieldData,
       });
-
-      const ports = await fetchPorts(device.id);
-      let portsFailed = 0;
-      for (const port of ports) {
-        try {
-          await createPort.mutateAsync({
-            deviceId: newDevice.id,
-            data: {
-              name: port.name,
-              template_id: port.template_id,
-              field_data: port.field_data,
-            },
-          });
-        } catch {
-          portsFailed++;
-        }
-      }
-
-      if (portsFailed > 0) {
-        toast.success(`Device duplicated, but ${portsFailed} port(s) failed to copy`);
-      } else if (ports.length > 0) {
-        toast.success(`Device duplicated with ${ports.length} port(s)`);
-      } else {
-        toast.success("Device duplicated");
-      }
-    } catch {
-      toast.error("Failed to duplicate device");
+    } catch (err) {
+      toast.error(errorDetail(err, "Failed to duplicate device"));
+      return;
     }
+
+    const dropped: DroppedKeys[] =
+      deviceCopy.dropped.length > 0 ? [{ port: null, keys: deviceCopy.dropped }] : [];
+    const failures: PortCopyFailure[] = [];
+    for (const port of ports) {
+      try {
+        const portCopy = fieldDataForCopy(port.field_data, sections.get(port.template_id) ?? null);
+        await createPort.mutateAsync({
+          deviceId: newDevice.id,
+          data: {
+            name: port.name,
+            template_id: port.template_id,
+            field_data: portCopy.fieldData,
+          },
+        });
+        if (portCopy.dropped.length > 0) {
+          dropped.push({ port: port.name, keys: portCopy.dropped });
+        }
+      } catch (err) {
+        failures.push({ name: port.name, reason: loadFailureDetail(err) });
+      }
+    }
+
+    // Port names and keys are operator text (CONVENTIONS, Toasts).
+    const text = copyOutcomeText({ portCount: ports.length, failures, dropped });
+    if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
+    else if (dropped.length > 0) toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
+    else toast.success(text);
   };
 
   return (
