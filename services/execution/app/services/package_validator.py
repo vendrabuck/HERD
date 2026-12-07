@@ -40,7 +40,9 @@ from app.services.driver_structure import (
     parse_python_file,
 )
 from app.services.recipe_result import (
+    FIELD_DATA_RULE,
     created_instance_ref,
+    field_data_problem,
     recipe_reported_success,
     recipe_session_succeeded,
 )
@@ -380,13 +382,19 @@ def _step_verdict(action: str, result: dict) -> tuple[bool, str | None]:
     predicates (app.services.recipe_result), so a recipe that validates green
     cannot fail every real provision on a missing success key or a missing
     instance_ref (issue #937), and login and logout go through the predicate
-    the consumer judges a recipe session with (issue #1027). status keeps
-    _method_passed. Returns
+    the consumer judges a recipe session with (issue #1027). A create that
+    passes both is then refused, as the consumer refuses it, when its
+    field_data cannot be sent to inventory (`field_data_problem`, issue #1835),
+    and the rule text names the problem. status keeps _method_passed. Returns
     (passed, rule text to report when the step failed on the rule alone).
     """
     if action == "create_instance":
-        ok = recipe_reported_success(result) and created_instance_ref(result) is not None
-        return ok, None if ok else _CREATE_RULE
+        if not (recipe_reported_success(result) and created_instance_ref(result) is not None):
+            return False, _CREATE_RULE
+        problem = field_data_problem(result)
+        if problem is not None:
+            return False, f"{problem}; {FIELD_DATA_RULE}"
+        return True, None
     if action == "destroy_instance":
         ok = recipe_reported_success(result)
         return ok, None if ok else _DESTROY_RULE

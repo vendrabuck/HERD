@@ -156,7 +156,7 @@ This area publishes no event of its own. Dead-letter copies of a failed
 
 | Subject | Published by | Consumer | What this area does | Rules |
 |---|---|---|---|---|
-| `herd.reservations.provision_requested` | reservations | execution | creates every requested instance, materializes each as a device, then posts the provision result | DYN-CREATE-1 to DYN-CREATE-29, DYN-DLQ-1 to DYN-DLQ-4 |
+| `herd.reservations.provision_requested` | reservations | execution | creates every requested instance, materializes each as a device, then posts the provision result | DYN-CREATE-1 to DYN-CREATE-31, DYN-DLQ-1 to DYN-DLQ-4 |
 | `herd.reservations.cancelled`, `completed`, `failed` | reservations | execution | tears down every live ledger row of the reservation | DYN-DESTROY-1, DYN-DESTROY-3 to DYN-DESTROY-17 |
 | `herd.reservations.updated` | reservations | execution | tears down the live rows whose device is in `removed_device_ids` | DYN-DESTROY-2 |
 
@@ -392,7 +392,8 @@ goes live.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan`)
 - **DYN-CREATE-21.** The instance is materialized through inventory
   `POST /devices/internal` with the body `template_id`, `reservation_id`, `field_data`
-  (the create result's `field_data`, or an empty object), and `request_id`, and no
+  (the create result's `field_data`, or an empty object when it is missing or falsy;
+  one that cannot be sent never gets here, DYN-CREATE-31), and `request_id`, and no
   `name`, so inventory generates the name (`inventory.md`, INV-DYN-2). The returned
   `field_data` is stored as given, keys the template does not declare included
   (INV-DYN-3), and a non-admin read masks only the template's `password` keys and a key
@@ -412,9 +413,12 @@ goes live.
 - **DYN-CREATE-22.** A 5xx or transport error from that call raises
   `TransientUpstreamError`; a 201 returns the device, whether inventory created it or
   returned the one the request id already has (`inventory.md`, INV-DYN-4); any other
-  status, a 200 or a 409 included, returns nothing. \
+  status, a 200 or a 409 included, returns nothing. Any exception from building the
+  request, a body that cannot be encoded, raises `PermanentEventError`
+  `create dynamic device: the request body cannot be encoded (<ClassName>)` and sends
+  nothing, a backstop behind DYN-CREATE-31 (issue #1835). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`, `test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent`)
 - **DYN-CREATE-23.** When inventory refuses the device create, the handler raises
   `PermanentEventError`; the row keeps its `instance_ref` in `CREATING`, so teardown
   destroys the instance by ref once the reservation fails. \
@@ -459,6 +463,18 @@ goes live.
   #1028). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`get_by_request_id`, `insert_or_get_creating`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_get_by_request_id_scoped_to_reservation`, `test_insert_or_get_creating_refuses_a_foreign_reservations_row`)
+- **DYN-CREATE-31.** A create whose `field_data` cannot be sent to inventory
+  (DYN-RESULT-5) is a failed create on its first delivery: after its `instance_ref` is
+  recorded (DYN-CREATE-20) it is logged `dynamic_instance_create_field_data_refused`
+  with the request and reservation ids, the problem (a key path or a JSON type, never
+  the value) in the message only; no device create is sent, and `PermanentEventError`
+  dead-letters the event, so the row stays `CREATING` with its ref and teardown destroys
+  the instance by ref once the reservation fails. Before issue #1835 the device create
+  raised a bare `ValueError` or `UnicodeEncodeError`, the event was retried with every
+  recipe step up to the fifth delivery, and the reservation failed as
+  `provisioning failed: ValueError`. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`); `services/execution/app/services/recipe_result.py` (`field_data_problem`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_field_data_that_cannot_be_sent_dead_letters_on_first_delivery`, `test_create_field_data_the_device_create_can_carry_is_sent`); `tests/integration/test_dynamic_resources.py` (`test_field_data_that_cannot_be_sent_fails_on_first_delivery_and_is_torn_down`)
 
 **Out of scope.** The consumer's ack, nak, and dead-letter mechanics
 (`provisioning-and-wiring.md`); what reservations does with the callback (RES-DYN-6 to
@@ -537,10 +553,11 @@ consumer and the package validator.
   Enforced in: `services/execution/app/services/recipe_result.py` (`created_instance_ref`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_success_without_instance_ref_is_a_failed_create`); `services/execution/tests/test_driver_values_storable.py` (`test_an_instance_ref_is_accepted_only_as_its_column_stores_it`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_256_character_instance_ref_is_refused_by_its_column_and_is_no_ref`)
 - **DYN-RESULT-3.** The package validator judges `create_instance` and both
-  `destroy_instance` steps with the same two functions, and `login` and `logout` with
-  the consumer's session rule (DYN-CREATE-17). \
-  Enforced in: `services/execution/app/services/package_validator.py` (`_step_verdict`, `recipe_reported_success`, `created_instance_ref`, `recipe_session_succeeded`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_validator_shares_the_consumer_predicates`, `test_create_that_the_consumer_would_reject_fails_validation`, `test_destroy_without_a_success_key_fails_validation`, `test_login_is_judged_by_the_consumer_session_rule`)
+  `destroy_instance` steps with the same two functions, a create's `field_data` with
+  the same rule (DYN-RESULT-5), and `login` and `logout` with the consumer's session
+  rule (DYN-CREATE-17). \
+  Enforced in: `services/execution/app/services/package_validator.py` (`_step_verdict`, `recipe_reported_success`, `created_instance_ref`, `field_data_problem`, `recipe_session_succeeded`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_validator_shares_the_consumer_predicates`, `test_create_that_the_consumer_would_reject_fails_validation`, `test_destroy_without_a_success_key_fails_validation`, `test_login_is_judged_by_the_consumer_session_rule`, `test_create_whose_field_data_cannot_be_sent_fails_validation`, `test_create_whose_field_data_can_be_sent_passes_validation`)
 - **DYN-RESULT-4.** A run record's status follows the physical runs' rule: `FAILED`
   when the sandbox call failed or the returned object carries a present, falsy
   `success` (with the recipe's own `error`, or `driver reported failure`), else
@@ -548,6 +565,20 @@ consumer and the package validator.
   `success` key is a `SUCCESS` row that the flows still treat as failed (DYN-RESULT-1). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/execution/app/services/execution_service.py` (`driver_result_failed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_run_status_follows_the_recipe_verdict`, `test_create_login_payload_failure_is_a_failed_create`)
+
+- **DYN-RESULT-5.** A successful create's `field_data` must be one the device create
+  can send as UTF-8 JSON (issue #1835): missing or falsy (null, false, 0, an empty
+  string or array) is an empty object, as before; any other value that is not an object
+  is refused, and so, at any depth, is a key or a string holding a surrogate code point
+  and a number that is not finite (NaN, Infinity, -Infinity). Nothing else is refused,
+  so the rule is never stricter than inventory's request model for a value the request
+  can carry: a NUL, any integer, and any nesting the parent could decode pass, and
+  inventory judges them (INV-DYN-3). The answer is fixed text naming the first problem
+  in document order by its key path (`field_data["vm"]["disks"][0]`, each key as its
+  JSON text) or the JSON type, never the value; the validator reports it followed by
+  `FIELD_DATA_RULE`. \
+  Enforced in: `services/execution/app/services/recipe_result.py` (`field_data_problem`, `json_type_name`, `FIELD_DATA_RULE`) \
+  Pinned by: `services/execution/tests/test_recipe_field_data.py` (`test_a_field_data_the_device_create_cannot_carry_is_named_by_path_or_type`, `test_a_field_data_the_device_create_can_carry_is_accepted`, `test_a_falsy_field_data_is_accepted_as_an_empty_object`, `test_every_refused_value_is_one_the_request_cannot_encode`, `test_every_accepted_value_encodes_and_reads_back_unchanged`, `test_the_first_problem_in_document_order_is_named`, `test_the_problem_never_quotes_a_value`, `test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion`)
 
 **Out of scope.** The validator's dry-run lifecycle (`device-configuration.md`); the
 physical drivers' looser rule (`provisioning-and-wiring.md`).
@@ -974,7 +1005,7 @@ acknowledgement and the log action.
 | Outcome | Log action | When | Rule |
 |---|---|---|---|
 | acked, nothing run | `nats_event_unverified` | `provision_requested` for a reservation not `PENDING_PROVISION` | DYN-CREATE-1 |
-| dead-lettered on first delivery, failure callback | `nats_dlq_permanent` | template, hypervisor, or secret missing; recipe package fails the load's checks (archive, `driver.py` parse, `Driver` class, required methods); inventory refused the device; create succeeded without a ref | DYN-CREATE-8, DYN-CREATE-9, DYN-CREATE-12, DYN-CREATE-19, DYN-CREATE-23, DYN-DLQ-1 |
+| dead-lettered on first delivery, failure callback | `nats_dlq_permanent` | template, hypervisor, or secret missing; recipe package fails the load's checks (archive, `driver.py` parse, `Driver` class, required methods); inventory refused the device; create succeeded without a ref; create returned a `field_data` that cannot be sent (`dynamic_instance_create_field_data_refused` first) | DYN-CREATE-8, DYN-CREATE-9, DYN-CREATE-12, DYN-CREATE-19, DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31, DYN-DLQ-1 |
 | nacked with delay | `nats_message_nak` | 5xx or transport error, a 401 or 403 to the hypervisor or secret read, or any other non-404 answer to the template read; package download failure; failed login or create, including a recipe whose top-level code raises (the load parses `driver.py` and never runs it, so the first sandboxed `login` fails); reservations unreachable | DYN-CREATE-2, DYN-CREATE-10, DYN-CREATE-13, DYN-CREATE-16, DYN-CREATE-18 |
 | dead-lettered at the fifth delivery, failure callback | `nats_dlq_exhausted` | any nacked failure that persists | DYN-CREATE-2, DYN-CREATE-18, DYN-DLQ-1 |
 | acked, event abandoned, no callback | `dynamic_provision_abandoned` | a request refused or undone | DYN-CREATE-6, DYN-CREATE-26 |
@@ -1001,7 +1032,7 @@ Browser refusals (toasts and inline alerts, no request sent):
 | Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read; a 200 whose body is not an object reads as no keys |
 | Out | inventory | recipe package download (`load_driver`) | the recipe | Create: a broken package dead-letters, a download failure nacks. Teardown: any failure leaves the row live and acks (DYN-DESTROY-8) |
 | Out | recipe driver | `login`, `create_instance`, `destroy_instance`, `logout` in the sandbox (`RECIPE_TIMEOUT_SECONDS`) | create and destroy the instance | Create: a failure nacks. Teardown: a failure leaves the row live and acks. Compensation: logged |
-| Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; any other refusal dead-letters (DYN-CREATE-22, DYN-CREATE-23) |
+| Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; any other refusal dead-letters, and so does a `field_data` or body that cannot be sent, before any request (DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31) |
 | Out | inventory | `DELETE /devices/{id}/internal` (internal token, 10 s) | delete the instance device | 204 and 404 done; 5xx and transport nack; any other answer leaves the row live in teardown and is ignored in compensation (DYN-COMP-3) |
 | Out | reservations | `POST /internal/{id}/provision-result` (internal token, 10 s) | report success or failure | Success: three attempts, then logged. Failure: one attempt, then logged. A lost callback is covered by the timeout backstop (RES-SWEEP-6) |
 

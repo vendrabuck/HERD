@@ -575,6 +575,7 @@ def test_validator_shares_the_consumer_predicates():
     assert package_validator.recipe_reported_success is nats_consumer._recipe_reported_success
     assert package_validator.created_instance_ref is nats_consumer._created_instance_ref
     assert package_validator.recipe_session_succeeded is nats_consumer._recipe_session_succeeded
+    assert package_validator.field_data_problem is nats_consumer.field_data_problem
 
 
 _CREATE_RULE_TEXT = (
@@ -607,6 +608,75 @@ def test_create_that_the_consumer_would_reject_fails_validation(create_return):
     assert by_action["create_instance"]["passed"] is False
     assert by_action["create_instance"]["error"] == _CREATE_RULE_TEXT
     assert report["valid"] is False
+
+
+_FIELD_DATA_RULE_TEXT = (
+    'create_instance must return "field_data" as an object (or leave it out) whose every '
+    "key and string holds no surrogate code point and whose every number is finite: it is "
+    "sent to inventory as UTF-8 JSON, which can carry neither; the execution consumer "
+    "treats anything else as a failed create"
+)
+
+
+@pytest.mark.parametrize(
+    ("field_data", "problem"),
+    [
+        (
+            '{"load": float("nan")}',
+            'field_data["load"] is a number that is not finite (NaN or Infinity)',
+        ),
+        (
+            '{"load": float("inf")}',
+            'field_data["load"] is a number that is not finite (NaN or Infinity)',
+        ),
+        (
+            '{"m": [{"x": float("-inf")}]}',
+            'field_data["m"][0]["x"] is a number that is not finite (NaN or Infinity)',
+        ),
+        ('{"name": "a" + chr(0xD800)}', 'field_data["name"] holds a surrogate code point'),
+        ('{"k" + chr(0xD800): "v"}', 'the key field_data["k\\ud800"] holds a surrogate code point'),
+        ('["192.0.2.10"]', "field_data is an array, not an object"),
+        ('"192.0.2.10"', "field_data is a string, not an object"),
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "negative-infinity-nested",
+        "surrogate-value",
+        "surrogate-key",
+        "array",
+        "string",
+    ],
+)
+def test_create_whose_field_data_cannot_be_sent_fails_validation(field_data, problem):
+    """DYN-RESULT-5 in the validator (issue #1835): the consumer refuses such a create
+    on its first delivery, so a real driver child returning it fails validation with
+    the problem named, never quoting the value."""
+    original = '"field_data": {"management_ip": "192.0.2.10"},'
+    assert original in GOOD_DRIVER
+    driver = GOOD_DRIVER.replace(original, f'"field_data": {field_data},')
+    report = run(good_package_b64(**{"driver.py": driver}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["create_instance"]["passed"] is False
+    assert by_action["create_instance"]["error"] == f"{problem}; {_FIELD_DATA_RULE_TEXT}"
+    assert "192.0.2.10" not in by_action["create_instance"]["error"]
+    assert report["valid"] is False
+    # The ref was usable, so the destroy still gets it.
+    assert by_action["destroy_instance"]["output"]["received_ref"].startswith("sim-")
+
+
+@pytest.mark.parametrize(
+    "field_data",
+    ['{"name": "a" + chr(0) + "b", "n": 2**63}', "None", "[]"],
+    ids=["nul-and-wide-integer", "null", "empty-array"],
+)
+def test_create_whose_field_data_can_be_sent_passes_validation(field_data):
+    original = '"field_data": {"management_ip": "192.0.2.10"},'
+    driver = GOOD_DRIVER.replace(original, f'"field_data": {field_data},')
+    report = run(good_package_b64(**{"driver.py": driver}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["create_instance"]["passed"] is True
+    assert report["valid"] is True
 
 
 def test_destroy_without_a_success_key_fails_validation():
