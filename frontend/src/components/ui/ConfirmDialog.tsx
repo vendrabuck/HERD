@@ -10,6 +10,11 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   destructive?: boolean;
   /**
+   * Confirm is disabled (nothing to confirm, for example a bulk action with
+   * no eligible row); Cancel still closes the dialog.
+   */
+  confirmDisabled?: boolean;
+  /**
    * Runs on Confirm. When it returns a promise, the dialog waits for it to
    * settle (`ConfirmDialog` says what it does meanwhile); any other return
    * value leaves the dialog as it was.
@@ -47,6 +52,7 @@ export function ConfirmDialog({
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
   destructive = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -119,7 +125,7 @@ export function ConfirmDialog({
           </button>
           <button
             onClick={confirm}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             aria-disabled={busy || undefined}
             aria-busy={busy || undefined}
             className={`px-4 py-2 text-sm font-medium text-white rounded-lg disabled:opacity-50 transition-colors ${

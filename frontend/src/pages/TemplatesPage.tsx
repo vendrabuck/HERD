@@ -15,6 +15,8 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportTemplates, importTemplates } from "@/api/bulk";
 import type { DeviceTemplate } from "@/types/template.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function fieldCount(template: DeviceTemplate): number {
   return template.sections.reduce((sum, s) => sum + s.fields.length, 0);
@@ -36,12 +38,20 @@ const TYPE_FILTER_OPTIONS = [
   { label: "Dynamic", value: "dynamic" },
 ];
 
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the template may have been deleted. Check the list before trying again.";
+
 export function TemplatesPage() {
   const navigate = useNavigate();
   const [typeFilter, setTypeFilter] = useState("");
   const [skip, setSkip] = useState(0);
   const limit = 50;
   const templatesQuery = usePaginatedTemplates(typeFilter || undefined, skip, limit);
+  // A removal reads the list again without waiting for that read (issue
+  // #1799), so the rows' actions are held until it lands or fails, also
+  // across leaving the page and coming back (useReadAfterAction): a row the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(templatesQuery, ["templates"]);
   const { data } = templatesQuery;
   const state = loadState(templatesQuery, noItems);
   const templates = data?.items ?? [];
@@ -90,10 +100,10 @@ export function TemplatesPage() {
     if (!deleteTarget) return;
     try {
       await deleteTemplate.mutateAsync(deleteTarget.id);
+      listRead.succeeded();
       toast.success("Template deleted");
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to delete template");
-      toast.error(msg);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
     }
     setDeleteTarget(null);
   };
@@ -244,11 +254,11 @@ export function TemplatesPage() {
                           <CopyIcon />
                         </button>
                         <button
-                          onClick={(e) => {
+                          {...listRead.hold((e) => {
                             e.stopPropagation();
                             setDeleteTarget(t);
-                          }}
-                          className="text-sm text-red-500 hover:text-red-700"
+                          })}
+                          className={`text-sm text-red-500 hover:text-red-700 ${HELD_CONTROL_CLASS}`}
                         >
                           Delete
                         </button>

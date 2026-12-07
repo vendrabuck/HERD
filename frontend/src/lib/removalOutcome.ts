@@ -1,35 +1,105 @@
 import toast from "react-hot-toast";
 import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
-import { errorDetail } from "@/lib/errors";
+import { errorDetail, responseStatus } from "@/lib/errors";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 /**
- * The text for a failed delete, revoke, or mark-read whose route holds to the
- * shared outcome rule (`mayHaveBeenCreated`): it answers its 4xx and its 503
- * with nothing changed, so a refusal shows the service's text (`fallback` when
- * it has none); any other failure (no answer, an unreadable one, a 500, a
- * gateway 502 or 504) may have taken effect, and `lostText` says so. The
- * notification bell shows it inline (INTEG-UI-10); `toastRemovalFailure` shows
- * it in a toast.
+ * Whether a failed removal, restore, or bell action may still have taken
+ * effect, by its route's outcome rule. Each route's rule is read from the
+ * route itself and written down in the removal route table
+ * (`src/test/removal/removalRoutes.ts`).
  */
-export function removalFailureText(err: unknown, lostText: string, fallback: string): string {
-  return mayHaveBeenCreated(err) ? lostText : errorDetail(err, fallback);
+export type RemovalOutcomeRule = (err: unknown) => boolean;
+
+/**
+ * The shared outcome rule (`mayHaveBeenCreated`): the route answers its 4xx
+ * and its 503 with nothing changed (it refuses before it acts, and its only
+ * 503 is raised before it acts or comes from the gateway), so only another
+ * failure (no answer, an unreadable one, a 500, a gateway 502 or 504) may
+ * have taken effect. The default for every helper here.
+ */
+export const REFUSES_WITH_4XX_OR_503: RemovalOutcomeRule = mayHaveBeenCreated;
+
+/**
+ * The rule of a route that may answer 503 after it acted: a proxy that maps
+ * the upstream service's 5xx, or a lost upstream answer, to its own 503 (the
+ * reservations service's fork version restore). Only a 4xx means nothing
+ * changed; every other failure, a 503 included, may have taken effect.
+ */
+export const REFUSES_WITH_4XX_ONLY: RemovalOutcomeRule = (err) => {
+  const status = responseStatus(err);
+  return !(status !== null && status >= 400 && status <= 499);
+};
+
+/**
+ * What a refusal says: a fixed fallback shown when the service sent no text
+ * of its own (`errorDetail`), or the caller's own formatter for a route whose
+ * refusal carries a structured detail (a device or port still cabled, a
+ * topology in use).
+ */
+export type RefusalText = string | ((err: unknown) => string);
+
+function refusalText(err: unknown, refusal: RefusalText): string {
+  return typeof refusal === "function" ? refusal(err) : errorDetail(err, refusal);
 }
 
 /**
- * A failed delete or revoke on a list page (the Secrets page's delete, the API
- * Tokens page's revoke, the Webhooks page's delete, the Topology Templates
- * page's delete). The shared outcome rule (`mayHaveBeenCreated`) holds for
- * each of those routes: each answers its 4xx and its 503 with nothing
- * removed (a webhook whose key the secrets service did not confirm removed
- * then shows Delete unfinished until a delete finishes, INTEG-HOOK-25), so a
- * refusal shows the service's text (`fallback` when it has none); any other
- * failure (no answer, an unreadable one, a 500, a gateway 502 or 504) may
- * have removed it, and `lostText` says so in a toast that stays until
- * dismissed. The text is `removalFailureText`'s. The caller's hook refetches
- * the list whatever the outcome, so the list shows what happened.
+ * The text for a failed delete, revoke, restore, or bell action. A refusal
+ * (`rule` says nothing changed) shows the service's text (`refusal`, see
+ * `RefusalText`); any other failure (no answer, an unreadable one, a 500, a
+ * gateway 502 or 504, and a 503 where `rule` is `REFUSES_WITH_4XX_ONLY`) may
+ * have taken effect, and `lostText` says so. The notification bell shows it
+ * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast.
  */
-export function toastRemovalFailure(err: unknown, lostText: string, fallback: string): void {
-  if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(lostText);
-  else toast.error(removalFailureText(err, lostText, fallback));
+export function removalFailureText(
+  err: unknown,
+  lostText: string,
+  refusal: RefusalText,
+  rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+): string {
+  return rule(err) ? lostText : refusalText(err, refusal);
+}
+
+/**
+ * A failed removal or restore on a page (every page in the removal route
+ * table that shows its outcome in a toast: the list pages' deletes, the API
+ * Tokens page's revoke, the fork version restore). A refusal shows
+ * `removalFailureText`'s refusal text in a toast; a failure that may have
+ * taken effect shows `lostText` in a toast that stays until dismissed. The
+ * caller's hook reads the list again whatever the outcome, and does not make
+ * the failure wait for that read, so the message comes first and the list
+ * then shows what is stored.
+ */
+export function toastRemovalFailure(
+  err: unknown,
+  lostText: string,
+  refusal: RefusalText,
+  rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+): void {
+  if (rule(err)) toastErrorUntilDismissed(lostText);
+  else toast.error(refusalText(err, refusal));
+}
+
+/**
+ * The sentence a bulk removal adds for its rows that got no usable answer
+ * (each row's own request, judged by the shared rule): "No usable answer came
+ * back for 1 device, so it may have been deleted. Check the list before
+ * trying again." `counted` is the counted noun ("1 device", "2 devices").
+ */
+export function bulkAnswerLostSentence(counted: string, many: boolean, done: string): string {
+  return `No usable answer came back for ${counted}, so ${many ? "they" : "it"} may have been ${done}. Check the list before trying again.`;
+}
+
+/**
+ * Show a bulk removal's summary: in a toast that stays until dismissed when
+ * a row got no usable answer (the summary then says it may have been acted
+ * on), in an error toast when a row was refused, else in a success toast.
+ */
+export function toastBulkOutcome(
+  message: string,
+  outcome: { failures: readonly unknown[]; unanswered: readonly unknown[] },
+): void {
+  if (outcome.unanswered.length > 0) toastErrorUntilDismissed(message);
+  else if (outcome.failures.length > 0) toast.error(message);
+  else toast.success(message);
 }

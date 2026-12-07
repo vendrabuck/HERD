@@ -14,8 +14,10 @@ import type {
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { TopologyOwnerFilter, TopologySortField } from "@/lib/topologyFilters";
 import apiClient from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
 import { errorDetail, formatTopologyInUse, topologyInUseDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 
 // The list controls the Topologies page sends (issue #958). Every field is
 // optional and only a set field becomes a query parameter, so an unset one
@@ -114,7 +116,7 @@ export function useCreateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createTopology,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["topologies"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
     onError: (err) => toast.error(errorDetail(err, "Failed to create topology")),
   });
 }
@@ -131,18 +133,29 @@ export function useUpdateTopology() {
   });
 }
 
+export const TOPOLOGY_DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the topology may have been deleted. Check the list before trying again.";
+
+/** A refused topology delete: the in-use reason for the structured 409 (#977), else the server's text. */
+function topologyDeleteRefusalText(err: unknown): string {
+  const inUse = topologyInUseDetail(err);
+  return inUse
+    ? `Topology not deleted. ${formatTopologyInUse(inUse)}`
+    : errorDetail(err, "Failed to delete topology");
+}
+
 export function useDeleteTopology() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteTopology,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["topologies"] }),
+    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
+    // cabling refuses with its 401, 403, 404, 409 topology_in_use, 422, and
+    // 503 (reservations could not answer) before it deletes, so the shared
+    // rule holds (issue #1782). The list is read again whatever the failure,
+    // without making the message wait for it.
     onError: (err) => {
-      const inUse = topologyInUseDetail(err);
-      toast.error(
-        inUse
-          ? `Topology not deleted. ${formatTopologyInUse(inUse)}`
-          : errorDetail(err, "Failed to delete topology"),
-      );
+      toastRemovalFailure(err, TOPOLOGY_DELETE_ANSWER_LOST_TEXT, topologyDeleteRefusalText);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] });
     },
   });
 }
@@ -154,7 +167,10 @@ export function useBulkDeleteTopologies() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (ids: string[]) => Promise.allSettled(ids.map((id) => deleteTopology(id))),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["topologies"] }),
+    // Every row's failure arrives on the success path (allSettled), so the
+    // read is started and never returned: the page's summary does not wait
+    // for it (issue #1782).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
   });
 }
 

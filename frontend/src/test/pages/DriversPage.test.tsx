@@ -1,4 +1,16 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render as renderUnwrapped, screen, fireEvent, waitFor } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createQueryClient } from "@/lib/createQueryClient";
+
+// The page reads its list's pending read from the QueryClient
+// (useReadAfterAction), so it renders under one; the data hooks are mocked.
+function render(ui: ReactElement) {
+  const client = createQueryClient();
+  return renderUnwrapped(ui, {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
+}
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 
 // Mock HTMLDialogElement methods
@@ -384,7 +396,7 @@ describe("DriversPage", () => {
 
     it("surfaces the server detail message when delete fails", async () => {
       mockDeleteDriver.mutateAsync.mockRejectedValue({
-        response: { data: { detail: "referenced by a template" } },
+        response: { status: 409, data: { detail: "referenced by a template" } },
       });
       render(<DriversPage />);
       fireEvent.click(screen.getAllByText("Delete")[0]);

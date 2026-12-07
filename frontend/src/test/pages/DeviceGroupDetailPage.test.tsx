@@ -579,7 +579,7 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
         HttpResponse.json(makeGroupDetail()),
       ),
       http.post(`/api/inventory/device-groups/${GROUP_ID}/devices/bulk-remove`, () =>
-        new HttpResponse(null, { status: 500 }),
+        new HttpResponse(null, { status: 403 }),
       ),
     );
     renderWithProviders(<DeviceGroupDetailPage />);
@@ -705,7 +705,7 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
         HttpResponse.json(makeGroupDetail()),
       ),
       http.post(`/api/inventory/device-groups/${GROUP_ID}/permissions/bulk-remove`, () =>
-        new HttpResponse(null, { status: 500 }),
+        new HttpResponse(null, { status: 403 }),
       ),
     );
     renderWithProviders(<DeviceGroupDetailPage />);

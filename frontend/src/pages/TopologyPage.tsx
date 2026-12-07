@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import toast from "react-hot-toast";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import {
   usePaginatedTopologies,
@@ -15,6 +14,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import { topologyDeleteErrorText } from "@/lib/errors";
 import { applySettled } from "@/lib/reservationBulk";
+import { toastBulkOutcome } from "@/lib/removalOutcome";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
 import { TOPOLOGY_TEMPLATES_LINK_LABEL, TOPOLOGY_TEMPLATES_PATH } from "@/lib/topologyTemplateLinks";
 import {
@@ -47,6 +47,7 @@ import { exportTopologies, importTopologies } from "@/api/bulk";
 import type { TopologyListItem } from "@/types/topology.types";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const TH_CLASS = "px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide";
 
@@ -94,6 +95,7 @@ function TopologyRow({
   selected,
   onToggleSelected,
   failure,
+  hold,
 }: {
   topology: TopologyListItem;
   onDelete: (id: string) => void;
@@ -103,6 +105,8 @@ function TopologyRow({
   onToggleSelected: () => void;
   /** Set after a bulk delete refused this row: the server's reason, or null when unknown. */
   failure: string | null | undefined;
+  /** Holds Clone and Delete after a delete until the list read after it lands or fails (`useReadAfterAction`). */
+  hold: ReadAfterAction["hold"];
 }) {
   const navigate = useNavigate();
   const created = new Date(topology.created_at).toLocaleDateString();
@@ -138,22 +142,22 @@ function TopologyRow({
       <td className="px-4 py-3 text-sm">
         <div className="flex gap-1 justify-end">
           <button
-            onClick={(e) => {
+            {...hold((e) => {
               e.stopPropagation();
               onClone(topology);
-            }}
-            className="text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50"
+            })}
+            className={`text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 ${HELD_CONTROL_CLASS}`}
           >
             Clone
           </button>
           {canDelete && (
             <button
-              onClick={(e) => {
+              {...hold((e) => {
                 e.stopPropagation();
                 onDelete(topology.id);
-              }}
+              })}
               aria-label={`Delete topology ${topology.name}`}
-              className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
             >
               Delete
             </button>
@@ -260,6 +264,12 @@ export function TopologyPage() {
     Object.keys(query).length > 0 ? query : undefined,
   );
   const { data } = topologiesQuery;
+  // A delete reads the list again without waiting for that read (issue
+  // #1799), so after one that deleted a topology the rows' Clone and Delete
+  // and Delete selected are held until that read lands or fails, also across
+  // leaving the page and coming back (useReadAfterAction): a topology the
+  // server already took is never acted on again from the old list.
+  const listRead = useReadAfterAction(topologiesQuery, ["topologies"]);
   const state = loadState(topologiesQuery, noItems);
   const topologies = data?.items;
   const total = data?.total ?? 0;
@@ -321,14 +331,13 @@ export function TopologyPage() {
     const outcome = applySettled(selectedIds, ids, results, (err) =>
       topologyDeleteErrorText(err, "") || null,
     );
+    if (outcome.succeeded > 0) listRead.succeeded();
     setSelection({
       key: viewKey,
       ids: outcome.remaining,
       failures: new Map(outcome.failures.map((f) => [f.id, f.reason])),
     });
-    const message = summarizeDelete(outcome);
-    if (outcome.failures.length === 0) toast.success(message);
-    else toast.error(message);
+    toastBulkOutcome(summarizeDelete(outcome), outcome);
   };
 
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -356,9 +365,11 @@ export function TopologyPage() {
     if (!deleteId) return;
     try {
       await deleteTopology.mutateAsync(deleteId);
+      listRead.succeeded();
     } catch {
-      // onError already toasted; leave the confirm dialog state as-is.
-      return;
+      // onError has shown the failure. The confirmation closes after any
+      // outcome, since a failure with no usable answer may have deleted the
+      // topology and the list is read again (issue #1782).
     }
     setDeleteId(null);
   };
@@ -442,10 +453,10 @@ export function TopologyPage() {
                 <span className="font-medium text-gray-900">{selectedRows.length} selected</span>
                 <button
                   type="button"
-                  onClick={() => setConfirmBulk(true)}
+                  {...listRead.hold(() => setConfirmBulk(true))}
                   disabled={bulkDelete.isPending || noneEligible}
                   aria-describedby={noneEligible ? "bulk-delete-note" : undefined}
-                  className="text-xs px-2.5 py-1.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  className={`text-xs px-2.5 py-1.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                 >
                   Delete selected
                 </button>
@@ -550,6 +561,7 @@ export function TopologyPage() {
                         selected={selectedIds.has(t.id)}
                         onToggleSelected={() => toggleRow(t.id)}
                         failure={failures.has(t.id) ? (failures.get(t.id) ?? null) : undefined}
+                        hold={listRead.hold}
                       />
                     ))}
                   </tbody>

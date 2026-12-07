@@ -20,6 +20,7 @@ import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { deviceEditPayload, type DeviceEditFields } from "@/lib/deviceEdit";
 import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
@@ -35,6 +36,9 @@ const TOPOLOGY_COLORS: Record<string, string> = {
   PHYSICAL: "bg-blue-100 text-blue-800",
   CLOUD: "bg-purple-100 text-purple-800",
 };
+
+const DELETE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the device may have been deleted. Check the list before trying again.";
 
 export function DevicePage() {
   const { id } = useParams<{ id: string }>();
@@ -113,9 +117,8 @@ export function DevicePage() {
       toast.success("Device deleted");
       navigate("/inventory");
     } catch (err: unknown) {
-      const msg = deleteDeviceErrorMessage(err);
-      if (deviceCabledCount(err) !== null) setCabledRefusal(msg);
-      toast.error(msg);
+      if (deviceCabledCount(err) !== null) setCabledRefusal(deleteDeviceErrorMessage(err));
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deleteDeviceErrorMessage);
     }
     setShowDeleteConfirm(false);
   };

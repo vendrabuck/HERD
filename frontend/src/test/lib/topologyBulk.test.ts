@@ -121,10 +121,10 @@ describe("bulk delete wording", () => {
 describe("summarizeDelete", () => {
   const remaining = new Set<string>();
   it("all succeeded", () => {
-    expect(summarizeDelete({ remaining, succeeded: 3, failures: [] })).toBe(
+    expect(summarizeDelete({ remaining, succeeded: 3, failures: [], unanswered: [] })).toBe(
       "Deleted 3 topologies",
     );
-    expect(summarizeDelete({ remaining, succeeded: 1, failures: [] })).toBe(
+    expect(summarizeDelete({ remaining, succeeded: 1, failures: [], unanswered: [] })).toBe(
       "Deleted 1 topology",
     );
   });
@@ -135,6 +135,7 @@ describe("summarizeDelete", () => {
         remaining,
         succeeded: 2,
         failures: [{ id: "a", reason: "Topology not found" }],
+        unanswered: [],
       }),
     ).toBe("Deleted 2, failed 1: Topology not found");
   });
@@ -148,10 +149,22 @@ describe("summarizeDelete", () => {
           { id: "a", reason: "one" },
           { id: "b", reason: "two" },
         ],
+        unanswered: [],
       }),
     ).toBe("Deleted 0, failed 2");
     expect(
-      summarizeDelete({ remaining, succeeded: 1, failures: [{ id: "a", reason: null }] }),
+      summarizeDelete({ remaining, succeeded: 1, failures: [{ id: "a", reason: null }], unanswered: [] }),
     ).toBe("Deleted 1, failed 1");
+  });
+
+  it("a topology with no usable answer may have been deleted (issue #1782)", () => {
+    expect(summarizeDelete({ remaining, succeeded: 0, failures: [], unanswered: ["a"] })).toBe(
+      "No usable answer came back for 1 topology, so it may have been deleted. Check the list before trying again.",
+    );
+    expect(
+      summarizeDelete({ remaining, succeeded: 1, failures: [{ id: "b", reason: null }], unanswered: ["a", "c"] }),
+    ).toBe(
+      "Deleted 1, failed 1. No usable answer came back for 2 topologies, so they may have been deleted. Check the list before trying again.",
+    );
   });
 });

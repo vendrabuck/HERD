@@ -56,7 +56,16 @@ const NOTHING_CHANGED_TEXT = "No changes to save";
  * when it is given null or nothing). Left alone, the stored description is
  * kept byte for byte and not sent.
  */
-export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | null; onClose: () => void }) {
+export function EditSecretDialog({
+  secret,
+  onClose,
+  onSaved,
+}: {
+  secret: SecretSummary | null;
+  onClose: () => void;
+  /** Called when the server stored a change (not for an edit that changed nothing), before `onClose`. */
+  onSaved?: () => void;
+}) {
   const { update, isPending } = useUpdateSecret();
   const open = secret !== null;
 
@@ -84,6 +93,7 @@ export function EditSecretDialog({ secret, onClose }: { secret: SecretSummary | 
             update={update}
             isPending={isPending}
             onCancel={close}
+            onStored={() => onSaved?.()}
             onSaved={onClose}
           />
         )}
@@ -104,12 +114,14 @@ function EditSecretFlow({
   update,
   isPending,
   onCancel,
+  onStored,
   onSaved,
 }: {
   secret: SecretSummary;
   update: (request: { id: string; body: SecretUpdate }) => Promise<SecretSummary>;
   isPending: boolean;
   onCancel: () => void;
+  onStored: () => void;
   onSaved: () => void;
 }) {
   const [type, setType] = useState(secret.type);
@@ -157,6 +169,7 @@ function EditSecretFlow({
         );
         return;
       }
+      onStored();
       toast.success(replaceValue ? "Secret value replaced" : "Secret updated");
       onSaved();
     } catch (err: unknown) {

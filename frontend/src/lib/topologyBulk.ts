@@ -1,13 +1,13 @@
 import { isAdminRole } from "@/lib/roles";
-import { sharedReason } from "@/lib/reservationBulk";
+import { summarizeBulk } from "@/lib/reservationBulk";
 import type { BulkOutcome } from "@/lib/reservationBulk";
 import type { TopologyListItem } from "@/types/topology.types";
 
 /**
  * Pure logic behind the Topologies page's delete gate and multi-select Delete
- * (issue #958). The settled-result folding (`applySettled`, `sharedReason`) is
- * imported from reservationBulk.ts as is; only the topology-specific gate and
- * wording live here.
+ * (issue #958). The settled-result folding (`applySettled`) and the summary
+ * (`summarizeBulk`) are imported from reservationBulk.ts as is; only the
+ * topology-specific gate and wording live here.
  */
 
 type Caller = { id: string; role?: string | null } | null | undefined;
@@ -83,10 +83,11 @@ export function noneDeletableMessage(partition: TopologyPartition): string {
   return `None of the selected topologies can be deleted: ${partition.notYours.length} not yours.`;
 }
 
-/** The toast sentence: "Deleted 3 topologies" or "Deleted 2, failed 1: reason". */
+/**
+ * The toast sentence: "Deleted 3 topologies", "Deleted 2, failed 1: reason",
+ * and the lost-answer sentence for rows that got no usable answer
+ * (`summarizeBulk`).
+ */
 export function summarizeDelete(outcome: BulkOutcome): string {
-  if (outcome.failures.length === 0) return `Deleted ${plural(outcome.succeeded)}`;
-  const base = `Deleted ${outcome.succeeded}, failed ${outcome.failures.length}`;
-  const reason = sharedReason(outcome.failures);
-  return reason ? `${base}: ${reason}` : base;
+  return summarizeBulk(outcome, "Deleted", plural);
 }

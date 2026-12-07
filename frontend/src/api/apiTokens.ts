@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ApiToken, ApiTokenCreate, ApiTokenCreated } from "@/types/apiToken.types";
 import { hasFields, isString, type FieldCheck } from "@/lib/errors";
+import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
@@ -68,7 +69,9 @@ export function useRevokeApiToken() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: revokeApiToken,
-    // Whatever the outcome: a revoke with no usable answer may have happened.
-    onSettled: () => queryClient.invalidateQueries({ queryKey: API_TOKENS_KEY }),
+    // Whatever the outcome, the list is read again, and the read is never
+    // returned, so the caller hears the outcome without waiting for it
+    // (issues #1782, #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: API_TOKENS_KEY }),
   });
 }

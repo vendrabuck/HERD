@@ -55,26 +55,29 @@ def _open_reservations(driver, base_url):
     WebDriverWait(driver, WAIT).until(EC.presence_of_element_located((By.CSS_SELECTOR, "tbody tr")))
 
 
+def _usable_row_action(driver, label):
+    """The row action named ``label`` once it is clickable and not held.
+
+    A held control (issue #1799; a reservation is locked while its Cancel or
+    Release is out and until the list read its success started lands) is
+    ``aria-disabled`` with a click that does nothing, and Selenium treats it
+    as clickable, so the wait is on the attribute too.
+    """
+    locator = (By.CSS_SELECTOR, f"button[aria-label='{label}']")
+    wait = WebDriverWait(driver, WAIT)
+    wait.until(EC.element_to_be_clickable(locator))
+    wait.until(lambda d: d.find_element(*locator).get_attribute("aria-disabled") is None)
+    return driver.find_element(*locator)
+
+
 def _click_cancel_action(driver, reservation):
     """Click the row-level Cancel button for this reservation (by aria-label)."""
-    short_id = reservation["id"][:8]
-    btn = WebDriverWait(driver, WAIT).until(
-        EC.element_to_be_clickable(
-            (By.CSS_SELECTOR, f"button[aria-label='Cancel reservation {short_id}']")
-        )
-    )
-    btn.click()
+    _usable_row_action(driver, f"Cancel reservation {reservation['id'][:8]}").click()
 
 
 def _click_release_action(driver, reservation):
     """Click the row-level Release button for this reservation (by aria-label)."""
-    short_id = reservation["id"][:8]
-    btn = WebDriverWait(driver, WAIT).until(
-        EC.element_to_be_clickable(
-            (By.CSS_SELECTOR, f"button[aria-label='Release reservation {short_id}']")
-        )
-    )
-    btn.click()
+    _usable_row_action(driver, f"Release reservation {reservation['id'][:8]}").click()
 
 
 def _wait_open_dialog(driver):
