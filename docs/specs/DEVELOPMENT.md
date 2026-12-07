@@ -12,6 +12,7 @@ This file collects the developer-workflow rules for HERD: how to install, run, b
 - Gateway, ports guard, and Traefik
 - A second stack
 - DLQ inspection
+- Issue triage and bug priority
 - Git, GitHub, and worktree gotchas
 - CI, nightly, and CodeQL
 - Dependabot
@@ -125,6 +126,23 @@ An isolated extra stack runs beside the one on ports 80 and 443, from any checko
 ## DLQ inspection
 
 DLQ commands run through `natsio/nats-box:0.14.5` on `<project>_herd-net` (the `nats:2.10.29-alpine` service image has no CLI). Inspection is read-only (`stream info`, `stream subjects`, `stream get`) and creates no consumer; purge needs `--force`. The guard `tests/unit/test_docs_nats_cli_form.py` is described in [TESTING.md](TESTING.md).
+
+## Issue triage and bug priority
+
+Every open issue labelled `bug` carries exactly one of the labels `P0`, `P1`, `P2`, `P3`, `P4`. The label is set when the issue is filed and changed when the facts change, with a one-line comment saying why.
+
+| Label | Name | Meaning |
+|---|---|---|
+| `P0` | Outage | HERD cannot start or cannot serve at all: the stack does not come up, login is impossible for everyone, every request fails. Worked before anything else. |
+| `P1` | Critical | Data loss or corruption, an integrity or security exposure, or a core flow (reserve, wire, provision, apply a configuration) broken with no workaround. |
+| `P2` | Major | A feature fails, or leaves wrong state behind (a ledger row, a device configuration, a reservation status), under conditions a normal user or operator can reach. A workaround exists, or the blast radius is limited to one reservation, device, or user. |
+| `P3` | Minor | A wrong answer or a poor error in an edge case or a race (a 500 where a worded 4xx belongs, an unhelpful failure reason, an inconsistent display), with no lasting harm to stored state. |
+| `P4` | Trivial | A cosmetic defect or a minor documentation error. |
+
+- How to choose: rank by the worst outcome a reachable trigger produces, then lower the rank by one level when the trigger needs input no normal use produces (for example a 240-character device name) AND the harm is recoverable. Likelihood never raises a cosmetic defect above `P3`, and never lowers lost data or a security exposure below `P1`.
+- Order of work: the lower number first; within one level, the oldest first. A `P0` or `P1` found during other work interrupts it.
+- An issue that is not a bug (`enhancement`, `tech-debt`, `testing`, `documentation`) carries no `P` label. A documentation error that misleads an operator into a harmful action is filed as a `bug` and ranked like one.
+- A security-sensitive finding is never described in a public issue; it follows the repository's security policy in [SECURITY.md](../../SECURITY.md).
 
 ## Git, GitHub, and worktree gotchas
 
