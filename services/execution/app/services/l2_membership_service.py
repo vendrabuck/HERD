@@ -23,7 +23,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.exc import IntegrityError
@@ -33,12 +33,12 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.l1_assignment_service import get_wiring_state
 from app.services.wiring_claim import (
-    TeardownHolds,
+    ParkHolds,
     WiringRowClaims,
     claim_budget,
     claim_write_clauses,
     direction_guarded_values,
-    teardown_park_stamp,
+    park_hold_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -1103,7 +1103,8 @@ async def park_stale_l2_build(
     assignment_id: uuid.UUID,
     reason: str,
     *,
-    hold: TeardownHolds | None = None,
+    hold: ParkHolds | None = None,
+    hold_budget: timedelta | None = None,
 ) -> L2PortAssignment | None:
     """Flip a FAILED intended-ACTIVE membership to intended RELEASED: its intent is gone.
 
@@ -1120,18 +1121,23 @@ async def park_stale_l2_build(
     with no resolvable VLAN number there is nothing for the release channel to drive, so
     such rows are settled directly via release_l2_membership instead.
 
-    `hold` (issue #1814) is passed only by the terminal teardown, which drives the
-    row's remove_from_vlan itself right after this park, with no claim: the row is then
-    left held for one remove's drive (`claimed_until` now plus
-    `wiring_claim.claim_budget()`, `wiring_claim.teardown_park_stamp`) instead of
-    unclaimed, so neither the retry tick's due select nor a claim takes it while the
-    teardown drives it. The teardown also drives a FAILED row another writer moved into
-    the release direction before this park, and a row that owes a lost join's removal
-    (JOIN_UNDO_PENDING_REMOVAL), so with `hold` such a row is held the same way, with its
-    direction, attempts, and reason kept. Each stamp is recorded in `hold` after the
-    commit. The teardown's release or failure write clears the stamp, and so does the
-    teardown's `TeardownHolds.clear` when it ends before either. Every other caller
-    hands the row to the release channels and drops the claim (issue #817).
+    `hold` (a `wiring_claim.ParkHolds`) is passed by the two passes that drive the
+    row's remove_from_vlan themselves right after this park, with no claim: the
+    terminal teardown (issue #1814) and the wiring_changed reconcile (issue #1823). A
+    row no pass holds is then left held (`claimed_until` now plus `hold_budget`, or one
+    remove's `claim_budget()` when none is given, `wiring_claim.park_hold_stamp`)
+    instead of unclaimed, so neither the retry tick's due select nor a claim takes it
+    while the pass drives it; a row still intended ACTIVE under a live claim (a retry
+    pass's build claim) is parked with that claim cleared and no hold, as before #1814.
+    Those passes also drive a FAILED row another writer moved into the release
+    direction before this park, and the teardown a row that owes a lost join's removal
+    (JOIN_UNDO_PENDING_REMOVAL), so with `hold` such a row is held the same way, with
+    its direction, attempts, and reason kept; under another pass's live claim it is
+    left as it is and None is answered (issue #1823), since that pass is driving the
+    same removal. Each stamp is recorded in `hold` after the commit. The pass's release
+    or failure write clears the stamp, and so does `ParkHolds.clear` when the pass ends
+    before either. Every other caller hands the row to the release channels and drops
+    the claim (issue #817).
     """
     # Issue #1413: read under the row lock (nothing on SQLite), and park only a row that
     # is still a pending build: one another writer moved into the release direction
@@ -1142,8 +1148,12 @@ async def park_stale_l2_build(
     row = result.scalar_one_or_none()
     if row is None or row.status != "FAILED":
         return row
+    budget = hold_budget if hold_budget is not None else claim_budget()
+    stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
     if row.intended != "ACTIVE":
-        stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
+        if hold is not None and stamp is None:
+            await db.rollback()
+            return None
         if stamp is not None:
             row.claimed_until = stamp
             await db.commit()
@@ -1152,7 +1162,6 @@ async def park_stale_l2_build(
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    stamp = teardown_park_stamp(row.claimed_until, claim_budget()) if hold is not None else None
     row.claimed_until = stamp
     await db.commit()
     if hold is not None and stamp is not None:

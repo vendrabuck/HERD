@@ -780,9 +780,9 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   switch, issue #1001 for L3 pins and #1501 for L1 and L2 rows with a retryable reason,
   and the retry tick finishes it: the teardown clears the hold its park wrote as it
   gives up, so the next tick can take the row; only when the execution process died
-  mid-teardown does the tick wait for the hold to expire, one claim budget after the
-  park, 5 minutes at the defaults for an L1 or L2 row and longer for an L3 pin with
-  many routes, issue #1814). In a retry, the tick leaves the
+  mid-teardown does the tick wait for the hold to expire, one layer walk after the
+  park, 9 minutes at the defaults for one switch with one row and longer with every
+  switch and removal of that layer, issues #1814 and #1823). In a retry, the tick leaves the
   rows of a reservation whose apply hit the error unchanged and counts them in
   `skipped_upstream`; a build row whose endpoint read fails while the tick re-checks its
   intent reads back `still_failed` only, and a manual retry answers 503. An L3 row that

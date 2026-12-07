@@ -11,7 +11,7 @@ old ones.
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from herd_common.l3_route_identity import route_identity_key
 from sqlalchemy import func, select, update
@@ -22,12 +22,12 @@ from app.models.route_assignment import RouteAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.l1_assignment_service import get_wiring_state
 from app.services.wiring_claim import (
-    TeardownHolds,
+    ParkHolds,
     WiringRowClaims,
     claim_write_clauses,
     direction_guarded_values,
     l3_pin_claim_budget,
-    teardown_park_stamp,
+    park_hold_stamp,
     unclaimed,
 )
 from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
@@ -837,7 +837,8 @@ async def park_stale_route_build(
     assignment_id: uuid.UUID,
     reason: str,
     *,
-    hold: TeardownHolds | None = None,
+    hold: ParkHolds | None = None,
+    hold_budget: timedelta | None = None,
 ) -> RouteAssignment | None:
     """Flip a FAILED intended-ACTIVE route pin to intended RELEASED: its intent is gone.
 
@@ -850,30 +851,32 @@ async def park_stale_route_build(
     failed yet). A row no longer FAILED is left untouched (ACTIVE: a concurrent writer
     won, the #412 discipline; RELEASED: already settled).
 
-    `hold` (issue #1814) is passed only by the terminal teardown, which deprovisions the
-    pin's routes itself right after this park, with no claim. The row is then read
-    under its lock (nothing on SQLite), and the answer is the parked row or None:
+    `hold` (a `wiring_claim.ParkHolds`) is passed by the two passes that deprovision
+    the pin's routes themselves right after this park, with no claim: the terminal
+    teardown (issue #1814) and the wiring_changed reconcile (issue #1823). The row is
+    then read under its lock (nothing on SQLite), and the answer is the parked row or
+    None:
 
       - a pin that is gone, no longer FAILED, or no longer intended ACTIVE (another
-        teardown of the same reservation parked it first and may hold it, or another
-        writer moved it into the release direction) is left as it is and None is
-        answered, so this teardown does not deprovision it: that is the other
-        teardown's work, or release-direction work for the retry channels;
+        pass parked it first and may hold it, or another writer moved it into the
+        release direction) is left as it is and None is answered, so this pass does
+        not deprovision it: that is the other pass's work, or release-direction work
+        for the retry channels;
       - a pin still intended ACTIVE that no pass holds is parked and left held for the
-        deprovision's drive (`claimed_until` now plus `wiring_claim.l3_pin_claim_budget`
-        of its recorded routes, the budget a retry's claim of that deprovision takes,
-        `wiring_claim.teardown_park_stamp`), so neither the retry tick's due select nor
-        a claim takes it while the teardown drives it; the stamp is recorded in `hold`
-        after the commit;
+        deprovision's drive (`claimed_until` now plus `hold_budget`, or, when none is
+        given, `wiring_claim.l3_pin_claim_budget` of its recorded routes, the budget a
+        retry's claim of that deprovision takes, `wiring_claim.park_hold_stamp`), so
+        neither the retry tick's due select nor a claim takes it while the pass drives
+        it; the stamp is recorded in `hold` after the commit;
       - a pin still intended ACTIVE under a live claim is one a retry pass holds for a
-        build (a teardown's hold is only ever on a pin it parked intended RELEASED). It
-        keeps main's handling: it is parked with that claim cleared and no hold written,
-        so the holder's partial-failure write still lands (WIRE-CLAIM-8,
+        build (a hold of these passes is only ever on a pin parked intended RELEASED).
+        It keeps main's handling: it is parked with that claim cleared and no hold
+        written, so the holder's partial-failure write still lands (WIRE-CLAIM-8,
         WIRE-TEARDOWN-6).
 
-    The teardown's release or failure write clears the stamp, and so does the teardown's
-    `TeardownHolds.clear` when it ends before either. Every other caller hands the row to
-    the release channels and drops the claim (issue #817).
+    The pass's release or failure write clears the stamp, and so does `ParkHolds.clear`
+    when the pass ends before either. Every other caller hands the row to the release
+    channels and drops the claim (issue #817).
     """
     stmt = select(RouteAssignment).where(RouteAssignment.id == assignment_id)
     if hold is not None:
@@ -890,11 +893,8 @@ async def park_stale_route_build(
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    stamp = (
-        teardown_park_stamp(row.claimed_until, l3_pin_claim_budget(len(row.routes or [])))
-        if hold is not None
-        else None
-    )
+    budget = hold_budget if hold_budget is not None else l3_pin_claim_budget(len(row.routes or []))
+    stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
     row.claimed_until = stamp
     await db.commit()
     if hold is not None and stamp is not None:
