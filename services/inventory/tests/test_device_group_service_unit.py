@@ -171,12 +171,13 @@ async def test_update_device_group_duplicate_name():
 
 @pytest.mark.asyncio
 async def test_update_device_group_refusal_without_a_name_names_the_current_group():
-    """issue #1654: a refusal at commit for a body that does not name the group
-    names the group's current name, read before the commit (never 'None', and
-    never a read of the row the rollback expired)."""
+    """issue #1654: a name clash at commit (a unique violation, the only refusal
+    answered as one, issue #1829) for a body that does not name the group names the
+    group's current name, read before the commit (never 'None', and never a read of
+    the row the rollback expired)."""
     async with TestSessionLocal() as db:
         group = await create_device_group(db, "Lab1", "orig")
-        refusal = IntegrityError("UPDATE device_groups SET ...", {}, Exception("refused"))
+        refusal = IntegrityError("UPDATE device_groups SET ...", {}, _UniqueViolation("refused"))
         with patch.object(db, "commit", side_effect=refusal):
             with pytest.raises(HTTPException) as exc:
                 await update_device_group(db, group, DeviceGroupUpdate(description="new"))
@@ -269,6 +270,13 @@ async def test_bulk_add_devices_removes_from_no_pool():
         assert dev1.id not in device_ids
 
 
+class _UniqueViolation(Exception):
+    """An asyncpg-shaped unique violation: bulk_add_devices tells a duplicate from
+    other refusals by this SQLSTATE alone (issue #1829)."""
+
+    sqlstate = "23505"
+
+
 async def _commit_raising_integrity_error_once(db):
     """Return a side_effect coroutine that raises IntegrityError on first commit.
 
@@ -282,7 +290,7 @@ async def _commit_raising_integrity_error_once(db):
     async def side_effect():
         if not state["fired"]:
             state["fired"] = True
-            raise IntegrityError("INSERT ...", {}, Exception("UNIQUE constraint failed"))
+            raise IntegrityError("INSERT ...", {}, _UniqueViolation("refused"))
         await real_commit()
 
     return side_effect
@@ -646,7 +654,7 @@ def _commit_as_a_concurrent_writer(db, rows):
         for row in rows:
             db.add(row)
         await real_commit()
-        raise IntegrityError("INSERT ...", {}, Exception("UNIQUE constraint failed"))
+        raise IntegrityError("INSERT ...", {}, _UniqueViolation("refused"))
 
     return side_effect
 
