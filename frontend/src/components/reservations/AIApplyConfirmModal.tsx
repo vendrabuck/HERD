@@ -1,13 +1,22 @@
 import toast from "react-hot-toast";
+import { useQueryClient } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/Modal";
 import {
+  isCancelOut,
   useApplyJob,
   useCancelApplyJobById,
+  useCancelsOut,
   useConfirmDryRunApply,
 } from "@/api/deviceConfigJobs";
 import { useCommandLog } from "@/api/executions";
 import type { PendingApply } from "@/types/ai.types";
 import { errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+
+/** A cancel with no usable answer (CFG-UI-6): the route may have committed it. */
+const CANCEL_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the dry-run may have been cancelled. Check its status here before trying again.";
 
 interface Props {
   pendingApply: PendingApply;
@@ -21,14 +30,27 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
     job?.run_id,
     !!job?.run_id,
   );
+  const queryClient = useQueryClient();
   const confirm = useConfirmDryRunApply();
   const cancel = useCancelApplyJobById();
+  // Out from this review or from anywhere else under the QueryClient, so a
+  // review closed and opened again while its cancel is out still sees it.
+  const cancelOut = useCancelsOut().has(pendingApply.job_id);
 
+  // Until the job's first read answers, the review shows it waiting, as pending.
   const status = job?.status ?? "pending";
   const terminalSuccess = status === "success";
   const terminalFailure = status === "failed" || status === "skipped" || status === "cancelled";
-  const canConfirm = terminalSuccess && !confirm.isPending && !cancel.isPending;
-  const canCancel = !terminalSuccess && !cancel.isPending && !confirm.isPending;
+  const canConfirm = terminalSuccess && !confirm.isPending && !cancelOut;
+  // The route cancels only a pending job (CFG-JOB-10); every other status,
+  // running included, answers 409, so Cancel dry-run is natively disabled on
+  // one. A cancel that took (or found the job already cancelled) shows the job
+  // cancelled at once. While a cancel of the job is out the button is held
+  // instead (aria-disabled, its click ignored, focus kept), as the panel's is.
+  // The review only opens on the job its own assistant turn scheduled with the
+  // user's token, so the user is the job's creator and the route's creator or
+  // admin rule always holds here.
+  const cancellable = status === "pending" && !confirm.isPending;
 
   const handleConfirm = async () => {
     try {
@@ -40,13 +62,19 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
     }
   };
 
+  // The route's outcome rule is the shared one (see ApplyJobsPanel): a
+  // refusal shows the server's detail, any other failure says the cancel may
+  // have happened; the hook reads the job again either way (issue #1812). The
+  // click checks the mutation cache itself (isCancelOut), since the disabled
+  // state is drawn a task after a cancel is sent.
   const handleCancel = async () => {
+    if (isCancelOut(queryClient, pendingApply.job_id)) return;
     try {
       await cancel.mutateAsync(pendingApply.job_id);
       toast.success("Dry-run cancelled.");
       onClose();
-    } catch {
-      toast.error("Failed to cancel dry-run");
+    } catch (err) {
+      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel dry-run");
     }
   };
 
@@ -139,11 +167,12 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
 
         <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
           <button
-            onClick={handleCancel}
-            disabled={!canCancel}
-            className="text-sm px-3 py-1.5 rounded border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+            type="button"
+            {...holdControl(cancelOut, () => void handleCancel())}
+            disabled={!cancellable}
+            className={`text-sm px-3 py-1.5 rounded border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
           >
-            {cancel.isPending ? "Cancelling..." : "Cancel dry-run"}
+            {cancelOut ? "Cancelling..." : "Cancel dry-run"}
           </button>
           <button
             onClick={onClose}

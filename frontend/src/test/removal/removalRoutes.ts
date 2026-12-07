@@ -20,7 +20,8 @@
  *
  * `status` says what the caller does with that:
  *
- * - `moved`: moved to the removal outcome helpers by issue #1782;
+ * - `moved`: moved to the removal outcome helpers by issue #1782 (the two
+ *   apply job cancels by issue #1812);
  * - `already`: used them before issue #1782 (its own tests pin it);
  * - `left`: not moved, for the reason `left` gives.
  */
@@ -66,6 +67,9 @@ const TRANSFER_GUARD =
 
 const RESERVATION_ROW_GUARD =
   "the reservation is locked (useReservationLocks) from the moment its Cancel or Release is sent, from a row, the detail modal, or a bulk action: the row's and the modal's Cancel and Release are held (aria-disabled, their click ignored), its checkbox is disabled, select-all passes it over, and a bulk action skips it as already sent; a failure, or a bulk row whose answer was lost, unlocks it at once, and a success keeps it locked until every cached reservations read that shows it has landed or failed a read started after the success, or has left the cache";
+
+const APPLY_JOB_CANCEL_GUARD =
+  "the job's Cancel is held (aria-disabled, its click ignored) while a cancel of that job is out, from this panel or the dry-run review (useCancelsOut reads the mutation cache, so it also holds after the page is left and opened again)";
 
 export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
   {
@@ -387,11 +391,9 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     request: "DELETE /api/inventory/apply-jobs/{id}",
     route: "services/inventory/app/routers/apply_jobs.py cancel_apply_job",
     rule: "4xx-or-503",
-    why: "404, 403, 409 before the compare-and-swap; a 409 after the commit only when the swap changed nothing",
-    repeatGuard:
-      "none: the job's Cancel stays enabled while its cancel is out, so a fast second click sends a second cancel, which answers 409 and is shown as a failure",
-    status: "left",
-    left: "a cancel of a scheduled job keeps the job in the list with a new status and removes nothing; it belongs with the device configuration lane, not the list removals of issue #1782",
+    why: "401, 422 (id), 404, 403, and 409 (not pending) before the compare-and-swap; the swap commits before the answer, and a 409 or 404 after it only when the swap changed nothing (CFG-STATE-4); no 503 of its own. Its 409 for a job already cancelled is read as done, not as a refusal (isAlreadyCancelled)",
+    repeatGuard: `${APPLY_JOB_CANCEL_GUARD}; a 204, or the 409 for a job already cancelled (read as done), shows the job cancelled in every cached copy that holds it before the mutation settles, so the row no longer offers Cancel, whether or not the read after it lands`,
+    status: "moved",
   },
   {
     caller: "components/reservations/AIApplyConfirmModal.tsx",
@@ -400,8 +402,8 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     route: "services/inventory/app/routers/apply_jobs.py cancel_apply_job",
     rule: "4xx-or-503",
     why: "as for the apply jobs panel",
-    repeatGuard: "Cancel dry-run is disabled while the cancel is out",
-    status: "left",
-    left: "as for the apply jobs panel",
+    repeatGuard:
+      "Cancel dry-run is disabled unless the job reads pending (or has not been read yet), and held (aria-disabled, its click ignored) while a cancel of the job is out, from the review or the panel (useCancelsOut, and isCancelOut at the click); a 204, or the 409 for a job already cancelled (read as done), shows the job cancelled before the mutation settles, so it stays disabled, and the review closes",
+    status: "moved",
   },
 ];

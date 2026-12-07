@@ -397,7 +397,8 @@ def test_cancel_a_pending_scheduled_apply_from_the_panel(pw_page):
     """A pending job scheduled an hour out is cancelled from the panel, for good.
 
     CFG-UI-5: the panel offers Cancel on the pending row and drops it once the job is
-    cancelled. CFG-STATE-3: the creator's cancel answers 204 and the job reads back
+    cancelled, and a double click on it sends one cancel and shows no failure (issue
+    #1812). CFG-STATE-3: the creator's cancel answers 204 and the job reads back
     `cancelled`, never fired and with no run.
     """
     pw_login(pw_page)
@@ -426,9 +427,28 @@ def test_cancel_a_pending_scheduled_apply_from_the_panel(pw_page):
         expect(rows).to_have_count(1)
         expect(rows.first.locator("td").nth(1)).to_have_text("pending")
         cancel = rows.first.get_by_role("button", name="Cancel", exact=True)
-        pw_click_for_response(
-            pw_page, cancel, "DELETE", f"/inventory/apply-jobs/{job['id']}", status=204
+
+        # A double click sends one cancel (issue #1812): the second click meets a
+        # Cancel held while the first is out, or a row that already shows the job
+        # cancelled. A second request would answer 409 `Job is 'cancelled', not
+        # cancellable` and show it as a failure toast. Every DELETE of the job is
+        # counted from before the click.
+        cancel_path = f"/inventory/apply-jobs/{job['id']}"
+        deletes: list = []
+        pw_page.on(
+            "request",
+            lambda r: (
+                deletes.append(r.url)
+                if r.method == "DELETE" and r.url.split("?", 1)[0].endswith(cancel_path)
+                else None
+            ),
         )
+        expect(cancel).to_be_enabled()
+        with pw_page.expect_response(
+            lambda r: r.request.method == "DELETE" and r.url.split("?", 1)[0].endswith(cancel_path),
+        ) as info:
+            cancel.dblclick()
+        assert info.value.status == 204, info.value.text()
         expect(pw_page.get_by_text(CANCELLED_TOAST, exact=True)).to_be_visible()
 
         # Read-back: cancelled, never fired, no run (CFG-STATE-3).
@@ -441,6 +461,13 @@ def test_cancel_a_pending_scheduled_apply_from_the_panel(pw_page):
         # The panel shows the new status and no longer offers Cancel.
         expect(rows.first.locator("td").nth(1)).to_have_text("cancelled")
         expect(rows.first.get_by_role("button", name="Cancel", exact=True)).to_have_count(0)
+
+        # One cancel went out and no failure was shown: no refusal (a second
+        # cancel's 409), no fallback, and no lost-answer text.
+        assert len(deletes) == 1, deletes
+        expect(pw_page.get_by_text("not cancellable")).to_have_count(0)
+        expect(pw_page.get_by_text("Cancel failed", exact=True)).to_have_count(0)
+        expect(pw_page.get_by_text("may have been cancelled")).to_have_count(0)
     finally:
         _teardown(pw_page, seed, None)
 

@@ -7,8 +7,11 @@ import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
 import {
+  ALREADY_CANCELLED_DETAIL,
+  isAlreadyCancelled,
   useScheduleApplyJob,
   useCancelApplyJob,
+  useCancelApplyJobById,
 } from "@/api/deviceConfigJobs";
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -70,8 +73,49 @@ describe("device config job api hooks", () => {
       }),
     );
 
-    const { result } = renderHook(() => useCancelApplyJob(DEVICE), { wrapper });
+    const { result } = renderHook(() => useCancelApplyJob(), { wrapper });
     await result.current.mutateAsync(JOB);
     expect(called).toBe(true);
+  });
+});
+
+// Issue #1812: the route's 409 for a job already `cancelled` reads as done;
+// any other refusal stays a refusal. The text itself is pinned against the
+// route by tests/unit/test_apply_job_cancel_wording_parity.py.
+describe("isAlreadyCancelled (CFG-UI-5, CFG-UI-6)", () => {
+  const refusal = (status: number, detail: unknown) => ({ response: { status, data: { detail } } });
+
+  it("is the route's 409 for a cancelled job, word for word", () => {
+    expect(ALREADY_CANCELLED_DETAIL).toBe("Job is 'cancelled', not cancellable");
+    expect(isAlreadyCancelled(refusal(409, ALREADY_CANCELLED_DETAIL))).toBe(true);
+  });
+
+  it.each([
+    ["a 409 for a running job", refusal(409, "Job is 'running', not cancellable")],
+    ["a 409 for a succeeded job", refusal(409, "Job is 'success', not cancellable")],
+    ["a 409 for a failed job", refusal(409, "Job is 'failed', not cancellable")],
+    ["a 409 for a skipped job", refusal(409, "Job is 'skipped', not cancellable")],
+    ["the cancelled text on a 403", refusal(403, ALREADY_CANCELLED_DETAIL)],
+    ["the cancelled text on a 404", refusal(404, ALREADY_CANCELLED_DETAIL)],
+    ["the cancelled text on a 500", refusal(500, ALREADY_CANCELLED_DETAIL)],
+    ["a 409 whose detail is the text with other spacing", refusal(409, "Job is 'cancelled',  not cancellable")],
+    ["a 409 whose detail is a list", refusal(409, [ALREADY_CANCELLED_DETAIL])],
+    ["a 409 with no detail", refusal(409, undefined)],
+    ["no answer", { message: "Network Error" }],
+    ["nothing", undefined],
+  ])("is not %s", (_label, err) => {
+    expect(isAlreadyCancelled(err)).toBe(false);
+  });
+
+  it.each([
+    ["the panel's", () => useCancelApplyJob()],
+    ["the review's", () => useCancelApplyJobById()],
+  ])("%s cancel resolves on the 409 for a cancelled job and rejects on the 409 for a running one", async (_label, hook) => {
+    let detail = ALREADY_CANCELLED_DETAIL;
+    server.use(http.delete(`/api/inventory/apply-jobs/${JOB}`, () => HttpResponse.json({ detail }, { status: 409 })));
+    const { result } = renderHook(hook, { wrapper });
+    await expect(result.current.mutateAsync(JOB)).resolves.toBeUndefined();
+    detail = "Job is 'running', not cancellable";
+    await expect(result.current.mutateAsync(JOB)).rejects.toMatchObject({ response: { status: 409 } });
   });
 });
