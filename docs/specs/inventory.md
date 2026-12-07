@@ -655,11 +655,16 @@ deleted, and can be booked.
 - **INV-DEV-12.** Deleting a device removes its ports and its group memberships with it. \
   Enforced in: `services/inventory/app/models/device.py` (`Device`); `services/inventory/app/models/device_group.py` (`DeviceGroupDevice`) \
   Pinned by: `services/inventory/tests/test_ports.py` (`test_delete_device_cascades_ports`); `services/inventory/tests/test_device_groups.py` (`test_delete_device_cascades_from_group`); `services/inventory/tests/test_storage_constraints.py` (`test_delete_device_cascades_device_group_device`)
-- **INV-DEV-13.** The device page shows password-typed field values as `********`
-  for every role, and its delete shows the refusal in words; a `device_cabled` refusal
-  stays on the page with the connection count and a link to Connections. \
-  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
-  Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`)
+- **INV-DEV-13.** The device page shows each of the device's field values by the rule
+  of INV-PORT-11, the one its ports section follows, for every role: a value under a
+  `password` field, a field whose type is missing or not `string`, `number`,
+  `boolean`, or `dropdown`, or a key defined twice where either definition counts as
+  `password` shows as `********`, an empty or null value as `-`, a `boolean` field's
+  value as `Yes` or `No`, and any other value as stored (issue #1828). Its delete shows
+  the refusal in words; a `device_cabled` refusal stays on the page with the
+  connection count and a link to Connections. \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `fieldValueText`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
+  Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`)
 - **INV-DEV-14.** The delete refusal text names member and transit holders separately
   and reports the true connection total, not the capped id sample. \
   Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`) \
@@ -1112,6 +1117,25 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   The guard runs after the `field_data` validation. \
   Enforced in: `services/inventory/app/services/port_service.py` (`update_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`) \
   Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+- **INV-PORT-11.** The ports section of the device page shows each port's
+  `field_data` as `key: value` entries, and a value in clear only when the port's
+  template defines that exact key as a field of a known type that is not `password`
+  (`string`, `number`, `boolean`, `dropdown`, the list of INV-RED-4): a `password`
+  field, a field whose type is missing or outside that list, a key defined twice
+  where either definition counts as `password`, a key the template does not define,
+  and every value of a port whose template is not among the loaded port templates
+  (the read failed, is still pending, or the template is gone) show as `********`;
+  an empty or null value shows as `-`, a `boolean` field's value as `Yes` or `No`, and
+  any other value as stored. The rule holds for every role, whatever the read
+  answered: an admin's port read answers every value in clear (INV-RED-3), so the
+  page masks it, and a non-admin's masked answer shows the same text (issue #1828).
+  It is the device's own fields' rule (INV-DEV-13): one function, `fieldValueText`,
+  decides both, and its type list is inventory's `NON_PASSWORD_FIELD_TYPES`. It is
+  INV-RED-4 without the dynamic-template exception, which no port template and no
+  value the device page lists can reach (INV-DEV-17), so the page never shows in clear
+  a value a non-admin read masks. \
+  Enforced in: `frontend/src/components/devices/PortsSection.tsx` (`PortsSection`, `portFieldTypes`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`, `isPasswordType`, `NON_PASSWORD_FIELD_TYPES`, `MASKED_FIELD_VALUE`) \
+  Pinned by: `frontend/src/test/lib/fieldValueText.test.ts` (`shows %s as the rule says`, `shows an empty value (%s) as -, under every kind of key`, `masks every non-empty value of a row whose template is not loaded`, `masks every non-empty value of a template that defines no field`, `keeps a key defined twice as a password if either definition is one, in either order`, `defines nothing from malformed sections and fields`, `is exactly the template schema's types other than password`, `is the same list as inventory's NON_PASSWORD_FIELD_TYPES (INV-RED-4)`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`, `masks every port value when the port templates cannot be read`); `frontend/src/test/components/PortsSection.test.tsx` (`renders a populated port table with name, template, and serialized fields`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own`)
 
 **Out of scope.** Cabling connections between ports (`topology.md`).
 

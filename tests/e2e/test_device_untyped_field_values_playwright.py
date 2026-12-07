@@ -14,6 +14,11 @@ device. It renames the template's `password` field to `admin_password` through t
 opens the device page in the browser, checks the list, removes the key, saves, and reads
 the device back through the API. Nothing seeded on the stack is touched, so the test
 never skips on a seeded stack and needs no `seeded_skip_ok` marker.
+
+The ports section shows a port's values by the same rule (INV-PORT-11, issue #1828):
+the second test adds a port template with a `password` field and a port on the device,
+then checks, as an admin (whose port read answers every value in clear, INV-RED-3), that
+the Fields column shows the password value as `********` and the text field in clear.
 """
 
 from __future__ import annotations
@@ -36,6 +41,8 @@ WAIT_MS = 15_000
 LIST_HEADING = "Values with no template field"
 MASK = "********"
 STORED_VALUE = "e2e-value-under-a-renamed-key"
+PORT_SECRET = "e2e-port-password-value"
+PORT_NAME = "e2e-eth0"
 
 
 def _frr_mgmt_tarball() -> bytes:
@@ -57,6 +64,41 @@ def _section(password_key: str) -> list[dict]:
             ],
         }
     ]
+
+
+def _port_section(password_key: str) -> list[dict]:
+    return [
+        {
+            "name": "Link",
+            "fields": [
+                {"key": "speed", "label": "Speed", "type": "string"},
+                {"key": password_key, "label": "Community", "type": "password"},
+            ],
+        }
+    ]
+
+
+def _seed_port(page, seed: dict, suffix: str, field_data: dict) -> dict:
+    """Add a port template with a `password` field (`community`) and one port named
+    PORT_NAME on the seeded device; record the template's id in `seed` as soon as it
+    exists, so the caller's `finally` removes it."""
+    port_template = pw_api(
+        page,
+        "POST",
+        "/inventory/templates",
+        json={
+            "name": f"pw-untyped-port-tpl-{suffix}",
+            "template_type": "port",
+            "sections": _port_section("community"),
+        },
+    ).json()
+    seed["port_template_id"] = port_template["id"]
+    return pw_api(
+        page,
+        "POST",
+        f"/inventory/devices/{seed['device_id']}/ports",
+        json={"name": PORT_NAME, "template_id": port_template["id"], "field_data": field_data},
+    ).json()
 
 
 def _seed(page, suffix: str) -> dict:
@@ -107,10 +149,11 @@ def _seed(page, suffix: str) -> dict:
 
 
 def _teardown(page, seed: dict) -> None:
-    """Delete device, template, and driver, in that order. Each refusal is printed,
-    never hidden."""
+    """Delete device (its ports go with it), port template, template, and driver, in
+    that order. Each refusal is printed, never hidden."""
     for kind, key, path in (
         ("device", "device_id", "/inventory/devices/"),
+        ("port template", "port_template_id", "/inventory/templates/"),
         ("template", "template_id", "/inventory/templates/"),
         ("driver", "driver_id", "/inventory/drivers/"),
     ):
@@ -157,5 +200,31 @@ def test_a_value_left_under_a_renamed_field_is_listed_masked_and_can_be_removed(
         stored = pw_api(pw_page, "GET", f"/inventory/devices/{device_id}").json()
         assert stored["field_data"] == {"host": "e2e-host"}
         expect(pw_page.get_by_test_id("untyped-field-values")).to_have_count(0)
+    finally:
+        _teardown(pw_page, seed)
+
+
+def test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own(pw_page):
+    """INV-PORT-11 in the browser: the admin's port read answers the port's password
+    value in clear, and the ports section's Fields column still shows it as `********`,
+    the device's own password field's rule, while a text field shows as stored."""
+    pw_login(pw_page)
+    suffix = uuid.uuid4().hex[:8]
+    seed: dict = {}
+    try:
+        seed = _seed(pw_page, suffix)
+        _seed_port(pw_page, seed, suffix, {"speed": "10G", "community": PORT_SECRET})
+        answered = pw_api(pw_page, "GET", f"/inventory/devices/{seed['device_id']}/ports").json()
+        # The admin's answer carries the value in clear: the page is what masks it.
+        assert [p["field_data"] for p in answered] == [{"speed": "10G", "community": PORT_SECRET}]
+
+        pw_page.goto(f"{HOST_BASE_URL}/inventory/{seed['device_id']}")
+        row = pw_page.get_by_role("row").filter(has_text=PORT_NAME)
+        # Each entry on its own: the stored JSON object does not keep key order.
+        expect(row).to_contain_text(f"community: {MASK}", timeout=WAIT_MS)
+        expect(row).to_contain_text("speed: 10G")
+        body = pw_page.locator("body")
+        expect(body).not_to_contain_text(PORT_SECRET)
+        expect(body).not_to_contain_text(STORED_VALUE)
     finally:
         _teardown(pw_page, seed)
