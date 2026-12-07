@@ -1361,7 +1361,7 @@ mechanism.
 - **Per service shell**: `make shell-<service>` (auth, inventory, reservations, cabling, acl, execution, user-profile, notifications, ai-orchestrator).
 - **Structured fields to grep for**:
   - `action=reservation_create` / `reservation_provision_failed` (reservations)
-  - `action=nats_poison_message` / `nats_dlq_exhausted` / `nats_message_nak` (execution, notifications); `nats_dlq_permanent` (execution)
+  - `action=nats_poison_message` / `nats_dlq_exhausted` / `nats_message_nak` (execution, notifications); `nats_dlq_permanent` (execution, and notifications after a `notification_refused_by_database` line, issue #1822)
   - `action=notification_delivered` / `notification_opted_out` / `prefs_fetch_failed` (notifications)
   - `action=device_group_create` / `device_group_add_devices` (inventory)
   - `method=POST path=/api/...` / `status_code=5xx` (middleware access log)

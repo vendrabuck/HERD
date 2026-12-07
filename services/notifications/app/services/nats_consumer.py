@@ -3,8 +3,10 @@
 import logging
 from collections.abc import Awaitable, Callable
 
+from herd_common.db_refusal import is_data_exception, sqlstate_of
 from herd_common.jetstream import (
     DurableSubscription,
+    PermanentMessageError,
     parse_nak_backoff_schedule,
     process_durable_message,
     run_durable_consumer,
@@ -82,11 +84,22 @@ SUBSCRIPTIONS = (
 )
 
 
+# The fixed text of the PermanentMessageError a message whose delivery the database
+# refused for a value of the row is dead-lettered with (issue #1822). It names no
+# value: the SQLSTATEs are on the `notification_refused_by_database` lines.
+REFUSED_BY_DATABASE_TEXT = "the database refused a value built from this message"
+
+
 async def _dispatch(
     dispatchers: list[Dispatcher],
     session_factory,
     message: DispatchMessage,
-) -> None:
+) -> bool:
+    """Deliver `message` on each channel its recipient has on. Returns whether a
+    channel's write was refused by the database for a value of the row (SQLSTATE
+    class 22, `herd_common.db_refusal.is_data_exception`): that channel is logged
+    `notification_refused_by_database` with the SQLSTATE and skipped, and the other
+    channels still run (issue #1822). Any other error propagates."""
     prefs = await get_preferences_client().get(message.user_id)
     if not prefs.event_enabled(message.event_type):
         logger.debug(
@@ -97,11 +110,29 @@ async def _dispatch(
                 "user_id": str(message.user_id),
             },
         )
-        return
+        return False
+    refused = False
     for dispatcher in dispatchers:
         if not prefs.channel_enabled(dispatcher.channel):
             continue
-        await dispatcher.send(session_factory, message)
+        try:
+            await dispatcher.send(session_factory, message)
+        except Exception as exc:
+            if not is_data_exception(exc):
+                raise
+            refused = True
+            logger.error(
+                "Notification refused by the database; other channels and recipients "
+                "still delivered",
+                extra={
+                    "action": "notification_refused_by_database",
+                    "channel": dispatcher.channel,
+                    "user_id": str(message.user_id),
+                    "event": message.event_type,
+                    "sqlstate": sqlstate_of(exc),
+                },
+            )
+    return refused
 
 
 async def handle_event(
@@ -110,14 +141,27 @@ async def handle_event(
     dedupe_key: str | None = None,
     dispatchers: list[Dispatcher] | None = None,
 ) -> None:
+    """Deliver the event's messages, one recipient at a time, in order.
+
+    A channel write the database refuses for a value of the row (`_dispatch`) costs
+    only that channel of that recipient: the rest are still delivered, and then
+    PermanentMessageError is raised with REFUSED_BY_DATABASE_TEXT, so the message is
+    dead-lettered on this delivery rather than retried (issue #1822). Any other error
+    propagates at once, as before, and the message is retried; the recipients
+    already delivered collapse on the redelivery by the dedupe key.
+    """
     dispatchers = dispatchers if dispatchers is not None else default_dispatchers()
     messages = await event_router.build_messages(event)
+    refused = False
     for message in messages:
         # Stamp the source-message dedupe key on every recipient row so a
         # redelivery collapses per (user, message). Uniqueness is the composite
         # (user_id, dedupe_key), so distinct recipients each still get a row.
         message.dedupe_key = dedupe_key
-        await _dispatch(dispatchers, session_factory, message)
+        if await _dispatch(dispatchers, session_factory, message):
+            refused = True
+    if refused:
+        raise PermanentMessageError(REFUSED_BY_DATABASE_TEXT)
 
 
 async def process_message(
@@ -133,9 +177,11 @@ async def process_message(
 
     The settling is the shared runtime's (`herd_common.jetstream.process_durable_message`):
     a body that is not a JSON object is dead-lettered and acked (issue #1074), a
-    handler that returns acks, and a handler that raises NAKs with an explicit
-    `delay=` from NATS_NAK_BACKOFF_SECONDS (issue #895) until `max_deliver`,
-    where the message is dead-lettered and acked.
+    handler that returns acks, a handler that raises PermanentMessageError
+    (`handle_event`, issue #1822) is dead-lettered and acked on that delivery, and
+    a handler that raises anything else NAKs with an explicit `delay=` from
+    NATS_NAK_BACKOFF_SECONDS (issue #895) until `max_deliver`, where the message is
+    dead-lettered and acked.
     """
 
     async def _handle(event_data: dict, delivered) -> None:

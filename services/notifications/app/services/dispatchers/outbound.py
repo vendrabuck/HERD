@@ -20,16 +20,18 @@ Outbound channels share two concerns that the in-app channel does not:
    pending/delivered status column so the row is only marked delivered after
    the send returns. See issue #83.
 
-2. Failure isolation. `run_outbound` wraps the whole attempt so a transport
-   error on one channel is logged and swallowed, never blocking the other
-   channels or in-app delivery (the issue's "one channel failing must not
-   block others" criterion). The fail-open posture matches the rest of the
-   service.
+2. Failure isolation. `run_outbound` wraps the send so a transport error on
+   one channel is logged and swallowed, never blocking the other channels or
+   in-app delivery (the issue's "one channel failing must not block others"
+   criterion). The fail-open posture matches the rest of the service. The
+   claim before it is not wrapped: a claim the database refuses for any reason
+   other than a duplicate is raised (issue #1822).
 """
 
 import logging
 from collections.abc import Awaitable, Callable
 
+from herd_common.db_refusal import UNIQUE_VIOLATION, sqlstate_of
 from sqlalchemy.exc import IntegrityError
 
 from app.models.outbound_delivery import OutboundDelivery
@@ -43,10 +45,13 @@ async def already_delivered(session_factory, channel: str, message: DispatchMess
 
     A null dedupe_key is never deduplicated (not event-sourced), so we return
     False without writing a row. Otherwise we insert and commit the ledger row
-    now (before the send); an IntegrityError means a prior delivery already
-    claimed the slot, so the caller skips the side effect. The committed row is
-    released by _release if the send then fails. See the module docstring for
-    the at-most-once tradeoff this claim-before-send order implies.
+    now (before the send); a unique violation (SQLSTATE 23505, read through
+    `herd_common.db_refusal.sqlstate_of`) means a prior delivery already claimed
+    the slot, so the caller skips the side effect. Any other integrity refusal
+    (a NOT NULL violation, for one) is rolled back and raised, never read as a
+    claim (issue #1822). The committed row is released by _release if the send
+    then fails. See the module docstring for the at-most-once tradeoff this
+    claim-before-send order implies.
     """
     if message.dedupe_key is None:
         return False
@@ -61,8 +66,10 @@ async def already_delivered(session_factory, channel: str, message: DispatchMess
         )
         try:
             await session.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             await session.rollback()
+            if sqlstate_of(exc) != UNIQUE_VIOLATION:
+                raise
             return True
     return False
 
@@ -110,7 +117,9 @@ async def run_outbound(
     """Dedupe, send, and isolate failures for one outbound channel.
 
     Order of operations:
-    1. Reserve the ledger slot. If already delivered, no-op (redelivery).
+    1. Reserve the ledger slot. If already delivered, no-op (redelivery). A
+       claim the database refuses for any other reason is raised from here, not
+       swallowed (`already_delivered`).
     2. Run `send`. On success the slot stays claimed.
     3. On failure, release the slot so a future redelivery retries, and swallow
        the exception so other channels and in-app delivery proceed.

@@ -52,9 +52,10 @@ connect or setup in the background with a capped backoff until it succeeds or
 the service stops, logging a reminder every few minutes while it keeps failing.
 `process_durable_message` is its per-message step (poison
 to the dead-letter subject, ack, NAK with the schedule's delay, dead-letter at
-`max_deliver`). Integration and notifications run on it; execution still
-carries its own copy of the loop and the startup warnings above that say
-nothing retries, until it adopts the runtime.
+`max_deliver`, and a `PermanentMessageError` dead-lettered on any delivery).
+Integration and notifications run on it; execution still carries its own copy
+of the loop and the startup warnings above that say nothing retries, until it
+adopts the runtime.
 """
 
 from __future__ import annotations
@@ -539,6 +540,17 @@ async def process_batch_with_heartbeat(
 # --- The durable pull-consumer runtime (issue #1350) ---------------------------
 
 
+class PermanentMessageError(RuntimeError):
+    """A handler failure that every delivery of the message would repeat (issue #1822).
+
+    `process_durable_message` dead-letters and acks a message whose handler raises
+    it, on the delivery it is raised, instead of NAKing it through the schedule to
+    `max_deliver`. A handler raises it only for a failure that depends on the
+    message alone (for example the database refusing a value built from it); a
+    failure a retry may heal is raised as any other exception. Its text must name
+    no value from the message: it is logged."""
+
+
 async def publish_to_dlq(js, payload: bytes, *, subject: str, log: logging.Logger) -> None:
     """Publish `payload` to the dead-letter `subject`. Never raises: a failed
     publish is logged on `log` and the caller still acks the message."""
@@ -563,15 +575,18 @@ async def process_durable_message(
     - A body that is not a JSON object (`decode_event_object` answers None) is
       poison: published to `dlq_subject` and acked before `handle` runs.
     - `handle(event, msg)` returning acks the message.
-    - `handle` raising an `Exception` at delivery `max_deliver` or later
+    - `handle` raising `PermanentMessageError` dead-letters the message and acks
+      it on that delivery, whatever its count (issue #1822).
+    - `handle` raising any other `Exception` at delivery `max_deliver` or later
       dead-letters the message and acks it; earlier, it NAKs with
       `nak_delay(num_delivered, nak_schedule)` (issue #895: a bare `msg.nak()`
       would redeliver immediately).
 
     A dead-letter publish that fails is logged and the message is still acked
     (`publish_to_dlq`). Every line goes to `log`, the service's own logger, with
-    the `action` extras `nats_poison_message`, `nats_dlq_exhausted`, and
-    `nats_message_nak`. A `CancelledError` from `handle` propagates unsettled.
+    the `action` extras `nats_poison_message`, `nats_dlq_permanent`,
+    `nats_dlq_exhausted`, and `nats_message_nak`. A `CancelledError` from `handle`
+    propagates unsettled.
     """
     event_data = decode_event_object(msg.data)
     if event_data is None:
@@ -589,6 +604,20 @@ async def process_durable_message(
 
     try:
         await handle(event_data, msg)
+    except PermanentMessageError as exc:
+        log.error(
+            "Permanent error processing NATS message; routing to DLQ on this delivery (no retry)",
+            extra={
+                "action": "nats_dlq_permanent",
+                "delivered": getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1,
+                "event": event_data.get("event"),
+                "dlq_subject": dlq_subject,
+            },
+            exc_info=exc,
+        )
+        await publish_to_dlq(js, msg.data, subject=dlq_subject, log=log)
+        await msg.ack()
+        return "dlq"
     except Exception as exc:
         num_delivered = getattr(getattr(msg, "metadata", None), "num_delivered", 1) or 1
         if num_delivered >= max_deliver:
@@ -1064,6 +1093,7 @@ __all__ = [
     "log_consumer_connect_retry",
     "log_consumer_setup_retry",
     "log_consumer_start_reminder",
+    "PermanentMessageError",
     "process_durable_batch",
     "process_durable_message",
     "publish_to_dlq",
