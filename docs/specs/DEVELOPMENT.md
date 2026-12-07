@@ -129,20 +129,20 @@ DLQ commands run through `natsio/nats-box:0.14.5` on `<project>_herd-net` (the `
 
 ## Issue triage and bug priority
 
-Every open issue labelled `bug` carries exactly one of the labels `P0`, `P1`, `P2`, `P3`, `P4`. The label is set when the issue is filed and changed when the facts change, with a one-line comment saying why.
+Every open issue labelled `bug` carries exactly one of the labels `P0`, `P1`, `P2`, `P3`, `P4`. The label is set when the issue is filed (at triage, for a report from someone who cannot set labels) and changed when the facts change, with a one-line comment saying why.
 
 | Label | Name | Meaning |
 |---|---|---|
 | `P0` | Outage | HERD cannot start or cannot serve at all: the stack does not come up, login is impossible for everyone, every request fails. Worked before anything else. |
-| `P1` | Critical | Data loss or corruption, an integrity or security exposure, or a core flow (reserve, wire, provision, apply a configuration) broken with no workaround. |
-| `P2` | Major | A feature fails, or leaves wrong state behind (a ledger row, a device configuration, a reservation status), under conditions a normal user or operator can reach. A workaround exists, or the blast radius is limited to one reservation, device, or user. |
+| `P1` | Critical | Data loss or corruption, a security exposure (a secret or an action reaching someone not entitled to it, or code run without the check HERD promises for it), or a core flow (reserve, wire, provision, apply a configuration) broken with no workaround. |
+| `P2` | Major | A feature fails, or leaves wrong state behind (a ledger row, a device configuration, a reservation status), under conditions a normal user or operator can reach, short of `P1`: a workaround exists, the harm is confined to some reservations, devices, or users, or the trigger needs uncommon timing such as a race or a transient database error. |
 | `P3` | Minor | A wrong answer or a poor error in an edge case or a race (a 500 where a worded 4xx belongs, an unhelpful failure reason, an inconsistent display), with no lasting harm to stored state. |
 | `P4` | Trivial | A cosmetic defect or a minor documentation error. |
 
-- How to choose: rank by the worst outcome a reachable trigger produces, then lower the rank by one level when the trigger needs input no normal use produces (for example a 240-character device name) AND the harm is recoverable. Likelihood never raises a cosmetic defect above `P3`, and never lowers lost data or a security exposure below `P1`.
-- Order of work: the lower number first; within one level, the oldest first. A `P0` or `P1` found during other work interrupts it.
-- An issue that is not a bug (`enhancement`, `tech-debt`, `testing`, `documentation`) carries no `P` label. A documentation error that misleads an operator into a harmful action is filed as a `bug` and ranked like one.
-- A security-sensitive finding is never described in a public issue; it follows the repository's security policy in [SECURITY.md](../../SECURITY.md).
+- How to choose: rank by the worst outcome a reachable trigger produces. Then move it one level toward `P4` (for example `P2` to `P3`) when the trigger needs input no normal use produces (for example a 240-character device name) AND the harm is recoverable: nothing is lost and an operator can put the state right through HERD's own pages or API. A cosmetic defect is `P4` however often it shows, and lost data or a security exposure is never ranked below `P1`.
+- Order of work: the lower number first; within one level, the oldest first. A `P0` or `P1` found during other work interrupts it. The owner settles a disagreement about a level.
+- An issue that is not a defect (`enhancement`, `tech-debt`, `testing`) carries no `P` label. A documentation error is a defect: it carries `bug` beside `documentation` and is ranked `P4`, or by its harm when it misleads an operator into a harmful action.
+- A suspected vulnerability that [SECURITY.md](../../SECURITY.md) asks to be reported privately is never described in a public issue. A defect that SECURITY.md sends to the regular tracker is filed as a `bug` and ranked by this scale.
 
 ## Git, GitHub, and worktree gotchas
 
