@@ -1,4 +1,4 @@
-"""Field-validator tests for the acl request schemas.
+"""Allow-list validator tests for the acl request schemas.
 
 test_schema_bounds.py pins the BatchCheckRequest length cap. This module pins
 the resource_type and permission allow-list validators on CheckRequest and
