@@ -53,7 +53,7 @@ import ipaddress
 import types
 import typing
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -142,14 +142,16 @@ class TextField:
     `key` names a model field by the model that declares it
     (`WebhookCreate.description`), and any other parameter by its route, where it
     comes from, and its name (`GET /devices query search`, `POST /drivers body name`),
-    with `[]` for a list, set, or tuple element, `{key}` and `{value}` for a dict's keys
-    and values. `kind` is `str` for a string, `any` for a value that may hold a string
-    at any depth (`Any`, `object`, a bare `dict` or `list`), and `other` for a type the
-    walk does not know (an `UploadFile`, an `EmailStr`). `refused` is True when a
-    refusal guards the leaf (on the leaf itself or on a container above it). `routes`
-    lists each route (`METHOD /path`) that reaches it. `max_length` is the most
-    characters a `str` leaf takes, as pydantic enforces it (see `request_text_fields`),
-    and None when nothing bounds it or the leaf is no `str`.
+    with `[]` for an element of a list, set, tuple, or other iterable, `{key}` and
+    `{value}` for a dict's keys and values. `kind` is `str` for a string, `any` for a
+    value that may hold a string at any depth (`Any`, `object`, a bare `dict` or
+    `list`), and `other` for a type the walk does not know (an `UploadFile`, an
+    `EmailStr`). `refused` is True when a refusal guards the leaf (on the leaf itself
+    or on a container above it) and no lazily validated iterable lies on its path (see
+    `request_text_fields`). `routes` lists each route (`METHOD /path`) that reaches it.
+    `max_length` is the most characters a `str` leaf takes, as pydantic enforces it
+    (see `request_text_fields`), and None when nothing bounds it, the leaf is no `str`,
+    or the leaf is reached through a lazily validated iterable.
     """
 
     key: str
@@ -240,12 +242,18 @@ def _walk(
     refused: bool,
     refusers: _Refusers,
     found: dict[str, _Leaf],
-    seen_models: set[type],
+    seen_models: set[tuple[type, bool]],
     bound: int | None = None,
+    lazy: bool = False,
 ) -> None:
     # `bound` is the length bound an `Annotated` above this annotation sets, carried
     # through unions and type aliases only: pydantic applies a bound on `str | None` to
     # the `str`, and a bound on a container to its own length, never to its elements.
+    # `lazy` is True below a lazily validated iterable (see `_validated_lazily`): no
+    # refusal and no bound found there guards a leaf, so every leaf below it is
+    # recorded unguarded and unbounded (#1817).
+    if lazy:
+        refused, bound = False, None
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
@@ -253,7 +261,7 @@ def _walk(
         # The bound of an outer `Annotated` is applied after the inner one's, so it wins.
         if bound is None:
             bound = _metadata_max_length(annotation.__metadata__)
-        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models, bound)
+        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models, bound, lazy)
         return
     if annotation is Any or annotation is object:
         _record(found, key, "any", refused, None)
@@ -264,10 +272,10 @@ def _walk(
         return
     if origin in (typing.Union, types.UnionType):
         for arg in args:
-            _walk(arg, key, refused, refusers, found, seen_models, bound)
+            _walk(arg, key, refused, refusers, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        _walk_model(annotation, refusers, found, seen_models)
+        _walk_model(annotation, refusers, found, seen_models, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _SCALARS_WITHOUT_TEXT):
         # An enum's members are a fixed set, a `str` enum's included.
@@ -277,31 +285,55 @@ def _walk(
         return
     if isinstance(origin, type) and issubclass(origin, Mapping):
         key_type, value_type = (args + (Any, Any))[:2]
-        _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models)
-        _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models)
+        _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models, None, lazy)
+        _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models, None, lazy)
+        return
+    if isinstance(origin, type) and _validated_lazily(origin):
+        # Only the first argument is the element type: a `Generator`'s send and return
+        # types are no request data.
+        element = args[0] if args else Any
+        _walk(element, f"{key}[]", False, refusers, found, seen_models, None, lazy=True)
         return
     if isinstance(origin, type) and issubclass(origin, Iterable):
-        # A list, set, tuple, or any other iterable: its elements are its leaves. In a
+        # A list, set, tuple, or any other iterable pydantic validates as it builds the
+        # value (`Sequence`, `deque`): its elements are its leaves. In a
         # list, tuple, set, or frozenset an Ellipsis only says the element type repeats
         # (`tuple[str, ...]`), so it is no leaf; in any other iterable it is walked like
         # any argument and reads as a leaf of another kind, which no refusal guards.
         plain = issubclass(origin, (list, tuple, set, frozenset))
         for arg in args or (Any,):
             if arg is not Ellipsis or not plain:
-                _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
+                _walk(arg, f"{key}[]", refused, refusers, found, seen_models, None, lazy)
         return
     if annotation in (dict, list, tuple, set, frozenset):
         _record(found, key, "any", refused, None)
         return
     alias_value = getattr(annotation, "__value__", None)
     if isinstance(annotation, typing.TypeAliasType) and alias_value is not None:
-        _walk(alias_value, key, refused, refusers, found, seen_models, bound)
+        _walk(alias_value, key, refused, refusers, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _PARSED_TYPES):
         return
     # A type this walk does not know may hold text: it is a leaf of its own kind, so
     # a test that classifies every leaf must name it.
     _record(found, key, "other", refused, None)
+
+
+def _validated_lazily(origin: type) -> bool:
+    """True for an iterable origin whose elements pydantic does not validate while it
+    builds the model (#1817): `Iterable` itself, an `Iterator` (a `Generator`
+    included), and an async iterable (`AsyncIterable`, `AsyncIterator`,
+    `AsyncGenerator`).
+
+    Pydantic hands a field typed `Iterable[...]` or `Generator[...]` a validating
+    iterator, which checks each element only when the route iterates it: a refusal or
+    a bound on the element type is raised inside the route, outside the ONE validation
+    handler, and answers 500 instead of 422, and `refuse_nul_deep` on the container
+    sees the iterator, not its elements, and passes a NUL. Pydantic refuses to build a
+    model or a route with an `Iterator` or an async iterable; with arbitrary types
+    allowed it checks only that the value is an instance, never its elements.
+    `Iterable` is matched exactly, since every container is a subclass of it."""
+    return origin is Iterable or issubclass(origin, (Iterator, AsyncIterable))
 
 
 def _record(
@@ -332,11 +364,16 @@ def _walk_model(
     model: type[BaseModel],
     refusers: _Refusers,
     found: dict[str, _Leaf],
-    seen_models: set[type],
+    seen_models: set[tuple[type, bool]],
+    lazy: bool = False,
 ) -> None:
-    if model in seen_models:
+    # A model is walked at most once per parameter outside a lazily validated iterable
+    # and at most once inside one, so its fields are recorded unguarded when a lazy path
+    # reaches them, whichever path the walk takes first, and a model that holds itself
+    # ends the walk.
+    if (model, lazy) in seen_models:
         return
-    seen_models.add(model)
+    seen_models.add((model, lazy))
     for name, field in model.model_fields.items():
         _walk(
             _field_annotation(field),
@@ -345,6 +382,8 @@ def _walk_model(
             refusers,
             found,
             seen_models,
+            None,
+            lazy,
         )
 
 
@@ -387,6 +426,15 @@ def request_text_fields(
     annotation, or `refuse_nul_deep` on an annotation of any type. A string refuser
     on a container, a refuser in any other validator class or in a serializer, and a
     validator written as a `field_validator` or a `model_validator` do not count.
+    A leaf reached through a lazily validated iterable (`Iterable`, an `Iterator` or a
+    `Generator`, `AsyncIterable`, `AsyncIterator`, `AsyncGenerator`) is unguarded and
+    has no `max_length`, whatever refusal or bound sits on its element type or on the
+    container (#1817): pydantic checks the elements of an `Iterable` or a `Generator`
+    only as the route iterates it, so a refusal answers 500 instead of 422, and
+    `refuse_nul_deep` on the container sees the iterator and passes a NUL; it builds no
+    model or route with the others unless arbitrary types are allowed, and then checks
+    only the instance. A list, tuple, set, frozenset, `deque`, `Sequence`, or
+    `collections.abc.Set` is validated as the model is built.
     A `str` leaf's `max_length` is the bound the `Annotated` metadata on it, or on a
     union holding it, sets (see `_metadata_max_length`); a bound on a container bounds
     the container, not its elements, and a length checked in a `field_validator`, a
