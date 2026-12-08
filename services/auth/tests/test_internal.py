@@ -92,6 +92,7 @@ async def test_internal_admins_requires_valid_token(internal_client):
         "/internal/admins", headers={"X-Internal-Token": "wrong-token"}
     )
     assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
 
 
 @pytest.mark.asyncio
@@ -108,6 +109,7 @@ async def test_internal_admins_rejects_correct_prefix_token(internal_client):
     assert prefix != INTERNAL_TOKEN
     resp = await internal_client.get("/internal/admins", headers={"X-Internal-Token": prefix})
     assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
 
 
 @pytest.mark.asyncio
@@ -254,3 +256,4 @@ async def test_internal_admins_503_when_token_not_configured(monkeypatch, make_c
     async with make_client() as ac:
         resp = await ac.get("/internal/admins", headers={"X-Internal-Token": "anything"})
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "Internal API token not configured"}
