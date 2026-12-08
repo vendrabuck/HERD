@@ -561,12 +561,16 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   cap is passed, or the awaiting request is cancelled) it sends SIGKILL to the child's
   whole process group, so a process the child started dies with the read, and it reaps
   the child, so no zombie or pipe is left. It learns that the child exited from a pidfd,
-  not from `Process.wait()`, which asyncio wakes only once every pipe is closed, so a
-  grandchild holding a pipe cannot hold the read to the deadline. A process that leaves
+  or, on an interpreter built without `os.pidfd_open` (uv's python-build-standalone
+  builds, issue #1807), from `os.waitid` with `WNOWAIT` on a thread of its own, not from
+  `Process.wait()`, which asyncio wakes only once every pipe is closed, so a grandchild
+  holding a pipe cannot hold the read to the deadline. A pidfd the kernel refuses, a
+  watcher thread that cannot start, or a wait that fails ends the read as the reader
+  failure 500, after the child is killed and reaped. A process that leaves
   the group by starting its own session is not covered; pdfplumber starts processes only
   in its `repair` mode, which the reader does not use. \
-  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`, `_read_bounded`, `_exited`, `_killpg`, `MAX_STDERR_BYTES`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `PDF_WALL_SECONDS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_a_child_that_writes_without_end_is_killed_at_the_cap`, `test_a_child_that_ignores_sigterm_is_killed_at_the_deadline`, `test_a_grandchild_that_outlives_the_child_is_killed_with_its_group`, `test_cancelling_the_read_kills_and_reaps_the_child`, `test_the_reader_runs_under_uvloop`, `test_hostile_pdf_ends_inside_the_limits`)
+  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`, `_read_bounded`, `_exited`, `_pidfd_open`, `_exited_on_thread`, `_watch_exit`, `_killpg`, `MAX_STDERR_BYTES`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `PDF_WALL_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_a_child_that_writes_without_end_is_killed_at_the_cap`, `test_a_child_that_ignores_sigterm_is_killed_at_the_deadline`, `test_a_grandchild_that_outlives_the_child_is_killed_with_its_group`, `test_cancelling_the_read_kills_and_reaps_the_child`, `test_the_reader_runs_under_uvloop`, `test_hostile_pdf_ends_inside_the_limits`, `test_without_pidfd_open_the_exit_is_watched_on_a_thread`, `test_the_pidfd_lookup_answers_what_the_interpreter_has`, `test_the_exit_watch_thread_sees_the_exit_and_leaves_the_child_unreaped`, `test_the_exit_watch_thread_takes_a_child_already_reaped_as_exited`, `test_an_exit_that_cannot_be_watched_is_a_start_failure_and_the_child_is_reaped`)
 - **AI-UPLOAD-21.** How the child ended is read only from its exit status, the signal that
   ended it, and its last stderr line, which must match `HERD-PDF-STATUS <word>` exactly,
   with the word from a fixed set and an exit code that agrees with it; a parse error adds

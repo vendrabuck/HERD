@@ -8,7 +8,7 @@ Complete guide for building HERD from scratch on a new machine.
 - Git
 - GNU make and Python 3.9 or newer as `python3` (step 2's `make init` needs both; it was checked on 3.9 to 3.14)
 - Node.js 22.22.2+ and npm 11.11.0+ (for local frontend dev/testing; `frontend/package.json` declares `engines.node: ">=22"`, but `engine-strict` in `frontend/.npmrc` binds every dependency's own engines floor too, and jsdom 31 declares `^22.22.2 || ^24.15.0 || >=26`, so a Node 22.x host below 22.22.2 is refused by `npm ci`/`npm install`, issue #885)
-- Python 3.12+ and uv (for local backend dev/testing)
+- uv (for local backend dev/testing); it runs the Python 3.12 that `.python-version` pins, and downloads one when the host has none
 - openssl (`make up` uses it to make the self-signed TLS certificate when there is none)
 
 ## 1. Clone the repository

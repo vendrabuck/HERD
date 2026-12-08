@@ -36,10 +36,12 @@ process.
 import asyncio
 import contextlib
 import enum
+import errno
 import os
 import re
 import signal
 import sys
+import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -156,17 +158,79 @@ async def _read_bounded(stream: asyncio.StreamReader, cap: int, on_over) -> tupl
         kept += len(chunk)
 
 
+def _watch_exit(pid: int, loop: asyncio.AbstractEventLoop, done: asyncio.Future) -> None:
+    """Thread body of ``_exited_on_thread``: block until `pid` has exited, without
+    reaping it, then settle `done` on the event loop.
+
+    ``os.waitid`` with WNOWAIT returns when the child exits and leaves it a zombie, so
+    its pid, and with it its group id, stays reserved until asyncio reaps it (the
+    execution service's driver sandbox watches its child the same way,
+    ``driver_sandbox._watch_exit``). A child already reaped (ChildProcessError) has
+    exited too. Any other OSError is handed to `done`, so the caller fails closed.
+    """
+    error: OSError | None = None
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    except ChildProcessError:
+        pass
+    except OSError as exc:
+        error = exc
+    # A closed loop has nobody left waiting on `done`.
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(_settle, done, error)
+
+
+def _settle(done: asyncio.Future, error: OSError | None) -> None:
+    if done.done():
+        # The awaiting task was cancelled (the deadline, a cancelled request).
+        return
+    if error is None:
+        done.set_result(None)
+    else:
+        done.set_exception(error)
+
+
+async def _exited_on_thread(pid: int) -> None:
+    """``_exited`` for an interpreter without ``os.pidfd_open``: the wait runs on a
+    thread of its own (``_watch_exit``). A thread that cannot start raises OSError
+    (EAGAIN), which the caller reads as a child that could not start."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+    watcher = threading.Thread(
+        target=_watch_exit, args=(pid, loop, done), name="capped-child-exit", daemon=True
+    )
+    try:
+        watcher.start()
+    except RuntimeError as exc:
+        raise OSError(errno.EAGAIN, "the thread that watches the child did not start") from exc
+    await done
+
+
+def _pidfd_open() -> Callable[[int], int] | None:
+    """``os.pidfd_open``, or None on an interpreter built without it. The one place
+    ``_exited`` looks it up, so a test can take it away from this module alone: asyncio's
+    own child watcher uses ``os.pidfd_open`` too, on an interpreter that has it."""
+    return getattr(os, "pidfd_open", None)
+
+
 async def _exited(pid: int) -> None:
     """Return once the process `pid` has exited, whether or not it is reaped yet.
 
     ``Process.wait()`` is not enough: asyncio wakes it only after the child has exited
     AND every pipe has closed, so a grandchild that holds a pipe open would keep it
     waiting until the deadline. A pidfd becomes readable when the process exits, pipes
-    or not (Linux 5.3 and later, Python 3.9 and later). A platform without it raises
-    OSError here, which the caller reads as a child that could not start: fail closed.
+    or not (Linux 5.3 and later). An interpreter built without ``os.pidfd_open`` (the
+    python-build-standalone builds uv installs: 3.12.12 and 3.14.0 were checked, issue
+    #1807) waits on a thread instead (``_exited_on_thread``). A pidfd that cannot be
+    opened, a thread that cannot start, or a wait that fails raises OSError here,
+    which the caller reads as a child that could not start: fail closed.
     """
+    pidfd_open = _pidfd_open()
+    if pidfd_open is None:
+        await _exited_on_thread(pid)
+        return
     try:
-        pidfd = os.pidfd_open(pid)
+        pidfd = pidfd_open(pid)
     except ProcessLookupError:
         return
     loop = asyncio.get_running_loop()
@@ -335,7 +399,8 @@ async def run_capped_child(
         except TimeoutError:
             return ChildResult(Outcome.DEADLINE)
         except OSError:
-            # pidfd_open is missing or refused; the cleanup kills and reaps the child.
+            # The exit could not be watched (a pidfd refused, a watcher thread not
+            # started, a failed wait); the cleanup kills and reaps the child.
             return ChildResult(Outcome.START_FAILED)
         if over_cap:
             return ChildResult(Outcome.MALFORMED)
