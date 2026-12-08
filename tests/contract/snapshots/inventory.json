@@ -694,6 +694,7 @@
         "driver_sha256": "anyOf",
         "exclusive": "boolean",
         "field_data": "object",
+        "field_data_withheld": "boolean",
         "id": "string",
         "modified_by": "anyOf",
         "modified_by_name": "anyOf",

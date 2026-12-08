@@ -737,21 +737,33 @@ deleted, and can be booked.
 
 - **INV-DEV-19.** A device whose stored `field_data` is nested deeper than 63 levels
   (`JSON_OBJECT_MAX_DEPTH`, the `field_data` object itself being level 1) is answered
-  with `field_data` as `{}` by every route that answers a device: `GET /devices`,
-  `GET /devices/{id}`, `POST /devices/batch` (for an admin and for a non-admin who can
-  see it), `GET /devices/{id}/internal`, `POST /devices/{id}/status`, `PUT
-  /devices/{id}`, and `POST /devices/internal`. Every other field of the answer, and
+  without the top-level keys whose values make it too deep, by every route that answers
+  a device: `GET /devices`, `GET /devices/{id}`, `POST /devices/batch` (for an admin and
+  for a non-admin who can see it), `GET /devices/{id}/internal`, `POST
+  /devices/{id}/status`, `PUT /devices/{id}`, and `POST /devices/internal` (a create,
+  and a repost with an existing row's `request_id`, INV-DYN-4). A key is kept exactly
+  when the object holding only that key nests at most 63 levels, so a shallow key and a
+  key at the bound are answered as stored, in the stored order, and only the keys that
+  nest past it are left out (all of them when every key does). Every answer carries
+  `field_data_withheld`: true when a key was left out, false for every other device, so
+  an answer missing keys is never mistaken for the stored value; a non-admin's answer
+  then masks the kept keys as INV-RED-1 says. Every other field of the answer, and
   every other device in a list or a batch, is answered as stored, and the stored value
-  is not changed by a read. Each answer that withholds it logs one WARNING with
-  `action` `device_field_data_withheld` and `device_id`, never the content. Since
-  INV-COL-7 no request stores such a value, so only a row stored before issue #1842
-  can be one; past 255 levels no response could serialize it, and every one of those
-  reads, and the update and the status write after their commit, answered 500. An
-  admin finds the row in the device list (the warning names its id) and removes it
-  with `DELETE /devices/{id}`, or an update that names `field_data` replaces the value
-  (INV-DEV-9). \
-  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`)
+  is not changed by a read. Each answer that leaves keys out logs one WARNING per such
+  device with `action` `device_field_data_withheld` and `device_id`, naming no key and
+  no content, in its message or its extras. Since INV-COL-7 no request stores such a
+  value, so only a row stored before issue #1842 can be one; past 255 levels no
+  response could serialize it, and every one of those reads, and the update and the
+  status write after their commit, answered 500. Execution drives no device answered
+  with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
+  `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
+  list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an
+  update that names `field_data` replaces the value (INV-DEV-9). A port's `field_data`
+  has no such rule: a port stored deeper than the bound would still answer 500 on the
+  port reads, and no route can store one (the port create, bulk create, and update are
+  the only port writes, and INV-COL-7 bounds each). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -2494,14 +2506,17 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   the interpreter's recursion limit is refused by its depth. The response models
   refuse to serialize a value past 255 levels: before issue #1842 the internal create
   stored such a `field_data`, answered 500, and left a row every read of which
-  answered 500 (INV-DEV-19 answers those rows now). The bound is the one
+  answered 500 (INV-DEV-19 answers those rows now, and a configuration version stored
+  that deep is refused with a fixed 409, CFG-VER-3). The bound is the one
   `herd_common.json_depth` holds for every service, and execution refuses a recipe's
   `field_data` past the same bound before sending it (DYN-RESULT-5). A unit check
   walks every route's request models (`request_object_fields`) and fails when a field
-  that takes a JSON object is not guarded by the bound, and another fails when a
-  response that carries such a value cannot serialize three times the bound. \
+  that takes a JSON object is not guarded by the bound (a field typed `Any`, `object`,
+  a bare or `Any`-item sequence, a TypedDict, or a dataclass counts as one, fail
+  closed; none exists in inventory today), and another fails when a response that
+  carries such a value cannot serialize three times the bound. \
   Enforced in: `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`, `JSON_TOO_DEEP_TYPE`, `JSON_TOO_DEEP_MESSAGE`, `request_object_fields`); `services/inventory/app/schemas/column_bounds.py` (`JsonObject`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`) \
-  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_an_object_at_the_bound_passes_and_one_level_more_is_refused`, `test_a_deep_branch_inside_a_long_list_is_found`, `test_a_value_far_past_the_recursion_limit_is_refused_by_its_depth`, `test_a_value_too_deep_and_not_finite_keeps_the_non_finite_refusal`, `test_every_response_serializes_an_object_at_the_bound_with_room_to_spare`, `test_the_internal_create_stores_an_object_at_the_bound_and_refuses_one_deeper`, `test_every_admin_field_data_route_refuses_one_level_past_the_bound`, `test_the_importers_reject_a_row_one_level_past_the_bound`, `test_a_config_version_one_level_past_the_bound_is_refused_and_stores_nothing`); `services/common/tests/test_json_depth.py` (`test_a_value_at_the_limit_is_not_deeper_and_one_level_more_is`, `test_the_walk_counts_depth_not_size`, `test_a_value_far_past_the_recursion_limit_is_measured_without_recursion`, `test_the_validator_passes_the_bound_and_refuses_one_level_more`, `test_the_refusal_names_the_bound_and_never_the_value`, `test_the_bound_is_a_quarter_of_what_a_dict_field_serializes`, `test_the_walk_names_every_object_field_and_whether_the_bound_guards_it`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`)
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_an_object_at_the_bound_passes_and_one_level_more_is_refused`, `test_a_deep_branch_inside_a_long_list_is_found`, `test_a_value_far_past_the_recursion_limit_is_refused_by_its_depth`, `test_a_value_too_deep_and_not_finite_keeps_the_non_finite_refusal`, `test_every_response_serializes_an_object_at_the_bound_with_room_to_spare`, `test_the_internal_create_stores_an_object_at_the_bound_and_refuses_one_deeper`, `test_every_admin_field_data_route_refuses_one_level_past_the_bound`, `test_the_importers_reject_a_row_one_level_past_the_bound`, `test_a_config_version_one_level_past_the_bound_is_refused_and_stores_nothing`); `services/common/tests/test_json_depth.py` (`test_a_value_at_the_limit_is_not_deeper_and_one_level_more_is`, `test_the_walk_counts_depth_not_size`, `test_a_value_far_past_the_recursion_limit_is_measured_without_recursion`, `test_the_validator_passes_the_bound_and_refuses_one_level_more`, `test_the_refusal_names_the_bound_and_never_the_value`, `test_the_bound_leaves_three_times_its_depth_under_what_a_dict_field_serializes`, `test_the_walk_puts_no_scalar_on_its_stack`, `test_the_walk_names_every_object_field_and_whether_the_bound_guards_it`, `test_a_field_that_admits_an_object_without_naming_a_dict_fails_closed`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read

@@ -1646,6 +1646,31 @@ it fails, and counted as done only when the driver's own answer says so.
   Before #1495 every attempt installed while `_deps` was missing. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`, `_prepare_driver_dependencies`); `services/execution/app/services/driver_sandbox.py` (`prepare_driver_dependencies`, `execute_driver_method`, `DRIVER_PIP_INSTALL_TIMEOUT_SECONDS`) \
   Pinned by: `services/execution/tests/test_wiring_driver_install_once.py` (`test_a_failed_install_is_tried_once_per_action_not_once_per_attempt`, `test_each_action_tries_the_install_once_again`, `test_an_install_that_succeeds_is_not_repeated_by_the_next_action`, `test_no_install_runs_when_none_is_due_or_enabled`, `test_every_attempt_is_run_without_the_sandbox_install`); `services/execution/tests/test_driver_sandbox.py` (`test_install_dependencies_false_never_runs_pip`, `test_the_install_timeout_is_sixty_seconds`)
+- **WIRE-DRIVER-9.** A switch inventory answered with `field_data_withheld` true
+  (INV-DEV-19: part of its stored `field_data` nests past the bound and was left out)
+  is not driven: a driver given that context would run with fields missing. Every
+  wiring apply judges its switch read through the one function
+  `wiring_switch_read_failure` (the L1 cross-connects, the L2 memberships, the L2 VLAN
+  definition op, and the L3 routes), which answers, in order, the switch not found
+  (an inventory 404, WIRE-ORDER-11), the field_data withheld
+  (`execution_service.device_field_data_withheld`, the check CFG-EXEC-17 uses), or
+  the template not found. A withheld switch records every row of the switch in its
+  own direction FAILED with `wiring_field_data_withheld_reason`, `recorded hop
+  unresolvable: field_data of <switch label> <id> withheld by inventory` (label
+  `switch`, `L2 switch`, or `L3 switch`), with no attempt counted, before any context
+  is built, any driver is loaded, or any run is written, the way a missing template is
+  recorded: the reason starts with `WIRING_UNRESOLVABLE_REASON`, so neither retry
+  channel drives the row (WIRE-RETRY-4) and a release row stays where it was believed
+  live, neither torn down nor driven; the admin re-drive takes such a release row up
+  once the switch's field_data has been replaced (WIRE-RETRY-21). A dependent L2 add
+  of a VLAN definition refused this way is parked under the same reason, not under a
+  retryable `create_vlan failed` text. The L3 drive gate's VRF capability check loads
+  no driver for such a switch and answers the same reason. Only the switch's own
+  record is judged: a hop endpoint read only for its connection type (a device the
+  reservation wires to a switch) is classified as before, since its `field_data`
+  reaches no driver. An answer with no `field_data_withheld` key reads as false. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`wiring_switch_read_failure`, `wiring_field_data_withheld_reason`, `_apply_wiring_pairs`, `_run_vlan_definition_op`, `_apply_l2_memberships`, `_apply_l3_adjacency`, `_l3_driver_supports_vrf`); `services/execution/app/services/execution_service.py` (`device_field_data_withheld`) \
+  Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_l1_pins_a_withheld_switchs_build_and_release_with_no_driver_load`, `test_l1_drives_the_same_switch_when_nothing_is_withheld`, `test_l2_pins_a_withheld_switchs_add_and_remove_with_no_driver_load`, `test_l2_vlan_definition_on_a_withheld_switch_parks_the_add_with_no_driver_load`, `test_l2_drives_the_same_switch_when_nothing_is_withheld`, `test_l3_pins_a_withheld_switchs_provision_and_deprovision_with_no_driver_load`, `test_l3_drives_the_same_switch_when_nothing_is_withheld`, `test_the_l3_vrf_gate_refuses_a_withheld_switch_with_no_driver_load`, `test_the_l3_vrf_gate_loads_the_same_switchs_driver_when_nothing_is_withheld`); `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`)
 
 **Out of scope.** Driver package loading, caching, and validation (`inventory.md`,
 `device-configuration.md`); the driver method contract (`DRIVERS.md`).
@@ -2059,7 +2084,10 @@ interface in section 8.15.
   `RELEASED`, and pinned by a switch-level failure recorded while the switch itself was
   read: a reason that starts with `WIRING_PACKAGE_UNLOADABLE_PREFIX` (a broken driver
   package, WIRE-DRIVER-7), or one equal to `wiring_template_missing_reason` for the
-  row's own layer and switch. On L2 the row must also name an allocation that exists
+  row's own layer and switch, or one equal to `wiring_field_data_withheld_reason` for
+  the row's own layer and switch (WIRE-DRIVER-9, issue #1842; a switch still withheld
+  when the re-drive reads it is pinned again, undriven, and reported `still_failed`).
+  On L2 the row must also name an allocation that exists
   and is not the nil placeholder (a number to remove). Every other row is neither driven
   nor reported: build rows, release rows with a retryable reason (the tick's work), and
   the other pinned reasons, a switch that was not found (since #1203 only an inventory
@@ -2068,8 +2096,8 @@ interface in section 8.15.
   these rows out (WIRE-RETRY-4, WIRE-RETRY-14), so a pinned load failure, which counts
   no attempt, cannot starve the tick's batches (#1190); a row the re-drive leaves FAILED
   waits for the next call. \
-  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`redrive_pinned_releases`, `is_redrivable_pinned_release`); `services/execution/app/services/nats_consumer.py` (`WIRING_PACKAGE_UNLOADABLE_PREFIX`, `wiring_template_missing_reason`) \
-  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`)
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`redrive_pinned_releases`, `is_redrivable_pinned_release`); `services/execution/app/services/nats_consumer.py` (`WIRING_PACKAGE_UNLOADABLE_PREFIX`, `wiring_template_missing_reason`, `wiring_field_data_withheld_reason`) \
+  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`)
 - **WIRE-RETRY-22.** The re-drive runs only on a reservation whose wiring is frozen (its
   terminal event was handled, WIRE-FREEZE-1, which is forward-only); otherwise it raises
   `WiringReservationNotFrozen` before any read of a switch, and the route answers 409.

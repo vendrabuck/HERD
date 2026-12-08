@@ -185,7 +185,10 @@ def field_data_problem(result: dict) -> str | None:
     type or the key path (`field_data["vm"]["disks"][0]`, each key as its JSON text,
     so a key's own NUL or surrogate is an escape), never the value; the path is cut as
     `_field_data_path` says. Iterative, so a value as deep as the JSON decoder allows
-    never meets the recursion limit here.
+    never meets the recursion limit here. It measures depth in this walk rather than
+    with `herd_common.json_depth.nested_deeper_than`, by decision: the problems of
+    every kind are judged in one pass in document order, and the depth problem names
+    the path of the first container past the bound (docs/specs/CONVENTIONS.md).
     """
     output = result.get("output")
     if not isinstance(output, dict):

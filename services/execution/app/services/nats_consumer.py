@@ -38,7 +38,7 @@ from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
-from app.services.execution_service import driver_result_failed
+from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.recipe_result import (
     RecipeResultRefused,
@@ -221,11 +221,12 @@ WIRING_STALE_BUILD_REASON = "build intent gone; pending release"
 # selects with no second list to edit.
 NON_RETRYABLE_REASON_PREFIXES = (WIRING_UNRESOLVABLE_REASON, WIRING_NOT_SIMPLE_CHAIN_REASON)
 
-# The two pinned reasons a switch-level failure records on a row while the switch itself
-# was read (issue #1199): its driver package is broken (`_wiring_load_failure`, issue
-# #1002), or its template is missing (`wiring_template_missing_reason`). Neither says the
-# switch or the hop is gone, so a release row pinned by one of them may still describe a
-# connection on the device; the admin re-drive
+# The three pinned reasons a switch-level failure records on a row while the switch
+# itself was read (issue #1199): its driver package is broken (`_wiring_load_failure`,
+# issue #1002), its template is missing (`wiring_template_missing_reason`), or inventory
+# answered it with part of its field_data withheld (`wiring_field_data_withheld_reason`,
+# issue #1842). None says the switch or the hop is gone, so a release row pinned by one
+# of them may still describe a connection on the device; the admin re-drive
 # (`wiring_retry_service.redrive_pinned_releases`) drives exactly those rows.
 WIRING_PACKAGE_UNLOADABLE_PREFIX = f"{WIRING_UNRESOLVABLE_REASON}: driver load failed: "
 
@@ -242,6 +243,39 @@ def wiring_template_missing_reason(layer: str, switch_id) -> str:
         f"{WIRING_UNRESOLVABLE_REASON}: template for {WIRING_SWITCH_LABELS[layer]} "
         f"{switch_id} not found"
     )
+
+
+def wiring_field_data_withheld_reason(layer: str, switch_id) -> str:
+    """The pinned reason a row records when its switch was read but inventory answered
+    it with part of its stored field_data withheld (INV-DEV-19, issue #1842), for
+    `layer` "l1", "l2", or "l3". The one builder of that text, so the re-drive's match
+    (issue #1199) cannot drift from what the applies write."""
+    return (
+        f"{WIRING_UNRESOLVABLE_REASON}: field_data of {WIRING_SWITCH_LABELS[layer]} "
+        f"{switch_id} withheld by inventory"
+    )
+
+
+def wiring_switch_read_failure(
+    layer: str, switch_id, switch_data: dict | None, template_data: dict | None
+) -> str | None:
+    """The pinned reason every row of a switch records when the switch cannot be
+    driven as read, or None when it can: the switch not found (inventory answered
+    404, WIRE-ORDER-11), the switch answered with part of its field_data withheld
+    (`execution_service.device_field_data_withheld`, issue #1842: a driver given that
+    context would run with fields missing, and only an admin replacing the field_data
+    changes it), or its template not found. Each reason starts with
+    WIRING_UNRESOLVABLE_REASON, so no retry channel drives the row (WIRE-RETRY-4), and
+    it is recorded with no attempt counted, before any context is built or driver
+    loaded. The one judge of a switch read for the L1, L2, and L3 applies and the L2
+    VLAN definition op (WIRE-DRIVER-9)."""
+    if switch_data is None:
+        return f"{WIRING_UNRESOLVABLE_REASON}: {WIRING_SWITCH_LABELS[layer]} {switch_id} not found"
+    if device_field_data_withheld(switch_data):
+        return wiring_field_data_withheld_reason(layer, switch_id)
+    if template_data is None:
+        return wiring_template_missing_reason(layer, switch_id)
+    return None
 
 
 def _wiring_load_failure(exc: BaseException, switch_id: str) -> tuple[str, int]:
@@ -2139,12 +2173,8 @@ async def _apply_wiring_pairs(
             await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
         driver_path = None
-        load_error: str | None = None
+        load_error = wiring_switch_read_failure("l1", switch_id, switch_data, template_data)
         load_attempts = 0
-        if switch_data is None:
-            load_error = f"{WIRING_UNRESOLVABLE_REASON}: switch {switch_id} not found"
-        elif template_data is None:
-            load_error = wiring_template_missing_reason("l1", switch_id)
 
         context: dict = {}
         password_keys: set = set()
@@ -2602,10 +2632,9 @@ async def _run_vlan_definition_op(
     template_data = (
         await ctx.get_template(switch_data.get("template_id", "")) if switch_data else None
     )
-    if switch_data is None:
-        return False, 0, f"{WIRING_UNRESOLVABLE_REASON}: L2 switch {switch_id} not found", False
-    if template_data is None:
-        return False, 0, wiring_template_missing_reason("l2", switch_id), False
+    read_failure = wiring_switch_read_failure("l2", switch_id, switch_data, template_data)
+    if read_failure is not None:
+        return False, 0, read_failure, False
 
     driver_id = uuid.UUID(switch_data["driver_id"])
     driver_sha256 = switch_data.get("driver_sha256", "unknown")
@@ -3463,12 +3492,8 @@ async def _apply_l2_memberships(
         template_data = (
             await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
-        load_error: str | None = None
+        load_error = wiring_switch_read_failure("l2", switch_id, switch_data, template_data)
         load_attempts = 0
-        if switch_data is None:
-            load_error = f"{WIRING_UNRESOLVABLE_REASON}: L2 switch {switch_id} not found"
-        elif template_data is None:
-            load_error = wiring_template_missing_reason("l2", switch_id)
 
         context: dict = {}
         password_keys: set = set()
@@ -4280,6 +4305,10 @@ async def _l3_driver_supports_vrf(
     the freshest metadata, since it keys on driver_id alone while
     ``load_driver`` re-extracts on a SHA256 change.
 
+    A switch inventory answered with ``field_data_withheld`` true returns
+    ``wiring_field_data_withheld_reason("l3", ...)`` before any driver load, the reason
+    the apply itself records for it (WIRE-DRIVER-9, issue #1842).
+
     Fail-closed on anything it cannot resolve (the switch is gone from
     inventory, it carries no driver, or the package will not load): a route is
     refused rather than driven through a driver whose VRF support is unproven,
@@ -4309,6 +4338,10 @@ async def _l3_driver_supports_vrf(
     )
 
     switch_data = await ctx.get_device(switch_id)
+    if switch_data and device_field_data_withheld(switch_data):
+        # No driver load for a switch inventory answered with part of its field_data
+        # withheld (issue #1842): the gate records the apply's own pinned reason.
+        return wiring_field_data_withheld_reason("l3", switch_id)
     if not switch_data or not switch_data.get("driver_id"):
         logger.warning(
             "L3 VRF capability check: switch %s has no resolvable driver; "
@@ -4835,12 +4868,8 @@ async def _apply_l3_adjacency(
         template_data = (
             await ctx.read_template(switch_data.get("template_id", "")) if switch_data else None
         )
-        load_error: str | None = None
+        load_error = wiring_switch_read_failure("l3", switch_id, switch_data, template_data)
         load_attempts = 0
-        if switch_data is None:
-            load_error = f"{WIRING_UNRESOLVABLE_REASON}: L3 switch {switch_id} not found"
-        elif template_data is None:
-            load_error = wiring_template_missing_reason("l3", switch_id)
 
         context: dict = {}
         password_keys: set = set()

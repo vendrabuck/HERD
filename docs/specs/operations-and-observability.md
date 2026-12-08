@@ -1584,8 +1584,9 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_warn_if_concurrency_exceeds_pool`) \
   Pinned by: `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_bounds_concurrency_to_k`, `test_run_tick_default_concurrency_is_sequential`, `test_concurrency_over_thread_pool_warns`, `test_concurrency_at_pool_size_does_not_warn`)
 - **OPS-POLL-7.** A poll reads the device and its template, then runs the driver's
-  `login`, `status`, and `logout` as the nil user: a read failure or a failed `login` is
-  `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
+  `login`, `status`, and `logout` as the nil user: a read failure (a device inventory
+  answered with `field_data_withheld` true included, which runs no driver,
+  CFG-EXEC-17) or a failed `login` is `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
   raising `logout` changes nothing. Success is judged by the driver result, not only the
   sandbox. A `status` run that ends `SUCCESS` is still a failed `status`, so `DEGRADED`
   with the failure counted (OPS-POLL-8), when its stored output decodes to a JSON object
@@ -1599,7 +1600,7 @@ INV-POLL-3); the event in section 6.
   one public predicate, `status_output_says_unreachable`, which the device check
   applies too (OPS-HEALTH-9, #1702). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`, `SYSTEM_POLL_USER_ID`); `services/execution/app/services/execution_service.py` (`status_output_says_unreachable`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_status_output_says_unreachable_table`); `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_reads_reachability_on_the_status_run_only`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_status_output_says_unreachable_table`); `services/execution/tests/test_health_scheduler.py` (`test_fire_poll_login_failure_marks_unreachable`, `test_fire_poll_status_success_marks_healthy`, `test_fire_poll_status_non_success_marks_degraded`, `test_fire_poll_logout_failure_does_not_mask_outcome`, `test_fire_poll_fetch_device_failure_marks_unreachable`, `test_fire_poll_driver_result_status_failure_marks_degraded`, `test_fire_poll_driver_result_login_failure_marks_unreachable`, `test_fire_poll_status_reachable_false_marks_degraded`, `test_fire_poll_status_falsy_reachable_fails_poll`, `test_fire_poll_status_without_falsy_reachable_stays_healthy`, `test_fire_poll_status_output_that_does_not_decode_stays_healthy`, `test_fire_poll_reads_reachability_on_the_status_run_only`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_device_field_data_withheld.py` (`test_the_health_poll_records_a_withheld_device_unreachable_and_drives_nothing`, `test_the_health_poll_drives_the_same_device_when_nothing_is_withheld`)
 - **OPS-POLL-8.** A failed poll adds one to `consecutive_failures` and a successful one
   resets it to zero; the row records the status, the last run id, and the poll time, and
   a missing row is created. \
@@ -1725,9 +1726,11 @@ check one device now, through the same login, status, and logout sequence a poll
   with a malformed body`, or the exception's class name), never the exception text, which
   goes to the log message only. A device with no driver answers 409
   `{"error": "device_has_no_driver", "message"}` before any run is written
-  (`device-configuration.md`, CFG-GATE-4). \
-  Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `fetch_template`, `_fetch_inventory_internal`, `_inventory_failure_text`, `_assert_action_permitted`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_configure_capability_gate.py` (`test_assert_action_permitted_raises_409_for_no_driver_regardless_of_action`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_uses_internal_inventory_routes`)
+  (`device-configuration.md`, CFG-GATE-4), and so does a device inventory answered
+  with `field_data_withheld` true, with 409 `{"error": "device_field_data_withheld",
+  "message"}` (CFG-EXEC-17). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `fetch_template`, `_fetch_inventory_internal`, `_inventory_failure_text`, `_assert_action_permitted`, `device_field_data_withheld`) \
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_configure_capability_gate.py` (`test_assert_action_permitted_raises_409_for_no_driver_regardless_of_action`); `services/execution/tests/test_device_field_data_withheld.py` (`test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_uses_internal_inventory_routes`)
 - **OPS-HEALTH-8.** The check runs `login` first; when the login run is not `SUCCESS` it
   answers 200 with `status` `FAILED`, the login run's id, and the login run's `error`,
   and runs neither `status` nor `logout`. \
@@ -2262,15 +2265,21 @@ are stored on the server, so they follow the user between browsers.
   Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_the_response_serializes_an_object_at_the_bound`, `test_an_object_one_level_past_the_bound_is_a_422_and_writes_nothing`, `test_an_object_at_the_bound_is_stored_and_answered_back`)
 - **OPS-PREF-10.** Every preferences route (`GET`, `PUT`, `PATCH`, `DELETE`, and the
   internal read) answers a stored `saved_filters`, `page_sizes`, or `extras` nested
-  deeper than 63 levels as `{}`, the other two objects as stored, and logs one
-  WARNING per object withheld with `action` `preferences_object_withheld`, `user_id`,
-  and `preference` (the object's name), never the content. Only a row stored before
-  issue #1842 can hold one, and past 255 levels every answer for it was a 500. The
-  object reads as empty, as a new user's does; a PUT or a DELETE replaces the stored
-  object, and a PATCH merges into it and keeps it (OPS-PREF-3). Another user's row is
-  not affected. \
-  Enforced in: `services/user-profile/app/routers/preferences.py` (`_answer`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
-  Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_route_answers_a_row_stored_past_the_bound_with_that_object_empty`, `test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound`)
+  deeper than 63 levels without the top-level keys whose values make it too deep: a
+  key is kept exactly when the object holding only that key nests at most 63 levels,
+  so every other key, and the other two objects, are answered as stored. So a
+  notifications opt-out stored in `extras.notifications` beside a deep key is still
+  answered to notifications by the internal read (OPS-PREF-7). Each object that leaves
+  keys out logs one WARNING per answer with `action` `preferences_object_withheld`,
+  `user_id`, and `preference` (the object's name), naming no key and no content, in
+  its message or its extras. The answer carries no marker: `PreferencesResponse` has
+  no field for one, and the objects are free-form. Only a row stored before issue
+  #1842 can hold such an object, and past 255 levels every answer for it was a 500.
+  The stored row is not changed by a read; a PUT or a DELETE replaces the stored
+  object, and a PATCH merges into it and keeps the deep keys (OPS-PREF-3). Another
+  user's row is not affected. \
+  Enforced in: `services/user-profile/app/routers/preferences.py` (`_answer`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`) \
+  Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_route_answers_a_row_stored_past_the_bound_without_its_deep_keys`, `test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound`, `test_only_the_keys_that_nest_past_the_bound_are_left_out_of_each_object`, `test_a_stored_notifications_opt_out_beside_a_deep_key_is_still_read`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce and load merge
 (the page owners' documents); notification channel preferences (`integration.md`).
@@ -3144,6 +3153,7 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 503 | `Could not verify device visibility; nothing was returned. Retry the request.` | a non-admin health read whose visibility lookup cannot be answered | OPS-HEALTH-1 |
 | 503 | `Failed to fetch device: <reason>`, `Failed to fetch template: <reason>` (HERD-authored reason: an upstream status, `unreachable (<ClassName>)`, a malformed body, or a class name) | a device check when inventory cannot answer, or answers a body that is not a JSON object | OPS-HEALTH-7 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | a device check on a device with no driver | OPS-HEALTH-7 |
+| 409 | `{"error": "device_field_data_withheld", "message"}` | a device check on a device inventory answered with `field_data_withheld` true | OPS-HEALTH-7 |
 | 422 | validation list | a secret body outside the schema, an empty `data`, a lone surrogate in a `data` key or value | OPS-SECRET-1, OPS-SECRET-11 |
 | 422 | validation list, `Value error, name must not contain a control character` | a secret create whose name holds a `Cc` character, U+2028, or U+2029 | OPS-SECRET-1, OPS-SECRET-22 |
 | 422 | validation list, `Value error, name starts with a prefix reserved for service-managed secrets` | an admin create whose name starts with a managing service's prefix | OPS-SECRET-20 |

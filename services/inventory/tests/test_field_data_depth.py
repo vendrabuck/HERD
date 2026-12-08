@@ -11,9 +11,14 @@ Functional: through the real routes, one level past the bound is a 422 naming th
 field and writes nothing, on every `field_data` route, the internal create, the
 importers, and the device configuration create; the internal create stores a value
 at the bound and answers it back. A row stored past the bound before the bound
-existed (seeded through the session) is answered on every device read and write with
-its `field_data` withheld as `{}` and one warning naming the device, never a 500
-(INV-DEV-19).
+existed (seeded through the session) is answered on every device read and write,
+the internal create's repost included, without the top-level keys that nest past
+the bound, every other key as stored, with `field_data_withheld` true and one
+warning naming the device that carries no content in its message or its extras,
+never a 500; every other device answers `field_data_withheld` false (INV-DEV-19). A
+configuration version stored past the bound is refused with one fixed 409 by the
+detail read, the internal latest read, and the restore, which writes nothing; the
+version list is unaffected (CFG-VER-3).
 
 The Postgres side (the real `json` column stores a value at the bound and the routes
 read it back; a row seeded past it reads by INV-DEV-19) is in
@@ -490,28 +495,42 @@ async def test_a_config_version_one_level_past_the_bound_is_refused_and_stores_n
 
 # Functional: a row stored past the bound before the bound existed ------------------
 
+# The stored field_data of a seeded deep row: a shallow key, a key at the bound (the
+# object holding only it nests exactly JSON_OBJECT_MAX_DEPTH levels), and the deep key
+# that makes the object too deep. The answer keeps the first two and leaves out the
+# third (INV-DEV-19's per-key rule).
+# Its innermost string is not the marker: it is answered.
+_AT_BOUND_KEY = {
+    "edge": json.loads(json.dumps(_nested(JSON_OBJECT_MAX_DEPTH - 1)).replace(_MARKER, "kept"))
+}
 
-async def _seed_deep_device(client, levels: int) -> tuple[str, str]:
+
+def _stored_deep(levels: int) -> dict:
+    return {"image": "i", **_AT_BOUND_KEY, "deep": _nested(levels - 1)}
+
+
+_ANSWERED = {"image": "i", **_AT_BOUND_KEY}
+
+
+async def _seed_deep_device(client, levels: int) -> tuple[str, str, dict]:
     """An instance device created with a shallow `field_data`, then given one `levels`
     deep through the session, as a row stored before the bound existed is. Returns
-    the device id and another instance device's id."""
+    the device id, another instance device's id, and the deep device's create body
+    (its `request_id` included)."""
     template_id = await _template(client, "dynamic")
     # A request id, as the instance device a recipe's create made carries one.
-    created = await client.post(
-        "/devices/internal",
-        headers=_TOKEN,
-        json={
-            "template_id": template_id,
-            "reservation_id": str(uuid.uuid4()),
-            "request_id": str(uuid.uuid4()),
-            "field_data": {"image": "i"},
-        },
-    )
+    body = {
+        "template_id": template_id,
+        "reservation_id": str(uuid.uuid4()),
+        "request_id": str(uuid.uuid4()),
+        "field_data": {"image": "i"},
+    }
+    created = await client.post("/devices/internal", headers=_TOKEN, json=body)
     assert created.status_code == 201, created.text
     device_id = created.json()["id"]
     async with TestSessionLocal() as session:
         row = await session.get(Device, uuid.UUID(device_id))
-        row.field_data = _object(levels, image="i")
+        row.field_data = _stored_deep(levels)
         await session.commit()
     other = await client.post(
         "/devices/internal",
@@ -523,7 +542,7 @@ async def _seed_deep_device(client, levels: int) -> tuple[str, str]:
         },
     )
     assert other.status_code == 201, other.text
-    return device_id, other.json()["id"]
+    return device_id, other.json()["id"], body
 
 
 def _withheld_records(caplog) -> list[logging.LogRecord]:
@@ -531,14 +550,22 @@ def _withheld_records(caplog) -> list[logging.LogRecord]:
 
 
 def _assert_one_warning(caplog, device_id: str) -> None:
+    """Exactly one withheld warning, naming the device by id; no record of the answer,
+    its message or any `extra` the formatter writes, carries the stored content."""
     records = _withheld_records(caplog)
     assert [(r.levelno, r.device_id) for r in records] == [(logging.WARNING, device_id)]
-    assert _MARKER not in records[0].getMessage()
+    for record in caplog.records:
+        assert _MARKER not in record.getMessage()
+        assert _MARKER not in repr(vars(record))
     caplog.clear()
 
 
 def _by_id(items: list[dict]) -> dict[str, dict]:
     return {item["id"]: item for item in items}
+
+
+def _answer(item: dict) -> tuple[Any, bool]:
+    return item["field_data"], item["field_data_withheld"]
 
 
 @pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300], ids=["one-past", "300"])
@@ -547,15 +574,17 @@ async def test_every_device_read_answers_a_row_stored_past_the_bound_with_field_
 ):
     """300 levels is past what any response can serialize (each read answered 500
     before the rule); one past the bound is serializable and is withheld the same
-    way, so no answer ever carries a value deeper than the bound."""
-    device_id, other_id = await _seed_deep_device(client, levels)
-    caplog.set_level(logging.WARNING)
+    way, so no answer ever carries a value deeper than the bound. Only the deep key is
+    left out: the shallow key and the key at the bound are answered, with
+    `field_data_withheld` true; every other device answers false."""
+    device_id, other_id, _ = await _seed_deep_device(client, levels)
+    caplog.set_level(logging.INFO)
 
     listed = await client.get("/devices")
     assert listed.status_code == 200, listed.text
     items = _by_id(listed.json()["items"])
-    assert items[device_id]["field_data"] == {}
-    assert items[other_id]["field_data"] == {"image": "other"}
+    assert _answer(items[device_id]) == (_ANSWERED, True)
+    assert _answer(items[other_id]) == ({"image": "other"}, False)
     assert _MARKER not in listed.text
     _assert_one_warning(caplog, device_id)
 
@@ -564,15 +593,18 @@ async def test_every_device_read_answers_a_row_stored_past_the_bound_with_field_
         (f"/devices/{device_id}/internal", _TOKEN),
     ):
         resp = await client.get(path, headers=headers)
-        assert (resp.status_code, resp.json()["field_data"]) == (200, {}), path
+        assert (resp.status_code, _answer(resp.json())) == (200, (_ANSWERED, True)), path
         _assert_one_warning(caplog, device_id)
+    other = await client.get(f"/devices/{other_id}/internal", headers=_TOKEN)
+    assert _answer(other.json()) == ({"image": "other"}, False)
+    assert _withheld_records(caplog) == []
 
     batch = await client.post("/devices/batch", json={"device_ids": [device_id, other_id]})
     assert batch.status_code == 200, batch.text
     items = _by_id(batch.json()["items"])
-    assert (items[device_id]["field_data"], items[other_id]["field_data"]) == (
-        {},
-        {"image": "other"},
+    assert (_answer(items[device_id]), _answer(items[other_id])) == (
+        (_ANSWERED, True),
+        ({"image": "other"}, False),
     )
     _assert_one_warning(caplog, device_id)
 
@@ -582,69 +614,221 @@ async def test_every_device_read_answers_a_row_stored_past_the_bound_with_field_
     visible = AsyncMock(return_value={uuid.UUID(device_id), uuid.UUID(other_id)})
     with patch("app.routers.devices._resolve_visible_device_ids", new=visible):
         batch = await client.post("/devices/batch", json={"device_ids": [device_id]})
-    assert (batch.status_code, batch.json()["items"][0]["field_data"]) == (200, {})
+    assert (batch.status_code, _answer(batch.json()["items"][0])) == (200, (_ANSWERED, True))
     _assert_one_warning(caplog, device_id)
     _caller.clear()
     _caller.update(_ADMIN)
 
     # The stored value is untouched by the reads.
-    assert await _stored_field_data(Device, device_id) == _object(levels, image="i")
+    assert await _stored_field_data(Device, device_id) == _stored_deep(levels)
 
 
 async def test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500(
     client, caplog
 ):
-    device_id, _ = await _seed_deep_device(client, 300)
-    caplog.set_level(logging.WARNING)
+    device_id, _, _ = await _seed_deep_device(client, 300)
+    caplog.set_level(logging.INFO)
 
     status = await client.post(
         f"/devices/{device_id}/status", headers=_TOKEN, json={"status": "AVAILABLE"}
     )
-    assert (status.status_code, status.json()["status"], status.json()["field_data"]) == (
+    assert (status.status_code, status.json()["status"], _answer(status.json())) == (
         200,
         "AVAILABLE",
-        {},
+        (_ANSWERED, True),
     )
     _assert_one_warning(caplog, device_id)
 
     renamed = await client.put(f"/devices/{device_id}", json={"name": "renamed"})
-    assert (renamed.status_code, renamed.json()["name"], renamed.json()["field_data"]) == (
+    assert (renamed.status_code, renamed.json()["name"], _answer(renamed.json())) == (
         200,
         "renamed",
-        {},
+        (_ANSWERED, True),
     )
     _assert_one_warning(caplog, device_id)
-    assert await _stored_field_data(Device, device_id) == _object(300, image="i")
+    assert await _stored_field_data(Device, device_id) == _stored_deep(300)
 
     # An update that names field_data replaces the stored object (INV-DEV-9): the
     # row is answered in full again, with no warning.
     healed = await client.put(f"/devices/{device_id}", json={"field_data": {"image": "new"}})
-    assert (healed.status_code, healed.json()["field_data"]) == (200, {"image": "new"})
+    assert (healed.status_code, _answer(healed.json())) == (200, ({"image": "new"}, False))
     assert _withheld_records(caplog) == []
     assert await _stored_field_data(Device, device_id) == {"image": "new"}
 
 
+async def test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld(
+    client, caplog
+):
+    """A repost with the row's `request_id` takes the fast path to the existing row
+    (INV-DYN-4): 201 with the same id, the stored value unchanged, the answer by the
+    read rule, never the 500 it used to be past 255 levels."""
+    device_id, _, body = await _seed_deep_device(client, 300)
+    caplog.set_level(logging.INFO)
+    again = await client.post("/devices/internal", headers=_TOKEN, json=body)
+    assert (again.status_code, again.json()["id"], _answer(again.json())) == (
+        201,
+        device_id,
+        (_ANSWERED, True),
+    )
+    _assert_one_warning(caplog, device_id)
+    assert await _stored_field_data(Device, device_id) == _stored_deep(300)
+    assert await _count(Device) == 2
+
+
 async def test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning(client, caplog):
-    device_id, _ = await _seed_deep_device(client, JSON_OBJECT_MAX_DEPTH)
+    device_id, _, _ = await _seed_deep_device(client, JSON_OBJECT_MAX_DEPTH)
     caplog.set_level(logging.WARNING)
     resp = await client.get(f"/devices/{device_id}")
-    assert (resp.status_code, resp.json()["field_data"]) == (
+    assert (resp.status_code, _answer(resp.json())) == (
         200,
-        _object(JSON_OBJECT_MAX_DEPTH, image="i"),
+        (_stored_deep(JSON_OBJECT_MAX_DEPTH), False),
     )
     assert _withheld_records(caplog) == []
+
+
+async def test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row(client):
+    """The flag is in every route's answer, and false for a row within the bound: the
+    create, the update, the single, internal, and list reads, the batch, the status
+    write, and the internal create."""
+    template_id = await _template(client)
+    created = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    assert (created.status_code, created.json()["field_data_withheld"]) == (201, False)
+    device_id = created.json()["id"]
+    answers = [
+        await client.put(f"/devices/{device_id}", json={"name": "d2"}),
+        await client.get(f"/devices/{device_id}"),
+        await client.get(f"/devices/{device_id}/internal", headers=_TOKEN),
+        await client.post(
+            f"/devices/{device_id}/status", headers=_TOKEN, json={"status": "AVAILABLE"}
+        ),
+    ]
+    for resp in answers:
+        assert (resp.status_code, resp.json()["field_data_withheld"]) == (200, False), resp.url
+    listed = await client.get("/devices")
+    batch = await client.post("/devices/batch", json={"device_ids": [device_id]})
+    for resp in (listed, batch):
+        assert [i["field_data_withheld"] for i in resp.json()["items"]] == [False]
+    dynamic = await _template(client, "dynamic")
+    instance = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={"template_id": dynamic, "reservation_id": str(uuid.uuid4())},
+    )
+    assert (instance.status_code, instance.json()["field_data_withheld"]) == (201, False)
 
 
 async def test_the_list_and_the_delete_reach_a_row_stored_past_the_bound(client):
     """The way an admin finds and removes such a row (INV-DEV-19): the list shows it by
     id with its field_data withheld, and the delete removes it."""
-    device_id, _ = await _seed_deep_device(client, 300)
+    device_id, _, _ = await _seed_deep_device(client, 300)
     listed = await client.get("/devices", params={"limit": 500})
     assert listed.status_code == 200, listed.text
-    assert _by_id(listed.json()["items"])[device_id]["field_data"] == {}
+    assert _answer(_by_id(listed.json()["items"])[device_id]) == (_ANSWERED, True)
     # The reservations check of the delete guard (INV-DEL-1) answers "not in use".
     with patch("app.routers.devices.assert_device_deletable", new=AsyncMock(return_value=[])):
         deleted = await client.delete(f"/devices/{device_id}")
     assert deleted.status_code == 204, deleted.text
     assert (await client.get(f"/devices/{device_id}")).status_code == 404
     assert await _count(Device) == 1
+
+
+# Functional: a configuration version stored past the bound (CFG-VER-3) -------------
+
+
+async def _seed_config_version(device_id: str, config: dict) -> str:
+    async with TestSessionLocal() as session:
+        version = DeviceConfigVersion(
+            device_id=uuid.UUID(device_id),
+            version_number=1,
+            connection_type="Management",
+            config=config,
+            created_by=uuid.UUID(_ADMIN["sub"]),
+            author_name="admin",
+        )
+        session.add(version)
+        await session.commit()
+        return str(version.id)
+
+
+_CONFIG_REFUSAL = {
+    "detail": "Stored configuration is nested deeper than 63 levels and cannot be read or "
+    "restored; create a new version to replace it"
+}
+
+
+@pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300], ids=["one-past", "300"])
+async def test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_409(
+    client, caplog, levels
+):
+    """A config is one object a driver is given whole, so it is never answered with keys
+    left out: the detail read, the internal latest read, and the restore answer the
+    same fixed 409, the restore before any write; the list and the device read are
+    unaffected. 300 levels used to commit a restored row and then answer 500."""
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    device_id = device.json()["id"]
+    stored = {"description": "d", "deep": _nested(levels - 1)}
+    version_id = await _seed_config_version(device_id, stored)
+    base = f"/devices/{device_id}/config-versions"
+    caplog.set_level(logging.INFO)
+
+    for method, path, headers, body in (
+        ("GET", f"{base}/{version_id}", {}, None),
+        ("GET", f"{base}/latest/internal", {"X-Internal-Token": "test-token"}, None),
+        ("POST", f"{base}/{version_id}/restore", {}, {}),
+    ):
+        resp = await client.request(method, path, headers=headers, json=body)
+        assert (resp.status_code, resp.json()) == (409, _CONFIG_REFUSAL), path
+        records = [
+            r for r in caplog.records if getattr(r, "action", None) == "config_version_too_deep"
+        ]
+        assert [(r.levelno, r.version_id, r.device_id) for r in records] == [
+            (logging.WARNING, version_id, device_id)
+        ]
+        for record in caplog.records:
+            assert _MARKER not in repr(vars(record))
+        caplog.clear()
+    assert await _count(DeviceConfigVersion) == 1
+    async with TestSessionLocal() as session:
+        assert (await session.get(DeviceConfigVersion, uuid.UUID(version_id))).config == stored
+
+    listed = await client.get(base)
+    assert (listed.status_code, [i["id"] for i in listed.json()["items"]]) == (200, [version_id])
+    assert (await client.get(f"/devices/{device_id}")).status_code == 200
+
+
+async def test_a_config_version_stored_at_the_bound_is_read_and_restored(client):
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    device_id = device.json()["id"]
+    stored = {"description": "d", "deep": _nested(JSON_OBJECT_MAX_DEPTH - 1)}
+    version_id = await _seed_config_version(device_id, stored)
+    base = f"/devices/{device_id}/config-versions"
+    read = await client.get(f"{base}/{version_id}")
+    assert (read.status_code, read.json()["config"]) == (200, stored)
+    latest = await client.get(f"{base}/latest/internal", headers={"X-Internal-Token": "test-token"})
+    assert (latest.status_code, latest.json()["config"]) == (200, stored)
+    # Past the depth rule, the restore re-validates the config against today's schema
+    # (CFG-VER-3), whose own refusal (the Management schema defines no `deep`) answers
+    # here: the route got past the depth check.
+    with patch(
+        "app.routers.device_configs.find_blocking_reservations_for_device",
+        new=AsyncMock(return_value=[]),
+    ):
+        restored = await client.post(f"{base}/{version_id}/restore", json={})
+    assert (restored.status_code, restored.json()) == (
+        422,
+        {
+            "detail": "device 'd': config failed schema validation at the top level: does "
+            "not allow the field 'deep'"
+        },
+    )

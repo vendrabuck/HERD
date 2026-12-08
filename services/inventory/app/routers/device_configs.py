@@ -10,6 +10,7 @@ from herd_common.device_config import (
     validate_device_config_with_schema,
 )
 from herd_common.internal_auth import internal_token_matches
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -116,6 +117,36 @@ async def _load_version(
     return version
 
 
+# A stored config nested deeper than the request bound (INV-COL-7) is refused by every
+# route that answers or copies the config body (CFG-VER-3, issue #1842). A config is
+# one object a driver is given whole, so an answer leaving keys out would be a
+# misread; past 255 levels no answer could serialize it at all.
+STORED_CONFIG_TOO_DEEP_DETAIL = (
+    f"Stored configuration is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels and "
+    "cannot be read or restored; create a new version to replace it"
+)
+
+
+def _refuse_too_deep_config(version: DeviceConfigVersion) -> None:
+    """Raise 409 `STORED_CONFIG_TOO_DEEP_DETAIL` for a version whose stored config
+    nests deeper than JSON_OBJECT_MAX_DEPTH levels, with one warning naming the
+    version and the device by id, never the content. Only a version stored before
+    the bound can be one."""
+    if nested_deeper_than(version.config, JSON_OBJECT_MAX_DEPTH):
+        logger.warning(
+            "Config version %s of device %s stores a config nested deeper than %d levels; refused",
+            version.id,
+            version.device_id,
+            JSON_OBJECT_MAX_DEPTH,
+            extra={
+                "action": "config_version_too_deep",
+                "version_id": str(version.id),
+                "device_id": str(version.device_id),
+            },
+        )
+        raise HTTPException(status_code=409, detail=STORED_CONFIG_TOO_DEEP_DETAIL)
+
+
 @router.get(
     "/devices/{device_id}/config-versions",
     response_model=PaginatedDeviceConfigVersions,
@@ -216,6 +247,7 @@ async def get_latest_config_version_internal(
     ).scalar_one_or_none()
     if version is None:
         raise HTTPException(status_code=404, detail="No config versions for device")
+    _refuse_too_deep_config(version)
     return DeviceConfigVersionDetail.model_validate(version)
 
 
@@ -233,6 +265,7 @@ async def get_config_version(
     await _load_device(db, device_id)
     await check_device_read_visibility(db, device_id, payload, authorization)
     version = await _load_version(db, device_id, version_id)
+    _refuse_too_deep_config(version)
     return DeviceConfigVersionDetail.model_validate(version)
 
 
@@ -394,6 +427,9 @@ async def restore_config_version(
             )
 
     source = await _load_version(db, device_id, version_id)
+    # Before the reservations check and any write: a restore copies the stored config
+    # into a new version, which the request bound would refuse (INV-COL-7).
+    _refuse_too_deep_config(source)
 
     # Issue #337: block a restore that would pull config out from under an
     # active reservation someone else holds, mirroring topology restore's

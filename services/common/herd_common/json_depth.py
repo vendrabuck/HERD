@@ -1,5 +1,6 @@
 """The ONE depth bound for a caller's JSON object a service stores and answers back
-(issue #1842), and the ONE walk that measures it.
+(issue #1842), the ONE walk that measures it, and the ONE read rule for a stored
+object deeper than the bound.
 
 A service that stores a caller's JSON object answers it back through a pydantic
 response model, and pydantic-core refuses to serialize a value nested past 255
@@ -7,9 +8,10 @@ levels: the route answers 500, and when the value was stored first, every later 
 of that row answers 500 too. So a request field that takes such an object refuses one
 nested deeper than `JSON_OBJECT_MAX_DEPTH` levels, the object itself being level 1,
 with one 422 item located at the field, of type `json_too_deep` and the fixed message
-`JSON_TOO_DEEP_MESSAGE` (it names the bound and never the value). The bound is a
-quarter of the serializer's limit, so the object still fits inside the response
-models that carry it a few levels down.
+`JSON_TOO_DEEP_MESSAGE` (it names the bound and never the value). The bound is about
+a quarter of the serializer's limit, so the object still fits inside the response
+models that carry it a few levels down; `services/common/tests/test_json_depth.py`
+fails when a pydantic upgrade leaves less than three times the bound.
 
 Who uses it:
 
@@ -20,16 +22,24 @@ Who uses it:
   DYN-RESULT-5), which equals this bound so the consumer refuses exactly what
   inventory would, and the validation report's bound one level deeper
   (`REPORT_MAX_DEPTH`, CFG-VAL-9), so a create output holding an accepted
-  `field_data` fits the report.
+  `field_data` fits the report. The report's own checks measure depth with
+  `nested_deeper_than`; `field_data_problem` keeps a walk of its own, by decision,
+  since it names the first problem of three kinds (depth, a surrogate, a number that
+  is not finite) in document order by key path, which a yes-or-no walk cannot.
 
-A row stored before the bound existed may be deeper; the services that answer such
-rows read them with `nested_deeper_than` and withhold the value (INV-DEV-19,
-OPS-PREF-10). Cabling's canvas keeps its own bound of 64 levels (`MAX_CANVAS_DEPTH`),
-judged in the same walk as the canvas's other shape rules.
+A row stored before the bound existed may be deeper. Inventory's device answers and
+user-profile's preferences answers read a stored object through `answerable_object`,
+which leaves out only the top-level keys whose values make it too deep (INV-DEV-19,
+OPS-PREF-10). Inventory's configuration version reads and restore refuse a stored
+`config` deeper than the bound with a fixed 409 instead (CFG-VER-3), and its port
+answers apply no read rule (no route can store such a port `field_data`). Cabling's
+canvas keeps its own bound of 64 levels (`MAX_CANVAS_DEPTH`), judged in the same walk
+as the canvas's other shape rules.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import types
 import typing
 from collections.abc import Mapping
@@ -51,20 +61,44 @@ def nested_deeper_than(value: object, limit: int) -> bool:
     """Whether `value`'s objects and arrays nest deeper than `limit` levels, `value`
     itself being level 1 when it is one (a string or a number is level 0). Iterative, so
     a value nested past the interpreter's recursion limit is measured without meeting
-    it, and it stops at the first container past the limit."""
-    pending: list[tuple[object, int]] = [(value, 1)]
+    it; only objects and arrays are put on its stack, and it stops at the first one
+    past the limit."""
+    if not isinstance(value, dict | list):
+        return False
+    pending: list[tuple[dict | list, int]] = [(value, 1)]
     while pending:
         item, level = pending.pop()
-        if isinstance(item, dict):
-            children = item.values()
-        elif isinstance(item, list):
-            children = item
-        else:
-            continue
         if level > limit:
             return True
-        pending.extend((child, level + 1) for child in children)
+        children = item.values() if isinstance(item, dict) else item
+        pending.extend((child, level + 1) for child in children if isinstance(child, dict | list))
     return False
+
+
+def answerable_object(value: Any) -> tuple[Any, int]:
+    """What a route answers for a stored JSON object, and how many of its top-level
+    keys it leaves out (the read rule of INV-DEV-19 and OPS-PREF-10).
+
+    An object nested at most `JSON_OBJECT_MAX_DEPTH` levels deep is returned as it is
+    (the same object, not a copy) with 0. A deeper one is returned as a new object
+    holding every top-level key whose value is kept, in the stored order: a key's value
+    is kept exactly when the object holding only that key nests at most the bound, so
+    only the keys whose values make the object too deep are left out, and the count of
+    those is returned. A value that is not an object (no route stores one, but a
+    stored `json` value can be anything) is returned as it is when within the bound,
+    and as `{}` with a count of 1 when deeper. `value` itself is never changed. The
+    count, not the key names, is returned so no caller can log a stored key by
+    accident."""
+    if not nested_deeper_than(value, JSON_OBJECT_MAX_DEPTH):
+        return value, 0
+    if not isinstance(value, dict):
+        return {}, 1
+    kept = {
+        key: item
+        for key, item in value.items()
+        if not nested_deeper_than({key: item}, JSON_OBJECT_MAX_DEPTH)
+    }
+    return kept, len(value) - len(kept)
 
 
 def refuse_too_deep(value: Any) -> Any:
@@ -90,7 +124,11 @@ def _admits_object(annotation: Any, bounded: bool) -> bool | None:
     tuple, or set that is one) not guarded by `refuse_too_deep`: None when it admits
     none, else whether every object it admits is guarded. `bounded` says an
     `AfterValidator(refuse_too_deep)` sits on an `Annotated` above it. A model is no
-    object here: its fields are walked as fields of their own."""
+    object here: its fields are walked as fields of their own. `Any`, `object`, a bare
+    `list`, `tuple`, `set`, or `frozenset` (whose items are `Any`), a TypedDict, and a
+    dataclass (a pydantic dataclass included, whose fields this walk does not follow)
+    admit an object too, so each is reported unguarded unless the bound sits above it
+    (fail closed)."""
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
@@ -99,6 +137,12 @@ def _admits_object(annotation: Any, bounded: bool) -> bool | None:
             for item in annotation.__metadata__
         )
         return _admits_object(args[0], bounded or guard)
+    if annotation in (Any, object) or annotation in _BARE_SEQUENCES:
+        return bounded
+    if typing.is_typeddict(annotation) or (
+        isinstance(annotation, type) and dataclasses.is_dataclass(annotation)
+    ):
+        return bounded
     if origin in (typing.Union, types.UnionType) or (
         isinstance(origin, type) and issubclass(origin, (list, tuple, set, frozenset))
     ):
@@ -108,6 +152,10 @@ def _admits_object(annotation: Any, bounded: bool) -> bool | None:
     if annotation in (dict, Mapping) or (isinstance(origin, type) and issubclass(origin, Mapping)):
         return bounded
     return None
+
+
+# A sequence annotation with no item type: its items are `Any`.
+_BARE_SEQUENCES = (list, tuple, set, frozenset)
 
 
 def _field_annotation(field: FieldInfo) -> Any:

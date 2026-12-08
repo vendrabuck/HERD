@@ -6,8 +6,11 @@ depth bound: a PUT or a PATCH whose object is nested one level past
 `JSON_OBJECT_MAX_DEPTH` is a 422 `json_too_deep` naming the field and writes nothing,
 and one at the bound is stored and answered back (OPS-PREF-9). A row stored past the
 bound before the bound existed (seeded through the session) is answered by every
-route with that object as `{}` and one warning naming the user and the object, never
-a 500; a PUT or a DELETE replaces it (OPS-PREF-10).
+route without the top-level keys of that object that nest past the bound, every other
+key as stored (a notifications opt-out beside a deep key is still read by the
+internal route), with one warning naming the user and the object that carries no
+content in its message or its extras, never a 500; a PUT or a DELETE replaces it
+(OPS-PREF-10).
 """
 
 import logging
@@ -149,36 +152,38 @@ def _withheld(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if getattr(r, "action", None) == _WITHHELD]
 
 
-def _assert_one_warning(caplog, user_id: uuid.UUID) -> None:
+def _assert_one_warning(caplog, user_id: uuid.UUID, preference: str = "extras") -> None:
     records = _withheld(caplog)
     assert [(r.levelno, r.user_id, r.preference) for r in records] == [
-        (logging.WARNING, str(user_id), "extras")
+        (logging.WARNING, str(user_id), preference)
     ]
-    assert _MARKER not in records[0].getMessage()
+    for record in caplog.records:
+        assert _MARKER not in record.getMessage()
+        assert _MARKER not in repr(vars(record))
     caplog.clear()
 
 
 @pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300], ids=["one-past", "300"])
-async def test_every_route_answers_a_row_stored_past_the_bound_with_that_object_empty(
+async def test_every_route_answers_a_row_stored_past_the_bound_without_its_deep_keys(
     client, session_factory, caplog, levels
 ):
     """300 levels is past what the response can serialize (each answer was a 500
     before the rule); one past the bound serializes and is withheld the same way."""
     await _seed(session_factory, USER_ID, levels)
     await _seed(session_factory, OTHER_ID, JSON_OBJECT_MAX_DEPTH)
-    caplog.set_level(logging.WARNING)
+    caplog.set_level(logging.INFO)
     expected = {"saved_filters": {"devices": {"q": "a"}}, "page_sizes": {"devices": 25}}
 
     read = await client.get("/preferences")
     assert read.status_code == 200, read.text
-    assert {**expected, "extras": {}}.items() <= read.json().items()
+    assert {**expected, "extras": {"sort:devices": "name"}}.items() <= read.json().items()
     assert _MARKER not in read.text
     _assert_one_warning(caplog, USER_ID)
 
     internal = await client.get(
         "/preferences/internal", params={"user_id": str(USER_ID)}, headers=_INTERNAL
     )
-    assert (internal.status_code, internal.json()["extras"]) == (200, {})
+    assert (internal.status_code, internal.json()["extras"]) == (200, {"sort:devices": "name"})
     _assert_one_warning(caplog, USER_ID)
 
     # Another user's row, at the bound, is answered in full.
@@ -194,7 +199,7 @@ async def test_every_route_answers_a_row_stored_past_the_bound_with_that_object_
     # A PATCH merges into the stored object one level deep (OPS-PREF-3), so the deep
     # key stays; the answer withholds it again.
     patched = await client.patch("/preferences", json={"extras": {"sort:devices": "status"}})
-    assert (patched.status_code, patched.json()["extras"]) == (200, {})
+    assert (patched.status_code, patched.json()["extras"]) == (200, {"sort:devices": "status"})
     _assert_one_warning(caplog, USER_ID)
     stored = await _stored(session_factory, USER_ID)
     assert stored.extras == {"sort:devices": "status", **_object(levels)}
@@ -202,7 +207,10 @@ async def test_every_route_answers_a_row_stored_past_the_bound_with_that_object_
     # A PATCH of another object answers that object and withholds extras.
     patched = await client.patch("/preferences", json={"page_sizes": {"devices": 50}})
     assert patched.status_code == 200, patched.text
-    assert (patched.json()["page_sizes"], patched.json()["extras"]) == ({"devices": 50}, {})
+    assert (patched.json()["page_sizes"], patched.json()["extras"]) == (
+        {"devices": 50},
+        {"sort:devices": "status"},
+    )
     _assert_one_warning(caplog, USER_ID)
 
 
@@ -228,3 +236,61 @@ async def test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound(
     read = await client.get("/preferences")
     assert (read.status_code, read.json()["saved_filters"]) == (200, {})
     assert _withheld(caplog) == []
+
+
+_OPT_OUT = {"email": {"enabled": False}}
+
+
+@pytest.mark.parametrize("field", _FIELDS)
+async def test_only_the_keys_that_nest_past_the_bound_are_left_out_of_each_object(
+    client, session_factory, caplog, field
+):
+    """Each object is judged on its own, key by key: a key whose value keeps the object
+    within the bound (a shallow one, and one exactly at the bound) is answered as
+    stored, a deeper one is left out; the other two objects are answered in full. The
+    stored row is not changed."""
+    edge = _object(JSON_OBJECT_MAX_DEPTH - 1)
+    stored = {"keep": 1, "edge": edge, **_object(300)}
+    others = {
+        "saved_filters": {"devices": {"q": "a"}},
+        "page_sizes": {"devices": 25},
+        "extras": {"sort:devices": "name"},
+    }
+    async with session_factory() as session:
+        session.add(UserPreferences(user_id=USER_ID, **{**others, field: stored}))
+        await session.commit()
+    caplog.set_level(logging.INFO)
+    read = await client.get("/preferences")
+    assert read.status_code == 200, read.text
+    assert {name: read.json()[name] for name in _FIELDS} == {
+        **others,
+        field: {"keep": 1, "edge": edge},
+    }
+    _assert_one_warning(caplog, USER_ID, field)
+    assert getattr(await _stored(session_factory, USER_ID), field) == stored
+
+
+async def test_a_stored_notifications_opt_out_beside_a_deep_key_is_still_read(
+    client, session_factory, caplog
+):
+    """The internal read notifications uses (OPS-PREF-7) answers the opt-out it stores
+    in `extras.notifications`, so a deep key beside it no longer turns it off."""
+    async with session_factory() as session:
+        session.add(
+            UserPreferences(
+                user_id=USER_ID,
+                saved_filters={},
+                page_sizes={},
+                extras={"notifications": _OPT_OUT, "junk": _object(300)},
+            )
+        )
+        await session.commit()
+    caplog.set_level(logging.INFO)
+    internal = await client.get(
+        "/preferences/internal", params={"user_id": str(USER_ID)}, headers=_INTERNAL
+    )
+    assert (internal.status_code, internal.json()["extras"]) == (
+        200,
+        {"notifications": _OPT_OUT},
+    )
+    _assert_one_warning(caplog, USER_ID)

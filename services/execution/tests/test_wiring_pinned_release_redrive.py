@@ -53,6 +53,7 @@ from app.services.nats_consumer import (
     TransientUpstreamError,
     _teardown_from_ledgers,
     _wiring_load_failure,
+    wiring_field_data_withheld_reason,
     wiring_template_missing_reason,
 )
 from app.services.wiring_retry_service import (
@@ -426,6 +427,40 @@ async def test_a_missing_template_at_teardown_is_redriven_once_the_template_is_b
     assert {o["outcome"] for o in result["results"]} == {"released"}
 
 
+async def test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed():
+    """Issue #1842: a switch inventory answered with part of its field_data withheld is
+    not driven at teardown (no driver load, nothing torn down); each layer's release
+    row records `wiring_field_data_withheld_reason` for its own switch with no attempt,
+    which no tick drives; a re-drive while the switch is still withheld drives nothing
+    and leaves it pinned; once an admin has replaced the field_data the re-drive runs
+    the removal."""
+    await _seed_active_every_layer()
+    await _freeze()
+    withheld = {key: {**device, "field_data_withheld": True} for key, device in DEVICES.items()}
+    load = AsyncMock(return_value="/tmp/driver")
+    assert _row_calls(await _teardown(devices=withheld, load=load)) == []
+    load.assert_not_called()
+
+    rows = await _all_rows()
+    switch = {"l1": SW_L1, "l2": SW_L2, "l3": SW_L3}
+    for layer in ("l1", "l2", "l3"):
+        (row,) = rows[layer]
+        assert row.last_error == wiring_field_data_withheld_reason(layer, switch[layer])
+        assert (row.status, row.intended, row.attempts) == ("FAILED", "RELEASED", 0)
+
+    result, calls = await _redrive(devices=withheld, load=load)
+    assert _row_calls(calls) == []
+    load.assert_not_called()
+    assert [o["outcome"] for o in result["results"]] == ["still_failed"] * 3
+    for layer in ("l1", "l2", "l3"):
+        (row,) = (await _all_rows())[layer]
+        assert row.last_error == wiring_field_data_withheld_reason(layer, switch[layer])
+
+    result, calls = await _redrive()
+    assert sorted(_row_calls(calls)) == ["disconnect_ports", "remove_from_vlan", "remove_route"]
+    assert {o["outcome"] for o in result["results"]} == {"released"}
+
+
 async def test_a_second_call_after_success_finds_nothing_to_do():
     """Idempotent: a released row is not FAILED, so the next call drives nothing."""
     await _freeze()
@@ -579,6 +614,9 @@ def _reasons(layer):
         (wiring_template_missing_reason(layer, own), True),
         (wiring_template_missing_reason(layer, _OTHER_SWITCH), False),
         (wiring_template_missing_reason(other_layer, own), False),
+        (wiring_field_data_withheld_reason(layer, own), True),
+        (wiring_field_data_withheld_reason(layer, _OTHER_SWITCH), False),
+        (wiring_field_data_withheld_reason(other_layer, own), False),
         (f"{WIRING_UNRESOLVABLE_REASON}: {label} {own} not found", False),
         (WIRING_UNRESOLVABLE_REASON, False),
         (WIRING_NOT_SIMPLE_CHAIN_REASON, False),
@@ -607,7 +645,8 @@ def test_the_redrive_predicate_over_every_reason_direction_status_and_layer(
     layer, status, intended, reason, expected
 ):
     """Exactly a FAILED intended-RELEASED row pinned by a broken package, or by a
-    missing template of its own switch at its own layer, is re-drivable."""
+    missing template or a withheld field_data of its own switch at its own layer, is
+    re-drivable."""
     row = _row_like(layer, status, intended, reason, _OWN[layer])
     assert is_redrivable_pinned_release(row, layer) is expected
 

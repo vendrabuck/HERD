@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.auth import caller_id as _caller_id
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_auth import internal_token_matches
-from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, answerable_object
 from herd_common.validation_errors import FORWARD_ENVELOPE_BYTES, extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,22 +33,25 @@ _STORED_OBJECTS = ("saved_filters", "page_sizes", "extras")
 
 
 def _answer(prefs: UserPreferences) -> PreferencesResponse:
-    """The answer for a preferences row: each stored object as it is, or an empty
-    object in place of one nested deeper than JSON_OBJECT_MAX_DEPTH levels
-    (OPS-PREF-10, issue #1842).
+    """The answer for a preferences row: each stored object as it is, or, for one
+    nested deeper than JSON_OBJECT_MAX_DEPTH levels, the object without the top-level
+    keys that nest past it (OPS-PREF-10, issue #1842).
 
     Every write bounds the objects at that depth (OPS-PREF-9), so only a row stored
     before the bound can be deeper, and past 255 levels no response could serialize
-    it: every read of the row would be a 500. Each object withheld logs one warning
-    naming the user and the object, never the content. A `PUT` or a `DELETE` replaces
-    the stored object; a `PATCH` merges into it and keeps it."""
+    it: every read of the row would be a 500. Every other key is answered, so a
+    notifications opt-out stored in `extras` beside a deep key is still read by the
+    internal route. Each object that leaves keys out logs one warning naming the user
+    and the object, never a key or the content. The stored row is not changed; a `PUT`
+    or a `DELETE` replaces the stored object, and a `PATCH` merges into it and keeps
+    the deep keys."""
     values = {}
     for name in _STORED_OBJECTS:
-        value = getattr(prefs, name)
-        if nested_deeper_than(value, JSON_OBJECT_MAX_DEPTH):
+        value, withheld = answerable_object(getattr(prefs, name))
+        if withheld:
             logger.warning(
                 "Preferences of user %s hold a stored %s nested deeper than %d levels; "
-                "answered as an empty object",
+                "answered without the keys that nest past it",
                 prefs.user_id,
                 name,
                 JSON_OBJECT_MAX_DEPTH,
@@ -58,7 +61,6 @@ def _answer(prefs: UserPreferences) -> PreferencesResponse:
                     "preference": name,
                 },
             )
-            value = {}
         values[name] = value
     return PreferencesResponse(user_id=prefs.user_id, updated_at=prefs.updated_at, **values)
 

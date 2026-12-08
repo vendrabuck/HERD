@@ -96,6 +96,11 @@ class DeviceResponse(BaseModel):
     topology_type: TopologyType
     status: DeviceStatus
     field_data: dict[str, Any]
+    # True when the stored field_data nests deeper than JSON_OBJECT_MAX_DEPTH levels
+    # and `field_data` leaves out the top-level keys that make it so (INV-DEV-19):
+    # the answer is then not the whole stored value, and execution refuses to drive
+    # the device. False for every other row.
+    field_data_withheld: bool = False
     driver_id: uuid.UUID | None = None
     driver_name: str | None = None
     # The execution service keys its driver-package cache on driver_sha256, so it

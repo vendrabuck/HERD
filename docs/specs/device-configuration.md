@@ -406,10 +406,26 @@ internal route of section 7.
 - **CFG-VER-3.** The config is validated as 8.3 says, and a refusal is a 422 whose
   `detail` is the validator's message. Before that, the request model refuses a
   `config` holding a NUL character (INV-COL-6) or nested deeper than 63 levels
-  (INV-COL-7, issue #1842), whatever schema the driver publishes; a restore copies a
-  stored config and is not judged by those two. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`)
+  (INV-COL-7, issue #1842), whatever schema the driver publishes. A restore copies a
+  stored config and is not judged by the NUL rule. A stored config nested deeper than
+  63 levels, which only a version stored before issue #1842 can hold, is refused with
+  409 `Stored configuration is nested deeper than 63 levels and cannot be read or
+  restored; create a new version to replace it` by every route that answers or copies
+  the config body: the detail read `GET /devices/{id}/config-versions/{version_id}`,
+  the internal latest read `GET /devices/{id}/config-versions/latest/internal`, and
+  the restore, which refuses after its 403 and 404 and before the reservations check
+  (CFG-VER-12) and any write. A config is one object a driver is given whole, so it is
+  never answered with keys left out (as INV-DEV-19 does for a device's `field_data`);
+  past 255 levels no answer could serialize it, and the restore committed its new
+  version and then answered 500. Each refusal logs one WARNING with `action`
+  `config_version_too_deep`, `version_id`, and `device_id`, never the content. The
+  version list and the device reads do not carry the config and are not affected; the
+  diff answers text built from the two configs, not a config object, and is unchanged
+  by this rule. Execution's retry reads this 409 as a version it cannot read back
+  (CFG-RUN-7); its L3 drive reads the internal latest read's 409 as no config
+  (WIRE-ORDER-14), which refuses that switch's routes as `l3_switch_unconfigured`. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`, `_refuse_too_deep_config`, `STORED_CONFIG_TOO_DEEP_DETAIL`, `get_config_version`, `get_latest_config_version_internal`, `restore_config_version`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`); `services/inventory/tests/test_field_data_depth.py` (`test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_409`, `test_a_config_version_stored_at_the_bound_is_read_and_restored`)
 - **CFG-VER-4.** Creating or restoring a version never moves the device's current
   config pointer; only a successful apply does (CFG-APPLY-4, CFG-SCHED-10). \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`create_config_version`, `restore_config_version`) \
@@ -637,7 +653,8 @@ versions to the device immediately and sees whether the push worked.
   `execution service unreachable (<ClassName>)`, and an execution status of 400 or more
   is `failed` with `execution answered HTTP <status>`, followed by `: <message>` only
   when the detail is an object carrying a non-empty string `message` (the structured
-  `driver_cannot_configure` and `device_has_no_driver` refusals). A plain string detail,
+  `driver_cannot_configure`, `device_has_no_driver`, and `device_field_data_withheld`
+  refusals). A plain string detail,
   a validation list, and a body that is not JSON are never relayed; the exception text
   and the raw body go to the log message only. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_outcome.py` (`unreachable_error`, `refusal_error`) \
@@ -1157,6 +1174,25 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   not bounded: an over-long value matches no run. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/models/execution_run.py` (`ACTION_MAX_LENGTH`, `PORT_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
   Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_field_at_its_column_length_passes_and_one_more_is_the_one_item`, `test_an_execute_one_past_a_column_is_a_422_before_any_run`, `test_an_execute_at_each_column_length_reaches_the_run_unchanged`); `services/execution/tests/test_request_column_bounds_live_pg.py` (`test_an_execute_one_past_a_column_is_a_422_with_no_statement`, `test_postgres_takes_a_run_at_the_column_length_and_refuses_one_more`, `test_an_over_long_status_filter_matches_no_run`)
+- **CFG-EXEC-17.** Every on-demand path that drives a device reads it through
+  `fetch_device` (`POST /execute`, `POST /execute/internal`, `POST /runs/{id}/retry`,
+  the device check of OPS-HEALTH-7, and the health poll of OPS-POLL-7), which refuses a
+  device inventory answered with `field_data_withheld` true (INV-DEV-19) with 409
+  `{"error": "device_field_data_withheld", "message": "Inventory answered this device
+  without part of its stored field_data, which is nested too deeply to answer, so no
+  action can run against it until an admin replaces its field_data."}`, after the
+  device read and before the template read, any run row, any driver load, and any
+  driver call; a driver given that device's context would run with fields missing. It
+  logs one WARNING with `action` `device_field_data_withheld_refused` and `device_id`.
+  The refusal is permanent for the row, like `device_has_no_driver` (CFG-GATE-4): the
+  routes answer it as a 409, inventory's apply paths record it as a failed apply with
+  the message (CFG-APPLY-2, CFG-SCHED-9), and the health poll records the read as failed,
+  `UNREACHABLE` (OPS-POLL-7), never `HEALTHY`. An answer with no `field_data_withheld`
+  key, as an inventory from before the field sends during a rolling update, reads as
+  false; any value but a missing key or `false` reads as withheld. The one check is
+  `device_field_data_withheld`, which the wiring applies use too (WIRE-DRIVER-9). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `device_field_data_withheld`, `FIELD_DATA_WITHHELD_KEY`, `DEVICE_FIELD_DATA_WITHHELD_MESSAGE`) \
+  Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_the_one_check_reads_a_missing_key_and_false_as_not_withheld`, `test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`, `test_the_health_poll_records_a_withheld_device_unreachable_and_drives_nothing`, `test_the_health_poll_drives_the_same_device_when_nothing_is_withheld`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1224,7 +1260,8 @@ reservation can list the runs tagged with it.
   gives exactly the stored copy; the new run records the same `config_version_id`. A run
   with no `config_version_id` is 409
   `This run stores its configuration masked and names no config version to read it back from, so it cannot be retried; start a new run instead`;
-  a 404 or a configuration that does not match is 409
+  a 404, inventory's 409 for a version whose stored config it refuses to answer
+  (CFG-VER-3), or a configuration that does not match is 409
   `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead`;
   no token, a transport error, another non-200, or a body without a JSON object `config`
   is 503 `Could not read the run's config version; nothing was retried. Retry the request.`
@@ -2207,12 +2244,14 @@ status.
 | 409 | `{"error": "driver_cannot_configure", "connection_type", "driver", "message"}` | a push to a device whose driver cannot configure | CFG-GATE-2, CFG-GATE-4 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | any execution action on a device with no driver | CFG-GATE-4 |
 | 409 | `{"message": "Device has active reservations; restore blocked", "reservations": [...]}` | a restore while another user's reservation holds the device | CFG-VER-12 |
+| 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
+| 409 | `{"error": "device_field_data_withheld", "message"}` | any execution action on a device inventory answered with `field_data_withheld` true, and the device check | CFG-EXEC-17 |
 | 409 | `Job is '<status>', not cancellable` | a cancel of a job that is not `pending`, or one the scheduler claimed first | CFG-JOB-10, CFG-STATE-4 |
 | 409 | `Could not allocate a config version number under concurrent writes; retry the request` | a create or restore that collided five times | CFG-VER-5 |
 | 409 | `Source job is not a dry-run; nothing to promote`, `Source dry-run is '<status>'; only successful dry-runs can be promoted` | a confirm of the wrong kind of job | CFG-JOB-11 |
 | 409 | `This run does not record whether it was a dry run, so it cannot be retried; start a new run instead` | a retry of a run written before runs recorded `dry_run` | CFG-RUN-6 |
 | 409 | `This run stores its configuration masked and names no config version to read it back from, so it cannot be retried; start a new run instead` | a retry of a masked run with no `config_version_id` | CFG-RUN-7 |
-| 409 | `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead` | a retry whose config version is unknown or no longer matches | CFG-RUN-7 |
+| 409 | `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead` | a retry whose config version is unknown, refused by inventory (CFG-VER-3), or no longer matches | CFG-RUN-7 |
 | 422 | `Device has no driver-defined connection_type; cannot validate config` | a version for a device without a driver connection type | CFG-VER-2 |
 | 422 | `device '<name>': config failed schema validation at <path>: <rule>` and the other validator messages | a config the schema refuses | CFG-VER-3, CFG-SCHEMA-3, CFG-SCHEMA-4, CFG-SCHEMA-13, CFG-EXEC-10 |
 | 422 | `scheduled_for must be in the future`, `scheduled_for must be within <N> days from now` | a bad schedule time | CFG-JOB-1, CFG-JOB-2 |

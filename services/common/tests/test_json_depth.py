@@ -4,7 +4,8 @@ stores, and the one walk that measures it (issue #1842)."""
 from __future__ import annotations
 
 import sys
-from typing import Annotated, Any
+import tracemalloc
+from typing import Annotated, Any, TypedDict
 
 import pytest
 from fastapi import APIRouter, Body, Depends, FastAPI
@@ -14,6 +15,7 @@ from herd_common.json_depth import (
     JSON_OBJECT_MAX_DEPTH,
     JSON_TOO_DEEP_MESSAGE,
     JSON_TOO_DEEP_TYPE,
+    answerable_object,
     json_too_deep_refusal,
     nested_deeper_than,
     refuse_too_deep,
@@ -26,8 +28,10 @@ from pydantic import (
     BeforeValidator,
     Field,
     ValidationError,
+    create_model,
     field_validator,
 )
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic_core import PydanticCustomError
 
 
@@ -170,14 +174,83 @@ def _serializer_limit() -> int:
     return low
 
 
-def test_the_bound_is_a_quarter_of_what_a_dict_field_serializes():
-    """The margin the bound keeps under pydantic-core's serializer (255 levels for a
-    `dict` field today), so an object at the bound still serializes when a response
-    model carries it a few levels down. A pydantic upgrade that lowers the limit under
-    four times the bound fails here."""
+def test_the_bound_leaves_three_times_its_depth_under_what_a_dict_field_serializes():
+    """Guards the margin the bound keeps under pydantic-core's serializer: a response
+    model carries a stored object a few levels down (a list of devices inside a page,
+    for example), so an object at the bound must still serialize there. The limit is
+    measured, not assumed (255 levels for a `dict` field at the pinned pydantic), and
+    must hold at least three times the bound, the margin inventory's response test
+    asks of each of its response models; a pydantic upgrade that lowers it under that
+    fails here."""
     limit = _serializer_limit()
-    assert JSON_OBJECT_MAX_DEPTH * 4 <= limit
+    assert JSON_OBJECT_MAX_DEPTH * 3 <= limit
     _DictField(value=_mixed(JSON_OBJECT_MAX_DEPTH)).model_dump_json()
+
+
+# The read rule for a stored object deeper than the bound ---------------------------
+
+
+def test_an_object_within_the_bound_is_answered_as_the_same_object():
+    for value in ({}, {"a": 1}, _objects(JSON_OBJECT_MAX_DEPTH), {"a": _mixed(62)}):
+        answer, withheld = answerable_object(value)
+        assert (answer is value, withheld) == (True, 0)
+
+
+@pytest.mark.parametrize("build", BUILDERS, ids=["arrays", "objects", "mixed"])
+def test_only_the_keys_that_make_the_object_too_deep_are_left_out(build):
+    """A key's value is kept exactly when the object holding only that key is within
+    the bound: at the bound kept, one level more left out, whatever the shape; every
+    other key is answered as stored, in the stored order, and the stored object is not
+    changed."""
+    at_bound = build(JSON_OBJECT_MAX_DEPTH - 1)
+    past = build(JSON_OBJECT_MAX_DEPTH)
+    assert nested_deeper_than({"k": at_bound}, JSON_OBJECT_MAX_DEPTH) is False
+    assert nested_deeper_than({"k": past}, JSON_OBJECT_MAX_DEPTH) is True
+    stored = {"first": 1, "past": past, "at": at_bound, "far": build(400), "last": "x"}
+    before = repr(stored)
+    answer, withheld = answerable_object(stored)
+    assert answer == {"first": 1, "at": at_bound, "last": "x"}
+    assert list(answer) == ["first", "at", "last"]
+    assert withheld == 2
+    assert repr(stored) == before
+    assert not nested_deeper_than(answer, JSON_OBJECT_MAX_DEPTH)
+
+
+def test_an_object_whose_every_key_is_too_deep_is_answered_empty():
+    answer, withheld = answerable_object({"a": _arrays(70), "b": _objects(300)})
+    assert (answer, withheld) == ({}, 2)
+
+
+def test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty():
+    """No route stores one, but a `json` column holds any value: within the bound it
+    is answered as it is, deeper it is answered as `{}` counted once."""
+    shallow = [1, [2]]
+    assert answerable_object(shallow) == (shallow, 0)
+    assert answerable_object("text") == ("text", 0)
+    assert answerable_object(None) == (None, 0)
+    assert answerable_object(_arrays(JSON_OBJECT_MAX_DEPTH + 1)) == ({}, 1)
+
+
+def test_a_value_far_past_the_recursion_limit_is_answered_without_recursion():
+    levels = sys.getrecursionlimit() * 20
+    answer, withheld = answerable_object({"ok": 1, "deep": _mixed(levels)})
+    assert (answer, withheld) == ({"ok": 1}, 1)
+
+
+def test_the_walk_puts_no_scalar_on_its_stack():
+    """Only objects and arrays go on the walk's stack, so a wide value of scalars is
+    judged in memory that does not grow with the number of scalars: a stack entry per
+    scalar would hold about 13 MB at the peak for these 200,000 (a tuple each, and the
+    list holding them); the walk allocates well under 1 MB."""
+    value = {"k": list(range(200_000)), "j": [{"a": "x"}]}
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        assert nested_deeper_than(value, 3) is False
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
 
 
 # The walk that names every request field holding a JSON object ----------------------
@@ -244,6 +317,55 @@ def test_the_walk_names_every_object_field_and_whether_the_bound_guards_it():
         "_Inner.loose": False,
         "_DependencyBody.loose": False,
     }
+
+
+class _Typed(TypedDict):
+    name: str
+
+
+@pydantic_dataclass
+class _PydanticDataclass:
+    name: str
+
+
+def _guarded(annotation: Any) -> Any:
+    return Annotated[annotation, AfterValidator(refuse_too_deep)]
+
+
+# Each annotation that admits a JSON object without naming a dict: the walk must report
+# it unguarded, and guarded once the bound sits on an Annotated around it.
+_LOOSE_SHAPES = {
+    "any": Any,
+    "object": object,
+    "list_any": list[Any],
+    "bare_list": list,
+    "bare_tuple": tuple,
+    "optional_any": Any | None,
+    "typed_dict": _Typed,
+    "pydantic_dataclass": _PydanticDataclass,
+}
+
+
+@pytest.mark.parametrize("shape", list(_LOOSE_SHAPES))
+def test_a_field_that_admits_an_object_without_naming_a_dict_fails_closed(shape):
+    """`Any`, `object`, `list[Any]`, a bare sequence, a TypedDict, and a pydantic
+    dataclass each admit a JSON object, so each is reported as an object field, not
+    guarded unless the bound is on it."""
+    annotation = _LOOSE_SHAPES[shape]
+    loose = create_model("_Loose", value=(annotation, None))
+    guarded = create_model("_Guarded", value=(_guarded(annotation), None))
+    app = FastAPI()
+    # This module's annotations are strings (`from __future__ import annotations`), so
+    # each route's body model is set as an object FastAPI reads directly.
+    for path, model in (("/loose", loose), ("/guarded", guarded)):
+
+        def endpoint(body) -> None:
+            return None
+
+        endpoint.__annotations__ = {"body": model, "return": None}
+        app.post(path)(endpoint)
+
+    assert request_object_fields(app) == {"_Loose.value": False, "_Guarded.value": True}
 
 
 def test_the_walk_finds_nothing_in_an_app_without_object_fields():

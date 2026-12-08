@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
-from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, answerable_object
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -138,22 +138,22 @@ class InternalDeviceBatchEntry(BaseModel):
 def _device_to_response(device: Device, *, redact_passwords: bool = False) -> DeviceResponse:
     template_poll = device.template.poll_interval_seconds if device.template else None
     resolved_poll = device.poll_interval_seconds or template_poll
-    field_data = device.field_data
     # A stored field_data nested deeper than JSON_OBJECT_MAX_DEPTH levels is answered
-    # as {} (INV-DEV-19, issue #1842). Every request bounds field_data at that depth
+    # without the top-level keys that make it so, with field_data_withheld true
+    # (INV-DEV-19, issue #1842). Every request bounds field_data at that depth
     # (INV-COL-7), so only a row stored before the bound can be deeper, and past 255
     # levels no response could serialize it: every read answering the row would be a
-    # 500. Each answer that withholds it logs one warning naming the device by id,
-    # never the content, so an admin can find the row in the list and delete it.
-    if nested_deeper_than(field_data, JSON_OBJECT_MAX_DEPTH):
+    # 500. Each answer that withholds keys logs one warning naming the device by id,
+    # never a key or the content; the stored value is not changed.
+    field_data, withheld = answerable_object(device.field_data)
+    if withheld:
         logger.warning(
             "Device %s has a stored field_data nested deeper than %d levels; answered "
-            "with an empty field_data",
+            "without the keys that nest past it",
             device.id,
             JSON_OBJECT_MAX_DEPTH,
             extra={"action": "device_field_data_withheld", "device_id": str(device.id)},
         )
-        field_data = {}
     if redact_passwords:
         field_data = redact_row_field_data(device.template, field_data)
     return DeviceResponse(
@@ -168,6 +168,7 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         topology_type=device.topology_type,
         status=device.status,
         field_data=field_data,
+        field_data_withheld=bool(withheld),
         driver_id=device.template.driver_id if device.template else None,
         driver_name=(
             device.template.driver.name if device.template and device.template.driver else None

@@ -18,6 +18,9 @@ export interface Device {
   topology_type: TopologyType;
   status: DeviceStatus;
   field_data: Record<string, unknown>;
+  // True when inventory left out the top-level field_data keys of a stored value
+  // nested past its depth bound (INV-DEV-19); false for every other device.
+  field_data_withheld: boolean;
   exclusive: boolean;
   driver_id: string | null;
   driver_name: string | null;
