@@ -309,10 +309,11 @@ def device_to_record(device: Device) -> dict[str, Any]:
 
 def exportable_device_records(
     rows: list[tuple[uuid.UUID, dict[str, Any]]],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     """The device export's records, in the order given, each `(device id, record)`
     pair's record kept exactly when its `field_data` nests at most
-    `JSON_OBJECT_MAX_DEPTH` levels (INV-BULK-29, issue #1857).
+    `JSON_OBJECT_MAX_DEPTH` levels, and the number of records left out, which the
+    export answers in its `X-Export-Skipped` header (INV-BULK-29, issue #1857).
 
     A deeper `field_data`, which only a row stored before issue #1842 can hold, is
     left out with its whole record, never answered emptied or with keys left out: an
@@ -332,7 +333,7 @@ def exportable_device_records(
             )
             continue
         kept.append(record)
-    return kept
+    return kept, len(rows) - len(kept)
 
 
 def template_to_record(

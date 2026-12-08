@@ -131,13 +131,24 @@ def sentinel(tag) -> str:
     return f"pg-live-value-{tag}"
 
 
-# (model, the columns compared) for every table this suite writes.
+# (model, the columns compared) for every named table this suite writes.
 _SNAPSHOT = (
     (Device, ("name", "field_data", "poll_interval_seconds", "updated_at")),
     (DeviceTemplate, ("name", "sections", "description", "part_number", "updated_at")),
     (Port, ("name", "field_data", "updated_at")),
     (DeviceGroup, ("name", "description", "updated_at")),
     (Hypervisor, ("name", "endpoint", "hypervisor_type", "updated_at")),
+)
+# The config versions this suite writes carry no name: a foreign one is one whose
+# device is not one of this test's, and deleting this test's devices deletes its own.
+_VERSION_COLUMNS = (
+    "device_id",
+    "version_number",
+    "connection_type",
+    "config",
+    "description",
+    "restored_from_id",
+    "last_apply_run_id",
 )
 
 
@@ -151,6 +162,14 @@ async def _foreign_snapshot(session_factory, tag: str) -> dict:
                 )
             )
             snapshot[model.__tablename__] = {row[0]: tuple(row[1:]) for row in rows}
+        own_devices = select(Device.id).where(Device.name.contains(tag))
+        rows = await s.execute(
+            select(
+                DeviceConfigVersion.id,
+                *(getattr(DeviceConfigVersion, c) for c in _VERSION_COLUMNS),
+            ).where(~DeviceConfigVersion.device_id.in_(own_devices))
+        )
+        snapshot[DeviceConfigVersion.__tablename__] = {row[0]: tuple(row[1:]) for row in rows}
     return snapshot
 
 
@@ -163,8 +182,9 @@ async def _delete_named(session_factory, name_part: str) -> None:
 
 @pytest.fixture
 async def lab(session_factory, tag, sentinel):
-    """This test's own driver, template, and device, plus a foreign template and
-    device; every row not of this test is snapshotted, and this test's are deleted."""
+    """This test's own driver, template, and device, plus a foreign template, device,
+    and config version; every row not of this test is snapshotted, and this test's are
+    deleted."""
     foreign_tag = uuid.uuid4().hex[:10]
     async with session_factory() as s:
         driver = DriverPackage(
@@ -199,21 +219,29 @@ async def lab(session_factory, tag, sentinel):
             topology_type="PHYSICAL",
             field_data={"pw": "own"},
         )
-        s.add_all(
-            [
-                device,
-                Device(
-                    name=f"pg-live-foreign-{foreign_tag}",
-                    template_id=foreign_template.id,
-                    topology_type="PHYSICAL",
-                    field_data={"pw": "foreign"},
-                ),
-            ]
+        foreign_device = Device(
+            name=f"pg-live-foreign-{foreign_tag}",
+            template_id=foreign_template.id,
+            topology_type="PHYSICAL",
+            field_data={"pw": "foreign"},
+        )
+        s.add_all([device, foreign_device])
+        await s.flush()
+        s.add(
+            DeviceConfigVersion(
+                device_id=foreign_device.id,
+                version_number=1,
+                connection_type="Management",
+                config={"description": "foreign"},
+                created_by=uuid.UUID(ADMIN["sub"]),
+                author_name="pg",
+            )
         )
         await s.commit()
     try:
         before = await _foreign_snapshot(session_factory, tag)
         assert before["devices"] and before["device_templates"]
+        assert before["device_config_versions"]
         try:
             yield {
                 "driver": driver.name,
@@ -1179,6 +1207,8 @@ async def test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refus
             rows = csv.DictReader(io.StringIO(resp.text))
             items = [(r["name"], json.loads(r["field_data"])) for r in rows]
         assert [item for item in items if tag in item[0]] == [(lab["device"], {"pw": "own"})]
+        # The database is shared with other suites' rows, so the count is at least ours.
+        assert int(resp.headers["x-export-skipped"]) >= 1
         assert sentinel not in resp.text
         left_out = [
             (r.levelno, r.device_id)

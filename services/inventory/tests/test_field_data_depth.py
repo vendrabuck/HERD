@@ -21,10 +21,11 @@ detail read, the internal latest read, the restore, which writes nothing, and th
 immediate apply, which calls execution zero times; the version list is unaffected
 (CFG-VER-3). Issue #1857: the diff refuses such a version with the same 409, on
 either side, after its 404s; the admin export, JSON or CSV, leaves out a device whose
-stored `field_data` nests past the bound, whole, with one warning naming it, and
-exports every other device as stored, one at the bound included (INV-BULK-29). Each
-is seeded one past the bound, at 300 levels, and at 2000, past the interpreter's
-recursion limit, where both answered 500.
+stored `field_data` nests past the bound, whole, with one warning naming it, counts
+the devices it leaves out in its `X-Export-Skipped` header, and exports every other
+device as stored, one at the bound included (INV-BULK-29). Each is seeded one past
+the bound, at 300 levels, and at 2000, past the interpreter's recursion limit, where
+the diff and the JSON export answered 500 and the CSV export wrote the value whole.
 
 The Postgres side (the real `json` column stores a value at the bound and the routes
 read it back; a row seeded past it reads by INV-DEV-19) is in
@@ -978,14 +979,15 @@ async def test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warnin
     client, caplog, fmt, levels
 ):
     """The row is left out whole, never emptied or with keys left out, and the export
-    answers 200 with every other device as stored; the body is byte for byte the one
-    the export gives once that row is gone. One warning names the row by id, never
-    its content, and nothing is written."""
+    answers 200 with every other device as stored and `X-Export-Skipped: 1`; the body
+    is byte for byte the one the export gives once that row is gone, which says `0`.
+    One warning names the row by id, never its content, and nothing is written."""
     ids = await _seed_export_devices(client, levels)
     caplog.set_level(logging.INFO)
 
     resp = await client.get("/devices/export", params={"format": fmt})
     assert resp.status_code == 200, resp.text
+    assert resp.headers["x-export-skipped"] == "1"
     assert _export_items(resp, fmt) == [
         ("a-edge", _at_bound_value("edge")),
         ("c-other", {"image": "c-other"}),
@@ -1005,6 +1007,7 @@ async def test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warnin
     caplog.clear()
     without = await client.get("/devices/export", params={"format": fmt})
     assert (without.status_code, without.content) == (200, resp.content)
+    assert without.headers["x-export-skipped"] == "0"
     assert [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT] == []
 
 
@@ -1026,12 +1029,59 @@ async def test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warnin
         ("b-deep", _at_bound_value("b")),
         ("c-other", {"image": "c-other"}),
     ]
+    assert resp.headers["x-export-skipped"] == "0"
     assert [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT] == []
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("left_out", [0, 1, 3])
+async def test_the_export_counts_the_devices_it_leaves_out_in_x_export_skipped(
+    client, caplog, fmt, left_out
+):
+    """`X-Export-Skipped` is the number of devices the export left out for depth, `0`
+    when none is, never the number it kept: two devices within the bound are kept
+    beside `left_out` devices seeded past it at 64, 300, and 2000 levels, each named
+    by one warning. The template export leaves nothing out and carries no such
+    header."""
+    template_id = await _template(client)
+    ids = {}
+    for name in ("kept-1", "kept-2", *(f"past-{i}" for i in range(left_out))):
+        created = await client.post(
+            "/devices",
+            json={
+                "name": name,
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "field_data": {"image": name},
+            },
+        )
+        assert created.status_code == 201, created.text
+        ids[name] = created.json()["id"]
+    async with TestSessionLocal() as session:
+        for i in range(left_out):
+            row = await session.get(Device, uuid.UUID(ids[f"past-{i}"]))
+            row.field_data = _stored_deep(_PAST_BOUND_LEVELS[i])
+        await session.commit()
+    caplog.set_level(logging.INFO)
+
+    resp = await client.get("/devices/export", params={"format": fmt})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["x-export-skipped"] == str(left_out)
+    assert _export_items(resp, fmt) == [
+        ("kept-1", {"image": "kept-1"}),
+        ("kept-2", {"image": "kept-2"}),
+    ]
+    records = [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT]
+    assert [r.device_id for r in records] == [ids[f"past-{i}"] for i in range(left_out)]
+    templates = await client.get("/templates/export", params={"format": fmt})
+    assert templates.status_code == 200, templates.text
+    assert "x-export-skipped" not in templates.headers
 
 
 def test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound(caplog):
     """Unit: the choice of records, by depth alone, in the order given, for any stored
-    value a json column can hold; one warning per left-out record, naming its id."""
+    value a json column can hold, and the number left out; one warning per left-out
+    record, naming its id."""
     caplog.set_level(logging.INFO)
     rows = [
         (uuid.uuid4(), {"name": "at", "field_data": _nested(JSON_OBJECT_MAX_DEPTH, "objects")}),
@@ -1043,10 +1093,12 @@ def test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bou
             uuid.uuid4(),
             {"name": "list-past", "field_data": _nested(JSON_OBJECT_MAX_DEPTH + 1, "arrays")},
         ),
+        (uuid.uuid4(), {"name": "shallow", "field_data": {"a": [1, {"b": 2}]}}),
     ]
-    kept = exportable_device_records(rows)
-    assert [record["name"] for record in kept] == ["at", "list", "flat"]
-    assert all(kept[i] is rows[j][1] for i, j in ((0, 0), (1, 2), (2, 4)))
+    kept, left_out = exportable_device_records(rows)
+    assert [record["name"] for record in kept] == ["at", "list", "flat", "shallow"]
+    assert left_out == 3
+    assert all(kept[i] is rows[j][1] for i, j in ((0, 0), (1, 2), (2, 4), (3, 6)))
     records = [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT]
     assert [(r.levelno, r.device_id) for r in records] == [
         (logging.WARNING, str(rows[i][0])) for i in (1, 3, 5)

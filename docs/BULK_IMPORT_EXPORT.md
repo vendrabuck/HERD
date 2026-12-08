@@ -57,16 +57,20 @@ execution creates for a booking's dynamic request (they carry a `request_id`).
 Such a device lives only as long as the reservation that created it, and its
 dynamic template cannot hold a device on import, so another instance would
 reject its row with `Template is not a device template` (issue #1068). Every
-other device is exported. The dynamic templates themselves are still exported
-and imported (see `hypervisor_name` above).
+other device is exported, except one stored too deep (below). The dynamic
+templates themselves are still exported and imported (see `hypervisor_name`
+above).
 
 The device export also leaves out a device whose stored `field_data` is nested
 more than 63 levels deep, which only a row written before the depth bound existed
 can be (issue #1857). The import refuses such a value, so the row could not be
 imported back, and a record with part of its `field_data` left out would replace
 the stored value on import. The service logs one warning per such device, with
-`action` `device_left_out_of_export` and the device id; find the device by that id
-and delete it or replace its `field_data`. Every other device is exported as stored.
+`action` `device_left_out_of_export` and the device id, and the response header
+`X-Export-Skipped` says how many devices were left out this way (`0` when none
+was), for JSON and CSV, as the topology export's header does. An export taken as a
+backup does not contain such a device: find it by the id the warning names and
+delete it or replace its `field_data`. Every other device is exported as stored.
 
 Topology import enforces the same creator-or-admin gate as
 `PUT /api/cabling/topologies/{id}`, per row on the update path: a row whose

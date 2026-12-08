@@ -2145,7 +2145,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-BULK-21.** A device export, CSV or JSON, leaves out every dynamic-instance device
-  (a device carrying a `request_id`); every other device is exported. An instance device
+  (a device carrying a `request_id`); every other device is exported, except a device
+  whose stored `field_data` nests past the depth bound (INV-BULK-29). An instance device
   lives only as long as its reservation, and its dynamic template cannot hold a device,
   so its row would be rejected on another instance (`Template is not a device
   template`) and would update the live instance device on its own. \
@@ -2156,7 +2157,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   whole record, and exports every other device as stored, a `field_data` at exactly
   63 levels included, with 200. Each export logs one WARNING per device it leaves out,
   with `action` `device_left_out_of_export` and `device_id`, naming no key and no
-  content. Only a row stored before issue #1842 can be one (INV-COL-7). The row is left
+  content, and its response carries `X-Export-Skipped: <n>`, the number of devices it
+  left out for depth (`0` when none is), for JSON and CSV alike; the header has the
+  name cabling's topology export uses (TOPO-BULK-24), and the template export does not
+  carry it. Only a row stored before issue #1842 can be one (INV-COL-7). The row is left
   out rather than refused or trimmed: a refusal naming the device would fail every
   other device's export for one row, and a record with keys left out (INV-DEV-19's
   read rule) would, imported back, replace the stored value with the partial one
@@ -2164,11 +2168,11 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   importer would reject anyway (INV-COL-7). The test is the bound, not whether the
   value renders, so the file does not depend on the interpreter: before issue #1857 a
   JSON export holding a `field_data` nested past the interpreter's recursion limit
-  (about 1,000 levels on Python 3.12) answered 500 for the whole file, and a CSV export
-  wrote one that deep whole. The admin finds the device by the id the warning names and
+  (about 990 levels on Python 3.12) answered 500 for the whole file, and a CSV export
+  wrote one that deep whole (to about 9,997 levels). The admin finds the device by the id the warning names and
   deletes it or replaces its `field_data` (INV-DEV-19). \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`exportable_device_records`); `services/inventory/app/routers/bulk.py` (`export_devices`, `_export_response`, `_choose_and_render`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`, `test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warning`, `test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound`); `services/inventory/tests/test_bulk.py` (`test_the_device_export_chooses_its_records_off_the_loop`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff`)
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`exportable_device_records`); `services/inventory/app/routers/bulk.py` (`export_devices`, `_export_response`, `_choose_and_render`, `EXPORT_SKIPPED_HEADER`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`, `test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warning`, `test_the_export_counts_the_devices_it_leaves_out_in_x_export_skipped`, `test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound`); `services/inventory/tests/test_bulk.py` (`test_device_export_reimported_leaves_a_device_left_out_for_depth_untouched`, `test_the_device_export_chooses_its_records_off_the_loop`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff`); `tests/unit/test_export_skipped_header.py` (`test_both_exports_name_the_skipped_count_x_export_skipped`)
 
 **Out of scope.** Topology import and export (`topology.md`). Ports and device groups
 are not exported or imported.
