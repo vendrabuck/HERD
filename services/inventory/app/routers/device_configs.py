@@ -10,7 +10,6 @@ from herd_common.device_config import (
     validate_device_config_with_schema,
 )
 from herd_common.internal_auth import internal_token_matches
-from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -31,9 +30,11 @@ from app.schemas.device_config import (
     PaginatedDeviceConfigVersions,
 )
 from app.services.apply_outcome import (
+    STORED_CONFIG_TOO_DEEP_DETAIL,
     judge_success_answer,
     move_current_config_pointer,
     refusal_error,
+    stored_config_too_deep,
     unreachable_error,
 )
 from app.services.config_diff import render_unified_diff
@@ -117,33 +118,13 @@ async def _load_version(
     return version
 
 
-# A stored config nested deeper than the request bound (INV-COL-7) is refused by every
-# route that answers or copies the config body (CFG-VER-3, issue #1842). A config is
-# one object a driver is given whole, so an answer leaving keys out would be a
-# misread; past 255 levels no answer could serialize it at all.
-STORED_CONFIG_TOO_DEEP_DETAIL = (
-    f"Stored configuration is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels and "
-    "cannot be read or restored; create a new version to replace it"
-)
-
-
 def _refuse_too_deep_config(version: DeviceConfigVersion) -> None:
     """Raise 409 `STORED_CONFIG_TOO_DEEP_DETAIL` for a version whose stored config
-    nests deeper than JSON_OBJECT_MAX_DEPTH levels, with one warning naming the
-    version and the device by id, never the content. Only a version stored before
-    the bound can be one."""
-    if nested_deeper_than(version.config, JSON_OBJECT_MAX_DEPTH):
-        logger.warning(
-            "Config version %s of device %s stores a config nested deeper than %d levels; refused",
-            version.id,
-            version.device_id,
-            JSON_OBJECT_MAX_DEPTH,
-            extra={
-                "action": "config_version_too_deep",
-                "version_id": str(version.id),
-                "device_id": str(version.device_id),
-            },
-        )
+    nests deeper than the request bound (`stored_config_too_deep`, which logs one
+    warning naming the version and the device by id, never the content): every route
+    that answers, copies, or applies the config body calls this (CFG-VER-3, issue
+    #1842)."""
+    if stored_config_too_deep(version):
         raise HTTPException(status_code=409, detail=STORED_CONFIG_TOO_DEEP_DETAIL)
 
 
@@ -509,6 +490,11 @@ async def apply_config_version(
         allowed = await _user_has_explicit_manage(payload["sub"], device_id, authorization)
         if not allowed:
             raise HTTPException(status_code=403, detail=IMMEDIATE_APPLY_FORBIDDEN_DETAIL)
+
+    # A stored config nested past the request bound is never sent to execution
+    # (CFG-VER-3, issue #1842): after authorization, before the driver gate, and so
+    # before any job or execution call.
+    _refuse_too_deep_config(version)
 
     # Driver-capability gate (issue #839): after authorization so an
     # unauthorized caller learns nothing new about the device's driver, and

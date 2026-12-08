@@ -17,8 +17,9 @@ the bound, every other key as stored, with `field_data_withheld` true and one
 warning naming the device that carries no content in its message or its extras,
 never a 500; every other device answers `field_data_withheld` false (INV-DEV-19). A
 configuration version stored past the bound is refused with one fixed 409 by the
-detail read, the internal latest read, and the restore, which writes nothing; the
-version list is unaffected (CFG-VER-3).
+detail read, the internal latest read, the restore, which writes nothing, and the
+immediate apply, which calls execution zero times; the version list is unaffected
+(CFG-VER-3).
 
 The Postgres side (the real `json` column stores a value at the bound and the routes
 read it back; a row seeded past it reads by INV-DEV-19) is in
@@ -783,7 +784,20 @@ async def test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_40
         ("GET", f"{base}/latest/internal", {"X-Internal-Token": "test-token"}, None),
         ("POST", f"{base}/{version_id}/restore", {}, {}),
     ):
-        resp = await client.request(method, path, headers=headers, json=body)
+        # The restore's later checks are passed (no blocking reservation, the schema
+        # accepts the config), so only the depth refusal stands between this restore and
+        # its write, and the row count below is what proves it ran first.
+        with (
+            patch(
+                "app.routers.device_configs.find_blocking_reservations_for_device",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "app.routers.device_configs._validate_config_for_device",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            resp = await client.request(method, path, headers=headers, json=body)
         assert (resp.status_code, resp.json()) == (409, _CONFIG_REFUSAL), path
         records = [
             r for r in caplog.records if getattr(r, "action", None) == "config_version_too_deep"
@@ -832,3 +846,66 @@ async def test_a_config_version_stored_at_the_bound_is_read_and_restored(client)
             "not allow the field 'deep'"
         },
     )
+
+
+class _Execution:
+    """Execution's `POST /execute` as the immediate apply calls it: records each call and
+    answers a successful run."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def post(self, url, json, headers=None):
+        self.calls.append(json)
+        return httpx.Response(200, json={"id": str(uuid.uuid4()), "status": "SUCCESS"})
+
+
+@pytest.mark.parametrize(
+    "levels,refused",
+    [(JSON_OBJECT_MAX_DEPTH, False), (JSON_OBJECT_MAX_DEPTH + 1, True), (300, True)],
+    ids=["at-bound", "one-past", "300"],
+)
+async def test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409(
+    client, caplog, levels, refused
+):
+    """The apply forwards the config whole to execution, so a version stored past the
+    bound is refused with the fixed 409 before any call to execution, with no job and
+    the version's apply record unchanged; a version at the bound still applies."""
+    from app.models.device_config_apply_job import DeviceConfigApplyJob
+
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    device_id = device.json()["id"]
+    stored = {"description": "d", "deep": _nested(levels - 1)}
+    version_id = await _seed_config_version(device_id, stored)
+    execution = _Execution()
+    caplog.set_level(logging.INFO)
+
+    with patch("app.routers.device_configs.httpx.AsyncClient", lambda **kw: execution):
+        resp = await client.post(f"/devices/{device_id}/config-versions/{version_id}/apply")
+
+    records = [r for r in caplog.records if getattr(r, "action", None) == "config_version_too_deep"]
+    async with TestSessionLocal() as session:
+        version = await session.get(DeviceConfigVersion, uuid.UUID(version_id))
+    assert await _count(DeviceConfigApplyJob) == 0
+    if refused:
+        assert (resp.status_code, resp.json()) == (409, _CONFIG_REFUSAL)
+        assert execution.calls == []
+        assert version.last_apply_run_id is None
+        assert [(r.levelno, r.version_id, r.device_id) for r in records] == [
+            (logging.WARNING, version_id, device_id)
+        ]
+    else:
+        assert (resp.status_code, resp.json()["status"]) == (200, "success"), resp.text
+        assert [call["method_kwargs"] for call in execution.calls] == [stored]
+        assert version.last_apply_run_id is not None
+        assert records == []

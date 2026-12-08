@@ -1354,7 +1354,10 @@ still counts when either end carries routing intent, below). Since ADR 0014 phas
    Switch" schema; see the AI-config schema section), when the switch carries no
    routing intent. A switch with no config version, or whose latest config declares no
    routes, is skipped without error. This is the pre-phase-3 behavior, unchanged for
-   every switch that never expresses topology intent.
+   every switch that never expresses topology intent. A switch whose latest version
+   inventory refuses to answer (stored nested deeper than its 63-level bound) is not
+   skipped: it is recorded FAILED `l3_switch_unconfigured` (WIRE-ORDER-14 in
+   `docs/specs/provisioning-and-wiring.md`).
 
 At provision time the execution service pins the exact route list (from whichever
 source applied) in its `route_assignments` state, and deprovision removes exactly that

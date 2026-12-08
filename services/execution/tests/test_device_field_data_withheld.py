@@ -51,6 +51,7 @@ from app.services.execution_service import (
 )
 from app.services.health_scheduler import fire_poll
 from app.services.nats_consumer import (
+    ForkIntent,
     _apply_l2_memberships,
     _apply_l3_adjacency,
     _apply_wiring_pairs,
@@ -126,7 +127,7 @@ def test_the_one_check_reads_a_missing_key_and_false_as_not_withheld():
     False reads as withheld, so an answer the check cannot read fails closed."""
     assert device_field_data_withheld({}) is False
     assert device_field_data_withheld({"field_data_withheld": False}) is False
-    for value in (True, 1, "true", None, {}):
+    for value in (True, 1, "true", None, {}, 0, "false", []):
         assert device_field_data_withheld({"field_data_withheld": value}) is True
 
 
@@ -543,3 +544,69 @@ async def test_the_l3_vrf_gate_loads_the_same_switchs_driver_when_nothing_is_wit
     # Past the capability check: the switch has no config version here, so the
     # re-validation refuses it as unconfigured, a reason of its own.
     assert reason == "l3_switch_unconfigured"
+
+
+async def _seed_l3_failed_build(switch_id, attempts):
+    async with TestSessionLocal() as s:
+        s.add(
+            RouteAssignment(
+                reservation_id=uuid.UUID(RES_ID),
+                device_id=uuid.UUID(switch_id),
+                routes=ROUTES,
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=attempts,
+                last_error="boom",
+            )
+        )
+        await s.commit()
+
+
+async def _retry_tick_with_vrf_intent(wiring: _Wiring):
+    """One retry tick over a FAILED build row whose switch is adjacent and carries VRF
+    routing intent, so the tick drives it through the drive gate's capability check."""
+    from app.services.wiring_retry_service import run_wiring_retry_tick
+
+    wire = {
+        "device_a_id": str(uuid.UUID(int=7)),
+        "port_a": "eth0",
+        "device_b_id": SW_L3,
+        "port_b": "eth0",
+        "layer": "L1",
+        "physical_connection_id": str(uuid.uuid4()),
+        "edge_key": None,
+    }
+    reader = wiring.reader.replace(
+        fork_intents=always(ForkIntent([wire], {SW_L3: VRF_ROUTES})),
+    )
+    return await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+
+
+async def test_the_retry_tick_records_a_withheld_switch_with_no_attempt_counted():
+    """WIRE-DRIVER-9 in the tick: the gate refuses the withheld switch with its pinned
+    reason and the row is recorded with no attempt added and no driver load."""
+    await _seed_l3_failed_build(SW_L3, attempts=2)
+    with _Wiring(WITHHELD) as wiring:
+        await _retry_tick_with_vrf_intent(wiring)
+    wiring.assert_not_reached()
+    [row] = await _rows(RouteAssignment)
+    reason = wiring_field_data_withheld_reason("l3", SW_L3)
+    assert (row.status, row.intended, row.last_error, row.attempts) == (
+        "FAILED",
+        "ACTIVE",
+        reason,
+        2,
+    )
+
+
+@pytest.mark.parametrize("flag", NOT_WITHHELD, ids=["false", "missing"])
+async def test_the_retry_tick_counts_the_attempt_of_another_gate_refusal(flag):
+    """The same tick on the same switch with nothing withheld passes the capability
+    check and is refused by the re-validation (no config version here): an ordinary
+    gate refusal, which counts this tick's attempt."""
+    await _seed_l3_failed_build(SW_L3, attempts=2)
+    with _Wiring(flag) as wiring:
+        await _retry_tick_with_vrf_intent(wiring)
+    wiring.load.assert_awaited()
+    [row] = await _rows(RouteAssignment)
+    assert (row.status, row.last_error, row.attempts) == ("FAILED", "l3_switch_unconfigured", 3)

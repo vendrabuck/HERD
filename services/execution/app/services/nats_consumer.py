@@ -65,6 +65,7 @@ from app.services.wiring.upstream import (
 )
 from app.services.wiring.upstream import (
     PermanentEventError,
+    StoredConfigRefused,
     TransientUpstreamError,
     UpstreamReader,
     _get_internal,
@@ -211,6 +212,11 @@ WIRING_NOT_SIMPLE_CHAIN_REASON = "hop set is not a simple chain"
 # failed build may have half-applied. Deliberately OUTSIDE wiring_retry_service's
 # _NON_RETRYABLE_PREFIXES so the auto channel sweeps it in the release direction.
 WIRING_STALE_BUILD_REASON = "build intent gone; pending release"
+
+# The reason an L3 switch records when its routes cannot be judged against a config:
+# it has no config version, no usable interface, or inventory refused its stored latest
+# version (StoredConfigRefused, issue #1842).
+L3_SWITCH_UNCONFIGURED_REASON = "l3_switch_unconfigured"
 
 # The canonical non-retryable prefix set (ADR 0007 Decision 5). Single-sourced here
 # (issue #491 review): the three stale-build reconcile exclusions below and
@@ -4446,7 +4452,8 @@ async def _gate_l3_drive_routes(
     validation runs (the S6 amendment's deliberate gap: cabling's last
     L3-touching save already judged them). Re-validation reuses cabling's exact
     per-route reason vocabulary (``l3_switch_unconfigured`` when the switch has
-    no config version or no usable interfaces, then per route:
+    no config version or no usable interfaces, or inventory refused its stored
+    latest version, StoredConfigRefused, issue #1842; then per route:
     ``l3_bad_destination``, ``l3_bad_next_hop``, ``l3_unknown_interface``,
     ``l3_interface_unwired``, ``l3_next_hop_unverifiable``,
     ``l3_next_hop_outside_interface``). The
@@ -4486,7 +4493,10 @@ async def _gate_l3_drive_routes(
     stale = any(route.get("validated_config_version_id") is None for route in routes)
     detail = None
     if not stale:
-        detail = await ctx.get_latest_config(switch_id)
+        try:
+            detail = await ctx.get_latest_config(switch_id)
+        except StoredConfigRefused:
+            return [], L3_SWITCH_UNCONFIGURED_REASON
         current_version_id = str(detail["id"]) if detail and detail.get("id") else None
         stale = any(
             str(route.get("validated_config_version_id")) != current_version_id for route in routes
@@ -4495,14 +4505,17 @@ async def _gate_l3_drive_routes(
         return routes, None
 
     if detail is None:
-        detail = await ctx.get_latest_config(switch_id)
+        try:
+            detail = await ctx.get_latest_config(switch_id)
+        except StoredConfigRefused:
+            return [], L3_SWITCH_UNCONFIGURED_REASON
     if detail is None:
-        return [], "l3_switch_unconfigured"
+        return [], L3_SWITCH_UNCONFIGURED_REASON
 
     config = detail.get("config") or {}
     interfaces = usable_interfaces(config.get("interfaces"))
     if not interfaces:
-        return [], "l3_switch_unconfigured"
+        return [], L3_SWITCH_UNCONFIGURED_REASON
     virtual_routers = usable_virtual_routers(config.get("virtual_routers"))
     interface_attachments = usable_interface_attachments(config.get("interfaces"))
 
@@ -5255,7 +5268,24 @@ async def _reconcile_l3_adjacency(
         async with get_db_session() as db:
             pinned = await get_effective_pinned_routes(db, reservation_id, switch_id)
         if pinned is None:
-            detail = await ctx.get_latest_config(switch_id)
+            try:
+                detail = await ctx.get_latest_config(switch_id)
+            except StoredConfigRefused:
+                # Inventory refused the stored latest version (issue #1842): its routes
+                # are unknown, not absent, so the switch is recorded FAILED, the way the
+                # gate records an intent it cannot judge, never skipped or released as
+                # having none. Nothing is driven or removed (WIRE-ORDER-14).
+                async with get_db_session() as db:
+                    await record_route_failed(
+                        db,
+                        reservation_id,
+                        switch_id,
+                        None,
+                        0,
+                        L3_SWITCH_UNCONFIGURED_REASON,
+                        intended="ACTIVE",
+                    )
+                continue
             pinned = ((detail or {}).get("config") or {}).get("routes") or []
         if not pinned:
             logger.info(

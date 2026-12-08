@@ -754,7 +754,11 @@ deleted, and can be booked.
   no content, in its message or its extras. Since INV-COL-7 no request stores such a
   value, so only a row stored before issue #1842 can be one; past 255 levels no
   response could serialize it, and every one of those reads, and the update and the
-  status write after their commit, answered 500. Execution drives no device answered
+  status write after their commit, answered 500. The admin export
+  `GET /devices/export` (INV-BULK-1) is not a device answer and is the one route that
+  still carries the stored `field_data` whole, withheld keys included, with no
+  `field_data_withheld`: it writes each device's record as stored, under INV-BULK-3.
+  Execution drives no device answered
   with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
   `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
   list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an

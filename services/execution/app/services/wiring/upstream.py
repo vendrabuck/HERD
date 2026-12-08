@@ -41,7 +41,8 @@ class TransientUpstreamError(RuntimeError):
     and since issue #1215 so does the event corroboration check. Since issue
     #1216 the latest-config, hypervisor, and secret reads raise it on a 401 or
     403 too (_raise_if_token_refused), and still read every other answer below
-    500 as absent.
+    500 as absent, except the latest-config read's 409 (StoredConfigRefused,
+    issue #1842).
     """
 
 
@@ -54,6 +55,19 @@ class PermanentEventError(RuntimeError):
     attempts before DLQ'ing). process_reservation_message routes this straight
     to the DLQ on the FIRST delivery, with a distinct log phrase, rather than
     NAK'ing through the full backoff schedule like a transient failure.
+    """
+
+
+class StoredConfigRefused(RuntimeError):
+    """Inventory refused to answer a device's latest config version (issue #1842).
+
+    Raised by _fetch_latest_config on a 409, which the internal latest read answers
+    for a version stored nested deeper than inventory's bound (CFG-VER-3). It is its
+    own outcome, distinct from both of the others: not "no config version" (None, a
+    404), which would skip or release the switch as having no routes, and not
+    TransientUpstreamError, since a retry gets the same answer until someone creates
+    a new version. Every caller refuses the switch with `l3_switch_unconfigured` and
+    loads no driver, and none reads it as a switch with no routes (WIRE-ORDER-14).
     """
 
 
@@ -120,7 +134,8 @@ def _raise_if_token_refused(resp, *, what: str) -> None:
     (issue #1216); return for any other answer, which the caller judges as before.
 
     For the latest-config, hypervisor, and secret reads, which deliberately keep
-    reading every other answer below 500 that is not a 200 as absent: a misread
+    reading every other answer below 500 that is not a 200 as absent (but for the
+    latest-config read's 409, StoredConfigRefused, issue #1842): a misread
     there degrades one connection, not a whole desired set, so they are not moved
     to the 404-only rule of _internal_record_found. A token refusal is the one
     answer that is common (every rotation) and stranding: read as absent it
@@ -245,10 +260,12 @@ async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
     Feeds L3 route provisioning (issue #20): the consumer has no acting user,
     so it reads the X-Internal-Token endpoint added for this purpose. Raises
     TransientUpstreamError on a 5xx or transport error, and since issue #1216 on
-    a 401 or 403 (_raise_if_token_refused), so the message NAKs and retries; any
-    other non-200 below 500 (no versions, unknown device) returns None, which
-    the caller treats as "no routes to provision" (or `l3_switch_unconfigured`
-    on the intent gate).
+    a 401 or 403 (_raise_if_token_refused), so the message NAKs and retries.
+    Raises StoredConfigRefused on a 409 (issue #1842: inventory refuses a latest
+    version stored nested past its bound), which every caller records as
+    `l3_switch_unconfigured`. Any other non-200 below 500 (no versions, unknown
+    device) returns None, which the caller treats as "no routes to provision" (or
+    `l3_switch_unconfigured` on the intent gate).
 
     When `client` is provided it is reused (per-event connection pooling, issue
     #137); when None a fresh client is opened for this one call as before.
@@ -263,6 +280,10 @@ async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
             timeout=10.0,
         )
         _raise_if_token_refused(resp, what=f"fetch latest config for device {device_id}")
+        if resp.status_code == 409:
+            raise StoredConfigRefused(
+                f"fetch latest config for device {device_id}: stored config refused (409)"
+            )
         if resp.status_code != 200:
             return None
         return resp.json()
@@ -364,7 +385,8 @@ async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIn
     because their None pins every pair on the switch; the other sibling _fetch_*
     helpers above (_fetch_latest_config, _fetch_hypervisor, _fetch_secret_value)
     keep the non-200-means-absent reading, which only degrades one connection, except
-    that since issue #1216 a 401 or 403 (a token rotation) raises there too; do
+    that since issue #1216 a 401 or 403 (a token rotation) raises there too, and
+    since issue #1842 the latest-config read's 409 raises StoredConfigRefused; do
     not "symmetrize" those with this branch. Only L1 rows are
     returned in the wires list; phase 1 wiring is L1 by construction, and a stray
     non-L1 row is ignored. The ``l3_routes`` field is additive on cabling's payload
@@ -414,10 +436,11 @@ class UpstreamReader:
     is one read through the fetcher of this module (_fetch_device, _fetch_template,
     _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
     _fetch_fork_intended_wires) over the reader's client, and that fetcher decides
-    what each answer means (a record, None, or TransientUpstreamError); nothing is
-    remembered. The get_* methods memoize on top of read_device, read_latest_config,
-    and read_template: dense topologies resolve many hops to a handful of switches,
-    and without memoization each switch would be read once per hop. The caches map:
+    what each answer means (a record, None, TransientUpstreamError, or for the latest
+    config StoredConfigRefused); nothing is remembered. The get_* methods memoize on
+    top of read_device, read_latest_config, and read_template: dense topologies
+    resolve many hops to a handful of switches, and without memoization each switch
+    would be read once per hop. The caches map:
       - device_cache: device_id to device dict | None
       - config_cache: device_id to latest config version dict | None
       - template_cache: template_id to template dict | None

@@ -7,6 +7,7 @@ client so we can assert the state transitions without timing.
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,7 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.services import apply_scheduler
+from app.services.apply_outcome import STORED_CONFIG_TOO_DEEP_DETAIL
 from app.services.apply_scheduler import (
     CREATOR_UNAUTHORIZED_ERROR,
     DRIVER_CANNOT_CONFIGURE_ERROR,
@@ -30,6 +32,7 @@ from app.services.apply_scheduler import (
     fire_job,
 )
 from herd_common.enums import TopologyType
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -571,6 +574,70 @@ async def test_fire_job_fails_when_version_was_deleted(monkeypatch):
         await db.refresh(job)
         assert job.status == "failed"
         assert "no longer exists" in (job.error or "")
+
+
+def _nested_config(levels: int) -> dict:
+    """A config object `levels` levels deep (the object itself is level 1)."""
+    value: object = "leaf"
+    for _ in range(levels - 1):
+        value = {"k": value}
+    return {"deep": value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "levels,refused",
+    [(JSON_OBJECT_MAX_DEPTH, False), (JSON_OBJECT_MAX_DEPTH + 1, True), (300, True)],
+    ids=["at-bound", "one-past", "300"],
+)
+async def test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution(
+    monkeypatch, caplog, levels, refused
+):
+    """Issue #1842: a scheduled job whose version stores a config nested past the
+    request bound fails with the fixed text the immediate apply answers, through the
+    claim's terminal write, and execution is never called; a version at the bound still
+    fires."""
+    async with TestSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        version, job = await _seed_version_and_job(db, scheduled_for=now)
+        version.config = _nested_config(levels)
+        await db.commit()
+
+        monkeypatch.setattr(
+            "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
+        )
+        _patch_creator_authorized(monkeypatch)
+        client = FakeClient(
+            post_responses={
+                "/execute/internal": FakeResponse(
+                    201, {"id": str(uuid.uuid4()), "status": "SUCCESS"}
+                ),
+            }
+        )
+        caplog.set_level(logging.INFO)
+        await fire_job(db, job, client)
+        await db.refresh(job)
+        warnings = [
+            (r.levelno, r.version_id, r.device_id)
+            for r in caplog.records
+            if getattr(r, "action", None) == "config_version_too_deep"
+        ]
+        assert warnings == (
+            [(logging.WARNING, str(version.id), str(version.device_id))] if refused else []
+        )
+        if refused:
+            assert (job.status, job.error, job.run_id) == (
+                "failed",
+                STORED_CONFIG_TOO_DEEP_DETAIL,
+                None,
+            )
+            assert job.fired_at is not None
+            assert client.posts == []
+        else:
+            assert (job.status, job.error) == ("success", None)
+            assert [body["method_kwargs"] for _url, body, _h in client.posts] == [
+                _nested_config(levels)
+            ]
 
 
 @pytest.mark.asyncio
