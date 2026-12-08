@@ -504,8 +504,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 
 **Surfaces.** `services/config/app/` (`main.py`, `config_store.py`, `auth.py`,
 `docker_ctl.py`, `restart_record.py`, `config_schema.py`, `auth_rules.py`, `oidc_rules.py`, `setting_rules.py`, `validation_errors.py`); the restarter,
-`infra/restarter/restarter.py`, the one HERD container that holds the Docker socket
-([ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
+`infra/restarter/restarter.py`, one of the two HERD containers that hold the Docker
+socket (the other is the socket proxy, OPS-GUARD-14;
+[ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
 `frontend/src/pages/ConfigPage.tsx`, `frontend/src/lib/configRestart.ts`, and `frontend/src/stores/configStore.ts`. The login page's use of `GET /status` is
 `identity-and-access.md` (IAM-UI-9).
 
@@ -2493,12 +2494,13 @@ page's Frontend card; the name links to the author's LinkedIn profile in a new t
 **What it does.** Static tests keep the deployment files honest: every setting can be set
 from `.env`, nothing but the gateway listens beyond the host, every published host port
 is a setting so a second stack can run beside the first, the gateway serves a
-certificate the checkout generated, and the images run the locked dependency set. The
+certificate the checkout generated, the gateway reads Docker only through a GET-only
+socket proxy, and the images run the locked dependency set. The
 frontend build fails when its bundle breaks its budget, and the frontend's nginx never
 lets a browser reuse a cached `index.html` without asking.
 
 **Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`,
-`docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
+`docker-compose.ai-mock.yml`, `.github/dependabot.yml`, `docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
 and `stack-down`, `scripts/check_gateway_ports_free.sh`, the service Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
 `infra/traefik/dynamic.yml`, and the unit tests under `tests/unit/` named below; the CI
 backend job (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
@@ -2584,13 +2586,13 @@ job, the gates' "Building frontend" step, and the frontend image build).
   Pinned by: `tests/unit/test_make_init.py` (`test_make_init_fills_exactly_the_shapes_compose_reads_as_unset`, `test_compose_reads_every_shape_as_the_table_says`, `test_a_second_run_changes_nothing_and_prints_no_value`, `test_a_created_file_differs_from_the_template_only_in_the_values_it_filled`, `test_an_absent_file_is_created_from_the_template_with_mode_0600_under_any_umask`, `test_an_existing_file_keeps_its_mode`, `test_the_first_run_names_each_key_and_prints_only_the_superadmin_password_once`, `test_a_blank_kek_in_an_existing_file_is_left_alone_with_a_note`, `test_a_blank_superadmin_seed_in_an_existing_file_is_left_alone`, `test_a_file_that_appears_while_it_runs_is_never_replaced`, `test_without_hard_links_a_file_or_link_that_appears_is_never_written`, `test_a_failed_write_leaves_no_temporary_file`, `test_a_signal_during_the_write_leaves_no_temporary_file`, `test_a_failed_replace_prints_no_file_data`, `test_a_written_file_git_would_stage_gets_a_warning`, `test_every_generated_value_is_fresh_and_needs_no_quoting`, `test_the_required_set_is_the_one_compose_and_the_config_service_require`, `test_nothing_runs_init_implicitly`, `test_make_init_creates_the_checkout_s_env_and_calls_no_docker`); `services/auth/tests/test_make_init_settings.py` (`test_auth_settings_load_from_the_generated_file`, `test_the_generated_superadmin_seed_passes_the_rules_the_seed_applies`); `services/secrets/tests/test_make_init_settings.py` (`test_the_secrets_service_boots_its_key_material_from_the_generated_file`)
 
 - **OPS-GUARD-6.** In `docker-compose.yml` and `docker-compose.override.yml` together,
-  the services whose mounts reach the Docker socket are exactly the restarter and
-  Traefik. A host path reaches it when, normalized, it is `/var/run/docker.sock`,
+  the services whose mounts reach the Docker socket are exactly the restarter and the
+  socket proxy, so Traefik holds none (issue #1424, OPS-GUARD-14). A host path reaches it when, normalized, it is `/var/run/docker.sock`,
   `/run/docker.sock`, or a directory above one of them by whole path components; the
   mount may be a bind, a named volume whose `driver_opts.device` is such a path, or a
   top-level `configs` or `secrets` file the service uses, and no such top-level entry
   may exist at all. No service uses `volumes_from` or `extends`, or a `network_mode` of
-  `service:` or `container:`. Traefik's socket mount names the socket itself. The
+  `service:` or `container:`. The
   restarter mounts exactly the socket at `/var/run/docker.sock`, is on the `herd-ctl`
   network only, publishes no port, carries no `traefik.*` label, and sets none of
   `user`, `devices`, `privileged`, `cap_add`, `pid`, `ipc`, `network_mode`, `configs`,
@@ -2600,10 +2602,10 @@ job, the gates' "Building frontend" step, and the frontend image build).
   and `no-new-privileges` (any of its three spellings), which the override does not
   change; its `HERD_COMPOSE_PROJECT` is one `${COMPOSE_PROJECT_NAME:?...}`
   substitution; and the services other than config that mount `herd-config` equal
-  `RESTART_SERVICES`, each read-only at `/etc/herd`. Traefik's other mounts and keys
-  are out of this guard's reach by decision; issue #1424 tracks its socket. \
-  Enforced in: `docker-compose.yml` (`restarter`, `herd-ctl`); `docker-compose.override.yml` (`config`) \
-  Pinned by: `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_traefik`, `test_restarter_is_on_herd_ctl_only_with_no_ports_or_gateway_route`, `test_only_config_and_restarter_join_the_internal_herd_ctl`, `test_restarter_runs_read_only_without_capabilities`, `test_restarter_project_is_the_compose_project_name`, `test_restart_allowlist_equals_the_services_that_read_config_json`, `test_reaches_socket_compares_whole_components`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`)
+  `RESTART_SERVICES`, each read-only at `/etc/herd`. The socket proxy's own definition
+  is OPS-GUARD-14's. \
+  Enforced in: `docker-compose.yml` (`restarter`, `herd-ctl`, `socket-proxy`); `docker-compose.override.yml` (`config`) \
+  Pinned by: `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_socket_proxy`, `test_restarter_is_on_herd_ctl_only_with_no_ports_or_gateway_route`, `test_only_config_and_restarter_join_the_internal_herd_ctl`, `test_restarter_runs_read_only_without_capabilities`, `test_restarter_project_is_the_compose_project_name`, `test_restart_allowlist_equals_the_services_that_read_config_json`, `test_reaches_socket_compares_whole_components`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`)
 - **OPS-GUARD-7.** Every `services/*/Dockerfile` ships a final stage that runs as a
   non-root user: the last `USER` of the final stage, or, when it has none, of the
   earlier stage its `FROM` names, followed through every such link; a stage built
@@ -2723,6 +2725,47 @@ job, the gates' "Building frontend" step, and the frontend image build).
   so it never follows another stack (issue #1745). \
   Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_logs_under_stack_follows_the_stacks_own_project`, `test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
+- **OPS-GUARD-14.** Traefik reads Docker only through the `socket-proxy` service
+  (`wollomatic/socket-proxy`, issue #1424, owner decision 2026-12-05). Traefik mounts no
+  Docker socket (OPS-GUARD-6); its one `--providers.docker.endpoint` is
+  `tcp://socket-proxy:2375`, it sets no environment variable whose name starts with
+  `DOCKER_` in any root compose file (the Docker client reads `DOCKER_HOST` after the
+  flag), it joins `herd-sock`, and it waits for the proxy to be healthy. The proxy's
+  command is exactly `-listenip=0.0.0.0`, `-proxyport=2375`, `-allowfrom=traefik`,
+  `-allowGET=(/_ping|/v1\.[0-9]+/(version|containers/json|containers/[0-9a-f]{64}/json|events))`,
+  `-allowhealthcheck`, `-watchdoginterval=60`, and `-stoponwatchdog`: GET is the one
+  method with an allowlist, so the proxy answers any other method 405 and a GET of any
+  other path 403. The proxy searches the path with `^` + that expression + `$`, so it
+  admits exactly `/_ping` and, under `/v1.<n>/`, `version`, `containers/json`,
+  `containers/<64 lowercase hex>/json`, and `events`, the requests Traefik's
+  discovery makes (its client's HEAD `/_ping` is refused, and it falls back to GET); a
+  container's export, archive, logs, or exec, a create, start, stop, or restart, and an
+  inspect by name or short id are refused. It answers only requests from the address
+  `traefik` resolves to (another peer's request is 403). The proxy runs
+  `wollomatic/socket-proxy` at a `MAJOR.MINOR.PATCH` tag of 1.13.0 or later (outside GHSA-c7vj-4cqh-8cv9) with a
+  digest, as uid `0:0` (the image's own user cannot open the root-owned socket without a
+  host-specific group id), mounts exactly the host's `/var/run/docker.sock` read-only
+  at the same path, joins `herd-sock` only, runs with `read_only: true`, a `cap_drop`
+  containing `ALL`, and `no-new-privileges`, uses the image's `/healthcheck`, carries no
+  `traefik.*` label, and in no root compose file sets an environment (which could add an
+  allowlist), an entrypoint, a published or exposed port, a profile, a privilege key, a
+  `container_name`, or a `userns_mode`; `docker-compose.override.yml`,
+  `docker-compose.ai-mock.yml`, and
+  `docker-compose.stack.yml` give it only `logging` and `labels` and give Traefik only
+  `logging`, `labels`, and `ports`. Only traefik and the proxy join `herd-sock`, which is
+  `internal: true`, not external, not renamed, and not aliased by another network's
+  `name`. Traefik sets no `container_name`, and no service in any root compose file has
+  a `network_mode` of `service:traefik` or `service:socket-proxy`, or any `container:`
+  value (which could name either), since sharing Traefik's network stack would give a
+  service the address the proxy answers without its listing `herd-sock`. A
+  `docker-compose` block of `.github/dependabot.yml` tracks the proxy image and does not
+  ignore all its updates. Residual exposure, by decision: a container
+  inspect returns the container's environment, and Traefik lists and inspects every
+  container on the host, so a flaw in Traefik can still read the environment of any
+  container on the host; it can no longer change one (ADR 0017, "Addendum: Traefik
+  behind a read-only socket proxy"). \
+  Enforced in: `docker-compose.yml` (`socket-proxy`, `herd-sock`, `traefik`); `docker-compose.stack.yml` (`socket-proxy`, `herd-sock`); `.github/dependabot.yml` (`docker-compose`) \
+  Pinned by: `tests/unit/test_socket_proxy_guard.py` (`test_the_proxy_admits_only_the_discovery_reads`, `test_the_allowlist_string_is_pinned_exactly`, `test_the_proxy_holds_the_socket_read_only_and_hardened`, `test_traefik_reads_docker_only_through_the_proxy`, `test_only_traefik_and_the_proxy_join_the_internal_herd_sock`, `test_dependabot_tracks_the_proxy_image`, `test_admits_reads_the_expression_as_the_proxy_anchors_it`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`, `test_the_dependabot_check_fails_when_the_proxy_is_not_kept_current`, `test_the_dependabot_check_passes_a_major_ignore`); `tests/unit/test_socket_proxy_requests.py` (`test_the_proxy_command_has_one_allow_flag_and_it_is_get`, `test_each_request_expects_the_status_the_proxy_gives`, `test_the_admitted_rows_are_the_discovery_reads_and_the_rest_are_refused`, `test_the_unversioned_version_is_a_refused_row`, `test_each_row_has_a_bare_path_and_a_method_wget_can_send`, `test_a_row_target_adds_the_query_after_the_filled_path`, `test_the_api_version_is_read_from_the_ping_headers`, `test_the_integration_test_sends_only_rows_of_the_table`, `test_the_scan_sees_a_hand_written_path_and_skips_docstrings`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/integration/test_socket_proxy.py` (`test_every_router_answers_through_the_gateway`, `test_traefik_holds_no_docker_socket`, `test_the_proxy_answers_the_discovery_reads`, `test_the_proxy_refuses_each_request_discovery_does_not_make`, `test_a_herd_net_only_service_cannot_resolve_the_proxy`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3278,6 +3321,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
 | Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s) | run count | Fail open: null (OPS-REPORT-12) |
 | Out (config) | restarter | `POST /restart` on `herd-ctl` (720 s) | Save and Restart | Reported as one `errors` entry with a fixed sentence; the restarter's body is passed through only in the expected shape (OPS-CONFIG-24) |
+| Out (traefik) | socket-proxy, then Docker | `GET /_ping`, the version, the container list, an inspect of each container, and the event stream, over `herd-sock` | route discovery | A refused or failed read leaves the routes Traefik last built; its provider retries with backoff (OPS-GUARD-14) |
 | Out (restarter) | Docker | the container list (10 s) and one restart per container (60 s each) over the host socket | Save and Restart | Reported in `errors` by exception class; nothing restarted when the project is unset (OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-28) |
 | In | every service | reads `config.json` at import | settings | A missing or corrupt file falls back to the environment (OPS-SET-3, OPS-SET-4) |
 
@@ -3339,7 +3383,7 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 |---|---|---|
 | Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `services/user-profile/tests/test_schema_at_start.py` (the service's own start, in a process of its own, against a SQLite file), `test_service_wiring_as_deployed.py`, `test_preferences_route_contract.py`, `test_preferences_row.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
 | Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py`; `services/reservations/tests/test_service_wiring_as_deployed.py` and `services/acl/tests/test_service_wiring_as_deployed.py` (`app.main` imported in a subprocess with what compose passes: the JSON log, the access log, and CORS, and for acl the pool); `services/acl/tests/test_schema_start_as_deployed.py` (acl's start through its own lifespan in a subprocess, on a fresh schema and on one a newer build stamped) | httpx against the app |
-| Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
+| Integration (running stack) | `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
 | Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py` | No browser test covers the health badge or the help link |
 
@@ -3361,6 +3405,11 @@ run against a stack; so were the large canvas save and the 1 MiB fork canvas sav
 OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests and a
 production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
 browser suite was run against the split bundle.
+OPS-GUARD-14 was added for issue #1424 with its unit guard run; the request set
+Traefik's discovery makes was read from Traefik v3.8.0's provider and its Docker client
+(moby client v0.6.0), and the proxy's matching from its 1.14.0 source, not observed on
+a daemon; `tests/integration/test_socket_proxy.py` was written and not run against a
+stack.
 OPS-GUARD-11 was added for issue #1310 with its unit and functional tests run (every
 line shape checked against real `docker compose config`, no daemon); the review ran
 `make init` then a stack start in an isolated compose project, which no automated suite
@@ -3439,11 +3488,23 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
   replicas count separately, and a cross-source wait applies to the operator too
   (OPS-CONFIG-22). Recorded in the module docstring of
   `services/config/app/login_limits.py`.
-- The restarter runs as root inside its container, because the host's Docker socket
-  is root-owned, and Traefik still holds the full socket for discovery; the restarter
-  is hardened instead (OPS-GUARD-6, OPS-GUARD-7). Recorded in
-  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md); issue #1424
-  tracks Traefik.
+- The restarter and the socket proxy run as root inside their containers, because the
+  host's Docker socket is root-owned; both are hardened instead (OPS-GUARD-6,
+  OPS-GUARD-7, OPS-GUARD-14). Recorded in
+  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md).
+- Traefik's discovery reads through the socket proxy include a container inspect, which
+  returns the container's environment, of every container on the host, so a flaw in
+  Traefik can still read other containers' settings, though it can change none
+  (OPS-GUARD-14). The proxy judges a request by method and path only: it does not check
+  the query string, so the container list and the inspect accept `size=1` (the daemon
+  then computes container sizes, reading the host's disk) and the event stream accepts
+  `since=` (past events the daemon still holds); the event stream covers every
+  container on the host, and an exec event carries the command line the exec ran. The
+  proxy's read-only mount of the socket protects nothing by itself, since a read-only
+  bind mount does not stop a `connect` to a socket; the protection is the filtering.
+  Recorded in
+  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md), "Addendum:
+  Traefik behind a read-only socket proxy".
 - The config service's restart set is an allowlist (OPS-CONFIG-14): a new service is
   not restarted until it mounts the config file, when the guard makes the list follow.
   Recorded in [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md).
