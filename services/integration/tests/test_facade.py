@@ -670,3 +670,285 @@ async def test_reservation_id_is_forwarded_in_canonical_form(monkeypatch, method
     assert len(seen) == 1
     suffix = template.format(rid=str(rid)).removeprefix("/reservations")
     assert seen[0] == f"{facade.settings.reservations_service_url}{suffix}"
+
+
+# --- every forwarding route relays an upstream error (INTEG-FACADE-12, -13) ----
+
+# Every facade route that forwards to reservations, as (method, path template).
+_FORWARDING_ROUTES = [
+    ("POST", "/reservations"),
+    ("GET", "/reservations"),
+    ("GET", "/reservations/{rid}"),
+    ("DELETE", "/reservations/{rid}"),
+    ("PUT", "/reservations/{rid}/release"),
+    ("GET", "/reservations/{rid}/wiring-status"),
+]
+
+# (upstream status, upstream body as raw bytes, the `detail` the facade answers).
+_UPSTREAM_ERRORS = {
+    "string-detail": (404, b'{"detail": "Reservation not found"}', "Reservation not found"),
+    "object-detail": (
+        409,
+        b'{"detail": {"error": "conflict", "device_ids": ["d1"]}}',
+        {"error": "conflict", "device_ids": ["d1"]},
+    ),
+    "list-detail": (422, b'{"detail": [{"msg": "bad"}]}', [{"msg": "bad"}]),
+    "object-without-detail": (500, b'{"message": "boom"}', {"message": "boom"}),
+    "json-list-body": (400, b'["a", "b"]', ["a", "b"]),
+    "plain-text": (502, b"bad gateway from the proxy", "bad gateway from the proxy"),
+    "empty-body": (503, b"", "Upstream error"),
+    "forbidden": (403, b'{"detail": "Not your reservation"}', "Not your reservation"),
+}
+
+
+@pytest.mark.parametrize(
+    "method,template", _FORWARDING_ROUTES, ids=[f"{m} {t}" for m, t in _FORWARDING_ROUTES]
+)
+@pytest.mark.parametrize("case", list(_UPSTREAM_ERRORS))
+async def test_every_route_answers_an_upstream_error_with_its_status_and_detail(
+    monkeypatch, method, template, case
+):
+    """INTEG-FACADE-12 and -13 on every forwarding route: a non-2xx upstream answer
+    is the same status, and the `detail` is the upstream JSON `detail` when the body
+    is an object holding one, else the whole JSON body, else the raw text, else
+    `Upstream error` for an empty body. No route answers a 2xx for it."""
+    status, raw, detail = _UPSTREAM_ERRORS[case]
+
+    def handler(method_, url, headers, json, params):
+        return httpx.Response(status, content=raw)
+
+    _install_handler(monkeypatch, handler)
+    path = template.format(rid=uuid.uuid4())
+    kwargs = {"json": _create_body()} if method == "POST" else {}
+    async with _client() as c:
+        resp = await c.request(method, path, headers=_auth(_token()), **kwargs)
+
+    assert (resp.status_code, resp.json()) == (status, {"detail": detail})
+
+
+# --- topology_id in both directions (INTEG-FACADE-3, -5) ----------------------
+
+
+@pytest.mark.parametrize("given", ["a topology", "none"])
+async def test_a_create_forwards_the_topology_id_as_given_or_null(monkeypatch, given):
+    """The create forwards `topology_id` as the canonical id the caller gave, and
+    null (the key present) when the caller gave none."""
+    topology_id = uuid.uuid4() if given == "a topology" else None
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(201, json=_sample_internal())
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(topology_id=str(topology_id).upper() if topology_id else None)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert resp.status_code == 201, resp.text
+    assert "topology_id" in CAPTURED["json"]
+    assert CAPTURED["json"]["topology_id"] == (str(topology_id) if topology_id else None)
+
+
+# The routes whose answer is a v1 reservation view, or a list of them.
+_VIEW_ROUTES = [
+    ("POST", "/reservations"),
+    ("GET", "/reservations"),
+    ("GET", "/reservations/{rid}"),
+    ("PUT", "/reservations/{rid}/release"),
+]
+
+
+@pytest.mark.parametrize("method,template", _VIEW_ROUTES, ids=[f"{m} {t}" for m, t in _VIEW_ROUTES])
+async def test_every_reservation_answer_carries_the_upstream_topology_id(
+    monkeypatch, method, template
+):
+    """Every v1 view of a reservation (create, list, get, release) carries the
+    upstream's `topology_id`; one with none carries null."""
+    linked = _sample_internal()
+    linked["topology_id"] = str(uuid.uuid4())
+    unlinked = _sample_internal()
+
+    def handler(method_, url, headers, json, params):
+        if method_ == "GET" and url.endswith("/"):
+            return httpx.Response(
+                200, json={"items": [linked, unlinked], "total": 2, "skip": 0, "limit": 50}
+            )
+        return httpx.Response(201 if method_ == "POST" else 200, json=linked)
+
+    _install_handler(monkeypatch, handler)
+    path = template.format(rid=linked["id"])
+    kwargs = {"json": _create_body()} if method == "POST" else {}
+    async with _client() as c:
+        resp = await c.request(method, path, headers=_auth(_token()), **kwargs)
+
+    assert resp.is_success, resp.text
+    data = resp.json()
+    if "items" in data:
+        assert [item["topology_id"] for item in data["items"]] == [linked["topology_id"], None]
+    else:
+        assert data["topology_id"] == linked["topology_id"]
+
+
+# --- the list's skip and limit (INTEG-FACADE-6, -7) ----------------------------
+
+
+@pytest.mark.parametrize(
+    "query,forwarded",
+    [
+        ({}, {"skip": "0", "limit": "50"}),
+        ({"skip": 0, "limit": 1}, {"skip": "0", "limit": "1"}),
+        ({"skip": 1, "limit": 500}, {"skip": "1", "limit": "500"}),
+        ({"limit": 499}, {"skip": "0", "limit": "499"}),
+    ],
+    ids=["defaults", "lowest", "highest-limit", "skip-default-only"],
+)
+async def test_the_list_forwards_skip_and_limit_inside_their_bounds(monkeypatch, query, forwarded):
+    """`skip` is at least 0 (default 0) and `limit` 1 to 500 (default 50); a value
+    on either edge is accepted and forwarded as given, an omitted one as its
+    default."""
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json={"items": [], "total": 0, "skip": 0, "limit": 50})
+
+    _install_handler(monkeypatch, handler)
+    async with _client() as c:
+        resp = await c.get("/reservations", params=query, headers=_auth(_token()))
+
+    assert resp.status_code == 200, resp.text
+    assert CAPTURED["params"] == forwarded
+
+
+@pytest.mark.parametrize(
+    "query,item",
+    [
+        (
+            {"skip": -1},
+            {
+                "type": "greater_than_equal",
+                "loc": ["query", "skip"],
+                "msg": "Input should be greater than or equal to 0",
+            },
+        ),
+        (
+            {"limit": 0},
+            {
+                "type": "greater_than_equal",
+                "loc": ["query", "limit"],
+                "msg": "Input should be greater than or equal to 1",
+            },
+        ),
+        (
+            {"limit": 501},
+            {
+                "type": "less_than_equal",
+                "loc": ["query", "limit"],
+                "msg": "Input should be less than or equal to 500",
+            },
+        ),
+    ],
+    ids=["skip-below-0", "limit-below-1", "limit-above-500"],
+)
+async def test_the_list_refuses_skip_and_limit_outside_their_bounds(monkeypatch, query, item):
+    """One past either edge is the validation envelope naming the parameter, and
+    nothing is forwarded."""
+
+    def handler(method, url, headers, json, params):
+        raise AssertionError("nothing may be forwarded")
+
+    _install_handler(monkeypatch, handler)
+    CAPTURED.clear()
+    async with _client() as c:
+        resp = await c.get("/reservations", params=query, headers=_auth(_token()))
+
+    assert (resp.status_code, resp.json()) == (422, {"detail": [item]})
+    assert CAPTURED == {}
+
+
+async def test_the_list_falls_back_to_zero_and_the_callers_paging_when_upstream_omits_them(
+    monkeypatch,
+):
+    """INTEG-FACADE-7: an upstream answer without `total`, `skip`, or `limit`
+    answers `total` 0 and the caller's own `skip` and `limit`."""
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json={"items": [_sample_internal()]})
+
+    _install_handler(monkeypatch, handler)
+    async with _client() as c:
+        resp = await c.get("/reservations", params={"skip": 3, "limit": 7}, headers=_auth(_token()))
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert (data["total"], data["skip"], data["limit"], len(data["items"])) == (0, 3, 7, 1)
+
+
+# --- the create body's own bounds (INTEG-FACADE-4) -----------------------------
+
+
+def _device_ids(count: int) -> list[str]:
+    return [str(uuid.uuid4()) for _ in range(count)]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"device_ids": _device_ids(1)},
+        {"device_ids": _device_ids(200)},
+        {"purpose": "p" * 2000},
+    ],
+    ids=["one-device", "200-devices", "2000-character-purpose"],
+)
+async def test_a_create_on_the_edge_of_its_bounds_is_forwarded(monkeypatch, extra):
+    def handler(method, url, headers, json, params):
+        return httpx.Response(201, json=_sample_internal())
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(**extra)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert resp.status_code == 201, resp.text
+    assert CAPTURED["json"]["device_ids"] == body["device_ids"]
+    assert CAPTURED["json"]["purpose"] == body.get("purpose")
+
+
+@pytest.mark.parametrize(
+    "extra,item",
+    [
+        (
+            {"device_ids": []},
+            {
+                "type": "too_short",
+                "loc": ["body", "device_ids"],
+                "msg": "List should have at least 1 item after validation, not 0",
+            },
+        ),
+        (
+            {"device_ids": _device_ids(201)},
+            {
+                "type": "too_long",
+                "loc": ["body", "device_ids"],
+                "msg": "List should have at most 200 items after validation, not 201",
+            },
+        ),
+        (
+            {"purpose": "p" * 2001},
+            {
+                "type": "too_long",
+                "loc": ["body", "purpose"],
+                "msg": "Value should have at most 2000 items after validation, not 2001",
+            },
+        ),
+    ],
+    ids=["no-device", "201-devices", "2001-character-purpose"],
+)
+async def test_a_create_one_past_its_bounds_is_refused_before_any_forward(monkeypatch, extra, item):
+    def handler(method, url, headers, json, params):
+        raise AssertionError("nothing may be forwarded")
+
+    _install_handler(monkeypatch, handler)
+    CAPTURED.clear()
+    async with _client() as c:
+        resp = await c.post("/reservations", json=_create_body(**extra), headers=_auth(_token()))
+
+    assert (resp.status_code, resp.json()) == (422, {"detail": [item]})
+    assert CAPTURED == {}

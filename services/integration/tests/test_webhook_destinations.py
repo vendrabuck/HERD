@@ -8,6 +8,7 @@ attribute `destination.resolver`; tests/conftest.py points it at a fixed public
 answer and each test here replaces it as needed, so no test touches DNS.
 """
 
+import dataclasses
 import logging
 import socket
 import uuid
@@ -113,6 +114,24 @@ async def _subscription_count(session_factory) -> int:
         ("::", "IPv6 unspecified"),
         ("::ffff:10.0.0.5", "IPv4-mapped private"),
     ],
+    # Explicit ids: an IPv6 address's "::" in a generated id breaks tools that split
+    # a test id on "::" (the mutation harness could not map these results).
+    ids=[
+        "ipv4-loopback",
+        "rfc1918-class-a",
+        "rfc1918-class-b-compose-network",
+        "rfc1918-class-c",
+        "ipv4-link-local-metadata",
+        "shared-address-space",
+        "ipv4-multicast",
+        "ipv4-unspecified",
+        "ipv6-loopback",
+        "ipv6-unique-local",
+        "ipv6-link-local",
+        "ipv6-multicast",
+        "ipv6-unspecified",
+        "ipv4-mapped-private",
+    ],
 )
 async def test_webhook_target_must_be_public(session_factory, monkeypatch, address, why):
     monkeypatch.setattr(destination, "resolver", _resolver([address]))
@@ -154,6 +173,7 @@ async def test_webhook_target_refused_when_host_does_not_resolve(
 @pytest.mark.parametrize(
     "url",
     ["http://127.0.0.1:8000/hook", "http://[::1]/hook", "http://10.0.0.5/hook", "http:///hook"],
+    ids=["ipv4-loopback-with-port", "ipv6-loopback", "rfc1918", "no-host"],
 )
 async def test_webhook_target_ip_literal_is_judged_without_resolving(
     session_factory, monkeypatch, url
@@ -218,10 +238,60 @@ def test_parse_allowed_hosts_empty_admits_nothing():
     assert allowed.networks == ()
 
 
-@pytest.mark.parametrize("bad", ["10.0.0.0/33", "integration/8", "fd00::/200"])
+@pytest.mark.parametrize(
+    "bad",
+    ["10.0.0.0/33", "integration/8", "fd00::/200"],
+    ids=["ipv4-prefix-33", "a-name-with-a-prefix", "ipv6-prefix-200"],
+)
 def test_malformed_cidr_refuses_to_boot(bad):
     with pytest.raises(ValueError, match="WEBHOOK_ALLOWED_HOSTS entry"):
         Settings(webhook_allowed_hosts=bad)
+
+
+@pytest.mark.parametrize(
+    "entry,inside,outside",
+    [
+        ("10.1.2.3/8", "10.200.0.1", "192.168.0.1"),
+        ("172.18.0.5/16", "172.18.250.9", "172.19.0.1"),
+        ("fd00::1/8", "fd12::5", "fe80::1"),
+    ],
+    ids=["ipv4-host-bits", "ipv4-compose-host-bits", "ipv6-host-bits"],
+)
+async def test_a_cidr_entry_with_host_bits_set_admits_its_whole_network(
+    session_factory, monkeypatch, entry, inside, outside
+):
+    """An entry written as an address with a prefix (`10.1.2.3/8`) loads, and
+    stands for its network: an address inside it is admitted, one outside is not."""
+    loaded = Settings(webhook_allowed_hosts=entry).webhook_allowed_hosts
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", loaded)
+    monkeypatch.setattr(destination, "resolver", _resolver([inside]))
+    assert (await _register(session_factory, "http://receiver.internal/hook")).status_code == 201
+    monkeypatch.setattr(destination, "resolver", _resolver([outside]))
+    resp = await _register(session_factory, "http://receiver.internal/hook")
+    assert (resp.status_code, resp.json()) == (422, {"detail": REFUSED})
+
+
+async def test_the_loaded_allowlist_setting_is_the_one_registration_applies(
+    session_factory, monkeypatch
+):
+    """WEBHOOK_ALLOWED_HOSTS, once validated at load, keeps its text: a named host
+    and a CIDR from it admit what they name."""
+    loaded = Settings(webhook_allowed_hosts="receiver.internal, 172.16.0.0/12")
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", loaded.webhook_allowed_hosts)
+    monkeypatch.setattr(destination, "resolver", _resolver(["10.9.9.9"]))
+    assert (await _register(session_factory, "http://receiver.internal/hook")).status_code == 201
+    monkeypatch.setattr(destination, "resolver", _resolver(["172.18.0.5"]))
+    assert (await _register(session_factory, "http://other.internal/hook")).status_code == 201
+    monkeypatch.setattr(destination, "resolver", _resolver(["10.9.9.9"]))
+    assert (await _register(session_factory, "http://other.internal/hook")).status_code == 422
+
+
+def test_a_parsed_allowlist_cannot_be_changed():
+    allowed = destination.parse_allowed_hosts("integration, 10.0.0.0/8")
+    for field, value in (("names", frozenset({"anything"})), ("networks", ())):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(allowed, field, value)
+    assert allowed.names == frozenset({"integration"})
 
 
 def test_default_resolver_is_the_shared_one():
