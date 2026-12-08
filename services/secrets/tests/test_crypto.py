@@ -39,8 +39,20 @@ def test_load_kek_wrong_length():
 
 
 def test_load_kek_names_the_variable():
-    with pytest.raises(crypto.KekError, match="SECRETS_KEK_PREVIOUS"):
-        crypto.load_kek("", var_name="SECRETS_KEK_PREVIOUS")
+    """Every refusal names the variable it was given, wherever the message names one."""
+    variable = "SECRETS_KEK_PREVIOUS"
+    with pytest.raises(crypto.KekError) as refused:
+        crypto.load_kek("", var_name=variable)
+    assert str(refused.value) == (
+        f"{variable} is not set. The secrets service refuses to start without key "
+        f"material: set {variable} to a base64-encoded 32-byte key."
+    )
+    with pytest.raises(crypto.KekError) as refused:
+        crypto.load_kek("not-base64!!!", var_name=variable)
+    assert str(refused.value).startswith(f"{variable} is not valid base64: ")
+    with pytest.raises(crypto.KekError) as refused:
+        crypto.load_kek(base64.b64encode(b"short").decode(), var_name=variable)
+    assert str(refused.value) == f"{variable} must decode to exactly 32 bytes, got 5."
 
 
 def test_value_round_trip():
