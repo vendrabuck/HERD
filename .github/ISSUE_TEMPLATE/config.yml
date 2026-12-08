@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/vendrabuck/HERD/security/policy
+    about: Report suspected vulnerabilities privately, as SECURITY.md describes, never in a public issue.
+  - name: User Manual
+    url: https://vendrabuck.github.io/HERD/manual/
+    about: How to use HERD, searchable from every page.
