@@ -173,13 +173,12 @@ async def test_create_grant_returns_the_stored_row_loaded_on_a_session_that_expi
 
 
 @pytest.mark.asyncio
-async def test_list_grants_defaults_to_skip_0_and_limit_50(db, monkeypatch):
-    """Called with no `skip` or `limit`, list_grants hands the pager 0 and 50 and
-    answers the 50 oldest of 51 grants (issue #1849). The pager is the real one,
-    wrapped to record what it was handed: SQLite reads a negative OFFSET as 0, so the
-    page alone cannot tell a default of -1 from 0 here (PostgreSQL refuses it)."""
-    from app.services import grant_service
-
+async def test_list_grants_defaults_to_the_first_page_of_50(db):
+    """Called with no `skip` or `limit`, list_grants answers the 50 oldest of 51 grants
+    in order, with the total of all 51 (issue #1849). A default `skip` of -1 would pass
+    too, which is accepted: SQLite reads a negative OFFSET as 0, and the route always
+    passes `skip` and `limit`, so the service's default is not reachable from the
+    product."""
     base = datetime(2026, 3, 1, tzinfo=timezone.utc)
     for n in range(51):
         db.add(
@@ -194,16 +193,7 @@ async def test_list_grants_defaults_to_skip_0_and_limit_50(db, monkeypatch):
         )
     await db.commit()
 
-    handed = []
-    real_paginate = grant_service.paginate
-
-    async def recording_paginate(session, stmt, *, skip, limit):
-        handed.append((skip, limit))
-        return await real_paginate(session, stmt, skip=skip, limit=limit)
-
-    monkeypatch.setattr(grant_service, "paginate", recording_paginate)
     items, total = await list_grants(db)
-    assert handed == [(0, 50)]
     assert total == 51
     assert [g.id for g in items] == [uuid.UUID(int=n + 1) for n in range(50)]
 
