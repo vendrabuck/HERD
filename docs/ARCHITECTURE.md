@@ -29,13 +29,15 @@ Each service has its own Docker container, its own Alembic migration chain, and 
 
 One more container is not a service: the `restarter` (`infra/restarter/`), a standard-library HTTP server that holds the Docker socket so the gateway-routed config service does not. Its only caller is the config service's Save and Restart, over `herd-ctl`, an internal network only the two of them join; it restarts the services that read `config.json` in its own compose project ([ADR 0017](design/0017-config-restart-without-the-docker-socket.md)).
 
+A second one is the `socket-proxy` (`wollomatic/socket-proxy`, issue #1424): Traefik discovers its routes from container labels through it rather than through a mounted Docker socket. It holds the socket read-only and forwards only GET requests for ping, the daemon version, the container list, one container's inspect, and the event stream, refusing every other request, so the gateway, which parses every outside request, can read container labels but cannot create, start, stop, or exec into a container or read a container's files. Only Traefik and the proxy join its network, `herd-sock`, which is internal ([ADR 0017](design/0017-config-restart-without-the-docker-socket.md), addendum).
+
 ## Cross-cutting technology
 
 - **Python 3.12** with async FastAPI + SQLAlchemy 2.x + asyncpg. Unit tests use SQLite in-memory via aiosqlite.
 - **TypeScript + React 19** for the frontend; React Flow for the topology canvas; Zustand + TanStack Query for state.
 - **uv workspace** manages Python deps; `herd-common` is the shared package with auth factory, logging, retry, and config-loader utilities, plus single copies of shared rules: `public_address` (the public-address predicate behind webhook destinations and the assistant's web documentation fetch), `config_redaction` (masking a driver call's stored keyword arguments, and the stored configurations and run rows the assistant relays to the model provider), and `rehearsal` (the rolled-back session every bulk import dry run runs on).
 - **Alembic** for migrations. Unit tests use `Base.metadata.create_all` and don't run migrations; integration/prod do.
-- **Traefik v3** for TLS termination and path-prefix routing. File provider dynamic config.
+- **Traefik v3** for TLS termination and path-prefix routing. File provider dynamic config; the Docker provider reads container labels through the GET-only socket proxy.
 - **Docker Compose** is the target; each service has a Dockerfile.
 
 ## Auth and RBAC
