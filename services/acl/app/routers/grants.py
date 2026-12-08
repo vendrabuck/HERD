@@ -105,7 +105,11 @@ async def create_grant_endpoint(
 @router.get("/grants", response_model=PaginatedGrantResponse)
 async def list_grants_endpoint(
     group_id: uuid.UUID | None = Query(default=None),
-    resource_type: ColumnText | None = Query(default=None),
+    # The NUL refusal (IAM-ACL-15) answers first, then the check every acl route
+    # takes a resource type through (IAM-ACL-1, IAM-ACL-6); no filter lists all.
+    resource_type: Annotated[ColumnText, AfterValidator(one_of_resource_types)] | None = Query(
+        default=None
+    ),
     resource_id: uuid.UUID | None = Query(default=None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),

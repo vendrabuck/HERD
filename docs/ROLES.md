@@ -420,7 +420,9 @@ GET /api/acl/grants
 Authorization: Bearer <admin-token>
 ```
 
-Supports query filters: `group_id`, `resource_type`, `resource_id`.
+Supports query filters: `group_id`, `resource_type`, `resource_id`. A `resource_type`
+outside the values a grant takes answers 422, as the check does, never an empty list;
+leaving the filter out lists every type.
 
 ### Create a grant
 

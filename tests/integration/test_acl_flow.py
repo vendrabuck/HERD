@@ -197,3 +197,41 @@ async def test_resource_list_refuses_a_value_the_check_refuses(
         )
     finally:
         await admin_client.delete(f"/acl/grants/{grant_id}")
+
+
+async def test_grant_list_filter_refuses_a_type_the_check_refuses(admin_client, member_group):
+    """The admin's grant list filters a granted device by `device`, and answers a type
+    outside the check's set with the check's 422, never an empty list (#1852)."""
+    group_id = member_group["group"]["id"]
+    temp_device_id = str(uuid.uuid4())
+
+    grant_id = await _grant(admin_client, group_id, temp_device_id, "view")
+    try:
+        listed = await admin_client.get(
+            "/acl/grants",
+            params={"group_id": group_id, "resource_type": "device"},
+        )
+        assert listed.status_code == 200, listed.text
+        assert [item["id"] for item in listed.json()["items"]] == [grant_id]
+
+        refused = await admin_client.get(
+            "/acl/grants",
+            params={"group_id": group_id, "resource_type": "devices"},
+        )
+        assert (refused.status_code, refused.json()) == (
+            422,
+            {
+                "detail": [
+                    {
+                        "type": "value_error",
+                        "loc": ["query", "resource_type"],
+                        "msg": (
+                            "Value error, resource_type must be one of: "
+                            "device, reservation, secret, topology"
+                        ),
+                    }
+                ]
+            },
+        )
+    finally:
+        await admin_client.delete(f"/acl/grants/{grant_id}")
