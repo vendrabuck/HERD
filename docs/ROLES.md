@@ -517,7 +517,9 @@ GET /api/acl/resources?user_id=<uuid>&resource_type=device&permission=view
 Authorization: Bearer <any-authenticated-token>
 ```
 
-Returns resource IDs the user can access with the given permission level.
+Returns resource IDs the user can access with the given permission level. A
+`resource_type` or `permission` outside the values a grant takes answers 422, as
+the check does, never an empty list.
 
 ### Check a permission (internal)
 

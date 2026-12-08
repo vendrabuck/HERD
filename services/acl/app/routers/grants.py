@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import ADMIN_ROLES, make_auth_dependencies
 from herd_common.column_text import ColumnText
+from pydantic import AfterValidator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,8 @@ from app.schemas.grant import (
     GrantResponse,
     PaginatedGrantResponse,
     ResourceRef,
+    one_of_permissions,
+    one_of_resource_types,
 )
 from app.services.auth_client import fetch_user_groups
 from app.services.grant_service import (
@@ -190,8 +193,10 @@ async def batch_check_endpoint(
 @router.get("/resources", response_model=list[ResourceRef])
 async def get_resources_endpoint(
     user_id: Annotated[uuid.UUID, Query()],
-    resource_type: Annotated[ColumnText, Query()],
-    permission: Annotated[ColumnText, Query()],
+    # The NUL refusal (IAM-ACL-15) answers first, then the check routes' own
+    # value check (IAM-ACL-11).
+    resource_type: Annotated[ColumnText, AfterValidator(one_of_resource_types), Query()],
+    permission: Annotated[ColumnText, AfterValidator(one_of_permissions), Query()],
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),

@@ -139,3 +139,61 @@ async def test_manage_implies_view_e2e(admin_client, user_client, member_group):
         assert check["allowed"] is True, check
     finally:
         await admin_client.delete(f"/acl/grants/{grant_id}")
+
+
+async def test_resource_list_refuses_a_value_the_check_refuses(
+    admin_client, user_client, member_group
+):
+    """The resource list lists a granted device for `view`, and answers a permission or
+    a type outside the check's sets with the check's 422, never an empty list (#1852)."""
+    group_id = member_group["group"]["id"]
+    user_id = member_group["user_id"]
+    temp_device_id = str(uuid.uuid4())
+
+    grant_id = await _grant(admin_client, group_id, temp_device_id, "view")
+    try:
+        listed = await user_client.get(
+            "/acl/resources",
+            params={"user_id": user_id, "resource_type": "device", "permission": "view"},
+        )
+        assert listed.status_code == 200, listed.text
+        assert {"resource_type": "device", "resource_id": temp_device_id} in listed.json()
+
+        refused_permission = await user_client.get(
+            "/acl/resources",
+            params={"user_id": user_id, "resource_type": "device", "permission": "edit"},
+        )
+        assert (refused_permission.status_code, refused_permission.json()) == (
+            422,
+            {
+                "detail": [
+                    {
+                        "type": "value_error",
+                        "loc": ["query", "permission"],
+                        "msg": "Value error, permission must be one of: manage, view",
+                    }
+                ]
+            },
+        )
+
+        refused_type = await user_client.get(
+            "/acl/resources",
+            params={"user_id": user_id, "resource_type": "devices", "permission": "view"},
+        )
+        assert (refused_type.status_code, refused_type.json()) == (
+            422,
+            {
+                "detail": [
+                    {
+                        "type": "value_error",
+                        "loc": ["query", "resource_type"],
+                        "msg": (
+                            "Value error, resource_type must be one of: "
+                            "device, reservation, secret, topology"
+                        ),
+                    }
+                ]
+            },
+        )
+    finally:
+        await admin_client.delete(f"/acl/grants/{grant_id}")

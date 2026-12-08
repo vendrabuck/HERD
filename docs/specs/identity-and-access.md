@@ -1710,9 +1710,15 @@ in section 5 (`services/acl/app/routers/grants.py`).
 
 - **IAM-ACL-1.** A grant names a group, a resource type in {`device`, `topology`,
   `reservation`, `secret`}, a resource id, and a permission in {`view`, `manage`}; any
-  other type or permission answers 422. \
-  Enforced in: `services/acl/app/schemas/grant.py` (`GrantCreateRequest`, `VALID_RESOURCE_TYPES`, `VALID_PERMISSIONS`) \
-  Pinned by: `services/acl/tests/test_grants.py` (`test_create_grant_invalid_resource_type`, `test_create_grant_invalid_permission`)
+  other type or permission answers 422. The grant create, the check, the internal
+  check, the batch check, and the resource list (IAM-ACL-11) take the two values
+  through one check each, so they accept and refuse the same values the same way: each
+  refused value is one 422 item of type `value_error` at the field, whose message is
+  `Value error, resource_type must be one of: device, reservation, secret, topology` or
+  `Value error, permission must be one of: manage, view`. The value is compared
+  exactly: a case change or a surrounding space is refused. \
+  Enforced in: `services/acl/app/schemas/grant.py` (`GrantCreateRequest`, `VALID_RESOURCE_TYPES`, `VALID_PERMISSIONS`, `one_of_resource_types`, `one_of_permissions`, `ResourceType`, `Permission`) \
+  Pinned by: `services/acl/tests/test_grants.py` (`test_create_grant_invalid_resource_type`, `test_create_grant_invalid_permission`); `services/acl/tests/test_permission_and_type_values.py` (`test_the_accepted_values_are_the_two_sets`, `test_grant_create_stores_each_accepted_value`, `test_each_route_refuses_a_permission_outside_the_set`, `test_each_route_refuses_a_resource_type_outside_the_set`, `test_each_route_refuses_both_values_with_one_item_each`, `test_every_permission_and_type_parameter_takes_the_one_check`)
 - **IAM-ACL-2.** A grant is unique on group, type, resource, and permission (409 `This
   grant already exists`); the same resource with the other permission is a separate
   grant. \
@@ -1759,10 +1765,14 @@ in section 5 (`services/acl/app/routers/grants.py`).
   Pinned by: `services/acl/tests/test_schema_bounds.py` (`test_batch_check_resource_ids_over_cap_rejected`); `services/acl/tests/test_grant_service_unit.py` (`test_batch_check_no_groups_returns_all_false_keyed_by_str`, `test_batch_check_preserves_input_ordering`); `services/acl/tests/test_grant_query_predicates.py` (`test_batch_check_refuses_a_row_one_column_away`, `test_batch_check_admits_only_through_the_matching_row`, `test_batch_check_query_reads_only_the_asked_for_resources`, `test_batch_route_refuses_a_row_one_column_away`)
 - **IAM-ACL-11.** The resource list answers the resources of the asked-for type on which
   any of the user's groups holds the asked-for permission (a `view` list also counts
-  `manage`; a list for any other permission counts only grants of that permission),
-  each resource id at most once. \
-  Enforced in: `services/acl/app/services/grant_service.py` (`get_accessible_resources`) \
-  Pinned by: `services/acl/tests/test_grant_service_unit.py` (`test_get_accessible_resources_deduplicates`); `services/acl/tests/test_grant_query_predicates.py` (`test_accessible_resources_leave_out_a_row_one_column_away`, `test_accessible_resources_count_a_manage_grant_for_view_and_manage_only`, `test_resources_route_leaves_out_a_row_one_column_away`, `test_resources_route_counts_a_manage_grant_for_view_and_manage_only`)
+  `manage`; a `manage` list counts only `manage`), each resource id at most once. A
+  `resource_type` or `permission` query value outside the sets of IAM-ACL-1 answers 422
+  with the check's message, one item at `["query", "<name>"]` for each refused value,
+  the type first, before any group lookup or query; before issue #1852 the list took
+  both as free text and answered 200 with an empty list. A value holding a NUL
+  character is refused as IAM-ACL-15 says instead. \
+  Enforced in: `services/acl/app/services/grant_service.py` (`get_accessible_resources`); `services/acl/app/routers/grants.py` (`get_resources_endpoint`); `services/acl/app/schemas/grant.py` (`one_of_resource_types`, `one_of_permissions`) \
+  Pinned by: `services/acl/tests/test_grant_service_unit.py` (`test_get_accessible_resources_deduplicates`); `services/acl/tests/test_grant_query_predicates.py` (`test_accessible_resources_leave_out_a_row_one_column_away`, `test_accessible_resources_count_a_manage_grant_for_view_and_manage_only`, `test_resources_route_leaves_out_a_row_one_column_away`, `test_resources_route_counts_a_manage_grant_for_view_and_manage_only`); `services/acl/tests/test_permission_and_type_values.py` (`test_each_route_answers_each_accepted_value_through_its_grant`, `test_each_route_refuses_a_permission_outside_the_set`, `test_each_route_refuses_a_resource_type_outside_the_set`, `test_each_route_refuses_both_values_with_one_item_each`); `tests/integration/test_acl_flow.py` (`test_resource_list_refuses_a_value_the_check_refuses`)
 - **IAM-ACL-12.** The internal check evaluates the same way but resolves groups through
   auth's internal groups route, which answers 404 for an unknown or inactive account;
   any failure or a missing token counts as no groups (fails closed). \
@@ -2943,7 +2953,7 @@ name (IAM-HASH-9). Every other error carries
 | 409 | `Rewrite refused: N federated identities would collide with an identity already under the new issuer; nothing was changed` (`identity` when N is 1), beside `conflicts`, `collisions`, and `collisions_truncated` | issuer rewrite whose subjects already have identities under the new issuer | IAM-OIDC-30, IAM-OIDC-34 |
 | 409 | `Only a single sign-on account can be linked to an identity` | identity relink or candidate read on a local or LDAP account | IAM-OIDC-31, IAM-OIDC-37 |
 | 409 | `This identity is already linked to another account` | identity relink to a pair another account holds | IAM-OIDC-31, IAM-OIDC-34 |
-| 422 | validation list | registration, login, profile, group, bulk, mapping, token, grant, check, issuer rewrite, or identity relink body out of bounds; a registration password holding a NUL or a lone surrogate, or a login password holding a lone surrogate; a profile body with a key other than the three profile fields, or a null or empty `full_name`; a group update with a null `name`; unknown resource type or permission; missing internal-token header; any body holding a lone surrogate (`string_unicode`, before the route's own checks: the shared body check in `operations-and-observability.md`) | IAM-REG-2, IAM-PROFILE-3, IAM-PROFILE-4, IAM-PROFILE-5, IAM-LOGIN-3, IAM-LOGIN-5, IAM-LOGIN-6, IAM-HASH-9, IAM-GROUP-3, IAM-GROUP-4, IAM-GROUP-8, IAM-GROUP-9, IAM-APITOK-5, IAM-ACL-1, IAM-ACL-10, IAM-INTERNAL-2, IAM-OIDC-32 |
+| 422 | validation list | registration, login, profile, group, bulk, mapping, token, grant, check, issuer rewrite, or identity relink body out of bounds; a registration password holding a NUL or a lone surrogate, or a login password holding a lone surrogate; a profile body with a key other than the three profile fields, or a null or empty `full_name`; a group update with a null `name`; unknown resource type or permission, in a grant or check body or a resource-list query; missing internal-token header; any body holding a lone surrogate (`string_unicode`, before the route's own checks: the shared body check in `operations-and-observability.md`) | IAM-REG-2, IAM-PROFILE-3, IAM-PROFILE-4, IAM-PROFILE-5, IAM-LOGIN-3, IAM-LOGIN-5, IAM-LOGIN-6, IAM-HASH-9, IAM-GROUP-3, IAM-GROUP-4, IAM-GROUP-8, IAM-GROUP-9, IAM-APITOK-5, IAM-ACL-1, IAM-ACL-10, IAM-ACL-11, IAM-INTERNAL-2, IAM-OIDC-32 |
 | 422 | validation list whose message is `expires_at must be in the future` | API token create whose `expires_at` is at or before now | IAM-APITOK-5 |
 | 422 | validation list whose message is `expires_at must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | API token create whose `expires_at` has no UTC equivalent | IAM-APITOK-5 |
 | 422 | `group_dn does not resolve in the directory` | mapping DN proven absent | IAM-MAP-3 |
