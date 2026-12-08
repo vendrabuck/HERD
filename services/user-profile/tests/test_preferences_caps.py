@@ -3,6 +3,9 @@
 
 - A page size is an integer from 1 to 500: both ends are stored, and one past either
   end is a 422 naming the key, through PUT and PATCH, whichever key of several holds it.
+  The keys are judged in the order the request gives them and the one item names the
+  first that fails, as Python's `repr` writes it; the key cap is judged before any
+  key.
 - The caps hold on the result of a PATCH merge for each of the three objects:
   `saved_filters` and `extras` at 200 keys and 64 KB serialized, `page_sizes` at 200
   keys. A merge over a cap is a 422 `merged <reason>` that leaves all three stored
@@ -65,19 +68,20 @@ async def _stored(session_factory) -> dict | None:
     return None if row is None else {name: getattr(row, name) for name in _FIELDS}
 
 
+def _keys(prefix: str, count: int, value) -> dict:
+    return {f"{prefix}{i}": value for i in range(count)}
+
+
 # --- page sizes, 1 to 500 ---
 
 
+def _page_sizes_item(msg: str) -> dict:
+    item = {"type": "value_error", "loc": ["body", "page_sizes"], "msg": f"Value error, {msg}"}
+    return {"detail": [item]}
+
+
 def _page_size_refusal(key: str) -> dict:
-    return {
-        "detail": [
-            {
-                "type": "value_error",
-                "loc": ["body", "page_sizes"],
-                "msg": f"Value error, page_sizes[{key!r}] must be between 1 and 500",
-            }
-        ]
-    }
+    return _page_sizes_item(f"page_sizes[{key!r}] must be between 1 and 500")
 
 
 @pytest.mark.parametrize("method", ["PUT", "PATCH"])
@@ -103,13 +107,54 @@ async def test_a_page_size_past_either_end_is_refused_naming_its_key(
     assert await _stored(session_factory) is None
 
 
+# (page_sizes, the exact `msg` of the one 422 item after "Value error, ")
+FIRST_FAILING_KEY = [
+    pytest.param(
+        {"first": 0, "second": 501},
+        "page_sizes['first'] must be between 1 and 500",
+        id="two-bad-sizes",
+    ),
+    pytest.param(
+        {"second": 501, "first": 0},
+        "page_sizes['second'] must be between 1 and 500",
+        id="two-bad-sizes-other-order",
+    ),
+    pytest.param(
+        {"devices": "25", "templates": 0},
+        "page_sizes['devices'] must be an integer",
+        id="non-integer-before-a-bad-size",
+    ),
+    pytest.param(
+        {"devices": 0, "templates": True},
+        "page_sizes['devices'] must be between 1 and 500",
+        id="bad-size-before-a-non-integer",
+    ),
+    pytest.param(
+        {"bad": 0, **_keys("k", 200, 25)},
+        "page_sizes has too many keys (max 200)",
+        id="key-cap-before-a-bad-size",
+    ),
+    pytest.param(
+        {"a'b": 0},
+        """page_sizes["a'b"] must be between 1 and 500""",
+        id="key-with-an-apostrophe",
+    ),
+]
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+@pytest.mark.parametrize(("page_sizes", "msg"), FIRST_FAILING_KEY)
+async def test_the_refusal_names_the_first_key_that_fails_as_python_repr(
+    client, session_factory, method, page_sizes, msg
+):
+    resp = await client.request(method, "/preferences", json={"page_sizes": page_sizes})
+    assert (resp.status_code, resp.json()) == (422, _page_sizes_item(msg))
+    assert await _stored(session_factory) is None
+
+
 # --- the caps on the merged result of a PATCH ---
 
 _BIG = "x" * 40_000  # under the 64 KB cap alone, over it twice
-
-
-def _keys(prefix: str, count: int, value) -> dict:
-    return {f"{prefix}{i}": value for i in range(count)}
 
 
 # (object, the stored value, the PATCH value, the 422 detail)
@@ -170,6 +215,9 @@ async def test_the_service_patch_refuses_a_merge_over_a_cap_and_changes_nothing(
             await svc_patch(
                 session, USER_ID, **{**{name: None for name in _FIELDS}, field: incoming}
             )
+        # `patch` validates before it assigns anything, so a commit of the same
+        # session after the refusal writes nothing.
+        await session.commit()
     assert (refused.value.status_code, refused.value.detail) == (422, detail)
     assert await _stored(session_factory) == before
 

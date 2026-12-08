@@ -4,31 +4,28 @@
   OpenAPI document (OPS-PREF-1). A route whose model is dropped still answers the same
   JSON, since `_answer` builds a `PreferencesResponse` itself, so the document is where
   the declaration shows.
-- The preferences router builds its token check with the configured `ALGORITHM`
-  (IAM-JWT-5), pinned by loading the router module again under a non-default
-  algorithm.
+- The service checks a bearer token with the configured `ALGORITHM` (IAM-JWT-5): a
+  service started in a process of its own with `ALGORITHM=HS384` answers a request
+  carrying an HS384 token and refuses HS256 and HS512 tokens signed with the same key.
 - The internal read refuses every caller without the configured token with 401 and the
   exact body `{"detail": "Invalid internal token"}` (OPS-PREF-7), and creates nothing
   for a refused caller.
 """
 
-import importlib.util
 import uuid
 
-import jwt
 import pytest
-from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.preferences import UserPreferences
 from app.routers import preferences as preferences_module
-from fastapi import HTTPException
 from fastapi.routing import APIRoute
-from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._subprocess_probe import LIFESPAN, run_probe
 
 # --- declared response models ---
 
@@ -70,34 +67,64 @@ def test_each_route_declares_its_response_model(method, path):
 
 # --- the token check uses the configured algorithm ---
 
+_KEY = "5d0c" * 16  # a throwaway signing key of 64 bytes, long enough for HS512
+_CONFIGURED = "HS384"
 
-def _router_loaded_under(monkeypatch, algorithm: str):
-    """Run `app/routers/preferences.py` again, as a module of its own, with
-    `settings.algorithm` set, so its module-level `make_auth_dependencies` call reads
-    that value. The app's own router module is not touched."""
-    monkeypatch.setattr(settings, "algorithm", algorithm)
-    spec = importlib.util.spec_from_file_location(
-        "user_profile_preferences_router_probe", preferences_module.__file__
+_ALGORITHM_PROBE = (
+    LIFESPAN
+    + f"""
+import httpx
+import jwt
+
+import app.main
+
+CLAIMS = {{"sub": "00000000-0000-4000-8000-0000000000a1", "role": "user"}}
+
+
+async def send():
+    transport = httpx.ASGITransport(app=app.main.app)
+    answers = {{}}
+    async with httpx.AsyncClient(transport=transport, base_url="http://probe") as client:
+        for algorithm in ("HS384", "HS256", "HS512"):
+            token = jwt.encode(CLAIMS, "{_KEY}", algorithm=algorithm)
+            resp = await client.get(
+                "/preferences", headers={{"Authorization": f"Bearer {{token}}"}}
+            )
+            answers[algorithm] = [resp.status_code, resp.json()]
+    return answers
+
+
+sent, error, answers = asyncio.run(run_lifespan(app.main.app, send))
+report({{"sent": sent, "error": error, "answers": answers}})
+"""
+)
+
+
+def test_token_check_uses_the_configured_algorithm(tmp_path):
+    """IAM-JWT-5 as deployed: the service started with `ALGORITHM=HS384` (a value no
+    default has) answers `GET /preferences` for a token signed with HS384 and refuses
+    one signed with HS256 or HS512 under the same key with 401 and the generic body.
+    The service runs in a process of its own (`tests/_subprocess_probe.py`) with a
+    SQLite file database its own start creates, so the check holds wherever the
+    service builds its token check."""
+    result, _ = run_probe(
+        _ALGORITHM_PROBE,
+        {
+            "ALGORITHM": _CONFIGURED,
+            "SECRET_KEY": _KEY,
+            "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}",
+            "DB_SCHEMA": "",
+        },
+        tmp_path,
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize(("configured", "other"), [("HS384", "HS256"), ("HS256", "HS512")])
-def test_token_check_uses_the_configured_algorithm(monkeypatch, configured, other):
-    probe = _router_loaded_under(monkeypatch, configured)
-    claims = {"sub": str(uuid.uuid4()), "role": "user"}
-
-    def credentials(algorithm: str) -> HTTPAuthorizationCredentials:
-        token = jwt.encode(claims, settings.secret_key, algorithm=algorithm)
-        return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
-
-    assert probe.get_current_user_payload(credentials(configured)) == claims
-    with pytest.raises(HTTPException) as refused:
-        probe.get_current_user_payload(credentials(other))
-    assert refused.value.status_code == 401
-    assert refused.value.detail == "Could not validate credentials"
+    assert result["sent"] == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+    assert result["error"] is None
+    refused = [401, {"detail": "Could not validate credentials"}]
+    assert result["answers"]["HS256"] == refused
+    assert result["answers"]["HS512"] == refused
+    status, body = result["answers"][_CONFIGURED]
+    assert status == 200, body
+    assert body["user_id"] == "00000000-0000-4000-8000-0000000000a1"
 
 
 # --- the internal read's refusal ---
