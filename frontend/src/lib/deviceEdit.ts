@@ -22,10 +22,11 @@ function sameJson(a: unknown, b: unknown): boolean {
  * An empty object means there is nothing to save. The name is compared and sent
  * trimmed.
  *
- * `fieldDataWithheld` is the `field_data_withheld` of the answer the baseline
- * was taken from (INV-DEV-19): when it is true the baseline's `field_data` is
- * not the stored value, so `field_data` is always sent, and saving replaces the
- * stored value with the form's, which is how the row is repaired (INV-DEV-20).
+ * `fieldDataWithheld` is true when both the answer the baseline was taken from
+ * and the device's current answer carry `field_data_withheld` true
+ * (INV-DEV-19): the baseline's `field_data` is then not the stored value, so
+ * `field_data` is always sent, and saving replaces the stored value with the
+ * form's, which is how the row is repaired (INV-DEV-20).
  */
 export function deviceEditPayload(
   baseline: DeviceEditFields,

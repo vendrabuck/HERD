@@ -3,8 +3,10 @@ import { describe, it, expect } from "vitest";
 import { FieldDataWithheldNotice } from "@/components/devices/FieldDataWithheldNotice";
 
 // INV-DEV-20: the notice for a device inventory answered with field_data_withheld
-// true (INV-DEV-19). Its words are pinned whole: each sentence must stay exactly
-// true of INV-DEV-19, CFG-EXEC-17, and what the device page's Save sends.
+// true (INV-DEV-19). Its words are pinned whole, in order, and nothing else: each
+// sentence must stay exactly true of INV-DEV-19, CFG-EXEC-17, and what the device
+// page's Save sends. The assertions read the notice's text, never its markup, so
+// splitting or joining its paragraphs changes nothing here.
 
 const HEADING = "Some stored field values are not shown";
 const LEFT_OUT =
@@ -12,25 +14,30 @@ const LEFT_OUT =
 const ADMIN_DRIVER = "No driver runs against this device until its fields are saved again.";
 const USER_DRIVER = "No driver runs against this device until an admin saves its fields again.";
 const SAVE =
-  "Saving the fields replaces the stored field data with the values this page holds, so the values left out are deleted.";
+  "Saving this device replaces the stored field data with the values this page holds, so the values left out are deleted.";
+
+/**
+ * The notice says exactly `sentences`, in order, and nothing more: each is in
+ * its whitespace-normalized text, and with all whitespace removed the text is
+ * the sentences joined, whatever elements hold them.
+ */
+function expectSays(notice: HTMLElement, sentences: string[]) {
+  for (const sentence of sentences) expect(notice).toHaveTextContent(sentence);
+  const bare = (text: string) => text.replace(/\s+/g, "");
+  expect(bare(notice.textContent ?? "")).toBe(bare(sentences.join("")));
+}
 
 describe("FieldDataWithheldNotice (INV-DEV-20)", () => {
   it("tells an admin what is left out, that no driver runs, and what saving does", () => {
     render(<FieldDataWithheldNotice withheld={true} canSave={true} />);
-    const notice = screen.getByRole("status");
-    expect(screen.getByText(HEADING)).toBeInTheDocument();
-    expect(screen.getByText(`${LEFT_OUT} ${ADMIN_DRIVER}`)).toBeInTheDocument();
-    expect(screen.getByText(SAVE)).toBeInTheDocument();
-    expect(notice.querySelectorAll("p")).toHaveLength(3);
+    expectSays(screen.getByRole("status"), [HEADING, LEFT_OUT, ADMIN_DRIVER, SAVE]);
   });
 
   it("tells a user who cannot save that an admin must, and says nothing about saving", () => {
     render(<FieldDataWithheldNotice withheld={true} canSave={false} />);
-    expect(screen.getByRole("status")).toBeInTheDocument();
-    expect(screen.getByText(HEADING)).toBeInTheDocument();
-    expect(screen.getByText(`${LEFT_OUT} ${USER_DRIVER}`)).toBeInTheDocument();
-    expect(screen.queryByText(SAVE)).toBeNull();
-    expect(screen.getByRole("status").querySelectorAll("p")).toHaveLength(2);
+    const notice = screen.getByRole("status");
+    expectSays(notice, [HEADING, LEFT_OUT, USER_DRIVER]);
+    expect(notice).not.toHaveTextContent(SAVE);
   });
 
   it.each([

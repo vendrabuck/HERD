@@ -31,7 +31,7 @@ export function FieldDataWithheldNotice({
       </p>
       {canSave && (
         <p>
-          Saving the fields replaces the stored field data with the values this page holds,
+          Saving this device replaces the stored field data with the values this page holds,
           so the values left out are deleted.
         </p>
       )}

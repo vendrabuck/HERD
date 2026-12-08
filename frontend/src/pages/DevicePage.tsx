@@ -76,8 +76,11 @@ export function DevicePage() {
   // the fields that differ from it, so a value the admin did not touch, such as
   // a status provisioning changed meanwhile, is never written back stale.
   const [baseline, setBaseline] = useState<DeviceEditFields | null>(null);
-  // Whether the answer the baseline came from left keys out (INV-DEV-20): Save
-  // then always sends field_data, which replaces the stored value.
+  // Whether the answer the baseline came from left keys out (INV-DEV-20). Save
+  // always sends field_data, which replaces the stored value, only while the
+  // device's current answer still says so too: a refetch during the edit that
+  // shows the device repaired puts Save back on INV-DEV-15, so a save with
+  // nothing changed sends nothing over a repair this page has already seen.
   const [baselineWithheld, setBaselineWithheld] = useState(false);
 
   const startEditing = () => {
@@ -106,7 +109,7 @@ export function DevicePage() {
     const data = deviceEditPayload(
       baseline,
       { name, topology_type: topologyType, status, field_data: fieldData },
-      baselineWithheld,
+      baselineWithheld && device?.field_data_withheld === true,
     );
     if (Object.keys(data).length === 0) {
       setEditing(false);

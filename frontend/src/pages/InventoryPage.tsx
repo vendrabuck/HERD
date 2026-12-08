@@ -601,11 +601,15 @@ export function InventoryPage() {
     }
 
     // Port names, keys, and the server's reasons, which may hold keys, are
-    // isolated in the text (CONVENTIONS, Toasts).
-    const text = copyOutcomeText({ portCount: ports.length, failures, dropped });
+    // isolated in the text (CONVENTIONS, Toasts). A source answered with
+    // field_data_withheld true was copied from the answered field_data, which
+    // lacks the withheld keys (INV-DEV-19), and the toast says so.
+    const sourceWithheld = device.field_data_withheld === true;
+    const text = copyOutcomeText({ portCount: ports.length, failures, dropped, sourceWithheld });
     if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
-    else if (dropped.length > 0) toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
-    else toast.success(text);
+    else if (dropped.length > 0 || sourceWithheld) {
+      toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
+    } else toast.success(text);
   };
 
   return (
