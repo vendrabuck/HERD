@@ -16,6 +16,11 @@ The rules are the script's module docstring. What is pinned here:
 - the errors (a read-only directory, a missing template, a directory in place of the
   file, a file that appears while the script runs, no arguments) name paths and
   reasons only, write nothing, and leave no temporary file;
+- a SIGINT, SIGTERM, or SIGHUP during the write: with the script started with the
+  signal at its default it stops the run, writes nothing, and leaves no temporary
+  file; started with it ignored, the signal stays ignored and the run completes. Each
+  test sets the disposition its script starts with, so the result does not depend on
+  what the pytest process inherited;
 - output: each key it set is named, no generated value is printed but the superadmin
   password, printed once;
 - the generated values: drawn from the `secrets` module, in an alphabet that needs no
@@ -70,6 +75,8 @@ import pytest
 import yaml
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
+
+from tests.unit.test_gate_summary import _default_signals
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "init_env.py"
@@ -878,23 +885,82 @@ def _fsync(fd):
 os.fsync = _fsync
 """
 
+_STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]
 
-@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+
+def _started_with(name: str, disposition):
+    """A preexec_fn: the script starts with the signal `name` at `disposition`, the
+    other signals the gate acts on at their defaults, and all of them unblocked,
+    whatever this test process inherited. A process keeps an ignored signal through
+    fork and exec, and a shell without job control starts a command run with `&`
+    with SIGINT and SIGQUIT ignored (`nohup` ignores SIGHUP), so without this the
+    test would check the disposition of whoever started pytest, not the one it names."""
+
+    def prepare() -> None:
+        _default_signals()
+        signal.signal(getattr(signal, name), disposition)
+
+    return prepare
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
 def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name):
     env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
     os.chmod(env_file, 0o644)
     prelude = _SIGNAL_IN_FSYNC.format(name=name)
+    default = _started_with(name, signal.SIG_DFL)
     args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
-    result = run_cli(*args, prelude=prelude)
+    result = run_cli(*args, prelude=prelude, preexec_fn=default)
     assert result.returncode == 128 + getattr(signal, name)
     assert result.stderr == "make init: interrupted\n"
     assert env_file.read_text() == "POSTGRES_USER=herd\n"
     assert leftovers(tmp_path) == []
     created = tmp_path / "new"
     created.mkdir()
-    fresh = run_cli("--env-file", str(created / ".env"), "--example", str(EXAMPLE), prelude=prelude)
+    fresh = run_cli(
+        "--env-file",
+        str(created / ".env"),
+        "--example",
+        str(EXAMPLE),
+        prelude=prelude,
+        preexec_fn=default,
+    )
     assert fresh.returncode == 128 + getattr(signal, name)
     assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_ignored_when_it_starts_stays_ignored_and_the_run_completes(tmp_path, name):
+    # The same signal at the same point, to a script started with it ignored (a
+    # background job's SIGINT, a `nohup` SIGHUP): it stops nothing, and the run writes
+    # the file and ends as it would have without it.
+    env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    prelude = _SIGNAL_IN_FSYNC.format(name=name)
+    ignored = _started_with(name, signal.SIG_IGN)
+    args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
+    result = run_cli(*args, prelude=prelude, preexec_fn=ignored)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    filled = values(env_file)
+    assert filled["POSTGRES_USER"] == "herd"
+    assert all(filled[key] for key in ALWAYS)
+    assert mode(env_file) == 0o644
+    assert leftovers(tmp_path) == []
+    created = tmp_path / "new"
+    created.mkdir()
+    fresh = run_cli(
+        "--env-file",
+        str(created / ".env"),
+        "--example",
+        str(EXAMPLE),
+        prelude=prelude,
+        preexec_fn=ignored,
+    )
+    assert fresh.returncode == 0, fresh.stderr
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert mode(created / ".env") == 0o600
+    assert all(values(created / ".env")[key] for key in ALWAYS | NEW_FILE)
 
 
 @pytest.mark.parametrize("appears", ["file", "link"])

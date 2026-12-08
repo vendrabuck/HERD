@@ -94,7 +94,11 @@ followed and its target replaced. The new content is first written to a temporar
 file `.env.init-<random>` in the same directory, mode 0600 while it is written and
 the final mode (0600, or the old file's) once it is (a write would clear set-ID
 bits set before it); an error, SIGINT, SIGTERM, or SIGHUP removes it before the
-script exits. Only SIGKILL (or a crash of the machine) can leave one behind: it
+script exits. One of those three signals that the script was started with ignored
+stays ignored, as GNU make keeps it: a command a shell without job control runs with
+`&` starts with SIGINT ignored, and `nohup` ignores SIGHUP, so such a signal neither
+stops the run nor removes the file, and the run ends as it would have without it.
+Only SIGKILL (or a crash of the machine) can leave one behind: it
 holds a complete or partial copy of the new file, credentials included, and is safe
 to delete.
 
@@ -575,10 +579,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--env-file", required=True, type=Path)
     parser.add_argument("--example", required=True, type=Path)
     args = parser.parse_args(argv)
+    # Python leaves a SIGINT it started with ignored ignored; SIGTERM and SIGHUP get
+    # the same rule here, so a background job or a `nohup` run is not stopped by them.
     previous = {}
     for signame in ("SIGTERM", "SIGHUP"):
         signum = getattr(signal, signame, None)
-        if signum is None:
+        if signum is None or signal.getsignal(signum) == signal.SIG_IGN:
             continue
         try:
             previous[signum] = signal.signal(signum, _stop)
