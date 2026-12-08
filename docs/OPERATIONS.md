@@ -301,6 +301,34 @@ To rotate the generated certificate (a new name or address, or a suspected key l
 
 To use a certificate of your own (a CA-signed one, or a validity macOS accepts, at most 825 days), write its full chain to `server-chain.crt` and its key to `server.key`, then recreate Traefik as above. `make certs` leaves an existing pair alone, so it never replaces yours; do not pass `CERT_FORCE=1` afterwards. The SAN list must name every host name and IP address users browse to (for example `IP:192.0.2.10` or `DNS:lab.example.com`).
 
+## Browser security headers
+
+Since issue #1332 the gateway adds browser security headers to every answer it serves on HTTPS (OPS-GUARD-14 in `docs/specs/operations-and-observability.md`). Both middlewares are defined in `infra/traefik/dynamic.yml`:
+
+| Header | Value | Sent on |
+|---|---|---|
+| `X-Content-Type-Options` | `nosniff` | every router (the `security-headers` middleware, attached to the `websecure` entry point by the Traefik command in `docker-compose.yml`) |
+| `X-Frame-Options` | `DENY` | every router |
+| `Referrer-Policy` | `same-origin` | every router |
+| `Content-Security-Policy` | the policy below, enforced | the frontend router only (the `frontend-csp` middleware, named by the frontend's router label) |
+
+There is no `Strict-Transport-Security` header, by decision: the generated certificate is self-signed (issue #1239), and a browser that has seen HSTS refuses to let its user click past a certificate warning. The API routers (`/api/<service>` and `/api/v1`) carry no Content-Security-Policy, by decision: each service's live Swagger page (`/api/<service>/docs`, see "Healthchecks and monitoring") loads its script from a CDN and starts it with an inline script, which the policy would block. `X-Frame-Options: DENY` still applies there, so no page of HERD can be framed. The web app keeps its access and refresh tokens in `localStorage` (ADR 0016 keeps that; an `HttpOnly` cookie is listed under Later in `PLANNED_FEATURES.md`); the policy is what stands between a future injection bug and those tokens.
+
+The policy, directive by directive, with what in the built web app needs each source (read from `frontend/index.html`, `frontend/vite.config.ts`, `frontend/src/`, and a production `vite build`):
+
+- `default-src 'self'`: the fallback for every kind of load not named below. The app loads no font (the body uses the system font stack in `frontend/src/index.css`, and the built CSS holds no `@font-face` or `url(`), no media, no manifest, and starts no worker.
+- `script-src 'self'`: the built `index.html` names one module script (`/assets/index-<hash>.js`) and `modulepreload` links, and every page chunk loads through `import()` from `/assets/`. The build has no inline script and no `eval` or `new Function`. The React Query devtools that `frontend/src/main.tsx` mounts compile to nothing in a production build.
+- `style-src 'self' 'unsafe-inline'`: the stylesheets are `/assets/*.css` (Tailwind is compiled at build time; React Flow's stylesheet arrives as a link with the editor's chunks). `'unsafe-inline'` is needed because react-hot-toast (through goober) creates a `<style id="_goober">` element at run time and writes its rules into it, with no nonce; it also admits `style` attributes in markup (React itself sets styles through the DOM, which no policy restricts).
+- `img-src 'self' data:`: `/herd.svg`, and the template icons, which the template editor stores as `data:` URLs (`FileReader.readAsDataURL`) and the inventory, device, template, and topology pages show in `<img>`. An icon set through the API to an address on another site, or to a `blob:` URL, is not shown. The `lucide-react` icons are inline SVG elements and load nothing.
+- `connect-src 'self'`: every API call is same-origin: axios with base URL `/api` (and `/api/config` on the config page), and `fetch` for the assistant's answer stream (`/api/ai/reservations/<id>/assistant/stream`, read from the response body, not `EventSource`). The app opens no WebSocket.
+- `object-src 'none'`: the app embeds no `<object>` or `<embed>`.
+- `base-uri 'self'`: the app has no `<base>` element.
+- `frame-ancestors 'none'`: no site may frame the app, the same rule as `X-Frame-Options: DENY` for browsers that read only the policy.
+
+`form-action` is not set: the app submits no form natively (its forms are handled in script), and single sign-on is a top-level navigation (`window.location.assign` to `/api/auth/oidc/login`), which the policy does not restrict; neither are the links to the published manual and to LinkedIn, and the file downloads (a `blob:` URL on a link with `download`).
+
+What to do when a page breaks under the policy: the browser's console names the refused load ("Refused to ... because it violates the following Content Security Policy directive: ..."). The per-PR smoke pass (`make test-smoke`) fails any page that logs such a line, and fails a page served without exactly this policy. A new source the app genuinely needs is added to the policy in `infra/traefik/dynamic.yml` and to the expected value in `tests/unit/test_gateway_security_headers.py` in the same change, with its reason here. Traefik watches `dynamic.yml`, so a running gateway picks up an edited policy without a restart; a change to the Traefik command (the entry point line) needs `make up`, which recreates Traefik when its command changed.
+
 ## Secrets-service key rotation
 
 Two independent rotations; know which one you need (see `docs/ARCHITECTURE.md`

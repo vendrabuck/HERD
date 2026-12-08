@@ -15,6 +15,15 @@ found, as text, empty when the page is sound. It fails a page when:
   excused only by its exact text in KNOWN_CONSOLE_ERRORS, with a reason, or
   when it is Chromium's own report of an excused response (below): a line
   that starts with FAILED_RESOURCE_PREFIX and names that response's URL;
+- Chromium reported a Content-Security-Policy violation: a console error whose
+  text holds CSP_MARKER (every refusal Chromium logs under an enforced policy
+  says "violates the following Content Security Policy directive"). It is
+  reported as a `CSP violation`, and no KNOWN_CONSOLE_ERRORS entry excuses it
+  (issue #1332);
+- the caller names the policy the page must be served with (`policy`, the
+  gateway's from `gateway_policy()`) and the page's document answer carried
+  another `Content-Security-Policy`, or none, so a page that logs no violation
+  is known to have run under the policy;
 - a same-origin request failed at the network level, or answered 400 or
   above, in the same window; a caller excuses one by method, path, and status
   (`AllowedResponse`, each with a reason);
@@ -34,8 +43,10 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
+import yaml
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
@@ -54,6 +65,23 @@ KNOWN_CONSOLE_ERRORS: dict[str, str] = {}
 
 # How Chromium reports, as a console error, a response of status 400 or above.
 FAILED_RESOURCE_PREFIX = "Failed to load resource: the server responded with a status of "
+
+# What every console error Chromium logs for a Content-Security-Policy refusal
+# holds ("... because it violates the following Content Security Policy
+# directive: ..."; for eval, "... in the following Content Security Policy
+# directive: ...").
+CSP_MARKER = "Content Security Policy"
+
+# The gateway's dynamic configuration, which declares the frontend router's
+# Content-Security-Policy (the `frontend-csp` middleware, issue #1332).
+TRAEFIK_DYNAMIC = Path(__file__).resolve().parents[2] / "infra" / "traefik" / "dynamic.yml"
+
+
+def gateway_policy() -> str:
+    """The Content-Security-Policy the gateway sends on the frontend router."""
+    middlewares = yaml.safe_load(TRAEFIK_DYNAMIC.read_text())["http"]["middlewares"]
+    return middlewares["frontend-csp"]["headers"]["contentSecurityPolicy"]
+
 
 # Mouse-wheel driving for the last-control check (see last_control_problem):
 # - WHEEL_DELTA_PX: the smallest wheel step in pixels. A step is larger only
@@ -151,11 +179,15 @@ class LoadProbe:
         out.extend(f"request failed: {line}" for line in self.failed_requests)
         out.extend(f"uncaught exception: {text}" for text in self.page_errors)
         for kind, text, url in self.console:
+            where = f" (at {url})" if url else ""
+            if CSP_MARKER in text:
+                out.append(f"CSP violation: {text}{where}")
+                continue
             if text in KNOWN_CONSOLE_ERRORS:
                 continue
             if text.startswith(FAILED_RESOURCE_PREFIX) and url in excused_urls:
                 continue
-            out.append(f"console {kind}: {text}" + (f" (at {url})" if url else ""))
+            out.append(f"console {kind}: {text}{where}")
         return out
 
 
@@ -588,23 +620,33 @@ def check_page(
     scroll_exempt: str = "",
     allowed: tuple[AllowedResponse, ...] = (),
     also: tuple[Landmark, ...] = (),
+    policy: str | None = None,
 ) -> list[str]:
     """Open `url` in `page` and return every problem found (empty: the page is sound).
 
     The last-control check runs only once every landmark rendered: a page
-    that did not render has no last control worth judging.
+    that did not render has no last control worth judging. With `policy`, the
+    document answer must carry exactly that Content-Security-Policy; a load
+    that never got its document answer is already a problem of its own.
     """
     problems: list[str] = []
     probe = LoadProbe(origin_of(url))
     probe.attach(page)
     try:
+        response = None
         try:
-            page.goto(url, wait_until="networkidle", timeout=PAGE_TIMEOUT_MS)
+            response = page.goto(url, wait_until="networkidle", timeout=PAGE_TIMEOUT_MS)
         except PlaywrightError as exc:
             problems.append(
                 f"the load did not reach network idle within {PAGE_TIMEOUT_MS} ms: "
                 f"{_first_line(exc)}"
             )
+        if policy is not None and response is not None:
+            served = response.header_value("content-security-policy")
+            if served != policy:
+                problems.append(
+                    f"the page was served with Content-Security-Policy {served!r}, not {policy!r}"
+                )
         if urlsplit(page.url).path != urlsplit(url).path:
             problems.append(f"the browser ended at {page.url}, not at the page it opened")
         rendered = True

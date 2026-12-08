@@ -661,6 +661,173 @@ def test_a_known_console_error_is_excused_by_its_exact_text_only(pw_page, monkey
     assert _check(pw_page) == [f"console error: boom! (at {ORIGIN}/settings)"]
 
 
+# Content-Security-Policy (issue #1332). POLICY is the gateway's own, read from
+# infra/traefik/dynamic.yml, so these tests prove what the frontend router's real
+# policy admits and refuses in Chromium, not a copy of it.
+POLICY = smoke_checks.gateway_policy()
+FOREIGN = "https://cdn.smoke-checks.invalid"
+PIXEL = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+    "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+LOGO = (
+    "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>"
+    "<rect width='8' height='8'/></svg>"
+)
+
+
+def _serve_files(page, html: str, files: dict[str, tuple[str, str]] | None = None, *, csp=None):
+    """Answer `files` paths with their (content type, body), `/api/thing` with 200
+    `{}`, and anything else with `html`; every answer carries `csp` as its
+    Content-Security-Policy when one is given."""
+    files = files or {}
+    headers = {"Content-Security-Policy": csp} if csp is not None else {}
+
+    def handle(route):
+        path = route.request.url[len(ORIGIN) :].split("?", 1)[0]
+        if path == "/api/thing":
+            route.fulfill(status=200, body="{}", content_type="application/json", headers=headers)
+        elif path in files:
+            content_type, body = files[path]
+            route.fulfill(status=200, body=body, content_type=content_type, headers=headers)
+        else:
+            route.fulfill(status=200, body=html, content_type="text/html", headers=headers)
+
+    page.route(f"{ORIGIN}/**", handle)
+
+
+def _module(script: str, tail: str = "") -> tuple[str, dict[str, tuple[str, str]]]:
+    """A settings page that loads `script` as a same-origin module, as the web
+    app's index.html loads its entry chunk."""
+    page_html = _settings(
+        SCROLLS, tail=f"<button>Save</button>{tail}<script type='module' src='/app.js'></script>"
+    )
+    return page_html, {"/app.js": ("text/javascript", script)}
+
+
+# What the built web app does under the policy (docs/OPERATIONS.md, "Browser
+# security headers"): its entry and lazy chunks are same-origin module scripts
+# loaded by a script element, modulepreload links, and import(); its CSS is
+# same-origin stylesheets; react-hot-toast's goober writes its rules into a
+# <style id="_goober"> it creates at run time; markup carries style attributes;
+# template icons are data: URLs and the logo a same-origin image; the API is
+# same-origin fetch.
+_APP_JS = """
+const sheet = Object.assign(document.createElement('style'), { innerHTML: ' ', id: '_goober' });
+document.head.appendChild(sheet);
+sheet.firstChild.data = '#probe { color: rgb(1, 2, 3); }';
+document.getElementById('probe').setAttribute('style', 'text-decoration-line: underline');
+const preload = document.createElement('link');
+preload.rel = 'modulepreload';
+preload.href = '/lazy.js';
+document.head.appendChild(preload);
+const lazy = await import('/lazy.js');
+const answer = await fetch('/api/thing');
+window.__app = { lazy: lazy.value, status: answer.status };
+"""
+_APP_TAIL = (
+    f"<p id='probe'>probe</p><img alt='icon' src='{PIXEL}'><img alt='logo' src='/logo.svg'>"
+    "<link rel='stylesheet' href='/app.css'>"
+)
+
+
+def test_the_gateway_policy_admits_what_the_web_app_loads(pw_page):
+    page_html, files = _module(_APP_JS, _APP_TAIL)
+    files.update(
+        {
+            "/lazy.js": ("text/javascript", "export const value = 'lazy';"),
+            "/app.css": ("text/css", "#probe { font-weight: 700; }"),
+            "/logo.svg": ("image/svg+xml", LOGO),
+        }
+    )
+    _serve_files(pw_page, page_html, files, csp=POLICY)
+    assert _check(pw_page, policy=POLICY) == []
+    pw_page.wait_for_function("() => window.__app !== undefined", timeout=5_000)
+    seen = pw_page.evaluate(
+        "() => { const p = getComputedStyle(document.getElementById('probe'));"
+        " return { app: window.__app, color: p.color, weight: p.fontWeight,"
+        " line: p.textDecorationLine,"
+        " images: [...document.images].map((i) => i.complete && i.naturalWidth > 0) }; }"
+    )
+    assert seen == {
+        "app": {"lazy": "lazy", "status": 200},
+        "color": "rgb(1, 2, 3)",
+        "weight": "700",
+        "line": "underline",
+        "images": [True, True],
+    }, seen
+
+
+# Each case: (page tail, module script or None, the directive Chromium names).
+REFUSED = {
+    "inline-script": ("<script>window.__ran = 1</script>", None, "script-src"),
+    "eval": ("", "try { eval('1'); } catch (e) {}", "script-src"),
+    "foreign-script": (f"<script src='{FOREIGN}/x.js'></script>", None, "script-src"),
+    "foreign-stylesheet": (f"<link rel='stylesheet' href='{FOREIGN}/x.css'>", None, "style-src"),
+    "foreign-image": (f"<img alt='x' src='{FOREIGN}/x.png'>", None, "img-src"),
+    "blob-image": (
+        "",
+        "const url = URL.createObjectURL(new Blob(['<svg xmlns=\"http://www.w3.org/2000/svg\"/>'],"
+        " { type: 'image/svg+xml' })); document.body.appendChild("
+        "Object.assign(document.createElement('img'), { alt: 'b', src: url }));",
+        "img-src",
+    ),
+    "foreign-connect": ("", f"fetch('{FOREIGN}/api').catch(() => {{}});", "connect-src"),
+    "plugin-object": (
+        "<object data='/logo.svg' type='image/svg+xml'></object>",
+        None,
+        "object-src",
+    ),
+    "foreign-base": (f"<base href='{FOREIGN}/'>", None, "base-uri"),
+    "framed": ("<iframe title='framed' src='/framed'></iframe>", None, "frame-ancestors"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED))
+def test_the_gateway_policy_refuses_and_the_check_reports_it(pw_page, case):
+    tail, script, directive = REFUSED[case]
+    if script is None:
+        page_html = _settings(SCROLLS, tail=f"<button>Save</button>{tail}")
+        files: dict[str, tuple[str, str]] = {}
+    else:
+        page_html, files = _module(script, tail)
+    files["/logo.svg"] = ("image/svg+xml", LOGO)
+    _serve_files(pw_page, page_html, files, csp=POLICY)
+    problems = _check(pw_page, policy=POLICY)
+    violations = [p for p in problems if p.startswith("CSP violation: ")]
+    assert any(f'directive: "{directive}' in p for p in violations), problems
+
+
+def test_a_csp_violation_fails_the_page_and_no_known_text_excuses_it(pw_page, monkeypatch):
+    _serve_files(pw_page, _with_script("window.__ran = 1"), csp="script-src 'none'")
+    problems = _check(pw_page)
+    violations = [p for p in problems if p.startswith("CSP violation: ")]
+    assert len(violations) == 1 and "inline script" in violations[0], problems
+    text = violations[0][len("CSP violation: ") :].rsplit(" (at ", 1)[0]
+    monkeypatch.setitem(smoke_checks.KNOWN_CONSOLE_ERRORS, text, "test")
+    assert sorted(_check(pw_page)) == sorted(problems)
+    # The same page with no policy logs nothing.
+    _serve(pw_page, _with_script("window.__ran = 1"))
+    assert _check(pw_page) == []
+
+
+def test_a_page_must_be_served_with_the_policy_it_is_checked_against(pw_page):
+    _serve(pw_page, _settings(SCROLLS))
+    assert _check(pw_page, policy=POLICY) == [
+        f"the page was served with Content-Security-Policy None, not {POLICY!r}"
+    ]
+    other = "default-src 'self'"
+    _serve_files(pw_page, _settings(SCROLLS), csp=other)
+    assert _check(pw_page, policy=POLICY) == [
+        f"the page was served with Content-Security-Policy {other!r}, not {POLICY!r}"
+    ]
+    _serve_files(pw_page, _settings(SCROLLS), csp=POLICY)
+    assert _check(pw_page, policy=POLICY) == []
+    # Without `policy` the header is not asked about.
+    _serve(pw_page, _settings(SCROLLS))
+    assert _check(pw_page) == []
+
+
 def test_a_missing_landmark_fails_the_page(pw_page, monkeypatch):
     monkeypatch.setattr(smoke_checks, "PAGE_TIMEOUT_MS", 1_000)
     _serve(pw_page, _settings(SCROLLS))
