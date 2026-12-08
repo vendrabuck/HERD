@@ -14,6 +14,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { isAdminRole } from "@/lib/roles";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
 import { PortsSection } from "@/components/devices/PortsSection";
+import { FieldDataWithheldNotice } from "@/components/devices/FieldDataWithheldNotice";
 import { DeviceConfigSection } from "@/components/device-config/DeviceConfigSection";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
@@ -76,6 +77,12 @@ export function DevicePage() {
   // the fields that differ from it, so a value the admin did not touch, such as
   // a status provisioning changed meanwhile, is never written back stale.
   const [baseline, setBaseline] = useState<DeviceEditFields | null>(null);
+  // Whether the answer the baseline came from left keys out (INV-DEV-20). Save
+  // always sends field_data, which replaces the stored value, only while the
+  // device's current answer still says so too: a refetch during the edit that
+  // shows the device repaired puts Save back on INV-DEV-15, so a save with
+  // nothing changed sends nothing over a repair this page has already seen.
+  const [baselineWithheld, setBaselineWithheld] = useState(false);
 
   const startEditing = () => {
     if (!device) return;
@@ -86,6 +93,7 @@ export function DevicePage() {
       field_data: device.field_data,
     };
     setBaseline(current);
+    setBaselineWithheld(device.field_data_withheld === true);
     setName(current.name);
     setTopologyType(current.topology_type);
     setStatus(current.status);
@@ -99,12 +107,11 @@ export function DevicePage() {
       return;
     }
     if (!baseline) return;
-    const data = deviceEditPayload(baseline, {
-      name,
-      topology_type: topologyType,
-      status,
-      field_data: fieldData,
-    });
+    const data = deviceEditPayload(
+      baseline,
+      { name, topology_type: topologyType, status, field_data: fieldData },
+      baselineWithheld && device?.field_data_withheld === true,
+    );
     if (Object.keys(data).length === 0) {
       setEditing(false);
       return;
@@ -249,6 +256,8 @@ export function DevicePage() {
             </Link>
           </div>
         )}
+
+        <FieldDataWithheldNotice withheld={device.field_data_withheld} canSave={isAdmin} />
 
         <div className="bg-white rounded-lg border border-gray-200 p-4 space-y-4">
           {editing ? (

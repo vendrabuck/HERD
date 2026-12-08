@@ -122,6 +122,8 @@ unsaved-routing-changes warning). `TopologyEditorPage.tsx` itself is now at 96.7
   and reservation-click handling are still untested.
 
 Measured frontend coverage at the v0.7.0 release gate is 94.43% lines (92.99% statements, 86.15% branches, 92.28% functions; 2,030 tests, 166 test files).
+Measured backend line coverage at the same gate is 97.0% (24,625 statements, 741 missed), with every service at 95% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
+Suite sizes the README carried until 2026-12-07, last counted on 2026-11-30: over 22,000 backend unit tests across the 13 backend suites and the repo-root suite, over 3,500 frontend tests, 364 cross-service integration tests, and 373 end-to-end browser tests across Selenium and Playwright.
 The per-file percentages below date from the 2026-09-09 refresh and were not re-measured for v0.7.0.
 The files below 85% lines, all predating v0.2.0, grouped by area with a note on
 what a test would still need to cover:
