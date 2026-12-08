@@ -16,9 +16,15 @@ export const KEEP_EDITING_LABEL = "Keep editing";
 /** A Reload whose read of the topology failed; the dialog stays open. */
 export const RELOAD_FAILED_FALLBACK = "Could not read the topology again";
 
-/** After a lost answer, the topology read again does not hold the version's canvas. */
+/**
+ * After a lost answer, the topology read again does not hold the version's canvas.
+ * That read may land before cabling commits a restore it is still working on, or
+ * after another writer replaced the restored canvas, so the text says only what
+ * the read showed, and what is still safe: the next Save names the revision the
+ * screen was read at, which a later restore moves.
+ */
 export function restoreNotTakenText(versionNumber: number): string {
-  return `Restore of v${versionNumber} did not take effect: the stored canvas is not v${versionNumber}'s. The canvas on screen was not changed.`;
+  return `Restore of v${versionNumber} was not stored when the topology was read again, and it may still be applied. The canvas on screen was not changed; if the restore is applied, Save will say the topology changed instead of replacing it. Open History again to check the version list before restoring v${versionNumber} again.`;
 }
 
 /** After a lost answer, reading the topology again failed too. */

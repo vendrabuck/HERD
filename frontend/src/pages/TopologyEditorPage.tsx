@@ -840,6 +840,11 @@ function TopologyEditorInner() {
   // screen as it was (a refetch on window focus), so a Save built from an older
   // canvas than the stored one is refused instead of replacing it.
   const baseRevisionRef = useRef<number | null>(null);
+  // Counts the landings that set baseRevisionRef (the load, a Restore, a
+  // Reload). A Save's answer sets it only when no landing happened while the
+  // Save was out: a Save cabling handled before a Restore whose canvas then
+  // landed answers an older revision than the canvas on screen (TOPO-UI-37).
+  const canvasLandingRef = useRef(0);
   // The refused Save's dialog: open while set, holding the revision cabling
   // answered as stored, which Overwrite names.
   const [topologyChanged, setTopologyChanged] = useState<{ currentRevision: number } | null>(null);
@@ -953,6 +958,7 @@ function TopologyEditorInner() {
           loadCanvas(canvas);
           ownedTokenRef.current = token;
           baseRevisionRef.current = loadedRevision;
+          canvasLandingRef.current += 1;
           setCanvasReady(true);
         });
       } else {
@@ -962,6 +968,7 @@ function TopologyEditorInner() {
           if (canvasLoadRequestRef.current !== token) return;
           ownedTokenRef.current = token;
           baseRevisionRef.current = loadedRevision;
+          canvasLandingRef.current += 1;
           setCanvasReady(true);
         });
       }
@@ -1488,6 +1495,7 @@ function TopologyEditorInner() {
   const saveNaming = async (expectedRevision: number | null) => {
     if (!id || !canvasReady || expectedRevision === null) return;
     const trimmed = description.trim();
+    const landingAtSend = canvasLandingRef.current;
     try {
       const saved = await updateTopology.mutateAsync({
         id,
@@ -1496,7 +1504,10 @@ function TopologyEditorInner() {
         expected_revision: expectedRevision,
         ...(trimmed ? { description: trimmed } : {}),
       });
-      baseRevisionRef.current = saved.revision;
+      // The canvas on screen is the one this Save stored, unless a landing (a
+      // Restore, a Reload) replaced it while the Save was out: then the
+      // landing's revision stays what the next Save names.
+      if (canvasLandingRef.current === landingAtSend) baseRevisionRef.current = saved.revision;
       setTopologyChanged(null);
       // Issue #1653 review: while a Restore is in flight the page compares
       // the canvas on screen with storedBeforeRestore, not with the query
@@ -1515,8 +1526,8 @@ function TopologyEditorInner() {
       }
       // Any other failure: the mutation's onError already surfaced it as a
       // toast. Swallow here so the success path below does not run and the
-      // rejection does not dangle as an unhandled promise.
-      setTopologyChanged(null);
+      // rejection does not dangle as an unhandled promise. A refused Save's
+      // dialog stays open after a failed Overwrite, offering it again.
       return;
     }
     setDescription("");
@@ -1889,6 +1900,7 @@ function TopologyEditorInner() {
           landed = true;
           // The canvas on screen is now the one stored at this revision.
           baseRevisionRef.current = updated.revision;
+          canvasLandingRef.current += 1;
           // Issue #1342: the restored canvas, the end of any preview, and
           // the end of storedBeforeRestore commit in one render, so no
           // render compares the restored stored canvas with the canvas it
@@ -1917,10 +1929,12 @@ function TopologyEditorInner() {
   // A Restore that got no usable answer (no answer, an unreadable one, a 5xx,
   // a gateway 502 or 504) may have been stored (issue #1813, TOPO-UI-11): read
   // the topology and the version again. When the stored canvas is the
-  // version's, it goes on screen as a Restore's answer would; when it is not,
-  // the restore did not take effect and the screen is kept; when either read
-  // fails, the restore may have happened, and the next Save, naming the
-  // revision the screen was read at, is refused if it did (TOPO-UI-37).
+  // version's (a null canvas included), it goes on screen as a Restore's
+  // answer would; when it is not, the restore was not stored when read, but
+  // may still be (cabling may commit it after this read), so the screen is
+  // kept; when either read fails, the restore may have happened. Either way
+  // the next Save, naming the revision the screen was read at, is refused if
+  // the restore was stored (TOPO-UI-37).
   const recheckLostRestore = useCallback(
     async (versionId: string): Promise<RestoreLanding | "not-taken" | "unknown"> => {
       if (!id) return "unknown";
@@ -1938,7 +1952,7 @@ function TopologyEditorInner() {
       } catch {
         return "unknown";
       }
-      if (stored.canvas_data !== null && sameJson(stored.canvas_data, versionCanvas)) {
+      if (sameJson(stored.canvas_data, versionCanvas)) {
         return landRestoredTopology(stored);
       }
       return "not-taken";
@@ -2037,6 +2051,7 @@ function TopologyEditorInner() {
       const land = (canvas: CanvasData) => {
         if (previewRequestRef.current !== token || !ownsCanvas()) return;
         baseRevisionRef.current = stored.revision;
+        canvasLandingRef.current += 1;
         flushSync(() => {
           setTopologyChanged(null);
           loadCanvasAndClearRouteProblems(canvas);
@@ -2056,7 +2071,8 @@ function TopologyEditorInner() {
 
   // The refused Save's Overwrite (TOPO-UI-37): the same Save, naming the
   // revision cabling answered as stored. A topology written again meanwhile is
-  // refused again, and the dialog then holds the newer revision.
+  // refused again, and the dialog then holds the newer revision; any other
+  // failure is the mutation's toast, and the dialog stays open.
   const handleConflictOverwrite = async () => {
     if (!topologyChanged || conflictBusy) return;
     setConflictBusy(true);

@@ -22,7 +22,7 @@ from app.main import app
 from app.models.topology import Topology, TopologyVersion
 from app.routes.topologies import REVISION_REQUIRED_MESSAGE, TOPOLOGY_CHANGED_MESSAGE
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, null, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 USER_ID = str(uuid.uuid4())
@@ -290,6 +290,33 @@ async def test_a_canvas_naming_no_revision_is_the_first_write_onto_a_new_topolog
 
 
 @pytest.mark.asyncio
+async def test_a_canvas_naming_no_revision_is_the_first_write_onto_an_sql_null_canvas(client):
+    """No stored canvas is the JSON value null (what `POST /topologies` leaves) or SQL
+    NULL (a row written outside the ORM's JSON handling); the write's own precondition
+    (`no_stored_canvas`) reads both as no canvas, as the route's check does."""
+    topology_id = await _create(client)
+    row_id = uuid.UUID(topology_id)
+    async with TestSessionLocal() as session:
+        await session.execute(
+            update(Topology).where(Topology.id == row_id).values(canvas_data=null())
+        )
+        await session.commit()
+        sql_null = (
+            await session.execute(
+                select(func.count())
+                .select_from(Topology)
+                .where(Topology.id == row_id, Topology.canvas_data.is_(None))
+            )
+        ).scalar_one()
+    assert sql_null == 1
+    revision = (await _stored(topology_id))[0]
+    resp = await _put(client, topology_id, {"canvas_data": CANVAS_1})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["revision"] == revision + 1
+    assert (await _stored(topology_id))[:2] == (revision + 1, CANVAS_1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stored",
     [CANVAS_1, {"nodes": [], "edges": []}],
@@ -448,7 +475,7 @@ async def test_a_topology_deleted_after_the_check_is_404(client):
     assert (resp.status_code, resp.json()) == (404, {"detail": "Topology not found"})
 
 
-# --- The two 409s -----------------------------------------------------------------
+# --- The precondition's 409 and the edit lock's ----------------------------------
 
 
 @pytest.mark.asyncio

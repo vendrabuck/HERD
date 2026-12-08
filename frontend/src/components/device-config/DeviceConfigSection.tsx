@@ -13,13 +13,13 @@ import {
 import { useScheduleApplyJob } from "@/api/deviceConfigJobs";
 import { configApplyErrorText, configRestoreErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
-
-export const CONFIG_RESTORE_ANSWER_LOST_TEXT =
-  "No usable answer came back, so the version may have been restored. Check the version list before trying again.";
 import type { DeviceConfigVersion } from "@/api/deviceConfig";
 import { ApplyJobsPanel } from "./ApplyJobsPanel";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noEntries } from "@/lib/loadState";
+
+export const CONFIG_RESTORE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the version may have been restored. Check the version list before trying again.";
 
 interface Props {
   deviceId: string;

@@ -3,6 +3,7 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
@@ -63,6 +64,22 @@ def _revision_required() -> HTTPException:
         status_code=428,
         detail={"error": "revision_required", "message": REVISION_REQUIRED_MESSAGE},
     )
+
+
+async def _unreadable_topology_answer(topology: Topology) -> JSONResponse | None:
+    """The 409 of a topology whose stored canvas cannot be read (TOPO-SHAPE-6), or None
+    when it can be. The body is the shared ``{"detail": STORED_CANVAS_UNREADABLE_DETAIL}``
+    plus ``current_revision``, the row's revision: the single read answers this 409
+    instead of the topology, so this is where the owner reads the revision a repairing
+    canvas save names (TOPO-EDIT-7, issue #1813)."""
+    try:
+        await require_readable_canvas(topology.canvas_data, kind="topology", row_id=topology.id)
+    except HTTPException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail, "current_revision": topology.revision},
+        )
+    return None
 
 
 # Topologies list controls (issue #958), the same shape as the reservations
@@ -193,8 +210,10 @@ async def get_topology(
     if not topology:
         raise HTTPException(status_code=404, detail="Topology not found")
     # A stored canvas without the shape every reader assumes is answered with the
-    # fixed 409 (canvas_shape.require_readable_canvas, TOPO-SHAPE-6).
-    await require_readable_canvas(topology.canvas_data, kind="topology", row_id=topology.id)
+    # fixed 409 (canvas_shape.require_readable_canvas, TOPO-SHAPE-6), carrying the
+    # revision a repairing save names.
+    if (unreadable := await _unreadable_topology_answer(topology)) is not None:
+        return unreadable
     # Read-side strip (belt and braces): the write side already reduces a
     # device node's data.device to the allowlist before a row is stored, but a
     # stack that upgraded images without running `make migrate` (the missed
@@ -230,7 +249,8 @@ async def update_topology(
         # The answer carries the stored canvas, so an update that keeps a stored
         # canvas which fails the shape check is refused; one that sends a canvas
         # replaces it, which is how its owner repairs it.
-        await require_readable_canvas(topology.canvas_data, kind="topology", row_id=topology.id)
+        if (unreadable := await _unreadable_topology_answer(topology)) is not None:
+            return unreadable
     # The save precondition (issue #1813, TOPO-EDIT-7), checked before the edit lock
     # asks reservations; the same condition is judged again by the write itself.
     if body.expected_revision is not None:

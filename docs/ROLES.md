@@ -1240,6 +1240,16 @@ topology's first canvas); otherwise it is refused with HTTP 428
 `{"error": "revision_required", "message": "..."}`. A rename sent without
 `expected_revision` has no precondition. The check runs after the 404 and the 403.
 
+A stored canvas that cannot be read makes `GET /api/cabling/topologies/{topology_id}`
+answer HTTP 409 `{"detail": "Stored canvas cannot be read; save a new canvas to replace
+it, or delete it", "current_revision": N}` instead of the topology, and a PUT that sends
+no canvas answers the same. The owner repairs the topology with a PUT that sends a
+canvas and names that `current_revision` as `expected_revision`, or deletes it. This
+route answers three 409s, told apart by `detail`: the precondition's is an object with
+`"error": "topology_changed"`, the canvas edit lock's (another user's live reservation
+holds the topology) is an object with `message` and `reservations` and no `error`, and
+the unreadable canvas's is a string.
+
 ### Delete a topology
 
 ```

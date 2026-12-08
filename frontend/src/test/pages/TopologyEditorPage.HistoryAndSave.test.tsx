@@ -1188,6 +1188,27 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
       () => new HttpResponse("<html></html>", { headers: { "content-type": "text/html" } }),
     ],
     ["a JSON answer that is not a topology", () => HttpResponse.json({ ok: true })],
+    // A topology answer is usable only with a whole-number revision, which the
+    // next Save names (TOPO-UI-37); the revisions here differ from the stored 4.
+    [
+      "a topology answer with no revision",
+      () => {
+        const { revision: _revision, ...rest } = PARENT_TOPOLOGY;
+        return HttpResponse.json({ ...rest, canvas_data: V1_CANVAS });
+      },
+    ],
+    [
+      "a topology answer whose revision is text",
+      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: "4", canvas_data: V1_CANVAS }),
+    ],
+    [
+      "a topology answer whose revision is not a whole number",
+      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: 4.5, canvas_data: V1_CANVAS }),
+    ],
+    [
+      "a topology answer whose revision is null",
+      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: null, canvas_data: V1_CANVAS }),
+    ],
   ];
 
   it.each(LOST)(
@@ -1300,6 +1321,99 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
     expect(await saveAndReadExpectedRevision(puts)).toBe(7);
   });
+
+  it("a Save answered after a Restore landed leaves what the next Save names at the restore's revision", async () => {
+    // Cabling took the Save first (revision 5), then the restore (revision 7),
+    // and the Save's answer arrives after the restored canvas is on screen.
+    let releaseSave: () => void = () => {};
+    const saveHeld = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const puts: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
+        HttpResponse.json({ ...PARENT_TOPOLOGY, revision: 7, canvas_data: V1_CANVAS }),
+      ),
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        puts.push(body);
+        if (puts.length === 1) await saveHeld;
+        const revision = puts.length === 1 ? 5 : 8;
+        return HttpResponse.json({ ...PARENT_TOPOLOGY, revision, canvas_data: body.canvas_data });
+      }),
+      ...baseHandlers(),
+    );
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(puts.length).toBe(1));
+    expect(puts[0].expected_revision).toBe(3);
+
+    await confirmRestoreOfV1();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]);
+    releaseSave();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+
+    expect(await saveAndReadExpectedRevision(puts)).toBe(7);
+  });
+
+  it("after a lost answer the version list is read again", async () => {
+    lostAnswerHandlers(() => HttpResponse.error(), { restoreStores: false });
+    let versionListReads = 0;
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions`, () => {
+        versionListReads += 1;
+        return HttpResponse.json({ items: [VERSION_2, VERSION_1], total: 2, skip: 0, limit: 200 });
+      }),
+    );
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+    await confirmRestoreOfV1();
+    expect(versionListReads).toBe(1);
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+    await waitFor(() => expect(versionListReads).toBe(2));
+  });
+
+  it.each([
+    ["stored: the stored canvas is null, as the version's is", true],
+    ["not stored: the stored canvas is the one from before", false],
+  ])(
+    "after a lost answer, a restore of a version with no canvas is judged by the stored canvas (%s)",
+    async (_name, restoreStores) => {
+      const before = { nodes: [deviceNode("stored-node", "d-stored")], edges: [], selectedEdgeLayer: "L2" };
+      let stored: Record<string, unknown> = { ...PARENT_TOPOLOGY, canvas_data: before };
+      server.use(
+        http.get(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(stored)),
+        http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+          HttpResponse.json({ ...VERSION_1, canvas_data: null }),
+        ),
+        http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+          if (restoreStores) stored = { ...PARENT_TOPOLOGY, revision: 4, canvas_data: null };
+          return HttpResponse.error();
+        }),
+        ...baseHandlers(),
+      );
+      await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+
+      await confirmRestoreOfV1();
+
+      if (restoreStores) {
+        // As a Restore answered with no canvas: nothing loads, and it says so.
+        await waitFor(() =>
+          expect(toastPlain).toHaveBeenCalledWith(
+            "Restored v1, which has no canvas; the canvas on screen was not changed",
+          ),
+        );
+        expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
+        expect(toastError).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+        expect(toastPlain).not.toHaveBeenCalled();
+      }
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+    },
+  );
 });
 
 // Issue #1813 (TOPO-UI-37): every plain Save names the revision its canvas was
@@ -1552,4 +1666,67 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
     expect(conflictDialog()).not.toBeInTheDocument();
   });
+
+  it("an Overwrite that fails otherwise is the failure's toast, keeps the dialog open, and the next Overwrite names the same revision", async () => {
+    const { puts } = saveHandlers([
+      changed(5),
+      () => ({ status: 500, json: { detail: "Database unavailable" } }),
+      stored(6),
+    ]);
+    await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
+    const dialog = await saveRefused(puts);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: OVERWRITE_LABEL }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Database unavailable"));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: OVERWRITE_LABEL })).toBeEnabled(),
+    );
+    expect(conflictDialog()).toBeInTheDocument();
+    expect(nodeIds()).toEqual(["n-dev"]);
+    expect(beforeUnloadPrevented()).toBe(true);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: OVERWRITE_LABEL }));
+    await waitFor(() => expect(conflictDialog()).not.toBeInTheDocument());
+    expect(puts.map((p) => p.expected_revision)).toEqual([3, 5, 5]);
+  });
+
+  it.each([OVERWRITE_LABEL, RELOAD_LABEL])(
+    "while %s is out, Keep editing is disabled and Escape leaves the dialog open",
+    async (action) => {
+      const { puts } = saveHandlers([changed(5)]);
+      await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
+      const dialog = await saveRefused(puts);
+      // The request the button sends is held, then refused, so the dialog stays.
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let sent = 0;
+      const hold = async () => {
+        sent += 1;
+        await held;
+        return HttpResponse.json({ detail: "Database unavailable" }, { status: 500 });
+      };
+      server.use(
+        action === OVERWRITE_LABEL
+          ? http.put(`/api/cabling/topologies/${TOPO_ID}`, hold)
+          : http.get(`/api/cabling/topologies/${TOPO_ID}`, hold),
+      );
+
+      fireEvent.click(within(dialog).getByRole("button", { name: action }));
+      await waitFor(() => expect(sent).toBe(1));
+      const keepEditing = within(dialog).getByRole("button", { name: KEEP_EDITING_LABEL });
+      await waitFor(() => expect(keepEditing).toBeDisabled());
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(conflictDialog()).toBeInTheDocument();
+
+      release();
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith("Database unavailable"));
+      await waitFor(() => expect(keepEditing).toBeEnabled());
+      expect(conflictDialog()).toBeInTheDocument();
+      // Once nothing is out, the same Escape closes it.
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(conflictDialog()).not.toBeInTheDocument());
+    },
+  );
 });

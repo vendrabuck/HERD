@@ -34,7 +34,7 @@ describe("sameJson", () => {
 describe("the lost-answer texts", () => {
   it("name the version", () => {
     expect(restoreNotTakenText(4)).toBe(
-      "Restore of v4 did not take effect: the stored canvas is not v4's. The canvas on screen was not changed.",
+      "Restore of v4 was not stored when the topology was read again, and it may still be applied. The canvas on screen was not changed; if the restore is applied, Save will say the topology changed instead of replacing it. Open History again to check the version list before restoring v4 again.",
     );
     expect(restoreAnswerLostText(4)).toBe(
       "No usable answer came back, so v4 may have been restored, and the topology could not be read again. The canvas on screen was not changed; if the restore went through, Save will say the topology changed.",

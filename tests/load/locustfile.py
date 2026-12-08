@@ -1137,6 +1137,22 @@ def _naming_revision(body: bytes, revision: int) -> bytes:
     return body[: -(_REVISION_WIDTH + 1)] + f"{revision:>{_REVISION_WIDTH}}".encode() + b"}"
 
 
+def _refused_save_revision(resp) -> int | None:
+    """The `current_revision` of a save's 409 `topology_changed` (TOPO-EDIT-7), or None
+    for any other answer. Only a whole number from 0 that fits `_REVISION_WIDTH` is
+    taken, so the next body keeps its size."""
+    if resp.status_code != 409:
+        return None
+    try:
+        detail = resp.json()["detail"]
+        revision = detail["current_revision"] if detail["error"] == "topology_changed" else None
+    except (ValueError, KeyError, TypeError):
+        return None
+    if type(revision) is not int or not 0 <= revision < 10**_REVISION_WIDTH:
+        return None
+    return revision
+
+
 class LargeCanvasSaver(HerdUser):
     """Saves a canvas larger than the default limit to a large-JSON route, beside
     OversizedBodySender (issue #1484).
@@ -1146,7 +1162,10 @@ class LargeCanvasSaver(HerdUser):
     the defaults), to
     `PUT /api/cabling/topologies/{id}`, naming the revision the last answer gave
     (TOPO-EDIT-7). Every save must answer 200; a 413 means the
-    route lost its mark, and anything else fails the run too. The canvas does not
+    route lost its mark, and anything else fails the run too. A 409 `topology_changed`
+    (a save cabling stored whose answer was lost) is a failure too, and its
+    `current_revision` is named by the next save, so one lost answer fails one request
+    rather than every later one. The canvas does not
     change between saves, so after the first save no version row is written: the load
     is the parse and the compare, not storage. on_stop deletes the topology.
 
@@ -1190,7 +1209,8 @@ class LargeCanvasSaver(HerdUser):
         if not self._topology_id:
             return
         # Each save names the revision the last answer gave (TOPO-EDIT-7): this user
-        # is the topology's only writer, so a 409 here is a failure like any other.
+        # is the topology's only writer, so a 409 here is a failure like any other,
+        # whose current_revision the next save names.
         with self.client.put(
             f"/api/cabling/topologies/{self._topology_id}",
             data=_naming_revision(self._body, self._revision),
@@ -1203,6 +1223,9 @@ class LargeCanvasSaver(HerdUser):
                 self._revision = resp.json()["revision"]
                 resp.success()
             else:
+                refused_at = _refused_save_revision(resp)
+                if refused_at is not None:
+                    self._revision = refused_at
                 resp.failure(f"HTTP {resp.status_code}, expected 200 for a large canvas save")
 
 

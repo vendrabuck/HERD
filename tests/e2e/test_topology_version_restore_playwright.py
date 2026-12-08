@@ -34,8 +34,8 @@ drops the answer (`route.abort()`), or drops the request before cabling sees it.
 editor reads the topology and the version again: when the restore was stored, the
 restored canvas goes on screen with `Restored v1` and the next Save, anchored on its
 own PUT, names the revision the API reads back (TOPO-UI-37); when it was not, the
-toast says it did not take effect, the canvas stays, and the API shows no new
-version.
+toast says the restore was not stored when the topology was read again and may
+still be applied, the canvas stays, and the API shows no new version.
 
 The tests create what they need through the API (`tests/e2e/editor_lab.py`: two
 fresh palette devices, no cables) and tear it down with the teardown contract's
@@ -420,7 +420,7 @@ def test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_
         cleanup.close()
 
 
-def test_a_restore_lost_before_cabling_says_it_did_not_take_effect_and_keeps_the_canvas(
+def test_a_restore_lost_before_cabling_says_it_was_not_stored_when_read_again_and_keeps_the_canvas(
     pw_page, device_pair
 ):
     api = device_pair.api
@@ -439,8 +439,10 @@ def test_a_restore_lost_before_cabling_says_it_did_not_take_effect_and_keeps_the
 
         expect(
             pw_page.get_by_text(
-                "Restore of v1 did not take effect: the stored canvas is not v1's. "
-                "The canvas on screen was not changed.",
+                "Restore of v1 was not stored when the topology was read again, and it may "
+                "still be applied. The canvas on screen was not changed; if the restore is "
+                "applied, Save will say the topology changed instead of replacing it. Open "
+                "History again to check the version list before restoring v1 again.",
                 exact=True,
             )
         ).to_be_visible(timeout=WAIT_MS)
