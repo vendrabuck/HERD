@@ -33,18 +33,23 @@ What is checked:
   `herd-sock`; `read_only: true`, a `cap_drop` with `ALL` in any letter case, and a
   `no-new-privileges` entry; its health check is the image's `/healthcheck`. In no
   file does it set any key of PROXY_FORBIDDEN (no environment, which could add an
-  allowlist, no entrypoint, no published or exposed port, no profile) or carry a
-  `traefik.*` label; the other three files give it only `logging` and `labels`.
+  allowlist, no entrypoint, no published or exposed port, no profile, no
+  `container_name`, no `userns_mode`) or carry a `traefik.*` label; the other three
+  files give it only `logging` and `labels`.
 - Traefik: the base file's command has exactly one `--providers.docker.endpoint`, and
   it is `tcp://socket-proxy:` with the proxy's `-proxyport`; Traefik is on `herd-sock`
   and waits for the proxy to be healthy; in no file does it set an environment
   variable whose name starts with `DOCKER_` (the Docker client reads `DOCKER_HOST`
-  after the endpoint flag, so it would override it); the other three files give it
-  only `logging`, `labels`, and `ports`.
+  after the endpoint flag, so it would override it) or a `container_name`; the other
+  three files give it only `logging`, `labels`, and `ports`.
 - `herd-sock`: the services that list it, over all four files, are exactly {traefik,
   socket-proxy}; the base file declares it `internal: true`; every file that declares
   it leaves `internal` unset or true and sets neither `external` nor `name`; no other
-  network has a `name` that is `herd-sock` or ends in `_herd-sock`.
+  network has a `name` that is `herd-sock` or ends in `_herd-sock`. No service in any
+  of the four files has a `network_mode` of `service:traefik` or
+  `service:socket-proxy`, or one that starts with `container:` (whatever follows),
+  since such a service shares a member's network stack and so its address, which
+  `-allowfrom` admits, without listing `herd-sock`.
 - Dependabot: a `docker-compose` block of `.github/dependabot.yml` tracks the proxy
   image (read with tests/unit/test_dependabot_runtime_majors.py's `tracked_images`),
   and the first such block has no `ignore` entry whose `dependency-name` matches the
@@ -129,6 +134,8 @@ PROXY_FORBIDDEN = (
     "extends",
     "configs",
     "secrets",
+    "container_name",
+    "userns_mode",
 )
 OVERLAY_KEYS = {PROXY: {"logging", "labels"}, GATEWAY: {"logging", "labels", "ports"}}
 NO_NEW_PRIVILEGES = {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
@@ -388,6 +395,8 @@ def gateway_problems(files: dict[str, dict]) -> list[str]:
         docker_env = [n for n in _env_names(service) if n.upper().startswith("DOCKER_")]
         if docker_env:
             problems.append(f"{label}: {GATEWAY} sets {docker_env}")
+        if "container_name" in service:
+            problems.append(f"{label}: {GATEWAY} sets container_name")
     for label in OVERLAYS:
         for name, allowed in OVERLAY_KEYS.items():
             extra = set(_services(files[label]).get(name, {})) - allowed
@@ -406,6 +415,12 @@ def sock_network_problems(files: dict[str, dict]) -> list[str]:
     }
     if members != SOCK_MEMBERS:
         problems.append(f"{SOCK_NETWORK} members are {sorted(members)}")
+    shared = {f"service:{member}" for member in SOCK_MEMBERS}
+    for label, data in files.items():
+        for name, service in _services(data).items():
+            mode = str(service.get("network_mode", ""))
+            if mode in shared or mode.startswith("container:"):
+                problems.append(f"{label}: {name} has network_mode {mode}")
     base_net = (files["base"].get("networks") or {}).get(SOCK_NETWORK)
     if not isinstance(base_net, dict) or base_net.get("internal") is not True:
         problems.append(f"base: {SOCK_NETWORK} is not declared internal: true")
@@ -754,6 +769,44 @@ BROKEN = {
         sock_network_problems,
         lambda f: _net(f, "override", "side", {"name": "${COMPOSE_PROJECT_NAME}_herd-sock"}),
     ),
+    "service-shares-traefiks-network": (
+        sock_network_problems,
+        lambda f: _set(f, "override", "auth", "network_mode", f"service:{GATEWAY}"),
+    ),
+    "new-service-shares-the-proxys-network": (
+        sock_network_problems,
+        lambda f: f["stack"]["services"].__setitem__(
+            "sidecar", {"image": "x:1.2.3", "network_mode": f"service:{PROXY}"}
+        ),
+    ),
+    "service-shares-a-container-network": (
+        sock_network_problems,
+        lambda f: _set(f, "ai-mock", "frontend", "network_mode", "container:herd-traefik-1"),
+    ),
+    "service-shares-a-container-network-by-id": (
+        sock_network_problems,
+        lambda f: _set(f, "base", "auth", "network_mode", "container:" + "f" * 64),
+    ),
+    "proxy-container-name": (
+        proxy_definition_problems,
+        lambda f: _set(f, "base", PROXY, "container_name", "socket-proxy"),
+    ),
+    "proxy-container-name-in-stack": (
+        proxy_definition_problems,
+        lambda f: _set(f, "stack", PROXY, "container_name", "traefik"),
+    ),
+    "gateway-container-name": (
+        gateway_problems,
+        lambda f: _set(f, "base", GATEWAY, "container_name", "traefik"),
+    ),
+    "proxy-userns-mode": (
+        proxy_definition_problems,
+        lambda f: _set(f, "base", PROXY, "userns_mode", "host"),
+    ),
+    "proxy-userns-mode-in-override": (
+        proxy_definition_problems,
+        lambda f: _set(f, "override", PROXY, "userns_mode", "host"),
+    ),
 }
 
 
@@ -798,6 +851,19 @@ HONEST = {
     ),
     "override-redeclares-herd-sock-empty": lambda f: _net(f, "override", SOCK_NETWORK, None),
     "another-network-with-its-own-name": lambda f: _net(f, "base", "side", {"name": "herd-side"}),
+    "a-service-on-the-host-network": lambda f: f["base"]["services"].__setitem__(
+        "probe", {"image": "x:1.2.3", "network_mode": "host"}
+    ),
+    "a-service-shares-another-services-network": lambda f: f["base"]["services"].__setitem__(
+        "probe", {"image": "x:1.2.3", "network_mode": "service:auth"}
+    ),
+    "a-service-with-no-network": lambda f: f["base"]["services"].__setitem__(
+        "probe", {"image": "x:1.2.3", "network_mode": "none"}
+    ),
+    "another-service-with-a-container-name": lambda f: _set(
+        f, "base", "auth", "container_name", "herd-auth"
+    ),
+    "another-service-with-a-userns-mode": lambda f: _set(f, "base", "auth", "userns_mode", "host"),
 }
 
 

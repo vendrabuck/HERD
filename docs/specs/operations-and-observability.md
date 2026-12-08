@@ -504,8 +504,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 
 **Surfaces.** `services/config/app/` (`main.py`, `config_store.py`, `auth.py`,
 `docker_ctl.py`, `restart_record.py`, `config_schema.py`, `auth_rules.py`, `oidc_rules.py`, `setting_rules.py`, `validation_errors.py`); the restarter,
-`infra/restarter/restarter.py`, the one HERD container that holds the Docker socket
-([ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
+`infra/restarter/restarter.py`, one of the two HERD containers that hold the Docker
+socket (the other is the socket proxy, OPS-GUARD-14;
+[ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
 `frontend/src/pages/ConfigPage.tsx`, `frontend/src/lib/configRestart.ts`, and `frontend/src/stores/configStore.ts`. The login page's use of `GET /status` is
 `identity-and-access.md` (IAM-UI-9).
 
@@ -2719,27 +2720,32 @@ job, the gates' "Building frontend" step, and the frontend image build).
   `containers/<64 lowercase hex>/json`, and `events`, the requests Traefik's
   discovery makes (its client's HEAD `/_ping` is refused, and it falls back to GET); a
   container's export, archive, logs, or exec, a create, start, stop, or restart, and an
-  inspect by name or short id are refused. It accepts connections only from the address
-  `traefik` resolves to. The proxy runs `wollomatic/socket-proxy` at a
-  `MAJOR.MINOR.PATCH` tag of 1.13.0 or later (outside GHSA-c7vj-4cqh-8cv9) with a
+  inspect by name or short id are refused. It answers only requests from the address
+  `traefik` resolves to (another peer's request is 403). The proxy runs
+  `wollomatic/socket-proxy` at a `MAJOR.MINOR.PATCH` tag of 1.13.0 or later (outside GHSA-c7vj-4cqh-8cv9) with a
   digest, as uid `0:0` (the image's own user cannot open the root-owned socket without a
   host-specific group id), mounts exactly the host's `/var/run/docker.sock` read-only
   at the same path, joins `herd-sock` only, runs with `read_only: true`, a `cap_drop`
   containing `ALL`, and `no-new-privileges`, uses the image's `/healthcheck`, carries no
   `traefik.*` label, and in no root compose file sets an environment (which could add an
-  allowlist), an entrypoint, a published or exposed port, a profile, or a privilege key;
-  `docker-compose.override.yml`, `docker-compose.ai-mock.yml`, and
+  allowlist), an entrypoint, a published or exposed port, a profile, a privilege key, a
+  `container_name`, or a `userns_mode`; `docker-compose.override.yml`,
+  `docker-compose.ai-mock.yml`, and
   `docker-compose.stack.yml` give it only `logging` and `labels` and give Traefik only
   `logging`, `labels`, and `ports`. Only traefik and the proxy join `herd-sock`, which is
   `internal: true`, not external, not renamed, and not aliased by another network's
-  `name`. A `docker-compose` block of `.github/dependabot.yml` tracks the proxy image
-  and does not ignore all its updates. Residual exposure, by decision: a container
+  `name`. Traefik sets no `container_name`, and no service in any root compose file has
+  a `network_mode` of `service:traefik` or `service:socket-proxy`, or any `container:`
+  value (which could name either), since sharing Traefik's network stack would give a
+  service the address the proxy answers without its listing `herd-sock`. A
+  `docker-compose` block of `.github/dependabot.yml` tracks the proxy image and does not
+  ignore all its updates. Residual exposure, by decision: a container
   inspect returns the container's environment, and Traefik lists and inspects every
   container on the host, so a flaw in Traefik can still read the environment of any
   container on the host; it can no longer change one (ADR 0017, "Addendum: Traefik
   behind a read-only socket proxy"). \
   Enforced in: `docker-compose.yml` (`socket-proxy`, `herd-sock`, `traefik`); `docker-compose.stack.yml` (`socket-proxy`, `herd-sock`); `.github/dependabot.yml` (`docker-compose`) \
-  Pinned by: `tests/unit/test_socket_proxy_guard.py` (`test_the_proxy_admits_only_the_discovery_reads`, `test_the_allowlist_string_is_pinned_exactly`, `test_the_proxy_holds_the_socket_read_only_and_hardened`, `test_traefik_reads_docker_only_through_the_proxy`, `test_only_traefik_and_the_proxy_join_the_internal_herd_sock`, `test_dependabot_tracks_the_proxy_image`, `test_admits_reads_the_expression_as_the_proxy_anchors_it`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`, `test_the_dependabot_check_fails_when_the_proxy_is_not_kept_current`, `test_the_dependabot_check_passes_a_major_ignore`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/integration/test_socket_proxy.py` (`test_every_router_answers_through_the_gateway`, `test_traefik_holds_no_docker_socket`, `test_the_proxy_answers_the_discovery_reads`, `test_the_proxy_refuses_a_containers_contents`, `test_the_proxy_refuses_another_read`, `test_the_proxy_refuses_a_post`, `test_a_herd_net_only_service_cannot_resolve_the_proxy`)
+  Pinned by: `tests/unit/test_socket_proxy_guard.py` (`test_the_proxy_admits_only_the_discovery_reads`, `test_the_allowlist_string_is_pinned_exactly`, `test_the_proxy_holds_the_socket_read_only_and_hardened`, `test_traefik_reads_docker_only_through_the_proxy`, `test_only_traefik_and_the_proxy_join_the_internal_herd_sock`, `test_dependabot_tracks_the_proxy_image`, `test_admits_reads_the_expression_as_the_proxy_anchors_it`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`, `test_the_dependabot_check_fails_when_the_proxy_is_not_kept_current`, `test_the_dependabot_check_passes_a_major_ignore`); `tests/unit/test_socket_proxy_requests.py` (`test_the_proxy_command_has_one_allow_flag_and_it_is_get`, `test_each_request_expects_the_status_the_proxy_gives`, `test_the_admitted_rows_are_the_discovery_reads_and_the_rest_are_refused`, `test_the_unversioned_version_is_a_refused_row`, `test_each_row_has_a_bare_path_and_a_method_wget_can_send`, `test_a_row_target_adds_the_query_after_the_filled_path`, `test_the_api_version_is_read_from_the_ping_headers`, `test_the_integration_test_sends_only_rows_of_the_table`, `test_the_scan_sees_a_hand_written_path_and_skips_docstrings`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/integration/test_socket_proxy.py` (`test_every_router_answers_through_the_gateway`, `test_traefik_holds_no_docker_socket`, `test_the_proxy_answers_the_discovery_reads`, `test_the_proxy_refuses_each_request_discovery_does_not_make`, `test_a_herd_net_only_service_cannot_resolve_the_proxy`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3415,7 +3421,14 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - Traefik's discovery reads through the socket proxy include a container inspect, which
   returns the container's environment, of every container on the host, so a flaw in
   Traefik can still read other containers' settings, though it can change none
-  (OPS-GUARD-14). Recorded in
+  (OPS-GUARD-14). The proxy judges a request by method and path only: it does not check
+  the query string, so the container list and the inspect accept `size=1` (the daemon
+  then computes container sizes, reading the host's disk) and the event stream accepts
+  `since=` (past events the daemon still holds); the event stream covers every
+  container on the host, and an exec event carries the command line the exec ran. The
+  proxy's read-only mount of the socket protects nothing by itself, since a read-only
+  bind mount does not stop a `connect` to a socket; the protection is the filtering.
+  Recorded in
   [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md), "Addendum:
   Traefik behind a read-only socket proxy".
 - The config service's restart set is an allowlist (OPS-CONFIG-14): a new service is

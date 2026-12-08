@@ -9,10 +9,15 @@ with real requests, without changing anything:
 - Traefik's container has no Docker socket;
 - from Traefik, the proxy answers the discovery reads (ping, version, the container
   list, the inspect of one container by its id, and a bounded window of events) and
-  refuses the rest: a GET of a container's export, archive, or logs, or of the daemon's
-  info, is 403, and a POST (a container create, harmless if it ever got through) is
-  405, the proxy's own answers, not the daemon's;
+  refuses the rest: a GET of the unversioned version, of a container's export,
+  archive, or logs, or of the daemon's info, is 403, and a POST (a container create,
+  harmless if it ever got through) is 405, the proxy's own answers, not the daemon's;
 - from auth, a service on herd-net only, the name `socket-proxy` does not resolve.
+
+Every proxy request is a row of tests/integration/_socket_proxy_requests.py, with the
+status it expects; tests/unit/test_socket_proxy_requests.py checks each row against the
+proxy's allowlist without a stack. The API version is read from the `Api-Version`
+header of the ping answer, since the unversioned `/version` is refused.
 
 The requests from Traefik use its image's busybox `wget`; a status is read from the
 `HTTP/1.x <code>` line it prints (with `-S` on success, in its error line otherwise).
@@ -33,9 +38,18 @@ import httpx
 import pytest
 import yaml
 
+from ._socket_proxy_requests import (
+    CONTAINER_LIST,
+    EVENTS,
+    INSPECT,
+    PING,
+    REFUSED,
+    VERSION,
+    Request,
+    api_version_from_headers,
+)
 from .conftest import BASE_URL, REPO_ROOT
 
-PROXY = "http://socket-proxy:2375"
 _STATUS = re.compile(r"HTTP/1\.[01] (\d{3})")
 _ROUTE_RULE = re.compile(r"PathPrefix\(`([^`]*)`\)")
 
@@ -89,8 +103,12 @@ def _routes() -> dict[str, str]:
 
 @pytest.fixture(scope="module")
 def api_version() -> str:
-    version = json.loads(_body(f"{PROXY}/version"))["ApiVersion"]
-    assert re.fullmatch(r"1\.\d+", version), version
+    """The daemon's API version, from the `Api-Version` header of the ping answer."""
+    ping = PING.url("", "")
+    result = _exec("traefik", "wget", "-S", "-q", "-T", "10", "-O", "/dev/null", ping)
+    assert result.returncode == 0, result.stderr
+    version = api_version_from_headers(result.stderr)
+    assert version is not None, result.stderr
     return version
 
 
@@ -132,34 +150,22 @@ def test_traefik_holds_no_docker_socket():
 
 
 def test_the_proxy_answers_the_discovery_reads(api_version, proxy_id):
-    base = f"{PROXY}/v{api_version}"
-    assert _status(f"{PROXY}/_ping") == 200
-    assert _status(f"{base}/version") == 200
-    listed = json.loads(_body(f"{base}/containers/json?all=1"))
+    assert _status(PING.url(api_version, proxy_id)) == PING.status
+    assert _status(VERSION.url(api_version, proxy_id)) == VERSION.status
+    listed = json.loads(_body(CONTAINER_LIST.url(api_version, proxy_id)))
     assert proxy_id in {c["Id"] for c in listed}
-    inspected = json.loads(_body(f"{base}/containers/{proxy_id}/json"))
+    inspected = json.loads(_body(INSPECT.url(api_version, proxy_id)))
     assert inspected["Id"] == proxy_id
-    assert _status(f"{base}/events?since=1&until=2") == 200
+    assert _status(EVENTS.url(api_version, proxy_id)) == EVENTS.status
 
 
-@pytest.mark.parametrize("suffix", ["export", "archive?path=/", "logs?stdout=1"])
-def test_the_proxy_refuses_a_containers_contents(api_version, proxy_id, suffix):
-    assert _status(f"{PROXY}/v{api_version}/containers/{proxy_id}/{suffix}") == 403
-
-
-def test_the_proxy_refuses_another_read(api_version):
-    assert _status(f"{PROXY}/v{api_version}/info") == 403
-
-
-def test_the_proxy_refuses_a_post(api_version):
-    status = _status(
-        "--header",
-        "Content-Type: application/json",
-        "--post-data",
-        "{}",
-        f"{PROXY}/v{api_version}/containers/create",
-    )
-    assert status == 405
+@pytest.mark.parametrize("req", REFUSED, ids=lambda r: r.name)
+def test_the_proxy_refuses_each_request_discovery_does_not_make(
+    api_version, proxy_id, req: Request
+):
+    post = ["--header", "Content-Type: application/json", "--post-data", "{}"]
+    extra = post if req.method == "POST" else []
+    assert _status(*extra, req.url(api_version, proxy_id)) == req.status
 
 
 def test_a_herd_net_only_service_cannot_resolve_the_proxy():

@@ -55,7 +55,8 @@ config service yields beyond it.
 
 A new container, `restarter`, built from `infra/restarter/` (one standard-library
 Python file, no third-party package, no `herd_common`), is the only HERD container
-that holds the socket. It is infrastructure, not a thirteenth service: no database, no
+that holds the socket (as decided here; since issue #1424 the socket proxy of the
+addendum holds it too). It is infrastructure, not a thirteenth service: no database, no
 FastAPI app, no Alembic chain, no gateway route, so it lives under `infra/` and not
 under `services/`.
 
@@ -265,11 +266,15 @@ which allows by API section, so it would also open GET `/containers/{id}/export`
 What was built:
 
 - A `socket-proxy` service (`wollomatic/socket-proxy:1.14.0` with its digest) holds the
-  socket, read-only, on `herd-sock` only (`internal: true`, joined by `traefik` and the
-  proxy). It forwards only GET, and only a path the proxy's expression
+  socket, on `herd-sock` only (`internal: true`, joined by `traefik` and the proxy). It
+  forwards only GET, and only a path the proxy's expression
   `(/_ping|/v1\.[0-9]+/(version|containers/json|containers/[0-9a-f]{64}/json|events))`
-  matches whole; any other method is 405 and any other path 403. It accepts
-  connections only from the address `traefik` resolves to. It runs as uid 0 with no
+  matches whole; any other method is 405 and any other path 403. That filtering is the
+  whole protection: the socket is bind-mounted read-only, but a read-only mount does
+  not stop a process from connecting to a socket, so the mount option by itself limits
+  nothing the proxy can ask the daemon. The proxy answers only requests from the address
+  `traefik` resolves to: it accepts a connection from any peer and answers another
+  peer's request 403 before it reads the method or the path. It runs as uid 0 with no
   capabilities, a read-only root filesystem, and no-new-privileges, for D7's reason.
 - Traefik mounts no socket; its Docker provider's endpoint is
   `tcp://socket-proxy:2375`, and it waits for the proxy's health check.
@@ -296,6 +301,18 @@ so the secrets, of any container on the host. It can no longer start, stop, chan
 or create one, read a container's files, or run a command in one. A flaw in the proxy
 itself is host root, as for the restarter; its input is HTTP from one peer on an
 internal network.
+
+The proxy judges a request by its method and path only, so within the five reads:
+
+- The query string is not checked. The container list and the inspect accept `size=1`,
+  which makes the daemon compute container sizes, reading the host's disk; the event
+  stream accepts `since=`, so a request can ask for past events the daemon still holds,
+  not only new ones.
+- The event stream covers every container on the host, other compose projects
+  included, and an exec event carries the command line the exec ran.
+
+None of these is narrowed: the proxy has no query or response filter, and Traefik's
+provider asks for the list and the event stream of the whole host.
 
 Revisit when:
 
