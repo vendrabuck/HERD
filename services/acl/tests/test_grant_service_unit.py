@@ -97,7 +97,115 @@ async def test_create_grant_duplicate_raises_integrity_error(db):
         )
 
 
+@pytest.mark.asyncio
+async def test_create_grant_leaves_the_session_usable_after_a_duplicate(db):
+    """A refused duplicate rolls the session back, so the same session goes on to
+    read and to store another grant (issue #1849). Without the rollback the session
+    stays in its failed transaction and the next statement raises."""
+    group_id = uuid.uuid4()
+    resource_id = uuid.uuid4()
+    first = await create_grant(
+        db,
+        group_id=group_id,
+        resource_type="device",
+        resource_id=resource_id,
+        permission="view",
+        granted_by=None,
+    )
+    with pytest.raises(IntegrityError):
+        await create_grant(
+            db,
+            group_id=group_id,
+            resource_type="device",
+            resource_id=resource_id,
+            permission="view",
+            granted_by=None,
+        )
+    items, total = await list_grants(db)
+    assert ([g.id for g in items], total) == ([first.id], 1)
+    second = await create_grant(
+        db,
+        group_id=group_id,
+        resource_type="device",
+        resource_id=resource_id,
+        permission="manage",
+        granted_by=None,
+    )
+    items, total = await list_grants(db)
+    assert ({g.id for g in items}, total) == ({first.id, second.id}, 2)
+
+
+@pytest.mark.asyncio
+async def test_create_grant_returns_the_stored_row_loaded_on_a_session_that_expires_on_commit():
+    """create_grant reloads the grant after its commit, so the returned grant is read
+    without further I/O whatever the session's `expire_on_commit` (issue #1849).
+
+    The service's own sessions (`herd_common.database.make_database`) set
+    `expire_on_commit=False`, and there SQLAlchemy already fetches the server-set
+    `granted_at` through the INSERT's RETURNING; on a session that expires every
+    attribute at commit, only the reload keeps the returned grant readable outside an
+    awaited query (reading an expired attribute raises `MissingGreenlet`)."""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        expiring = async_sessionmaker(engine, expire_on_commit=True)
+        group_id = uuid.uuid4()
+        resource_id = uuid.uuid4()
+        async with expiring() as session:
+            grant = await create_grant(
+                session,
+                group_id=group_id,
+                resource_type="device",
+                resource_id=resource_id,
+                permission="view",
+                granted_by=None,
+            )
+            assert grant.group_id == group_id
+            assert grant.resource_id == resource_id
+            assert grant.permission == "view"
+            assert grant.granted_at is not None
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+
+
 # --- list_grants ordering and pagination ---
+
+
+@pytest.mark.asyncio
+async def test_list_grants_defaults_to_skip_0_and_limit_50(db, monkeypatch):
+    """Called with no `skip` or `limit`, list_grants hands the pager 0 and 50 and
+    answers the 50 oldest of 51 grants (issue #1849). The pager is the real one,
+    wrapped to record what it was handed: SQLite reads a negative OFFSET as 0, so the
+    page alone cannot tell a default of -1 from 0 here (PostgreSQL refuses it)."""
+    from app.services import grant_service
+
+    base = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    for n in range(51):
+        db.add(
+            ResourceGrant(
+                id=uuid.UUID(int=n + 1),
+                group_id=uuid.uuid4(),
+                resource_type="device",
+                resource_id=uuid.uuid4(),
+                permission="view",
+                granted_at=base + timedelta(minutes=n),
+            )
+        )
+    await db.commit()
+
+    handed = []
+    real_paginate = grant_service.paginate
+
+    async def recording_paginate(session, stmt, *, skip, limit):
+        handed.append((skip, limit))
+        return await real_paginate(session, stmt, skip=skip, limit=limit)
+
+    monkeypatch.setattr(grant_service, "paginate", recording_paginate)
+    items, total = await list_grants(db)
+    assert handed == [(0, 50)]
+    assert total == 51
+    assert [g.id for g in items] == [uuid.UUID(int=n + 1) for n in range(50)]
 
 
 @pytest.mark.asyncio
