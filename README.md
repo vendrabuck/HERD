@@ -23,15 +23,11 @@ Industry classification: inventory control, automation, and work efficiency. HER
 
 *The topology editor with a seeded demo topology: the L1, L2, and L3 edge-layer picker and the Use AI, Reserve Topology, Save, and History actions in the toolbar, the equipment palette on the left, and six switches with their links on the canvas.*
 
-![Utilization report for the last 30 days](docs/img/reporting.png)
+| Inventory | Sign-in |
+|---|---|
+| ![Inventory list as an admin sees it](docs/img/inventory.png) | ![Sign-in page](docs/img/login.png) |
 
-*The utilization report: reservation-hours, reservations counted, and execution runs for the window, the daily trend, and the fleet utilization table with its idle-only filter and CSV download.*
-
-| Inventory | Reservations | Sign-in |
-|---|---|---|
-| ![Inventory list as an admin sees it](docs/img/inventory.png) | ![Reservations list for a demo user](docs/img/reservations.png) | ![Sign-in page](docs/img/login.png) |
-
-*The inventory list with its search and status, template, and topology filters; a demo user's reservations; the sign-in page.*
+*The inventory list with its search and status, template, and topology filters; the sign-in page.*
 
 These are captures of the seeded stack a passing `make everything` leaves running, taken in a headless browser at 1440 by 900 (the sign-in capture is cropped to the form). Every name in them comes from the seed or the test suites and is fictional.
 
