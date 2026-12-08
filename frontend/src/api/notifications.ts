@@ -54,9 +54,16 @@ export async function fetchNotifications(params?: {
   return resp.data;
 }
 
+/**
+ * The unread count. An answer without a numeric `count` (no body, a missing
+ * field, a string, a null) rejects like a failed request, so the bell reads it
+ * as a count it could not read, never as zero (INTEG-UI-1).
+ */
 export async function fetchUnreadCount(): Promise<number> {
-  const resp = await apiClient.get<UnreadCount>("/notifications/notifications/unread-count");
-  return resp.data.count;
+  const resp = await apiClient.get<unknown>("/notifications/notifications/unread-count");
+  const count = (resp.data as Partial<UnreadCount> | null | undefined)?.count;
+  if (!Number.isFinite(count)) throw new TypeError("an unread-count answer has no numeric count");
+  return count as number;
 }
 
 export async function markNotificationRead(id: string): Promise<Notification> {

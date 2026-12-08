@@ -1251,18 +1251,27 @@ kinds on the Settings page.
 **Rules.**
 
 - **INTEG-UI-1.** The bell renders nothing for a signed-out visitor; for a signed-in user
-  it polls the unread count every 30 seconds and shows it as a badge when above zero. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`); `frontend/src/api/notifications.ts` (`useUnreadCount`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`returns null when not authenticated`, `shows unread badge when count > 0`); `frontend/src/test/api/notifications.test.tsx` (`useUnreadCount is disabled when not authenticated`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_renders_for_admin`)
+  it polls the unread count every 30 seconds and shows it as a badge when above zero. The
+  count goes through `loadState` (issue #1800): while the first read is out the bell shows
+  no badge and no marker; a read that fails before any succeeded is never shown as zero:
+  the bell shows a neutral `?` marker (gray, where the badge sits, titled `Unread count
+  unavailable`) and its accessible name is `Notifications, unread count unavailable`
+  instead of `Notifications`, until a read succeeds; a read that fails after one
+  succeeded keeps the last count, with no marker. An answer without a numeric `count` (an
+  empty object, a text or null `count`, a list, `null`) is a failed read
+  (`fetchUnreadCount` rejects it), never zero. \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `countState`, `countUnavailable`); `frontend/src/api/notifications.ts` (`useUnreadCount`, `fetchUnreadCount`); `frontend/src/lib/loadState.ts` (`loadState`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`returns null when not authenticated`, `shows unread badge when count > 0`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`, `while the first count read is out, the bell shows no marker and no badge, and Mark all read follows the list`, `a count read that fails (%s) after one succeeded keeps the last count and shows no marker`, `the marker goes once a count read succeeds, and the bell shows that count`); `frontend/src/test/api/notifications.test.tsx` (`useUnreadCount is disabled when not authenticated`, `fetchUnreadCount answers a numeric count of %i as that count`, `fetchUnreadCount rejects %s as an answer without a numeric count`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_renders_for_admin`)
 - **INTEG-UI-2.** Opening the panel refetches the 20 newest notifications and lists them,
   or shows `No notifications yet.` when the read succeeds with none; its Settings button
   goes to `/settings`. The list goes through `loadState` (issue #1781): while the first
   read is out the panel shows `Loading notifications...`; a read that fails before any
   succeeded shows `Could not load notifications.` with the reason and Retry (`LoadError`),
   never the empty text; a read that fails after rows were shown keeps them, under `Could
-  not refresh notifications.` with the reason and Retry (`LoadErrorNotice`). The badge and
-  Mark all read follow the unread-count read alone: when it fails before any succeeded, no
-  badge shows and Mark all read stays disabled. \
+  not refresh notifications.` with the reason and Retry (`LoadErrorNotice`). The badge
+  follows the unread-count read alone (INTEG-UI-1); Mark all read follows either read
+  (INTEG-UI-4), so with the list read failed and the count read failed before any
+  succeeded, the bell shows the unavailable marker and Mark all read stays disabled. \
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `listState`); `frontend/src/lib/loadState.ts` (`loadState`, `noItems`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`opens the panel and lists notifications`, `shows empty state when there are no notifications`, `a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text`, `Retry after a failed list read lists the stored notifications`, `an empty list read on open still says No notifications yet., with no load error`, `shows Loading notifications... while the first list read is out, not the empty text`, `%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_opens_panel`, `test_notifications_settings_link_navigates`)
 - **INTEG-UI-3.** Each listed notification is a list item holding two sibling buttons,
@@ -1272,9 +1281,13 @@ kinds on the Settings page.
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `handleDelete`); `frontend/src/api/notifications.ts` (`useNotifications`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`makes no list request while signed out`, `Delete removes that notification through the API and does not mark it read`, `the item and its Delete are separate keyboard stops with their own names`, `never nests a button inside a button`)
 - **INTEG-UI-4.** Clicking an unread notification marks it read; Mark all read is
-  disabled while nothing is unread. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
+  enabled when either read shows something unread, a count above zero (the last count
+  that succeeded) or an unread row in the list the panel shows, and disabled otherwise
+  (issue #1800): a count read that failed before any succeeded shows nothing unread, and
+  neither does a list read that shows no rows (still out, failed, or of a shape the panel
+  cannot read). \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`, `listShowsUnread`, `somethingUnread`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
 - **INTEG-UI-5.** The Settings page shows the in-app toggle, the three outbound toggles
   (off unless stored on), and one toggle per event kind for the seven kinds notifications
   renders (`Reservation failed` since #1077), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or

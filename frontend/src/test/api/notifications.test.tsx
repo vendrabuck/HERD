@@ -6,7 +6,9 @@ import type { ReactNode } from "react";
 import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
+import { loadFailureDetail } from "@/lib/errors";
 import {
+  fetchUnreadCount,
   useNotifications,
   useNotificationPreferences,
   useUnreadCount,
@@ -30,6 +32,34 @@ describe("notifications api hooks", () => {
     const { result } = renderHook(() => useUnreadCount(true, 0), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toBe(7);
+  });
+
+  it.each([0, 7])("fetchUnreadCount answers a numeric count of %i as that count", async (count) => {
+    server.use(
+      http.get("/api/notifications/notifications/unread-count", () => HttpResponse.json({ count })),
+    );
+    await expect(fetchUnreadCount()).resolves.toBe(count);
+  });
+
+  // Issue #1800: an answer without a numeric count is a failed read, never zero.
+  it.each([
+    ["an empty object", {}],
+    ["a count that is text", { count: "3" }],
+    ["a null count", { count: null }],
+    ["a boolean count", { count: true }],
+    ["a list", [3]],
+    ["null", null],
+  ])("fetchUnreadCount rejects %s as an answer without a numeric count", async (_label, body) => {
+    server.use(
+      http.get("/api/notifications/notifications/unread-count", () => HttpResponse.json(body)),
+    );
+    const err = await fetchUnreadCount().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(TypeError);
+    expect((err as Error).message).toBe("an unread-count answer has no numeric count");
+    expect(loadFailureDetail(err)).toBe("The server's answer could not be read.");
   });
 
   it("useUnreadCount is disabled when not authenticated", () => {

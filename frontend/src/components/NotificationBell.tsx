@@ -43,10 +43,21 @@ export function NotificationBell() {
   // after the panel closed is shown when it opens again.
   const [actionError, setActionError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const { data: unreadCount = 0 } = useUnreadCount(isAuthenticated);
+  // The count goes through the same decision as the list (INTEG-UI-1): until
+  // a read succeeds there is no count, and a read that failed before any
+  // succeeded shows the unavailable marker, never what zero shows. A read
+  // that fails after one succeeded keeps the last count.
+  const countQuery = useUnreadCount(isAuthenticated);
+  const countState = loadState(countQuery);
+  const unreadCount = countQuery.data ?? 0;
+  const countUnavailable = countState === "error";
   const listQuery = useNotifications({ limit: 20 }, isAuthenticated);
   const { data: list, refetch: refetchList } = listQuery;
   const listState = loadState(listQuery, noItems);
+  // Mark all read is offered when either read shows something unread: a
+  // count above zero, or an unread row in the list shown (INTEG-UI-4).
+  const listShowsUnread = listState === "loaded" && !!list && list.items.some((n) => !n.read_at);
+  const somethingUnread = unreadCount > 0 || listShowsUnread;
   // The notifications whose Delete is out, or was taken by the server: a
   // repeat click is ignored and the row's Delete reads as disabled. A taken
   // delete keeps its id, since its row leaves only with the next list read; a
@@ -132,7 +143,7 @@ export function NotificationBell() {
     <div className="relative" ref={panelRef}>
       <button
         type="button"
-        aria-label="Notifications"
+        aria-label={countUnavailable ? "Notifications, unread count unavailable" : "Notifications"}
         onClick={togglePanel}
         className="relative text-sm text-gray-400 hover:text-white px-2 py-1 rounded hover:bg-gray-700 transition-colors"
       >
@@ -146,6 +157,17 @@ export function NotificationBell() {
             {unreadCount > 99 ? "99+" : unreadCount}
           </span>
         )}
+        {countUnavailable && (
+          // Neutral, not the red count badge: nothing is known to be unread.
+          // The button's name carries the meaning; the title is for the pointer.
+          <span
+            aria-hidden
+            title="Unread count unavailable"
+            className="absolute -top-0.5 -right-0.5 text-[10px] font-bold bg-gray-100 text-gray-700 rounded-full px-1.5 min-w-[18px] text-center leading-4"
+          >
+            ?
+          </span>
+        )}
       </button>
 
       {open && (
@@ -155,7 +177,7 @@ export function NotificationBell() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={!unreadCount || markAll.isPending}
+                disabled={!somethingUnread || markAll.isPending}
                 onClick={handleMarkAllRead}
                 className="text-xs text-gray-600 hover:text-gray-900 disabled:opacity-40"
               >
