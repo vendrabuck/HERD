@@ -120,9 +120,9 @@ describe("Duplicate toast text (issue #1827)", () => {
     ["a port name", [{ port: `${RLO}${"n".repeat(400)}`, keys: ["k"] }], 1],
     ["a key", [{ port: null, keys: [`${RLO}${"n".repeat(400)}`] }], 1],
     ["a name that opens isolates of its own", [{ port: `\u2067\u2066${"n".repeat(400)}`, keys: ["k"] }], 3],
-    // The name's own first U+2069 closes the isolate around it, so the cut
-    // falls outside every isolate and there is nothing to close.
-    ["a name that closes more than it opens", [{ port: `${PDI}${PDI}${"n".repeat(400)}`, keys: ["k"] }], 0],
+    // `isolated` drops the name's two stray U+2069s (issue #1841), so the cut
+    // falls inside the isolate around the name and closes that one.
+    ["a name that closes more than it opens", [{ port: `${PDI}${PDI}${"n".repeat(400)}`, keys: ["k"] }], 1],
   ])("closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH", (_kind, entries, closers) => {
     const text = droppedKeysText(entries);
     expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);

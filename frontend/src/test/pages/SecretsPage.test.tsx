@@ -396,6 +396,28 @@ describe("SecretsPage list (OPS-SECRET-25)", () => {
     const edit = await screen.findByRole("dialog", { name: `Edit secret "${tricky}"` });
     expect(edit.querySelector("h2 bdi")?.textContent).toBe(tricky);
   });
+
+  it("a name or description holding a stray U+2069, an open isolate, or a separator is contained in its <bdi>", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed (issue #1841).
+    const name = "db\u2069\u202E-root";
+    const shown = "db\u202E-root";
+    secrets = [secret({ id: "s-t", name, description: "lab\u2029\u2067note" })];
+    renderPage();
+    await screen.findByRole("cell", { name: shown });
+    const row = rowOf(shown);
+    const cells = within(row).getAllByRole("cell");
+    expect(cells[0].querySelector("bdi")?.textContent).toBe(shown);
+    expect(cells[2].querySelector("bdi")?.textContent).toBe("lab \u2067note\u2069");
+
+    fireEvent.click(within(row).getByRole("button", { name: `Delete secret ${name}` }));
+    const confirm = await screen.findByRole("dialog", { name: "Delete secret" });
+    expect(confirm.querySelector("bdi")?.textContent).toBe(shown);
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(within(row).getByRole("button", { name: `Edit secret ${name}` }));
+    const edit = await screen.findByRole("dialog", { name: `Edit secret "${shown}"` });
+    expect(edit.querySelector("h2 bdi")?.textContent).toBe(shown);
+  });
 });
 
 describe("SecretsPage create (OPS-SECRET-26, OPS-SECRET-27)", () => {
@@ -972,6 +994,20 @@ describe("SecretsPage edit (OPS-SECRET-26, OPS-SECRET-27)", () => {
     expect(putTexts).toEqual([sent]);
   });
 
+  it("a stored type holding a stray U+2069 is offered contained in its isolate, and kept as answered", async () => {
+    // The option's text drops the stray U+2069 (issue #1841); its value is the type as answered.
+    secrets = [secret({ id: "s-c", name: "legacy", type: "old\u2069\u202Etype", description: null })];
+    renderPage();
+    const dialog = await openEdit("legacy");
+    const select = within(dialog).getByLabelText("Type");
+    expect(select).toHaveValue("old\u2069\u202Etype");
+    expect(within(select).getAllByRole("option")[0].textContent).toBe("\u2068old\u202Etype\u2069");
+    fireEvent.change(within(dialog).getByLabelText("Description (optional)"), { target: { value: "kept type" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Secret updated"));
+    expect(putTexts).toEqual(['{"description":"kept type"}']);
+  });
+
   it("a secret of a type the page does not know keeps it unless the admin picks another", async () => {
     secrets = [secret({ id: "s-c", name: "legacy", type: "some_old_type", description: null })];
     renderPage();
@@ -1097,7 +1133,14 @@ describe("SecretsPage delete (OPS-SECRET-28)", () => {
     secrets = [secret({ id: "s-1", name: "pve-root" })];
     deleteAnswer = () =>
       HttpResponse.json(
-        { detail: { error: "secret_in_use", hypervisor_ids: ["h1", "h2"], hypervisor_names: ["pve-01", "\u202Elab-02"] } },
+        {
+          detail: {
+            error: "secret_in_use",
+            hypervisor_ids: ["h1", "h2", "h3", "h4"],
+            // A stray U+2069 is dropped, an open U+2067 is closed, a U+2029 is a space (issue #1841).
+            hypervisor_names: ["pve-01", "\u202Elab-02", "lab\u2069\u202E-03", "\u05D0\u2067x\u2029\u202E-04"],
+          },
+        },
         { status: 409 },
       );
     renderPage();
@@ -1106,7 +1149,7 @@ describe("SecretsPage delete (OPS-SECRET-28)", () => {
     await waitFor(() =>
       expect(errorToasts()).toEqual([
         {
-          text: 'Secret "\u2068pve-root\u2069" was not deleted: the hypervisors "\u2068pve-01\u2069", "\u2068\u202Elab-02\u2069" use it. Point each at another secret, or delete it, then try again.',
+          text: 'Secret "\u2068pve-root\u2069" was not deleted: the hypervisors "\u2068pve-01\u2069", "\u2068\u202Elab-02\u2069", "\u2068lab\u202E-03\u2069", "\u2068\u05D0\u2067x \u202E-04\u2069\u2069" use it. Point each at another secret, or delete it, then try again.',
           options: BROKEN_UNTIL_DISMISSED,
         },
       ]),

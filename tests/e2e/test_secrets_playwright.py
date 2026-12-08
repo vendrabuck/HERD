@@ -248,3 +248,109 @@ def test_secret_create_replace_refused_delete_then_delete(pw_page):
             secret_id = leftover["id"] if leftover else None
         if secret_id and not deleted:
             _api(pw_page, "DELETE", f"/secrets/secrets/{secret_id}", allow_errors=True)
+
+
+# Bidi characters, built from their code points so the source holds none raw.
+PDI = chr(0x2069)  # POP DIRECTIONAL ISOLATE
+RLO = chr(0x202E)  # RIGHT-TO-LEFT OVERRIDE
+
+# The left edge and top of each word, in order, found in the text of `root` outside
+# every <bdi>, each searched after the one before it (issue #1841).
+_WORD_BOXES_JS = """
+(root, words) => {
+  const boxes = [];
+  let next = 0;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node && next < words.length; node = walker.nextNode()) {
+    if (node.parentElement && node.parentElement.closest("bdi")) continue;
+    let from = 0;
+    while (next < words.length) {
+      const at = node.data.indexOf(words[next], from);
+      if (at < 0) break;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + words[next].length);
+      const box = range.getBoundingClientRect();
+      boxes.push({ word: words[next], left: box.left, top: box.top });
+      from = at + words[next].length;
+      next++;
+    }
+  }
+  return boxes;
+}
+"""
+
+
+def _reads_left_to_right(root, words: list[str]) -> None:
+    """Every word of `words` is laid out after the one before it on its line."""
+    boxes = root.evaluate(_WORD_BOXES_JS, words)
+    assert [b["word"] for b in boxes] == words, boxes
+    same_line = [
+        (a, b) for a, b in zip(boxes, boxes[1:], strict=False) if abs(a["top"] - b["top"]) < 2
+    ]
+    assert same_line, boxes
+    for a, b in same_line:
+        assert a["left"] < b["left"], (a, b)
+
+
+def test_secret_and_hypervisor_names_with_a_stray_isolate_close_reorder_nothing_outside(pw_page):
+    """A stray U+2069 then U+202E in a secret's name and a hypervisor's name stays inside
+    the name: the delete confirmation's and the in-use toast's fixed words read left to
+    right (OPS-SECRET-25, OPS-SECRET-28, issue #1841).
+
+    jsdom lays nothing out, so only a browser shows the order. The secret is made and
+    pointed at through the API; the hypervisor is removed before the secret.
+    """
+    pw_login(pw_page)
+    stamp = int(time.time() * 1000)
+    prefix = f"e2e-pw-bidi-{stamp}"
+    name = f"{prefix}{PDI}{RLO}-s"
+    hypervisor_name = f"e2e-pw-bidi-hv-{stamp}{PDI}{RLO}-h"
+    secret_id = None
+    hypervisor_id = None
+    try:
+        secret_id = _api(
+            pw_page,
+            "POST",
+            "/secrets/secrets",
+            json={"name": name, "type": "generic", "data": {"k": "v"}},
+        ).json()["id"]
+        hypervisor_id = _api(
+            pw_page,
+            "POST",
+            "/inventory/hypervisors",
+            json={
+                "name": hypervisor_name,
+                "description": "e2e secrets page bidi",
+                "endpoint": "https://mock-hv.example:8006",
+                "hypervisor_type": "mock",
+                "secret_id": secret_id,
+            },
+        ).json()["id"]
+
+        pw_page.goto(f"{HOST_BASE_URL}/admin/secrets")
+        table_row = pw_page.locator("tr", has_text=prefix)
+        expect(table_row).to_have_count(1)
+        table_row.get_by_role("button", name=f"Delete secret {name}", exact=True).click()
+        confirm = pw_page.locator("dialog[open]")
+        expect(confirm).to_have_accessible_name("Delete secret")
+        _reads_left_to_right(confirm, ["Its", "value", "is", "erased"])
+
+        pw_click_for_response(
+            pw_page,
+            confirm.get_by_role("button", name="Delete", exact=True),
+            "DELETE",
+            f"/api/secrets/secrets/{secret_id}",
+            status=409,
+        )
+        toast = pw_page.locator("[data-rht-toaster] [role='status']").filter(
+            has_text="was not deleted"
+        )
+        expect(toast).to_be_visible()
+        _reads_left_to_right(toast, ["uses", "it.", "Point", "it", "at", "another", "secret,"])
+        toast.get_by_role("button", name="Dismiss", exact=True).click()
+    finally:
+        if hypervisor_id:
+            _api(pw_page, "DELETE", f"/inventory/hypervisors/{hypervisor_id}", allow_errors=True)
+        if secret_id:
+            _api(pw_page, "DELETE", f"/secrets/secrets/{secret_id}", allow_errors=True)
