@@ -94,8 +94,14 @@ settings), so the file keeps one spelling of each setting (OPS-CONFIG-35 in
 `database_url` key, in any case, is refused the same way, with `DATABASE_URL is in
 config.json as <key>, which the config service refuses: the database connection is set in
 .env only; remove <key> from /data/herd-config/config.json by hand`: the services would
-read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Remove
-it with the command below.
+read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Any other
+key whose lower-cased name is a setting a service reads, such as `DB_POOL_SIZE` or
+`SECRETS_SERVICE_URL`, is refused too, with `<key> is in config.json, which the config
+service refuses: the services read it as their <setting> setting, which the config page
+does not offer; remove <key> from /data/herd-config/config.json by hand`: the services
+would run with its value, which the page neither shows nor checks (OPS-CONFIG-38). Such a
+setting belongs in `.env` or the compose environment, where `docs/ENV_VARS.md` lists it.
+Remove the key with the command below.
 
 The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
 container, the path the message names, and read-only at `/etc/herd/config.json` in the
