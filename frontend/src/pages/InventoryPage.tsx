@@ -594,7 +594,8 @@ export function InventoryPage() {
       }
     }
 
-    // Port names and keys are operator text (CONVENTIONS, Toasts).
+    // Port names, keys, and the server's reasons, which may hold keys, are
+    // isolated in the text (CONVENTIONS, Toasts).
     const text = copyOutcomeText({ portCount: ports.length, failures, dropped });
     if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
     else if (dropped.length > 0) toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });

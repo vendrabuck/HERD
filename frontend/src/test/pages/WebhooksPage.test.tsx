@@ -663,6 +663,37 @@ describe("WebhooksPage names a webhook by operator text (INTEG-UI-6)", () => {
     expect(inSentence.outside).not.toContain("\u202e");
   });
 
+  it("a name holding a stray U+2069, an open isolate, or a separator is contained in every <bdi> that shows it", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed (issue #1841).
+    const url = "https://x.example.com/a\u2069\u202Eb\u2029\u2067c";
+    const shown = "https://x.example.com/a\u202Eb \u2067c\u2069";
+    webhooks = [
+      webhook({ id: "w-u", description: null, target_url: url }),
+      webhook({ id: "w-d", description: "hook\u2069\u202E-2", target_url: RECEIVER }),
+    ];
+    renderPage();
+    await screen.findByRole("table");
+
+    fireEvent.click(screen.getByRole("button", { name: `Pause webhook ${url}` }));
+    const pause = screen.getByRole("dialog", { name: "Pause webhook" });
+    const pauseText = document.getElementById(pause.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    expect(isolatedName(pauseText).bdi.textContent).toBe(shown);
+    fireEvent.click(within(pause).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete webhook hook\u2069\u202E-2" }));
+    const del = screen.getByRole("dialog", { name: "Delete webhook" });
+    const delText = document.getElementById(del.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    expect(isolatedName(delText).bdi.textContent).toBe("hook\u202E-2");
+    fireEvent.click(within(del).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByRole("button", { name: `Show deliveries of webhook ${url}` }));
+    const deliveries = await screen.findByRole("dialog", { name: `Deliveries of ${shown}` });
+    const title = document.getElementById(deliveries.getAttribute("aria-labelledby") ?? "") as HTMLElement;
+    expect(isolatedName(title).bdi.textContent).toBe(shown);
+    const sentence = within(deliveries).getByText(/^One row per event sent to/);
+    expect(isolatedName(sentence).bdi.textContent).toBe(shown);
+  });
+
   it("each row action's label is plain text that ends with the name, so nothing of it follows the name", async () => {
     webhooks = [
       webhook({ id: "w-r", description: null, target_url: RLO_URL }),

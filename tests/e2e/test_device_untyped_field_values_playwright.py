@@ -266,7 +266,9 @@ def test_a_ports_password_value_is_masked_for_an_admin_like_the_devices_own(pw_p
 
 
 def _isolated(text: str) -> str:
-    """`text` between U+2068 and U+2069, as the page's `isolated` writes it."""
+    """`text` between U+2068 and U+2069. The page's `isolated` writes exactly this for
+    text that holds no isolate control (U+2066 to U+2069) and no bidi class B or S
+    separator; every name and key this module passes to it is such text."""
     return f"\u2068{text}\u2069"
 
 
