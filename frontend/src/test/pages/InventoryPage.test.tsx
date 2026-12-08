@@ -203,6 +203,34 @@ describe("InventoryPage", () => {
     expect(screen.getByText("(1)")).toBeInTheDocument();
   });
 
+  it("marks only the row of a device answered with field_data withheld (INV-DEV-20)", async () => {
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({
+          items: [
+            makeDevice({ name: "withheld-01", field_data_withheld: true }),
+            makeDevice({
+              id: "bbbbbbbb-1111-2222-3333-444444444444",
+              name: "whole-01",
+              field_data_withheld: false,
+            }),
+            makeDevice({ id: "cccccccc-1111-2222-3333-444444444444", name: "older-01" }),
+          ],
+          total: 3,
+          skip: 0,
+          limit: 50,
+        }),
+      ),
+    );
+    renderWithProviders(<InventoryPage />);
+    await screen.findByText("withheld-01");
+    const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+    expect(within(row("withheld-01")).getByText("Values withheld")).toBeInTheDocument();
+    expect(within(row("whole-01")).queryByText("Values withheld")).toBeNull();
+    expect(within(row("older-01")).queryByText("Values withheld")).toBeNull();
+    expect(screen.getAllByText("Values withheld")).toHaveLength(1);
+  });
+
   it("shows the bulk-action bar after an admin selects a device", async () => {
     server.use(
       http.get("/api/inventory/devices", () =>
@@ -1192,6 +1220,8 @@ describe("InventoryPage", () => {
       ports?: ReturnType<typeof sourcePort>[];
       deviceTemplate?: Template;
       portTemplate?: Template;
+      // The source's field_data_withheld; left out of the answer when undefined.
+      withheld?: boolean;
     }) {
       const sent = { device: [] as Record<string, unknown>[], ports: [] as Record<string, unknown>[] };
       const templateReads: string[] = [];
@@ -1204,7 +1234,12 @@ describe("InventoryPage", () => {
       server.use(
         http.get("/api/inventory/devices", () =>
           HttpResponse.json({
-            items: [makeDevice({ field_data: opts.deviceFieldData })],
+            items: [
+              makeDevice({
+                field_data: opts.deviceFieldData,
+                ...(opts.withheld === undefined ? {} : { field_data_withheld: opts.withheld }),
+              }),
+            ],
             total: 1,
             skip: 0,
             limit: 50,
@@ -1283,6 +1318,35 @@ describe("InventoryPage", () => {
       expect(toast).toEqual({
         kind: "success",
         text: `Device duplicated. Values with no template field were left out: the device: ${iso("Host")}, ${iso("password")}.`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    // INV-LIST-20, INV-DEV-20: a source answered with field_data_withheld true is
+    // copied from the answered field_data, which lacks the withheld keys, and the
+    // toast says so and stays until dismissed.
+    it.each([
+      ["true", true, "success", "Device duplicated. Values nested too deeply to show were not copied.", UNTIL_DISMISSED],
+      ["false", false, "success", "Device duplicated", undefined],
+      ["missing", undefined, "success", "Device duplicated", undefined],
+    ])(
+      "with the source's field data withheld %s, copies the answered values and words the toast to match",
+      async (_label, withheld, kind, text, options) => {
+        const { sent } = serveCopy({ deviceFieldData: { host: "h1" }, withheld });
+        const toast = await duplicate();
+        expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1" }]);
+        expect(toast).toEqual({ kind, text, options });
+      },
+    );
+
+    it("names the keys left out and then says the withheld values were not copied", async () => {
+      serveCopy({ deviceFieldData: { host: "h1", password: "old" }, withheld: true });
+      const toast = await duplicate();
+      expect(toast).toEqual({
+        kind: "success",
+        text:
+          `Device duplicated. Values with no template field were left out: the device: ${iso("password")}. ` +
+          "Values nested too deeply to show were not copied.",
         options: UNTIL_DISMISSED,
       });
     });
