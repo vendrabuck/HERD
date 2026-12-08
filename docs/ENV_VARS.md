@@ -593,7 +593,7 @@ Every DB-backed service also reads `DB_SCHEMA`, the Postgres schema it owns, def
 
 1. Add the field to the service's `app/config.py` Settings class (Pydantic).
 2. Add it to `config_schema.py` in the config service so it appears on the config page.
-3. Add it here with name, default, and purpose. Write the default as a code span at the start of the `Default` cell (`` `30` ``, `` `true` ``), or `(empty)` for an empty string; a note may follow the span. `tests/unit/test_env_vars_default_column.py` compares it with the Settings default and fails a Settings field with no row.
+3. Add it here with name, default, and purpose, in a table whose header cells are exactly `Variable` and `Default`, not indented. Write the default as a code span at the start of the `Default` cell (`` `30` ``, `` `true` ``); a list default as its items joined by commas with no spaces (`` `a,b,c` ``); an empty default as `(empty)`, not as `""`. A note may follow the span. `tests/unit/test_env_vars_default_column.py` compares the cell with the Settings default for every Settings field that has a default and is set through one variable (a required field and `DATABASE_URL` are not compared). Such a field's variable must have a row; a variable listed in the guard's `DEFAULT_CELL_EXEMPTIONS` with a reason is held to nothing more. Otherwise the guard fails when every row of the variable is in a table without a `Default` column (unless it is listed in `NO_DEFAULT_CELL` with a reason) and when a `Default` cell of it does not state the default.
 4. Add an example to `.env.example`.
 
 Secrets (API keys, passwords) should use Pydantic's `SecretStr` in `app/config.py` and be marked as password-type in `config_schema.py` so the config UI masks the input and redacts in GET responses.

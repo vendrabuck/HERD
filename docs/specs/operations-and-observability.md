@@ -2703,24 +2703,43 @@ job, the gates' "Building frontend" step, and the frontend image build).
   so it never follows another stack (issue #1745). \
   Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_logs_under_stack_follows_the_stacks_own_project`, `test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
-- **OPS-GUARD-14.** The `Default` cell of every `docs/ENV_VARS.md` row for a
+- **OPS-GUARD-18.** The `Default` cell of every `docs/ENV_VARS.md` row for a
   `Settings` field states that field's default (issue #1737). Compared: every field
   with a default reached through one variable (its own name or the renamed one
-  OPS-GUARD-1 records; `DATABASE_URL` is not compared); the variable must have a row
-  somewhere in the document, its services must share one default, and every row of it
-  in a table with a `Default` column is read. A cell is read as the code span it
-  starts with, the text after the span ignored, or as the empty string when it is
-  exactly `(empty)`; any other cell is unreadable. A number default matches a value
-  of decimal digits with an optional sign and fraction compared as a number (`90.0`
-  matches 90); every other default is compared as exact text, a bool written `true`
-  or `false` and a list as its items joined by commas. A variable the guard cannot
-  judge (`DB_SCHEMA`, whose services each default to their own schema, and
-  `CORS_ORIGINS`, whose cell states the code and compose defaults separately) is
-  exempt with a reason, and a stale exemption fails. Not read: rows in a table
-  without a `Default` column, rows of variables that are no `Settings` field, and the
-  compose default (OPS-GUARD-1 holds that one). \
+  OPS-GUARD-1 records; a required field and `DATABASE_URL` are not compared). The
+  variable must have a row somewhere in the document, exempt or not; an exempt
+  variable is judged no further. Otherwise at least one of its rows must be in a
+  table with a `Default` column, unless the variable is listed in `NO_DEFAULT_CELL`
+  with a reason (today the six documented only in the Required table and the
+  superadmin seed table); its services must share one default; a default with no
+  written form (None, a dict) fails, saying the variable needs an exemption; and
+  every row of it in a table with a `Default` column is read. A table is read when
+  its lines start with `|` after at most three spaces and its header has a cell
+  exactly `Variable`. In every table a header cell that, ignoring case, `*`, `_`,
+  backticks, and surrounding white space, starts with `variable` must be exactly
+  `Variable`; in a table with a `Variable` cell one that starts with `default` must
+  be exactly `Default`; a header holds at most one cell of each kind; a header that
+  breaks this fails, naming its line. A row counts when its `Variable` cell is
+  exactly the name in single backticks. A cell is read as the code span it starts
+  with, the text after the span ignored even when it contradicts the span, or as the
+  empty string when it is exactly `(empty)`; any other cell is unreadable. A number
+  default matches a value of decimal digits with an optional sign and fraction
+  compared as a number (`90.0` matches 90); every other default is compared as exact
+  text, a bool written `true` or `false` and a list as its items joined by commas
+  with no spaces. A variable whose cells the guard cannot judge (`DB_SCHEMA`, whose
+  services each default to their own schema, and `CORS_ORIGINS`, whose cell states
+  the code and compose defaults separately) is exempt with a reason in
+  `DEFAULT_CELL_EXEMPTIONS`. An entry of `DEFAULT_CELL_EXEMPTIONS` or
+  `NO_DEFAULT_CELL` is stale, and fails, when no compared field has the variable; an
+  exemption also when the variable would pass without it, a `NO_DEFAULT_CELL` entry
+  also when the variable has a row with a `Default` cell. Not read: a table indented
+  four or more spaces (GitHub renders one inside a list item; a variable documented
+  only there fails as having no row, and the message says to unindent it), the defaults of the
+  `NO_DEFAULT_CELL` variables, rows of variables that are no `Settings` field, tables
+  in other documents, and the compose default (OPS-GUARD-1 holds that one). Rows
+  inside an HTML comment or a fenced code block are read like any other. \
   Enforced in: `docs/ENV_VARS.md` (`Default`) \
-  Pinned by: `tests/unit/test_env_vars_default_column.py` (`test_every_default_cell_states_the_settings_default`, `test_no_stale_default_cell_exemptions`, `test_the_guard_reads_the_rows_it_judges`, `test_read_default_cell`, `test_a_value_that_states_the_default_matches`, `test_a_value_that_does_not_state_the_default_fails`, `test_table_reader_finds_rows_and_their_default_cells`, `test_a_drifted_default_fails_naming_the_line_and_both_values`, `test_a_field_with_no_row_fails`, `test_an_unreadable_cell_fails`, `test_every_default_row_of_a_variable_is_compared`, `test_services_that_disagree_fail_unless_exempt`, `test_an_exemption_for_a_field_that_no_longer_exists_is_stale`, `test_an_exemption_that_is_no_longer_needed_is_stale`)
+  Pinned by: `tests/unit/test_env_vars_default_column.py` (`test_every_default_cell_states_the_settings_default`, `test_no_stale_default_cell_exemptions`, `test_no_stale_no_default_cell_entries`, `test_only_env_vars_md_is_read`, `test_read_default_cell`, `test_a_value_that_states_the_default_matches`, `test_a_value_that_does_not_state_the_default_fails`, `test_table_reader_finds_rows_and_their_default_cells`, `test_a_table_indented_four_spaces_is_not_read_and_the_message_says_to_unindent`, `test_split_cells_keeps_an_escaped_pipe_in_its_cell`, `test_a_variable_cell_that_is_not_exactly_the_name_in_backticks_is_not_a_row`, `test_a_header_near_miss_fails_naming_the_line`, `test_an_exact_header_or_a_table_without_a_variable_column_passes`, `test_an_honest_document_passes`, `test_a_drifted_default_fails_naming_the_line_and_both_values`, `test_text_after_the_leading_code_span_is_ignored_even_when_it_contradicts`, `test_a_field_with_no_row_fails`, `test_an_unreadable_cell_fails`, `test_every_default_row_of_a_variable_is_compared`, `test_a_row_in_a_table_without_a_default_column_is_a_row_but_not_compared`, `test_a_variable_with_rows_only_in_tables_without_a_default_column_fails`, `test_a_no_default_cell_variable_still_needs_a_row`, `test_a_no_default_cell_variable_with_a_default_cell_is_compared`, `test_a_stale_no_default_cell_entry_fails`, `test_a_no_default_cell_entry_still_needed_is_not_stale`, `test_a_default_with_no_written_form_fails_saying_to_exempt_it`, `test_rows_in_an_html_comment_or_a_fenced_block_are_read`, `test_services_that_disagree_fail_unless_exempt`, `test_required_and_several_variable_fields_are_not_compared`, `test_a_renamed_field_is_compared_under_its_operator_variable`, `test_an_exempt_variable_is_skipped`, `test_an_exempt_variable_still_needs_a_row`, `test_an_exemption_for_a_field_that_no_longer_exists_is_stale`, `test_an_exemption_that_is_no_longer_needed_is_stale`, `test_an_exemption_still_needed_is_not_stale`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3314,7 +3333,7 @@ OPS-GUARD-11 was added for issue #1310 with its unit and functional tests run (e
 line shape checked against real `docker compose config`, no daemon); the review ran
 `make init` then a stack start in an isolated compose project, which no automated suite
 does.
-OPS-GUARD-14 was added for issue #1737 with its unit tests run; it is a static
+OPS-GUARD-18 was added for issue #1737 with its unit tests run; it is a static
 repository guard, so functional, integration, load, and browser tests do not apply.
 
 OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
