@@ -27,6 +27,10 @@ routes, with the request session on Postgres:
   details (INV-TPL-14, INV-DEV-1), which the importer keeps;
 - a generated dynamic-instance name is stored whole by the real column whatever the
   template name's length (INV-DYN-2);
+- a `field_data` at the depth bound is stored by the real `json` column through the
+  internal create and read back unchanged, one level past it is a 422 that writes
+  nothing, and a row stored deeper is answered without its deep key, with
+  `field_data_withheld` true and one warning per read (INV-COL-7, INV-DEV-19);
 - a device create the database refuses answers `Device with name '<name>' already
   exists` only for a real unique violation, and `Device violates a database
   constraint` for any other class 23 refusal, a trigger's or a real foreign key's,
@@ -66,6 +70,7 @@ from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE, NUL_CHARACTER_MESSAGE
 from app.services import bulk_service, hypervisor_service
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, json_too_deep_refusal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -1039,6 +1044,84 @@ async def test_a_dynamic_instance_whose_generated_name_is_taken_tries_the_next(
     assert (first.status_code, second.status_code) == (201, 201)
     prefix = f"pg-live-dyn-{tag}-{str(reservation_id)[:8]}"
     assert (first.json()["name"], second.json()["name"]) == (f"{prefix}-1", f"{prefix}-2")
+
+
+# The depth bound on the real json column (INV-COL-7, INV-DEV-19) ---------------------
+
+
+def _deep_field_data(levels: int, sentinel: str) -> dict:
+    """A field_data `levels` levels deep, objects and arrays alternating, holding the
+    sentinel at the bottom."""
+    value: object = sentinel
+    for level in range(levels - 1, 0, -1):
+        value = {"k": value} if level % 2 else [value]
+    return {"pw": "x", "deep": value}
+
+
+async def test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld(
+    client, session_factory, lab, tag, sentinel, caplog
+):
+    """The internal create, the one route that takes a key the template does not define
+    (INV-DYN-3): one level past the bound is a 422 that writes nothing; a value at the
+    bound is stored by the real json column and answered back unchanged. A row given a
+    value 300 levels deep through the session, as one stored before the bound was, is
+    answered without its deep key, every other key as stored, with field_data_withheld
+    true and one warning naming it, on the single read and the list, never a 500; its
+    stored value, and the other device's, are untouched."""
+    caplog.set_level(logging.INFO)
+    template_id = await _dynamic_template(session_factory, tag)
+    headers = {"X-Internal-Token": "test-token"}
+    body = {"template_id": str(template_id), "reservation_id": str(uuid.uuid4())}
+
+    past = await client.post(
+        "/devices/internal",
+        headers=headers,
+        json={**body, "field_data": _deep_field_data(JSON_OBJECT_MAX_DEPTH + 1, sentinel)},
+    )
+    assert (past.status_code, past.json()) == (422, json_too_deep_refusal("body", "field_data"))
+    _assert_clean(past.text, sentinel)
+    assert await _names(session_factory, Device, tag) == {lab["device"]}
+
+    at_bound = _deep_field_data(JSON_OBJECT_MAX_DEPTH, sentinel)
+    created = await client.post(
+        "/devices/internal", headers=headers, json={**body, "field_data": at_bound}
+    )
+    assert created.status_code == 201, created.text
+    device_id = created.json()["id"]
+    assert created.json()["field_data"] == at_bound
+    read = await client.get(f"/devices/{device_id}/internal", headers=headers)
+    assert (read.status_code, read.json()["field_data"]) == (200, at_bound)
+    async with session_factory() as s:
+        assert (await s.get(Device, uuid.UUID(device_id))).field_data == at_bound
+
+    deeper = _deep_field_data(300, sentinel)
+    async with session_factory() as s:
+        row = await s.get(Device, uuid.UUID(device_id))
+        row.field_data = deeper
+        await s.commit()
+    caplog.clear()
+    single = await client.get(f"/devices/{device_id}")
+    answered = ({"pw": "x"}, True)
+    assert single.status_code == 200, single.text
+    assert (single.json()["field_data"], single.json()["field_data_withheld"]) == answered
+    listed = await client.get("/devices", params={"search": tag, "limit": 500})
+    assert listed.status_code == 200, listed.text
+    by_id = {item["id"]: item for item in listed.json()["items"]}
+    assert (by_id[device_id]["field_data"], by_id[device_id]["field_data_withheld"]) == answered
+    own = by_id[str(lab["device_id"])]
+    assert (own["field_data"], own["field_data_withheld"]) == ({"pw": "own"}, False)
+    _assert_clean(single.text + listed.text, sentinel)
+    warnings = [
+        r for r in caplog.records if getattr(r, "action", None) == "device_field_data_withheld"
+    ]
+    assert [(r.levelno, r.device_id) for r in warnings] == [(logging.WARNING, device_id)] * 2
+    _assert_clean(caplog.text, sentinel)
+    for record in caplog.records:
+        _assert_clean(repr(vars(record)), sentinel)
+    # Neither row's stored value is changed by the reads.
+    async with session_factory() as s:
+        assert (await s.get(Device, lab["device_id"])).field_data == {"pw": "own"}
+        assert (await s.get(Device, uuid.UUID(device_id))).field_data == deeper
 
 
 # The shared engine options on a real Postgres ---------------------------------------

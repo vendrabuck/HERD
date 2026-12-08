@@ -27,6 +27,7 @@ from app.services.nats_consumer import (
     NATS_MAX_DELIVER,
     NATS_NAK_BACKOFF_SECONDS,
     PermanentEventError,
+    StoredConfigRefused,
     TransientUpstreamError,
     _fetch_device,
     _fetch_fork_intended_wires,
@@ -815,14 +816,25 @@ async def test_sibling_read_raises_transient_on_a_token_refusal(
     assert str(exc_info.value) == f"{what}: upstream {status}"
 
 
+# The latest-config read's 409 is its own outcome since issue #1842
+# (test_fetch_latest_config_raises_stored_config_refused_on_409), so it is the one
+# (read, status) pair this table leaves out.
+_ABSENT_4XX_CASES = [
+    pytest.param(*read.values, status, id=f"{read.id}-{status}")
+    for read in _SIBLING_READS
+    for status in (404, 409, 422)
+    if not (read.values[0] is _fetch_latest_config and status == 409)
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [404, 409, 422])
-@pytest.mark.parametrize("helper,record_id,path,what", _SIBLING_READS)
+@pytest.mark.parametrize("helper,record_id,path,what,status", _ABSENT_4XX_CASES)
 async def test_sibling_read_keeps_reading_other_4xx_as_absent(
     helper, record_id, path, what, status
 ):
     """Every other answer below 500 still reads as absent (None): #1216 changes only the
-    token-refusal statuses, by decision (the non-200-means-absent idiom stays)."""
+    token-refusal statuses, by decision (the non-200-means-absent idiom stays), and
+    #1842 only the latest-config read's 409."""
     async with _sibling_client(status) as client:
         assert await helper(record_id, client) is None
 
@@ -875,6 +887,20 @@ async def test_fetch_latest_config_returns_json_on_200():
 async def test_fetch_latest_config_returns_none_on_404():
     with _patch_httpx_get(status_code=404):
         assert await _fetch_latest_config("dev-1") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_latest_config_raises_stored_config_refused_on_409():
+    """Issue #1842: inventory answers 409 for a latest version stored nested past its
+    bound. That is neither "no config" (None) nor a transient failure: the read raises
+    StoredConfigRefused, which is not a TransientUpstreamError."""
+    async with _sibling_client(409, {"detail": "Stored configuration is nested"}) as client:
+        with pytest.raises(StoredConfigRefused) as exc_info:
+            await _fetch_latest_config("dev-1", client)
+    assert not isinstance(exc_info.value, TransientUpstreamError)
+    assert str(exc_info.value) == (
+        "fetch latest config for device dev-1: stored config refused (409)"
+    )
 
 
 @pytest.mark.asyncio

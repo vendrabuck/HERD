@@ -30,9 +30,11 @@ from app.schemas.device_config import (
     PaginatedDeviceConfigVersions,
 )
 from app.services.apply_outcome import (
+    STORED_CONFIG_TOO_DEEP_DETAIL,
     judge_success_answer,
     move_current_config_pointer,
     refusal_error,
+    stored_config_too_deep,
     unreachable_error,
 )
 from app.services.config_diff import render_unified_diff
@@ -114,6 +116,16 @@ async def _load_version(
     if not version or version.device_id != device_id:
         raise HTTPException(status_code=404, detail="Config version not found")
     return version
+
+
+def _refuse_too_deep_config(version: DeviceConfigVersion) -> None:
+    """Raise 409 `STORED_CONFIG_TOO_DEEP_DETAIL` for a version whose stored config
+    nests deeper than the request bound (`stored_config_too_deep`, which logs one
+    warning naming the version and the device by id, never the content): every route
+    that answers, copies, or applies the config body calls this (CFG-VER-3, issue
+    #1842)."""
+    if stored_config_too_deep(version):
+        raise HTTPException(status_code=409, detail=STORED_CONFIG_TOO_DEEP_DETAIL)
 
 
 @router.get(
@@ -216,6 +228,7 @@ async def get_latest_config_version_internal(
     ).scalar_one_or_none()
     if version is None:
         raise HTTPException(status_code=404, detail="No config versions for device")
+    _refuse_too_deep_config(version)
     return DeviceConfigVersionDetail.model_validate(version)
 
 
@@ -233,6 +246,7 @@ async def get_config_version(
     await _load_device(db, device_id)
     await check_device_read_visibility(db, device_id, payload, authorization)
     version = await _load_version(db, device_id, version_id)
+    _refuse_too_deep_config(version)
     return DeviceConfigVersionDetail.model_validate(version)
 
 
@@ -394,6 +408,9 @@ async def restore_config_version(
             )
 
     source = await _load_version(db, device_id, version_id)
+    # Before the reservations check and any write: a restore copies the stored config
+    # into a new version, which the request bound would refuse (INV-COL-7).
+    _refuse_too_deep_config(source)
 
     # Issue #337: block a restore that would pull config out from under an
     # active reservation someone else holds, mirroring topology restore's
@@ -473,6 +490,11 @@ async def apply_config_version(
         allowed = await _user_has_explicit_manage(payload["sub"], device_id, authorization)
         if not allowed:
             raise HTTPException(status_code=403, detail=IMMEDIATE_APPLY_FORBIDDEN_DETAIL)
+
+    # A stored config nested past the request bound is never sent to execution
+    # (CFG-VER-3, issue #1842): after authorization, before the driver gate, and so
+    # before any job or execution call.
+    _refuse_too_deep_config(version)
 
     # Driver-capability gate (issue #839): after authorization so an
     # unauthorized caller learns nothing new about the device's driver, and

@@ -578,9 +578,10 @@ async def _recover_masked_kwargs(run: ExecutionRun, authorization: str | None) -
     token, under the run's device, so a version of another device is not found.
     The version's configuration is accepted only when masking it gives exactly the
     stored copy, so a version that does not match what the run pushed is never
-    retried in its place. No reference, an unknown version, or a mismatch is 409;
-    an answer that cannot be read (transport error, a non-200 other than 404, a
-    body without a JSON object `config`) is 503.
+    retried in its place. No reference, an unknown version, a version whose stored
+    config inventory refuses to answer (its 409), or a mismatch is 409; an answer that
+    cannot be read (transport error, a non-200 other than 404 and 409, a body without
+    a JSON object `config`) is 503.
     """
     raw_version_id = (run.input_params or {}).get("config_version_id")
     try:
@@ -603,7 +604,9 @@ async def _recover_masked_kwargs(run: ExecutionRun, authorization: str | None) -
             "Config version read for retry of run %s failed (%s)", run.id, type(exc).__name__
         )
         raise HTTPException(status_code=503, detail=RETRY_CONFIG_UNAVAILABLE_DETAIL) from None
-    if resp.status_code == 404:
+    # A 404, and inventory's 409 for a version whose stored config it cannot answer
+    # (CFG-VER-3), are permanent: no retry of the read changes them.
+    if resp.status_code in (404, 409):
         raise HTTPException(status_code=409, detail=RETRY_CONFIG_NOT_RECOVERED_DETAIL)
     if resp.status_code != 200:
         logger.warning(

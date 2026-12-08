@@ -1038,12 +1038,28 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`)
 - **WIRE-ORDER-14.** A switch's latest-config lookup in inventory that answers 5xx or
   fails in transport raises `TransientUpstreamError` (nack), and since #1216 so does a
-  401 or 403 (an `INTERNAL_API_TOKEN` rotation); any other non-200 reads as no config, by
-  decision, since a misread there degrades one switch's routes and not a whole desired
-  set (split from WIRE-ORDER-11 by #1203, which moved the device and template lookups
-  to 404-only). \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`)
+  401 or 403 (an `INTERNAL_API_TOKEN` rotation). A 409, which inventory answers for a
+  latest version stored nested deeper than 63 levels (`device-configuration.md`
+  CFG-VER-3, #1842), raises `StoredConfigRefused`, an outcome of its own: not
+  transient, since a retry gets the same answer until a new version is created, and
+  not no config, since the switch's routes are unknown rather than absent. Each of the
+  three places that read the lookup refuses the switch with `l3_switch_unconfigured`
+  and loads no driver. The drive gate, at either of its reads, answers that reason
+  like any of its refusals (WIRE-L3-13, WIRE-L3-16: recorded with no attempt by the
+  reconcile, with one by the retry tick). The reconcile's configured-routes read, for
+  a newly adjacent switch with no intent and no pin that records routes, records the
+  switch FAILED intended `ACTIVE` with no attempt through `record_route_failed`, and
+  neither skips the switch nor releases its unapplied FAILED row (WIRE-L3-4). The retry
+  channels' configured-routes read, for a FAILED row that records no routes, records
+  that row the same way through `record_route_failed`'s compare-and-swap on the row,
+  and does not release it. None of the three removes a route: a gate refusal of a
+  staying switch keeps its pin (WIRE-L3-13), the reconcile reads the config only for a
+  switch with no ACTIVE pin and no pin that records routes, and the retry read only
+  for a row that records none. Any other non-200 reads as no config, by decision, since a misread
+  there degrades one switch's routes and not a whole desired set (split from
+  WIRE-ORDER-11 by #1203, which moved the device and template lookups to 404-only). \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`, `StoredConfigRefused`); `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`, `_reconcile_l3_adjacency`, `L3_SWITCH_UNCONFIGURED_REASON`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`) \
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_fetch_latest_config_raises_stored_config_refused_on_409`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases`, `test_intent_gate_records_a_refused_stored_config_unconfigured`, `test_retry_tick_records_a_refused_stored_config_failed_never_releases`)
 
 **Out of scope.** When reservations stages the event and the ledger that guarantees it
 (`reservations.md`, RES-EVENT-2, RES-EVENT-3); what the fork contains (`topology.md`).
@@ -1407,7 +1423,9 @@ removes exactly that when the switch is no longer needed.
 - **WIRE-L3-4.** A switch for which that rule yields no routes is not provisioned and no
   pin is written; a FAILED row for it that records no routes is released with no driver
   call, unless a retry channel holds its drive claim. `_apply_l3_adjacency` drives and
-  records nothing for a provision that carries no routes. \
+  records nothing for a provision that carries no routes. A switch whose latest config
+  version inventory refuses (WIRE-ORDER-14) is not such a switch: its routes are
+  unknown, and it is recorded FAILED `l3_switch_unconfigured` instead. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l3_adjacency`, `_apply_l3_adjacency`); `services/execution/app/services/route_service.py` (`release_unapplied_route_pin`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_provision_skips_switch_whose_config_has_no_routes`, `test_refused_intent_removed_with_no_configured_routes_save_releases_the_row`, `test_apply_l3_adjacency_provision_with_no_routes_drives_and_records_nothing`); `services/execution/tests/test_route_service.py` (`test_release_unapplied_route_pin_releases_a_failed_row_with_no_routes`, `test_release_unapplied_route_pin_leaves_a_row_that_records_routes`, `test_release_unapplied_route_pin_leaves_an_active_row`, `test_release_unapplied_route_pin_leaves_a_claimed_row`, `test_release_unapplied_route_pin_matches_only_the_given_row_id`); `tests/integration/test_l3_route_provisioning.py` (`test_no_route_ops_when_l3_device_has_no_config`)
 - **WIRE-L3-5.** A deprovision removes the pin's stored routes, never routes re-read from
@@ -1483,7 +1501,8 @@ removes exactly that when the switch is no longer needed.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_gate_missing_validation_stamp_revalidates_and_drives_clean_route`, `test_gate_stale_validation_stamp_revalidates_against_current_config`, `test_gate_current_validation_stamp_trusts_verbatim_no_content_check`, `test_gate_current_validation_stamp_skips_the_interface_check_too`)
 - **WIRE-L3-16.** Re-validation refuses with `l3_switch_unconfigured` when the switch has
-  no config version or no usable interface, and otherwise runs the shared per-route
+  no config version or no usable interface, or inventory refuses its stored latest
+  version (WIRE-ORDER-14, either of the gate's reads), and otherwise runs the shared per-route
   validator with the config's interfaces, virtual routers, and interface ports and the
   ports this fork's hops land on; the first failing route refuses the whole switch with
   its reason. \
@@ -1503,8 +1522,8 @@ removes exactly that when the switch is no longer needed.
   nack: the L1 and L2 layers, which run first; another switch the L3 pass already
   settled (recorded FAILED by the drive gate, or released by WIRE-L3-4); and a stale
   build row already parked FAILED intended `RELEASED`, which the retry channels then
-  remove. A 404 (or any other non-200 below 500, WIRE-ORDER-14) means the switch has no
-  config. \
+  remove. A 404 (or any other non-200 below 500 but a 409, WIRE-ORDER-14) means the
+  switch has no config. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_config_fetch_5xx_raises_transient_for_nak`, `test_config_fetch_404_returns_none`, `test_config_read_auth_error_without_intent_naks_then_installs_routes`, `test_config_read_auth_error_on_intent_gate_naks_not_unconfigured`)
 - **WIRE-L3-19.** A provision of a switch that has a FAILED pin (a save rebuilding a
@@ -1646,6 +1665,33 @@ it fails, and counted as done only when the driver's own answer says so.
   Before #1495 every attempt installed while `_deps` was missing. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`, `_prepare_driver_dependencies`); `services/execution/app/services/driver_sandbox.py` (`prepare_driver_dependencies`, `execute_driver_method`, `DRIVER_PIP_INSTALL_TIMEOUT_SECONDS`) \
   Pinned by: `services/execution/tests/test_wiring_driver_install_once.py` (`test_a_failed_install_is_tried_once_per_action_not_once_per_attempt`, `test_each_action_tries_the_install_once_again`, `test_an_install_that_succeeds_is_not_repeated_by_the_next_action`, `test_no_install_runs_when_none_is_due_or_enabled`, `test_every_attempt_is_run_without_the_sandbox_install`); `services/execution/tests/test_driver_sandbox.py` (`test_install_dependencies_false_never_runs_pip`, `test_the_install_timeout_is_sixty_seconds`)
+- **WIRE-DRIVER-9.** A switch inventory answered with `field_data_withheld` true
+  (INV-DEV-19: part of its stored `field_data` nests past the bound and was left out)
+  is not driven: a driver given that context would run with fields missing. Every
+  wiring apply judges its switch read through the one function
+  `wiring_switch_read_failure` (the L1 cross-connects, the L2 memberships, the L2 VLAN
+  definition op, and the L3 routes), which answers, in order, the switch not found
+  (an inventory 404, WIRE-ORDER-11), the field_data withheld
+  (`execution_service.device_field_data_withheld`, the check CFG-EXEC-17 uses), or
+  the template not found. A withheld switch records every row of the switch in its
+  own direction FAILED with `wiring_field_data_withheld_reason`, `recorded hop
+  unresolvable: field_data of <switch label> <id> withheld by inventory` (label
+  `switch`, `L2 switch`, or `L3 switch`), with no attempt counted, before any context
+  is built, any driver is loaded, or any run is written, the way a missing template is
+  recorded: the reason starts with `WIRING_UNRESOLVABLE_REASON`, so neither retry
+  channel drives the row (WIRE-RETRY-4) and a release row stays where it was believed
+  live, neither torn down nor driven; the admin re-drive takes such a release row up
+  once the switch's field_data has been replaced (WIRE-RETRY-21). A dependent L2 add
+  of a VLAN definition refused this way is parked under the same reason, not under a
+  retryable `create_vlan failed` text. The L3 drive gate's VRF capability check loads
+  no driver for such a switch and answers the same reason, which the reconcile and the
+  retry tick record with no attempt counted, while the tick counts one for every other
+  gate refusal. Only the switch's own
+  record is judged: a hop endpoint read only for its connection type (a device the
+  reservation wires to a switch) is classified as before, since its `field_data`
+  reaches no driver. An answer with no `field_data_withheld` key reads as false. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`wiring_switch_read_failure`, `wiring_field_data_withheld_reason`, `_apply_wiring_pairs`, `_run_vlan_definition_op`, `_apply_l2_memberships`, `_apply_l3_adjacency`, `_l3_driver_supports_vrf`); `services/execution/app/services/execution_service.py` (`device_field_data_withheld`) \
+  Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_l1_pins_a_withheld_switchs_build_and_release_with_no_driver_load`, `test_l1_drives_the_same_switch_when_nothing_is_withheld`, `test_l2_pins_a_withheld_switchs_add_and_remove_with_no_driver_load`, `test_l2_vlan_definition_on_a_withheld_switch_parks_the_add_with_no_driver_load`, `test_l2_drives_the_same_switch_when_nothing_is_withheld`, `test_l3_pins_a_withheld_switchs_provision_and_deprovision_with_no_driver_load`, `test_l3_drives_the_same_switch_when_nothing_is_withheld`, `test_the_l3_vrf_gate_refuses_a_withheld_switch_with_no_driver_load`, `test_the_l3_vrf_gate_loads_the_same_switchs_driver_when_nothing_is_withheld`); `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`); `services/execution/tests/test_device_field_data_withheld.py` (`test_the_retry_tick_records_a_withheld_switch_with_no_attempt_counted`, `test_the_retry_tick_counts_the_attempt_of_another_gate_refusal`)
 
 **Out of scope.** Driver package loading, caching, and validation (`inventory.md`,
 `device-configuration.md`); the driver method contract (`DRIVERS.md`).
@@ -2059,7 +2105,10 @@ interface in section 8.15.
   `RELEASED`, and pinned by a switch-level failure recorded while the switch itself was
   read: a reason that starts with `WIRING_PACKAGE_UNLOADABLE_PREFIX` (a broken driver
   package, WIRE-DRIVER-7), or one equal to `wiring_template_missing_reason` for the
-  row's own layer and switch. On L2 the row must also name an allocation that exists
+  row's own layer and switch, or one equal to `wiring_field_data_withheld_reason` for
+  the row's own layer and switch (WIRE-DRIVER-9, issue #1842; a switch still withheld
+  when the re-drive reads it is pinned again, undriven, and reported `still_failed`).
+  On L2 the row must also name an allocation that exists
   and is not the nil placeholder (a number to remove). Every other row is neither driven
   nor reported: build rows, release rows with a retryable reason (the tick's work), and
   the other pinned reasons, a switch that was not found (since #1203 only an inventory
@@ -2068,8 +2117,8 @@ interface in section 8.15.
   these rows out (WIRE-RETRY-4, WIRE-RETRY-14), so a pinned load failure, which counts
   no attempt, cannot starve the tick's batches (#1190); a row the re-drive leaves FAILED
   waits for the next call. \
-  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`redrive_pinned_releases`, `is_redrivable_pinned_release`); `services/execution/app/services/nats_consumer.py` (`WIRING_PACKAGE_UNLOADABLE_PREFIX`, `wiring_template_missing_reason`) \
-  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`)
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`redrive_pinned_releases`, `is_redrivable_pinned_release`); `services/execution/app/services/nats_consumer.py` (`WIRING_PACKAGE_UNLOADABLE_PREFIX`, `wiring_template_missing_reason`, `wiring_field_data_withheld_reason`) \
+  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`)
 - **WIRE-RETRY-22.** The re-drive runs only on a reservation whose wiring is frozen (its
   terminal event was handled, WIRE-FREEZE-1, which is forward-only); otherwise it raises
   `WiringReservationNotFrozen` before any read of a switch, and the route answers 409.
@@ -2384,7 +2433,7 @@ Events are in section 6; the internal routes this area serves are in section 7.
 | Out | cabling | `GET /internal/forks/{id}` (internal token, 10 s) | the intended hops and routing intent | Fail closed: 404 is an empty set; any other non-200 or transport nacks the event (WIRE-ORDER-6), and a retry drives no build row of that reservation (WIRE-RETRY-7) |
 | Out | cabling | `GET /fabric/internal?device_id` (internal token, 10 s) | the current fabric of an L2 switch, the reachability test for VLAN uniqueness | Fail closed: any non-200, transport error, or bad body nacks the event; in a retry the tick logs it and the manual route answers 503 (WIRE-VLAN-6) |
 | Out | inventory | `GET /devices/{id}/internal`, `GET /templates/{id}/internal` (internal token, 10 s) | classify hop endpoints, load switch drivers | any non-200 other than 404, or a transport error, nacks the event (WIRE-ORDER-11); in a retry the tick logs it and the manual route answers 503; a 404 reads as missing (WIRE-PAIR-4, WIRE-L1-3); for an allocation's `delete_vlan` it stops only that allocation's deletes, logged and not re-raised (WIRE-VLAN-12) |
-| Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 10 s) | L3 config routes and the drive gate | 5xx, 401, 403, or transport nacks (WIRE-ORDER-14, WIRE-L3-18); 404 or another non-200 below 500 means no config (WIRE-L3-4, WIRE-L3-16) |
+| Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 10 s) | L3 config routes and the drive gate | 5xx, 401, 403, or transport nacks (WIRE-ORDER-14, WIRE-L3-18); 409 (a stored version past the depth bound) records the switch FAILED `l3_switch_unconfigured`, no attempt, no driver load (WIRE-ORDER-14); 404 or another non-200 below 500 means no config (WIRE-L3-4, WIRE-L3-16) |
 | Out | inventory | `GET /drivers/{id}/internal-download` (through the driver loader) | fetch a driver package on a cache miss | The switch's rows are parked FAILED and retryable by both retry channels; a broken package is parked non-retryable (WIRE-DRIVER-7); in the VRF capability check a failed download nacks instead, and a download that does not hash to the switch's SHA256 refuses the switch with its load text (WIRE-L3-14) |
 | Out | driver package | `login`, `connect_ports`, `disconnect_ports`, `create_vlan`, `delete_vlan`, `add_to_vlan`, `remove_from_vlan`, `configure_route`, `remove_route`, `logout` in the sandbox | change the switch | Three attempts in line, then a FAILED row; never nacks (WIRE-DRIVER-2, WIRE-DRIVER-4) |
 | Out | NATS | `herd.reservations.dlq.execution` publish | dead-letter a message | Logged; the message is still acked (WIRE-CONSUME-12) |

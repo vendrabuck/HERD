@@ -257,13 +257,17 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     read, so the switch was there and the connection, membership, or route set the row
     describes may still be on it.
 
-    Exactly two reasons qualify, matched against the texts the applies write:
+    Exactly three reasons qualify, matched against the texts the applies write:
 
       - a broken driver package: the reason starts with
         `nats_consumer.WIRING_PACKAGE_UNLOADABLE_PREFIX` (`_wiring_load_failure`'s
         permanent branch, issue #1002);
       - a missing template for the row's OWN switch: the reason equals
-        `nats_consumer.wiring_template_missing_reason(layer, <the row's switch>)`.
+        `nats_consumer.wiring_template_missing_reason(layer, <the row's switch>)`;
+      - the row's OWN switch answered with part of its field_data withheld: the
+        reason equals `nats_consumer.wiring_field_data_withheld_reason(layer, <the
+        row's switch>)` (issue #1842), driven once an admin has replaced the
+        field_data (a switch still withheld is pinned again, undriven).
 
     Every other pinned reason stays excluded: a switch that was not found (since issue
     #1203 only an inventory 404 records that; a row written before it may carry it from
@@ -276,6 +280,7 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     """
     from app.services.nats_consumer import (
         WIRING_PACKAGE_UNLOADABLE_PREFIX,
+        wiring_field_data_withheld_reason,
         wiring_template_missing_reason,
     )
 
@@ -285,7 +290,10 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     if reason.startswith(WIRING_PACKAGE_UNLOADABLE_PREFIX):
         return True
     switch_id = row.device_id if layer == "l3" else row.switch_device_id
-    return reason == wiring_template_missing_reason(layer, switch_id)
+    return reason in (
+        wiring_template_missing_reason(layer, switch_id),
+        wiring_field_data_withheld_reason(layer, switch_id),
+    )
 
 
 def is_retryable_failure(last_error: str | None) -> bool:
@@ -1050,7 +1058,9 @@ async def _reattempt_l3_rows(
     records NO routes has no applied set (a gate refusal before anything was applied,
     issue #1004): it is driven with the switch's configured routes instead, and when
     those are empty too it is released with no driver call (WIRE-L3-4); a config read
-    transport failure skips only that row.
+    transport failure skips only that row, and a config inventory refuses
+    (StoredConfigRefused, issue #1842) records the row FAILED `l3_switch_unconfigured`
+    with no attempt counted, never released.
 
     The gate call is wrapped in its OWN per-row `try/except TransientUpstreamError`
     (review fix, issue #34 phase 3 review): `_gate_l3_drive_routes` re-validates
@@ -1074,12 +1084,15 @@ async def _reattempt_l3_rows(
     None (the manual channel) it propagates (503).
     """
     from app.services.nats_consumer import (
+        L3_SWITCH_UNCONFIGURED_REASON,
         WIRING_STALE_BUILD_REASON,
+        StoredConfigRefused,
         TransientUpstreamError,
         _apply_l3_adjacency,
         _derive_l3_adjacency,
         _gate_l3_drive_routes,
         _wired_ports_by_device,
+        wiring_field_data_withheld_reason,
     )
     from app.services.route_service import record_route_failed, release_unapplied_route_pin
 
@@ -1167,13 +1180,17 @@ async def _reattempt_l3_rows(
                     )
                     continue
                 if reason is not None:
+                    # A switch inventory answered with part of its field_data withheld is
+                    # recorded with no attempt counted, as every apply records it
+                    # (WIRE-DRIVER-9); any other gate refusal counts this tick's attempt.
+                    withheld = reason == wiring_field_data_withheld_reason("l3", switch_id)
                     async with get_db_session() as db:
                         await record_route_failed(
                             db,
                             res_str,
                             switch_id,
                             None,
-                            1,
+                            0 if withheld else 1,
                             reason,
                             intended="ACTIVE",
                             row_id=row.id,
@@ -1199,6 +1216,25 @@ async def _reattempt_l3_rows(
                         res_str,
                         exc,
                     )
+                    continue
+                except StoredConfigRefused:
+                    # Issue #1842: inventory refused the stored latest version, so the
+                    # configured routes are unknown, not absent. The row is recorded
+                    # FAILED under the gate's reason with no attempt counted, never
+                    # released as having no routes, and nothing is driven
+                    # (WIRE-ORDER-14).
+                    async with get_db_session() as db:
+                        await record_route_failed(
+                            db,
+                            res_str,
+                            switch_id,
+                            None,
+                            0,
+                            L3_SWITCH_UNCONFIGURED_REASON,
+                            intended="ACTIVE",
+                            row_id=row.id,
+                            claims=claims,
+                        )
                     continue
                 configured = ((detail or {}).get("config") or {}).get("routes") or []
                 if not configured:

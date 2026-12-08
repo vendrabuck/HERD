@@ -12,6 +12,11 @@ execution endpoint family, so they must agree on two questions:
    moves to the version on every successful apply that pushed for real, whichever
    path pushed it; a dry run pushes nothing and leaves the pointer alone
    (`move_current_config_pointer`).
+
+Both paths also refuse, before any call to execution, a version whose stored config
+nests deeper than the request bound (`stored_config_too_deep`, CFG-VER-3, issue
+#1842), with the fixed text `STORED_CONFIG_TOO_DEEP_DETAIL` the config-version routes
+answer it with too.
 """
 
 from __future__ import annotations
@@ -20,16 +25,49 @@ import logging
 import uuid
 from dataclasses import dataclass
 
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.device import Device
+from app.models.device_config_version import DeviceConfigVersion
 
 logger = logging.getLogger(__name__)
 
 # Pinned (issues #720, #1094): tests match on these exact strings.
 MALFORMED_ANSWER_ERROR = "execution returned malformed JSON"
 NON_SUCCESS_ERROR = "execution returned non-success status"
+
+# A stored config nested deeper than the request bound (INV-COL-7) is refused by every
+# route that answers, copies, or applies the config body, and by the scheduled apply
+# (CFG-VER-3, issue #1842). A config is one object a driver is given whole, so an
+# answer or an apply leaving keys out would be a misread; past 255 levels no answer
+# could serialize it at all.
+STORED_CONFIG_TOO_DEEP_DETAIL = (
+    f"Stored configuration is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels and "
+    "cannot be read or restored; create a new version to replace it"
+)
+
+
+def stored_config_too_deep(version: DeviceConfigVersion) -> bool:
+    """Whether `version`'s stored config nests deeper than JSON_OBJECT_MAX_DEPTH
+    levels, logging one warning naming the version and the device by id, never the
+    content, when it does. Only a version stored before the bound can be one."""
+    if not nested_deeper_than(version.config, JSON_OBJECT_MAX_DEPTH):
+        return False
+    logger.warning(
+        "Config version %s of device %s stores a config nested deeper than %d levels; refused",
+        version.id,
+        version.device_id,
+        JSON_OBJECT_MAX_DEPTH,
+        extra={
+            "action": "config_version_too_deep",
+            "version_id": str(version.id),
+            "device_id": str(version.device_id),
+        },
+    )
+    return True
+
 
 # Logged upstream text is capped so a large error page cannot flood the log.
 _LOGGED_BODY_LIMIT = 2000

@@ -12,8 +12,10 @@ A value that passes an inventory request schema is one its column accepts
   which neither type can store (`ColumnText`, `column_string`);
 - a value written to a `json` column holds no number that is not finite (NaN,
   Infinity, or -Infinity), which the column's input refuses (`JsonObject`,
-  `refuse_non_finite`). A `json` column stores a NUL and any string, so nothing
-  else in such a value is bounded here.
+  `refuse_non_finite`), and nests at most `JSON_OBJECT_MAX_DEPTH` levels deep, so the
+  responses that answer it can serialize it (`JsonObject`,
+  `herd_common.json_depth.refuse_too_deep`, INV-COL-7). A `json` column stores a NUL
+  and any string, so nothing else in such a value is bounded here.
 
 Each refusal is the ordinary 422 item naming the field, with fixed wording.
 """
@@ -21,6 +23,7 @@ Each refusal is the ordinary 422 item naming the field, with fixed wording.
 import math
 from typing import Annotated, Any
 
+from herd_common.json_depth import refuse_too_deep
 from pydantic import AfterValidator, Field
 
 # Postgres `integer` is a signed 32-bit integer.
@@ -63,8 +66,12 @@ def refuse_non_finite(value: Any) -> Any:
 # A string written to a `Text` column: no length bound of its own.
 ColumnText = Annotated[str, AfterValidator(_refuse_nul)]
 
-# A JSON object written to a `json` column (`field_data`).
-JsonObject = Annotated[dict[str, Any], AfterValidator(refuse_non_finite)]
+# A JSON object written to a `json` column (`field_data`): holding no number that is
+# not finite, and nested at most JSON_OBJECT_MAX_DEPTH levels deep (judged second, so
+# a value the first rule refuses keeps its refusal).
+JsonObject = Annotated[
+    dict[str, Any], AfterValidator(refuse_non_finite), AfterValidator(refuse_too_deep)
+]
 
 
 def column_string(length: int, *, min_length: int | None = None) -> Any:

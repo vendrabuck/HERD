@@ -176,17 +176,17 @@ in the same order (INV-STATUS-11).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| GET | `/devices` | any signed-in user (non-admins: visible DUTs only) | 200 | INV-AUTH-1, INV-LIST-1 to INV-LIST-4, INV-LIST-17, INV-VIS-1 to INV-VIS-5, INV-RED-1 to INV-RED-4 |
-| POST | `/devices` | admin | 201 | INV-AUTH-2, INV-DEV-1 to INV-DEV-7, INV-FIELD-1 to INV-FIELD-7, INV-STATUS-1, INV-STATUS-8, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| POST | `/devices/batch` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-BATCH-1 to INV-BATCH-5, INV-RED-1 |
-| GET | `/devices/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-VIS-6, INV-VIS-7, INV-RED-1 |
-| PUT | `/devices/{id}` | admin | 200 | INV-AUTH-2, INV-DEV-8 to INV-DEV-11, INV-STATUS-4, INV-STATUS-9, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
+| GET | `/devices` | any signed-in user (non-admins: visible DUTs only) | 200 | INV-AUTH-1, INV-LIST-1 to INV-LIST-4, INV-LIST-17, INV-VIS-1 to INV-VIS-5, INV-RED-1 to INV-RED-4, INV-DEV-19 |
+| POST | `/devices` | admin | 201 | INV-AUTH-2, INV-DEV-1 to INV-DEV-7, INV-FIELD-1 to INV-FIELD-7, INV-STATUS-1, INV-STATUS-8, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/batch` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-BATCH-1 to INV-BATCH-5, INV-RED-1, INV-DEV-19 |
+| GET | `/devices/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-VIS-6, INV-VIS-7, INV-RED-1, INV-DEV-19 |
+| PUT | `/devices/{id}` | admin | 200 | INV-AUTH-2, INV-DEV-8 to INV-DEV-11, INV-DEV-19, INV-STATUS-4, INV-STATUS-9, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | DELETE | `/devices/{id}` | admin | 204 | INV-AUTH-2, INV-DEL-1 to INV-DEL-9 |
 | GET | `/devices/{id}/ports` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-PORT-1, INV-PORT-2, INV-RED-1 |
-| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3 |
-| POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3 |
+| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | GET | `/ports/{id}` | any signed-in user (non-admins: ports of visible devices only) | 200 | INV-AUTH-1, INV-PORT-2, INV-RED-1 |
-| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-COL-1 to INV-COL-3, INV-COL-5 |
+| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7 |
 | DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8 |
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5 |
@@ -218,7 +218,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -245,13 +245,13 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6 |
+| POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
-| GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3 |
+| GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
-| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3 |
+| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
 | DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5 |
 | GET | `/drivers/{id}/internal-download` | `X-Internal-Token` | execution (driver loader) | the archive bytes | INV-INT-1, INV-DRV-2 |
@@ -734,6 +734,40 @@ deleted, and can be booked.
   every other field renders the input of its own type (issue #1828). \
   Enforced in: `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/lib/untypedFieldKeys.ts` (`definedFieldTypes`, `isPasswordType`) \
   Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`renders both definitions of a key defined as %s as password inputs`, `keeps a key defined twice as text when neither definition is a password`, `renders a field with %s as a password input an admin can type into`, `shows %s read-only as ********, never the stored text`)
+
+- **INV-DEV-19.** A device whose stored `field_data` is nested deeper than 63 levels
+  (`JSON_OBJECT_MAX_DEPTH`, the `field_data` object itself being level 1) is answered
+  without the top-level keys whose values make it too deep, by every route that answers
+  a device: `GET /devices`, `GET /devices/{id}`, `POST /devices/batch` (for an admin and
+  for a non-admin who can see it), `GET /devices/{id}/internal`, `POST
+  /devices/{id}/status`, `PUT /devices/{id}`, and `POST /devices/internal` (a create,
+  and a repost with an existing row's `request_id`, INV-DYN-4). A key is kept exactly
+  when the object holding only that key nests at most 63 levels, so a shallow key and a
+  key at the bound are answered as stored, in the stored order, and only the keys that
+  nest past it are left out (all of them when every key does). Every answer carries
+  `field_data_withheld`: true when a key was left out, false for every other device, so
+  an answer missing keys is never mistaken for the stored value; a non-admin's answer
+  then masks the kept keys as INV-RED-1 says. Every other field of the answer, and
+  every other device in a list or a batch, is answered as stored, and the stored value
+  is not changed by a read. Each answer that leaves keys out logs one WARNING per such
+  device with `action` `device_field_data_withheld` and `device_id`, naming no key and
+  no content, in its message or its extras. Since INV-COL-7 no request stores such a
+  value, so only a row stored before issue #1842 can be one; past 255 levels no
+  response could serialize it, and every one of those reads, and the update and the
+  status write after their commit, answered 500. The admin export
+  `GET /devices/export` (INV-BULK-1) is not a device answer and is the one route that
+  still carries the stored `field_data` whole, withheld keys included, with no
+  `field_data_withheld`: it writes each device's record as stored, under INV-BULK-3.
+  Execution drives no device answered
+  with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
+  `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
+  list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an
+  update that names `field_data` replaces the value (INV-DEV-9). A port's `field_data`
+  has no such rule: a port stored deeper than the bound would still answer 500 on the
+  port reads, and no route can store one (the port create, bulk create, and update are
+  the only port writes, and INV-COL-7 bounds each). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -2253,7 +2287,9 @@ instance lifecycle is `dynamic-resources.md`'s.
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_generates_name`, `test_internal_create_name_collision_disambiguates`, `test_a_generated_device_name_always_fits_its_column`, `test_internal_create_generated_names_fit_the_column_at_the_boundary_lengths`)
 - **INV-DYN-3.** `field_data` is validated against the template with unknown keys
   allowed, so instance attributes the recipe returns are kept; defaults and required
-  fields still apply. \
+  fields still apply. An unknown key's value is bounded only by the request's own
+  rules: no number that is not finite (INV-COL-3) and at most 63 levels of nesting
+  (INV-COL-7), which is what keeps every answer for the device serializable. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `create_dynamic_instance_device`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_allows_unknown_field_data`)
 - **INV-DYN-4.** A create carrying a `request_id` that already has a device answers 201
@@ -2371,7 +2407,8 @@ the poller cannot honor.
 **What it does.** Every value an inventory request schema accepts for a device,
 template, port, device group, or hypervisor is one its column stores: a string field
 is bounded to its column's length, a text field refuses a NUL character, and a value
-written to a `json` column refuses a number that is not finite. Each refusal is the
+written to a `json` column refuses a number that is not finite; a JSON object the
+service stores and answers back refuses nesting deeper than it can answer. Each refusal is the
 ordinary 422 item naming the field, with fixed wording and no input value, and an
 import row carrying one is rejected with that item as its reason (INV-BULK-28).
 
@@ -2379,7 +2416,8 @@ import row carrying one is rejected with that item as its reason (INV-BULK-28).
 `TemplateCreate`, `TemplateUpdate` (with `FieldDefinition` in its sections),
 `PortCreate`, `BulkPortCreate`, `PortUpdate`, `DeviceGroupCreate`,
 `DeviceGroupUpdate`, `HypervisorCreate`, and `HypervisorUpdate`, on the create and
-update routes of section 5, `POST /devices/internal`, and both importers.
+update routes of section 5, `POST /devices/internal`, and both importers; for
+INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
 
 **Rules.**
 
@@ -2459,6 +2497,32 @@ update routes of section 5, `POST /devices/internal`, and both importers.
   Enforced in: `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/routers/drivers.py` (`create_new_driver`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`, `DeviceConfigRestoreRequest`); `services/inventory/app/routers/devices.py` (`ResolveByNameRequest`, `get_devices`); `services/inventory/app/routers/templates.py` (`get_templates`); `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul_deep`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
   Pinned by: `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_driver_upload_with_a_nul_is_a_422_and_stores_nothing`, `test_a_write_or_lookup_with_a_nul_is_a_422_naming_it`, `test_a_filter_holding_a_nul_is_a_422_naming_it`, `test_a_config_version_holding_a_nul_anywhere_is_a_422_and_stores_nothing`)
 
+- **INV-COL-7.** Every request field that takes a JSON object inventory stores and
+  answers back refuses one nested deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the
+  object itself being level 1, a string or a number adding none), with one 422 item
+  `{"type": "json_too_deep", "loc": ["body", "<field>"], "msg": "Value is nested
+  deeper than 63 levels"}` that names no value, before the route runs, so nothing is
+  written. The fields are a device's and a port's `field_data` on every create and
+  update, the internal create (whose unknown keys are kept, INV-DYN-3) and a repost
+  with its `request_id`, and a device configuration version's `config` on create; an
+  import row breaking it is rejected with `field_data: Value is nested deeper than 63
+  levels` (INV-BULK-28). The rule is judged after INV-COL-3 and INV-COL-6, so a value
+  either refuses keeps that refusal, and by an iterative walk, so a value nested past
+  the interpreter's recursion limit is refused by its depth. The response models
+  refuse to serialize a value past 255 levels: before issue #1842 the internal create
+  stored such a `field_data`, answered 500, and left a row every read of which
+  answered 500 (INV-DEV-19 answers those rows now, and a configuration version stored
+  that deep is refused with a fixed 409, CFG-VER-3). The bound is the one
+  `herd_common.json_depth` holds for every service, and execution refuses a recipe's
+  `field_data` past the same bound before sending it (DYN-RESULT-5). A unit check
+  walks every route's request models (`request_object_fields`) and fails when a field
+  that takes a JSON object is not guarded by the bound (a field typed `Any`, `object`,
+  a bare or `Any`-item sequence, a TypedDict, or a dataclass counts as one, fail
+  closed; none exists in inventory today), and another fails when a response that
+  carries such a value cannot serialize three times the bound. \
+  Enforced in: `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`, `JSON_TOO_DEEP_TYPE`, `JSON_TOO_DEEP_MESSAGE`, `request_object_fields`); `services/inventory/app/schemas/column_bounds.py` (`JsonObject`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_an_object_at_the_bound_passes_and_one_level_more_is_refused`, `test_a_deep_branch_inside_a_long_list_is_found`, `test_a_value_far_past_the_recursion_limit_is_refused_by_its_depth`, `test_a_value_too_deep_and_not_finite_keeps_the_non_finite_refusal`, `test_every_response_serializes_an_object_at_the_bound_with_room_to_spare`, `test_the_internal_create_stores_an_object_at_the_bound_and_refuses_one_deeper`, `test_every_admin_field_data_route_refuses_one_level_past_the_bound`, `test_the_importers_reject_a_row_one_level_past_the_bound`, `test_a_config_version_one_level_past_the_bound_is_refused_and_stores_nothing`); `services/common/tests/test_json_depth.py` (`test_a_value_at_the_limit_is_not_deeper_and_one_level_more_is`, `test_the_walk_counts_depth_not_size`, `test_a_value_far_past_the_recursion_limit_is_measured_without_recursion`, `test_the_validator_passes_the_bound_and_refuses_one_level_more`, `test_the_refusal_names_the_bound_and_never_the_value`, `test_the_bound_leaves_three_times_its_depth_under_what_a_dict_field_serializes`, `test_the_walk_puts_no_scalar_on_its_stack`, `test_the_walk_names_every_object_field_and_whether_the_bound_guards_it`, `test_a_field_that_admits_an_object_without_naming_a_dict_fails_closed`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`)
+
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read
 routes are not request bodies and are not covered here.
@@ -2502,7 +2566,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced, a template committed after its count included | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name on create or rename (a unique violation only) | INV-GRP-2 |
-| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
+| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, a `field_data` or a configuration `config` nested deeper than 63 levels, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist, or one another request deleted before the add's rows were written | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
@@ -2568,7 +2632,7 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several` |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |

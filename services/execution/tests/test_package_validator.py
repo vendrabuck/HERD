@@ -624,9 +624,8 @@ _FIELD_DATA_RULE_TEXT = (
     'falsy value (null, false, 0, "", or []), which is sent as an empty object; in the '
     "object, nesting may go at most 63 levels deep, no key or string may hold a surrogate "
     "code point, and every number must be finite: it is sent to inventory as UTF-8 JSON, "
-    "which can carry neither a surrogate nor a number that is not finite, and its depth is "
-    "bounded well under the depth inventory can answer for; the execution consumer treats "
-    "anything else as a failed create"
+    "which can carry neither a surrogate nor a number that is not finite, and inventory "
+    "refuses a deeper one; the execution consumer treats anything else as a failed create"
 )
 
 

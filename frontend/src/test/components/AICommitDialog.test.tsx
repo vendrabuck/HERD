@@ -48,6 +48,7 @@ const PROPOSAL: AIGenerateResponse = {
         topology_type: "PHYSICAL",
         status: "AVAILABLE",
         field_data: {},
+        field_data_withheld: false,
         exclusive: false,
         driver_id: null,
         driver_name: null,

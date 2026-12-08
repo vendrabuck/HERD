@@ -38,9 +38,11 @@ from app.models.device import Device
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
 from app.services.apply_outcome import (
+    STORED_CONFIG_TOO_DEEP_DETAIL,
     judge_success_answer,
     move_current_config_pointer,
     refusal_error,
+    stored_config_too_deep,
     unreachable_error,
 )
 from app.services.db_refusal import read_committed
@@ -396,6 +398,13 @@ async def fire_job(
     version = await db.get(DeviceConfigVersion, job.version_id)
     if version is None:
         await _finish(db, job_id, claimed_at, "failed", "config version no longer exists")
+        await db.commit()
+        return
+
+    # A version stored nested past the request bound is never sent to execution
+    # (CFG-VER-3, issue #1842): the same fixed text the immediate apply answers.
+    if stored_config_too_deep(version):
+        await _finish(db, job_id, claimed_at, "failed", STORED_CONFIG_TOO_DEEP_DETAIL)
         await db.commit()
         return
 

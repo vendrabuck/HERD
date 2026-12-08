@@ -347,18 +347,31 @@ def _not_found(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404, json={"detail": "Config version not found"})
 
 
+def _stored_config_refused(request: httpx.Request) -> httpx.Response:
+    """Inventory's answer for a version whose stored config nests past its bound
+    (CFG-VER-3): permanent, like a 404."""
+    return httpx.Response(
+        409,
+        json={
+            "detail": "Stored configuration is nested deeper than 63 levels and cannot be "
+            "read or restored; create a new version to replace it"
+        },
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "handler",
     [
         _not_found,
+        _stored_config_refused,
         _answers_config({"commands": ["router bgp 65000"]}),
         _answers_config(
             {"commands": [line.replace("BgpS3cret", "Other") for line in FRR_CONFIG["commands"]]}
             | {"extra": "x"}
         ),
     ],
-    ids=["version_not_found", "different_config", "extra_key"],
+    ids=["version_not_found", "stored_config_refused", "different_config", "extra_key"],
 )
 async def test_retry_refuses_a_version_that_does_not_match_the_run(
     admin_client, monkeypatch, handler

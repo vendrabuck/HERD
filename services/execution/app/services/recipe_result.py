@@ -18,6 +18,8 @@ import json
 import math
 import re
 
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+
 from app.models.dynamic_instance import DynamicInstance
 from app.services.driver_sandbox import storable_driver_value
 from app.services.execution_service import driver_result_failed
@@ -28,22 +30,22 @@ from app.services.wiring.upstream import PermanentEventError
 # `json.loads` turns it into one (issue #1835).
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
+# How deep a create's `field_data` may nest (the object itself is level 1): inventory's
+# own bound for a `field_data` it stores, `herd_common.json_depth.JSON_OBJECT_MAX_DEPTH`
+# (INV-COL-7, issue #1842), so the consumer refuses exactly the values inventory's
+# request model refuses for their depth, on the first delivery (issue #1835).
+FIELD_DATA_MAX_DEPTH = JSON_OBJECT_MAX_DEPTH
+
 # How deep a driver-produced value the package validation report carries: an output,
 # a transcript row, or a config schema whose objects and arrays nest deeper than this
 # (the value itself is level 1) is the step's failure and is left out of the report.
 # The report's model serializes its `dict` fields with pydantic-core, which refuses
 # past 255 levels and answers 500 (measured through the real route: an output, a
 # transcript row, or a schema 255 levels deep answers 200, one 256 deep answers 500),
-# so 64 leaves that limit four times over (CFG-VAL-9, issue #1836).
-REPORT_MAX_DEPTH = 64
-
-# How deep a create's `field_data` may nest (the object itself is level 1). Inventory
-# stores a deeper one and then cannot serialize the device it answers with (its
-# response model refuses past 255 levels, measured the same way: it commits the device
-# and answers 500, which the consumer would retry as transient). One under
-# REPORT_MAX_DEPTH, so a create output holding an accepted field_data always fits the
-# validation report (issue #1835).
-FIELD_DATA_MAX_DEPTH = REPORT_MAX_DEPTH - 1
+# so 64 leaves that limit four times over (CFG-VAL-9, issue #1836). One over
+# FIELD_DATA_MAX_DEPTH, so a create output holding an accepted field_data always fits
+# the report.
+REPORT_MAX_DEPTH = FIELD_DATA_MAX_DEPTH + 1
 
 # A key path in a problem text names each key by at most this many characters of it
 # (then `...`), and at most this many segments at each end of the path (with `...`
@@ -59,8 +61,8 @@ FIELD_DATA_RULE = (
     f"object, nesting may go at most {FIELD_DATA_MAX_DEPTH} levels deep, no key or string "
     "may hold a surrogate code point, and every number must be finite: it is sent to "
     "inventory as UTF-8 JSON, which can carry neither a surrogate nor a number that is not "
-    "finite, and its depth is bounded well under the depth inventory can answer for; the "
-    "execution consumer treats anything else as a failed create"
+    "finite, and inventory refuses a deeper one; the execution consumer treats anything "
+    "else as a failed create"
 )
 
 
@@ -172,20 +174,21 @@ def field_data_problem(result: dict) -> str | None:
       (U+D800 to U+DFFF, which no UTF-8 text can carry) and a number that is not finite
       (NaN, Infinity, -Infinity) are refused;
     - so is an object or array nested deeper than FIELD_DATA_MAX_DEPTH levels (the
-      field_data object itself is level 1): inventory stores such a field_data and then
-      cannot serialize the device it answers with (its limit is 255 levels), and that
-      500 would be retried as transient.
+      field_data object itself is level 1), the bound inventory's request model refuses
+      past with 422 (INV-COL-7), which the consumer would otherwise learn only after
+      the recipe's create ran.
 
     Nothing else is refused: a NUL character and any integer pass here, and inventory
-    judges them itself. The depth bound is the one place the rule is stricter than
-    inventory's request model, deliberately and well under the depth inventory can
-    answer for.
+    judges them itself.
 
     The answer is fixed text naming the first problem in document order by the JSON
     type or the key path (`field_data["vm"]["disks"][0]`, each key as its JSON text,
     so a key's own NUL or surrogate is an escape), never the value; the path is cut as
     `_field_data_path` says. Iterative, so a value as deep as the JSON decoder allows
-    never meets the recursion limit here.
+    never meets the recursion limit here. It measures depth in this walk rather than
+    with `herd_common.json_depth.nested_deeper_than`, by decision: the problems of
+    every kind are judged in one pass in document order, and the depth problem names
+    the path of the first container past the bound (docs/specs/CONVENTIONS.md).
     """
     output = result.get("output")
     if not isinstance(output, dict):
@@ -248,25 +251,6 @@ def _field_data_path(path: tuple | None) -> str:
             *segments[-_PATH_END_SEGMENTS:],
         ]
     return "field_data" + "".join(segments)
-
-
-def nested_deeper_than(value: object, limit: int) -> bool:
-    """Whether `value`'s objects and arrays nest deeper than `limit` levels, `value`
-    itself being level 1 when it is one (a string or a number is level 0). Iterative, and
-    it stops at the first container past the limit."""
-    pending: list[tuple[object, int]] = [(value, 1)]
-    while pending:
-        item, level = pending.pop()
-        if isinstance(item, dict):
-            children = item.values()
-        elif isinstance(item, list):
-            children = item
-        else:
-            continue
-        if level > limit:
-            return True
-        pending.extend((child, level + 1) for child in children)
-    return False
 
 
 def output_shape_problem(action: str, result: dict) -> str | None:
