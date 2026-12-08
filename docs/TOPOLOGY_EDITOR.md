@@ -2,9 +2,9 @@
 
 The topology editor is the canvas where you build lab diagrams by dragging devices and wiring them together. This is a user-level guide; see [USER_GUIDE.md](USER_GUIDE.md) for broader app context.
 
-![HERD topology editor (design-system mockup)](img/topology.png)
+![HERD topology editor showing a seeded six-switch ring topology](img/topology.png)
 
-*Devices on the canvas with L1/L2/L3 edges colored by layer, port labels, and pathfinding hop counts. Design-system mockup.*
+*A seeded demo topology open in the editor: the edge-layer picker (L1, L2, L3) in the toolbar, the floating equipment palette on the left, six switches and their links on the canvas, and the minimap. Captured from a running seeded stack.*
 
 ## Opening the editor
 

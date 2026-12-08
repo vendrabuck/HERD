@@ -122,8 +122,8 @@ def _refuse_too_deep_config(version: DeviceConfigVersion) -> None:
     """Raise 409 `STORED_CONFIG_TOO_DEEP_DETAIL` for a version whose stored config
     nests deeper than the request bound (`stored_config_too_deep`, which logs one
     warning naming the version and the device by id, never the content): every route
-    that answers, copies, or applies the config body calls this (CFG-VER-3, issue
-    #1842)."""
+    that answers, compares, copies, or applies the config body calls this (CFG-VER-3,
+    issues #1842 and #1857)."""
     if stored_config_too_deep(version):
         raise HTTPException(status_code=409, detail=STORED_CONFIG_TOO_DEEP_DETAIL)
 
@@ -189,6 +189,10 @@ async def diff_config_versions(
     await check_device_read_visibility(db, device_id, payload, authorization)
     va = await _load_version(db, device_id, a)
     vb = await _load_version(db, device_id, b)
+    # After both 404s, `from` before `to`: a stored config nested past the request
+    # bound is refused with the fixed 409 (CFG-VER-3, issue #1857), never rendered.
+    _refuse_too_deep_config(va)
+    _refuse_too_deep_config(vb)
     diff = render_unified_diff(
         va.config,
         vb.config,
