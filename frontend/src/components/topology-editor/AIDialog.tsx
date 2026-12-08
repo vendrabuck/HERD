@@ -11,6 +11,7 @@ import {
   topologyMixedTypesDetail,
   topologyUnconnectableDetail,
 } from "@/lib/errors";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 interface AIDialogProps {
@@ -43,13 +44,15 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
   const handleFilesPicked = (picked: FileList | null) => {
     if (!picked) return;
     const next: File[] = [...files];
+    // A file's name is the user's own text inside the toast's sentence, so it
+    // goes through `isolated` (issue #1854).
     for (const f of Array.from(picked)) {
       if (!hasAcceptedExtension(f.name)) {
-        toast.error(`Unsupported file type: ${f.name}`);
+        toast.error(`Unsupported file type: ${isolated(f.name)}`, { className: BREAK_ANYWHERE_CLASS });
         continue;
       }
       if (f.size > MAX_FILE_BYTES) {
-        toast.error(`${f.name} exceeds 5 MB limit`);
+        toast.error(`${isolated(f.name)} exceeds 5 MB limit`, { className: BREAK_ANYWHERE_CLASS });
         continue;
       }
       if (next.length >= MAX_FILES) {
@@ -85,6 +88,7 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
       if (unconnectable) {
         toast.error(formatUnconnectableDetail(unconnectable), {
           style: { whiteSpace: "pre-line" },
+          className: BREAK_ANYWHERE_CLASS,
         });
         return;
       }
@@ -94,6 +98,7 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
       if (mixed) {
         toast.error(formatMixedTypesDetail(mixed), {
           style: { whiteSpace: "pre-line" },
+          className: BREAK_ANYWHERE_CLASS,
         });
         return;
       }
@@ -165,7 +170,7 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
                   className="flex items-center justify-between text-sm bg-gray-50 px-2 py-1 rounded"
                 >
                   <span className="truncate">
-                    {f.name} ({Math.ceil(f.size / 1024)} KB)
+                    <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(f.name)}</bdi> ({Math.ceil(f.size / 1024)} KB)
                   </span>
                   <button
                     type="button"

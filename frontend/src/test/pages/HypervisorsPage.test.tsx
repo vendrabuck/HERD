@@ -260,7 +260,28 @@ describe("HypervisorsPage", () => {
     const deleteButtons = screen.getAllByText("Delete");
     fireEvent.click(deleteButtons[0]);
     expect(screen.getByText("Delete Hypervisor")).toBeInTheDocument();
-    expect(screen.getByText(/Delete "Proxmox Lab"\?/)).toBeInTheDocument();
+    expect(screen.getByText("Delete Hypervisor").closest("dialog")).toHaveAccessibleDescription(
+      'Delete "Proxmox Lab"? This cannot be undone. Deletion will fail if templates reference it.',
+    );
+  });
+
+  it("the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [{ ...SAMPLE_HYPERVISORS[0], name: "Lab\u2069\u202E-1\u2029\u2067x" }], total: 1 },
+      isLoading: false,
+    });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Delete")[0]);
+    const confirm = screen.getByText("Delete Hypervisor").closest("dialog") as HTMLElement;
+    const text = document.getElementById(confirm.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("Lab\u202E-1 \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe(
+      'Delete "Lab\u202E-1 \u2067x\u2069"? This cannot be undone. Deletion will fail if templates reference it.',
+    );
   });
 
   // Mutation-failure toast surfacing. inventory (like acl) shapes error
@@ -489,6 +510,28 @@ describe("HypervisorsPage", () => {
         expect.objectContaining({ id: "h4", data: expect.objectContaining({ secret_id: "m1" }) }),
       ),
     );
+  });
+
+  it("each secret option names the secret through its isolate, the value its id (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({
+      data: [
+        { ...SAMPLE_SECRETS[0], name: "pve\u2069\u202E-cred" },
+        { ...MANAGED_SECRET, name: "hook\u2029\u2067key" },
+      ],
+    });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["", "Select a secret"],
+      ["m1", "\u2068hook \u2067key\u2069\u2069 (managed by integration)"],
+      ["s1", "\u2068pve\u202E-cred\u2069 (password)"],
+    ]);
   });
 
   it("the note on a managed secret says the endpoint and the type cannot change with it", () => {
