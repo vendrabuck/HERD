@@ -4147,9 +4147,11 @@ def test_the_gate_phase_runs_every_suite_coverage_runs_with_the_same_command(pro
     assert set(serial.suites("start")) == _SUITES
     assert len(serial.commands()) == len(_SUITES)
     assert parallel.commands() == serial.commands()
-    # Only the phase starts its suites through the bound script.
-    assert serial.bounded() == [], serial.steps()
+    # Both start every suite through the script (issue #1742), only the phase's with a
+    # bound.
+    assert serial.bounded() == sorted(_SUITES), serial.steps()
     assert parallel.bounded() == sorted(_SUITES), parallel.steps()
+    assert not [s for s in serial.steps() if s.startswith("parent ") and "--seconds" in s]
     assert sorted(parallel.suites("end")) == sorted(_SUITES)
     _assert_each_suite_printed_whole(parallel.run.text(), _SUITES)
     expected = f"{3 * len(_SUITES)} 0 0 0 {len(_SUITES)} pytest sessions"
@@ -4239,18 +4241,27 @@ def test_a_gate_bound_that_is_not_a_positive_whole_number_stops_the_phase_first(
 
 
 @_needs_make
-@pytest.mark.parametrize("target", ["coverage-parallel", "coverage", "test-root"])
+@pytest.mark.parametrize("target", ["coverage-parallel", "coverage", "test", "test-root"])
 def test_a_suite_seconds_in_the_environment_bounds_no_suite(processes, target):
-    # An exported SUITE_SECONDS (a developer's shell, a CI job's env) must not put the
-    # bound script in front of any suite outside the gate's phase; only the phase's own
-    # sub-make, which sets it on its command line, does.
+    # An exported SUITE_SECONDS (a developer's shell, a CI job's env) must give no suite
+    # a bound outside the gate's phase; only the phase's own sub-make, which sets it on
+    # its command line, does. Every suite still starts through the script (#1742).
+    # One suite is held past the exported second, so a bound would stop it.
     run = _GatePhase(
-        processes, "/bin/sh", target=target, env={"SUITE_SECONDS": "1", "GATE_SUITE_SECONDS": "1"}
+        processes,
+        "/bin/sh",
+        target=target,
+        hold=".",
+        env={"SUITE_SECONDS": "1", "GATE_SUITE_SECONDS": "1"},
     )
+    run.wait_held(1)
+    time.sleep(1.5)
+    run.release()
     assert run.run.wait() == 0, run.run.text()
     assert run.suites("start"), run.steps()
-    assert run.bounded() == [], run.steps()
-    assert "run_bounded" not in run.run.text()
+    assert run.bounded() == sorted(run.suites("start")), run.steps()
+    assert not [s for s in run.steps() if s.startswith("parent ") and "--seconds" in s]
+    assert "still running after" not in run.run.text()
 
 
 _PHASE_SIGNALS = {
@@ -4302,3 +4313,103 @@ def test_a_sigint_to_make_alone_lets_every_suite_end_then_fails(processes, shell
     assert status in (-signal.SIGINT, 2), (status, run.run.text())
     assert sorted(run.suites("end")) == sorted(_SUITES)
     assert not _marked_processes(processes.token)
+
+
+# --- Every backend suite target runs through the script (issue #1742) -----------------
+#
+# A SIGTERM to make alone reaches only the shell of the recipe make is running. Each
+# suite target `exec`s scripts/run_bounded.py there, and the `test` and `coverage` loops
+# run as a shell of their own under the script, so the signal reaches the suite and no
+# process of the run is left once make has exited. The same stubs as the phase's: the
+# held suite is the one running when the signal comes.
+
+_TEST_TARGETS = [
+    "test-root",
+    "test-restarter",
+    "test-ai-mock",
+    *("test-integration-service" if s == "integration" else f"test-{s}" for s in _SERVICES),
+]
+
+_TERM_TO_MAKE = {
+    # target: the suite (by directory) that runs when the signal comes
+    "test (its first prerequisite)": ("test", "."),
+    "test (a suite of its loop)": ("test", "services/acl"),
+    "coverage (a prerequisite)": ("coverage", "infra/restarter"),
+    "coverage (a suite of its loop)": ("coverage", "services/acl"),
+    "test-root": ("test-root", "."),
+    "test-restarter": ("test-restarter", "."),
+    "test-ai-mock": ("test-ai-mock", "."),
+    "test-acl": ("test-acl", "services/acl"),
+    "test-integration-service": ("test-integration-service", "services/integration"),
+    "coverage-restarter": ("coverage-restarter", "infra/restarter"),
+    "coverage-ai-mock": ("coverage-ai-mock", "infra/ai-mock"),
+    "coverage-acl": ("coverage-acl", "services/acl"),
+}
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("case", list(_TERM_TO_MAKE))
+def test_a_sigterm_to_make_alone_leaves_no_suite_running(processes, case, shell):
+    target, held = _TERM_TO_MAKE[case]
+    run = _GatePhase(processes, shell, target=target, hold=held)
+    run.wait_held(1)
+    os.kill(run.run.proc.pid, signal.SIGTERM)
+    run.run.wait()
+    left = _described(_marked_processes(processes.token))
+    run.release()
+    assert not left, left
+    assert run.suites("stopped") == [held], run.steps()
+    assert run.suites("start")[-1] == held, run.steps()
+    assert held not in run.suites("end"), run.steps()
+    assert run.bounded() == sorted(run.suites("start")), run.steps()
+
+
+@_needs_make
+def test_make_test_starts_every_suite_its_targets_start(processes):
+    # The loop's suites run the commands the test-<svc> targets run, and every one of
+    # them, the prerequisites' too, starts through the script with no bound.
+    loop = _GatePhase(processes, "/bin/sh", target="test")
+    assert loop.run.wait() == 0, loop.run.text()
+    targets = _GatePhase(processes, "/bin/sh", *_TEST_TARGETS[1:], target=_TEST_TARGETS[0])
+    assert targets.run.wait() == 0, targets.run.text()
+    assert len(loop.commands()) == len(_TEST_TARGETS)
+    assert loop.commands() == targets.commands()
+    for run in (loop, targets):
+        assert run.bounded() == sorted(run.suites("start")), run.steps()
+        assert not [s for s in run.steps() if s.startswith("parent ") and "--seconds" in s]
+    assert [s for s in loop.run.text().splitlines() if s.startswith(">>> test ")] == [
+        f">>> test {s}" for s in _SERVICES
+    ]
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("target", ["test", "coverage"])
+def test_a_failing_suite_ends_the_loop_with_its_status(processes, target, shell):
+    # `|| exit $?` keeps its meaning under the script: the loop stops at the failing
+    # suite, starts none after it, and make's line names the loop with the suite's own
+    # status, as before.
+    run = _GatePhase(processes, shell, target=target, fail="services/acl")
+    status, text = run.run.wait(), run.run.text()
+    assert status == 2, text
+    assert re.search(rf"^make: \*\*\* \[Makefile:\d+: {target}\] Error 1$", text, re.M), text
+    started = [s for s in run.suites("start") if s.startswith("services/")]
+    assert started == [f"services/{s}" for s in _SERVICES[: _SERVICES.index("acl") + 1]]
+
+
+@_needs_make
+@pytest.mark.parametrize("target", ["test", "coverage"])
+def test_ctrl_c_stops_the_loop_s_suite_and_leaves_nothing(processes, target):
+    # A SIGINT to make's whole process group, as Ctrl-C in a terminal sends: the loop's
+    # suite runs in a session of its own and gets the signal through the scripts, ends
+    # of it, and no suite after it starts.
+    run = _GatePhase(processes, "/bin/sh", target=target, hold="services/acl")
+    run.wait_held(1)
+    os.killpg(run.run.proc.pid, signal.SIGINT)
+    run.run.wait()
+    left = _described(_marked_processes(processes.token))
+    run.release()
+    assert not left, left
+    assert run.suites("stopped") == ["services/acl"], run.steps()
+    assert run.suites("start")[-1] == "services/acl", run.steps()
