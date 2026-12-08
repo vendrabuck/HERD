@@ -30,9 +30,11 @@ Who uses it:
 A row stored before the bound existed may be deeper. Inventory's device answers and
 user-profile's preferences answers read a stored object through `answerable_object`,
 which leaves out only the top-level keys whose values make it too deep (INV-DEV-19,
-OPS-PREF-10). Inventory's configuration version reads and restore refuse a stored
-`config` deeper than the bound with a fixed 409 instead (CFG-VER-3), and its port
-answers apply no read rule (no route can store such a port `field_data`). Cabling's
+OPS-PREF-10). Inventory's device export leaves such a device out of the file whole,
+never with keys left out (INV-BULK-29). Inventory's configuration version reads, diff,
+and restore refuse a stored `config` deeper than the bound with a fixed 409 instead
+(CFG-VER-3), and its port answers apply no read rule (no route can store such a port
+`field_data`). Cabling's
 canvas keeps its own bound of 64 levels (`MAX_CANVAS_DEPTH`), judged in the same walk
 as the canvas's other shape rules.
 """

@@ -30,7 +30,10 @@ routes, with the request session on Postgres:
 - a `field_data` at the depth bound is stored by the real `json` column through the
   internal create and read back unchanged, one level past it is a 422 that writes
   nothing, and a row stored deeper is answered without its deep key, with
-  `field_data_withheld` true and one warning per read (INV-COL-7, INV-DEV-19);
+  `field_data_withheld` true and one warning per read (INV-COL-7, INV-DEV-19); a row
+  stored 2000 levels deep is left out of the export, JSON and CSV, with one warning
+  naming it, and a config version that deep makes the diff the fixed 409 (INV-BULK-29,
+  CFG-VER-3);
 - a device create the database refuses answers `Device with name '<name>' already
   exists` only for a real unique violation, and `Device violates a database
   constraint` for any other class 23 refusal, a trigger's or a real foreign key's,
@@ -51,6 +54,7 @@ its own test and refuses only rows whose name holds that test's tag.
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import logging
@@ -63,6 +67,7 @@ from app.database import get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
+from app.models.device_config_version import DeviceConfigVersion
 from app.models.device_group import DeviceGroup
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
@@ -1122,6 +1127,89 @@ async def test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_
     async with session_factory() as s:
         assert (await s.get(Device, lab["device_id"])).field_data == {"pw": "own"}
         assert (await s.get(Device, uuid.UUID(device_id))).field_data == deeper
+
+
+async def test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff(
+    client, session_factory, lab, tag, sentinel, caplog
+):
+    """Issue #1857 on the real json column: a device given a field_data 2000 levels deep
+    through the session, past the interpreter's recursion limit, is left out of the
+    export, JSON and CSV, with one warning naming it, while this test's other device is
+    exported as stored; a config version 2000 levels deep makes the diff the fixed 409.
+    Never a 500, and neither stored value is changed."""
+    caplog.set_level(logging.INFO)
+    deeper = _deep_field_data(2000, sentinel)
+    async with session_factory() as s:
+        deep_device = Device(
+            name=f"pg-live-deep-{tag}",
+            template_id=lab["template_id"],
+            topology_type="PHYSICAL",
+            field_data={"pw": "x"},
+        )
+        s.add(deep_device)
+        await s.flush()
+        deep_device.field_data = deeper
+        deep_version = DeviceConfigVersion(
+            device_id=deep_device.id,
+            version_number=1,
+            connection_type="Management",
+            config={"description": "d", "deep": deeper["deep"]},
+            created_by=uuid.UUID(ADMIN["sub"]),
+            author_name="pg",
+        )
+        shallow_version = DeviceConfigVersion(
+            device_id=deep_device.id,
+            version_number=2,
+            connection_type="Management",
+            config={"description": "s"},
+            created_by=uuid.UUID(ADMIN["sub"]),
+            author_name="pg",
+        )
+        s.add_all([deep_version, shallow_version])
+        await s.commit()
+    deep_id = str(deep_device.id)
+
+    for fmt in ("json", "csv"):
+        caplog.clear()
+        resp = await client.get("/devices/export", params={"format": fmt})
+        assert resp.status_code == 200, resp.text
+        if fmt == "json":
+            items = [(i["name"], i["field_data"]) for i in resp.json()["items"]]
+        else:
+            rows = csv.DictReader(io.StringIO(resp.text))
+            items = [(r["name"], json.loads(r["field_data"])) for r in rows]
+        assert [item for item in items if tag in item[0]] == [(lab["device"], {"pw": "own"})]
+        assert sentinel not in resp.text
+        left_out = [
+            (r.levelno, r.device_id)
+            for r in caplog.records
+            if getattr(r, "action", None) == "device_left_out_of_export" and r.device_id == deep_id
+        ]
+        assert left_out == [(logging.WARNING, deep_id)]
+        for record in caplog.records:
+            _assert_clean(repr(vars(record)), sentinel)
+
+    caplog.clear()
+    diff = await client.get(
+        f"/devices/{deep_id}/config-versions/diff",
+        params={"from": str(shallow_version.id), "to": str(deep_version.id)},
+    )
+    assert (diff.status_code, diff.json()) == (
+        409,
+        {
+            "detail": "Stored configuration is nested deeper than 63 levels and cannot be "
+            "read or restored; create a new version to replace it"
+        },
+    )
+    assert [
+        (r.levelno, r.version_id)
+        for r in caplog.records
+        if getattr(r, "action", None) == "config_version_too_deep"
+    ] == [(logging.WARNING, str(deep_version.id))]
+    async with session_factory() as s:
+        assert (await s.get(Device, deep_device.id)).field_data == deeper
+        stored = await s.get(DeviceConfigVersion, deep_version.id)
+        assert stored.config == {"description": "d", "deep": deeper["deep"]}
 
 
 # The shared engine options on a real Postgres ---------------------------------------

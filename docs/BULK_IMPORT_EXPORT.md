@@ -60,6 +60,14 @@ reject its row with `Template is not a device template` (issue #1068). Every
 other device is exported. The dynamic templates themselves are still exported
 and imported (see `hypervisor_name` above).
 
+The device export also leaves out a device whose stored `field_data` is nested
+more than 63 levels deep, which only a row written before the depth bound existed
+can be (issue #1857). The import refuses such a value, so the row could not be
+imported back, and a record with part of its `field_data` left out would replace
+the stored value on import. The service logs one warning per such device, with
+`action` `device_left_out_of_export` and the device id; find the device by that id
+and delete it or replace its `field_data`. Every other device is exported as stored.
+
 Topology import enforces the same creator-or-admin gate as
 `PUT /api/cabling/topologies/{id}`, per row on the update path: a row whose
 name matches a topology created by another user is rejected with a

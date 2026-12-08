@@ -217,7 +217,7 @@ in the same order (INV-STATUS-11).
 | POST | `/device-groups/{id}/permissions/bulk-remove` | admin | 200 | INV-AUTH-2, INV-GRP-9 |
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
-| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-CSV-1, INV-CSV-2 |
+| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
 | POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
@@ -755,9 +755,10 @@ deleted, and can be booked.
   value, so only a row stored before issue #1842 can be one; past 255 levels no
   response could serialize it, and every one of those reads, and the update and the
   status write after their commit, answered 500. The admin export
-  `GET /devices/export` (INV-BULK-1) is not a device answer and is the one route that
-  still carries the stored `field_data` whole, withheld keys included, with no
-  `field_data_withheld`: it writes each device's record as stored, under INV-BULK-3.
+  `GET /devices/export` (INV-BULK-1) is not a device answer and never writes a record
+  with keys left out: it leaves such a device out of the file whole, with one warning
+  naming it (INV-BULK-29), and writes every other device's `field_data` as stored,
+  under INV-BULK-3.
   Execution drives no device answered
   with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
   `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
@@ -766,8 +767,8 @@ deleted, and can be booked.
   has no such rule: a port stored deeper than the bound would still answer 500 on the
   port reads, and no route can store one (the port create, bulk create, and update are
   the only port writes, and INV-COL-7 bounds each). \
-  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`); `services/inventory/app/services/bulk_service.py` (`exportable_device_records`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`, `test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -1870,7 +1871,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   name (device and template names are unique, so the order is total). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`); `services/inventory/app/routers/bulk.py` (`export_devices`, `export_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`, `test_the_json_device_export_is_exactly_the_versioned_document`, `test_the_csv_device_export_writes_enumeration_values`); `services/inventory/tests/test_list_bounds.py` (`test_the_device_export_is_in_name_order`, `test_the_template_export_is_in_name_order`)
-- **INV-BULK-3.** A device export includes `field_data` with password values in clear. \
+- **INV-BULK-3.** A device export includes `field_data` with password values in clear,
+  as stored (a device stored past the depth bound is left out, INV-BULK-29). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`) \
   Pinned by: none
 - **INV-BULK-4.** Import accepts a JSON list or an object with an `items` list; invalid
@@ -2077,7 +2079,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   document (from about 20 ms to about 130 ms and from about 35 ms to about 75 ms for a 10 MiB file on one core, more the smaller and more numerous its items; on Python 3.13 and later a JSON export's render is one such call as well). The decode, the CSV or
   JSON parse, the lone surrogate scan, and the decode of each row's JSON text cell
   (`field_data` for a device, `sections` for a template) run on a worker thread before
-  the import's first query; an export renders its records into one body the same way.
+  the import's first query; an export renders its records into one body the same way,
+  and the device export chooses its records (INV-BULK-29) on that thread, in the same
+  call, before the render.
   The threads are the shared `run_bulk_work`'s: anyio worker threads, never asyncio's
   default executor (the one `loop.getaddrinfo` resolves names on, see issue #1416),
   and at most `BULK_WORK_THREADS` (2) of them run bulk work at once in the process, for
@@ -2097,7 +2101,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   before it waits for a slot, so it holds no pooled connection while it waits or
   renders. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_read_device_import`, `_read_template_import`, `_decode_json_cells`, `_DecodedCell`, `_CellDecodeError`, `_coerce_json_cell`); `services/inventory/app/routers/bulk.py` (`_export_response`); `services/common/herd_common/bulk_work.py` (`run_bulk_work`, `bulk_work_limiter`, `BULK_WORK_THREADS`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_a_csv_json_cell_is_decoded_off_the_loop`, `test_a_cell_decoded_with_the_file_keeps_the_outcome_the_row_loop_gave`, `test_a_template_sections_cell_is_decoded_with_the_file`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`, `test_two_concurrent_csv_import_reads_with_long_cells_both_read`); `services/inventory/tests/test_bulk_service_unit.py` (`test_decode_json_cells_wraps_text_cells_and_leaves_the_rest`, `test_a_decoded_cell_raises_what_the_decode_raised_where_the_row_reads_it`, `test_a_failed_cell_decode_leaves_no_reference_cycle`, `test_identical_failed_cells_share_one_reason_and_hold_no_exception`, `test_a_decoded_cell_is_not_an_empty_cell`); `services/common/tests/test_bulk_work.py` (`test_two_threads_at_most`, `test_anyio_is_handed_the_modules_own_worker_limiter`, `test_work_that_fails_after_its_caller_left_logs_nothing`, `test_the_work_runs_on_a_worker_thread_and_returns_its_result`, `test_an_exception_comes_back_unchanged`, `test_the_work_never_takes_the_default_executor`, `test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_a_cancelled_caller_keeps_its_slot_until_its_thread_ends`, `test_a_caller_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_a_csv_json_cell_is_decoded_off_the_loop`, `test_a_cell_decoded_with_the_file_keeps_the_outcome_the_row_loop_gave`, `test_a_template_sections_cell_is_decoded_with_the_file`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_the_device_export_chooses_its_records_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`, `test_two_concurrent_csv_import_reads_with_long_cells_both_read`); `services/inventory/tests/test_bulk_service_unit.py` (`test_decode_json_cells_wraps_text_cells_and_leaves_the_rest`, `test_a_decoded_cell_raises_what_the_decode_raised_where_the_row_reads_it`, `test_a_failed_cell_decode_leaves_no_reference_cycle`, `test_identical_failed_cells_share_one_reason_and_hold_no_exception`, `test_a_decoded_cell_is_not_an_empty_cell`); `services/common/tests/test_bulk_work.py` (`test_two_threads_at_most`, `test_anyio_is_handed_the_modules_own_worker_limiter`, `test_work_that_fails_after_its_caller_left_logs_nothing`, `test_the_work_runs_on_a_worker_thread_and_returns_its_result`, `test_an_exception_comes_back_unchanged`, `test_the_work_never_takes_the_default_executor`, `test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_a_cancelled_caller_keeps_its_slot_until_its_thread_ends`, `test_a_caller_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`)
 - **INV-BULK-28.** A rejected row's reason, device or template, CSV or JSON, committed
   or dry run, is wording the importer chooses by the failure's class, never the text
   of an exception, and so are its log lines. A refusal raised by the create or update
@@ -2147,6 +2151,24 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   template`) and would update the live instance device on its own. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_export_leaves_out_instance_devices`, `test_device_export_with_instance_device_imports_clean_on_a_fresh_stack`, `test_device_export_reimported_on_its_own_stack_leaves_instance_device_alone`)
+- **INV-BULK-29.** A device export, CSV or JSON, leaves out every device whose stored
+  `field_data` nests deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, INV-DEV-19), its
+  whole record, and exports every other device as stored, a `field_data` at exactly
+  63 levels included, with 200. Each export logs one WARNING per device it leaves out,
+  with `action` `device_left_out_of_export` and `device_id`, naming no key and no
+  content. Only a row stored before issue #1842 can be one (INV-COL-7). The row is left
+  out rather than refused or trimmed: a refusal naming the device would fail every
+  other device's export for one row, and a record with keys left out (INV-DEV-19's
+  read rule) would, imported back, replace the stored value with the partial one
+  (INV-BULK-12); left out, an import of the file does not touch the row, which the
+  importer would reject anyway (INV-COL-7). The test is the bound, not whether the
+  value renders, so the file does not depend on the interpreter: before issue #1857 a
+  JSON export holding a `field_data` nested past the interpreter's recursion limit
+  (about 1,000 levels on Python 3.12) answered 500 for the whole file, and a CSV export
+  wrote one that deep whole. The admin finds the device by the id the warning names and
+  deletes it or replaces its `field_data` (INV-DEV-19). \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`exportable_device_records`); `services/inventory/app/routers/bulk.py` (`export_devices`, `_export_response`, `_choose_and_render`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`, `test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warning`, `test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound`); `services/inventory/tests/test_bulk.py` (`test_the_device_export_chooses_its_records_off_the_loop`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff`)
 
 **Out of scope.** Topology import and export (`topology.md`). Ports and device groups
 are not exported or imported.
@@ -2511,8 +2533,9 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   the interpreter's recursion limit is refused by its depth. The response models
   refuse to serialize a value past 255 levels: before issue #1842 the internal create
   stored such a `field_data`, answered 500, and left a row every read of which
-  answered 500 (INV-DEV-19 answers those rows now, and a configuration version stored
-  that deep is refused with a fixed 409, CFG-VER-3). The bound is the one
+  answered 500 (INV-DEV-19 answers those rows now, INV-BULK-29 leaves them out of the
+  export, and a configuration version stored that deep is refused with a fixed 409,
+  CFG-VER-3). The bound is the one
   `herd_common.json_depth` holds for every service, and execution refuses a recipe's
   `field_data` past the same bound before sending it (DYN-RESULT-5). A unit check
   walks every route's request models (`request_object_fields`) and fails when a field

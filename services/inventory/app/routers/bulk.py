@@ -31,6 +31,7 @@ from app.services.bulk_service import (
     TEMPLATE_CSV_COLUMNS,
     TEMPLATE_CSV_TEXT_COLUMNS,
     device_to_record,
+    exportable_device_records,
     import_devices,
     import_templates,
     records_to_csv,
@@ -80,18 +81,30 @@ _CSV_MEDIA = "text/csv"
 _JSON_MEDIA = "application/json"
 
 
-async def _export_response(db, records, columns, resource, fmt, text_columns=None):
-    """The export file. The records are plain dicts built on the event loop; their
-    rendering into one body runs on a bulk worker thread (issue #1417). The session
-    is closed first, so the request holds no pooled database connection while it
-    waits for a bulk slot or renders; nothing after this reads the database."""
+def _choose_and_render(choose, render, records, *args):
+    """`render(records, *args)`, after `choose(records)` when a `choose` is given:
+    the one call a bulk worker thread makes for an export."""
+    if choose is not None:
+        records = choose(records)
+    return render(records, *args)
+
+
+async def _export_response(db, records, columns, resource, fmt, text_columns=None, choose=None):
+    """The export file. The records are plain values built on the event loop; their
+    rendering into one body, and `choose`'s choice of the records to render when one
+    is given (the device export's, INV-BULK-29), run on a bulk worker thread (issue
+    #1417). The session is closed first, so the request holds no pooled database
+    connection while it waits for a bulk slot or renders; nothing after this reads
+    the database."""
     await db.close()
     if fmt == "json":
-        body = await run_bulk_work(records_to_json, records, resource)
+        body = await run_bulk_work(_choose_and_render, choose, records_to_json, records, resource)
         media = _JSON_MEDIA
         ext = "json"
     else:
-        body = await run_bulk_work(records_to_csv, records, columns, text_columns)
+        body = await run_bulk_work(
+            _choose_and_render, choose, records_to_csv, records, columns, text_columns
+        )
         media = _CSV_MEDIA
         ext = "csv"
     return Response(
@@ -112,13 +125,21 @@ async def export_devices(
     Dynamic-instance devices (those carrying a `request_id`, created by
     execution for one booking) are left out: they have no life outside the
     reservation that made them, and their dynamic template cannot hold a
-    device on import (issue #1068).
+    device on import (issue #1068). A device whose stored `field_data` nests
+    deeper than the request bound is left out too, with one warning naming it
+    (`exportable_device_records`, INV-BULK-29, issue #1857).
     """
     stmt = select(Device).where(Device.request_id.is_(None)).order_by(Device.name)
     devices = (await db.execute(stmt)).unique().scalars().all()
-    records = [device_to_record(d) for d in devices]
+    rows = [(d.id, device_to_record(d)) for d in devices]
     return await _export_response(
-        db, records, DEVICE_CSV_COLUMNS, "devices", format, DEVICE_CSV_TEXT_COLUMNS
+        db,
+        rows,
+        DEVICE_CSV_COLUMNS,
+        "devices",
+        format,
+        DEVICE_CSV_TEXT_COLUMNS,
+        choose=exportable_device_records,
     )
 
 

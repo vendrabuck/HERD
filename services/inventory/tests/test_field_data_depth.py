@@ -19,13 +19,19 @@ never a 500; every other device answers `field_data_withheld` false (INV-DEV-19)
 configuration version stored past the bound is refused with one fixed 409 by the
 detail read, the internal latest read, the restore, which writes nothing, and the
 immediate apply, which calls execution zero times; the version list is unaffected
-(CFG-VER-3).
+(CFG-VER-3). Issue #1857: the diff refuses such a version with the same 409, on
+either side, after its 404s; the admin export, JSON or CSV, leaves out a device whose
+stored `field_data` nests past the bound, whole, with one warning naming it, and
+exports every other device as stored, one at the bound included (INV-BULK-29). Each
+is seeded one past the bound, at 300 levels, and at 2000, past the interpreter's
+recursion limit, where both answered 500.
 
 The Postgres side (the real `json` column stores a value at the bound and the routes
 read it back; a row seeded past it reads by INV-DEV-19) is in
 `test_bulk_import_reasons_live_pg.py`.
 """
 
+import csv
 import io
 import json
 import logging
@@ -51,6 +57,7 @@ from app.schemas.device import (
 )
 from app.schemas.device_config import DeviceConfigVersionCreate, DeviceConfigVersionDetail
 from app.schemas.port import BulkPortCreate, PortCreate, PortResponse, PortUpdate
+from app.services.bulk_service import exportable_device_records
 from herd_common.json_depth import (
     JSON_OBJECT_MAX_DEPTH,
     JSON_TOO_DEEP_MESSAGE,
@@ -739,11 +746,11 @@ async def test_the_list_and_the_delete_reach_a_row_stored_past_the_bound(client)
 # Functional: a configuration version stored past the bound (CFG-VER-3) -------------
 
 
-async def _seed_config_version(device_id: str, config: dict) -> str:
+async def _seed_config_version(device_id: str, config: dict, version_number: int = 1) -> str:
     async with TestSessionLocal() as session:
         version = DeviceConfigVersion(
             device_id=uuid.UUID(device_id),
-            version_number=1,
+            version_number=version_number,
             connection_type="Management",
             config=config,
             created_by=uuid.UUID(_ADMIN["sub"]),
@@ -909,3 +916,214 @@ async def test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixe
         assert [call["method_kwargs"] for call in execution.calls] == [stored]
         assert version.last_apply_run_id is not None
         assert records == []
+
+
+# Functional: the export and the diff of a row stored past the bound (issue #1857) ---
+
+# The levels a seeded row is given: one past the bound; 300, past what any response
+# model serializes; and 2000, past the interpreter's recursion limit, where the JSON
+# export's and the diff's `json.dumps` (indented, so pure Python on 3.12) raised
+# RecursionError and answered 500.
+_PAST_BOUND_LEVELS = [JSON_OBJECT_MAX_DEPTH + 1, 300, 2000]
+_LEFT_OUT = "device_left_out_of_export"
+
+
+def _at_bound_value(innermost: str) -> dict:
+    """A field_data nesting exactly JSON_OBJECT_MAX_DEPTH levels, whose innermost
+    string is `innermost`, not the marker: it is exported."""
+    return json.loads(json.dumps(_stored_deep(JSON_OBJECT_MAX_DEPTH)).replace(_MARKER, innermost))
+
+
+async def _seed_export_devices(client, levels: int) -> dict[str, str]:
+    """Three devices of one template, no request id (so each is exported): `b-deep`,
+    given a field_data `levels` deep through the session as a row stored before the
+    bound was, `a-edge` at the bound, and `c-other` shallow. Returns name to id."""
+    template_id = await _template(client)
+    ids = {}
+    for name in ("a-edge", "b-deep", "c-other"):
+        created = await client.post(
+            "/devices",
+            json={
+                "name": name,
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "field_data": {"image": name},
+            },
+        )
+        assert created.status_code == 201, created.text
+        ids[name] = created.json()["id"]
+    async with TestSessionLocal() as session:
+        for name, value in (
+            ("a-edge", _at_bound_value("edge")),
+            ("b-deep", _stored_deep(levels)),
+        ):
+            (await session.get(Device, uuid.UUID(ids[name]))).field_data = value
+        await session.commit()
+    return ids
+
+
+def _export_items(resp: httpx.Response, fmt: str) -> list[tuple[str, Any]]:
+    """Each exported device's name and field_data, in the file's order."""
+    if fmt == "json":
+        return [(item["name"], item["field_data"]) for item in resp.json()["items"]]
+    return [
+        (row["name"], json.loads(row["field_data"]))
+        for row in csv.DictReader(io.StringIO(resp.text))
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("levels", _PAST_BOUND_LEVELS, ids=["one-past", "300", "2000"])
+async def test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning(
+    client, caplog, fmt, levels
+):
+    """The row is left out whole, never emptied or with keys left out, and the export
+    answers 200 with every other device as stored; the body is byte for byte the one
+    the export gives once that row is gone. One warning names the row by id, never
+    its content, and nothing is written."""
+    ids = await _seed_export_devices(client, levels)
+    caplog.set_level(logging.INFO)
+
+    resp = await client.get("/devices/export", params={"format": fmt})
+    assert resp.status_code == 200, resp.text
+    assert _export_items(resp, fmt) == [
+        ("a-edge", _at_bound_value("edge")),
+        ("c-other", {"image": "c-other"}),
+    ]
+    assert _MARKER not in resp.text
+    records = [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT]
+    assert [(r.levelno, r.device_id) for r in records] == [(logging.WARNING, ids["b-deep"])]
+    for record in caplog.records:
+        assert _MARKER not in record.getMessage()
+        assert _MARKER not in repr(vars(record))
+    assert await _count(Device) == 3
+    assert await _stored_field_data(Device, ids["b-deep"]) == _stored_deep(levels)
+
+    async with TestSessionLocal() as session:
+        await session.delete(await session.get(Device, uuid.UUID(ids["b-deep"])))
+        await session.commit()
+    caplog.clear()
+    without = await client.get("/devices/export", params={"format": fmt})
+    assert (without.status_code, without.content) == (200, resp.content)
+    assert [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT] == []
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warning(
+    client, caplog, fmt
+):
+    """The rule's other side: a field_data at the bound, deep key and all, is exported
+    as stored. Only the row seeded one past the bound is left out."""
+    ids = await _seed_export_devices(client, JSON_OBJECT_MAX_DEPTH + 1)
+    async with TestSessionLocal() as session:
+        (await session.get(Device, uuid.UUID(ids["b-deep"]))).field_data = _at_bound_value("b")
+        await session.commit()
+    caplog.set_level(logging.INFO)
+    resp = await client.get("/devices/export", params={"format": fmt})
+    assert resp.status_code == 200, resp.text
+    assert _export_items(resp, fmt) == [
+        ("a-edge", _at_bound_value("edge")),
+        ("b-deep", _at_bound_value("b")),
+        ("c-other", {"image": "c-other"}),
+    ]
+    assert [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT] == []
+
+
+def test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound(caplog):
+    """Unit: the choice of records, by depth alone, in the order given, for any stored
+    value a json column can hold; one warning per left-out record, naming its id."""
+    caplog.set_level(logging.INFO)
+    rows = [
+        (uuid.uuid4(), {"name": "at", "field_data": _nested(JSON_OBJECT_MAX_DEPTH, "objects")}),
+        (uuid.uuid4(), {"name": "past", "field_data": _nested(JSON_OBJECT_MAX_DEPTH + 1)}),
+        (uuid.uuid4(), {"name": "list", "field_data": _nested(JSON_OBJECT_MAX_DEPTH, "arrays")}),
+        (uuid.uuid4(), {"name": "far", "field_data": _nested(100_000, "arrays")}),
+        (uuid.uuid4(), {"name": "flat", "field_data": {}}),
+        (
+            uuid.uuid4(),
+            {"name": "list-past", "field_data": _nested(JSON_OBJECT_MAX_DEPTH + 1, "arrays")},
+        ),
+    ]
+    kept = exportable_device_records(rows)
+    assert [record["name"] for record in kept] == ["at", "list", "flat"]
+    assert all(kept[i] is rows[j][1] for i, j in ((0, 0), (1, 2), (2, 4)))
+    records = [r for r in caplog.records if getattr(r, "action", None) == _LEFT_OUT]
+    assert [(r.levelno, r.device_id) for r in records] == [
+        (logging.WARNING, str(rows[i][0])) for i in (1, 3, 5)
+    ]
+
+
+@pytest.mark.parametrize("levels", _PAST_BOUND_LEVELS, ids=["one-past", "300", "2000"])
+async def test_a_diff_with_a_version_stored_past_the_bound_is_the_fixed_409(client, caplog, levels):
+    """Either side, `from` or `to`, answers the detail read's fixed 409, never a diff of
+    the deep config and never a 500; one warning names the deep version. With both
+    sides deep, `from` is the one refused and named. An unknown version on the other
+    side is still the 404, ahead of the depth rule. Nothing is written."""
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    device_id = device.json()["id"]
+    stored = {"description": "d", "deep": _nested(levels - 1)}
+    deep_id = await _seed_config_version(device_id, stored, 1)
+    shallow_id = await _seed_config_version(device_id, {"description": "s"}, 2)
+    deep_too_id = await _seed_config_version(device_id, stored, 3)
+    base = f"/devices/{device_id}/config-versions/diff"
+    caplog.set_level(logging.INFO)
+
+    def too_deep_warnings() -> list[tuple]:
+        return [
+            (r.levelno, r.version_id, r.device_id)
+            for r in caplog.records
+            if getattr(r, "action", None) == "config_version_too_deep"
+        ]
+
+    for a, b, named in (
+        (deep_id, shallow_id, deep_id),
+        (shallow_id, deep_id, deep_id),
+        (deep_too_id, deep_id, deep_too_id),
+        (deep_id, deep_id, deep_id),
+    ):
+        resp = await client.get(base, params={"from": a, "to": b})
+        assert (resp.status_code, resp.json()) == (409, _CONFIG_REFUSAL), (a, b)
+        assert too_deep_warnings() == [(logging.WARNING, named, device_id)]
+        for record in caplog.records:
+            assert _MARKER not in repr(vars(record))
+        caplog.clear()
+
+    unknown = str(uuid.uuid4())
+    for a, b in ((deep_id, unknown), (unknown, deep_id)):
+        resp = await client.get(base, params={"from": a, "to": b})
+        assert (resp.status_code, resp.json()) == (404, {"detail": "Config version not found"})
+    assert too_deep_warnings() == []
+
+    assert await _count(DeviceConfigVersion) == 3
+    async with TestSessionLocal() as session:
+        assert (await session.get(DeviceConfigVersion, uuid.UUID(deep_id))).config == stored
+
+
+async def test_a_diff_with_a_version_stored_at_the_bound_is_answered(client, caplog):
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    device_id = device.json()["id"]
+    at_bound = {"description": "d", "deep": _nested(JSON_OBJECT_MAX_DEPTH - 1)}
+    at_id = await _seed_config_version(device_id, at_bound, 1)
+    other_id = await _seed_config_version(device_id, {"description": "d"}, 2)
+    base = f"/devices/{device_id}/config-versions/diff"
+    caplog.set_level(logging.INFO)
+
+    same = await client.get(base, params={"from": at_id, "to": at_id})
+    assert (same.status_code, same.json()["diff"]) == (200, "")
+    resp = await client.get(base, params={"from": at_id, "to": other_id})
+    assert resp.status_code == 200, resp.text
+    lines = resp.json()["diff"].splitlines()
+    assert lines[:2] == ["--- v1", "+++ v2"]
+    # Every line of the deep branch is a removal: the whole config was rendered.
+    assert sum(1 for line in lines if line.startswith("-") and _MARKER in line) == 1
+    assert [
+        r for r in caplog.records if getattr(r, "action", None) == "config_version_too_deep"
+    ] == []

@@ -16,7 +16,8 @@ surrogate scan, and the decode of every row's JSON cell (`field_data`, `sections
 run on a worker thread through `herd_common.bulk_work.run_bulk_work` before the
 first query (`_read_device_import`, `_read_template_import`); the row loop, its
 schema checks, and every database call stay on the event loop in the request's
-session. An export's rendering of its records into one body runs the same way.
+session. An export's rendering of its records into one body runs the same way, and
+so does the device export's choice of records (`exportable_device_records`).
 
 A rejected row's reason is fixed wording chosen by this module, never the text of
 an exception (`_row_failure_reason`): a schema error names each field and its
@@ -39,6 +40,7 @@ from fastapi import HTTPException
 from herd_common.bulk_work import run_bulk_work
 from herd_common.csv_import import read_csv_rows
 from herd_common.csv_safety import csv_safe_cell, csv_unsafe_cell
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.rehearsal import rehearsal_session
 from herd_common.validation_errors import holds_lone_surrogate
 from pydantic import BaseModel, ValidationError
@@ -303,6 +305,34 @@ def device_to_record(device: Device) -> dict[str, Any]:
         "field_data": device.field_data or {},
         "poll_interval_seconds": device.poll_interval_seconds,
     }
+
+
+def exportable_device_records(
+    rows: list[tuple[uuid.UUID, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """The device export's records, in the order given, each `(device id, record)`
+    pair's record kept exactly when its `field_data` nests at most
+    `JSON_OBJECT_MAX_DEPTH` levels (INV-BULK-29, issue #1857).
+
+    A deeper `field_data`, which only a row stored before issue #1842 can hold, is
+    left out with its whole record, never answered emptied or with keys left out: an
+    import of the file would replace the stored value with a partial one (INV-BULK-12),
+    and the importer refuses such a value anyway (INV-COL-7). One WARNING per left-out
+    device names it by id, never its content. Runs on the export's bulk worker thread
+    with its render (`_export_response`), so the walk does not hold the event loop."""
+    kept: list[dict[str, Any]] = []
+    for device_id, record in rows:
+        if nested_deeper_than(record["field_data"], JSON_OBJECT_MAX_DEPTH):
+            logger.warning(
+                "Device %s stores a field_data nested deeper than %d levels; "
+                "left out of the export",
+                device_id,
+                JSON_OBJECT_MAX_DEPTH,
+                extra={"action": "device_left_out_of_export", "device_id": str(device_id)},
+            )
+            continue
+        kept.append(record)
+    return kept
 
 
 def template_to_record(

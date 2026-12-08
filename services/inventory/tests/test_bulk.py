@@ -2361,6 +2361,42 @@ async def test_an_export_is_rendered_off_the_loop(client, monkeypatch, path, fmt
     assert render_threads and render_threads[0] != loop_thread
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+async def test_the_device_export_chooses_its_records_off_the_loop(client, monkeypatch, fmt):
+    """The device export's choice of records (`exportable_device_records`, a walk of
+    every stored field_data, INV-BULK-29) runs on the render's worker thread, before
+    the render, and the body is the one it gives. Mutation-checked: calling the choice
+    in `_export_response` on the loop fails this."""
+    from app.routers import bulk as bulk_router
+
+    template = await _create_template(client, name="Firewall")
+    await _create_device(client, template["id"])
+    expected = await client.get("/devices/export", params={"format": fmt})
+    assert expected.status_code == 200
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, int]] = []
+    real_choose = bulk_router.exportable_device_records
+    renderer = f"records_to_{fmt}"
+    real_render = getattr(bulk_router, renderer)
+
+    def choosing(rows):
+        calls.append(("choose", threading.get_ident()))
+        return real_choose(rows)
+
+    def rendering(*args):
+        calls.append(("render", threading.get_ident()))
+        return real_render(*args)
+
+    monkeypatch.setattr(bulk_router, "exportable_device_records", choosing)
+    monkeypatch.setattr(bulk_router, renderer, rendering)
+    resp = await client.get("/devices/export", params={"format": fmt})
+    assert resp.status_code == 200
+    assert resp.content == expected.content
+    assert [step for step, _ in calls] == ["choose", "render"]
+    assert calls[0][1] == calls[1][1] != loop_thread
+
+
 @contextlib.contextmanager
 def _connections_checked_out(pooled_engine):
     """A live count of the engine's pooled connections checked out and not back."""
