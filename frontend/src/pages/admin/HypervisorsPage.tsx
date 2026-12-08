@@ -14,6 +14,7 @@ import { Pagination } from "@/components/ui/Pagination";
 import type { Hypervisor } from "@/types/hypervisor.types";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -493,7 +494,13 @@ export function HypervisorsPage() {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete Hypervisor"
-        description={`Delete "${deleteTarget?.name}"? This cannot be undone. Deletion will fail if templates reference it.`}
+        description={
+          <>
+            Delete &quot;
+            {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.name)}</bdi>}
+            &quot;? This cannot be undone. Deletion will fail if templates reference it.
+          </>
+        }
         confirmLabel="Delete"
         destructive
         onConfirm={handleDelete}

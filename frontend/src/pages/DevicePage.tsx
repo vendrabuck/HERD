@@ -21,6 +21,7 @@ import { deviceEditPayload, type DeviceEditFields } from "@/lib/deviceEdit";
 import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
@@ -413,7 +414,12 @@ export function DevicePage() {
         <ConfirmDialog
           open={showDeleteConfirm}
           title="Delete Device"
-          description={`Delete device "${device.name}"? This will also delete all ports. This cannot be undone.`}
+          description={
+            <>
+              Delete device &quot;<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(device.name)}</bdi>&quot;? This
+              will also delete all ports. This cannot be undone.
+            </>
+          }
           confirmLabel="Delete"
           destructive
           onConfirm={handleDelete}

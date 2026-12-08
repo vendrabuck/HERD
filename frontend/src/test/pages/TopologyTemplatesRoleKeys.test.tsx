@@ -104,7 +104,7 @@ describe("TopologyTemplatesPage instantiate roles named like inherited members (
     expect(screen.getByText(role, { exact: true })).toBeInTheDocument();
     expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("");
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(mockToastError).toHaveBeenCalledWith(`Pick a device for role ${role}`);
+    expect(mockToastError).toHaveBeenCalledWith(`Pick a device for role \u2068${role}\u2069`, { className: "[overflow-wrap:anywhere]" });
     expect(mockInstantiate.mutateAsync).not.toHaveBeenCalled();
   });
 

@@ -6,6 +6,7 @@ import {
   mockStandardPorts,
   connectionFixture,
   failedQuery,
+  wholeText,
 } from "../fixtures/wiringFixtures";
 
 const mockUsePorts = vi.fn();
@@ -39,8 +40,9 @@ function baseProps(overrides: Partial<React.ComponentProps<typeof ElementAttachD
   };
 }
 
+// A port named in a message or title sits in that sentence's <bdi> too (issue #1854).
 function rowFor(text: string): HTMLElement {
-  return screen.getByText(text).closest("[data-port-id]") as HTMLElement;
+  return screen.getByText(text, { ignore: "script, style, bdi" }).closest("[data-port-id]") as HTMLElement;
 }
 
 // ElementAttachDialog toggles selection directly on mousedown (PortColumn's
@@ -67,7 +69,7 @@ describe("ElementAttachDialog", () => {
     expect(screen.getByText("eth2")).toBeInTheDocument();
     expect(screen.getByText("eth3")).toBeInTheDocument();
     // The element side shows its label as a card, never a second PortColumn.
-    expect(screen.getByText("Mgmt VLAN")).toBeInTheDocument();
+    expect(screen.getByText("Mgmt VLAN", { ignore: "script, style, bdi" })).toBeInTheDocument();
     expect(screen.queryByTestId("port-column-target")).not.toBeInTheDocument();
   });
 
@@ -150,7 +152,7 @@ describe("ElementAttachDialog", () => {
   it("shows the element's icon-per-type card for each of the four element types without throwing", () => {
     for (const elementType of ["vlan_segment", "subnet", "external_cloud", "patch_trunk"] as const) {
       const { unmount } = render(<ElementAttachDialog {...baseProps({ elementType })} />);
-      expect(screen.getByText("Mgmt VLAN")).toBeInTheDocument();
+      expect(screen.getByText("Mgmt VLAN", { ignore: "script, style, bdi" })).toBeInTheDocument();
       unmount();
     }
   });
@@ -193,6 +195,28 @@ describe("ElementAttachDialog load failures", () => {
 // Issue #1784: the element's type comes from stored canvas data, which can
 // hold any string; an unknown one, a name every object inherits included,
 // shows the generic element icon and the dialog still opens.
+describe("ElementAttachDialog names (issue #1854)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStandardPorts(mockUsePorts);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+  });
+
+  it("the title holds a device name and an element label with a stray U+2069, an open isolate, and a separator, each contained in its <bdi>", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    render(
+      <ElementAttachDialog
+        {...baseProps({ deviceName: "dut\u2069\u202E-1\u2029\u2067x", elementLabel: "Mgmt\u2069\u202E VLAN\u2029\u2067x" })}
+      />,
+    );
+    const title = screen.getByRole("heading", { level: 2 });
+    const bdis = title.querySelectorAll("bdi");
+    expect(Array.from(bdis, (b) => b.textContent)).toEqual(["dut\u202E-1 \u2067x\u2069", "Mgmt\u202E VLAN \u2067x\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    expect(title.textContent).toBe("Attach dut\u202E-1 \u2067x\u2069 to Mgmt\u202E VLAN \u2067x\u2069");
+  });
+});
+
 describe("ElementAttachDialog with an element type it does not know (issue #1784)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -202,7 +226,7 @@ describe("ElementAttachDialog with an element type it does not know (issue #1784
 
   it.each(["bogus_kind", ...INHERITED_MEMBER_NAMES])("element type %s shows the generic icon", (name) => {
     const { container } = render(<ElementAttachDialog {...baseProps({ elementType: name })} />);
-    expect(screen.getByText("Attach dut-01 to Mgmt VLAN")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("H2", "Attach dut-01 to Mgmt VLAN"))).toBeInTheDocument();
     expect(container.ownerDocument.querySelector("svg.lucide-shapes")).not.toBeNull();
   });
 

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -7,6 +8,7 @@ import {
 import type { LayerEdge as LayerEdgeType } from "@/types/topology.types";
 import { LAYER_STYLES } from "./layerStyles";
 import { ownValue } from "@/lib/ownValue";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { EDGE_LABEL_BACKGROUND, resolveLayerEdgeLabel } from "./edgeStatus";
 
 export function LayerEdge({
@@ -46,9 +48,15 @@ export function LayerEdge({
   // Issue #1784: a stored port name that is not text is not drawn.
   const sourceName = typeof data?.source_port_name === "string" ? data.source_port_name : undefined;
   const targetName = typeof data?.target_port_name === "string" ? data.target_port_name : undefined;
-  let portLabel: string | null = null;
+  // Two names joined by the page's " - " each sit in their own <bdi> (issue #1854).
+  let portLabel: ReactNode = null;
   if (sourceName && targetName) {
-    portLabel = `${sourceName} - ${targetName}`;
+    portLabel = (
+      <>
+        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(sourceName)}</bdi> -{" "}
+        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(targetName)}</bdi>
+      </>
+    );
   } else if (sourceName) {
     portLabel = sourceName;
   } else if (targetName) {

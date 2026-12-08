@@ -19,6 +19,11 @@ const RESULT: ForkSaveResult = {
   unchanged_count: 4,
 };
 
+/** The text of each per-connection delta line, in order. */
+function deltaLines(): string[] {
+  return Array.from(document.querySelectorAll("li span.font-mono"), (span) => span.textContent ?? "");
+}
+
 describe("ForkSaveResultToast", () => {
   it("shows the version and released/built/unchanged counts", () => {
     render(<ForkSaveResultToast result={RESULT} onDismiss={vi.fn()} />);
@@ -35,11 +40,26 @@ describe("ForkSaveResultToast", () => {
     expect(screen.getByText("Released")).toBeInTheDocument();
     expect(screen.getByText("Built")).toBeInTheDocument();
     // Endpoints are rendered as shortId/port to shortId/port, one per delta.
-    expect(screen.getByText("aaaaaaaa/eth1 to bbbbbbbb/eth2")).toBeInTheDocument();
-    expect(screen.getByText("aaaaaaaa/eth1 to cccccccc/eth3")).toBeInTheDocument();
+    expect(deltaLines()).toEqual(["aaaaaaaa/eth1 to bbbbbbbb/eth2", "aaaaaaaa/eth1 to cccccccc/eth3"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Hide detail" }));
     expect(screen.queryByText("Released")).not.toBeInTheDocument();
+  });
+
+  it("holds a port name with a stray U+2069, an open isolate, or a separator in its <bdi>, the line around it exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const delta = {
+      ...RESULT.released[0],
+      port_a: "eth\u2069\u202E1",
+      port_b: "eth\u2029\u2067x",
+    };
+    render(<ForkSaveResultToast result={{ ...RESULT, released: [delta], built: [] }} onDismiss={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show detail" }));
+    const line = document.querySelector("li span.font-mono") as HTMLElement;
+    const bdis = line.querySelectorAll("bdi");
+    expect(Array.from(bdis, (b) => b.textContent)).toEqual(["eth\u202E1", "eth \u2067x\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    expect(line.textContent).toBe("aaaaaaaa/eth\u202E1 to bbbbbbbb/eth \u2067x\u2069");
   });
 
   it("fires onDismiss from the close button", () => {
@@ -106,7 +126,7 @@ describe("ForkSaveResultToast", () => {
     expect(
       screen.getByText("1 line not wired: no cable path on the chosen ports"),
     ).toBeInTheDocument();
-    expect(screen.getByText("leaf-1 eth9 to spine-1 eth8")).toBeInTheDocument();
+    expect(screen.getByText("\u2068leaf-1\u2069 \u2068eth9\u2069 to \u2068spine-1\u2069 \u2068eth8\u2069")).toBeInTheDocument();
   });
 
   it("pluralizes and falls back to short ids and 'any port'", () => {
@@ -137,8 +157,8 @@ describe("ForkSaveResultToast", () => {
     expect(
       screen.getByText("2 lines not wired: no cable path on the chosen ports"),
     ).toBeInTheDocument();
-    expect(screen.getByText("aaaaaaaa eth9 to bbbbbbbb any port")).toBeInTheDocument();
-    expect(screen.getByText("aaaaaaaa any port to cccccccc eth3")).toBeInTheDocument();
+    expect(screen.getByText("aaaaaaaa \u2068eth9\u2069 to bbbbbbbb any port")).toBeInTheDocument();
+    expect(screen.getByText("aaaaaaaa any port to cccccccc \u2068eth3\u2069")).toBeInTheDocument();
   });
 
   it("omits the not-wired block when the list is absent or empty", () => {
@@ -162,8 +182,25 @@ describe("ForkSaveResultToast", () => {
       source_port_name: "p1",
       target_port_name: "p2",
     };
-    expect(skippedEdgeText(edge)).toBe("dev-a p1 to 01234567 p2");
-    expect(skippedEdgeText(edge, { "dev-a": "A", "0123456789ab": "B" })).toBe("A p1 to B p2");
+    // Operator text (a label, a port name) sits between U+2068 and U+2069; a short id does not.
+    expect(skippedEdgeText(edge)).toBe("dev-a \u2068p1\u2069 to 01234567 \u2068p2\u2069");
+    expect(skippedEdgeText(edge, { "dev-a": "A", "0123456789ab": "B" })).toBe(
+      "\u2068A\u2069 \u2068p1\u2069 to \u2068B\u2069 \u2068p2\u2069",
+    );
+  });
+
+  it("skippedEdgeText holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const edge = {
+      edge_id: "e1",
+      source_device_id: "dev-a",
+      target_device_id: "dev-b",
+      source_port_name: "p\u2069\u202E1\u2029\u2067x",
+      target_port_name: null,
+    };
+    expect(skippedEdgeText(edge, { "dev-a": "sw\u2069\u202E-1", "dev-b": "B\n\u2066" })).toBe(
+      "\u2068sw\u202E-1\u2069 \u2068p\u202E1 \u2067x\u2069\u2069 to \u2068B \u2066\u2069\u2069 any port",
+    );
   });
 });
 

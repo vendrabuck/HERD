@@ -127,6 +127,7 @@ import { V12_FIT_VIEW_OPTIONS } from "@/lib/reactFlowDefaults";
 import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import type { Device, TopologyType } from "@/types/device.types";
 import type { AIGenerateResponse } from "@/types/ai.types";
 import type {
@@ -1469,8 +1470,10 @@ function TopologyEditorInner() {
         const blocking = result.invalid_routes.filter(isBlockingRouteProblem);
         if (blocking.length > 0) {
           const names = blocking.slice(0, 3).map((r) => routeProblemLabel(r, persistableCanvas.nodes));
+          // Each label holds its device name isolated (routeProblemLabel, issue #1854).
           toast.error(
             `Routing intent has ${blocking.length} problem${blocking.length === 1 ? "" : "s"}: ${names.join(", ")}`,
+            { className: BREAK_ANYWHERE_CLASS },
           );
         }
       } catch (err) {
@@ -2389,6 +2392,7 @@ function TopologyEditorInner() {
                 // carries a link, so it stays longer than a plain success toast.
                 toast.success(<TemplateSavedToast name={savedName} />, {
                   duration: TEMPLATE_SAVED_TOAST_MS,
+                  className: BREAK_ANYWHERE_CLASS,
                 });
               } catch (err: unknown) {
                 setTemplateError(errorDetail(err, "Failed to save template"));

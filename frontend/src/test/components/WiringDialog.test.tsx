@@ -10,6 +10,7 @@ import {
   mockStandardPorts,
   connectionFixture,
   failedQuery,
+  wholeText,
 } from "../fixtures/wiringFixtures";
 
 const mockUsePorts = vi.fn();
@@ -49,8 +50,9 @@ function baseProps(overrides: Partial<React.ComponentProps<typeof WiringDialog>>
   };
 }
 
+// A port named in a message or title sits in that sentence's <bdi> too (issue #1854).
 function rowFor(text: string): HTMLElement {
-  return screen.getByText(text).closest("[data-port-id]") as HTMLElement;
+  return screen.getByText(text, { ignore: "script, style, bdi" }).closest("[data-port-id]") as HTMLElement;
 }
 
 // Full mousedown/mouseup/click sequence on the SAME row, with no intervening
@@ -147,7 +149,7 @@ describe("WiringDialog", () => {
   it("click-to-connect: arming shows the hint, completing wires the pair and tags both ports WIRED", () => {
     render(<WiringDialog {...baseProps()} />);
     clickPort("eth1");
-    expect(screen.getByText("eth1 selected. Click a target port to connect")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a target port to connect"))).toBeInTheDocument();
 
     clickPort("0/0/1");
     expect(screen.getByRole("button", { name: "Add 1 connection" })).toBeEnabled();
@@ -172,7 +174,7 @@ describe("WiringDialog", () => {
     render(<WiringDialog {...baseProps()} />);
     connectViaClick("eth1", "0/0/1");
     clickPort("eth1");
-    expect(screen.getByText("eth1 already has a line in this session")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 already has a line in this session"))).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add 1 connection" })).toBeEnabled();
   });
 
@@ -181,7 +183,7 @@ describe("WiringDialog", () => {
     const sourceRow = screen.getByTestId("port-row-sp1");
     sourceRow.focus();
     fireEvent.keyDown(sourceRow, { key: "Enter" });
-    expect(screen.getByText("eth1 selected. Click a target port to connect")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a target port to connect"))).toBeInTheDocument();
 
     const targetRow = screen.getByTestId("port-row-tp1");
     targetRow.focus();
@@ -354,14 +356,14 @@ describe("WiringDialog", () => {
     render(<WiringDialog {...baseProps()} />);
     // Arm eth1 (free) via a click, but do not complete it yet.
     clickPort("eth1");
-    expect(screen.getByText("eth1 selected. Click a target port to connect")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a target port to connect"))).toBeInTheDocument();
 
     // 1:1 in order wires everything free, including eth1; the stale arm
     // must not linger as if nothing happened.
     fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
     expect(screen.getByRole("button", { name: "Add 3 connections" })).toBeEnabled();
     expect(
-      screen.queryByText("eth1 selected. Click a target port to connect"),
+      screen.queryByText(wholeText("P", "eth1 selected. Click a target port to connect")),
     ).not.toBeInTheDocument();
     expect(
       screen.getByText("Drag from a source port to a target port, or click one then the other"),
@@ -375,13 +377,13 @@ describe("WiringDialog", () => {
     // while the dialog stays open).
     const { rerender } = render(<WiringDialog {...baseProps()} />);
     clickPort("eth1");
-    expect(screen.getByText("eth1 selected. Click a target port to connect")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a target port to connect"))).toBeInTheDocument();
 
     rerender(<WiringDialog {...baseProps({ existingWiredSourcePortIds: new Set(["sp1"]) })} />);
 
     clickPort("0/0/1");
     expect(
-      screen.getByText("eth1 is no longer available; pick a source port again"),
+      screen.getByText(wholeText("P", "eth1 is no longer available; pick a source port again")),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add connections" })).toBeDisabled();
   });
@@ -400,7 +402,7 @@ describe("WiringDialog", () => {
     expect(sourceRow).toHaveAttribute("title", "already connected on the canvas");
 
     clickPort("eth1");
-    expect(screen.getByText("eth1 is already connected on the canvas")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 is already connected on the canvas"))).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add connections" })).toBeDisabled();
   });
 
@@ -494,6 +496,64 @@ describe("WiringDialog", () => {
         }),
       ]),
     );
+  });
+
+  describe("a port or device name holding a stray U+2069, an open isolate, and a separator (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const tricky = (name: string) => `${name}\u2069\u202E-1\u2029\u2067x`;
+    const shown = (name: string) => `${name}\u202E-1 \u2067x\u2069`;
+    const props = (overrides: Partial<React.ComponentProps<typeof WiringDialog>> = {}) =>
+      baseProps({ sourceDeviceName: tricky("dut"), targetDeviceName: tricky("sw"), ...overrides });
+    const clickSp1 = () => {
+      const row = screen.getByTestId("port-row-sp1");
+      fireEvent.mouseDown(row, { clientX: 0, clientY: 0 });
+      fireEvent.mouseUp(row, { clientX: 0, clientY: 0 });
+      fireEvent.click(row);
+    };
+    /** `element` holds each name in its own <bdi>, and reads `text` in all. */
+    const contained = (element: Element, names: string[], text: string) => {
+      const bdis = element.querySelectorAll("bdi");
+      expect(Array.from(bdis, (b) => b.textContent)).toEqual(names);
+      bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+      expect(element.textContent).toBe(text);
+    };
+
+    beforeEach(() => {
+      const sourcePorts = SOURCE_PORTS.map((p, i) => (i === 0 ? { ...p, name: tricky("eth") } : p));
+      mockUsePorts.mockImplementation((deviceId: string) =>
+        deviceId === SOURCE_DEVICE ? { data: sourcePorts, isLoading: false } : { data: TARGET_PORTS, isLoading: false },
+      );
+    });
+
+    it("is contained in the title, the armed hint, and the line-in-session message", () => {
+      render(<WiringDialog {...props()} />);
+      contained(screen.getByRole("heading", { level: 2 }), [shown("dut"), shown("sw")], `Wire ${shown("dut")} to ${shown("sw")}`);
+
+      clickSp1();
+      const armed = `${shown("eth")} selected. Click a target port to connect`;
+      contained(screen.getByText(wholeText("P", armed)), [shown("eth")], armed);
+
+      clickPort("0/0/1");
+      clickSp1();
+      const again = `${shown("eth")} already has a line in this session`;
+      contained(screen.getByText(wholeText("P", again)), [shown("eth")], again);
+    });
+
+    it("is contained in the already-connected message", () => {
+      render(<WiringDialog {...props({ existingWiredSourcePortIds: new Set(["sp1"]) })} />);
+      clickSp1();
+      const wired = `${shown("eth")} is already connected on the canvas`;
+      contained(screen.getByText(wholeText("P", wired)), [shown("eth")], wired);
+    });
+
+    it("is contained in the no-longer-available message", () => {
+      const { rerender } = render(<WiringDialog {...props()} />);
+      clickSp1();
+      rerender(<WiringDialog {...props({ existingWiredSourcePortIds: new Set(["sp1"]) })} />);
+      clickPort("0/0/1");
+      const gone = `${shown("eth")} is no longer available; pick a source port again`;
+      contained(screen.getByText(wholeText("P", gone)), [shown("eth")], gone);
+    });
   });
 
   it("cancel invokes onCancel without confirming", () => {

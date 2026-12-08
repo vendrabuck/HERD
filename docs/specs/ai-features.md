@@ -1765,9 +1765,11 @@ plain sentences.
   Pinned by: `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`)
 - **AI-UI-2.** The generate dialog disables Generate for an empty prompt, names each
   unwireable connection on a `topology_unconnectable` 422, shows the server detail on a
-  503 (or a provider-neutral sentence), and prefixes 502s with `AI proposal rejected:`. \
-  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `keeps the plain-string fallback for a 422 that is not structured`, `toasts the 502 upstream detail`)
+  503 (or a provider-neutral sentence), and prefixes 502s with `AI proposal rejected:`.
+  Each unwireable connection reads `<role> to <role>`, each role through `isolated`
+  (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`formatUnconnectableDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `keeps the plain-string fallback for a 422 that is not structured`, `toasts the 502 upstream detail`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-3.** `topologyUnconnectableDetail` narrows only a 422 whose detail has
   `error: topology_unconnectable`, a string `message`, and a `pairs` array whose every
   entry is an object with string `source_role`, `target_role`, `source_template`, and
@@ -1795,9 +1797,10 @@ plain sentences.
   every entry is an object with string `edge_id`, `source_role`, `target_role`, and
   `reason` (issue #1406); the dialog then lists each
   edge as `<role> to <role>: <reason in plain words>`, and otherwise shows
-  `Commit failed: <detail>`. \
-  Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`) \
-  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`)
+  `Commit failed: <detail>`. Each role in a listed edge goes through `isolated`, and the
+  toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
   reports `enabled`. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
@@ -1873,9 +1876,13 @@ plain sentences.
 
 - **AI-UI-16.** Before sending, the generate dialog drops a file whose extension the server
   does not accept or that is over 5 MB, stops at 5 files, and skips a file already picked
-  (same name and size); a 400 is shown as `Upload rejected: <detail>`. \
-  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`handleFilesPicked`, `ACCEPTED_EXTENSIONS`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`checks picked files client-side before sending (#1040)`, `prefixes a 400 with Upload rejected (#1040)`)
+  (same name and size); a 400 is shown as `Upload rejected: <detail>`. A dropped file's
+  name in its toast (`Unsupported file type: <name>`, `<name> exceeds 5 MB limit`) goes
+  through `isolated` (`containedText` of it between U+2068 and U+2069; CONVENTIONS,
+  Toasts), and the toast takes `BREAK_ANYWHERE_CLASS`; a picked file's name in the list
+  sits in a `<bdi>` holding `containedText` of it, broken anywhere (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`handleFilesPicked`, `ACCEPTED_EXTENSIONS`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`checks picked files client-side before sending (#1040)`, `prefixes a 400 with Upload rejected (#1040)`); `frontend/src/test/components/AIDialog.test.tsx` (`a refused file whose name holds %s is named inside its isolate, the sentence around it exact (issue #1854)`, `a picked file whose name holds a stray U+2069, an open isolate, and a separator is listed with the name contained in its <bdi> (issue #1854)`)
 - **AI-UI-17.** The commit dialog's default window is one to five hours from now, and it
   offers "Apply device configs" only when a resolved device has a non-empty config, with a
   label saying it needs admin or a manage grant on each device (execution's rule). \
@@ -1888,9 +1895,11 @@ plain sentences.
   message and one `TYPE: template, template` line per type; `topologyMixedTypesDetail`
   narrows only a 422 whose detail has `error: topology_mixed_types`, a string `message`,
   and a `groups` array whose every entry is an object with a string `topology_type` and
-  string lists `roles` and `templates` (issue #1406). \
-  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`topologyMixedTypesDetail`, `formatMixedTypesDetail`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`)
+  string lists `roles` and `templates` (issue #1406). Each template name goes through
+  `isolated` (`formatMixedTypesDetail`), so none breaks its line or reorders the list, and
+  the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`topologyMixedTypesDetail`, `formatMixedTypesDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/lib/errors.test.ts` (`renders the message then one line per type`, `holds a template name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-20.** A turn the assistant refuses before the stream opens shows one sentence in
   an error bubble and the same sentence in a toast, and starts no conversation: 503 `AI
   feature is not configured`, 404 `Reservation not found` (or, when the detail mentions

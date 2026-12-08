@@ -62,6 +62,7 @@ import {
   TARGET_PORTS,
   EMPTY_PORTS,
   EMPTY_CONNECTIONS,
+  wholeText,
 } from "../fixtures/wiringFixtures";
 
 vi.mock("@/api/ports", () => ({
@@ -192,7 +193,7 @@ describe("TopologyEditorPage wiring entry point", () => {
 
     drawConnection();
 
-    expect(await screen.findByText("Wire switch-a to switch-b")).toBeInTheDocument();
+    expect(await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"))).toBeInTheDocument();
     expect(screen.queryByText("New connection")).not.toBeInTheDocument();
   });
 
@@ -207,10 +208,10 @@ describe("TopologyEditorPage wiring entry point", () => {
     drawConnection();
 
     expect(await screen.findByText("New connection")).toBeInTheDocument();
-    expect(screen.queryByText("Wire switch-a to switch-b")).not.toBeInTheDocument();
+    expect(screen.queryByText(wholeText("H2", "Wire switch-a to switch-b"))).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Open wiring dialog" }));
-    expect(await screen.findByText("Wire switch-a to switch-b")).toBeInTheDocument();
+    expect(await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"))).toBeInTheDocument();
     expect(screen.queryByText("New connection")).not.toBeInTheDocument();
   });
 
@@ -222,7 +223,7 @@ describe("TopologyEditorPage wiring entry point", () => {
     ]);
 
     drawConnection();
-    await screen.findByText("Wire switch-a to switch-b");
+    await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"));
 
     clickPort("eth1");
     clickPort("0/0/1");
@@ -236,7 +237,7 @@ describe("TopologyEditorPage wiring entry point", () => {
     });
     const ids = useTopologyStore.getState().edges.map((e) => e.id);
     expect(new Set(ids).size).toBe(2);
-    expect(screen.queryByText("Wire switch-a to switch-b")).not.toBeInTheDocument();
+    expect(screen.queryByText(wholeText("H2", "Wire switch-a to switch-b"))).not.toBeInTheDocument();
   });
 
   it("cancel adds no edges", async () => {
@@ -247,14 +248,14 @@ describe("TopologyEditorPage wiring entry point", () => {
     ]);
 
     drawConnection();
-    await screen.findByText("Wire switch-a to switch-b");
+    await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"));
     clickPort("eth1");
     clickPort("0/0/1");
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(useTopologyStore.getState().edges).toHaveLength(0);
-    expect(screen.queryByText("Wire switch-a to switch-b")).not.toBeInTheDocument();
+    expect(screen.queryByText(wholeText("H2", "Wire switch-a to switch-b"))).not.toBeInTheDocument();
   });
 
   it("a second quick-connect line for an already-wired pair is not silently dropped (review item 5)", async () => {
@@ -311,7 +312,7 @@ describe("TopologyEditorPage wiring entry point", () => {
     });
 
     drawConnection();
-    await screen.findByText("Wire switch-a to switch-b");
+    await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"));
 
     const sourceRow = screen.getByTestId("port-row-sp1");
     expect(sourceRow).toHaveAttribute("title", "already connected on the canvas");
@@ -351,7 +352,7 @@ describe("TopologyEditorPage wiring entry point", () => {
     });
 
     drawConnection();
-    await screen.findByText("Wire switch-a to switch-b");
+    await screen.findByText(wholeText("H2", "Wire switch-a to switch-b"));
 
     const sourceRow = screen.getByTestId("port-row-sp1");
     expect(sourceRow).toHaveAttribute("title", "already connected on the canvas");

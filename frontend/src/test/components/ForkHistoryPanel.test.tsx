@@ -58,6 +58,12 @@ beforeEach(() => {
   toastError.mockClear();
 });
 
+/** The text of each line under the diff list headed `heading`. */
+function diffLines(heading: string): string[] {
+  const list = screen.getByText(heading).nextElementSibling as HTMLElement;
+  return Array.from(list.querySelectorAll("li"), (li) => li.textContent ?? "");
+}
+
 describe("ForkHistoryPanel", () => {
   it("shows the restored marker on a version carrying restored_from_id", () => {
     render(
@@ -219,7 +225,7 @@ describe("ForkHistoryPanel", () => {
     expect(screen.getByText("Added devices (1)")).toBeInTheDocument();
     expect(screen.getByText("leaf-2")).toBeInTheDocument();
     expect(screen.getByText("Added connections (1)")).toBeInTheDocument();
-    expect(screen.getByText("L1: et1 - et2")).toBeInTheDocument();
+    expect(diffLines("Added connections (1)")).toEqual(["L1: et1 - et2"]);
     expect(screen.queryByText(/Removed devices/)).not.toBeInTheDocument();
   });
 
@@ -262,9 +268,44 @@ describe("ForkHistoryPanel", () => {
       />,
     );
     expect(screen.getByText("Routing changed (1)")).toBeInTheDocument();
-    expect(
-      screen.getByText("Routing changed on core-sw-1: +2 routes, -1 routes"),
-    ).toBeInTheDocument();
+    expect(diffLines("Routing changed (1)")).toEqual(["Routing changed on core-sw-1: +2 routes, -1 routes"]);
+  });
+
+  it("holds a port or device name with a stray U+2069, an open isolate, and a separator in its <bdi>, each line around it exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const diffResult: ForkCanvasDiff = {
+      addedNodes: [],
+      removedNodes: [],
+      addedEdges: [
+        { id: "e1", source: "n1", target: "n2", data: { layer: "L1", source_port_name: "et\u2069\u202E1", target_port_name: "et\u2029\u2067x" } },
+      ] as unknown as ForkCanvasDiff["addedEdges"],
+      removedEdges: [
+        { id: "e2", source: "n1", target: "n2", data: { layer: "L2", source_port_name: "p\u2069\u202E1" } },
+        { id: "e3", source: "n1", target: "n2", data: { layer: "L2" } },
+      ] as unknown as ForkCanvasDiff["removedEdges"],
+      routingChangedNodes: [
+        {
+          node: { id: "n1", type: "deviceNode", position: { x: 0, y: 0 }, data: { label: "sw\u2069\u202E-1\u2029\u2067x" } },
+          added: 1,
+          removed: 0,
+        },
+      ] as unknown as ForkCanvasDiff["routingChangedNodes"],
+    };
+    render(
+      <ForkHistoryPanel
+        versions={[V1]}
+        isActiveReservation={false}
+        draftRestoredFromId={null}
+        preview={makePreview({ mode: "diff", diffBase: V1, diffCompareLabel: "current draft", diffResult })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(diffLines("Added connections (1)")).toEqual(["L1: et\u202E1 - et \u2067x\u2069"]);
+    expect(diffLines("Removed connections (2)")).toEqual(["L2: p\u202E1", "L2: unnamed ports"]);
+    expect(diffLines("Routing changed (1)")).toEqual(["Routing changed on sw\u202E-1 \u2067x\u2069: +1 routes, -0 routes"]);
+    const bdis = Array.from(document.querySelectorAll("li bdi"));
+    expect(bdis.map((b) => b.textContent)).toEqual(["et\u202E1", "et \u2067x\u2069", "p\u202E1", "sw\u202E-1 \u2067x\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
   });
 
   it("Restore opens a confirm dialog and only calls restoreVersion after confirming", () => {

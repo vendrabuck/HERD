@@ -19,6 +19,7 @@ import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import {
   BACK_TO_TOPOLOGIES_LABEL,
   NO_TOPOLOGY_TEMPLATES_LEAD,
@@ -230,7 +231,8 @@ function InstantiateTemplateDialog({
     if (!name.trim()) return;
     for (const role of uniqueRoles) {
       if (!ownValue(assignments, role)) {
-        toast.error(`Pick a device for role ${role}`);
+        // A role's name is operator text inside the toast's sentence (issue #1854).
+        toast.error(`Pick a device for role ${isolated(role)}`, { className: BREAK_ANYWHERE_CLASS });
         return;
       }
     }
@@ -247,7 +249,19 @@ function InstantiateTemplateDialog({
   };
 
   return (
-    <Modal open onClose={onClose} title={template ? `Instantiate "${template.name}"` : "Instantiate"}>
+    <Modal
+      open
+      onClose={onClose}
+      title={
+        template ? (
+          <>
+            Instantiate &quot;<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(template.name)}</bdi>&quot;
+          </>
+        ) : (
+          "Instantiate"
+        )
+      }
+    >
       {templateState === "loading" && <p className="text-xs text-gray-400">Loading template...</p>}
       {templateState === "error" && (
         <LoadError
