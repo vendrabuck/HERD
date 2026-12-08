@@ -31,6 +31,7 @@ from app.services.bulk_service import (
     TEMPLATE_CSV_COLUMNS,
     TEMPLATE_CSV_TEXT_COLUMNS,
     device_to_record,
+    exportable_device_records,
     import_devices,
     import_templates,
     records_to_csv,
@@ -80,25 +81,47 @@ _CSV_MEDIA = "text/csv"
 _JSON_MEDIA = "application/json"
 
 
-async def _export_response(db, records, columns, resource, fmt, text_columns=None):
-    """The export file. The records are plain dicts built on the event loop; their
-    rendering into one body runs on a bulk worker thread (issue #1417). The session
-    is closed first, so the request holds no pooled database connection while it
-    waits for a bulk slot or renders; nothing after this reads the database."""
+# The device export's count of devices left out (INV-BULK-29). Cabling's topology
+# export answers the same header (TOPO-BULK-24); tests/unit/test_export_skipped_header.py
+# keeps the two names equal.
+EXPORT_SKIPPED_HEADER = "X-Export-Skipped"
+
+
+def _choose_and_render(choose, render, records, *args):
+    """The body and the number of records left out: `render(records, *args)` and 0,
+    or, when a `choose` is given, `render` of the records `choose(records)` keeps and
+    the number it left out. The one call a bulk worker thread makes for an export."""
+    if choose is None:
+        return render(records, *args), 0
+    kept, left_out = choose(records)
+    return render(kept, *args), left_out
+
+
+async def _export_response(db, records, columns, resource, fmt, text_columns=None, choose=None):
+    """The export file. The records are plain values built on the event loop; their
+    rendering into one body, and `choose`'s choice of the records to render when one
+    is given (the device export's, INV-BULK-29), run on a bulk worker thread (issue
+    #1417). The session is closed first, so the request holds no pooled database
+    connection while it waits for a bulk slot or renders; nothing after this reads
+    the database. An export given a `choose` answers `EXPORT_SKIPPED_HEADER`, the
+    number of records it left out, `0` when none was."""
     await db.close()
     if fmt == "json":
-        body = await run_bulk_work(records_to_json, records, resource)
+        body, skipped = await run_bulk_work(
+            _choose_and_render, choose, records_to_json, records, resource
+        )
         media = _JSON_MEDIA
         ext = "json"
     else:
-        body = await run_bulk_work(records_to_csv, records, columns, text_columns)
+        body, skipped = await run_bulk_work(
+            _choose_and_render, choose, records_to_csv, records, columns, text_columns
+        )
         media = _CSV_MEDIA
         ext = "csv"
-    return Response(
-        content=body,
-        media_type=media,
-        headers={"Content-Disposition": f'attachment; filename="{resource}.{ext}"'},
-    )
+    headers = {"Content-Disposition": f'attachment; filename="{resource}.{ext}"'}
+    if choose is not None:
+        headers[EXPORT_SKIPPED_HEADER] = str(skipped)
+    return Response(content=body, media_type=media, headers=headers)
 
 
 @router.get("/devices/export")
@@ -112,13 +135,22 @@ async def export_devices(
     Dynamic-instance devices (those carrying a `request_id`, created by
     execution for one booking) are left out: they have no life outside the
     reservation that made them, and their dynamic template cannot hold a
-    device on import (issue #1068).
+    device on import (issue #1068). A device whose stored `field_data` nests
+    deeper than the request bound is left out too, with one warning naming it
+    (`exportable_device_records`, INV-BULK-29, issue #1857), and the response's
+    `X-Export-Skipped` header counts those, `0` when none is left out.
     """
     stmt = select(Device).where(Device.request_id.is_(None)).order_by(Device.name)
     devices = (await db.execute(stmt)).unique().scalars().all()
-    records = [device_to_record(d) for d in devices]
+    rows = [(d.id, device_to_record(d)) for d in devices]
     return await _export_response(
-        db, records, DEVICE_CSV_COLUMNS, "devices", format, DEVICE_CSV_TEXT_COLUMNS
+        db,
+        rows,
+        DEVICE_CSV_COLUMNS,
+        "devices",
+        format,
+        DEVICE_CSV_TEXT_COLUMNS,
+        choose=exportable_device_records,
     )
 
 
