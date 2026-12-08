@@ -1370,12 +1370,26 @@ def test_the_acl_admin_s_role_write_answered_500_fails_the_seed():
 def test_a_topology_without_a_canvas_gets_one_and_one_with_a_canvas_is_kept():
     stack = FakeStack()
     bare, drawn = stack._id(), stack._id()
-    stack.topologies[bare] = {"id": bare, "name": "Bare"}
-    stack.topologies[drawn] = {"id": drawn, "name": "Drawn", "canvas_data": {"nodes": [{}]}}
+    stack.topologies[bare] = {
+        "id": bare,
+        "name": "Bare",
+        "canvas_data": {"nodes": [], "edges": []},
+        "revision": 4,
+    }
+    stack.topologies[drawn] = {
+        "id": drawn,
+        "name": "Drawn",
+        "canvas_data": {"nodes": [{}]},
+        "revision": 2,
+    }
     existing = topologies.list_existing_topology_names(stack.client())
     canvas = {"nodes": [{"id": "n0"}], "edges": []}
     for name in ("Bare", "Drawn"):
         assert topologies.get_or_create_topology(stack.client(), name, canvas, existing) is None
     assert stack.topologies[bare]["canvas_data"] == canvas
+    # A stored canvas with no nodes is still a stored canvas: the save named the
+    # revision the read answered (TOPO-EDIT-7), so the fake cabling took it.
+    assert stack.topologies[bare]["revision"] == 5
     assert stack.topologies[drawn]["canvas_data"] == {"nodes": [{}]}
+    assert stack.topologies[drawn]["revision"] == 2
     assert len(stack.topologies) == 2

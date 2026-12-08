@@ -28,6 +28,15 @@ out the real bound twice (about 30 s): Playwright's `page.clock` is used nowhere
 in this suite, and faking every timer of the page would also move the timers of
 React, React Flow, and TanStack Query that the rest of the flow depends on.
 
+A Restore whose answer is lost (#1813, TOPO-UI-11): the restore POST is intercepted
+with `page.route`; the handler either lets cabling take it (`route.fetch()`) and then
+drops the answer (`route.abort()`), or drops the request before cabling sees it. The
+editor reads the topology and the version again: when the restore was stored, the
+restored canvas goes on screen with `Restored v1` and the next Save, anchored on its
+own PUT, names the revision the API reads back (TOPO-UI-37); when it was not, the
+toast says it did not take effect, the canvas stays, and the API shows no new
+version.
+
 The tests create what they need through the API (`tests/e2e/editor_lab.py`: two
 fresh palette devices, no cables) and tear it down with the teardown contract's
 checked helpers: the topology through `Cleanup`, then the lab.
@@ -72,6 +81,16 @@ def _versions(api: StackApi, topology_id: str) -> list[dict]:
     return body["items"]
 
 
+def _save_through_api(api: StackApi, topology_id: str, canvas: dict) -> dict:
+    """Read the topology, then save `canvas` naming the revision read (TOPO-EDIT-7)."""
+    revision = api.call("GET", f"/cabling/topologies/{topology_id}").json()["revision"]
+    return api.call(
+        "PUT",
+        f"/cabling/topologies/{topology_id}",
+        json={"canvas_data": canvas, "expected_revision": revision},
+    ).json()
+
+
 def _save(page, topology_id: str) -> None:
     """Press Save and wait for its own PUT to answer 200."""
     with page.expect_response(
@@ -103,7 +122,7 @@ def test_restore_shows_the_canvas_a_reload_shows_without_a_reload(pw_page, devic
         topology_id = cleanup.topology(
             f"e2e-pw-restore-{int(time.time() * 1000)}", canvas=version_1
         )
-        api.call("PUT", f"/cabling/topologies/{topology_id}", json={"canvas_data": version_2})
+        _save_through_api(api, topology_id, version_2)
         versions = _versions(api, topology_id)
         assert [v["version_number"] for v in versions] == [2, 1], versions
         v1_id = versions[1]["id"]
@@ -253,7 +272,7 @@ def test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_
     held: list = []
     try:
         topology_id = cleanup.topology(f"e2e-pw-hung-batch-{run}", canvas=version_1)
-        api.call("PUT", f"/cabling/topologies/{topology_id}", json={"canvas_data": version_2})
+        _save_through_api(api, topology_id, version_2)
         versions = _versions(api, topology_id)
         assert [v["version_number"] for v in versions] == [2, 1], versions
 
@@ -319,4 +338,124 @@ def test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_
             except PlaywrightError:
                 # The page already aborted the request, or is gone.
                 pass
+        cleanup.close()
+
+
+RESTORE_ROUTE = re.compile(r".*/api/cabling/topologies/[^/]+/versions/[^/]+/restore$")
+
+
+def _two_versions(api: StackApi, cleanup: Cleanup, a, b, run: int) -> tuple[str, str]:
+    """A topology whose v1 holds A and B and whose v2 holds A alone; (id, v1 id)."""
+    version_1 = {"nodes": [device_node("n-a", a, 0, 0), device_node("n-b", b, 400, 0)], "edges": []}
+    version_2 = {"nodes": [device_node("n-a", a, 0, 200)], "edges": []}
+    topology_id = cleanup.topology(f"e2e-pw-lost-restore-{run}", canvas=version_1)
+    _save_through_api(api, topology_id, version_2)
+    versions = _versions(api, topology_id)
+    assert [v["version_number"] for v in versions] == [2, 1], versions
+    return topology_id, versions[1]["id"]
+
+
+def _confirm_restore_of_v1(page) -> None:
+    page.get_by_role("button", name="History", exact=True).click()
+    panel = page.get_by_role("complementary", name="Version history panel")
+    row = panel.locator("div.px-4.py-3").filter(
+        has=page.get_by_role("checkbox", name="Select version 1", exact=True)
+    )
+    row.get_by_role("button", name="Restore", exact=True).click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog).to_have_accessible_name("Restore version v1", timeout=WAIT_MS)
+    with page.expect_request(RESTORE_ROUTE, timeout=WAIT_MS):
+        dialog.get_by_role("button", name="Restore", exact=True).click()
+
+
+def test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it(
+    pw_page, device_pair
+):
+    api = device_pair.api
+    a, b = device_pair.a, device_pair.b
+    cleanup = Cleanup(api)
+    fetched: list[int] = []
+
+    def store_then_drop(route):
+        # cabling takes the restore; the page never gets the answer.
+        fetched.append(route.fetch().status)
+        route.abort()
+
+    try:
+        topology_id, v1_id = _two_versions(api, cleanup, a, b, int(time.time() * 1000))
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        device_b = pw_page.get_by_role("group", name=f"Device {b.name}", exact=True)
+        expect(device_b).to_have_count(0)
+
+        pw_page.route(RESTORE_ROUTE, store_then_drop)
+        _confirm_restore_of_v1(pw_page)
+
+        expect(pw_page.get_by_text("Restored v1", exact=True)).to_be_visible(timeout=WAIT_MS)
+        expect(device_b).to_be_visible(timeout=WAIT_MS)
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
+        assert fetched == [200], fetched
+
+        after = _versions(api, topology_id)
+        assert [v["version_number"] for v in after] == [3, 2, 1], after
+        assert after[0]["restored_from_id"] == v1_id, after[0]
+        stored = api.call("GET", f"/cabling/topologies/{topology_id}").json()
+
+        # The next Save names the revision the restore stored, so cabling takes it.
+        with pw_page.expect_response(
+            lambda r: (
+                r.request.method == "PUT"
+                and r.url.endswith(f"/api/cabling/topologies/{topology_id}")
+            ),
+            timeout=WAIT_MS,
+        ) as saved:
+            pw_page.get_by_role("button", name="Save", exact=True).click()
+        assert saved.value.status == 200, saved.value.text()
+        assert saved.value.request.post_data_json["expected_revision"] == stored["revision"]
+    finally:
+        try:
+            pw_page.unroute(RESTORE_ROUTE)
+        except PlaywrightError:
+            pass
+        cleanup.close()
+
+
+def test_a_restore_lost_before_cabling_says_it_did_not_take_effect_and_keeps_the_canvas(
+    pw_page, device_pair
+):
+    api = device_pair.api
+    a, b = device_pair.a, device_pair.b
+    cleanup = Cleanup(api)
+    try:
+        topology_id, _ = _two_versions(api, cleanup, a, b, int(time.time() * 1000))
+        before = api.call("GET", f"/cabling/topologies/{topology_id}").json()
+        pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+        wait_canvas_ready(pw_page)
+        device_b = pw_page.get_by_role("group", name=f"Device {b.name}", exact=True)
+
+        # The request never reaches cabling.
+        pw_page.route(RESTORE_ROUTE, lambda route: route.abort())
+        _confirm_restore_of_v1(pw_page)
+
+        expect(
+            pw_page.get_by_text(
+                "Restore of v1 did not take effect: the stored canvas is not v1's. "
+                "The canvas on screen was not changed.",
+                exact=True,
+            )
+        ).to_be_visible(timeout=WAIT_MS)
+        expect(device_b).to_have_count(0)
+        expect(pw_page.get_by_role("group", name=f"Device {a.name}", exact=True)).to_be_visible()
+
+        assert [v["version_number"] for v in _versions(api, topology_id)] == [2, 1]
+        after = api.call("GET", f"/cabling/topologies/{topology_id}").json()
+        assert (after["revision"], after["canvas_data"]) == (
+            before["revision"],
+            before["canvas_data"],
+        )
+    finally:
+        try:
+            pw_page.unroute(RESTORE_ROUTE)
+        except PlaywrightError:
+            pass
         cleanup.close()

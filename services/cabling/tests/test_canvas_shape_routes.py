@@ -642,7 +642,9 @@ async def test_a_stored_canvas_past_the_inline_budget_is_judged_on_a_worker_thre
 @pytest.mark.parametrize("kind", ["node_not_an_object", "deep", "lone_surrogate"])
 async def test_a_diff_or_restore_of_a_bad_version_answers_409(client, kind, bad_side):
     topology_id = await _seed_topology("lab", USER_A, BAD_STORED[kind])
-    resp = await client.put(f"/topologies/{topology_id}", json={"canvas_data": _good_canvas()})
+    resp = await client.put(
+        f"/topologies/{topology_id}", json={"canvas_data": _good_canvas(), "expected_revision": 0}
+    )
     assert resp.status_code == 200, resp.text
     bad_version, good_version = await _version_ids(topology_id)
     sides = {"a": bad_version, "b": good_version}
@@ -673,7 +675,8 @@ async def test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it(client,
     assert resp.status_code == 403
     _as(USER_A)
     resp = await client.put(
-        f"/topologies/{topology_id}", json={"name": "fixed", "canvas_data": _good_canvas()}
+        f"/topologies/{topology_id}",
+        json={"name": "fixed", "canvas_data": _good_canvas(), "expected_revision": 0},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["canvas_data"] == _good_canvas()
@@ -1078,7 +1081,9 @@ async def test_a_stored_long_edge_id_is_read_and_refused_only_where_it_is_writte
         assert (await db.execute(select(ReservationFork))).scalars().all() == []
         assert (await db.execute(select(ForkConnection))).scalars().all() == []
     # The owner repairs it with a canvas whose edge id fits.
-    resp = await client.put(f"/topologies/{topology_id}", json={"canvas_data": _good_canvas()})
+    resp = await client.put(
+        f"/topologies/{topology_id}", json={"canvas_data": _good_canvas(), "expected_revision": 0}
+    )
     assert resp.status_code == 200, resp.text
 
 

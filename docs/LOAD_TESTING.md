@@ -157,7 +157,7 @@ Shows the request body limit (OPS-VALID-9, issue #1466) under load.
 Shows a large-JSON route (OPS-VALID-10, issue #1484) taking a body over the default limit beside `OversizedBodySender`.
 
 - `on_start`: signs in as the seeded admin and creates one topology; `on_stop` deletes it.
-- Task: saves one canvas of `MAX_REQUEST_BODY_BYTES` plus a quarter of the 4 MiB large-JSON allowance (1310720 bytes at the defaults: network element nodes with descriptive text) to `PUT /api/cabling/topologies/{id}`, named `/api/cabling/topologies/[id] [large canvas save]`. Every answer must be 200; a 413 means the route lost its mark, and it or any other answer is a recorded failure and the run exits 1. The canvas is the same on every save, so only the first writes a version row.
+- Task: saves one canvas of `MAX_REQUEST_BODY_BYTES` plus a quarter of the 4 MiB large-JSON allowance (1310720 bytes at the defaults: network element nodes with descriptive text) to `PUT /api/cabling/topologies/{id}`, named `/api/cabling/topologies/[id] [large canvas save]`. Each save names the revision the last answer gave (`expected_revision`, issue #1813), written into a fixed-width field so the body keeps its size; this user is the topology's only writer. Every answer must be 200; a 413 means the route lost its mark, and it or any other answer is a recorded failure and the run exits 1. The canvas is the same on every save, so only the first writes a version row.
 - What to compare: its p95 and p99 against a run that leaves `OversizedBodySender` out, to see what the refusals cost a legitimate large save.
 - Think time: 2 to 4 seconds.
 

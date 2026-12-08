@@ -29,10 +29,40 @@ from app.services.canvas_nodes import (
 from app.services.canvas_shape import require_readable_canvas
 from app.services.reservation_guard import assert_topology_deletable, find_blocking_reservations
 from app.services.topology_validation import run_full_topology_validation
-from app.services.version_service import commit_with_new_version
+from app.services.version_service import TopologySaveRefused, commit_topology_save
 from app.services.visible_devices import resolve_caller_visibility
 
 router = APIRouter(prefix="/topologies", tags=["topologies"])
+
+# Issue #1813 (TOPO-EDIT-7): the two refusals of the save precondition. Both carry a
+# machine-readable `error`, which the edit lock's 409 (TOPO-EDIT-4) never has, and
+# no canvas content.
+TOPOLOGY_CHANGED_MESSAGE = (
+    "The topology was changed after this canvas was read; read it again, "
+    "or save again naming the current revision to replace it"
+)
+REVISION_REQUIRED_MESSAGE = (
+    "This topology already has a canvas; send expected_revision, "
+    "the revision the canvas was read at, to replace it"
+)
+
+
+def _topology_changed(current_revision: int) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error": "topology_changed",
+            "message": TOPOLOGY_CHANGED_MESSAGE,
+            "current_revision": current_revision,
+        },
+    )
+
+
+def _revision_required() -> HTTPException:
+    return HTTPException(
+        status_code=428,
+        detail={"error": "revision_required", "message": REVISION_REQUIRED_MESSAGE},
+    )
 
 
 # Topologies list controls (issue #958), the same shape as the reservations
@@ -201,6 +231,13 @@ async def update_topology(
         # canvas which fails the shape check is refused; one that sends a canvas
         # replaces it, which is how its owner repairs it.
         await require_readable_canvas(topology.canvas_data, kind="topology", row_id=topology.id)
+    # The save precondition (issue #1813, TOPO-EDIT-7), checked before the edit lock
+    # asks reservations; the same condition is judged again by the write itself.
+    if body.expected_revision is not None:
+        if topology.revision != body.expected_revision:
+            raise _topology_changed(topology.revision)
+    elif body.canvas_data is not None and topology.canvas_data is not None:
+        raise _revision_required()
 
     # Reduce a device node's `data.device` to the allowlist before it ever
     # reaches a comparison or a write: canvas_changed must judge the stripped
@@ -252,27 +289,46 @@ async def update_topology(
                     },
                 )
 
+    values: dict = {"modified_by": uuid.UUID(payload["sub"])}
     if body.name is not None:
-        topology.name = body.name
+        values["name"] = body.name
     if stripped_canvas_data is not None:
-        topology.canvas_data = stripped_canvas_data
-    topology.modified_by = uuid.UUID(payload["sub"])
+        values["canvas_data"] = stripped_canvas_data
 
+    snapshot = None
     if canvas_changed:
         # version_number is allocated as max+1 under a unique constraint; serialize
         # against concurrent writers with a bounded retry loop rather than risking a
-        # raw IntegrityError 500 (see commit_with_new_version).
+        # raw IntegrityError 500 (see commit_topology_save).
         snapshot = TopologyVersion(
             topology_id=topology.id,
             canvas_data=stripped_canvas_data,
-            name=topology.name,
+            name=body.name if body.name is not None else topology.name,
             description=body.description,
             created_by=uuid.UUID(payload["sub"]),
             author_name=payload.get("username", ""),
         )
-        await commit_with_new_version(db, topology, snapshot)
-    else:
-        await db.commit()
+    try:
+        # The precondition is judged again here, in the UPDATE itself, so a writer
+        # that committed after the check above (the edit lock's call to
+        # reservations runs in between) is still refused (TOPO-EDIT-7).
+        await commit_topology_save(
+            db,
+            topology.id,
+            values,
+            expected_revision=body.expected_revision,
+            snapshot=snapshot,
+        )
+    except TopologySaveRefused:
+        await db.rollback()
+        current = (
+            await db.execute(select(Topology.revision).where(Topology.id == topology_id))
+        ).scalar_one_or_none()
+        if current is None:
+            raise HTTPException(status_code=404, detail="Topology not found") from None
+        if body.expected_revision is not None:
+            raise _topology_changed(current) from None
+        raise _revision_required() from None
     await db.refresh(topology)
     return topology
 

@@ -59,14 +59,17 @@ def test_chain_is_linear_and_walks_to_base():
     )
 
 
-def test_head_is_0014_converge_on_model_schema():
-    """The current head is 0014 (issue #1348's convergence of an upgraded schema on
-    the one the models build), which follows 0013 (the device-node-allowlist scrub)
-    and 0012 (issue #758's route_key String(400) to Text widen)."""
+def test_head_is_0015_topology_revision():
+    """The current head is 0015 (issue #1813's topologies.revision, the save
+    precondition), which follows 0014 (issue #1348's convergence of an upgraded
+    schema on the one the models build), 0013 (the device-node-allowlist scrub), and
+    0012 (issue #758's route_key String(400) to Text widen)."""
     script = _script_directory()
-    assert script.get_heads() == ["0014"]
-    head = script.get_revision("0014")
-    assert head.down_revision == "0013"
+    assert script.get_heads() == ["0015"]
+    head = script.get_revision("0015")
+    assert head.down_revision == "0014"
+    converge = script.get_revision("0014")
+    assert converge.down_revision == "0013"
     scrub = script.get_revision("0013")
     assert scrub.down_revision == "0012"
     prior = script.get_revision("0012")

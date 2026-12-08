@@ -419,6 +419,31 @@ export function topologyInUseDetail(err: unknown): TopologyInUseDetail | null {
   );
 }
 
+/**
+ * cabling's refusal of a topology save whose precondition no longer holds
+ * (issue #1813, TOPO-EDIT-7): the topology was written after the canvas was
+ * read. `current_revision` is the stored revision a save over it must name.
+ * The edit lock's 409 (TOPO-EDIT-4) carries no `error`, so it never matches.
+ */
+export interface TopologyChangedDetail {
+  error: "topology_changed";
+  message: string;
+  current_revision: number;
+}
+
+/** Narrows a topology save error to the precondition's 409; null for any other shape. */
+export function topologyChangedDetail(err: unknown): TopologyChangedDetail | null {
+  return structuredDetail<TopologyChangedDetail>(
+    err,
+    409,
+    (d) =>
+      d.error === "topology_changed" &&
+      typeof d.current_revision === "number" &&
+      Number.isInteger(d.current_revision) &&
+      d.current_revision >= 0,
+  );
+}
+
 /** "In use by 2 reservations. Cancel them or wait for them to end, then delete again." */
 export function formatTopologyInUse(detail: TopologyInUseDetail): string {
   const n = detail.reservation_ids.length;

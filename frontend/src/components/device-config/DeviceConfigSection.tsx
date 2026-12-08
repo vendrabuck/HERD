@@ -12,6 +12,10 @@ import {
 } from "@/api/deviceConfig";
 import { useScheduleApplyJob } from "@/api/deviceConfigJobs";
 import { configApplyErrorText, configRestoreErrorText, errorDetail } from "@/lib/errors";
+import { toastRemovalFailure } from "@/lib/removalOutcome";
+
+export const CONFIG_RESTORE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the version may have been restored. Check the version list before trying again.";
 import type { DeviceConfigVersion } from "@/api/deviceConfig";
 import { ApplyJobsPanel } from "./ApplyJobsPanel";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -232,7 +236,10 @@ export function DeviceConfigSection({ deviceId }: Props) {
             await restoreVersion.mutateAsync({ versionId: restoreVersionId, body: {} });
             toast.success("Restored as a new version");
           } catch (err: unknown) {
-            toast.error(configRestoreErrorText(err));
+            // The route answers its 4xx and its 503 before it writes, so any
+            // other failure may follow a stored restore (issue #1813): say so,
+            // until dismissed; the hook reads the list again.
+            toastRemovalFailure(err, CONFIG_RESTORE_ANSWER_LOST_TEXT, configRestoreErrorText);
           } finally {
             setRestoreVersionId(null);
           }

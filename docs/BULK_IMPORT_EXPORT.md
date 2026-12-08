@@ -272,6 +272,11 @@ user; bulk import cannot rewire it`, and the rest of the batch still processes.
 Admins bypass this lock, and a user's own reservation never blocks their own
 import, exactly as the interactive edit path behaves.
 
+Unlike the interactive `PUT`, an import names no revision (issue #1813, TOPO-EDIT-7):
+a row replaces the stored canvas by name, from a file, not from a canvas it read. An
+update the import writes moves the topology's `revision`, so an editor open on that
+topology is refused when it next saves the canvas it read before the import.
+
 ```json
 {
   "resource": "topologies",

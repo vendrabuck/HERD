@@ -1092,9 +1092,16 @@ LARGE_JSON_BODY_BYTES = 4 * 1024 * 1024
 LARGE_CANVAS_BYTES = MAX_REQUEST_BODY_BYTES + LARGE_JSON_BODY_BYTES // 4
 
 
+# The body's `expected_revision` (TOPO-EDIT-7, issue #1813) is a right-aligned number
+# in a field this wide (JSON allows the leading blanks), so each save names the
+# revision the last answer gave without changing the body's size.
+_REVISION_WIDTH = 10
+
+
 def _large_canvas(size: int) -> bytes:
     """A canvas PUT body of exactly `size` bytes: network element nodes (stored as sent)
-    whose descriptive attrs carry realistic text, the last one padded to the size."""
+    whose descriptive attrs carry realistic text, the last one padded to the size, and
+    a blank `expected_revision` field that `_naming_revision` fills in."""
 
     def node(i: int) -> dict:
         return {
@@ -1112,7 +1119,8 @@ def _large_canvas(size: int) -> bytes:
         }
 
     def encode(nodes: list) -> str:
-        return json.dumps({"canvas_data": {"nodes": nodes, "edges": []}}, separators=(",", ":"))
+        canvas = json.dumps({"canvas_data": {"nodes": nodes, "edges": []}}, separators=(",", ":"))
+        return canvas[:-1] + ',"expected_revision":' + " " * _REVISION_WIDTH + "}"
 
     per_node = len(json.dumps(node(10_000), separators=(",", ":"))) + 1
     nodes = [node(i) for i in range(max(size // per_node - 1, 1))]
@@ -1124,6 +1132,11 @@ def _large_canvas(size: int) -> bytes:
     return body
 
 
+def _naming_revision(body: bytes, revision: int) -> bytes:
+    """`body` with its blank `expected_revision` field set to `revision`, same size."""
+    return body[: -(_REVISION_WIDTH + 1)] + f"{revision:>{_REVISION_WIDTH}}".encode() + b"}"
+
+
 class LargeCanvasSaver(HerdUser):
     """Saves a canvas larger than the default limit to a large-JSON route, beside
     OversizedBodySender (issue #1484).
@@ -1131,7 +1144,8 @@ class LargeCanvasSaver(HerdUser):
     on_start signs in once and creates one topology; each task saves the same canvas,
     MAX_REQUEST_BODY_BYTES plus a quarter of the large-JSON allowance (1310720 bytes at
     the defaults), to
-    `PUT /api/cabling/topologies/{id}`. Every save must answer 200; a 413 means the
+    `PUT /api/cabling/topologies/{id}`, naming the revision the last answer gave
+    (TOPO-EDIT-7). Every save must answer 200; a 413 means the
     route lost its mark, and anything else fails the run too. The canvas does not
     change between saves, so after the first save no version row is written: the load
     is the parse and the compare, not storage. on_stop deletes the topology.
@@ -1154,6 +1168,7 @@ class LargeCanvasSaver(HerdUser):
 
     def on_start(self):
         self._topology_id = None
+        self._revision = 0
         self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
         if not self.access_token:
             return
@@ -1162,6 +1177,7 @@ class LargeCanvasSaver(HerdUser):
         )
         if resp.status_code == 201:
             self._topology_id = resp.json()["id"]
+            self._revision = resp.json()["revision"]
 
     def on_stop(self):
         if self._topology_id:
@@ -1173,15 +1189,18 @@ class LargeCanvasSaver(HerdUser):
     def save_large_canvas(self):
         if not self._topology_id:
             return
+        # Each save names the revision the last answer gave (TOPO-EDIT-7): this user
+        # is the topology's only writer, so a 409 here is a failure like any other.
         with self.client.put(
             f"/api/cabling/topologies/{self._topology_id}",
-            data=self._body,
+            data=_naming_revision(self._body, self._revision),
             headers={**self.headers, "content-type": "application/json"},
             verify=False,
             name="/api/cabling/topologies/[id] [large canvas save]",
             catch_response=True,
         ) as resp:
             if resp.status_code == 200:
+                self._revision = resp.json()["revision"]
                 resp.success()
             else:
                 resp.failure(f"HTTP {resp.status_code}, expected 200 for a large canvas save")
