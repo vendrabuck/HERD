@@ -1,4 +1,4 @@
-"""Static pin: the browser security headers the gateway sends (issue #1332, OPS-GUARD-14).
+"""Static pin: the browser security headers the gateway sends (issue #1332, OPS-GUARD-15).
 
 The owner's decision on #1332: a Traefik headers middleware sends
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
@@ -36,13 +36,35 @@ What is checked:
   entry point alone: a router that names no entry point is on every entry point,
   the dashboard's included, where the baseline is not attached. The routers HERD
   ships (KNOWN_ROUTERS) are all found, so the check cannot pass by reading nothing.
-- The routers whose middlewares name `frontend-csp@file` are exactly the frontend
-  router, which belongs to the `frontend` service and matches PathPrefix(`/`). No
-  router names `frontend-csp` from another provider.
+- The `frontend` router belongs to the `frontend` service and its rule is exactly
+  PathPrefix(`/`). The label routers whose middlewares name `frontend-csp@file` are
+  exactly the web app's label routers, all of them: every router a label of the
+  `frontend` compose service defines, and every label router whose `service` option
+  is `frontend` or `frontend@docker`. A second router to the web app (a
+  `PathPrefix(`/login`)` beside the catch-all, say) without the policy fails, and so
+  does the policy on any other router. Every file router whose `service` is
+  `frontend@docker` names `frontend-csp` or `frontend-csp@file`. No label router names
+  `frontend-csp` from another provider.
+- Exactly one router, label or file, has the bare catch-all rule PathPrefix with the
+  path `/` (in backticks or double quotes, spaces ignored), and it is the `frontend`
+  router: no other router can take every path the web app answers.
+- No router of another compose service, and no file router, sets an explicit
+  `priority` equal to or above the `frontend` router's own priority (its explicit
+  `priority`, else the length of its rule, which is Traefik's default): such a router
+  would be tried first for every path both rules match. This is judged without
+  reading what a rule matches, so an explicit priority that high on an API router
+  fails even when its rule matches only `/api` paths; such a change is made here, with
+  this guard.
+- No TCP or UDP router exists: no `traefik.tcp.routers.*` or `traefik.udp.routers.*`
+  label on any service, and no `tcp` or `udp` routers in the file provider. Traefik
+  applies no HTTP middleware to a TCP router, so one on `websecure` would answer with
+  none of these headers.
 
 Limits: a run-time `docker run`, an `env_file`, a `-f` file other than these four, and
 the Traefik dashboard's own router (`api@internal` on the loopback-only dashboard entry
-point, which no file defines) are not seen. What Traefik actually sends is proven by
+point, which no file defines) are not seen; a Traefik service other than `frontend`
+that is defined to reach the frontend container is not recognized as the web app.
+What Traefik actually sends is proven by
 `tests/integration/test_gateway_security_headers.py` against a running stack, and that
 the web app runs under the policy by the smoke pass (`tests/e2e/smoke_checks.py`).
 """
@@ -50,6 +72,7 @@ the web app runs under the policy by the smoke pass (`tests/e2e/smoke_checks.py`
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 
 import pytest
@@ -173,13 +196,14 @@ def label_middlewares(services: dict[str, dict]) -> dict[str, dict[str, str]]:
 
 
 def label_routers(services: dict[str, dict]) -> dict[str, dict]:
-    """{router: {"service": compose service, option: value}} for every router a label defines."""
+    """{router: {"compose_service": compose service, option: value}} for every router a
+    label defines (a `service` option is the Traefik service the router sends to)."""
     out: dict[str, dict] = {}
     for service, body in services.items():
         for key, value in body["labels"].items():
             parts = key.split(".")
             if parts[:3] == ["traefik", "http", "routers"] and len(parts) >= 5:
-                router = out.setdefault(parts[3], {"service": service})
+                router = out.setdefault(parts[3], {"compose_service": service})
                 router[".".join(parts[4:])] = value
     return out
 
@@ -250,19 +274,102 @@ def router_problems(dynamic: dict, services: dict[str, dict]) -> list[str]:
             csp_routers.append(name)
         elif any(m.split("@")[0] == "frontend-csp" for m in middlewares):
             problems.append(f"router {name!r} names frontend-csp from another provider")
-    if csp_routers != [CSP_ROUTER]:
+    web_app_routers = sorted(n for n, r in routers.items() if _is_web_app(r))
+    if csp_routers != web_app_routers:
         problems.append(
-            f"the routers carrying frontend-csp@file are {csp_routers}, not {[CSP_ROUTER]}"
+            f"the routers carrying frontend-csp@file are {csp_routers}, not the web "
+            f"app's routers {web_app_routers}"
         )
     frontend = routers.get(CSP_ROUTER, {})
-    if frontend.get("service") != CSP_SERVICE or frontend.get("rule") != CSP_RULE:
+    if frontend.get("compose_service") != CSP_SERVICE or frontend.get("rule") != CSP_RULE:
         problems.append(
-            f"router {CSP_ROUTER!r} belongs to {frontend.get('service')!r} with rule "
+            f"router {CSP_ROUTER!r} belongs to {frontend.get('compose_service')!r} with rule "
             f"{frontend.get('rule')!r}, not to {CSP_SERVICE!r} with {CSP_RULE!r}"
         )
-    for name, router in (((dynamic.get("http") or {}).get("routers")) or {}).items():
-        if (router or {}).get("entryPoints") != [ENTRYPOINT]:
+    file_routers = ((dynamic.get("http") or {}).get("routers")) or {}
+    for name, router in file_routers.items():
+        router = router or {}
+        if router.get("entryPoints") != [ENTRYPOINT]:
             problems.append(f"file router {name!r} is not on {ENTRYPOINT!r} alone")
+        if router.get("service") == f"{CSP_SERVICE}@docker" and not {
+            "frontend-csp",
+            "frontend-csp@file",
+        } & set(router.get("middlewares") or []):
+            problems.append(f"file router {name!r} sends to the web app without frontend-csp")
+    problems.extend(catch_all_problems(routers, file_routers))
+    problems.extend(stream_router_problems(dynamic, services))
+    return problems
+
+
+def _is_web_app(router: dict) -> bool:
+    """A label router of the `frontend` compose service, or one that sends to it."""
+    return router["compose_service"] == CSP_SERVICE or router.get("service") in (
+        CSP_SERVICE,
+        f"{CSP_SERVICE}@docker",
+    )
+
+
+def _is_catch_all(rule) -> bool:
+    return (
+        re.fullmatch(r"PathPrefix\(([`\"])/\1\)", re.sub(r"\s+", "", str(rule or ""))) is not None
+    )
+
+
+def _priority(value) -> float:
+    """An explicit priority as a number; one that is not a whole number counts as
+    the highest, so a typo cannot slip under the frontend's."""
+    try:
+        return int(str(value).strip())
+    except ValueError:
+        return float("inf")
+
+
+def catch_all_problems(routers: dict[str, dict], file_routers: dict) -> list[str]:
+    problems: list[str] = []
+    catch_alls = sorted(
+        [f"label router {n!r}" for n, r in routers.items() if _is_catch_all(r.get("rule"))]
+        + [
+            f"file router {n!r}"
+            for n, r in file_routers.items()
+            if _is_catch_all((r or {}).get("rule"))
+        ]
+    )
+    if catch_alls != [f"label router {CSP_ROUTER!r}"]:
+        problems.append(
+            f"the routers with the catch-all rule {CSP_RULE} are {catch_alls}, "
+            f"not the {CSP_ROUTER!r} router alone"
+        )
+    frontend = routers.get(CSP_ROUTER, {})
+    if "priority" in frontend:
+        floor = _priority(frontend["priority"])
+    else:
+        floor = len(str(frontend.get("rule", "")))
+    others = [
+        (f"label router {n!r}", r["priority"])
+        for n, r in routers.items()
+        if not _is_web_app(r) and "priority" in r
+    ] + [
+        (f"file router {n!r}", (r or {})["priority"])
+        for n, r in file_routers.items()
+        if "priority" in (r or {})
+    ]
+    for where, value in sorted(others):
+        if _priority(value) >= floor:
+            problems.append(
+                f"{where} sets priority {value!r}, not below the {CSP_ROUTER!r} router's {floor}"
+            )
+    return problems
+
+
+def stream_router_problems(dynamic: dict, services: dict[str, dict]) -> list[str]:
+    problems: list[str] = []
+    for service, body in sorted(services.items()):
+        for key in sorted(body["labels"]):
+            if key.split(".")[:3] in (["traefik", "tcp", "routers"], ["traefik", "udp", "routers"]):
+                problems.append(f"service {service!r} has a TCP or UDP router label {key!r}")
+    for kind in ("tcp", "udp"):
+        if ((dynamic.get(kind) or {}).get("routers")) or {}:
+            problems.append(f"infra/traefik/dynamic.yml defines {kind} routers")
     return problems
 
 
@@ -398,7 +505,80 @@ BROKEN = {
         .setdefault("routers", {})
         .__setitem__("extra", {"rule": "PathPrefix(`/x`)", "service": "frontend@docker"})
     ),
+    "a-second-web-app-router-without-the-policy": lambda d, c: _add_router(
+        c, "frontend", "frontend-login", "PathPrefix(`/login`)"
+    ),
+    "another-catch-all-router": lambda d, c: _add_router(c, "auth", "auth-all", "PathPrefix(`/`)"),
+    "another-catch-all-in-double-quotes": lambda d, c: _add_router(
+        c, "auth", "auth-all", 'PathPrefix( "/" )'
+    ),
+    "a-file-catch-all-router": lambda d, c: (
+        d["http"]
+        .setdefault("routers", {})
+        .__setitem__(
+            "all",
+            {"rule": "PathPrefix(`/`)", "service": "auth@docker", "entryPoints": [ENTRYPOINT]},
+        )
+    ),
+    "an-api-router-outranks-the-frontend": lambda d, c: _set_label(
+        c, 0, "auth", "traefik.http.routers.auth.priority", "1000"
+    ),
+    "an-api-router-ties-the-frontend": lambda d, c: _set_label(
+        c, 1, "acl", "traefik.http.routers.acl.priority", str(len(CSP_RULE))
+    ),
+    "a-priority-that-is-not-a-number": lambda d, c: _set_label(
+        c, 0, "auth", "traefik.http.routers.auth.priority", "high"
+    ),
+    "a-file-router-outranks-the-frontend": lambda d, c: (
+        d["http"]
+        .setdefault("routers", {})
+        .__setitem__(
+            "hi",
+            {
+                "rule": "PathPrefix(`/api/x`)",
+                "service": "auth@docker",
+                "entryPoints": [ENTRYPOINT],
+                "priority": 100,
+            },
+        )
+    ),
+    "the-frontend-lowers-itself-below-an-api-priority": lambda d, c: [
+        _set_label(c, 0, "frontend", "traefik.http.routers.frontend.priority", "1"),
+        _set_label(c, 0, "auth", "traefik.http.routers.auth.priority", "2"),
+    ],
+    "a-tcp-router-label": lambda d, c: [
+        _set_label(c, 0, "auth", "traefik.tcp.routers.auth-tcp.rule", "HostSNI(`*`)"),
+        _set_label(c, 0, "auth", "traefik.tcp.routers.auth-tcp.entrypoints", ENTRYPOINT),
+    ],
+    "a-udp-router-label": lambda d, c: _set_label(
+        c, 0, "nats", "traefik.udp.routers.nats-udp.entrypoints", ENTRYPOINT
+    ),
+    "a-label-router-elsewhere-sends-to-the-web-app": lambda d, c: [
+        _add_router(c, "auth", "auth-app", "PathPrefix(`/app`)"),
+        _set_label(c, 0, "auth", "traefik.http.routers.auth-app.service", "frontend"),
+    ],
+    "a-file-router-to-the-web-app-without-the-policy": lambda d, c: (
+        d["http"]
+        .setdefault("routers", {})
+        .__setitem__(
+            "app",
+            {
+                "rule": "PathPrefix(`/app`)",
+                "service": "frontend@docker",
+                "entryPoints": [ENTRYPOINT],
+            },
+        )
+    ),
+    "a-file-tcp-router": lambda d, c: d.__setitem__(
+        "tcp",
+        {"routers": {"t": {"rule": "HostSNI(`*`)", "service": "s", "entryPoints": [ENTRYPOINT]}}},
+    ),
 }
+
+
+def _add_router(docs, service, router, rule):
+    _set_label(docs, 0, service, f"traefik.http.routers.{router}.rule", rule)
+    _set_label(docs, 0, service, f"traefik.http.routers.{router}.entrypoints", ENTRYPOINT)
 
 
 def _mutated(mutate):
@@ -443,6 +623,40 @@ HONEST = {
         ],
     ),
     "an-unrelated-traefik-flag": lambda d, c: _edit_command(c, lambda cmd: [*cmd, "--ping=true"]),
+    "a-second-web-app-router-with-the-policy": lambda d, c: [
+        _add_router(c, "frontend", "frontend-login", "PathPrefix(`/login`)"),
+        _set_label(
+            c, 0, "frontend", "traefik.http.routers.frontend-login.middlewares", "frontend-csp@file"
+        ),
+    ],
+    "an-api-router-with-a-lower-priority": lambda d, c: _set_label(
+        c, 0, "auth", "traefik.http.routers.auth.priority", str(len(CSP_RULE) - 1)
+    ),
+    "the-frontend-raises-its-own-priority": lambda d, c: [
+        _set_label(c, 0, "frontend", "traefik.http.routers.frontend.priority", "100"),
+        _set_label(c, 0, "auth", "traefik.http.routers.auth.priority", "99"),
+    ],
+    "a-file-router-to-the-web-app-with-the-policy": lambda d, c: (
+        d["http"]
+        .setdefault("routers", {})
+        .__setitem__(
+            "app",
+            {
+                "rule": "PathPrefix(`/app`)",
+                "service": "frontend@docker",
+                "entryPoints": [ENTRYPOINT],
+                "middlewares": ["frontend-csp"],
+            },
+        )
+    ),
+    "a-label-router-elsewhere-sends-to-the-web-app-with-the-policy": lambda d, c: [
+        _add_router(c, "auth", "auth-app", "PathPrefix(`/app`)"),
+        _set_label(c, 0, "auth", "traefik.http.routers.auth-app.service", "frontend@docker"),
+        _set_label(c, 0, "auth", "traefik.http.routers.auth-app.middlewares", "frontend-csp@file"),
+    ],
+    "an-unrelated-service-label-elsewhere": lambda d, c: _set_label(
+        c, 0, "auth", "traefik.http.services.auth.loadbalancer.server.port", "8000"
+    ),
 }
 
 

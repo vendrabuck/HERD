@@ -303,7 +303,7 @@ To use a certificate of your own (a CA-signed one, or a validity macOS accepts, 
 
 ## Browser security headers
 
-Since issue #1332 the gateway adds browser security headers to every answer it serves on HTTPS (OPS-GUARD-14 in `docs/specs/operations-and-observability.md`). Both middlewares are defined in `infra/traefik/dynamic.yml`:
+Since issue #1332 the gateway adds browser security headers to every answer a router serves on HTTPS (OPS-GUARD-15 in `docs/specs/operations-and-observability.md`). An answer Traefik makes itself, with no router, such as its own 404 for a path no working router matches, carries none of them. Both middlewares are defined in `infra/traefik/dynamic.yml`:
 
 | Header | Value | Sent on |
 |---|---|---|
@@ -327,7 +327,7 @@ The policy, directive by directive, with what in the built web app needs each so
 
 `form-action` is not set: the app submits no form natively (its forms are handled in script), and single sign-on is a top-level navigation (`window.location.assign` to `/api/auth/oidc/login`), which the policy does not restrict; neither are the links to the published manual and to LinkedIn, and the file downloads (a `blob:` URL on a link with `download`).
 
-What to do when a page breaks under the policy: the browser's console names the refused load ("Refused to ... because it violates the following Content Security Policy directive: ..."). The per-PR smoke pass (`make test-smoke`) fails any page that logs such a line, and fails a page served without exactly this policy. A new source the app genuinely needs is added to the policy in `infra/traefik/dynamic.yml` and to the expected value in `tests/unit/test_gateway_security_headers.py` in the same change, with its reason here. Traefik watches `dynamic.yml`, so a running gateway picks up an edited policy without a restart; a change to the Traefik command (the entry point line) needs `make up`, which recreates Traefik when its command changed.
+What to do when a page breaks under the policy: the browser refuses the load and fires a `securitypolicyviolation` event naming the directive and the refused address. Chromium also logs a console error for most refusals, but not for a refused `eval`, so the browser's console is not a complete record. The per-PR smoke pass (`make test-smoke`) records those events on every page it loads and fails the page with a `CSP violation: <directive> <blocked URI>` line for each (for example `CSP violation: img-src https://cdn.example/x.png`); it also fails the page on a console error that names a Content Security Policy refusal no event reported (a page refused as a frame fires no event in the page that frames it), and it fails a page served without exactly this policy. A new source the app genuinely needs is added to the policy in `infra/traefik/dynamic.yml` and to the expected value in `tests/unit/test_gateway_security_headers.py` in the same change, with its reason here. `dynamic.yml` reaches Traefik as a single-file bind mount, so an edit that replaces the file (a git checkout or pull, or an editor that saves by writing a new file and renaming it over the old one) leaves the running gateway on the old file: after changing the policy, recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`, with `-p <project>` for the gate stack), as for a new certificate above. A change to the Traefik command (the entry point line) needs `make up`, which recreates Traefik when its command changed.
 
 ## Secrets-service key rotation
 

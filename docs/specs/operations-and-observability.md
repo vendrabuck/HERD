@@ -2704,36 +2704,55 @@ job, the gates' "Building frontend" step, and the frontend image build).
   so it never follows another stack (issue #1745). \
   Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_logs_under_stack_follows_the_stacks_own_project`, `test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
-- **OPS-GUARD-14.** Every answer a router on the gateway's `websecure` entry point
+- **OPS-GUARD-15.** Every answer a router on the gateway's `websecure` entry point
   serves carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
   `Referrer-Policy: same-origin` (issue #1332): the `security-headers` middleware sets
   exactly those three, and the Traefik command attaches it to that entry point, so a
   router added later carries them too. Every router HERD defines is on `websecure`
-  alone (a router that names no entry point would also be on the dashboard's). No
+  alone (a router that names no entry point would also be on the dashboard's), and
+  there is no TCP or UDP router, in a label or in the file provider (Traefik applies
+  no HTTP middleware to a TCP router). An answer Traefik makes itself, with no router
+  (its own 404 for a path no working router matches), carries none of the three. No
   answer carries `Strict-Transport-Security`, by decision while the certificate is
   self-signed (issue #1239); the owner's decision is recorded on issue #1332. \
   Enforced in: `infra/traefik/dynamic.yml` (`security-headers`, `contentTypeNosniff`, `frameDeny`, `referrerPolicy`); `docker-compose.yml` (`security-headers@file`) \
   Pinned by: `tests/unit/test_gateway_security_headers.py` (`test_the_middlewares_set_exactly_the_decided_headers`, `test_the_baseline_is_attached_to_the_websecure_entry_point`, `test_every_router_is_on_websecure_and_only_the_frontend_has_the_policy`, `test_the_base_file_alone_carries_every_header_line`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`); `tests/integration/test_gateway_security_headers.py` (`test_every_api_router_sends_the_baseline_and_no_policy`, `test_an_error_answer_from_an_api_router_carries_the_baseline`, `test_the_frontend_router_sends_the_baseline_and_the_policy`)
-- **OPS-GUARD-15.** The frontend router, and no other, adds an enforcing
+- **OPS-GUARD-16.** The frontend router, and no other, adds an enforcing
   `Content-Security-Policy` of exactly `default-src 'self'; script-src 'self';
   style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';
   object-src 'none'; base-uri 'self'; frame-ancestors 'none'` (the `frontend-csp`
-  middleware, named by the frontend router's label). The API routers carry no policy,
+  middleware, named by the frontend router's label). Every other router to the web app
+  carries it too: every router a label of the `frontend` compose service defines,
+  every label router whose `service` is `frontend` or `frontend@docker`, and every file
+  router whose `service` is `frontend@docker`. The frontend router is the only router
+  with the catch-all rule PathPrefix(`/`), and no router outside the web app sets an
+  explicit `priority` equal to or above the frontend router's (its explicit priority,
+  else the length of its rule, Traefik's default), so no other router can take the web
+  app's pages. The API routers carry no policy,
   by decision (issue #1332): each service's Swagger page loads its script from a CDN
   with an inline bootstrap, which `script-src 'self'` would block. Each source's reason
   is in `docs/OPERATIONS.md` ("Browser security headers"). \
   Enforced in: `infra/traefik/dynamic.yml` (`frontend-csp`, `contentSecurityPolicy`); `docker-compose.yml` (`frontend-csp@file`) \
   Pinned by: `tests/unit/test_gateway_security_headers.py` (`test_the_middlewares_set_exactly_the_decided_headers`, `test_every_router_is_on_websecure_and_only_the_frontend_has_the_policy`, `test_each_check_fails_on_a_broken_file`); `tests/integration/test_gateway_security_headers.py` (`test_every_api_router_sends_the_baseline_and_no_policy`, `test_the_frontend_router_sends_the_baseline_and_the_policy`)
-- **OPS-GUARD-16.** The web app runs under that policy: in Chromium the policy admits
+- **OPS-GUARD-17.** The web app runs under that policy: in Chromium the policy admits
   every kind of load the built app makes (same-origin module scripts, `modulepreload`
   links, and `import()`; same-origin stylesheets; a `<style>` element written at run
   time, as react-hot-toast's goober writes one; `style` attributes; `data:` and
   same-origin images; same-origin `fetch`) and refuses an inline script, `eval`, a
   script, stylesheet, image, or connection on another origin, a `blob:` image, an
   `<object>`, a `<base>` on another origin, and framing; and the smoke pass loads every
-  routed page served with exactly this policy and logging no violation of it. \
-  Enforced in: `infra/traefik/dynamic.yml` (`frontend-csp`) \
-  Pinned by: `tests/unit/test_smoke_csp_probe.py` (`test_a_csp_refusal_is_reported_as_a_violation`, `test_no_known_console_text_excuses_a_csp_refusal`, `test_the_policy_the_smoke_pass_requires_is_the_gateways`); `tests/e2e/test_smoke_checks_playwright.py` (`test_the_gateway_policy_admits_what_the_web_app_loads`, `test_the_gateway_policy_refuses_and_the_check_reports_it`, `test_a_csp_violation_fails_the_page_and_no_known_text_excuses_it`, `test_a_page_must_be_served_with_the_policy_it_is_checked_against`); `tests/e2e/test_smoke_playwright.py` (`test_admin_signs_in_through_the_login_page`, `test_page_loads_renders_and_scrolls`)
+  routed page and fails it unless its document was served with exactly this policy
+  (one header, this value) and no refusal was seen. The smoke check records the
+  browser's `securitypolicyviolation` events from every document the page loads and
+  fails the page with `CSP violation: <directive> <blocked URI>` for each (the event's
+  `effectiveDirective` and `blockedURI`; ` (report only)` added for a report-only
+  policy); it also fails the page on a console error naming a Content Security Policy
+  refusal unless the line holds a recorded event's blocked URI. In Chromium 159 a
+  refused `eval` logs no console line and a page refused as a frame fires no event in
+  the page that frames it, so each signal catches a refusal the other misses. No
+  known console text excuses either. \
+  Enforced in: `infra/traefik/dynamic.yml` (`frontend-csp`); `tests/e2e/smoke_checks.py` (`LoadProbe`, `_CSP_RECORDER_JS`, `CSP_MARKER`, `check_page`) \
+  Pinned by: `tests/unit/test_smoke_csp_probe.py` (`test_a_csp_refusal_is_reported_as_a_violation`, `test_no_known_console_text_excuses_a_csp_refusal`, `test_the_policy_the_smoke_pass_requires_is_the_gateways`, `test_each_violation_event_is_one_problem_line`, `test_an_events_own_console_lines_are_not_reported_again`, `test_a_console_refusal_no_event_names_is_still_reported`, `test_an_event_with_no_blocked_uri_hides_no_console_line`, `test_no_known_text_excuses_an_event`, `test_every_smoke_page_is_checked_against_the_gateway_policy`, `test_the_policy_wiring_guard_fails_a_broken_module`, `test_the_policy_wiring_guard_passes_an_honest_change`); `tests/e2e/test_smoke_checks_playwright.py` (`test_the_gateway_policy_admits_what_the_web_app_loads`, `test_the_gateway_policy_refuses_and_the_check_reports_it`, `test_framing_is_refused_and_reported_from_the_console`, `test_two_refusals_are_two_problems`, `test_a_csp_violation_fails_the_page_and_no_known_text_excuses_it`, `test_a_report_only_violation_is_reported_too`, `test_a_page_must_be_served_with_the_policy_it_is_checked_against`, `test_a_page_served_with_the_policy_twice_is_not_served_with_exactly_it`); `tests/e2e/test_smoke_playwright.py` (`test_admin_signs_in_through_the_login_page`, `test_page_loads_renders_and_scrolls`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3303,7 +3322,7 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 | Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py` | httpx against the app |
 | Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
-| Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-16) | No browser test covers the health badge or the help link |
+| Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | No browser test covers the health badge or the help link |
 
 Not run for this document: nothing was checked against a running stack. The
 integration, live-Postgres, load, and browser suites were read, not run; `tests/unit/`
@@ -3328,11 +3347,15 @@ line shape checked against real `docker compose config`, no daemon); the review 
 `make init` then a stack start in an isolated compose project, which no automated suite
 does.
 
-OPS-GUARD-14 to OPS-GUARD-16 (issue #1332) were written with their `tests/unit/` guard run
-and a production `vite build` read for the policy's sources; the Traefik configuration was
-not loaded by Traefik, `tests/integration/test_gateway_security_headers.py` and the
-browser tests were written, not run, and no page was opened in a browser under the
-policy. Load tests do not apply: the headers are fixed text added to every answer.
+OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
+and a production `vite build` read for the policy's sources. The stack-free browser tests
+(`tests/e2e/test_smoke_checks_playwright.py` and `tests/e2e/test_editor_checks_playwright.py`)
+were run in Chromium 159 (Playwright 1.65.3, the versions the lock pins). The review of
+the change opened a production build of the web app in headless Chromium under exactly
+the policy and saw no violation on the smoke routes. The Traefik configuration was not
+loaded by Traefik, and `tests/integration/test_gateway_security_headers.py` and the smoke
+pass against a stack (`tests/e2e/test_smoke_playwright.py`) were written, not run. Load
+tests do not apply: the headers are fixed text added to every answer.
 
 OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
 client tests run (a closed port, then a listener on it); the live test
