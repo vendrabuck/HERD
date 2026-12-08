@@ -14,7 +14,7 @@ import { Pagination } from "@/components/ui/Pagination";
 import type { Hypervisor } from "@/types/hypervisor.types";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
-import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -272,14 +272,16 @@ export function HypervisorsPage() {
           {form.secretId && secretIsOrphaned(form.secretId) && (
             <option value={form.secretId}>Deleted secret {form.secretId.slice(0, 8)}</option>
           )}
+          {/* A secret's name in an option's label, which takes text only, goes
+              through `isolated`; the value stays the id (issue #1854). */}
           {currentManagedSecret && (
             <option value={currentManagedSecret.id} disabled>
-              {currentManagedSecret.name} (managed by {currentManagedSecret.managed_by})
+              {isolated(currentManagedSecret.name)} (managed by {currentManagedSecret.managed_by})
             </option>
           )}
           {pickableSecrets?.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.name} ({s.type})
+              {isolated(s.name)} ({s.type})
             </option>
           ))}
         </select>

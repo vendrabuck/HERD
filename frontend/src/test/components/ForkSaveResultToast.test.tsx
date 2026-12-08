@@ -1,4 +1,4 @@
-import { cleanup, render, screen, fireEvent } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, within } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 
 import { ForkSaveResultToast } from "@/components/topology-editor/ForkSaveResultToast";
@@ -19,9 +19,19 @@ const RESULT: ForkSaveResult = {
   unchanged_count: 4,
 };
 
+/**
+ * Each per-connection delta line, in order: in each list item, the span that
+ * reads "<device>/<port> to <device>/<port>", found by its text, not its style.
+ */
+function deltaLineElements(): HTMLElement[] {
+  return screen
+    .getAllByRole("listitem")
+    .map((item) => within(item).getByText((_content, element) => element?.tagName === "SPAN" && / to /.test(element.textContent ?? "")));
+}
+
 /** The text of each per-connection delta line, in order. */
 function deltaLines(): string[] {
-  return Array.from(document.querySelectorAll("li span.font-mono"), (span) => span.textContent ?? "");
+  return deltaLineElements().map((line) => line.textContent ?? "");
 }
 
 describe("ForkSaveResultToast", () => {
@@ -55,7 +65,7 @@ describe("ForkSaveResultToast", () => {
     };
     render(<ForkSaveResultToast result={{ ...RESULT, released: [delta], built: [] }} onDismiss={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Show detail" }));
-    const line = document.querySelector("li span.font-mono") as HTMLElement;
+    const [line] = deltaLineElements();
     const bdis = line.querySelectorAll("bdi");
     expect(Array.from(bdis, (b) => b.textContent)).toEqual(["eth\u202E1", "eth \u2067x\u2069"]);
     bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
@@ -186,6 +196,19 @@ describe("ForkSaveResultToast", () => {
     expect(skippedEdgeText(edge)).toBe("dev-a \u2068p1\u2069 to 01234567 \u2068p2\u2069");
     expect(skippedEdgeText(edge, { "dev-a": "A", "0123456789ab": "B" })).toBe(
       "\u2068A\u2069 \u2068p1\u2069 to \u2068B\u2069 \u2068p2\u2069",
+    );
+  });
+
+  it("skippedEdgeText reads an empty port name as 'any port' and an empty label as the short id, never an empty isolate (issue #1854)", () => {
+    const edge = {
+      edge_id: "e1",
+      source_device_id: "0123456789ab",
+      target_device_id: "dev-b",
+      source_port_name: "",
+      target_port_name: "p2",
+    };
+    expect(skippedEdgeText(edge, { "0123456789ab": "", "dev-b": "B" })).toBe(
+      "01234567 any port to \u2068B\u2069 \u2068p2\u2069",
     );
   });
 

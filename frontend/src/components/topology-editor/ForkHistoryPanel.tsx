@@ -45,16 +45,19 @@ function named(text: string): ReactNode {
 }
 
 function edgeLabel(edge: { data?: unknown }): ReactNode {
-  const data = edge.data as { layer?: string; source_port_name?: string; target_port_name?: string } | undefined;
+  const data = edge.data as
+    | { layer?: string; source_port_name?: string | null; target_port_name?: string | null }
+    | undefined;
   // A stored name that is not text reads as its String() form, as the
-  // template string this replaced read it.
+  // template string this replaced read it. With neither name present (null
+  // or absent, both valid stored shapes) the line reads "unnamed ports".
   const single = data?.source_port_name ?? data?.target_port_name;
   const ports =
     data?.source_port_name && data?.target_port_name ? (
       <>
         {named(String(data.source_port_name))} - {named(String(data.target_port_name))}
       </>
-    ) : single === undefined ? (
+    ) : single == null ? (
       "unnamed ports"
     ) : (
       named(String(single))

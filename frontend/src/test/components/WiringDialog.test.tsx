@@ -539,6 +539,18 @@ describe("WiringDialog", () => {
       contained(screen.getByText(wholeText("P", again)), [shown("eth")], again);
     });
 
+    it("the line's controls keep the raw name as their accessible name", () => {
+      render(<WiringDialog {...props()} />);
+      clickSp1();
+      clickPort("0/0/1");
+      fireEvent.click(screen.getByTestId(/^line-pill-/));
+      expect(screen.getByRole("button", { name: `Delete line ${tricky("eth")} to 0/0/1` })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(
+        within(screen.getByTestId("review-strip")).getByRole("button", { name: `Remove ${tricky("eth")} to 0/0/1` }),
+      ).toBeInTheDocument();
+    });
+
     it("is contained in the already-connected message", () => {
       render(<WiringDialog {...props({ existingWiredSourcePortIds: new Set(["sp1"]) })} />);
       clickSp1();

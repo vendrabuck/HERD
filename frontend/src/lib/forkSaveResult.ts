@@ -10,17 +10,19 @@ export function shortId(id: string): string {
 
 // One line the save could not wire on its chosen ports, as
 // "<device> <port> to <device> <port>" (issue #1007). A device missing from
-// the label map falls back to its short id; a side with no chosen port reads
-// "any port". A device's label and a port's name are operator text, so each
-// goes through `isolated` (issue #1854); the short id and "any port" are not.
+// the label map, or labelled "", falls back to its short id; a side whose
+// port is null or "" reads "any port", so neither leaves an empty isolate. A
+// device's label and a port's name are operator text, so each goes through
+// `isolated` (issue #1854); the short id and "any port" are not.
 export function skippedEdgeText(
   edge: ForkSkippedConstrainedEdge,
   deviceLabels: Record<string, string> = {},
 ): string {
   const side = (deviceId: string, port: string | null) => {
     const label = ownValue(deviceLabels, deviceId);
-    const name = port ?? undefined;
-    return `${label === undefined ? shortId(deviceId) : isolated(label)} ${name === undefined ? "any port" : isolated(name)}`;
+    const device = typeof label === "string" && label !== "" ? isolated(label) : shortId(deviceId);
+    const name = typeof port === "string" && port !== "" ? isolated(port) : "any port";
+    return `${device} ${name}`;
   };
   return `${side(edge.source_device_id, edge.source_port_name)} to ${side(
     edge.target_device_id,

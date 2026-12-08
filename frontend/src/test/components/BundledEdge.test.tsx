@@ -49,7 +49,7 @@ function renderBundled(
 /** A matcher for the member line whose whole text, each port's <bdi> included, is `text`. */
 function memberLine(text: string) {
   return (_content: string, element: Element | null) =>
-    element?.tagName === "SPAN" && element.classList.contains("font-mono") && element.textContent === text;
+    element?.tagName === "SPAN" && element.textContent === text;
 }
 
 function edge(
@@ -252,6 +252,8 @@ describe("BundledEdge", () => {
     const bdis = line.querySelectorAll("bdi");
     expect(Array.from(bdis, (b) => b.textContent)).toEqual(["eth\u202E1", "0/0 \u2067x\u2069"]);
     bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    // The member's delete control keeps the raw names as its accessible name.
+    expect(screen.getByRole("button", { name: "Remove eth\u2069\u202E1 to 0/0\u2029\u2067x" })).toBeInTheDocument();
   });
 
   it("clicking the badge expands the per-connection list, each with its own status label; clicking again collapses it", () => {

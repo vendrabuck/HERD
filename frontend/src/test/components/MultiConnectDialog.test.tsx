@@ -753,13 +753,15 @@ describe("MultiConnectDialog", () => {
       const again = `${SHOWN} already has a line in this session`;
       contained(screen.getByText(wholeText("P", again)), [SHOWN], again);
 
-      // The control's name keeps the raw text.
-      const select = Array.from(document.querySelectorAll("[aria-label]")).find(
-        (e) => e.getAttribute("aria-label") === `Select line ${TRICKY} to 0/0/1`,
-      ) as HTMLElement;
-      fireEvent.click(select);
+      // Each control's accessible name keeps the raw text.
+      fireEvent.click(screen.getByRole("button", { name: `Select line ${TRICKY} to 0/0/1` }));
       const line = `${SHOWN} to 0/0/1`;
       contained(screen.getByText(wholeText("SPAN", line)), [SHOWN, "0/0/1"], line);
+      expect(screen.getByRole("button", { name: `Delete line ${TRICKY} to 0/0/1` })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(
+        within(screen.getByTestId("review-strip")).getByRole("button", { name: `Remove ${TRICKY} to 0/0/1` }),
+      ).toBeInTheDocument();
     });
 
     it("is contained in the no-longer-available message", () => {

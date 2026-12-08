@@ -1800,7 +1800,7 @@ plain sentences.
   `Commit failed: <detail>`. Each role in a listed edge goes through `isolated`, and the
   toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
   Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
+  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
   reports `enabled`. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
@@ -1864,9 +1864,12 @@ plain sentences.
   Enforced in: `frontend/src/components/admin/RecipeDraftPanel.tsx` (`RecipeDraftPanel`); `frontend/src/api/recipes.ts` (`recipePackageFile`) \
   Pinned by: `frontend/src/test/components/RecipeDraftPanel.test.tsx` (`blocks approve for a draft that failed validation`, `approve uploads the package as a Hypervisor driver`, `downloads the generated package as a named zip file`)
 - **AI-UI-14.** The template editor shows Suggest with AI only when the status reports
-  `enabled`. \
-  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`useAIStatus`) \
-  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`shows the Suggest with AI button only when AI is enabled`, `hides Suggest with AI when the status reports disabled`)
+  `enabled`. Its success toast, `Suggested: <vendor>, <model> (confidence: <level>)`, puts
+  the vendor and the model, an AI answer the typed template name steers, through
+  `isolated` and takes `BREAK_ANYWHERE_CLASS`; the Vendor and Model fields take the raw
+  text (issue #1854). \
+  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`useAIStatus`, `handleSuggestIdentity`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`shows the Suggest with AI button only when AI is enabled`, `hides Suggest with AI when the status reports disabled`, `applies the suggested vendor/model/part_number and toasts a success summary`, `holds a suggested vendor and model with a stray U+2069, an open isolate, or a separator inside their isolates (issue #1854)`)
 - **AI-UI-15.** The create-reservation modal calls the purpose preview only when the status
   reports `purpose_classification`, after a 700 ms pause once the purpose reaches 12
   characters or a topology is chosen, keeps only the latest answer, and shows a muted
@@ -1880,7 +1883,9 @@ plain sentences.
   name in its toast (`Unsupported file type: <name>`, `<name> exceeds 5 MB limit`) goes
   through `isolated` (`containedText` of it between U+2068 and U+2069; CONVENTIONS,
   Toasts), and the toast takes `BREAK_ANYWHERE_CLASS`; a picked file's name in the list
-  sits in a `<bdi>` holding `containedText` of it, broken anywhere (issue #1854). \
+  sits in a `<bdi>` holding `containedText` of it and carrying `BREAK_ANYWHERE_CLASS`;
+  the list line is `truncate`, so it never wraps and the class has no effect there (issue
+  #1854). \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`handleFilesPicked`, `ACCEPTED_EXTENSIONS`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`checks picked files client-side before sending (#1040)`, `prefixes a 400 with Upload rejected (#1040)`); `frontend/src/test/components/AIDialog.test.tsx` (`a refused file whose name holds %s is named inside its isolate, the sentence around it exact (issue #1854)`, `a picked file whose name holds a stray U+2069, an open isolate, and a separator is listed with the name contained in its <bdi> (issue #1854)`)
 - **AI-UI-17.** The commit dialog's default window is one to five hours from now, and it
@@ -1899,7 +1904,7 @@ plain sentences.
   `isolated` (`formatMixedTypesDetail`), so none breaks its line or reorders the list, and
   the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`topologyMixedTypesDetail`, `formatMixedTypesDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/lib/errors.test.ts` (`renders the message then one line per type`, `holds a template name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`, `holds a template name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-20.** A turn the assistant refuses before the stream opens shows one sentence in
   an error bubble and the same sentence in a toast, and starts no conversation: 503 `AI
   feature is not configured`, 404 `Reservation not found` (or, when the detail mentions

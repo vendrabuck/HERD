@@ -301,6 +301,37 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     );
   });
 
+  it("names the first three problems of four and counts all four in the toast (issue #1854)", async () => {
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () =>
+        HttpResponse.json({
+          valid: false,
+          invalid_edges: [],
+          device_ids: [],
+          invalid_routes: [0, 1, 2, 3].map((index) => ({
+            node_id: "n1",
+            device_id: "d-1",
+            index,
+            reason: "l3_bad_destination",
+            detail: null,
+          })),
+        }),
+      ),
+    );
+    await renderPageWithCanvas([l3Node("n1", "d-1", [route(), route(), route(), route()])]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    // The count is every blocking problem; the list names only the first three.
+    expect(toastError.mock.calls).toEqual([
+      [
+        "Routing intent has 4 problems: \u2068d-1\u2069[0] l3_bad_destination, \u2068d-1\u2069[1] l3_bad_destination, \u2068d-1\u2069[2] l3_bad_destination",
+        { className: "[overflow-wrap:anywhere]" },
+      ],
+    ]);
+  });
+
   it("the problem toast holds a device name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", async () => {
     // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
     server.use(

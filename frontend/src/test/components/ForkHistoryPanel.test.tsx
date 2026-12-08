@@ -308,6 +308,31 @@ describe("ForkHistoryPanel", () => {
     bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
   });
 
+  it("reads 'unnamed ports' for a line whose port names are both null or both absent, with no isolate (issue #1854)", () => {
+    const diffResult: ForkCanvasDiff = {
+      addedNodes: [],
+      removedNodes: [],
+      addedEdges: [
+        { id: "e1", source: "n1", target: "n2", data: { layer: "L2", source_port_name: null, target_port_name: null } },
+        { id: "e2", source: "n1", target: "n2", data: { layer: "L1", source_port_name: undefined, target_port_name: undefined } },
+        { id: "e3", source: "n1", target: "n2", data: { layer: "L3", source_port_name: null, target_port_name: "et9" } },
+      ] as unknown as ForkCanvasDiff["addedEdges"],
+      removedEdges: [],
+      routingChangedNodes: [],
+    };
+    render(
+      <ForkHistoryPanel
+        versions={[V1]}
+        isActiveReservation={false}
+        draftRestoredFromId={null}
+        preview={makePreview({ mode: "diff", diffBase: V1, diffCompareLabel: "current draft", diffResult })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(diffLines("Added connections (3)")).toEqual(["L2: unnamed ports", "L1: unnamed ports", "L3: et9"]);
+    expect(Array.from(document.querySelectorAll("li bdi")).map((b) => b.textContent)).toEqual(["et9"]);
+  });
+
   it("Restore opens a confirm dialog and only calls restoreVersion after confirming", () => {
     const preview = makePreview();
     render(

@@ -103,8 +103,10 @@ def test_inventory_status_and_template_filters(pw_page):
         tmpl_b = make_template(
             f"e2e-filters-tmpl-b-{token}", vendor=f"{vendor}B", model=f"{model}B"
         )
-        tmpl_a_label = f"{tmpl_a['name']} ({vendor} {model})"
-        tmpl_b_label = f"{tmpl_b['name']} ({vendor}B {model}B)"
+        # An option's label holds each name, vendor, and model between U+2068
+        # and U+2069 (INV-LIST-6, issue #1854).
+        tmpl_a_label = f"\u2068{tmpl_a['name']}\u2069 (\u2068{vendor}\u2069 \u2068{model}\u2069)"
+        tmpl_b_label = f"\u2068{tmpl_b['name']}\u2069 (\u2068{vendor}B\u2069 \u2068{model}B\u2069)"
 
         def make_device(suffix: str, template: dict, status: str) -> dict:
             created = pw_api(

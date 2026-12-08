@@ -25,7 +25,7 @@ import {
   type DroppedKeys,
   type PortCopyFailure,
 } from "@/lib/deviceCopy";
-import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { errorDetail, loadFailureDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 import { isAdminRole } from "@/lib/roles";
@@ -291,9 +291,15 @@ async function readTemplateSections(
   );
 }
 
+// An option's label takes text only, so the template's name, vendor, and
+// model, operator text each, go through `isolated`; the option's value stays
+// the id (issue #1854).
 function templateOptionLabel(t: { name: string; vendor?: string | null; model?: string | null }) {
-  const detail = [t.vendor, t.model].filter(Boolean).join(" ");
-  return detail ? `${t.name} (${detail})` : t.name;
+  const detail = [t.vendor, t.model]
+    .filter((part): part is string => typeof part === "string" && part !== "")
+    .map(isolated)
+    .join(" ");
+  return detail ? `${isolated(t.name)} (${detail})` : isolated(t.name);
 }
 
 export function InventoryPage() {

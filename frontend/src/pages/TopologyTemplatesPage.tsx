@@ -220,10 +220,13 @@ function InstantiateTemplateDialog({
   const [name, setName] = useState("");
   const [assignments, setAssignments] = useState<Record<string, string>>({});
 
+  // A stored canvas is JSON a caller wrote, so a role that is not text (a
+  // number, `true`) is left out rather than reaching `isolated`; cabling,
+  // which keys roles by text, then refuses the instantiate itself.
   const roles =
     template?.canvas_data?.nodes
       .map((n) => n.data?.device?.role)
-      .filter((r): r is string => Boolean(r)) ?? [];
+      .filter((r): r is string => typeof r === "string" && r !== "") ?? [];
   const uniqueRoles = Array.from(new Set(roles));
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -310,8 +313,11 @@ function InstantiateTemplateDialog({
                 >
                   <option value="">Select a device...</option>
                   {(devices ?? []).map((d) => (
+                    // An option's label takes text only: the device's and its
+                    // template's names go through `isolated`, the value stays
+                    // the id (issue #1854).
                     <option key={d.id} value={d.id}>
-                      {d.name} ({d.template_name ?? "?"})
+                      {isolated(d.name)} ({d.template_name ? isolated(d.template_name) : "?"})
                     </option>
                   ))}
                 </select>

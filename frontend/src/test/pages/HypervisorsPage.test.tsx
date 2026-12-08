@@ -512,6 +512,28 @@ describe("HypervisorsPage", () => {
     );
   });
 
+  it("each secret option names the secret through its isolate, the value its id (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePaginatedHypervisors.mockReturnValue({
+      data: { items: [POINTS_AT_MANAGED], total: 1 },
+      isLoading: false,
+    });
+    mockUseSecrets.mockReturnValue({
+      data: [
+        { ...SAMPLE_SECRETS[0], name: "pve\u2069\u202E-cred" },
+        { ...MANAGED_SECRET, name: "hook\u2029\u2067key" },
+      ],
+    });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getAllByText("Edit")[0]);
+    const select = screen.getByLabelText("Secret") as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["", "Select a secret"],
+      ["m1", "\u2068hook \u2067key\u2069\u2069 (managed by integration)"],
+      ["s1", "\u2068pve\u202E-cred\u2069 (password)"],
+    ]);
+  });
+
   it("the note on a managed secret says the endpoint and the type cannot change with it", () => {
     mockUsePaginatedHypervisors.mockReturnValue({
       data: { items: [POINTS_AT_MANAGED], total: 1 },

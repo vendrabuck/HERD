@@ -467,10 +467,14 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `frontend/src/pages/TemplatesPage.tsx` (`TYPE_FILTER_OPTIONS`, `TemplatesPage`) \
   Pinned by: `frontend/src/test/pages/TemplatesPage.test.tsx` (`offers a Dynamic option and filters by it (issue #473)`); `frontend/src/test/pages/TemplatesPage.states.test.tsx` (`a non-admin sees no Create Template button and no Actions column`, `an admin sees the Create Template button and Actions column`)
 - **INV-TPL-23.** The template editor disables the type select when editing an existing
-  template, offers only non-Hypervisor drivers for a device template and only
-  Hypervisor drivers for a dynamic one. \
-  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`) \
-  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`Type select is disabled once editing an existing template`); `frontend/src/test/pages/TemplateEditorPage.test.tsx` (`device type: driver dropdown excludes Hypervisor-type drivers`, `dynamic type: shows a Recipe Driver selector filtered to Hypervisor-type drivers`)
+  template, offers only non-Hypervisor drivers for a device template and only Hypervisor
+  drivers for a dynamic one. Each driver option (`<name> (<connection type>)`) and each
+  hypervisor option of a dynamic template (`<name> (<hypervisor type>)`) puts the name
+  through `isolated`, its value the id, and the read-only view's driver line holds the
+  driver's name in a `<bdi>` holding `containedText` of it and carrying
+  `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`Type select is disabled once editing an existing template`, `renders the read-only summary fields`); `frontend/src/test/pages/TemplateEditorPage.test.tsx` (`device type: driver dropdown excludes Hypervisor-type drivers`, `dynamic type: shows a Recipe Driver selector filtered to Hypervisor-type drivers`, `each driver and hypervisor option names it through its isolate, the value its id (issue #1854)`)
 - **INV-TPL-24.** The update body has no `template_type` field, so a template's type
   never changes after create; a `template_type` sent in the body is ignored. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`) \
@@ -1007,9 +1011,11 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`, `each filter sends its own parameter, and All removes it again`, `composes the filters with the search in one request`, `resets to the first page on a filter change and shows the filtered total`)
 - **INV-LIST-6.** The Template filter lists device templates, each labelled with its
-  vendor and model. \
-  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`templateOptionLabel`); `frontend/src/api/templates.ts` (`useTemplates`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`)
+  vendor and model. An option's label takes text only, so the template's name, its vendor,
+  and its model each go through `isolated`, an empty vendor or model is left out, and the
+  option's value stays the template's id (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`templateOptionLabel`); `frontend/src/api/templates.ts` (`useTemplates`); `frontend/src/lib/operatorText.ts` (`isolated`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`); `tests/e2e/test_inventory_filters_playwright.py` (`test_inventory_status_and_template_filters`)
 - **INV-LIST-7.** The saved filter is read and written only through
   `parseSavedInventoryFilter` and `serializeInventoryFilter`: a filter at All is
   omitted, and an old object holding only `search` still loads. \
@@ -1807,11 +1813,14 @@ under `/hypervisors`.
   an empty list. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors_by_secret`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorSecretRefResponse`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_lists_referencing_hypervisors`, `test_by_secret_internal_unknown_secret_returns_empty`); `tests/integration/test_dynamic_resources.py` (`test_secret_delete_refused_while_hypervisor_references_it`)
-- **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists
-  as `Deleted secret <first 8>` once the secrets list has loaded (a truncated id
-  before), and the edit form keeps it selected with a warning. \
-  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
-  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list keeps the neutral truncated id while secrets are still loading`, `edit form selects the orphaned option and warns`)
+- **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists as
+  `Deleted secret <first 8>` once the secrets list has loaded (a truncated id before), and
+  the edit form keeps it selected with a warning. The form's secret picker names each
+  secret, and the disabled current choice a service manages, through `isolated` in its
+  option's label (`<name> (<type>)`, `<name> (managed by <service>)`), and the option's
+  value stays the secret's id (issue #1854). \
+  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/operatorText.ts` (`isolated`) \
+  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list keeps the neutral truncated id while secrets are still loading`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
 - **INV-HYP-11.** Name, endpoint, and type must not be blank or whitespace, on create
   and on update. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorCreate`, `HypervisorUpdate`) \

@@ -246,6 +246,8 @@ describe("AIDialog", () => {
     expect(message).toBe(
       "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: \u2068CloudVM\u2069\nPHYSICAL: \u2068EX3400\u2069",
     );
+    // The template names are isolated, so the toast breaks a long one anywhere (AI-UI-19).
+    expect(toastError.mock.calls[0][1]).toEqual({ style: { whiteSpace: "pre-line" }, className: "[overflow-wrap:anywhere]" });
   });
 
   it.each([

@@ -1186,17 +1186,19 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
 - **IAM-APITOK-14.** The create form offers exactly what the server accepts: as
   principals, every account (active or not) whose role is not above the viewer's
   (IAM-APITOK-2); as roles, those above neither the viewer's nor the chosen principal's
-  (IAM-APITOK-2, IAM-APITOK-3); nothing for an unknown role. Changing the principal
-  keeps the chosen role while the new principal allows it, else falls back to `user`.
-  An empty name or no principal is refused in a toast before any request (a name of
-  spaces is sent: the client is never stricter than the server's `min_length=1`), as is an
-  expiry the browser reports as half typed (it would otherwise read as no expiry); an
-  expiry is sent as the instant the local date and time name. An expiry already past is
-  sent too, and the server refuses it (IAM-APITOK-5): the server judges by its own
-  clock, which the browser's may not match, so a check in the form could refuse an
-  expiry the server accepts. A refusal from the server
-  (400, 403, 404, 422) is shown through `errorDetail` in a toast and the form stays. \
-  Enforced in: `frontend/src/lib/apiTokens.ts` (`canMintForPrincipal`, `mintableRoles`, `expiryChoice`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenFlow`) \
+  (IAM-APITOK-2, IAM-APITOK-3); nothing for an unknown role. Changing the principal keeps
+  the chosen role while the new principal allows it, else falls back to `user`. An empty
+  name or no principal is refused in a toast before any request (a name of spaces is sent:
+  the client is never stricter than the server's `min_length=1`), as is an expiry the
+  browser reports as half typed (it would otherwise read as no expiry); an expiry is sent
+  as the instant the local date and time name. An expiry already past is sent too, and the
+  server refuses it (IAM-APITOK-5): the server judges by its own clock, which the
+  browser's may not match, so a check in the form could refuse an expiry the server
+  accepts. A refusal from the server (400, 403, 404, 422) is shown through `errorDetail`
+  in a toast and the form stays. Each principal option's label, `<username> (<role>)` with
+  `, inactive` for an inactive account, puts the username through `isolated`, and its
+  value stays the account's id (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/lib/apiTokens.ts` (`canMintForPrincipal`, `mintableRoles`, `expiryChoice`); `frontend/src/components/admin/CreateApiTokenDialog.tsx` (`CreateApiTokenFlow`, `principalLabel`); `frontend/src/lib/operatorText.ts` (`isolated`) \
   Pinned by: `frontend/src/test/lib/apiTokens.test.ts` (`offers a principal and role pair exactly when the server would accept it, over all 27 triples`, `fails closed on an unknown caller or principal role`, `sends an instant already past: only the server's clock judges it (IAM-APITOK-5)`); `frontend/src/test/pages/ApiTokensPage.test.tsx` (`an admin is offered no superadmin principal and no superadmin role`, `a superadmin is offered every account, and roles up to the principal's`, `the role waits for a principal, and falls back to user when the new principal cannot carry it`, `sends the role the select shows after the principal changes, never a role the new principal cannot carry`, `a name of spaces is sent, since the server's rule is only min_length=1`, `a half-typed expiry is refused, never sent as a token that never expires`, `sends the expiry as the instant the local field names`, `a past expiry is sent, and the server's refusal is shown with the form kept`)
 
 **Out of scope.** The `/api/v1` facade's use of exchanged tokens is in `integration.md`.
@@ -1411,9 +1413,13 @@ group so the HERD group's membership follows the directory.
   Enforced in: `services/auth/app/services/ldap_service.py` (`_open_service_connection`, `_call_with_connection`) \
   Pinned by: `services/auth/tests/test_ldap_service_live.py` (`test_sync_client_anonymous_bind_refused`, `test_sync_client_bad_service_account_raises`)
 - **IAM-MAP-8.** Listing (oldest first) and deleting work in any auth mode, so stale
-  mappings can be cleaned up; deleting an unknown mapping answers 404. \
-  Enforced in: `services/auth/app/routers/ldap_sync.py` (`list_mappings`, `delete_mapping`) \
-  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`)
+  mappings can be cleaned up; deleting an unknown mapping answers 404. The admin page asks
+  before a delete; its confirmation,
+  `Delete the mapping for "<group DN>"? The HERD group "<group name>" keeps its current members; it simply stops syncing from the directory.`,
+  holds the DN and the group's name each in a `<bdi>` holding `containedText` of it and
+  carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `services/auth/app/routers/ldap_sync.py` (`list_mappings`, `delete_mapping`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`LdapSyncPage`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`); `frontend/src/test/pages/LdapSyncPage.test.tsx` (`delete shows a confirm dialog and, on confirm, deletes and toasts`, `the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)`)
 - **IAM-MAP-9.** Every mapping and run route is admin and superadmin only, and 401 to an
   unauthenticated caller. \
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`_admin_or_superadmin`) \

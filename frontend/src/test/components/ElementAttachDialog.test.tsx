@@ -6,7 +6,6 @@ import {
   mockStandardPorts,
   connectionFixture,
   failedQuery,
-  wholeText,
 } from "../fixtures/wiringFixtures";
 
 const mockUsePorts = vi.fn();
@@ -226,7 +225,7 @@ describe("ElementAttachDialog with an element type it does not know (issue #1784
 
   it.each(["bogus_kind", ...INHERITED_MEMBER_NAMES])("element type %s shows the generic icon", (name) => {
     const { container } = render(<ElementAttachDialog {...baseProps({ elementType: name })} />);
-    expect(screen.getByText(wholeText("H2", "Attach dut-01 to Mgmt VLAN"))).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Attach dut-01 to Mgmt VLAN" })).toBeInTheDocument();
     expect(container.ownerDocument.querySelector("svg.lucide-shapes")).not.toBeNull();
   });
 
