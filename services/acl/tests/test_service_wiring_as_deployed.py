@@ -10,14 +10,16 @@ missing from `app/main.py`, nor a pool setting `app/database.py` does not pass o
 `_run_probe` imports `app.main` in a subprocess of its own, after building uvicorn's
 `Config` (which applies uvicorn's own logging setup first, as the container's
 `uvicorn app.main:app` does), with what compose passes acl: `LOG_LEVEL`, `CORS_ORIGINS`
-(the compose default origin plus one more), `DB_SCHEMA=acl`, a Postgres `DATABASE_URL`
-nothing connects to (the lifespan is not run; building an engine opens no
-connection), `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_PRE_PING` set to values
-none of their defaults has (5, 10, true), and no config file. The probe sends requests
-through `httpx.ASGITransport`, reads the pool of `app.database.engine`, and the tests
-read what the process wrote to stdout and stderr. Not seen: the lifespan (it is in
-`test_schema_start_as_deployed.py`), uvicorn's server loop and its own access log, and
-anything outside the app (the gateway).
+(the compose default origin plus two more), `DB_SCHEMA=acl`, a Postgres
+`DATABASE_URL` nothing connects to (the lifespan is not run; building an engine opens
+no connection), `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_PRE_PING`, and no
+config file. It runs twice, at `LOG_LEVEL=INFO` and `LOG_LEVEL=WARNING`, with other
+pool values each time (`_POOL`), so each pool setting is seen with two values. The
+probe sends requests through `httpx.ASGITransport`, reads the pool of
+`app.database.engine`, and the tests read what the process wrote to stdout and
+stderr. Not seen: the lifespan (it is in `test_schema_start_as_deployed.py`),
+uvicorn's server loop and its own access log, and anything outside the app (the
+gateway).
 """
 
 import json
@@ -34,12 +36,28 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 _QUERY = "query-sentinel-2b6e"
 _HEADER = "header-sentinel-c41d"
 _BODY = "body-sentinel-90fa"
-_LISTED = "https://lab.example"
+# `CORS_ORIGINS` lists these three, in this order; `_LISTED` is the middle one.
+_ORIGINS = ("https://localhost", "https://lab.example", "https://third.example")
+_LISTED = _ORIGINS[1]
 _UNLISTED = "https://other.example"
 _HELD_AT_WARNING = ("uvicorn.access", "uvicorn.error", "sqlalchemy.engine")
 
-# Pool settings no default has: SQLAlchemy's and HerdBaseSettings' are 5, 10, true.
-_POOL_ENV = {"DB_POOL_SIZE": "3", "DB_MAX_OVERFLOW": "2", "DB_POOL_PRE_PING": "false"}
+# The pool settings of each probe run, by `LOG_LEVEL`, and the pool each must give as
+# [size, max overflow, pre-ping]. SQLAlchemy's own defaults are 5, 10, and no pre-ping;
+# `make_database`'s, which HerdBaseSettings takes as the defaults of DB_POOL_SIZE,
+# DB_MAX_OVERFLOW, and DB_POOL_PRE_PING, are 5, 10, and pre-ping on. Neither size nor
+# overflow is a default in either run, size differs from overflow in both, and
+# pre-ping is off in one run and on in the other.
+_POOL = {
+    "INFO": (
+        {"DB_POOL_SIZE": "3", "DB_MAX_OVERFLOW": "2", "DB_POOL_PRE_PING": "false"},
+        [3, 2, False],
+    ),
+    "WARNING": (
+        {"DB_POOL_SIZE": "7", "DB_MAX_OVERFLOW": "4", "DB_POOL_PRE_PING": "true"},
+        [7, 4, True],
+    ),
+}
 
 _PROBE = f"""
 import asyncio
@@ -62,14 +80,15 @@ async def send():
                 "/health?token={_QUERY}",
                 headers={{"Authorization": "Bearer {_HEADER}", "Origin": "{_LISTED}"}},
             ),
-            await client.options(
-                "/health",
-                headers={{"Origin": "{_LISTED}", "Access-Control-Request-Method": "GET"}},
-            ),
-            await client.options(
-                "/health",
-                headers={{"Origin": "{_UNLISTED}", "Access-Control-Request-Method": "GET"}},
-            ),
+        ]
+        for origin in {_ORIGINS + (_UNLISTED,)!r}:
+            responses.append(
+                await client.options(
+                    "/health",
+                    headers={{"Origin": origin, "Access-Control-Request-Method": "GET"}},
+                )
+            )
+        responses += [
             await client.post("/health", content=b"{_BODY}"),
             await client.get("/grants"),
         ]
@@ -96,7 +115,7 @@ print("PROBE-RESULT " + json.dumps(result), flush=True)
 # (method, path, status) of each request the probe sends, in order.
 _REQUESTS = [
     ("GET", "/health", 200),
-    ("OPTIONS", "/health", 200),
+    *[("OPTIONS", "/health", 200) for _ in _ORIGINS],
     ("OPTIONS", "/health", 400),
     ("POST", "/health", 405),
     ("GET", "/grants", 401),
@@ -123,11 +142,11 @@ def _run_probe(config_dir: Path, log_level: str) -> tuple[dict, list[str]]:
     env.update(
         {
             "LOG_LEVEL": log_level,
-            "CORS_ORIGINS": f"https://localhost,{_LISTED}",
+            "CORS_ORIGINS": ",".join(_ORIGINS),
             "DB_SCHEMA": "acl",
             "DATABASE_URL": "postgresql+asyncpg://probe:probe@127.0.0.1:9/probe",
             "HERD_CONFIG_FILE": str(config_dir / "absent.json"),
-            **_POOL_ENV,
+            **_POOL[log_level][0],
         }
     )
     result = subprocess.run(
@@ -163,7 +182,7 @@ def _access_records(lines: list[str]) -> list[dict]:
 
 
 def test_every_request_logs_one_access_line_through_the_json_handler(probe):
-    """OPS-LOG-7 and OPS-LOG-1 as deployed: each request, the two CORS preflights, a
+    """OPS-LOG-7 and OPS-LOG-1 as deployed: each request, the four CORS preflights, a
     405, and a 401 included, writes exactly one `herd.access` line, a JSON object
     carrying `timestamp`, `level`, `service` (`acl`), `logger`, and `message`, with
     `method`, `path` (no query string), `status_code`, and a numeric `duration_ms`. No
@@ -210,22 +229,24 @@ def test_the_root_logger_is_the_json_handler_at_log_level(probe):
 
 
 def test_an_origin_in_cors_origins_is_allowed_and_another_is_not(probe):
-    """IAM-ACL-16: `CORS_ORIGINS` is the comma-separated list of origins acl's CORS
-    middleware allows. With the compose default `https://localhost` plus one more
-    origin, a request and a preflight from the added origin get it back in
-    `Access-Control-Allow-Origin`; a preflight from an origin not in the list is
-    refused with none."""
+    """OPS-CORS-1 for acl: `CORS_ORIGINS` is the comma-separated list of origins acl's
+    CORS middleware allows. With the compose default `https://localhost` and two more
+    origins, a request from the middle one, and a preflight from each of the three
+    (first, middle, and last), get that origin back in `Access-Control-Allow-Origin`;
+    a preflight from an origin not in the list is refused with none."""
     result, _ = probe("INFO")
-    get, listed_preflight, unlisted_preflight = result["answers"][:3]
-    assert get == [200, _LISTED]
-    assert listed_preflight == [200, _LISTED]
-    assert unlisted_preflight == [400, None]
+    answers = result["answers"]
+    preflights = answers[1 : 2 + len(_ORIGINS)]
+    assert preflights == [[200, origin] for origin in _ORIGINS] + [[400, None]]
+    assert answers[0] == [200, _LISTED]
 
 
 def test_the_pool_settings_reach_the_engine_pool(probe):
-    """IAM-ACL-16: `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_PRE_PING` configure the
-    pool of the engine acl's sessions use (`docs/ENV_VARS.md`). Each is set to a value
-    that is not its default, so a setting that does not reach the pool leaves the
-    default there and fails."""
-    result, _ = probe("INFO")
-    assert result["pool"] == [3, 2, False]
+    """OPS-POOL-1 for acl: `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_PRE_PING`
+    configure the pool of the engine acl's sessions use (`docs/ENV_VARS.md`). Each is
+    seen with two values over the two runs (`_POOL`), so a setting that does not reach
+    the pool, one that is fixed in code, and size and overflow passed to each other's
+    places each fail."""
+    for log_level, (_, pool) in _POOL.items():
+        result, _ = probe(log_level)
+        assert result["pool"] == pool, log_level

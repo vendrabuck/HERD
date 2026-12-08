@@ -3115,6 +3115,53 @@ not rendered by this handler; each such detail is its area's rule (OPS-VALID-7 f
 value outside a fixed set). What auth's and config's password fields refuse is
 IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 
+### 8.18 Database connection pool and browser origins
+
+**What it does.** Each backend service keeps a bounded pool of database connections,
+sized by three settings, and answers a browser's cross-origin requests only from the
+web origins an operator lists.
+
+**Surfaces.** `services/common/herd_common/database.py` (`make_database`), called from
+each database service's `app/database.py`; `services/common/herd_common/cors.py`
+(`add_cors_middleware`), called from each service's `app/main.py` but config's; the
+services' `environment` blocks in `docker-compose.yml`.
+
+**Rules.**
+
+- **OPS-POOL-1.** Each service that owns a database (the eleven with an
+  `app/database.py`: acl, ai-orchestrator, auth, cabling, execution, integration,
+  inventory, notifications, reservations, secrets, and user-profile) builds the engine
+  its sessions use through `make_database`, with `DB_POOL_SIZE` as the pool's size,
+  `DB_MAX_OVERFLOW` as its overflow, and `DB_POOL_PRE_PING` as its pre-ping
+  (`docs/ENV_VARS.md`), so that engine holds at most size plus overflow
+  connections.
+  The settings' defaults are `make_database`'s: 5, 10, and pre-ping on;
+  `docker-compose.yml` passes the three to each of the eleven with the same defaults.
+  An SQLite URL (the unit suites) takes the pre-ping only. Issue #1352. \
+  Enforced in: `services/common/herd_common/database.py` (`make_database`, `engine_options`, `DEFAULT_POOL_SIZE`, `DEFAULT_MAX_OVERFLOW`, `DEFAULT_POOL_PRE_PING`); `services/common/herd_common/base_settings.py` (`db_pool_size`, `db_max_overflow`, `db_pool_pre_ping`); `services/acl/app/database.py` (`make_database`); `services/ai-orchestrator/app/database.py` (`make_database`); `services/auth/app/database.py` (`make_database`); `services/cabling/app/database.py` (`make_database`); `services/execution/app/database.py` (`make_database`); `services/integration/app/database.py` (`make_database`); `services/inventory/app/database.py` (`make_database`); `services/notifications/app/database.py` (`make_database`); `services/reservations/app/database.py` (`make_database`); `services/secrets/app/database.py` (`make_database`); `services/user-profile/app/database.py` (`make_database`); `docker-compose.yml` (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_PRE_PING`) \
+  Pinned by: `services/common/tests/test_database.py` (`test_postgres_engine_gets_the_pool_defaults_and_pre_ping`, `test_postgres_engine_takes_the_pool_arguments_it_is_given`, `test_sqlite_size_arguments_are_dropped_because_its_pool_refuses_them`); `services/common/tests/test_base_settings.py` (`test_pool_settings_default_to_five_ten_and_pre_ping`, `test_pool_settings_read_their_env_vars`); `tests/unit/test_compose_capacity.py` (`test_every_service_passes_its_pool_settings_to_make_database`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_the_pool_settings_reach_the_engine_pool`)
+- **OPS-CORS-1.** Each service that serves browsers through the gateway, config
+  excepted, allows cross-origin requests from exactly the origins its `CORS_ORIGINS`
+  setting lists, comma-separated, with spaces around an entry and empty entries
+  dropped, and allows credentials, every method, and every header: a request or a
+  preflight from a listed origin gets that origin back in
+  `Access-Control-Allow-Origin`; a request from any other origin gets no such header,
+  and a preflight from one is refused with 400 and none. Those services are the eleven
+  of OPS-POOL-1; each one's own default is empty, which allows no origin, and
+  `docker-compose.yml` passes `CORS_ORIGINS` to each with the default
+  `https://localhost`. Config, also served through the gateway, is the exception by
+  decision (OPS-CONFIG-21, and the `herd_common.cors` module docstring): it allows any
+  origin and no credentials. Of the eleven, only acl and reservations have a test that
+  sees their own CORS answer; for the other nine, nothing beyond their `app/main.py`
+  shows the call. \
+  Enforced in: `services/common/herd_common/cors.py` (`add_cors_middleware`); `services/acl/app/main.py` (`add_cors_middleware`); `services/ai-orchestrator/app/main.py` (`add_cors_middleware`); `services/auth/app/main.py` (`add_cors_middleware`); `services/cabling/app/main.py` (`add_cors_middleware`); `services/execution/app/main.py` (`add_cors_middleware`); `services/integration/app/main.py` (`add_cors_middleware`); `services/inventory/app/main.py` (`add_cors_middleware`); `services/notifications/app/main.py` (`add_cors_middleware`); `services/reservations/app/main.py` (`add_cors_middleware`); `services/secrets/app/main.py` (`add_cors_middleware`); `services/user-profile/app/main.py` (`add_cors_middleware`); `docker-compose.yml` (`CORS_ORIGINS`) \
+  Pinned by: `services/common/tests/test_cors.py` (`test_registers_cors_middleware`, `test_add_cors_middleware_parses_origins`, `test_allowed_origin_receives_cors_headers`, `test_disallowed_origin_gets_no_cors_header`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_an_origin_in_cors_origins_is_allowed_and_another_is_not`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_an_origin_in_cors_origins_is_allowed_and_another_is_not`)
+
+**Out of scope.** Where each schema's tables go and what the start does to them
+(section 8.7); the connection budget compose sets against Postgres's
+`max_connections` (`docs/ENV_VARS.md`, `tests/unit/test_compose_capacity.py`); the
+config service's own CORS rule (OPS-CONFIG-21).
+
 ## 9. Errors
 
 | Status | Error key or detail | When | Rule |
@@ -3250,6 +3297,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `TEMPLATE_CACHE_TTL_SECONDS` (execution) | `300` | Poller template cache (OPS-POLL-10) |
 | `EXECUTION_POLLER_ONLY` (execution) | `false` | Serve no API routes on this replica (OPS-LIVE-2) |
 | `DB_MIGRATE_ON_START` (every database service) | `true` | Upgrade the schema to the build's head at start and refuse a newer one (OPS-SCHEMA-11, OPS-SCHEMA-13) |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_PRE_PING` (every database service) | `5`, `10`, `true` | The size, overflow, and pre-ping of the pool of the engine the service's sessions use (OPS-POOL-1) |
+| `CORS_ORIGINS` (every service but config) | empty in code; `https://localhost` in `docker-compose.yml` | The browser origins the service's CORS middleware allows, comma-separated (OPS-CORS-1) |
 | `SECRETS_KEK` (secrets) | none; required | Key-encryption key, base64 of 32 bytes (OPS-SECRET-15) |
 | `SECRETS_KEK_PREVIOUS` (secrets) | empty | Previous key during a key rotation (OPS-SECRET-16) |
 | `UTILIZATION_MAX_SPAN_DAYS` (reservations) | `366` | Longest report window; 0 disables; a negative value stops startup (OPS-REPORT-1) |
@@ -3268,8 +3317,8 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
-| Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py` | httpx against the app |
+| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
+| Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py`; `services/reservations/tests/test_service_wiring_as_deployed.py` and `services/acl/tests/test_service_wiring_as_deployed.py` (`app.main` imported in a subprocess with what compose passes: the JSON log, the access log, and CORS, and for acl the pool); `services/acl/tests/test_schema_start_as_deployed.py` (acl's start through its own lifespan in a subprocess, on a fresh schema and on one a newer build stamped) | httpx against the app |
 | Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
 | Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py` | No browser test covers the health badge or the help link |
@@ -3302,6 +3351,11 @@ client tests run (a closed port, then a listener on it); the live test
 `tests/integration/test_consumer_start_retry_live.py` runs in CI's `integration` job
 against the CI stack, not on the host that wrote it. Load and browser tests do not
 apply: the retry runs once per failed start, before any event.
+
+OPS-POOL-1 and OPS-CORS-1 were written with the acl, reservations, and common suites
+and the `tests/unit/` guards run; no stack was started, so neither was seen through
+the gateway, and no load or browser test applies: both are fixed when a process
+starts.
 
 OPS-SCHEMA-11 to OPS-SCHEMA-15 (issue #1349) were written with their unit, socket, and
 wiring tests run and their live-Postgres suite run against a throwaway PostgreSQL 16;
