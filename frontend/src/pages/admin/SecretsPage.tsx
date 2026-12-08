@@ -11,7 +11,7 @@ import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
-import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { adminSecrets, secretInUseHypervisors, secretTypeLabel } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import type { SecretSummary } from "@/types/secret.types";
@@ -170,7 +170,7 @@ export function SecretsPage() {
                         </td>
                         <td className="px-4 py-3 text-gray-600">{secretTypeLabel(secret.type)}</td>
                         <td className={`px-4 py-3 text-gray-600 ${BREAK_ANYWHERE_CLASS}`}>
-                          <bdi>{secret.description ?? ""}</bdi>
+                          <bdi>{containedText(secret.description ?? "")}</bdi>
                         </td>
                         <td className="px-4 py-3 text-gray-600">{secret.key_version}</td>
                         <td className="px-4 py-3 text-gray-500">{new Date(secret.updated_at).toLocaleString()}</td>

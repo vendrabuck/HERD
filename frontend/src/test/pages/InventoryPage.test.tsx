@@ -1110,7 +1110,7 @@ describe("InventoryPage", () => {
       await waitFor(() => expect(toastModule.default.error).toHaveBeenCalledTimes(1));
       const [message, options] = vi.mocked(toastModule.default.error).mock.calls[0];
       expect(toastText(message)).toBe(
-        "Device duplicated, but 1 of 1 port(s) failed to copy: \u2068eth0\u2069 (port copy failed).",
+        "Device duplicated, but 1 of 1 port(s) failed to copy: \u2068eth0\u2069 (\u2068port copy failed\u2069).",
       );
       expect(options).toEqual({ className: BREAK_ANYWHERE, duration: Infinity });
       expect(toastModule.default.success).not.toHaveBeenCalled();
@@ -1364,7 +1364,7 @@ describe("InventoryPage", () => {
       ]);
       expect(toast).toEqual({
         kind: "error",
-        text: `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso("eth0")} (Unknown fields: duplex).`,
+        text: `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso("eth0")} (${iso("Unknown fields: duplex")}).`,
         options: UNTIL_DISMISSED,
       });
     });
@@ -1384,7 +1384,7 @@ describe("InventoryPage", () => {
       expect(sent.ports.map((b) => b.field_data)).toEqual([{ speed: "10G" }]);
       expect(toast).toEqual({
         kind: "error",
-        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (Required field missing: mtu).`,
+        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (${iso("Required field missing: mtu")}).`,
         options: UNTIL_DISMISSED,
       });
     });
@@ -1435,7 +1435,7 @@ describe("InventoryPage", () => {
       expect(sent.ports.map((b) => b.field_data)).toEqual([{ speed: "10G", duplex: "full" }]);
       expect(toast).toEqual({
         kind: "error",
-        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (Unknown fields: duplex).`,
+        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (${iso("Unknown fields: duplex")}).`,
         options: UNTIL_DISMISSED,
       });
     });
