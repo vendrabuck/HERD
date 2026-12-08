@@ -260,13 +260,15 @@ jobs:
       # between the Postgres-live phase and the load test needs either lab
       # container, so both stay up, unused, until here. Same
       # shared Makefile collector as the CI integration job (_collect-
-      # stack-diagnostics), so the two jobs cannot drift apart.
+      # stack-diagnostics), so the two jobs cannot drift apart; the NOS lab's
+      # collector (_collect-nos-lab-diagnostics: container logs, the FRR node's
+      # processes, its zebra and staticd log files; issue #1837) is shared with
+      # ci.yml's nos-dialect job the same way.
       - name: Collect stack diagnostics
         if: failure()
         run: |
           make _collect-stack-diagnostics
-          docker compose -p herd-nos-test -f infra/nos-test/docker-compose.yml \
-            logs --tail 400 > nos-lab-logs.txt 2>&1 || true
+          make _collect-nos-lab-diagnostics
           docker compose -p herd-oidc-test -f infra/oidc-test/docker-compose.yml \
             logs --tail 400 > oidc-lab-logs.txt 2>&1 || true
 
@@ -281,6 +283,7 @@ jobs:
             compose-logs.txt
             logs-*.txt
             nos-lab-logs.txt
+            nos-frr-*.txt
             oidc-lab-logs.txt
             e2e-artifacts/**
           retention-days: 7

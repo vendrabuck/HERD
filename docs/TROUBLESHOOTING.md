@@ -1358,6 +1358,20 @@ attached to the node's own staticd. The checked-in compose file runs the node un
 compose file; `make nos-reset` recreates it. `docs/NOS_LAB.md` ("The two nodes") has the
 mechanism.
 
+### NOS lab: every FRR test fails at setup with `lab zebra is down`
+
+The FRR node answers SSH but its zebra daemon does not: `docker exec nos-test-frr vtysh -c
+'show ip route summary'` printed `zebra is not running`. staticd may still accept routes,
+but nothing installs them, so the suites stop before any route assertion. zebra's own log
+is `/var/log/frr/zebra.log` in the node (`docker exec nos-test-frr cat
+/var/log/frr/zebra.log`, or `make _collect-nos-lab-diagnostics`, which also copies
+staticd's log and the node's process list); the container log (`make nos-logs`) holds
+watchfrr's `zebra state -> down` line. watchfrr restarts zebra after about a minute, and
+the healthcheck reports the node unhealthy until then; `make nos-reset` reboots the lab.
+`could not ask the lab's zebra whether it is up` means the probe itself failed (no
+`docker`, no such container, a timeout), not that zebra is down. `docs/NOS_LAB.md`
+("The FRR node's health and daemon logs") has the detail.
+
 ## Logs and where to look
 
 - **Global tail**: `make logs` (every container of the stack that is running: the dev stack, or the gate stack a `make everything` left serving; `make logs SERVICE=<service>` for one).

@@ -58,6 +58,7 @@ test_frr_l3_driver_live.py.
 from __future__ import annotations
 
 import asyncio
+import functools
 import ipaddress
 import os
 import random
@@ -136,6 +137,10 @@ def _stack_reachable() -> bool:
 
 
 _NOS_REQUIRED = os.getenv("HERD_TEST_NOS_REQUIRED", "") not in ("", "0")
+
+# frr_zebra_up (tests/nos_lab/conftest.py, issue #1837) fails every test here
+# with "lab zebra is down" when the node answers but its zebra does not.
+pytestmark = pytest.mark.usefixtures("frr_zebra_up")
 
 
 def _credentials_accepted() -> bool:
@@ -945,6 +950,7 @@ async def test_rejected_route_records_a_failed_execution_run_via_stack_api():
 # ---------------------------------------------------------------------------
 
 
+@functools.cache
 def _vrf_fixture_reason() -> str:
     """Empty when the lab node carries the VRF fixture; otherwise the reason.
 
@@ -952,7 +958,8 @@ def _vrf_fixture_reason() -> str:
     (tests/nos_lab/test_frr_l3_driver_live.py): the fixture needs the DOCKER
     HOST's vrf and dummy kernel modules, which a container cannot load for
     itself, so a host without them gets a visible SKIP naming the remedy rather
-    than a red test that says nothing about the cause.
+    than a red test that says nothing about the cause. Asked once, by the first
+    test that needs it (`_vrf_fixture_present`), never at import.
     """
     try:
         links = subprocess.run(
@@ -973,10 +980,17 @@ def _vrf_fixture_reason() -> str:
     return ""
 
 
-_VRF_FIXTURE_REASON = _vrf_fixture_reason()
+@pytest.fixture
+def _vrf_fixture_present(_require_nos_lab_and_stack: None) -> None:
+    """Skip the test when the lab node carries no VRF fixture. It runs after the
+    lab-and-stack gate, so an unreachable lab gets that gate's message, not this
+    probe's."""
+    reason = _vrf_fixture_reason()
+    if reason:
+        pytest.skip(reason)
 
 
-@pytest.mark.skipif(bool(_VRF_FIXTURE_REASON), reason=_VRF_FIXTURE_REASON)
+@pytest.mark.usefixtures("_vrf_fixture_present")
 async def test_vrf_routing_intent_installs_in_the_real_vrf_via_stack_api():
     suffix = uuid.uuid4().hex[:8]
     token = await _login()

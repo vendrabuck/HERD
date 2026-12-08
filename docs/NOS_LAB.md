@@ -82,6 +82,56 @@ neither service has a named volume, so `docker compose down` (via
 checked-in baseline. A broken node is fixed with `make nos-reset`, never by
 hand-repairing a stateful container.
 
+## The FRR node's health and daemon logs
+
+The FRR node is healthy only while three probes pass (issue #1837):
+
+- `vtysh -c 'show version'`: vtysh reaches at least one FRR daemon. vtysh
+  answers this while any daemon is connected, so it says nothing about zebra.
+- `vtysh -c 'show ip route summary'`: zebra answers. It is a zebra-only
+  command, so with zebra down vtysh prints `zebra is not running` and exits 1.
+  A nightly run (2026-12-07) lost zebra one second after boot while staticd
+  stayed up; the node was reported healthy, staticd accepted every route, none
+  was installed, and three FRR feature tests failed on route assertions. With
+  this probe `make nos-up` waits until watchfrr has restarted zebra (about a
+  minute later), within the healthcheck's 90 s retry budget. Nothing asks
+  staticd on its own.
+- `nc -z localhost 22`: sshd still listens (issue #783).
+
+The suites carry a second line for a zebra that dies after the node was
+reported healthy. Every FRR test under `tests/nos_lab/` uses the session
+fixture `frr_zebra_up` (`tests/nos_lab/conftest.py`), and no SR Linux test does.
+When the FRR node's SSH port answers, the fixture runs the same
+`show ip route summary` once per session through `docker exec`. If vtysh says
+zebra is not running, every FRR test fails at setup with one message,
+`lab zebra is down: ...`, naming zebra's log file. If the probe cannot run at
+all (no `docker`, no such container, a timeout), the message is
+`could not ask the lab's zebra whether it is up: ...` instead, and the tests
+fail just the same. An unreachable node is still each suite's own precondition:
+a skip, or a failure under `HERD_TEST_NOS_REQUIRED=1`.
+
+zebra and staticd each log to a file in the node, `/var/log/frr/zebra.log` and
+`/var/log/frr/staticd.log`, so the reason a daemon exits is on record. The FRR
+Dockerfile appends `--log file:<path>` to `zebra_options` and `staticd_options`
+in `/etc/frr/daemons`, which frrcommon.sh passes to every start and every
+watchfrr restart, and fails the build if either line no longer matches. The
+lab still has no `frr.conf`, on purpose:
+
+- frrcommon.sh starts each daemon with `-d`, and a daemon in that mode points
+  its stdout and stderr at `/dev/null`, so `log stdout` would record nothing.
+  The container log shows only watchfrr's own lines, such as
+  `zebra state -> down : unexpected read error`.
+- an `/etc/frr/frr.conf` makes vtysh treat the config as integrated, so every
+  `write memory` would go through watchfrr and print other text than the
+  per-daemon saves the frr_mgmt driver and its live tests read today.
+
+`make _collect-nos-lab-diagnostics` writes the lab's container logs
+(`nos-lab-logs.txt`), the FRR node's process list (`nos-frr-ps.txt`), and both
+daemon logs (`nos-frr-zebra-log.txt`, `nos-frr-staticd-log.txt`) to `DIAG_DIR`
+(the current directory by default); every collector tolerates a lab that is
+gone. ci.yml's `nos-dialect` job and nightly.yml's full-stack job both run it
+when a step failed and upload the files with their failure artifacts.
+
 ## Make targets
 
 - `make nos-up`, start both nodes and wait until healthy (builds the FRR
@@ -298,6 +348,19 @@ make nos-detach
   covers `ConnectionResetError`, `EOFError`, `NetmikoTimeoutException`) at
   most three times two seconds apart and never retries an authentication
   failure; a driver under test still opens its own session unwrapped.
+- `tests/unit/test_nos_lab_frr_health.py`, static plus local, runs in CI with
+  no lab (issue #1837): pins that the FRR healthcheck asks zebra with the same
+  command the pre-flight asks, that the Dockerfile logs zebra and staticd to
+  files under `/var/log/frr` and the lab carries no `frr.conf`, that
+  `make _collect-nos-lab-diagnostics` collects the process list and every
+  daemon log and both workflows run it on failure and upload what it writes,
+  and that every FRR test (and no SR Linux test) uses `frr_zebra_up`; runs
+  the fixture through pytester and pins the pre-flight's messages with the
+  `docker exec` faked. Each scan is attacked with broken and honest edits.
+- `tests/unit/test_nos_lab_no_import_time_subprocess.py`, static, runs in CI
+  (issue #1837): an AST scan that fails when a module under `tests/nos_lab/`
+  starts a process (`subprocess`, `os.system`, `os.popen`) at import, so
+  collecting the suites never shells out to Docker.
 - `tests/unit/test_seed_nos_lab_driver.py`, static, runs in CI with no lab
   or stack: pins that `seedtools.nos_lab`'s `seed_nos_lab` zips the
   real `drivers/srl_l2` and `drivers/frr_l3` packages from disk (never
@@ -360,7 +423,8 @@ cannot drift:
   suites that drive one driver against one lab node over SSH, with no HERD
   stack involved. Runs on every pull request from the `nos-dialect` job in
   `.github/workflows/ci.yml`, which boots the lab, runs the suites
-  hard-required (`HERD_TEST_NOS_REQUIRED=1`), uploads the lab logs as the
+  hard-required (`HERD_TEST_NOS_REQUIRED=1`), uploads the lab logs, the FRR
+  node's process list, and its zebra and staticd logs as the
   `nos-dialect-logs` artifact if anything fails, and stops the lab again.
   The job is advisory: the branch-protection ruleset requires only `backend`
   and `frontend`, so a red run reports without blocking a merge. Run locally

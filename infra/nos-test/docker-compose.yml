@@ -139,15 +139,27 @@ services:
     ports:
       - "${HERD_TEST_FRR_PORT:-2224}:22"
     healthcheck:
-      # Proves vtysh is actually usable over the daemons FRR just started,
-      # not just that sshd is listening: a container whose zebra/staticd
-      # sockets are not up yet lets you SSH in but then fails vtysh with
-      # "failed to connect to any daemons". The `nc -z` probe (issue #783)
-      # closes the other gap: start.sh's own `set -e` plus sshd check
-      # already stops the container on a dead sshd at boot, but this
-      # healthcheck also catches sshd dying LATER, after boot succeeded,
-      # when vtysh alone would still report healthy.
-      test: ["CMD-SHELL", "vtysh -c 'show version' >/dev/null 2>&1 && nc -z localhost 22"]
+      # Three probes, all of which must pass:
+      # - `show version` proves vtysh reaches at least one daemon: a container
+      #   whose daemon sockets are not up yet lets you SSH in but then fails
+      #   vtysh with "failed to connect to any daemons". It does NOT prove
+      #   zebra is up; vtysh answers it while any daemon is connected.
+      # - `show ip route summary` (issue #1837) proves ZEBRA answers. It is a
+      #   zebra-only command, so with zebra down vtysh prints "zebra is not
+      #   running" and exits 1. A nightly run lost zebra one second after boot
+      #   while staticd stayed up, and the `show version` probe alone reported
+      #   the node healthy. With this probe the node stays unhealthy until
+      #   watchfrr restarts zebra. Nothing here asks staticd.
+      # - `nc -z` (issue #783): start.sh's own `set -e` plus sshd check stops
+      #   the container on a dead sshd at boot, and this catches sshd dying
+      #   LATER, after boot succeeded.
+      # zebra's and staticd's own logs are files in the node (see the
+      # Dockerfile); docs/NOS_LAB.md has the detail.
+      test:
+        [
+          "CMD-SHELL",
+          "vtysh -c 'show version' >/dev/null 2>&1 && vtysh -c 'show ip route summary' >/dev/null 2>&1 && nc -z localhost 22",
+        ]
       interval: 3s
       timeout: 5s
       retries: 30
