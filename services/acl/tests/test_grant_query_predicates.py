@@ -33,8 +33,10 @@ Three cases are not a plain foreign-row check, and say why where they are:
   own, since a foreign row naming the matching row's resource would be hidden by the
   query's `distinct`.
 - `get_accessible_resources` counts a `manage` grant for a `view` list and for a
-  `manage` list only; `GET /resources` takes the permission as free text, so a list for
-  a permission no grant can hold is asked as well.
+  `manage` list only. The function takes the permission as free text, so it is also
+  asked for a permission no grant can hold; `GET /resources` refuses such a permission
+  with 422 (issue #1852, `test_permission_and_type_values.py`), so the route is asked
+  for the two it takes.
 """
 
 import uuid
@@ -436,8 +438,13 @@ async def test_resources_route_leaves_out_a_row_one_column_away(db, client, colu
     assert resp.json() == [{"resource_type": "device", "resource_id": str(RESOURCE)}]
 
 
+# The same through `GET /resources`, for the two permissions it takes; it refuses
+# `edit` with 422 (issue #1852).
+MANAGE_GRANT_LISTED_BY_ROUTE = [("view", [RESOURCE]), ("manage", [RESOURCE])]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("permission", "listed"), MANAGE_GRANT_LISTED)
+@pytest.mark.parametrize(("permission", "listed"), MANAGE_GRANT_LISTED_BY_ROUTE)
 async def test_resources_route_counts_a_manage_grant_for_view_and_manage_only(
     db, client, permission, listed
 ):
