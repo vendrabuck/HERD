@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit._signals import _default_signals, _started_with
 from tests.unit.test_gate_summary import Processes, _no_core_files, wait_until
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run_bounded.py"
@@ -146,7 +147,8 @@ def test_the_suite_s_own_status_is_the_script_s(processes, status):
 
 
 def test_a_suite_that_dies_by_a_signal_reads_128_plus_n_as_a_shell_reports_it(processes):
-    run = _Run(processes)
+    # SIGUSR1 at its default and unblocked in the script, so in the suite it execs.
+    run = _Run(processes, preexec_fn=_started_with("SIGUSR1", signal.SIG_DFL))
     pid, _ = run.wait_started()
     os.kill(pid, signal.SIGUSR1)
     assert run.run.wait() == 128 + signal.SIGUSR1
@@ -289,6 +291,7 @@ def test_each_signal_handled_is_sent_on_exactly_once_wherever_its_handler_runs(t
         capture_output=True,
         text=True,
         timeout=60,
+        preexec_fn=_default_signals,
     )
     sent = [
         tuple(int(w) for w in line.split()) for line in (tmp_path / "sent").read_text().splitlines()

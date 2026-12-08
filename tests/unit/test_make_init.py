@@ -16,11 +16,14 @@ The rules are the script's module docstring. What is pinned here:
 - the errors (a read-only directory, a missing template, a directory in place of the
   file, a file that appears while the script runs, no arguments) name paths and
   reasons only, write nothing, and leave no temporary file;
-- a SIGINT, SIGTERM, or SIGHUP during the write: with the script started with the
-  signal at its default it stops the run, writes nothing, and leaves no temporary
-  file; started with it ignored, the signal stays ignored and the run completes. Each
-  test sets the disposition its script starts with, so the result does not depend on
-  what the pytest process inherited;
+- a SIGINT, SIGTERM, SIGHUP, or SIGQUIT the moment the temporary file is created and
+  during its write, and with no hard links the moment the new `.env` is created and
+  during its write: with the script started with the signal at its default it stops
+  the run, writes nothing, and leaves no temporary file and no empty or partial
+  `.env`; started with it ignored, the signal stays ignored and the run completes.
+  Each test sets the disposition its script starts with (`tests/unit/_signals.py`),
+  so the result does not depend on what the pytest process inherited, and asserts the
+  marker its hook writes after sending the signal, so a hook never reached fails;
 - output: each key it set is named, no generated value is printed but the superadmin
   password, printed once;
 - the generated values: drawn from the `secrets` module, in an alphabet that needs no
@@ -76,7 +79,7 @@ import yaml
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
 
-from tests.unit.test_gate_summary import _default_signals
+from tests.unit._signals import _started_with
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "init_env.py"
@@ -873,73 +876,136 @@ def test_a_failed_write_leaves_no_temporary_file(tmp_path):
     assert list(created.iterdir()) == []
 
 
-# Signals the script's own process from inside the temporary file's fsync: the
-# signal lands while the new content is written and before it is in place.
-_SIGNAL_IN_FSYNC = """
+# The signal tests send a signal to the script's own process at a named point of a
+# write. `run_cli`'s prelude replaces one function the script calls at that point with
+# a wrapper that sends the signal and then, in a `finally`, writes a marker file, so
+# the marker exists once the signal was sent, whether the script's handler raised
+# right there or the signal waited (held, or ignored). Every signal test asserts the
+# marker, so a test whose hook was never reached fails instead of passing without a
+# signal. The hook points are implementation details of scripts/init_env.py: when the
+# script stops calling the hooked function at a point (`os.fsync` replaced by
+# `os.fdatasync`, say, or the files created by another call than `os.open`), point
+# the hook in `_HOOKS` at what it calls there now.
+_SEND = """
 import os, signal
-_real = os.fsync
+def _send():
+    try:
+        os.kill(os.getpid(), signal.{name})
+    finally:
+        open({marker!r}, "w").close()
+"""
+
+# The nth call of os.fsync: the first is the temporary file's, the second (with no
+# hard links) the exclusively created `.env`'s; the signal lands while that file's
+# content is written.
+_IN_FSYNC = """
+_real_fsync = os.fsync
+_fsyncs = []
 def _fsync(fd):
-    os.fsync = _real
-    os.kill(os.getpid(), signal.{name})
-    return _real(fd)
+    _fsyncs.append(fd)
+    if len(_fsyncs) == {nth}:
+        os.fsync = _real_fsync
+        _send()
+    return _real_fsync(fd)
 os.fsync = _fsync
 """
 
-_STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"]
+# Right after os.open has created the named file (the temporary file inside
+# tempfile.mkstemp, or the exclusively created `.env`), before the script has the
+# descriptor: the gap between a file's creation and the code that removes it.
+_AFTER_OPEN = """
+_real_open = os.open
+def _open(path, flags, mode=0o777, *, dir_fd=None):
+    fd = _real_open(path, flags, mode, dir_fd=dir_fd)
+    if os.path.basename(os.fspath(path)).{test}:
+        os.open = _real_open
+        _send()
+    return fd
+os.open = _open
+"""
+
+# The file system has no hard links: the script creates the new `.env` with O_EXCL.
+_NO_LINKS = """
+def _no_links(source, target):
+    raise PermissionError(1, "Operation not permitted")
+os.link = _no_links
+"""
+
+_HOOKS = {
+    "temporary-file-created": _AFTER_OPEN.format(test="startswith('.env.init-')"),
+    "temporary-file-fsync": _IN_FSYNC.format(nth=1),
+    "exclusive-file-created": _NO_LINKS + _AFTER_OPEN.format(test="__eq__('.env')"),
+    "exclusive-file-fsync": _NO_LINKS + _IN_FSYNC.format(nth=2),
+}
+_TEMPORARY_POINTS = ["temporary-file-created", "temporary-file-fsync"]
+_EXCLUSIVE_POINTS = ["exclusive-file-created", "exclusive-file-fsync"]
+
+_STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
 
 
-def _started_with(name: str, disposition):
-    """A preexec_fn: the script starts with the signal `name` at `disposition`, the
-    other signals the gate acts on at their defaults, and all of them unblocked,
-    whatever this test process inherited. A process keeps an ignored signal through
-    fork and exec, and a shell without job control starts a command run with `&`
-    with SIGINT and SIGQUIT ignored (`nohup` ignores SIGHUP), so without this the
-    test would check the disposition of whoever started pytest, not the one it names."""
+def _prelude(name: str, point: str, marker: Path) -> str:
+    return _SEND.format(name=name, marker=str(marker)) + _HOOKS[point]
+
+
+def _start(name: str, disposition):
+    """`_started_with`, and no core file: a SIGQUIT the script failed to handle would
+    otherwise be free to dump one in the test's working directory."""
+    started = _started_with(name, disposition)
 
     def prepare() -> None:
-        _default_signals()
-        signal.signal(getattr(signal, name), disposition)
+        started()
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
 
     return prepare
 
 
+def _signalled(tmp_path: Path, env_file: Path, name: str, point: str, disposition, tag: str):
+    """The script on `env_file`, sent `name` at `point`, started with `name` at
+    `disposition`; asserts the signal was sent."""
+    marker = tmp_path / f"sent-{tag}"
+    result = run_cli(
+        "--env-file",
+        str(env_file),
+        "--example",
+        str(EXAMPLE),
+        prelude=_prelude(name, point, marker),
+        preexec_fn=_start(name, disposition),
+    )
+    assert marker.exists(), (
+        f"no marker from the hook at {point} (status {result.returncode}): the hook was "
+        "never reached, or the signal ended the script before any cleanup ran"
+    )
+    return result
+
+
+@pytest.mark.parametrize("point", _TEMPORARY_POINTS)
 @pytest.mark.parametrize("name", _STOP_SIGNALS)
-def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name):
+def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name, point):
     env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
     os.chmod(env_file, 0o644)
-    prelude = _SIGNAL_IN_FSYNC.format(name=name)
-    default = _started_with(name, signal.SIG_DFL)
-    args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
-    result = run_cli(*args, prelude=prelude, preexec_fn=default)
-    assert result.returncode == 128 + getattr(signal, name)
+    result = _signalled(tmp_path, env_file, name, point, signal.SIG_DFL, "existing")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
     assert result.stderr == "make init: interrupted\n"
     assert env_file.read_text() == "POSTGRES_USER=herd\n"
     assert leftovers(tmp_path) == []
     created = tmp_path / "new"
     created.mkdir()
-    fresh = run_cli(
-        "--env-file",
-        str(created / ".env"),
-        "--example",
-        str(EXAMPLE),
-        prelude=prelude,
-        preexec_fn=default,
-    )
-    assert fresh.returncode == 128 + getattr(signal, name)
+    fresh = _signalled(tmp_path, created / ".env", name, point, signal.SIG_DFL, "new")
+    assert fresh.returncode == 128 + getattr(signal, name), fresh.stderr
+    assert fresh.stderr == "make init: interrupted\n"
     assert list(created.iterdir()) == []
 
 
+@pytest.mark.parametrize("point", _TEMPORARY_POINTS)
 @pytest.mark.parametrize("name", _STOP_SIGNALS)
-def test_a_signal_ignored_when_it_starts_stays_ignored_and_the_run_completes(tmp_path, name):
-    # The same signal at the same point, to a script started with it ignored (a
-    # background job's SIGINT, a `nohup` SIGHUP): it stops nothing, and the run writes
-    # the file and ends as it would have without it.
+def test_a_signal_ignored_when_it_starts_stays_ignored_and_the_run_completes(tmp_path, name, point):
+    # The same signal at the same point, to a script started with it ignored (the
+    # SIGINT and SIGQUIT of a command a shell without job control runs with `&`, a
+    # `nohup` SIGHUP): it stops nothing, and the run writes the file and ends as it
+    # would have without it.
     env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
     os.chmod(env_file, 0o644)
-    prelude = _SIGNAL_IN_FSYNC.format(name=name)
-    ignored = _started_with(name, signal.SIG_IGN)
-    args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
-    result = run_cli(*args, prelude=prelude, preexec_fn=ignored)
+    result = _signalled(tmp_path, env_file, name, point, signal.SIG_IGN, "existing")
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     filled = values(env_file)
@@ -949,18 +1015,37 @@ def test_a_signal_ignored_when_it_starts_stays_ignored_and_the_run_completes(tmp
     assert leftovers(tmp_path) == []
     created = tmp_path / "new"
     created.mkdir()
-    fresh = run_cli(
-        "--env-file",
-        str(created / ".env"),
-        "--example",
-        str(EXAMPLE),
-        prelude=prelude,
-        preexec_fn=ignored,
-    )
+    fresh = _signalled(tmp_path, created / ".env", name, point, signal.SIG_IGN, "new")
     assert fresh.returncode == 0, fresh.stderr
     assert sorted(p.name for p in created.iterdir()) == [".env"]
     assert mode(created / ".env") == 0o600
     assert all(values(created / ".env")[key] for key in ALWAYS | NEW_FILE)
+
+
+@pytest.mark.parametrize("disposition", ["default", "ignored"])
+@pytest.mark.parametrize("point", _EXCLUSIVE_POINTS)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_without_hard_links_a_signal_leaves_no_empty_or_partial_file(
+    tmp_path, name, point, disposition
+):
+    # With no hard links the new `.env` itself is created first and then written. A
+    # signal at its default, from the moment the file exists to its last fsync, stops
+    # the run and leaves no `.env` and no temporary file; one the script started with
+    # ignored stops nothing, and the run writes the whole file.
+    created = tmp_path / "new"
+    created.mkdir()
+    ignored = disposition == "ignored"
+    how = signal.SIG_IGN if ignored else signal.SIG_DFL
+    result = _signalled(tmp_path, created / ".env", name, point, how, "new")
+    if ignored:
+        assert result.returncode == 0, result.stderr
+        assert sorted(p.name for p in created.iterdir()) == [".env"]
+        assert mode(created / ".env") == 0o600
+        assert all(values(created / ".env")[key] for key in ALWAYS | NEW_FILE)
+    else:
+        assert result.returncode == 128 + getattr(signal, name), result.stderr
+        assert result.stderr == "make init: interrupted\n"
+        assert list(created.iterdir()) == []
 
 
 @pytest.mark.parametrize("appears", ["file", "link"])

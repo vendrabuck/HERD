@@ -85,7 +85,9 @@ script never creates or edits an ignore file. Errors go to standard error and na
 only paths and the system's reason, never file data. No value is ever passed on a
 command line. The exit status is 0 when the run ended normally (whether or not it
 changed the file), 1 on an error (nothing is written then), 2 on a usage error, and
-128 plus the signal number when SIGINT, SIGTERM, or SIGHUP stopped it.
+128 plus the signal number when SIGINT, SIGTERM, SIGHUP, or SIGQUIT stopped it (a
+SIGQUIT ends the run like the other three, with status 131 and no core dump, which
+this script has no use for).
 
 The file is replaced, not rewritten in place, so a failure part way (a full disk)
 leaves the old file whole; the replacement keeps the old file's mode, all of its
@@ -93,14 +95,22 @@ permission bits, but belongs to the user who ran `make init`. A symbolic link is
 followed and its target replaced. The new content is first written to a temporary
 file `.env.init-<random>` in the same directory, mode 0600 while it is written and
 the final mode (0600, or the old file's) once it is (a write would clear set-ID
-bits set before it); an error, SIGINT, SIGTERM, or SIGHUP removes it before the
-script exits. One of those three signals that the script was started with ignored
-stays ignored, as GNU make keeps it: a command a shell without job control runs with
-`&` starts with SIGINT ignored, and `nohup` ignores SIGHUP, so such a signal neither
-stops the run nor removes the file, and the run ends as it would have without it.
-Only SIGKILL (or a crash of the machine) can leave one behind: it
-holds a complete or partial copy of the new file, credentials included, and is safe
-to delete.
+bits set before it); an error, SIGINT, SIGTERM, SIGHUP, or SIGQUIT removes it before
+the script exits. Where the file system has no hard links, the same four also remove
+the `.env` the script is creating with O_EXCL when one arrives while it is written, so
+none of them leaves an empty or partly written `.env`. The script holds (blocks) those
+four signals from just before it creates either file until the code that removes it
+is in place, so one that arrives in between is acted on there. One of those
+four signals that the script was started with ignored stays ignored, as GNU make
+keeps it: a command a shell without job control runs with `&` starts with SIGINT and
+SIGQUIT ignored, and `nohup` ignores SIGHUP, so such a signal neither stops the run
+nor removes the file, and the run ends as it would have without it. What can still
+leave the temporary file behind, or, where the file system has no hard links, an
+empty or partly written `.env`: SIGKILL, a crash of the machine, and any other signal
+whose default action ends the process and that the script neither handles nor
+ignores (SIGUSR1 and SIGALRM are two), and a second signal that arrives while the
+removal a first one started runs. A temporary file left behind holds a complete
+or partial copy of the new file, credentials included, and is safe to delete.
 
 CONFIG_ADMIN_PASSWORD, the only other value the dev override supplies a default for,
 is deliberately not filled (NOT_FILLED). tests/unit/test_make_init.py reads
@@ -126,6 +136,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 PREFIX = "make init:"
+# The signals `main` stops the run on besides SIGINT (Python's KeyboardInterrupt),
+# each only when the script was not started with it ignored; `_hold_signals` holds
+# these and SIGINT.
+STOP_SIGNAL_NAMES = ("SIGTERM", "SIGHUP", "SIGQUIT")
+HELD_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGINT", *STOP_SIGNAL_NAMES) if hasattr(signal, name)
+)
 NEW_FILE_MODE = 0o600
 TEMP_PREFIX = ".env.init-"
 BOM = "﻿"
@@ -201,7 +218,7 @@ class InitError(Exception):
 
 
 class Interrupted(BaseException):
-    """SIGTERM or SIGHUP, raised so every cleanup block runs as for SIGINT."""
+    """SIGTERM, SIGHUP, or SIGQUIT, raised so every cleanup block runs as for SIGINT."""
 
     def __init__(self, signum: int):
         super().__init__(signum)
@@ -383,28 +400,57 @@ def _read(path: Path) -> str:
         raise InitError(f"cannot read {path}: {exc.strerror or exc}") from None
 
 
-def _write_temp(directory: Path, data: bytes, mode: int) -> str:
+def _hold_signals() -> Optional[set]:
+    """Block the signals the script stops on and return the mask to restore with
+    `_release` (None where the platform has no signal masks). Between a file's
+    creation and the `try` that removes it, a handler that raised would leave the file
+    behind; held, a signal sent in that gap waits, and `_release` inside that `try`
+    raises it there. A handler already due when this is called raises here, before
+    anything exists, with the mask as it was."""
+    if not hasattr(signal, "pthread_sigmask"):
+        return None
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=directory)
-    except OSError as exc:
-        raise InitError(
-            f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
-        ) from None
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            # After the write: a write clears the set-user-ID and set-group-ID bits.
-            os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        _remove(temp)
-        raise InitError(
-            f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
-        ) from None
+        signal.pthread_sigmask(signal.SIG_BLOCK, HELD_SIGNALS)
     except BaseException:
-        _remove(temp)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         raise
+    return previous
+
+
+def _release(previous: Optional[set]) -> None:
+    """Restore the mask `_hold_signals` returned; a held signal is raised here."""
+    if previous is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def _write_temp(directory: Path, data: bytes, mode: int) -> str:
+    held = _hold_signals()
+    try:
+        try:
+            fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=directory)
+        except OSError as exc:
+            raise InitError(
+                f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
+            ) from None
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                _release(held)
+                handle.write(data)
+                handle.flush()
+                # After the write: a write clears the set-user-ID and set-group-ID bits.
+                os.fchmod(handle.fileno(), mode)
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            _remove(temp)
+            raise InitError(
+                f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
+            ) from None
+        except BaseException:
+            _remove(temp)
+            raise
+    finally:
+        _release(held)
     return temp
 
 
@@ -435,24 +481,31 @@ def _create(target: Path, data: bytes) -> None:
 
 
 def _create_exclusive(target: Path, data: bytes) -> None:
+    """Create `target` with O_EXCL and write `data` to it; on an error or a signal the
+    script stops on, the file is removed, so no empty or partial `.env` stays."""
+    held = _hold_signals()
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, NEW_FILE_MODE)
-    except FileExistsError:
-        raise _appeared(target) from None
-    except OSError as exc:
-        raise InitError(f"cannot create {target}: {exc.strerror or exc}") from None
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), NEW_FILE_MODE)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        _remove(str(target))
-        raise InitError(f"cannot write {target}: {exc.strerror or exc}") from None
-    except BaseException:
-        _remove(str(target))
-        raise
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, NEW_FILE_MODE)
+        except FileExistsError:
+            raise _appeared(target) from None
+        except OSError as exc:
+            raise InitError(f"cannot create {target}: {exc.strerror or exc}") from None
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                _release(held)
+                os.fchmod(handle.fileno(), NEW_FILE_MODE)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            _remove(str(target))
+            raise InitError(f"cannot write {target}: {exc.strerror or exc}") from None
+        except BaseException:
+            _remove(str(target))
+            raise
+    finally:
+        _release(held)
 
 
 def _replace(target: Path, data: bytes, mode: int) -> None:
@@ -579,10 +632,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--env-file", required=True, type=Path)
     parser.add_argument("--example", required=True, type=Path)
     args = parser.parse_args(argv)
-    # Python leaves a SIGINT it started with ignored ignored; SIGTERM and SIGHUP get
-    # the same rule here, so a background job or a `nohup` run is not stopped by them.
+    # Python keeps a SIGINT it started with ignored ignored; SIGTERM, SIGHUP, and
+    # SIGQUIT get the same rule here. So a `nohup` run is not stopped by SIGHUP, and a
+    # run its caller started with one of the three ignored is not stopped by that one.
+    # A command started with `&` does not have SIGTERM or SIGHUP ignored: both stop it.
     previous = {}
-    for signame in ("SIGTERM", "SIGHUP"):
+    for signame in STOP_SIGNAL_NAMES:
         signum = getattr(signal, signame, None)
         if signum is None or signal.getsignal(signum) == signal.SIG_IGN:
             continue
