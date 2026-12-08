@@ -701,7 +701,9 @@ deleted, and can be booked.
 - **INV-DEV-15.** Edit copies the device as it stands at that moment into the form, and
   the device page's Save sends only the fields the admin changed since then (name,
   topology type, status, or the whole `field_data` object); a status the admin did not
-  touch is never sent, and a save with no change sends nothing (issue #1020). \
+  touch is never sent, and a save with no change sends nothing (issue #1020), except on
+  a device whose answer Edit copied and whose current answer both carry
+  `field_data_withheld` true, where Save always sends `field_data` (INV-DEV-20). \
   Enforced in: `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`a rename does not write back a status that changed server-side after the page loaded`, `Edit starts from the current device, not the copy taken when the page opened`, `saving with nothing changed sends no request and leaves edit mode`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends only the changed name, trimmed, and never the status`)
 - **INV-DEV-16.** When the device read fails, the device page renders no details, no
@@ -762,12 +764,38 @@ deleted, and can be booked.
   with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
   `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
   list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an
-  update that names `field_data` replaces the value (INV-DEV-9). A port's `field_data`
+  update that names `field_data` replaces the value (INV-DEV-9), which the device
+  page's Save sends for such a device (INV-DEV-20). A port's `field_data`
   has no such rule: a port stored deeper than the bound would still answer 500 on the
   port reads, and no route can store one (the port create, bulk create, and update are
   the only port writes, and INV-COL-7 bounds each). \
   Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
+- **INV-DEV-20.** The device page of a device inventory answered with
+  `field_data_withheld` true (INV-DEV-19) shows a notice, role `status`, above the
+  device's fields in the detail view and in the edit form, headed `Some stored field
+  values are not shown`. It says that part of the device's stored field data is nested
+  too deeply to show and is left out, and that no driver runs against the device until
+  its fields are saved again, or, to a role that cannot edit, until an admin saves its
+  fields again (CFG-EXEC-17); an admin's notice adds `Saving this device replaces the
+  stored field data with the values this page holds, so the values left out are
+  deleted.` The notice follows the device's current answer, so a refetch that answers
+  the flag false removes it, in the edit form too. The edit form's Save sends
+  `field_data` whether or not a field changed (the exception to INV-DEV-15) exactly
+  when both the answer Edit copied and the device's current answer carry the flag
+  true; a save then replaces the stored value (INV-DEV-9) without the keys left out,
+  and the device's next answer has `field_data_withheld` false. When either does not,
+  Save keeps INV-DEV-15: a refetch during the edit that shows the device repaired puts
+  Save back on sending only what changed, and an Edit that copied an answer with the
+  flag false keeps INV-DEV-15 even if a later answer carries it. The inventory list
+  marks such a device's row `Values withheld` beside its name, and its Duplicate says
+  the withheld values were not copied (INV-LIST-20). A flag that is false, missing (an
+  inventory from before issue #1842), or any value but `true` shows no notice and no
+  marker and leaves INV-DEV-15 as it is. No browser end-to-end test covers this: no
+  route stores a `field_data` past the bound (INV-COL-7), so no test can seed such a
+  row through the stack. \
+  Enforced in: `frontend/src/components/devices/FieldDataWithheldNotice.tsx` (`FieldDataWithheldNotice`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`, `FieldDataWithheldNotice`); `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/InventoryPage.tsx` (`DeviceRow`) \
+  Pinned by: `frontend/src/test/components/FieldDataWithheldNotice.test.tsx` (`tells an admin what is left out, that no driver runs, and what saving does`, `tells a user who cannot save that an admin must, and says nothing about saving`, `renders nothing when the flag is %s`); `frontend/src/test/pages/DevicePageFieldDataWithheld.test.tsx` (`shows an admin the notice above the fields, in the detail view and the edit form`, `Save with nothing changed sends the field data the page holds, and the notice goes once it is replaced`, `Save after editing sends the edited field data and every answered key, nothing more`, `Save with nothing changed sends a password field's stored value and a key the template does not define, verbatim`, `a refetch during the edit that shows the device repaired removes the notice, and Save with nothing changed sends nothing`, `a refetch during the edit that still answers the flag true keeps the notice, and Save with nothing changed sends the field data`, `an Edit begun after a repair sends nothing for a save with nothing changed, even when a refetch answers the flag true again`, `tells a user who cannot edit that an admin must save, with no Edit and no saving sentence`, `with the flag %s there is no notice and a save with nothing changed sends nothing`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends the form's field_data when nothing changed`, `sends the edited field_data, and only the other fields that changed`, `sends nothing when nothing changed and nothing is withheld`); `frontend/src/test/pages/InventoryPage.test.tsx` (`marks only the row of a device answered with field_data withheld (INV-DEV-20)`, `with the source's field data withheld %s, copies the answered values and words the toast to match`); `frontend/src/test/lib/deviceCopy.test.ts` (`words outcome %# with the sentence last`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -974,7 +1002,7 @@ connection reads for an expanded row, and Copy's reads of the source's ports and
 `GET /templates/{id}` for its device and port templates). Import and export controls
 and Copy render for admins only. Copy names the new device `Copy of <name>` (cut to
 fit, INV-LIST-16) and sends the source's template, topology type, and `field_data`
-without the keys its template does not define, or all of it as stored when that
+without the keys its template does not define, or all of it as answered when that
 template cannot be read (INV-LIST-20), leaving the status to the default; the Template
 filter pages through the device templates instead of stopping at the first 500
 (issue #1336).
@@ -1088,16 +1116,21 @@ filter pages through the device templates instead of stopping at the first 500
   not a list, a section that is not an object or whose `fields` is not a list, a field
   that is not an object with a string `key`), leaves nothing out: the values are sent as stored and inventory's own check judges
   them, so no key is dropped on a guess and a refusal is reported with its reason. A
+  source answered with `field_data_withheld` true (INV-DEV-19) is copied from the
+  answered `field_data`, which lacks the withheld keys (INV-DEV-20). A
   device create that is refused shows the server's text through `errorDetail`
-  (fallback `Failed to duplicate device`). When no port was refused and nothing was
-  left out, the toast is INV-LIST-16's count. When ports were refused, an error toast
-  that stays until dismissed reads `Device duplicated, but <failed> of <total>
-  port(s) failed to copy:` naming each refused port with the server's reason in
-  parentheses; otherwise, when keys were left out, a success toast that stays until
+  (fallback `Failed to duplicate device`). When no port was refused, nothing was left
+  out, and the source's `field_data_withheld` is not `true`, the toast is INV-LIST-16's
+  count. When ports were refused, an error toast that stays until dismissed reads
+  `Device duplicated, but <failed> of <total> port(s) failed to copy:` naming each
+  refused port with the server's reason in parentheses; otherwise, when keys were left
+  out or the source's `field_data_withheld` is `true`, a success toast that stays until
   dismissed reads `Device duplicated with <total> port(s).` (or `Device
   duplicated.`). Either adds, when keys were left out, `Values with no template field
   were left out:` naming `the device` and each port copied (`port <name>`) with its
-  keys, sorted; a refused port's keys are not listed. Each port name, each key, and
+  keys, sorted; a refused port's keys are not listed. Either ends, when the source's
+  `field_data_withheld` is `true`, with the page's own fixed sentence `Values nested
+  too deeply to show were not copied.` (`COPY_WITHHELD_TEXT`). Each port name, each key, and
   each refused port's reason (the server's text, which can name operator-written keys)
   goes through `isolated`, and both until-dismissed toasts take `BREAK_ANYWHERE_CLASS`
   (CONVENTIONS, Toasts). Each list names at
@@ -1106,8 +1139,8 @@ filter pages through the device templates instead of stopping at the first 500
   `COPY_LIST_MAX_LENGTH` (300) characters, counting code points, ending in one U+2069
   for each isolate the cut left open and `...`, so a long list cannot overflow the
   toast (issue #1827). \
-  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copySections`, `portsForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
-  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`, `isolates each port name and key, so a direction control in one reorders nothing after it`, `closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH`, `closes the isolate a cut leaves open in the port failures list`, `adds no closer when the cut falls outside every isolate`, `closes the reason's isolate, and every one it opened, when the cut falls inside it`, `isolates a port's reason holding %s, so it reorders nothing after it (issue #1841)`, `reads the sections of a template-shaped answer`, `reads an answer with %s as unreadable (null)`, `passes a list of ports through`, `refuses a ports answer with %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration until its Dismiss button closes it, with the class on its box`); `frontend/src/test/pages/InventoryPage.test.tsx` (`sends the values as stored when a template read answers sections that are not a list`, `sends a port's values as stored when its template's sections hold a non-object`, `isolates a port name holding a direction control in the toast`, `copies nothing when the device's own field data is not an object, and says why`, `copies nothing when the ports answer is %s, and says why`, `leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`); `frontend/src/test/lib/operatorText.test.ts` (`wraps text between U+2068 and U+2069, and leaves a plain or right-to-left name as it is`, `the two reported shapes stay inside: db, U+2069, U+202E, -root; and U+05D0, U+2067, x`, `treats an unmatched opener, an extra closer, a nested pair, and a separator together, each by its own rule`, `holds the invariant for every one, ordered pair, and ordered triple of the class, between ordinary and right-to-left letters`)
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copySections`, `portsForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`, `COPY_WITHHELD_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
+  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`, `isolates each port name and key, so a direction control in one reorders nothing after it`, `closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH`, `closes the isolate a cut leaves open in the port failures list`, `adds no closer when the cut falls outside every isolate`, `closes the reason's isolate, and every one it opened, when the cut falls inside it`, `isolates a port's reason holding %s, so it reorders nothing after it (issue #1841)`, `is the page's own fixed sentence`, `words outcome %# with the sentence last`, `closes every isolate a cut list leaves open before the sentence`, `reads the sections of a template-shaped answer`, `reads an answer with %s as unreadable (null)`, `passes a list of ports through`, `refuses a ports answer with %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration until its Dismiss button closes it, with the class on its box`); `frontend/src/test/pages/InventoryPage.test.tsx` (`sends the values as stored when a template read answers sections that are not a list`, `sends a port's values as stored when its template's sections hold a non-object`, `isolates a port name holding a direction control in the toast`, `copies nothing when the device's own field data is not an object, and says why`, `copies nothing when the ports answer is %s, and says why`, `leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`, `with the source's field data withheld %s, copies the answered values and words the toast to match`, `names the keys left out and then says the withheld values were not copied`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`); `frontend/src/test/lib/operatorText.test.ts` (`wraps text between U+2068 and U+2069, and leaves a plain or right-to-left name as it is`, `the two reported shapes stay inside: db, U+2069, U+202E, -root; and U+05D0, U+2067, x`, `treats an unmatched opener, an extra closer, a nested pair, and a separator together, each by its own rule`, `holds the invariant for every one, ordered pair, and ordered triple of the class, between ordinary and right-to-left letters`)
 - **INV-LIST-18.** When the list answers no device at all (`total` 0) and no search or
   filter is applied, the message depends on the viewer's role (issue #1334): any role
   other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.

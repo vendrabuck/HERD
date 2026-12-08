@@ -10,20 +10,22 @@ The React (Vite) frontend calls Traefik, which terminates TLS and routes each
 `/api/<service>` prefix to one FastAPI service. The services share two backing stores:
 PostgreSQL 16 (a schema per service, no cross-schema joins) and NATS JetStream for events.
 
-| Service | Responsibility |
-|---|---|
-| config | Standalone configuration UI, no DB |
-| auth | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group mgmt |
-| inventory | Templates, devices, ports, drivers, device groups, hypervisor registry |
-| reservations | Time-window reservations, conflict detection, auto-expire |
-| cabling | Connections, topology persistence, pathfinding |
-| acl | Resource-level grants (topology, reservation) |
-| execution | Driver execution subprocess, NATS consumer and outbox producer (DLQ) |
-| ai-orchestrator | LLM topology generation, reservation assistant, recipe drafting (feature-gated) |
-| user-profile | Per-user preferences (saved filters, page sizes, extras) |
-| notifications | NATS consumer + in-app notifications + prefs proxy |
-| integration | Versioned `/api/v1` reservation facade + outbound webhooks (NATS consumer) |
-| secrets | Encrypted-at-rest credential store (envelope encryption, ACL-gated) |
+| Service | Gateway prefix | Responsibility |
+|---|---|---|
+| config | `/api/config` | Standalone configuration UI, no DB |
+| auth | `/api/auth` | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group mgmt |
+| inventory | `/api/inventory` | Templates, devices, ports, drivers, device groups, hypervisor registry |
+| reservations | `/api/reservations` | Time-window reservations, conflict detection, auto-expire |
+| cabling | `/api/cabling` | Connections, topology persistence, pathfinding |
+| acl | `/api/acl` | Resource-level grants (device, topology, reservation, secret) |
+| execution | `/api/execution` | Driver execution subprocess, NATS consumer and outbox producer (DLQ) |
+| ai-orchestrator | `/api/ai` | LLM topology generation, reservation assistant, recipe drafting (feature-gated; Anthropic or OpenAI-compatible provider) |
+| user-profile | `/api/user-profile` | Per-user preferences (saved filters, page sizes, extras) |
+| notifications | `/api/notifications` | NATS consumer + in-app notifications + prefs proxy |
+| integration | `/api/v1` | Versioned `/api/v1` reservation facade + outbound webhooks (NATS consumer) |
+| secrets | `/api/secrets` | Encrypted-at-rest credential store (envelope encryption under the env-supplied `SECRETS_KEK`, ACL-gated) |
+
+The gateway prefixes are the Traefik `PathPrefix` rules in `docker-compose.yml`; every other path goes to the frontend.
 
 Each service has its own Docker container, its own Alembic migration chain, and its own `app/config.py` settings.
 
@@ -39,6 +41,22 @@ A second one is the `socket-proxy` (`wollomatic/socket-proxy`, issue #1424): Tra
 - **Alembic** for migrations. Unit tests use `Base.metadata.create_all` and don't run migrations; integration/prod do.
 - **Traefik v3** for TLS termination and path-prefix routing. File provider dynamic config; the Docker provider reads container labels through the GET-only socket proxy.
 - **Docker Compose** is the target; each service has a Dockerfile.
+
+The stack at a glance:
+
+| Layer | Technology |
+|---|---|
+| Backend services | Python 3.12, FastAPI, SQLAlchemy 2.x (async), Alembic |
+| Package manager | `uv` with workspace support |
+| Database | PostgreSQL 16 (schema-per-service) |
+| Async events | NATS JetStream |
+| Gateway and TLS | Traefik v3; a self-signed certificate `make certs` generates per checkout, or one the operator supplies ([FRESH_SETUP.md](../FRESH_SETUP.md), step 3) |
+| Object storage | Local filesystem (default) or MinIO (S3-compatible, optional) for driver packages |
+| Frontend | React 19, TypeScript, Vite |
+| Topology editor | React Flow (`@xyflow/react`) |
+| State management | Zustand, TanStack Query |
+| UI | Tailwind CSS 4, with the project's own components under `frontend/src/components/ui/` |
+| Auth | The auth service's own JWTs (bcrypt, PyJWT) |
 
 ## Auth and RBAC
 
