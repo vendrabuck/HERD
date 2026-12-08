@@ -87,6 +87,12 @@ describe("isolated keeps operator text inside its isolate (issue #1841)", () => 
     expect(isolated("")).toBe("\u2068\u2069");
     expect(isolated(`${ALEF}\u05D1-01`)).toBe(`\u2068${ALEF}\u05D1-01\u2069`);
     expect(isolated("a b\u00A0c")).toBe("\u2068a b\u00A0c\u2069");
+    // An astral character (two UTF-16 units) and a lone surrogate of either half come back as they are.
+    expect(isolated("clef-\u{1D11E}-1")).toBe("\u2068clef-\u{1D11E}-1\u2069");
+    expect(isolated("\u{1D11E}")).toBe("\u2068\uD834\uDD1E\u2069");
+    expect(isolated("a\uD834b")).toBe("\u2068a\uD834b\u2069");
+    expect(isolated("a\uDD1Eb")).toBe("\u2068a\uDD1Eb\u2069");
+    expect(isolated("\uD834")).toBe("\u2068\uD834\u2069");
   });
 
   it.each(INNER_CONTROLS.map((c) => [hex(c), c]))(

@@ -55,7 +55,7 @@ describe("fieldDataForCopy (issue #1827)", () => {
   });
 });
 
-// Operator text in the toast (port names, keys) is isolated (CONVENTIONS,
+// Operator text in the toast (port names, keys, a port's reason) is isolated (CONVENTIONS,
 // Toasts): written out here with escapes, never through the product's helper.
 const FSI = "\u2068";
 const PDI = "\u2069";
@@ -92,7 +92,7 @@ describe("Duplicate toast text (issue #1827)", () => {
     const name = `eth${RLO}0`;
     const key = `k${RLO}ey`;
     expect(droppedKeysText([{ port: name, keys: [key] }])).toBe(`port ${iso(name)}: ${iso(key)}`);
-    expect(portFailuresText([{ name, reason: "Unknown fields: x" }])).toBe(`${iso(name)} (Unknown fields: x)`);
+    expect(portFailuresText([{ name, reason: "Unknown fields: x" }])).toBe(`${iso(name)} (${iso("Unknown fields: x")})`);
     expect(
       copyOutcomeText({
         portCount: 2,
@@ -100,7 +100,7 @@ describe("Duplicate toast text (issue #1827)", () => {
         dropped: [{ port: null, keys: [key] }],
       }),
     ).toBe(
-      `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso(name)} (r). ` +
+      `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso(name)} (${iso("r")}). ` +
         `Values with no template field were left out: the device: ${iso(key)}.`,
     );
   });
@@ -138,18 +138,49 @@ describe("Duplicate toast text (issue #1827)", () => {
   });
 
   it("adds no closer when the cut falls outside every isolate", () => {
-    // A short name, then a long reason that the cut falls inside: the head
-    // keeps every point up to COPY_LIST_MAX_LENGTH - 3, then `...`.
-    const text = portFailuresText([{ name: "eth0", reason: "r".repeat(400) }]);
-    const prefix = `${iso("eth0")} (`;
-    expect(text).toBe(`${prefix}${"r".repeat(COPY_LIST_MAX_LENGTH - 3 - Array.from(prefix).length)}...`);
+    // The first entry is 296 points (6 for the name, 2 for " (", 287 for the
+    // reason, 1 for ")"), so the cut after COPY_LIST_MAX_LENGTH - 3 = 297
+    // points falls on the "; " after it, outside every isolate.
+    const reason = "r".repeat(285);
+    const text = portFailuresText([
+      { name: "eth0", reason },
+      { name: "eth1", reason: "s" },
+    ]);
+    expect(text).toBe(`${iso("eth0")} (${iso(reason)});...`);
+    expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);
+  });
+
+  it("closes the reason's isolate, and every one it opened, when the cut falls inside it", () => {
+    const text = portFailuresText([{ name: "eth0", reason: `\u2067${"n".repeat(400)}` }]);
+    expect(Array.from(text)).toHaveLength(COPY_LIST_MAX_LENGTH);
+    expect(text.startsWith(`${iso("eth0")} (${FSI}\u2067n`)).toBe(true);
+    expect(text.endsWith(`n${PDI}${PDI}...`)).toBe(true);
+    expect(isolatesClosed(text)).toBe(true);
+  });
+
+  it.each([
+    ["a U+202E", "Unknown fields: a\u202E-b", "Unknown fields: a\u202E-b"],
+    ["a stray U+2069", "Unknown fields: a\u2069\u202E-b", "Unknown fields: a\u202E-b"],
+    ["an unmatched U+2067", "Unknown fields: \u05D0\u2067x", "Unknown fields: \u05D0\u2067x\u2069"],
+    ["a U+2029", "Unknown fields: a\u2029\u202E-b", "Unknown fields: a \u202E-b"],
+  ])("isolates a port's reason holding %s, so it reorders nothing after it (issue #1841)", (_kind, reason, held) => {
+    const text = copyOutcomeText({
+      portCount: 2,
+      failures: [{ name: "eth0", reason }],
+      dropped: [{ port: null, keys: ["x"] }],
+    });
+    expect(text).toBe(
+      `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso("eth0")} (${iso(held)}). ` +
+        `Values with no template field were left out: the device: ${iso("x")}.`,
+    );
+    expect(isolatesClosed(text)).toBe(true);
   });
 
   it("names each refused port with its reason, at most COPY_ENTRIES_SHOWN", () => {
     const failures = ["a", "b", "c", "d", "e"].map((name) => ({ name, reason: `no ${name}` }));
-    expect(portFailuresText(failures.slice(0, 1))).toBe(`${iso("a")} (no a)`);
+    expect(portFailuresText(failures.slice(0, 1))).toBe(`${iso("a")} (${iso("no a")})`);
     expect(portFailuresText(failures)).toBe(
-      `${iso("a")} (no a); ${iso("b")} (no b); ${iso("c")} (no c); and 2 more`,
+      `${iso("a")} (${iso("no a")}); ${iso("b")} (${iso("no b")}); ${iso("c")} (${iso("no c")}); and 2 more`,
     );
   });
 
@@ -166,7 +197,7 @@ describe("Duplicate toast text (issue #1827)", () => {
     ],
     [
       { portCount: 3, failures: [{ name: "eth1", reason: "Required field missing: speed" }], dropped: [] },
-      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (Required field missing: speed).`,
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (${FSI}Required field missing: speed${PDI}).`,
     ],
     [
       {
@@ -174,7 +205,7 @@ describe("Duplicate toast text (issue #1827)", () => {
         failures: [{ name: "eth1", reason: "Unknown fields: z" }],
         dropped: [{ port: null, keys: ["x"] }],
       },
-      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (Unknown fields: z). ` +
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (${FSI}Unknown fields: z${PDI}). ` +
         `Values with no template field were left out: the device: ${iso("x")}.`,
     ],
   ])("words outcome %# as its toast text", (outcome, text) => {

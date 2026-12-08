@@ -8,6 +8,7 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { apiTokenStatus, type ApiTokenStatus } from "@/lib/apiTokens";
 import { loadState, noEntries } from "@/lib/loadState";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { useAuthStore } from "@/stores/authStore";
 import type { ApiToken } from "@/types/apiToken.types";
@@ -174,7 +175,14 @@ export function ApiTokensPage() {
       <ConfirmDialog
         open={revokeTarget !== null}
         title="Revoke API token"
-        description={`Revoke "${revokeTarget?.name ?? ""}"? It can no longer be exchanged for an access token; an access token it already got stays valid until it expires. A revoked token cannot be restored.`}
+        description={
+          <>
+            Revoke &quot;
+            {revokeTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(revokeTarget.name)}</bdi>}
+            &quot;? It can no longer be exchanged for an access token; an access token it already got stays valid until
+            it expires. A revoked token cannot be restored.
+          </>
+        }
         confirmLabel="Revoke"
         destructive
         onConfirm={handleRevoke}

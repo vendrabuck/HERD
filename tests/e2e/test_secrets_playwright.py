@@ -11,6 +11,12 @@ at the secret through the API and tries Delete in the UI, which the service refu
 (OPS-SECRET-13), so the page names the hypervisor and keeps the row; removes the
 hypervisor; and deletes the secret through the UI, proved through the API (404).
 
+A second test,
+`test_secret_and_hypervisor_names_with_a_stray_isolate_close_reorder_nothing_outside`,
+gives a secret and a hypervisor names holding U+2069 then U+202E, points the hypervisor
+at the secret through the API, and checks from the laid-out word boxes that the delete
+confirmation's and the in-use refusal toast's fixed words read left to right.
+
 A value is never put in an assertion's rendered values or in a Playwright
 expectation: every check that holds one compares first and asserts a boolean with a
 neutral message, so a failure cannot print the value into the log.
@@ -26,8 +32,8 @@ is removed before the secret it references, and the `finally` removes whatever t
 test made and did not remove itself, the hypervisor first, the secret found by its
 unique name when the create answer was never read.
 
-NOT RUN by the agent that wrote it (no stack available in its worktree).
-Requires the live gate (`make test-e2e`) to execute.
+Neither test has been run: the agent that wrote them had no stack in its worktree.
+Both require the live gate (`make test-e2e`) to execute.
 """
 
 import time

@@ -905,6 +905,32 @@ describe("ApiTokensPage revoke (IAM-APITOK-12)", () => {
     expect(screen.queryByRole("dialog", { name: "Revoke API token" })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["a stray U+2069", "ci\u2069\u202E-bot", "ci\u202E-bot"],
+    ["an open U+2066", "ci\u2066x", "ci\u2066x\u2069"],
+    ["an open U+2067", "\u05D0\u2067x", "\u05D0\u2067x\u2069"],
+    ["an open U+2068", "ci\u2068\u202Ex", "ci\u2068\u202Ex\u2069"],
+    ["a U+2029", "ci\u2029\u202E-bot", "ci \u202E-bot"],
+    ["a U+000A", "ci\n\u202E-bot", "ci \u202E-bot"],
+    ["all of them", "ci\u2069\u202Ea\u2029\u2067b", "ci\u202Ea \u2067b\u2069"],
+  ])("the confirmation holds a name with %s contained in its <bdi>, the sentence around it exact", async (_case, name, shown) => {
+    // The stray U+2069 is dropped, a separator is a space, an open isolate is closed (issue #1841).
+    tokens = [token({ id: "t-1", name })];
+    renderPage();
+    // The row's action label keeps the raw name.
+    fireEvent.click(await screen.findByRole("button", { name: `Revoke API token ${name}` }));
+    const confirm = screen.getByRole("dialog", { name: "Revoke API token" });
+    const text = document.getElementById(confirm.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe(shown);
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe(
+      `Revoke "${shown}"? It can no longer be exchanged for an access token; an access token it already got stays ` +
+        "valid until it expires. A revoked token cannot be restored.",
+    );
+  });
+
   it("Revoke revokes that token, toasts, and the row turns Revoked with no action", async () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Revoke API token nightly-ci" }));

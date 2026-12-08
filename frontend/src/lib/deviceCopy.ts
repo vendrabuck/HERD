@@ -155,12 +155,12 @@ export function droppedKeysText(entries: readonly DroppedKeys[]): string {
 /**
  * `eth0 (Unknown fields: x); eth1 (Required field missing: y); and 2 more`:
  * the first COPY_ENTRIES_SHOWN failures with their reasons, the whole cut to
- * COPY_LIST_MAX_LENGTH characters. Each port name goes through `isolated`; the
- * reason is the server's text (`loadFailureDetail`), shown as the other toasts
- * show it.
+ * COPY_LIST_MAX_LENGTH characters. Each port name goes through `isolated`, and
+ * so does each reason: it is the server's text (`loadFailureDetail`), which
+ * the server may build from operator-written field keys.
  */
 export function portFailuresText(failures: readonly PortCopyFailure[]): string {
-  const named = failures.map((failure) => `${isolated(failure.name)} (${failure.reason})`);
+  const named = failures.map((failure) => `${isolated(failure.name)} (${isolated(failure.reason)})`);
   return cut(firstOf(named, COPY_ENTRIES_SHOWN, "; "), COPY_LIST_MAX_LENGTH);
 }
 
