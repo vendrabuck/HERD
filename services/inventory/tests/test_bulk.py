@@ -12,8 +12,11 @@ import csv
 import functools
 import io
 import json
+import logging
 import sys
 import threading
+import uuid
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -21,6 +24,7 @@ import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.device import Device
 from app.services.bulk_service import (
     IMPORT_JSON_UNREADABLE_DETAIL,
     JSON_CELL_UNREADABLE_REASON,
@@ -29,6 +33,7 @@ from app.services.bulk_service import (
     parse_import,
 )
 from fastapi import HTTPException
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -1170,6 +1175,61 @@ async def test_device_export_reimported_on_its_own_stack_leaves_instance_device_
     assert report["rows"] == [{"row": 0, "action": "create", "identity": "FW-01", "reason": None}]
     devices = (await client.get("/devices")).json()["items"]
     assert any(d["name"] == "FW-01" and d["field_data"].get("rack") == "A1" for d in devices)
+
+
+def _field_data_nested(levels: int) -> dict:
+    """A field_data `levels` levels deep (the object itself is level 1): the template's
+    two keys beside a branch of objects, so the same record with that branch left out
+    is one the import would store."""
+    value: object = "innermost"
+    for _ in range(levels - 1):
+        value = {"k": value}
+    return {"model": "EX3300", "rack": "B2", "deep": value}
+
+
+# A fixed, old `updated_at`: any write to the row moves it.
+_UNTOUCHED_AT = datetime(2020, 1, 1, 12, 0, 0)
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 2000], ids=["64", "2000"])
+@pytest.mark.asyncio
+async def test_device_export_reimported_leaves_a_device_left_out_for_depth_untouched(
+    client, fmt, levels
+):
+    """INV-BULK-29's round trip: a device whose stored field_data nests past the bound
+    (seeded through the session, as a row stored before the bound was) is left out of
+    the export, so importing the file back on the same stack updates every other device
+    and does not touch that row: its field_data and its updated_at are as stored. A
+    record carrying the value would be rejected (INV-COL-7), and one carrying it with
+    keys left out would replace it (INV-BULK-12)."""
+    template = await _create_template(client, name="Firewall")
+    await _create_device(client, template["id"], name="FW-01")
+    deep = await _create_device(client, template["id"], name="FW-02")
+    stored = _field_data_nested(levels)
+    async with TestSessionLocal() as session:
+        row = await session.get(Device, uuid.UUID(deep["id"]))
+        row.field_data = stored
+        row.updated_at = _UNTOUCHED_AT
+        await session.commit()
+
+    exported = await client.get("/devices/export", params={"format": fmt})
+    assert exported.status_code == 200, exported.text
+    assert exported.headers["x-export-skipped"] == "1"
+    resp = await client.post(
+        "/devices/import",
+        params={"format": fmt},
+        files={"file": (f"d.{fmt}", io.BytesIO(exported.content), "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    counts = (report["total"], report["created"], report["updated"], report["rejected"])
+    assert counts == (1, 0, 1, 0)
+    assert report["rows"] == [{"row": 0, "action": "update", "identity": "FW-01", "reason": None}]
+    async with TestSessionLocal() as session:
+        row = await session.get(Device, uuid.UUID(deep["id"]))
+        assert row.field_data == stored
+        assert row.updated_at.replace(tzinfo=None) == _UNTOUCHED_AT
 
 
 @pytest.mark.parametrize("fmt", ["json", "csv"])
@@ -2359,6 +2419,62 @@ async def test_an_export_is_rendered_off_the_loop(client, monkeypatch, path, fmt
     assert resp.content == expected.content
     assert resp.headers["content-disposition"] == expected.headers["content-disposition"]
     assert render_threads and render_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+async def test_the_device_export_chooses_its_records_off_the_loop(client, monkeypatch, caplog, fmt):
+    """The device export's choice of records (INV-BULK-29, a walk of every stored
+    field_data) runs off the event loop, in the bulk worker call that renders the body:
+    the warning for the device it leaves out is logged on a thread that is not the
+    loop's, inside the one worker call whose result carries the body answered, so on
+    the thread the render ran on. The worker calls are seen where `run_bulk_work` hands
+    every call over, anyio's `to_thread.run_sync`, not through the router's own names,
+    so any wiring of the choice that keeps the property passes. Mutation-checked:
+    choosing the records in `_export_response` before the worker call fails this."""
+    import anyio.to_thread
+
+    template = await _create_template(client, name="Firewall")
+    await _create_device(client, template["id"], name="FW-01")
+    deep = await _create_device(client, template["id"], name="FW-02")
+    async with TestSessionLocal() as session:
+        row = await session.get(Device, uuid.UUID(deep["id"]))
+        row.field_data = _field_data_nested(JSON_OBJECT_MAX_DEPTH + 1)
+        await session.commit()
+    loop_thread = threading.get_ident()
+    calls: list[tuple[int, object, list[logging.LogRecord]]] = []
+    real_run_sync = anyio.to_thread.run_sync
+
+    async def recording_run_sync(func, *args, **kwargs):
+        def traced(*call_args):
+            first = len(caplog.records)
+            result = func(*call_args)
+            calls.append((threading.get_ident(), result, caplog.records[first:]))
+            return result
+
+        return await real_run_sync(traced, *args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", recording_run_sync)
+    caplog.set_level(logging.INFO)
+    resp = await client.get("/devices/export", params={"format": fmt})
+    assert resp.status_code == 200, resp.text
+    assert "FW-02" not in resp.text
+
+    left_out = [
+        r for r in caplog.records if getattr(r, "action", None) == "device_left_out_of_export"
+    ]
+    assert [r.device_id for r in left_out] == [deep["id"]]
+    assert left_out[0].thread != loop_thread
+    rendering = [
+        (thread, records)
+        for thread, result, records in calls
+        if resp.text in (result if isinstance(result, tuple) else (result,))
+    ]
+    assert len(rendering) == 1
+    render_thread, records_logged_in_the_call = rendering[0]
+    assert render_thread != loop_thread
+    assert left_out[0] in records_logged_in_the_call
+    assert left_out[0].thread == render_thread
 
 
 @contextlib.contextmanager

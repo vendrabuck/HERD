@@ -53,6 +53,11 @@ DRAFT_CHECK_NOTE = (
 )
 
 
+def _isolated(text: str) -> str:
+    """Operator text as the toast shows it: between U+2068 and U+2069 (issue #1854)."""
+    return f"\u2068{text}\u2069"
+
+
 def _park_pointer(page) -> None:
     # react-hot-toast pauses a toast while the pointer is over the toaster
     # (bottom centre since issue #942); the left edge is clear of it.
@@ -307,15 +312,15 @@ def test_fork_save_toast_names_a_line_on_unjoined_ports(pw_page):
             }
         ], body
 
-        # The toast names the dropped line by device name and port.
+        # The toast names the dropped line by device name and port, each
+        # between U+2068 and U+2069 (issue #1854).
         alert = pw_page.get_by_role("alert").filter(has_text=NOT_WIRED_HEADING)
         expect(alert).to_be_visible(timeout=WAIT_MS)
-        expect(
-            alert.get_by_text(
-                f"{device_a['name']} {ports_a[1]} to {device_b['name']} {ports_b[1]}",
-                exact=True,
-            )
-        ).to_be_visible()
+        line = " to ".join(
+            f"{_isolated(device['name'])} {_isolated(port)}"
+            for device, port in ((device_a, ports_a[1]), (device_b, ports_b[1]))
+        )
+        expect(alert.get_by_text(line, exact=True)).to_be_visible()
 
         # --- API read-back: only the cabled pair is in the saved wiring.
         fork = pw_api(pw_page, "GET", f"/reservations/{reservation_id}/fork").json()
