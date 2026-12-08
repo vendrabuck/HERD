@@ -37,13 +37,13 @@ from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
 from app.models.template import DeviceTemplate
-from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE, NUL_CHARACTER_MESSAGE
+from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE
 from app.schemas.device import DeviceCreate, DeviceUpdate, InternalDeviceCreate
 from app.schemas.device_group import DeviceGroupCreate, DeviceGroupUpdate
 from app.schemas.hypervisor import HypervisorCreate, HypervisorUpdate
 from app.schemas.port import BulkPortCreate, PortCreate, PortUpdate
 from app.schemas.template import FieldDefinition, SectionDefinition, TemplateCreate, TemplateUpdate
-from herd_common.column_text import column_length
+from herd_common.column_text import NUL_TEXT_MESSAGE, NUL_TEXT_TYPE, column_length
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import Integer, String
@@ -159,7 +159,9 @@ def _too_long(field: str, bound: int) -> dict:
 
 
 def _nul(field: str) -> dict:
-    return {"type": "value_error", "loc": (field,), "msg": f"Value error, {NUL_CHARACTER_MESSAGE}"}
+    # The shared refusal's item (herd_common.column_text, INV-COL-2), the one every
+    # other NUL refusal of inventory and of the other services answers (INV-COL-6).
+    return {"type": NUL_TEXT_TYPE, "loc": (field,), "msg": NUL_TEXT_MESSAGE}
 
 
 def _over_int32(field: str) -> dict:
@@ -214,6 +216,24 @@ def test_the_tables_read_from_the_classification_cover_every_covered_schema():
 @pytest.mark.parametrize("value", ["\x00", "a\x00", "\x00b", "a\x00b\x00"])
 def test_a_nul_character_in_a_text_field_is_refused(schema, field, value):
     assert _errors(schema, {**_BASE[schema], field: value}) == [_nul(field)]
+
+
+# Every string field with a length bound: the `String(n)` fields and the text fields
+# with a product bound of their own.
+_BOUNDED_FIELDS = _STRING_FIELDS + [f for f in _TEXT_FIELDS if f[3] is not None]
+
+
+@pytest.mark.parametrize(
+    "schema, field, column, bound",
+    _BOUNDED_FIELDS,
+    ids=[_case_id(s, f) for s, f, _, _ in _BOUNDED_FIELDS],
+)
+def test_a_string_past_its_bound_holding_a_nul_is_refused_by_its_length_alone(
+    schema, field, column, bound
+):
+    # The bound sits before the NUL refusal in `column_string`: one item, the length's.
+    for value in ("\x00" + "x" * bound, "x" * bound + "\x00"):
+        assert _errors(schema, {**_BASE[schema], field: value}) == [_too_long(field, bound)]
 
 
 @pytest.mark.parametrize(
@@ -473,6 +493,9 @@ def _reason(item: dict) -> str:
 
 
 _FD = {"n": 1}
+# A NUL's row reason, as a client reads it (INV-BULK-28): written out rather than built
+# from the shared constants, so a change to the wording a client sees fails here.
+_NUL_REASON = "Value holds a NUL character, which no database column takes"
 
 
 @pytest.mark.asyncio
@@ -493,7 +516,7 @@ async def test_the_device_importers_name_the_field_a_row_breaks(client):
     ]
     assert await _import(client, "devices", "json", json.dumps(items).encode()) == [
         (long_name, "reject", _reason(_too_long("name", 255))),
-        ("nul\x00", "reject", _reason(_nul("name"))),
+        ("nul\x00", "reject", f"name: {_NUL_REASON}"),
         ("poll", "reject", _reason(_over_int32("poll_interval_seconds"))),
         ("existing", "reject", _reason(_over_int32("poll_interval_seconds"))),
         ("nan", "reject", _reason(_non_finite("field_data"))),
@@ -542,8 +565,8 @@ async def test_the_template_importers_name_the_field_a_row_breaks(client):
         ("L" * 256, "reject", _reason(_too_long("name", 255))),
         ("vendor", "reject", _reason(_too_long("vendor", 255))),
         ("existing", "reject", _reason(_too_long("part_number", 255))),
-        ("desc", "reject", _reason(_nul("description"))),
-        ("icon", "reject", _reason(_nul("icon"))),
+        ("desc", "reject", f"description: {_NUL_REASON}"),
+        ("icon", "reject", f"icon: {_NUL_REASON}"),
         ("poll", "reject", _reason(_over_int32("poll_interval_seconds"))),
         ("nan", "reject", _reason(_non_finite(*default_loc))),
         ("existing", "reject", _reason(_non_finite(*default_loc))),

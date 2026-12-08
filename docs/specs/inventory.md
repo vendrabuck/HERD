@@ -2106,9 +2106,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   at commit is answered by those functions' own details (INV-DEV-1, INV-DEV-11,
   INV-TPL-3, INV-TPL-14). A schema error keeps INV-BULK-9's `<field>: <message>`, a
   value past its column's bound among them (INV-COL-1 to INV-COL-3, INV-POLL-5), and a
-  row name holding a NUL character is that schema error, `name: Value error, must not
-  contain a NUL character`, before the importer looks the name up. The JSON cell
-  reasons of INV-BULK-22 and INV-BULK-24 are unchanged. A refusal the database raises
+  row name holding a NUL character is that schema error, `name: Value holds a NUL
+  character, which no database column takes` (INV-COL-2), before the importer looks
+  the name up. The JSON cell reasons of INV-BULK-22 and INV-BULK-24 are unchanged. A refusal the database raises
   outside those functions is named by its SQLSTATE, read from the error asyncpg gives
   or mapped from SQLite's extended error code, never from the message. A connection
   the driver reports lost, or an SQLSTATE of class 08 (connection), 40 (transaction
@@ -2431,12 +2431,19 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   Enforced in: `services/inventory/app/schemas/column_bounds.py` (`column_string`); `services/inventory/app/schemas/device.py` (`DeviceName`); `services/inventory/app/schemas/template.py` (`TemplateString`); `services/inventory/app/schemas/port.py` (`PortName`, `BulkPortCreate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupName`, `DeviceGroupDescription`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorName`, `HypervisorEndpoint`, `HypervisorType`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_string_at_its_bound_passes_and_one_past_is_refused`, `test_a_string_bound_is_its_column_length_or_shorter`, `test_the_route_answers_the_one_422_item_naming_the_field`, `test_values_at_each_bound_are_accepted_through_the_routes`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_values_at_each_bound_are_stored_by_the_real_columns`, `test_values_past_a_bound_answer_422_on_the_interactive_routes`)
 - **INV-COL-2.** A string field written to a text or varchar column refuses a NUL
-  character with 422 `Value error, must not contain a NUL character` naming the
-  field: every field of INV-COL-1, a template's icon and description, a device
-  group's description, and a hypervisor's description. A string inside `field_data`
-  or `sections` is stored in a `json` column, which holds a NUL, and is not refused. \
-  Enforced in: `services/inventory/app/schemas/column_bounds.py` (`ColumnText`, `column_string`, `NUL_CHARACTER_MESSAGE`) \
-  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_nul_character_in_a_text_field_is_refused`, `test_the_route_answers_the_one_422_item_naming_the_field`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_values_past_a_bound_answer_422_on_the_interactive_routes`, `test_values_at_each_bound_are_stored_by_the_real_columns`)
+  character with herd_common's refusal, the item INV-COL-6's fields answer too: one
+  422 item `{"type": "text_holds_nul", "loc": [..., "<field>"], "msg": "Value holds a
+  NUL character, which no database column takes"}` naming the field, and an import
+  row holding one is rejected `<field>: Value holds a NUL character, which no database
+  column takes` (INV-BULK-28). The fields are
+  every field of INV-COL-1, a template's icon and description, a device group's
+  description, and a hypervisor's description. A value past its length bound is
+  refused by its length alone (INV-COL-1), whether or not it holds a NUL. A string
+  inside `field_data` or `sections` is stored in a `json` column, which holds a NUL,
+  and is not refused. Before issue #1805 these fields answered inventory's own item,
+  type `value_error` with `Value error, must not contain a NUL character`. \
+  Enforced in: `services/inventory/app/schemas/column_bounds.py` (`ColumnText`, `column_string`); `services/common/herd_common/column_text.py` (`refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
+  Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_nul_character_in_a_text_field_is_refused`, `test_a_string_past_its_bound_holding_a_nul_is_refused_by_its_length_alone`, `test_the_route_answers_the_one_422_item_naming_the_field`, `test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`); `services/inventory/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_values_past_a_bound_answer_422_on_the_interactive_routes`, `test_values_at_each_bound_are_stored_by_the_real_columns`, `test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-COL-3.** A device's or port's `field_data`, on every create and update, and a
   template section field's `default` refuse a number that is not finite (NaN,
   Infinity, or -Infinity, nested at any depth) with 422 `Value error, must not hold a
@@ -2478,11 +2485,11 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   Enforced in: `services/common/herd_common/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/explicit_null.py` (`refuse_explicit_null`); `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/schemas/port.py` (`PortUpdate`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorUpdate`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupUpdate`); `services/inventory/app/schemas/driver_package.py` (`DriverUpdate`); `services/inventory/app/schemas/device.py` (`DeviceUpdate`) \
   Pinned by: `services/inventory/tests/test_update_explicit_null.py` (`test_every_update_field_refuses_null_exactly_when_its_column_is_not_null`, `test_an_omitted_field_stays_out_of_the_update`, `test_every_update_schema_is_paired_with_its_table`, `test_every_nullable_update_field_names_an_existing_route_test`); `services/inventory/tests/test_templates.py` (`test_update_template_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_ports.py` (`test_update_port_explicit_null_is_422_and_changes_nothing`); `services/inventory/tests/test_hypervisors.py` (`test_update_hypervisor_explicit_null_on_not_null_field_is_422_and_changes_nothing`); `services/inventory/tests/test_device_groups.py` (`test_update_device_group_explicit_null_name_is_422_and_changes_nothing`); `services/inventory/tests/test_drivers.py` (`test_update_driver_explicit_null_is_422_and_changes_nothing`); `tests/integration/test_template_description_clear.py` (`test_template_description_cleared_with_null_reads_back_null`)
 - **INV-COL-6.** The request strings INV-COL-2 does not cover that are written to, or
-  compared with, a text column refuse a NUL character with herd_common's refusal,
-  whose wording differs from INV-COL-2's: one 422 item `{"type": "text_holds_nul",
-  "loc": [..., "<field>"], "msg": "Value holds a NUL character, which no database
-  column takes"}`, before the route runs. They are a driver's `name` and `description`
-  on upload (form fields) and on update, a device configuration version's
+  compared with, a text column refuse a NUL character with herd_common's refusal:
+  one 422 item `{"type": "text_holds_nul", "loc": [..., "<field>"], "msg": "Value
+  holds a NUL character, which no database column takes"}`, before the route runs.
+  They are a driver's `name` and `description` on upload (form fields) and on update,
+  a device configuration version's
   `description` on create and on restore, its `config` when any string or key in it,
   at any depth, holds one (`loc` `["body", "config"]`: the configuration is stored in
   a `json` column, but applying the version sends it to the driver as a `configure`
