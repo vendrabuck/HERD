@@ -2,9 +2,9 @@
 
 HERD can propose a lab topology from a natural-language prompt by calling the configured LLM provider. The proposal renders as ghost nodes on the canvas for you to inspect before committing. This doc covers the user-facing flow; for the architecture see [ARCHITECTURE.md](ARCHITECTURE.md). For the env-var reference and per-backend setup (vLLM, Ollama, OpenAI, Azure), see [ENV_VARS.md](ENV_VARS.md).
 
-![HERD topology editor with the Use AI entry point (design-system mockup)](img/topology.png)
+![HERD topology editor with the Use AI entry point](img/topology.png)
 
-*The topology editor; the Use AI button opens the prompt dialog, and an accepted proposal renders as reviewable nodes on this canvas. Design-system mockup.*
+*The topology editor; the Use AI button in the toolbar opens the prompt dialog, and a proposal renders as reviewable nodes on this canvas. Captured from a running seeded stack.*
 
 ## Prerequisites
 
