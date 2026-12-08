@@ -203,6 +203,34 @@ describe("InventoryPage", () => {
     expect(screen.getByText("(1)")).toBeInTheDocument();
   });
 
+  it("marks only the row of a device answered with field_data withheld (INV-DEV-20)", async () => {
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({
+          items: [
+            makeDevice({ name: "withheld-01", field_data_withheld: true }),
+            makeDevice({
+              id: "bbbbbbbb-1111-2222-3333-444444444444",
+              name: "whole-01",
+              field_data_withheld: false,
+            }),
+            makeDevice({ id: "cccccccc-1111-2222-3333-444444444444", name: "older-01" }),
+          ],
+          total: 3,
+          skip: 0,
+          limit: 50,
+        }),
+      ),
+    );
+    renderWithProviders(<InventoryPage />);
+    await screen.findByText("withheld-01");
+    const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+    expect(within(row("withheld-01")).getByText("Values withheld")).toBeInTheDocument();
+    expect(within(row("whole-01")).queryByText("Values withheld")).toBeNull();
+    expect(within(row("older-01")).queryByText("Values withheld")).toBeNull();
+    expect(screen.getAllByText("Values withheld")).toHaveLength(1);
+  });
+
   it("shows the bulk-action bar after an admin selects a device", async () => {
     server.use(
       http.get("/api/inventory/devices", () =>

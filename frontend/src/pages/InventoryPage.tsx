@@ -235,6 +235,12 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
         <Link to={`/inventory/${device.id}`} className={ROW_PRIMARY_CONTROL_CLASS}>
           {device.name}
         </Link>
+        {device.field_data_withheld === true && (
+          // INV-DEV-20: the device page says what this means and how Save repairs it.
+          <span className="ml-2 text-xs font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+            Values withheld
+          </span>
+        )}
       </td>
       <td className="px-4 py-2 text-sm text-gray-600">
         <span className="inline-flex items-center gap-1.5">

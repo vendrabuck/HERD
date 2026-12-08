@@ -701,7 +701,9 @@ deleted, and can be booked.
 - **INV-DEV-15.** Edit copies the device as it stands at that moment into the form, and
   the device page's Save sends only the fields the admin changed since then (name,
   topology type, status, or the whole `field_data` object); a status the admin did not
-  touch is never sent, and a save with no change sends nothing (issue #1020). \
+  touch is never sent, and a save with no change sends nothing (issue #1020), except on
+  a device answered with `field_data_withheld` true, where Save always sends
+  `field_data` (INV-DEV-20). \
   Enforced in: `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`a rename does not write back a status that changed server-side after the page loaded`, `Edit starts from the current device, not the copy taken when the page opened`, `saving with nothing changed sends no request and leaves edit mode`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends only the changed name, trimmed, and never the status`)
 - **INV-DEV-16.** When the device read fails, the device page renders no details, no
@@ -762,12 +764,32 @@ deleted, and can be booked.
   with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
   `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
   list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an
-  update that names `field_data` replaces the value (INV-DEV-9). A port's `field_data`
+  update that names `field_data` replaces the value (INV-DEV-9), which the device
+  page's Save sends for such a device (INV-DEV-20). A port's `field_data`
   has no such rule: a port stored deeper than the bound would still answer 500 on the
   port reads, and no route can store one (the port create, bulk create, and update are
   the only port writes, and INV-COL-7 bounds each). \
   Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
+- **INV-DEV-20.** The device page of a device inventory answered with
+  `field_data_withheld` true (INV-DEV-19) shows a notice, role `status`, above the
+  device's fields in the detail view and in the edit form, headed `Some stored field
+  values are not shown`. It says that part of the device's stored field data is nested
+  too deeply to show and is left out, and that no driver runs against the device until
+  its fields are saved again, or, to a role that cannot edit, until an admin saves its
+  fields again (CFG-EXEC-17); an admin's notice adds `Saving the fields replaces the
+  stored field data with the values this page holds, so the values left out are
+  deleted.` On such a device the edit form's Save sends `field_data` whether or not a
+  field changed, by the flag of the answer Edit copied (the exception to INV-DEV-15),
+  so a save replaces the stored value (INV-DEV-9) without the keys left out, and the
+  device's next answer has `field_data_withheld` false. The inventory list marks such a
+  device's row `Values withheld` beside its name. A flag that is false, missing (an
+  inventory from before issue #1842), or any value but `true` shows no notice and no
+  marker and leaves INV-DEV-15 as it is. No browser end-to-end test covers this: no
+  route stores a `field_data` past the bound (INV-COL-7), so no test can seed such a
+  row through the stack. \
+  Enforced in: `frontend/src/components/devices/FieldDataWithheldNotice.tsx` (`FieldDataWithheldNotice`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`, `FieldDataWithheldNotice`); `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/InventoryPage.tsx` (`DeviceRow`) \
+  Pinned by: `frontend/src/test/components/FieldDataWithheldNotice.test.tsx` (`tells an admin what is left out, that no driver runs, and what saving does`, `tells a user who cannot save that an admin must, and says nothing about saving`, `renders nothing when the flag is %s`); `frontend/src/test/pages/DevicePageFieldDataWithheld.test.tsx` (`shows an admin the notice above the fields, in the detail view and the edit form`, `Save with nothing changed sends the field data the page holds, and the notice goes once it is replaced`, `Save after editing sends the edited field data and every answered key, nothing more`, `tells a user who cannot edit that an admin must save, with no Edit and no saving sentence`, `with the flag %s there is no notice and a save with nothing changed sends nothing`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends the form's field_data when nothing changed`, `sends the edited field_data, and only the other fields that changed`, `sends nothing when nothing changed and nothing is withheld`); `frontend/src/test/pages/InventoryPage.test.tsx` (`marks only the row of a device answered with field_data withheld (INV-DEV-20)`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
