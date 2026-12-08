@@ -729,9 +729,12 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   `Cancel reservation <short id> ("<purpose>")? This releases its devices and cannot be
   undone.`, the short id being the eight characters the row shows and the purpose
   collapsed and cut as in the row's control name (60 code points with `...`), or
-  `Cancel reservation <short id>? ...` when the purpose is empty (issue #1331). \
-  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/lib/rowNavigation.ts` (`reservationConfirmName`) \
-  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`names the reservation in the row's cancel confirm, by short id and purpose`); `frontend/src/test/lib/rowNavigation.test.tsx` (`is the short id alone when there is no purpose`, `quotes the purpose after the short id, whitespace collapsed`, `cuts a long purpose as the row's control name does`); `tests/e2e/test_reservation_cancel_ui.py` (`test_cancel_dialog_keep_leaves_reservation_active`)
+  `Cancel reservation <short id>? ...` when the purpose is empty (issue #1331). The
+  purpose is operator text: the sentence holds `containedText` of it in a `<bdi>` broken
+  anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts), so no character of it reorders
+  the sentence around it (issue #1854). \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/lib/rowNavigation.ts` (`shortPurpose`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`names the reservation in the row's cancel confirm, by short id and purpose`, `the cancel confirm holds a purpose with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`); `frontend/src/test/lib/rowNavigation.test.tsx` (`is empty when there is no purpose`, `collapses whitespace`, `cuts a long purpose as the row's control name does`); `tests/e2e/test_reservation_cancel_ui.py` (`test_cancel_dialog_keep_leaves_reservation_active`)
 - **RES-CANCEL-9.** A Cancel or Release from a list row or the detail modal shows its
   outcome and then what is stored (issue #1782). Both routes answer their 401, 404, and
   422 before the status compare-and-swap, have no 503 of their own, and run the device

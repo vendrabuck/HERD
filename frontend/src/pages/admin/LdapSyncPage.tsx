@@ -14,6 +14,7 @@ import {
 import { useGroups } from "@/api/groups";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
 import { Modal } from "@/components/ui/Modal";
@@ -509,9 +510,19 @@ export function LdapSyncPage() {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete mapping"
-        description={`Delete the mapping for "${deleteTarget?.group_dn}"? The HERD group "${
-          deleteTarget ? groupName(deleteTarget.herd_group_id) : ""
-        }" keeps its current members; it simply stops syncing from the directory.`}
+        description={
+          // The group DN and the HERD group's name are operator text, each in
+          // its own <bdi> (issue #1854).
+          <>
+            Delete the mapping for &quot;
+            {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.group_dn)}</bdi>}
+            &quot;? The HERD group &quot;
+            {deleteTarget && (
+              <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(groupName(deleteTarget.herd_group_id))}</bdi>
+            )}
+            &quot; keeps its current members; it simply stops syncing from the directory.
+          </>
+        }
         confirmLabel="Delete"
         destructive
         onConfirm={handleDeleteMapping}
