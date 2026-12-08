@@ -10,7 +10,7 @@ import {
   type Notification,
 } from "@/api/notifications";
 import { removalFailureText } from "@/lib/removalOutcome";
-import { loadState, noItems } from "@/lib/loadState";
+import { isPlainObject, loadState, noItems } from "@/lib/loadState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 
 const DELETE_ANSWER_LOST_TEXT =
@@ -19,6 +19,16 @@ const MARK_READ_ANSWER_LOST_TEXT =
   "No usable answer came back, so the notification may have been marked read. Check the list before trying again.";
 const MARK_ALL_READ_ANSWER_LOST_TEXT =
   "No usable answer came back, so the notifications may have been marked read. Check the list before trying again.";
+
+/**
+ * `isValid` for the list read: every row is a JSON object. An answer holding a
+ * row that is not (a null, a string, a number, a list) is a failed read, like
+ * one with no items list, so neither the panel nor `listShowsUnread` reaches a
+ * row it cannot read; the bell sits outside every route's error boundary.
+ */
+function rowsAreObjects(page: { items: unknown[] }): boolean {
+  return Array.isArray(page?.items) && page.items.every(isPlainObject);
+}
 
 function formatRelative(iso: string): string {
   const then = new Date(iso).getTime();
@@ -53,9 +63,10 @@ export function NotificationBell() {
   const countUnavailable = countState === "error";
   const listQuery = useNotifications({ limit: 20 }, isAuthenticated);
   const { data: list, refetch: refetchList } = listQuery;
-  const listState = loadState(listQuery, noItems);
+  const listState = loadState(listQuery, noItems, rowsAreObjects);
   // Mark all read is offered when either read shows something unread: a
-  // count above zero, or an unread row in the list shown (INTEG-UI-4).
+  // count above zero, or an unread row in the list shown (INTEG-UI-4). Only
+  // a "loaded" list is read here, so every row is an object (rowsAreObjects).
   const listShowsUnread = listState === "loaded" && !!list && list.items.some((n) => !n.read_at);
   const somethingUnread = unreadCount > 0 || listShowsUnread;
   // The notifications whose Delete is out, or was taken by the server: a
@@ -205,7 +216,13 @@ export function NotificationBell() {
             </p>
           )}
           <div className="max-h-96 overflow-y-auto">
-            <LoadErrorNotice what="notifications" query={listQuery} isEmpty={noItems} className="m-2" />
+            <LoadErrorNotice
+              what="notifications"
+              query={listQuery}
+              isEmpty={noItems}
+              isValid={rowsAreObjects}
+              className="m-2"
+            />
             {listState === "loading" && (
               <p role="status" className="p-6 text-center text-sm text-gray-500">
                 Loading notifications...

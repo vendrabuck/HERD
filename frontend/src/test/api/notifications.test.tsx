@@ -34,31 +34,43 @@ describe("notifications api hooks", () => {
     expect(result.current.data).toBe(7);
   });
 
-  it.each([0, 7])("fetchUnreadCount answers a numeric count of %i as that count", async (count) => {
+  // The service answers a SQL count: every non-negative safe integer, up to the largest.
+  it.each([0, 7, Number.MAX_SAFE_INTEGER])("fetchUnreadCount answers a count of %i as that count", async (count) => {
     server.use(
       http.get("/api/notifications/notifications/unread-count", () => HttpResponse.json({ count })),
     );
     await expect(fetchUnreadCount()).resolves.toBe(count);
   });
 
-  // Issue #1800: an answer without a numeric count is a failed read, never zero.
+  // Issue #1800: an answer without a usable count is a failed read, never zero.
+  // Bodies are raw JSON text, so 1e999 reaches the client as written (it
+  // parses to Infinity) and 2 ** 53 as the first integer past the safe range.
   it.each([
-    ["an empty object", {}],
-    ["a count that is text", { count: "3" }],
-    ["a null count", { count: null }],
-    ["a boolean count", { count: true }],
-    ["a list", [3]],
-    ["null", null],
-  ])("fetchUnreadCount rejects %s as an answer without a numeric count", async (_label, body) => {
+    ["an empty object", "{}"],
+    ["a count that is text", '{"count": "3"}'],
+    ["a null count", '{"count": null}'],
+    ["a boolean count", '{"count": true}'],
+    ["a negative count", '{"count": -3}'],
+    ["a fractional count", '{"count": 2.5}'],
+    ["a count that parses to Infinity", '{"count": 1e999}'],
+    ["a count one past Number.MAX_SAFE_INTEGER", `{"count": ${String(Number.MAX_SAFE_INTEGER + 1)}}`],
+    ["a list", "[3]"],
+    ["null", "null"],
+  ])("fetchUnreadCount rejects %s as an answer without a usable count", async (_label, body) => {
     server.use(
-      http.get("/api/notifications/notifications/unread-count", () => HttpResponse.json(body)),
+      http.get(
+        "/api/notifications/notifications/unread-count",
+        () => new HttpResponse(body, { headers: { "Content-Type": "application/json" } }),
+      ),
     );
     const err = await fetchUnreadCount().then(
       () => null,
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(TypeError);
-    expect((err as Error).message).toBe("an unread-count answer has no numeric count");
+    expect((err as Error).message).toBe(
+      "an unread-count answer has no count that is a whole number of zero or more",
+    );
     expect(loadFailureDetail(err)).toBe("The server's answer could not be read.");
   });
 
