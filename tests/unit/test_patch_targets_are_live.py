@@ -59,11 +59,28 @@ wins) and none of these looks it up there:
   with a string literal module, the module expressions read as above (relative
   imports resolved).
 
-A name the module does not bind in its module body (the patch then fails when it
-runs, unless it creates the attribute) is not judged. The failure message says, for
-each refused target, where the module's binding of the name comes from and which
-targets the scan finds looked up for the same object (each module that binds it and
-looks it up there).
+A name the module does not bind in its module body is not judged by that rule. The
+failure message says, for each refused target, where the module's binding of the name
+comes from and which targets the scan finds looked up for the same object (each
+module that binds it and looks it up there).
+
+Two more rules, over the same targets and indexes:
+
+- Every patch target names something: a name its module binds at module scope (also
+  under a module-level `if`, `try`, `with`, or loop, such as `if TYPE_CHECKING:`;
+  never a name bound only inside a def or a class), a submodule, or any name of a
+  module with a module-level `__getattr__`. A target whose name moved or was renamed
+  fails when it runs, but with `create=True` or `raising=False` it stands in for
+  nothing, and in a suite that skips here (the live-Postgres suites) it fails nowhere
+  until a gate runs it; this rule fails on every such target in every run.
+- No module reads a name moved into `app.services.wiring` (SPLIT_PACKAGE, the #1341
+  split) through a module outside the package that imports it from there to
+  re-export it (nats_consumer, for one release): no from-import of it from that
+  module, anywhere in a file; no attribute read or `getattr` of it on that module;
+  and no patch target naming it there. Read in the indexed modules and in the tests.
+  Each importer names the defining module, so a move step repoints every importer in
+  the same change, and dropping the re-exports breaks nothing. A submodule of the
+  package imported into that module is not a moved name.
 
 Limits. The scan reads the source; it does not run it:
 
@@ -95,9 +112,16 @@ Limits. The scan reads the source; it does not run it:
 - A string literal that is exactly a refused `<module>.<name>` is refused even when
   the test does not patch with it (a log assertion, a docstring of only that text).
 - A binding nested under a module-level `if`, `try`, `with`, or loop
-  (`if TYPE_CHECKING:`) is not read as a binding, so a patch of that name on that
-  module is not judged; an import nested that way is read as a lookup of the module it
-  imports from, which can only let a patch pass.
+  (`if TYPE_CHECKING:`) is not read as a binding by the first rule, so a patch of that
+  name on that module is not judged there; an import nested that way is read as a
+  lookup of the module it imports from, which can only let a patch pass. The
+  names-something rule does read it as a binding; it does not read a name bound only
+  by a module-level `match` statement or a walrus, which can only refuse.
+- The re-export rule judges only the spellings it lists, with the module expressions
+  and the test spellings read as above; it does not read
+  `importlib.import_module("<module>").<name>`, a module held in a variable, or
+  `sys.modules[...]`, and it judges only a re-export written as a module-level
+  from-import of a module of SPLIT_PACKAGE.
 """
 
 import ast
@@ -114,6 +138,13 @@ COMMON = SERVICES / "common"
 # reading them.
 MIN_JUDGED = 2500
 PATCH_OF_CONTENTS = {"dict", "multiple"}
+# The package the #1341 split moves nats_consumer's code into. A name another module
+# imports from it and re-exports is read from the package, never through that module.
+SPLIT_PACKAGE = "app.services.wiring"
+# Reads of an indexed module's name the scan judged for the re-export rule on
+# 2026-12-08 (from-imports and attribute reads in the indexed modules and the tests,
+# plus every patch target): 19,887; far fewer means the scan stopped reading them.
+MIN_READS = 15000
 
 
 def _module_files(package_dir: Path) -> dict[str, Path]:
@@ -201,6 +232,52 @@ def _is_import_module(func: ast.expr) -> bool:
     return isinstance(func, ast.Name) and func.id == "import_module"
 
 
+_COMPOUND = (
+    ast.If,
+    ast.Try,
+    ast.TryStar,
+    ast.With,
+    ast.AsyncWith,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+)
+
+
+def _scope_bound(body: list[ast.stmt]) -> set[str]:
+    """Every name a module binds at module scope, also under a module-level `if`,
+    `try`, `with`, or loop (`if TYPE_CHECKING:`), never inside a def or a class."""
+    names: set[str] = set()
+    for node in body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        else:
+            names |= _bound_by_statement(node)
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            names |= {
+                sub.id
+                for sub in ast.walk(node.target)
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+            }
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            names |= {
+                sub.id
+                for item in node.items
+                if item.optional_vars is not None
+                for sub in ast.walk(item.optional_vars)
+                if isinstance(sub, ast.Name)
+            }
+        if isinstance(node, _COMPOUND):
+            for field in ("body", "orelse", "finalbody"):
+                names |= _scope_bound(getattr(node, field, []))
+            for handler in getattr(node, "handlers", []):
+                if handler.name:
+                    names.add(handler.name)
+                names |= _scope_bound(handler.body)
+    return names
+
+
 class AppIndex:
     """Where each indexed module binds and looks up each name; built from sources."""
 
@@ -212,12 +289,20 @@ class AppIndex:
             for name, text in sources.items()
         }
         self.packages = packages
+        # Each module's file relative to the repo root, for messages (for_dirs sets it).
+        self.paths: dict[str, str] = {}
         # Per module, each name its module body binds: (source module, imported name)
         # for a from-import, (module, "") for `import x.y as z` (`x.y`) and for a plain
         # `import x.y` (`x`), None for a def, a class, or an assignment.
         self.bound: dict[str, dict[str, tuple[str, str] | None]] = {}
         self.loaded: dict[str, set[str]] = {}
         self.read_at_run_time: set[tuple[str, str]] = set()
+        # Every name each module binds at module scope, nested bindings included.
+        self.scope_bound: dict[str, set[str]] = {}
+        # Every read of an indexed module's name by an indexed module, wherever it is
+        # written: (reading module, line, module read, name) for a from-import (not
+        # of a submodule), an attribute read, and a getattr with a literal name.
+        self.reads: list[tuple[str, int, str, str]] = []
         for name, tree in self.trees.items():
             self._index(name, tree)
 
@@ -227,7 +312,9 @@ class AppIndex:
         for package_dir in package_dirs:
             files |= _module_files(package_dir)
         packages = frozenset(name for name, path in files.items() if path.name == "__init__.py")
-        return cls({name: _parsed(path) for name, path in files.items()}, packages)
+        index = cls({name: _parsed(path) for name, path in files.items()}, packages)
+        index.paths = {name: str(path.relative_to(REPO_ROOT)) for name, path in files.items()}
+        return index
 
     def _index(self, module: str, tree: ast.Module) -> None:
         is_package = module in self.packages
@@ -248,6 +335,7 @@ class AppIndex:
                 for name in _bound_by_statement(node):
                     bound[name] = None
         self.bound[module] = bound
+        self.scope_bound[module] = _scope_bound(tree.body)
         top_level = set(map(id, tree.body))
         aliases = _module_aliases(
             tree, self.trees, lambda node: _from_source(module, is_package, node)
@@ -262,12 +350,14 @@ class AppIndex:
                 for alias in node.names:
                     if f"{source}.{alias.name}" in self.trees:
                         continue  # a submodule: reads of its attributes count below
+                    self.reads.append((module, node.lineno, source, alias.name))
                     if id(node) not in top_level:
                         reads.add((source, alias.name))
             elif isinstance(node, ast.Attribute):
                 base = _module_path(node.value, aliases)
                 if base in self.trees:
                     reads.add((base, node.attr))
+                    self.reads.append((module, node.lineno, base, node.attr))
                 elif (
                     isinstance(node.value, ast.Call)
                     and _is_import_module(node.value.func)
@@ -287,6 +377,7 @@ class AppIndex:
                 base = _module_path(node.args[0], aliases)
                 if base in self.trees:
                     reads.add((base, node.args[1].value))
+                    self.reads.append((module, node.lineno, base, node.args[1].value))
         self.loaded[module] = loaded
 
     def looked_up(self, module: str, name: str) -> bool:
@@ -297,6 +388,29 @@ class AppIndex:
         if name not in self.bound.get(module, {}):
             return False
         return not self.looked_up(module, name)
+
+    def resolves(self, module: str, name: str) -> bool:
+        """True when `module.name` names something: a name the module binds at module
+        scope (nested under an `if`, `try`, `with`, or loop too), a submodule, or any
+        name of a module that defines a module-level `__getattr__`."""
+        bound = self.scope_bound.get(module, set())
+        return name in bound or "__getattr__" in bound or f"{module}.{name}" in self.trees
+
+    def re_exported_from_split(self, module: str, name: str) -> str | None:
+        """The module of SPLIT_PACKAGE that `module` imports `name` from to re-export
+        it, when `module` is outside that package and `name` is not a submodule;
+        None otherwise."""
+        if module == SPLIT_PACKAGE or module.startswith(SPLIT_PACKAGE + "."):
+            return None
+        binding = self.bound.get(module, {}).get(name)
+        if not binding or not binding[1]:
+            return None
+        source = binding[0]
+        if f"{source}.{binding[1]}" in self.trees:
+            return None  # a submodule of the package, not a moved name
+        if source == SPLIT_PACKAGE or source.startswith(SPLIT_PACKAGE + "."):
+            return source
+        return None
 
     def origin(self, module: str, name: str) -> tuple[str, str]:
         """Where `module.name` comes from, following module-body from-imports."""
@@ -433,13 +547,34 @@ def patch_targets(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
     return found
 
 
-def _suites() -> list[tuple[Path, AppIndex]]:
-    """Each test directory with the index its targets are judged against."""
+def module_reads(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
+    """Every `(line, module, name)` read of an indexed module's name the test source
+    writes besides its patch targets: a from-import (not of a submodule) and an
+    attribute read through a module expression."""
+    tree = ast.parse(source)
+    aliases = _module_aliases(tree, index.trees, lambda node: node.level == 0 and node.module)
+    found: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in index.trees:
+            for alias in node.names:
+                if f"{node.module}.{alias.name}" not in index.trees:
+                    found.append((node.lineno, node.module, alias.name))
+        elif isinstance(node, ast.Attribute):
+            base = _module_path(node.value, aliases)
+            if base in index.trees:
+                found.append((node.lineno, base, node.attr))
+    return found
+
+
+@functools.cache
+def _suites() -> tuple[tuple[Path, AppIndex], ...]:
+    """Each test directory with the index its targets are judged against; built once,
+    since the three scans below read the same indexes and nothing changes them."""
     suites = [(COMMON / "tests", AppIndex.for_dirs(COMMON / "herd_common"))]
     for svc in sorted(SERVICES.iterdir()):
         if (svc / "app").is_dir() and (svc / "tests").is_dir():
             suites.append((svc / "tests", AppIndex.for_dirs(svc / "app", COMMON / "herd_common")))
-    return suites
+    return tuple(suites)
 
 
 def _verdict(judged: int, problems: list[str]) -> None:
@@ -456,21 +591,199 @@ def _verdict(judged: int, problems: list[str]) -> None:
     )
 
 
+@functools.cache
+def _test_files() -> tuple[tuple[AppIndex, str, list, list], ...]:
+    """Each scanned test file once, with its suite's index: (index, path relative to
+    the repo root, its patch targets, its other reads of an indexed module's name)."""
+    files = []
+    for tests, index in _suites():
+        for path in sorted(tests.rglob("*.py")):
+            source = path.read_text()
+            targets = patch_targets(source, index)
+            reads = module_reads(source, index)
+            files.append((index, str(path.relative_to(REPO_ROOT)), targets, reads))
+    return tuple(files)
+
+
 def test_every_patch_target_is_looked_up_where_it_is_patched():
     suites = _suites()
     assert len(suites) >= 13, [str(tests) for tests, _ in suites]
     problems: list[str] = []
     judged = 0
-    for tests, index in suites:
-        for path in sorted(tests.rglob("*.py")):
-            for line, module, name in patch_targets(path.read_text(), index):
-                judged += 1
-                if index.is_dead(module, name):
-                    problems.append(
-                        f"{path.relative_to(REPO_ROOT)}:{line}: {module}.{name}: "
-                        + index.explain(module, name)
-                    )
+    for index, path, targets, _ in _test_files():
+        for line, module, name in targets:
+            judged += 1
+            if index.is_dead(module, name):
+                problems.append(f"{path}:{line}: {module}.{name}: " + index.explain(module, name))
     _verdict(judged, problems)
+
+
+def test_every_patch_target_names_something_its_module_binds():
+    problems: list[str] = []
+    judged = 0
+    for index, path, targets, _ in _test_files():
+        for line, module, name in targets:
+            judged += 1
+            if not index.resolves(module, name):
+                problems.append(f"{path}:{line}: {module}.{name}")
+    assert judged >= MIN_JUDGED, (
+        f"the scan judged {judged} patch targets, fewer than {MIN_JUDGED}: it has "
+        "stopped reading the tests' targets; see patch_targets"
+    )
+    assert not problems, (
+        f"{len(problems)} test patch target(s) name a module attribute the module does "
+        "not bind at module scope: the name moved or was renamed, so the patch fails "
+        "when it runs, or, with create=True or raising=False, stands in for nothing; "
+        "in a suite that skips on this host it fails nowhere until it runs. Point each "
+        "at the module the code under test looks the name up in (issue #1341; see "
+        "tests/unit/test_patch_targets_are_live.py):\n" + "\n".join(problems)
+    )
+
+
+def _re_export_problems(where: str, reads, index: AppIndex) -> list[str]:
+    problems = []
+    for line, module, name in reads:
+        source = index.re_exported_from_split(module, name)
+        if source:
+            problems.append(
+                f"{where}:{line}: reads {name} through {module}, which only imports it "
+                f"from {source} to re-export it; read it from {source}"
+            )
+    return problems
+
+
+def test_no_module_reads_a_moved_name_through_a_module_that_re_exports_it():
+    problems: list[str] = []
+    judged = 0
+    for _, index in _suites():
+        judged += len(index.reads)
+        for reader, line, module, name in index.reads:
+            where = index.paths.get(reader, reader)
+            problems += _re_export_problems(where, [(line, module, name)], index)
+    for index, path, targets, reads in _test_files():
+        judged += len(targets) + len(reads)
+        problems += _re_export_problems(path, targets + reads, index)
+    assert judged >= MIN_READS, (
+        f"the scan judged {judged} reads, fewer than {MIN_READS}: it has stopped "
+        "reading them; see AppIndex.reads and module_reads"
+    )
+    assert not problems, (
+        f"{len(problems)} read(s) of a name moved into {SPLIT_PACKAGE} go through a "
+        "module that re-exports it for one release (issue #1341): import each from the "
+        "module that defines it, so the re-export can be dropped and a later move "
+        "repoints every importer in the same change:\n" + "\n".join(sorted(set(problems)))
+    )
+
+
+def _split_index() -> AppIndex:
+    return AppIndex(
+        {
+            "app": "",
+            "app.services": "",
+            "app.services.wiring": "",
+            "app.services.wiring.upstream": (
+                "class Err(Exception):\n    pass\n\ndef fetch():\n    return 1\n"
+            ),
+            "app.services.consumer": (
+                "from app.services.wiring.upstream import Err\n"
+                "from app.services.wiring.upstream import fetch as fetch\n"
+                "from app.services.wiring import upstream\n"
+                "def own():\n    raise Err\n"
+            ),
+            "app.services.vlan": "from app.services.consumer import Err, own\n",
+            "app.services.retry": (
+                "from app.services import consumer\n\n"
+                "def tick():\n    from app.services.consumer import fetch\n"
+                "    return consumer.fetch, getattr(consumer, 'Err'), consumer.own\n"
+            ),
+            "app.services.direct": (
+                "from app.services.wiring.upstream import Err, fetch\n"
+                "from app.services.wiring import upstream\n"
+                "from app.services.consumer import upstream as via_consumer\n"
+            ),
+        },
+        frozenset({"app", "app.services", "app.services.wiring"}),
+    )
+
+
+def test_a_moved_name_read_through_the_re_exporting_module_is_refused():
+    index = _split_index()
+    assert index.re_exported_from_split("app.services.consumer", "Err") == (
+        "app.services.wiring.upstream"
+    )
+    assert index.re_exported_from_split("app.services.consumer", "fetch") == (
+        "app.services.wiring.upstream"
+    )
+    # Defined by the module itself, or a module object it imports: not a moved name.
+    assert index.re_exported_from_split("app.services.consumer", "own") is None
+    assert index.re_exported_from_split("app.services.consumer", "upstream") is None
+    # Read from the defining module, or re-exported inside the split package.
+    assert index.re_exported_from_split("app.services.wiring.upstream", "fetch") is None
+    refused = sorted(
+        (reader, name)
+        for reader, _, module, name in index.reads
+        if index.re_exported_from_split(module, name)
+    )
+    # A module-level from-import, a function-local one, an attribute read, and a
+    # getattr; never the reads from the defining module or of `own`.
+    assert refused == [
+        ("app.services.retry", "Err"),
+        ("app.services.retry", "fetch"),
+        ("app.services.retry", "fetch"),
+        ("app.services.vlan", "Err"),
+    ]
+    test_source = (
+        "from unittest.mock import patch\n"
+        "from app.services import consumer\n"
+        "from app.services.consumer import Err, own\n"
+        "from app.services.wiring.upstream import fetch\n"
+        'patch("app.services.consumer.fetch")\n'
+        'patch.object(consumer, "Err")\n'
+        "consumer.fetch\n"
+        'patch("app.services.wiring.upstream.fetch")\n'
+        "consumer.own\n"
+    )
+    reads = module_reads(test_source, index) + patch_targets(test_source, index)
+    problems = _re_export_problems("t.py", reads, index)
+    assert sorted(problems) == sorted(
+        f"t.py:{line}: reads {name} through app.services.consumer, which only imports "
+        f"it from app.services.wiring.upstream to re-export it; read it from "
+        "app.services.wiring.upstream"
+        for line, name in [(3, "Err"), (5, "fetch"), (6, "Err"), (7, "fetch")]
+    )
+
+
+def test_a_patch_target_resolves_only_to_what_its_module_binds():
+    index = AppIndex(
+        {
+            "app": "",
+            "app.mod": (
+                "import os\nfrom typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n    from app.other import Hint\n"
+                "try:\n    import fast as speedy\nexcept ImportError:\n    speedy = None\n"
+                "for LOOP in ():\n    pass\n"
+                "with open(os.devnull) as HANDLE:\n    pass\n"
+                "CONST = 1\n"
+                "def f():\n    inner = 2\n    return inner\n"
+                "class C:\n    attr = 3\n"
+            ),
+            "app.lazy": "def __getattr__(name):\n    return name\n",
+            "app.other": "Hint = int\n",
+        },
+        frozenset({"app"}),
+    )
+    for name in ("os", "TYPE_CHECKING", "Hint", "speedy", "LOOP", "HANDLE", "CONST", "f", "C"):
+        assert index.resolves("app.mod", name), name
+    # Bound only inside a def or a class, or nowhere: the patch names nothing.
+    for name in ("inner", "attr", "gone", "fast"):
+        assert not index.resolves("app.mod", name), name
+    # A submodule, and any name of a module with a module-level __getattr__.
+    assert index.resolves("app", "mod")
+    assert index.resolves("app.lazy", "anything")
+    found = patch_targets('patch("app.mod.gone")\npatch("app.mod.f")\n', index)
+    assert [(line, name) for line, _, name in found if not index.resolves("app.mod", name)] == [
+        (1, "gone")
+    ]
 
 
 def _index() -> AppIndex:

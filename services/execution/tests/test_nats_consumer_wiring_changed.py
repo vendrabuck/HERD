@@ -19,9 +19,9 @@ from app.services.driver_loader import DriverPackageError
 from app.services.nats_consumer import (
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_UNRESOLVABLE_REASON,
-    TransientUpstreamError,
     handle_reservation_event,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -1254,7 +1254,7 @@ async def test_fork_fetch_403_raises_transient():
     """A 403 from cabling's fork GET (the INTERNAL_API_TOKEN rotation case) raises
     TransientUpstreamError, never an empty intended set (issue #460): an auth error
     from the wiring source of truth is not evidence that the wiring is empty."""
-    from app.services.nats_consumer import _fetch_fork_intended_wires
+    from app.services.wiring.upstream import _fetch_fork_intended_wires
 
     with pytest.raises(TransientUpstreamError):
         await _fetch_fork_intended_wires(RES_ID, _StubClient(403))
@@ -1263,7 +1263,7 @@ async def test_fork_fetch_403_raises_transient():
 @pytest.mark.asyncio
 async def test_fork_fetch_422_raises_transient():
     """Any other non-200 non-404 (a shape error, 422) also fails closed (issue #460)."""
-    from app.services.nats_consumer import _fetch_fork_intended_wires
+    from app.services.wiring.upstream import _fetch_fork_intended_wires
 
     with pytest.raises(TransientUpstreamError):
         await _fetch_fork_intended_wires(RES_ID, _StubClient(422))
@@ -1273,7 +1273,7 @@ async def test_fork_fetch_422_raises_transient():
 async def test_fork_fetch_404_still_means_empty():
     """A genuine 404 (no fork yet) still reads as the empty intended set: the ONLY
     non-200 the reconcile may converge toward empty from."""
-    from app.services.nats_consumer import _fetch_fork_intended_wires
+    from app.services.wiring.upstream import _fetch_fork_intended_wires
 
     assert await _fetch_fork_intended_wires(RES_ID, _StubClient(404)) == []
 

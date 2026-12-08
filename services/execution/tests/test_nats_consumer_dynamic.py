@@ -50,8 +50,6 @@ from app.services.dynamic_instance_service import (
 from app.services.execution_service import driver_result_failed
 from app.services.nats_consumer import (
     NATS_DLQ_SUBJECT,
-    PermanentEventError,
-    TransientUpstreamError,
     _build_recipe_context,
     _create_dynamic_device,
     _delete_dynamic_device,
@@ -63,6 +61,7 @@ from app.services.nats_consumer import (
     handle_reservation_event,
     process_reservation_message,
 )
+from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -1409,7 +1408,7 @@ class _StubClient:
 
 @pytest.mark.asyncio
 async def test_fetch_hypervisor_200_returns_record():
-    from app.services.nats_consumer import _fetch_hypervisor
+    from app.services.wiring.upstream import _fetch_hypervisor
 
     payload = {"id": "hv-1", "secret_id": "sec-1"}
     result = await _fetch_hypervisor("hv-1", _StubClient(200, payload))
@@ -1419,14 +1418,14 @@ async def test_fetch_hypervisor_200_returns_record():
 @pytest.mark.asyncio
 async def test_fetch_hypervisor_404_returns_none():
     """A genuine 404 is a permanent config error to the caller, not a retryable one."""
-    from app.services.nats_consumer import _fetch_hypervisor
+    from app.services.wiring.upstream import _fetch_hypervisor
 
     assert await _fetch_hypervisor("hv-gone", _StubClient(404)) is None
 
 
 @pytest.mark.asyncio
 async def test_fetch_hypervisor_5xx_raises_transient():
-    from app.services.nats_consumer import TransientUpstreamError, _fetch_hypervisor
+    from app.services.wiring.upstream import TransientUpstreamError, _fetch_hypervisor
 
     with pytest.raises(TransientUpstreamError):
         await _fetch_hypervisor("hv-1", _StubClient(503))
@@ -1434,7 +1433,7 @@ async def test_fetch_hypervisor_5xx_raises_transient():
 
 @pytest.mark.asyncio
 async def test_fetch_secret_value_200_returns_data_mapping():
-    from app.services.nats_consumer import _fetch_secret_value
+    from app.services.wiring.upstream import _fetch_secret_value
 
     payload = {"data": {"username": "admin", "password": "hunter2"}}
     result = await _fetch_secret_value("sec-1", _StubClient(200, payload))
@@ -1445,7 +1444,7 @@ async def test_fetch_secret_value_200_returns_data_mapping():
 async def test_fetch_secret_value_200_non_dict_body_returns_empty_dict():
     """A 200 whose body is not a dict (malformed upstream response) degrades to an
     empty data mapping rather than raising on .get()."""
-    from app.services.nats_consumer import _fetch_secret_value
+    from app.services.wiring.upstream import _fetch_secret_value
 
     result = await _fetch_secret_value("sec-1", _StubClient(200, ["not", "a", "dict"]))
     assert result == {}
@@ -1453,14 +1452,14 @@ async def test_fetch_secret_value_200_non_dict_body_returns_empty_dict():
 
 @pytest.mark.asyncio
 async def test_fetch_secret_value_404_returns_none():
-    from app.services.nats_consumer import _fetch_secret_value
+    from app.services.wiring.upstream import _fetch_secret_value
 
     assert await _fetch_secret_value("sec-gone", _StubClient(404)) is None
 
 
 @pytest.mark.asyncio
 async def test_fetch_secret_value_5xx_raises_transient():
-    from app.services.nats_consumer import TransientUpstreamError, _fetch_secret_value
+    from app.services.wiring.upstream import TransientUpstreamError, _fetch_secret_value
 
     with pytest.raises(TransientUpstreamError):
         await _fetch_secret_value("sec-1", _StubClient(500))

@@ -20,12 +20,14 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.services import wiring_retry_service
-from app.services.nats_consumer import (
-    WIRING_UNRESOLVABLE_REASON,
+from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
+from app.services.wiring.upstream import (
+    ForkIntent,
     PermanentEventError,
     TransientUpstreamError,
+    UpstreamReader,
+    open_reader,
 )
-from app.services.wiring.upstream import ForkIntent, UpstreamReader, open_reader
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 

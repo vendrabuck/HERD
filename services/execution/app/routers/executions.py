@@ -54,8 +54,8 @@ from app.services.l1_assignment_service import (
     get_wiring_state,
 )
 from app.services.l2_membership_service import all_memberships_for_reservation
-from app.services.nats_consumer import TransientUpstreamError
 from app.services.route_service import all_route_assignments_for_reservation
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import (
     WiringReservationFrozen,
     WiringReservationNotFrozen,
