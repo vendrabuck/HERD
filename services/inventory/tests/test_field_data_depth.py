@@ -1,0 +1,650 @@
+"""A JSON object inventory stores is one it can answer back (issue #1842).
+
+Unit: every request field that takes a JSON object (the walk
+`herd_common.json_depth.request_object_fields` names them) is guarded by the one
+depth bound, `JSON_OBJECT_MAX_DEPTH`; each takes a value at the bound and refuses
+one level more, nested arrays, nested objects, or both, with the one `json_too_deep`
+item (INV-COL-7); every response model that carries such a value serializes it at
+the bound with room to spare.
+
+Functional: through the real routes, one level past the bound is a 422 naming the
+field and writes nothing, on every `field_data` route, the internal create, the
+importers, and the device configuration create; the internal create stores a value
+at the bound and answers it back. A row stored past the bound before the bound
+existed (seeded through the session) is answered on every device read and write with
+its `field_data` withheld as `{}` and one warning naming the device, never a 500
+(INV-DEV-19).
+
+The Postgres side (the real `json` column stores a value at the bound and the routes
+read it back; a row seeded past it reads by INV-DEV-19) is in
+`test_bulk_import_reasons_live_pg.py`.
+"""
+
+import io
+import json
+import logging
+import uuid
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from app.database import Base, get_db
+from app.dependencies.auth import get_current_user_payload
+from app.main import app
+from app.models.device import Device
+from app.models.device_config_version import DeviceConfigVersion
+from app.models.port import Port
+from app.routers.devices import DeviceBatchResponse
+from app.schemas.device import (
+    DeviceCreate,
+    DeviceResponse,
+    DeviceUpdate,
+    InternalDeviceCreate,
+    PaginatedDeviceResponse,
+)
+from app.schemas.device_config import DeviceConfigVersionCreate, DeviceConfigVersionDetail
+from app.schemas.port import BulkPortCreate, PortCreate, PortResponse, PortUpdate
+from herd_common.json_depth import (
+    JSON_OBJECT_MAX_DEPTH,
+    JSON_TOO_DEEP_MESSAGE,
+    JSON_TOO_DEEP_TYPE,
+    json_too_deep_refusal,
+    request_object_fields,
+)
+from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+_TOKEN = {"X-Internal-Token": "test-token"}
+_ADMIN = {"sub": "00000000-0000-0000-0000-000000000001", "username": "admin", "role": "admin"}
+_USER = {"sub": "00000000-0000-0000-0000-000000000002", "username": "user", "role": "user"}
+_ID = "00000000-0000-0000-0000-0000000000a1"
+# Written at the innermost level of every deep value: no answer and no log line may
+# carry it.
+_MARKER = "depth-marker-7c1f"
+_WITHHELD = "device_field_data_withheld"
+
+
+def _nested(levels: int, shape: str = "mixed") -> Any:
+    """A JSON value `levels` levels deep (the value itself is level 1, the marker
+    string adds none): arrays, objects, or the two alternating from an object."""
+    value: Any = _MARKER
+    for level in range(levels, 0, -1):
+        if shape == "arrays":
+            value = [value]
+        elif shape == "objects" or level % 2:
+            value = {"k": value}
+        else:
+            value = [value]
+    return value
+
+
+def _object(levels: int, shape: str = "mixed", **keys: Any) -> dict:
+    """A JSON object `levels` levels deep, holding `keys` beside the deep branch."""
+    return {**keys, "deep": _nested(levels - 1, shape)}
+
+
+# Unit: the fields and the bound ---------------------------------------------------
+
+# Every request field of inventory that takes a JSON object, with the smallest valid
+# body of its schema. The walk must find exactly these, each guarded.
+_OBJECT_FIELDS: dict[type[BaseModel], tuple[str, dict]] = {
+    DeviceCreate: ("field_data", {"name": "d", "template_id": _ID, "topology_type": "PHYSICAL"}),
+    DeviceUpdate: ("field_data", {}),
+    InternalDeviceCreate: ("field_data", {"template_id": _ID, "reservation_id": _ID}),
+    PortCreate: ("field_data", {"name": "p", "template_id": _ID}),
+    BulkPortCreate: (
+        "field_data",
+        {"name_prefix": "p", "starting_index": 0, "instances": 1, "template_id": _ID},
+    ),
+    PortUpdate: ("field_data", {}),
+    DeviceConfigVersionCreate: ("config", {}),
+}
+
+
+def test_every_request_object_field_is_guarded_by_the_depth_bound():
+    assert request_object_fields(app) == {
+        f"{schema.__name__}.{field}": True for schema, (field, _) in _OBJECT_FIELDS.items()
+    }
+
+
+@pytest.mark.parametrize("schema", list(_OBJECT_FIELDS), ids=lambda s: s.__name__)
+@pytest.mark.parametrize("shape", ["arrays", "objects", "mixed"])
+def test_an_object_at_the_bound_passes_and_one_level_more_is_refused(schema, shape):
+    field, base = _OBJECT_FIELDS[schema]
+    at_bound = _object(JSON_OBJECT_MAX_DEPTH, shape, a=1)
+    assert getattr(schema.model_validate({**base, field: at_bound}), field) == at_bound
+    with pytest.raises(ValidationError) as caught:
+        schema.model_validate({**base, field: _object(JSON_OBJECT_MAX_DEPTH + 1, shape, a=1)})
+    assert caught.value.errors(include_url=False, include_input=False) == [
+        {"type": JSON_TOO_DEEP_TYPE, "loc": (field,), "msg": JSON_TOO_DEEP_MESSAGE}
+    ]
+
+
+def test_a_deep_branch_inside_a_long_list_is_found():
+    """The walk counts depth, not size: one deep item after many shallow ones."""
+    items = [{"n": i} for i in range(20_000)]
+    PortUpdate.model_validate(
+        {"field_data": {"items": [*items, _nested(JSON_OBJECT_MAX_DEPTH - 2)]}}
+    )
+    with pytest.raises(ValidationError):
+        PortUpdate.model_validate(
+            {"field_data": {"items": [*items, _nested(JSON_OBJECT_MAX_DEPTH - 1)]}}
+        )
+
+
+def test_a_value_far_past_the_recursion_limit_is_refused_by_its_depth():
+    """No RecursionError: the depth is judged by an iterative walk, after the
+    non-finite scan, which is iterative too."""
+    with pytest.raises(ValidationError) as caught:
+        DeviceUpdate.model_validate({"field_data": _object(100_000, "arrays")})
+    assert [e["type"] for e in caught.value.errors()] == [JSON_TOO_DEEP_TYPE]
+
+
+def test_a_value_too_deep_and_not_finite_keeps_the_non_finite_refusal():
+    """The depth rule is judged after INV-COL-3's, so a value that rule refuses is
+    refused as it was before the bound existed."""
+    deep_nan = {"deep": _nested(JSON_OBJECT_MAX_DEPTH), "n": float("nan")}
+    with pytest.raises(ValidationError) as caught:
+        DeviceUpdate.model_validate({"field_data": deep_nan})
+    assert [e["type"] for e in caught.value.errors()] == ["value_error"]
+
+
+def _device_response(field_data: dict) -> DeviceResponse:
+    return DeviceResponse(
+        id=uuid.uuid4(),
+        name="d",
+        template_id=uuid.uuid4(),
+        topology_type="CLOUD",
+        status="RESERVED",
+        field_data=field_data,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+
+
+def _port_response(field_data: dict) -> PortResponse:
+    return PortResponse(
+        id=uuid.uuid4(),
+        name="p",
+        device_id=uuid.uuid4(),
+        template_id=uuid.uuid4(),
+        field_data=field_data,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+
+
+def _config_detail(config: dict) -> DeviceConfigVersionDetail:
+    return DeviceConfigVersionDetail(
+        id=uuid.uuid4(),
+        device_id=uuid.uuid4(),
+        version_number=1,
+        connection_type="Management",
+        created_by=uuid.uuid4(),
+        author_name="a",
+        created_at="2026-01-01T00:00:00Z",
+        config=config,
+    )
+
+
+# Each response model that answers a stored object, built around one object.
+_RESPONSES = {
+    "DeviceResponse": lambda value: _device_response(value),
+    "PaginatedDeviceResponse": lambda value: PaginatedDeviceResponse(
+        items=[_device_response(value)], total=1, skip=0, limit=50
+    ),
+    "DeviceBatchResponse": lambda value: DeviceBatchResponse(items=[_device_response(value)]),
+    "PortResponse": lambda value: _port_response(value),
+    "DeviceConfigVersionDetail": lambda value: _config_detail(value),
+}
+
+
+def _deepest_serialized(build) -> int:
+    """The deepest object `build`'s response serializes to JSON, measured."""
+    low, high = 1, 1_024
+    while low < high:
+        middle = (low + high + 1) // 2
+        try:
+            build(_object(middle, "objects")).model_dump_json()
+        except ValueError:
+            high = middle - 1
+        else:
+            low = middle
+    return low
+
+
+@pytest.mark.parametrize("name", list(_RESPONSES))
+def test_every_response_serializes_an_object_at_the_bound_with_room_to_spare(name):
+    """Pins the bound against the response models: an object at the bound serializes in
+    each, and each serializes one at least three times as deep (today about 250
+    levels), so a pydantic upgrade that lowers the serializer's limit near the bound
+    fails here."""
+    build = _RESPONSES[name]
+    build(_object(JSON_OBJECT_MAX_DEPTH, "mixed")).model_dump_json()
+    assert _deepest_serialized(build) >= 3 * JSON_OBJECT_MAX_DEPTH
+
+
+# Functional: the routes ------------------------------------------------------------
+
+
+async def _override_get_db():
+    async with TestSessionLocal() as session:
+        yield session
+
+
+@pytest.fixture(autouse=True)
+async def _setup_db():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    from app.models.device_group import DeviceGroup
+
+    async with TestSessionLocal() as session:
+        session.add(DeviceGroup(name="No Pool", description="Default group"))
+        await session.commit()
+    yield
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.fixture(autouse=True)
+def _driver_storage():
+    with (
+        patch("app.services.driver_service.upload_object"),
+        patch("app.services.driver_service.delete_object"),
+    ):
+        yield
+
+
+_caller: dict = {}
+
+
+@pytest.fixture
+async def client():
+    _caller.clear()
+    _caller.update(_ADMIN)
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user_payload] = lambda: dict(_caller)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
+
+
+_SECTIONS = [
+    {
+        "name": "S",
+        "fields": [
+            {"key": "image", "label": "Image", "type": "string"},
+            {"key": "n", "label": "N", "type": "number"},
+        ],
+    }
+]
+
+
+async def _driver(client, connection_type: str) -> str:
+    resp = await client.post(
+        "/drivers",
+        data={"name": f"drv-{uuid.uuid4().hex[:6]}", "connection_type": connection_type},
+        files={"file": ("d.zip", io.BytesIO(b"PK\x03\x04x"), "application/zip")},
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _template(client, template_type: str = "device") -> str:
+    body: dict = {
+        "name": f"tpl-{uuid.uuid4().hex[:6]}",
+        "template_type": template_type,
+        "vendor": "V",
+        "model": "M",
+        "sections": _SECTIONS,
+    }
+    if template_type == "device":
+        body["driver_id"] = await _driver(client, "Management")
+    elif template_type == "dynamic":
+        body["driver_id"] = await _driver(client, "Hypervisor")
+        with patch(
+            "app.services.hypervisor_service.httpx.AsyncClient.get",
+            new=AsyncMock(return_value=httpx.Response(200, json={"managed_by": None})),
+        ):
+            hypervisor = await client.post(
+                "/hypervisors",
+                json={
+                    "name": f"hv-{uuid.uuid4().hex[:6]}",
+                    "endpoint": "https://pve.example:8006",
+                    "hypervisor_type": "proxmox",
+                    "secret_id": str(uuid.uuid4()),
+                },
+            )
+        assert hypervisor.status_code == 201, hypervisor.text
+        body["hypervisor_id"] = hypervisor.json()["id"]
+    resp = await client.post("/templates", json=body)
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _count(model) -> int:
+    async with TestSessionLocal() as session:
+        return (await session.execute(select(func.count()).select_from(model))).scalar_one()
+
+
+async def _stored_field_data(model, row_id: str) -> Any:
+    async with TestSessionLocal() as session:
+        return (await session.get(model, uuid.UUID(row_id))).field_data
+
+
+def _refused(resp: httpx.Response, field: str) -> None:
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == json_too_deep_refusal("body", field)
+    assert _MARKER not in resp.text
+
+
+async def test_the_internal_create_stores_an_object_at_the_bound_and_refuses_one_deeper(client):
+    template_id = await _template(client, "dynamic")
+    at_bound = _object(JSON_OBJECT_MAX_DEPTH, image="i")
+    request_id = str(uuid.uuid4())
+    body = {"template_id": template_id, "reservation_id": str(uuid.uuid4())}
+
+    past = {**body, "request_id": str(uuid.uuid4())}
+    past["field_data"] = _object(JSON_OBJECT_MAX_DEPTH + 1, image="i")
+    _refused(await client.post("/devices/internal", headers=_TOKEN, json=past), "field_data")
+    assert await _count(Device) == 0
+
+    created = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={**body, "request_id": request_id, "field_data": at_bound},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["field_data"] == at_bound
+    device_id = created.json()["id"]
+    assert await _stored_field_data(Device, device_id) == at_bound
+    # Every read answers it back as stored.
+    read = await client.get(f"/devices/{device_id}/internal", headers=_TOKEN)
+    assert (read.status_code, read.json()["field_data"]) == (200, at_bound)
+    # A repost with the same request id converges on the row, and one past the bound
+    # with that id is refused before the fast path, writing nothing.
+    again = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={**body, "request_id": request_id, "field_data": at_bound},
+    )
+    assert (again.status_code, again.json()["id"]) == (201, device_id)
+    _refused(
+        await client.post(
+            "/devices/internal",
+            headers=_TOKEN,
+            json={**past, "request_id": request_id},
+        ),
+        "field_data",
+    )
+    assert await _count(Device) == 1
+
+
+async def test_every_admin_field_data_route_refuses_one_level_past_the_bound(client):
+    template_id = await _template(client)
+    port_template_id = await _template(client, "port")
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    assert device.status_code == 201, device.text
+    device_id = device.json()["id"]
+    port = await client.post(
+        f"/devices/{device_id}/ports", json={"name": "p0", "template_id": port_template_id}
+    )
+    assert port.status_code == 201, port.text
+    port_id = port.json()["id"]
+    past = _object(JSON_OBJECT_MAX_DEPTH + 1, image="i")
+    at_bound = _object(JSON_OBJECT_MAX_DEPTH, image="i")
+
+    cases = [
+        (
+            "POST",
+            "/devices",
+            {"name": "d2", "template_id": template_id, "topology_type": "PHYSICAL"},
+        ),
+        ("PUT", f"/devices/{device_id}", {}),
+        ("POST", f"/devices/{device_id}/ports", {"name": "p1", "template_id": port_template_id}),
+        (
+            "POST",
+            f"/devices/{device_id}/ports/bulk",
+            {
+                "name_prefix": "b",
+                "starting_index": 0,
+                "instances": 2,
+                "template_id": port_template_id,
+            },
+        ),
+        ("PUT", f"/ports/{port_id}", {}),
+    ]
+    for method, path, body in cases:
+        _refused(
+            await client.request(method, path, json={**body, "field_data": past}), "field_data"
+        )
+        # At the bound the depth rule passes, and the template's own rule answers for the
+        # key it does not define (INV-FIELD-1): the route got past the request model.
+        resp = await client.request(method, path, json={**body, "field_data": at_bound})
+        assert (resp.status_code, resp.json()) == (422, {"detail": "Unknown fields: deep"}), path
+    assert await _count(Device) == 1
+    assert await _count(Port) == 1
+    assert await _stored_field_data(Device, device_id) == {}
+    assert await _stored_field_data(Port, port_id) == {}
+
+
+async def _import(client, fmt: str, body: bytes) -> list[tuple]:
+    resp = await client.post(
+        "/devices/import",
+        params={"format": fmt},
+        files={"file": (f"f.{fmt}", io.BytesIO(body), "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert _MARKER not in resp.text
+    return [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]]
+
+
+async def test_the_importers_reject_a_row_one_level_past_the_bound(client):
+    template_id = await _template(client)
+    async with TestSessionLocal() as session:
+        from app.models.template import DeviceTemplate
+
+        template_name = (await session.get(DeviceTemplate, uuid.UUID(template_id))).name
+    reason = f"field_data: {JSON_TOO_DEEP_MESSAGE}"
+    past = _object(JSON_OBJECT_MAX_DEPTH + 1, image="i")
+    base = {"template_name": template_name, "topology_type": "PHYSICAL"}
+    items = [
+        {**base, "name": "deep", "field_data": past},
+        {**base, "name": "fine", "field_data": {"image": "i"}},
+    ]
+    assert await _import(client, "json", json.dumps(items).encode()) == [
+        ("deep", "reject", reason),
+        ("fine", "create", None),
+    ]
+    cell = json.dumps(past).replace('"', '""')
+    csv_body = (
+        f'name,template_name,topology_type,field_data\ndeep2,{template_name},PHYSICAL,"{cell}"\n'
+    )
+    assert await _import(client, "csv", csv_body.encode()) == [("deep2", "reject", reason)]
+    assert await _count(Device) == 1
+
+
+async def test_a_config_version_one_level_past_the_bound_is_refused_and_stores_nothing(client):
+    template_id = await _template(client)
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": template_id, "topology_type": "PHYSICAL"},
+    )
+    assert device.status_code == 201, device.text
+    resp = await client.post(
+        f"/devices/{device.json()['id']}/config-versions",
+        json={"config": _object(JSON_OBJECT_MAX_DEPTH + 1, description="d")},
+    )
+    _refused(resp, "config")
+    assert await _count(DeviceConfigVersion) == 0
+
+
+# Functional: a row stored past the bound before the bound existed ------------------
+
+
+async def _seed_deep_device(client, levels: int) -> tuple[str, str]:
+    """An instance device created with a shallow `field_data`, then given one `levels`
+    deep through the session, as a row stored before the bound existed is. Returns
+    the device id and another instance device's id."""
+    template_id = await _template(client, "dynamic")
+    # A request id, as the instance device a recipe's create made carries one.
+    created = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={
+            "template_id": template_id,
+            "reservation_id": str(uuid.uuid4()),
+            "request_id": str(uuid.uuid4()),
+            "field_data": {"image": "i"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    device_id = created.json()["id"]
+    async with TestSessionLocal() as session:
+        row = await session.get(Device, uuid.UUID(device_id))
+        row.field_data = _object(levels, image="i")
+        await session.commit()
+    other = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={
+            "template_id": template_id,
+            "reservation_id": str(uuid.uuid4()),
+            "field_data": {"image": "other"},
+        },
+    )
+    assert other.status_code == 201, other.text
+    return device_id, other.json()["id"]
+
+
+def _withheld_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "action", None) == _WITHHELD]
+
+
+def _assert_one_warning(caplog, device_id: str) -> None:
+    records = _withheld_records(caplog)
+    assert [(r.levelno, r.device_id) for r in records] == [(logging.WARNING, device_id)]
+    assert _MARKER not in records[0].getMessage()
+    caplog.clear()
+
+
+def _by_id(items: list[dict]) -> dict[str, dict]:
+    return {item["id"]: item for item in items}
+
+
+@pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300], ids=["one-past", "300"])
+async def test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld(
+    client, caplog, levels
+):
+    """300 levels is past what any response can serialize (each read answered 500
+    before the rule); one past the bound is serializable and is withheld the same
+    way, so no answer ever carries a value deeper than the bound."""
+    device_id, other_id = await _seed_deep_device(client, levels)
+    caplog.set_level(logging.WARNING)
+
+    listed = await client.get("/devices")
+    assert listed.status_code == 200, listed.text
+    items = _by_id(listed.json()["items"])
+    assert items[device_id]["field_data"] == {}
+    assert items[other_id]["field_data"] == {"image": "other"}
+    assert _MARKER not in listed.text
+    _assert_one_warning(caplog, device_id)
+
+    for path, headers in (
+        (f"/devices/{device_id}", {}),
+        (f"/devices/{device_id}/internal", _TOKEN),
+    ):
+        resp = await client.get(path, headers=headers)
+        assert (resp.status_code, resp.json()["field_data"]) == (200, {}), path
+        _assert_one_warning(caplog, device_id)
+
+    batch = await client.post("/devices/batch", json={"device_ids": [device_id, other_id]})
+    assert batch.status_code == 200, batch.text
+    items = _by_id(batch.json()["items"])
+    assert (items[device_id]["field_data"], items[other_id]["field_data"]) == (
+        {},
+        {"image": "other"},
+    )
+    _assert_one_warning(caplog, device_id)
+
+    # A non-admin who can see the row reads it the same way.
+    _caller.clear()
+    _caller.update(_USER)
+    visible = AsyncMock(return_value={uuid.UUID(device_id), uuid.UUID(other_id)})
+    with patch("app.routers.devices._resolve_visible_device_ids", new=visible):
+        batch = await client.post("/devices/batch", json={"device_ids": [device_id]})
+    assert (batch.status_code, batch.json()["items"][0]["field_data"]) == (200, {})
+    _assert_one_warning(caplog, device_id)
+    _caller.clear()
+    _caller.update(_ADMIN)
+
+    # The stored value is untouched by the reads.
+    assert await _stored_field_data(Device, device_id) == _object(levels, image="i")
+
+
+async def test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500(
+    client, caplog
+):
+    device_id, _ = await _seed_deep_device(client, 300)
+    caplog.set_level(logging.WARNING)
+
+    status = await client.post(
+        f"/devices/{device_id}/status", headers=_TOKEN, json={"status": "AVAILABLE"}
+    )
+    assert (status.status_code, status.json()["status"], status.json()["field_data"]) == (
+        200,
+        "AVAILABLE",
+        {},
+    )
+    _assert_one_warning(caplog, device_id)
+
+    renamed = await client.put(f"/devices/{device_id}", json={"name": "renamed"})
+    assert (renamed.status_code, renamed.json()["name"], renamed.json()["field_data"]) == (
+        200,
+        "renamed",
+        {},
+    )
+    _assert_one_warning(caplog, device_id)
+    assert await _stored_field_data(Device, device_id) == _object(300, image="i")
+
+    # An update that names field_data replaces the stored object (INV-DEV-9): the
+    # row is answered in full again, with no warning.
+    healed = await client.put(f"/devices/{device_id}", json={"field_data": {"image": "new"}})
+    assert (healed.status_code, healed.json()["field_data"]) == (200, {"image": "new"})
+    assert _withheld_records(caplog) == []
+    assert await _stored_field_data(Device, device_id) == {"image": "new"}
+
+
+async def test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning(client, caplog):
+    device_id, _ = await _seed_deep_device(client, JSON_OBJECT_MAX_DEPTH)
+    caplog.set_level(logging.WARNING)
+    resp = await client.get(f"/devices/{device_id}")
+    assert (resp.status_code, resp.json()["field_data"]) == (
+        200,
+        _object(JSON_OBJECT_MAX_DEPTH, image="i"),
+    )
+    assert _withheld_records(caplog) == []
+
+
+async def test_the_list_and_the_delete_reach_a_row_stored_past_the_bound(client):
+    """The way an admin finds and removes such a row (INV-DEV-19): the list shows it by
+    id with its field_data withheld, and the delete removes it."""
+    device_id, _ = await _seed_deep_device(client, 300)
+    listed = await client.get("/devices", params={"limit": 500})
+    assert listed.status_code == 200, listed.text
+    assert _by_id(listed.json()["items"])[device_id]["field_data"] == {}
+    # The reservations check of the delete guard (INV-DEL-1) answers "not in use".
+    with patch("app.routers.devices.assert_device_deletable", new=AsyncMock(return_value=[])):
+        deleted = await client.delete(f"/devices/{device_id}")
+    assert deleted.status_code == 204, deleted.text
+    assert (await client.get(f"/devices/{device_id}")).status_code == 404
+    assert await _count(Device) == 1

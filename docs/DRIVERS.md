@@ -1785,9 +1785,9 @@ waiting on a remote hypervisor API is wall-clock time, not CPU time.
 code point (a string decoded with `surrogateescape`, for example, whose byte that is
 not UTF-8 becomes a low surrogate such as U+DCFF), or a number that is not finite (NaN,
 Infinity, -Infinity), or nests objects and arrays more than 63 levels deep (the
-`field_data` object itself is level 1; a bound well under the 255 levels past which
-inventory stores the device but cannot answer for it), is a failed create (issue
-#1835). The instance it reported is recorded
+`field_data` object itself is level 1; inventory refuses a deeper one, a bound well
+under the 255 levels past which no answer for the device could be serialized), is a
+failed create (issue #1835). The instance it reported is recorded
 by its `instance_ref` before the check, so the event is dead-lettered on its first
 delivery, the reservation fails with the reason `provisioning failed:
 RecipeResultRefused`, and teardown destroys the instance by ref; the execution log

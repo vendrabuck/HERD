@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from herd_common.column_text import refuse_nul_deep
+from herd_common.json_depth import refuse_too_deep
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 # Bounds for preference payloads. These are self-scoped (a user can only set
@@ -16,8 +17,11 @@ _MAX_BLOB_BYTES = 64 * 1024  # 64 KB serialized cap per dict field
 
 # A preference object is written to a jsonb column, which refuses a NUL character in
 # any string or key it holds (issue #1764): such an object is refused with one 422
-# item of type `text_holds_nul` at the field.
-JsonbObject = Annotated[dict, AfterValidator(refuse_nul_deep)]
+# item of type `text_holds_nul` at the field. It is answered back by
+# PreferencesResponse, so one that holds no NUL but is nested deeper than
+# JSON_OBJECT_MAX_DEPTH levels is refused with one 422 item of type `json_too_deep` at
+# the field (OPS-PREF-9, issue #1842).
+JsonbObject = Annotated[dict, AfterValidator(refuse_nul_deep), AfterValidator(refuse_too_deep)]
 
 
 def _validate_page_sizes(value: dict | None) -> dict | None:

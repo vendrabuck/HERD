@@ -26,6 +26,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from herd_common.json_depth import nested_deeper_than
+
 from app.config import settings
 from app.services.driver_loader import extract_driver_package, read_driver_metadata
 from app.services.driver_sandbox import (
@@ -44,7 +46,6 @@ from app.services.recipe_result import (
     REPORT_MAX_DEPTH,
     created_instance_ref,
     field_data_problem,
-    nested_deeper_than,
     output_shape_problem,
     recipe_reported_success,
     recipe_session_succeeded,

@@ -5,11 +5,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.auth import caller_id as _caller_id
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_auth import internal_token_matches
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.validation_errors import FORWARD_ENVELOPE_BYTES, extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.models.preferences import UserPreferences
 from app.schemas.preferences import (
     PreferencesPatchRequest,
     PreferencesReplaceRequest,
@@ -26,13 +28,47 @@ get_current_user_payload, _require_admin = make_auth_dependencies(
 
 router = APIRouter(tags=["preferences"])
 
+# The three objects a preferences row stores and every route answers.
+_STORED_OBJECTS = ("saved_filters", "page_sizes", "extras")
+
+
+def _answer(prefs: UserPreferences) -> PreferencesResponse:
+    """The answer for a preferences row: each stored object as it is, or an empty
+    object in place of one nested deeper than JSON_OBJECT_MAX_DEPTH levels
+    (OPS-PREF-10, issue #1842).
+
+    Every write bounds the objects at that depth (OPS-PREF-9), so only a row stored
+    before the bound can be deeper, and past 255 levels no response could serialize
+    it: every read of the row would be a 500. Each object withheld logs one warning
+    naming the user and the object, never the content. A `PUT` or a `DELETE` replaces
+    the stored object; a `PATCH` merges into it and keeps it."""
+    values = {}
+    for name in _STORED_OBJECTS:
+        value = getattr(prefs, name)
+        if nested_deeper_than(value, JSON_OBJECT_MAX_DEPTH):
+            logger.warning(
+                "Preferences of user %s hold a stored %s nested deeper than %d levels; "
+                "answered as an empty object",
+                prefs.user_id,
+                name,
+                JSON_OBJECT_MAX_DEPTH,
+                extra={
+                    "action": "preferences_object_withheld",
+                    "user_id": str(prefs.user_id),
+                    "preference": name,
+                },
+            )
+            value = {}
+        values[name] = value
+    return PreferencesResponse(user_id=prefs.user_id, updated_at=prefs.updated_at, **values)
+
 
 @router.get("/preferences", response_model=PreferencesResponse)
 async def get_preferences_endpoint(
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
 ):
-    return await get_or_create(db, _caller_id(payload))
+    return _answer(await get_or_create(db, _caller_id(payload)))
 
 
 @router.put("/preferences", response_model=PreferencesResponse)
@@ -48,7 +84,7 @@ async def put_preferences_endpoint(
         user_id,
         extra={"action": "preferences_replace", "user_id": str(user_id)},
     )
-    return prefs
+    return _answer(prefs)
 
 
 @router.patch("/preferences", response_model=PreferencesResponse)
@@ -61,7 +97,7 @@ async def patch_preferences_endpoint(
     payload: dict = Depends(get_current_user_payload),
 ):
     user_id = _caller_id(payload)
-    return await patch(db, user_id, body.saved_filters, body.page_sizes, body.extras)
+    return _answer(await patch(db, user_id, body.saved_filters, body.page_sizes, body.extras))
 
 
 @router.delete("/preferences", response_model=PreferencesResponse)
@@ -76,7 +112,7 @@ async def delete_preferences_endpoint(
         user_id,
         extra={"action": "preferences_reset", "user_id": str(user_id)},
     )
-    return prefs
+    return _answer(prefs)
 
 
 def _require_internal_token(x_internal_token: str | None) -> None:
@@ -98,4 +134,4 @@ async def get_preferences_internal(
     Auto-creates the row if missing so callers can rely on a stable shape.
     """
     _require_internal_token(x_internal_token)
-    return await get_or_create(db, user_id)
+    return _answer(await get_or_create(db, user_id))

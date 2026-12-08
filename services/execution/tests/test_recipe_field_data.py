@@ -8,12 +8,11 @@ with `json.loads` (`driver_sandbox.execute_driver_method`), so a NaN or a lone
 surrogate arrives as a Python `nan` or a surrogate code point.
 
 The rule must agree with the encoder in both directions: every value it refuses for
-its content (a non-object, which inventory's request model refuses with 422, and a
-nesting deeper than FIELD_DATA_MAX_DEPTH aside) is one httpx cannot encode, and every
+its content (a non-object and a nesting deeper than FIELD_DATA_MAX_DEPTH aside, which
+inventory's request model refuses with 422) is one httpx cannot encode, and every
 value it accepts is one httpx encodes and inventory's request model takes (a NUL, any
-integer, nesting up to the bound). The depth bound is the one place the rule is
-stricter than inventory's request model, by decision: inventory stores a deeper
-field_data and then cannot serialize the device it answers with, past 255 levels.
+integer, nesting up to the bound). The depth bound is inventory's own,
+`herd_common.json_depth.JSON_OBJECT_MAX_DEPTH` (INV-COL-7, issue #1842).
 """
 
 import json
@@ -22,10 +21,12 @@ import math
 import httpx
 import pytest
 from app.services.recipe_result import (
+    FIELD_DATA_MAX_DEPTH,
+    REPORT_MAX_DEPTH,
     field_data_problem,
     json_type_name,
-    nested_deeper_than,
 )
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from pydantic import BaseModel
 
 SURROGATE = "\ud800"
@@ -234,6 +235,14 @@ def test_the_depth_bound_is_measured_from_the_field_data_object():
     assert field_data_problem(_created(shallow_then_empty)) == (
         'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + f" {_TOO_DEEP}"
     )
+
+
+def test_the_depth_bound_is_the_one_inventory_refuses_past():
+    """The consumer's bound is inventory's request bound itself (issue #1842), so a
+    field_data the consumer sends is never refused by inventory for its depth and one
+    it refuses would be; the report's bound stays one level deeper."""
+    assert FIELD_DATA_MAX_DEPTH == JSON_OBJECT_MAX_DEPTH == 63
+    assert REPORT_MAX_DEPTH == JSON_OBJECT_MAX_DEPTH + 1
 
 
 def test_a_depth_problem_is_named_in_document_order():

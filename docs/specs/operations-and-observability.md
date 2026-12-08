@@ -137,10 +137,10 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | PUT | `/secrets/{secret_id}` (secrets) | admin | 200 | OPS-SECRET-11, OPS-SECRET-21 |
 | DELETE | `/secrets/{secret_id}` (secrets) | admin | 204 | OPS-SECRET-12 to OPS-SECRET-14, OPS-SECRET-21 |
 | POST | `/keys/rotate` (secrets) | admin | 200 | OPS-SECRET-17, OPS-SECRET-18 |
-| GET | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-1 |
-| PUT | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-2, OPS-PREF-4 |
-| PATCH | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-3, OPS-PREF-4, OPS-PREF-5 |
-| DELETE | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-6 |
+| GET | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-1, OPS-PREF-10 |
+| PUT | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-2, OPS-PREF-4, OPS-PREF-9, OPS-PREF-10 |
+| PATCH | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-3, OPS-PREF-4, OPS-PREF-5, OPS-PREF-9, OPS-PREF-10 |
+| DELETE | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-6, OPS-PREF-10 |
 | GET | `/reports/utilization` (reservations) | admin | 200 | OPS-REPORT-1 to OPS-REPORT-12 |
 | GET | `/reports/utilization.csv` (reservations) | admin | 200 | OPS-REPORT-1, OPS-REPORT-13 to OPS-REPORT-15 |
 
@@ -172,7 +172,7 @@ never fails the message (`provisioning-and-wiring.md`, WIRE-GATE-1, WIRE-DISPATC
 | GET | `/internal/secrets/by-name/{name}/value` (secrets) | `X-Internal-Token` | none in the services today | `{id, name, data, managed_by}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19, OPS-SECRET-24 |
 | POST | `/internal/secrets` (secrets) | `X-Internal-Token` | integration (webhook signing keys, `integration.md`) | 201, metadata with `managed_by` | OPS-SECRET-22, OPS-SECRET-24 |
 | DELETE | `/internal/secrets/{secret_id}?managed_by` (secrets) | `X-Internal-Token` | integration (webhook signing keys) | 204 | OPS-SECRET-23, OPS-SECRET-24, OPS-SECRET-13, OPS-SECRET-14 |
-| GET | `/preferences/internal?user_id` (user-profile) | `X-Internal-Token` | notifications (channel and event opt-outs) | the user's preferences, created empty if missing | OPS-PREF-7 |
+| GET | `/preferences/internal?user_id` (user-profile) | `X-Internal-Token` | notifications (channel and event opt-outs) | the user's preferences, created empty if missing | OPS-PREF-7, OPS-PREF-10 |
 | POST | `/device-check` (execution) | `X-Internal-Token` | none in the services today | `{run_id, device_id, status, output, error}` | OPS-HEALTH-6 to OPS-HEALTH-10 |
 | POST | `/restart` (restarter) | none; reachable only on the internal `herd-ctl` network | config (`POST /apply`) | `{restarted, errors}`, or 409 | OPS-CONFIG-13, OPS-CONFIG-25 to OPS-CONFIG-28 |
 | GET | `/health` (restarter) | none; reachable only on `herd-ctl` | the compose healthcheck | `{status, service}` | OPS-CONFIG-25 |
@@ -2245,6 +2245,32 @@ are stored on the server, so they follow the user between browsers.
   the write answered 500. A tab or a line break is stored. \
   Enforced in: `services/user-profile/app/schemas/preferences.py` (`JsonbObject`, `PreferencesReplaceRequest`, `PreferencesPatchRequest`); `services/common/herd_common/column_text.py` (`refuse_nul_deep`) \
   Pinned by: `services/user-profile/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_preference_holding_a_nul_is_a_422_and_stores_nothing`, `test_a_preference_with_tabs_and_newlines_is_stored`); `services/user-profile/tests/test_request_text_nul_live_pg.py` (`test_preferences_holding_a_nul_are_a_422_with_no_query`, `test_postgres_refuses_a_nul_in_a_jsonb_preference`)
+
+- **OPS-PREF-9.** A PUT or a PATCH whose `saved_filters`, `page_sizes`, or `extras`
+  is nested deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the object itself being
+  level 1) answers 422 with one item `{"type": "json_too_deep", "loc": ["body",
+  "<field>"], "msg": "Value is nested deeper than 63 levels"}`, naming no value, and
+  writes nothing; one at the bound passes this rule (a `saved_filters` or `extras` at
+  the bound is stored and answered back). It is judged after
+  OPS-PREF-8 and before OPS-PREF-4's caps, by an iterative walk. The response cannot
+  serialize an object nested past 255 levels: before issue #1842 such a PUT stored the
+  row and answered 500, and so did every later read of it. The bound is
+  `herd_common.json_depth`'s, the one inventory holds `field_data` to (INV-COL-7). A
+  PATCH's merged result is not judged by it: the merge is one level deep, so it is
+  deeper only when the stored object already was (OPS-PREF-10). \
+  Enforced in: `services/user-profile/app/schemas/preferences.py` (`JsonbObject`, `PreferencesReplaceRequest`, `PreferencesPatchRequest`); `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_the_response_serializes_an_object_at_the_bound`, `test_an_object_one_level_past_the_bound_is_a_422_and_writes_nothing`, `test_an_object_at_the_bound_is_stored_and_answered_back`)
+- **OPS-PREF-10.** Every preferences route (`GET`, `PUT`, `PATCH`, `DELETE`, and the
+  internal read) answers a stored `saved_filters`, `page_sizes`, or `extras` nested
+  deeper than 63 levels as `{}`, the other two objects as stored, and logs one
+  WARNING per object withheld with `action` `preferences_object_withheld`, `user_id`,
+  and `preference` (the object's name), never the content. Only a row stored before
+  issue #1842 can hold one, and past 255 levels every answer for it was a 500. The
+  object reads as empty, as a new user's does; a PUT or a DELETE replaces the stored
+  object, and a PATCH merges into it and keeps it (OPS-PREF-3). Another user's row is
+  not affected. \
+  Enforced in: `services/user-profile/app/routers/preferences.py` (`_answer`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
+  Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_route_answers_a_row_stored_past_the_bound_with_that_object_empty`, `test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce and load merge
 (the page owners' documents); notification channel preferences (`integration.md`).

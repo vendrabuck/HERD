@@ -586,13 +586,12 @@ consumer and the package validator.
   any depth, is a key or a string holding a surrogate code point (high or low, U+D800 to
   U+DFFF) and a number that is not finite (NaN, Infinity, -Infinity), and so is an
   object or array nested deeper than `FIELD_DATA_MAX_DEPTH` (63) levels, the
-  `field_data` object itself being level 1. Inventory's request model takes a deeper
-  one, stores the device, and then cannot serialize the device it answers with (its
-  response model refuses past 255 levels), and that 500 would be retried as transient;
-  the bound is the one place the rule is stricter than the request model, by decision,
-  and one under the validation report's (CFG-VAL-9), so a create output holding an
-  accepted `field_data` always fits the report. Nothing else is refused: a NUL and any
-  integer pass, and inventory judges them (INV-DYN-3). The answer is fixed text naming
+  `field_data` object itself being level 1. The bound is inventory's own request bound
+  (`herd_common.json_depth.JSON_OBJECT_MAX_DEPTH`, INV-COL-7, issue #1842), so the
+  consumer refuses exactly the depths inventory would answer 422 for, before anything
+  is sent; it is one under the validation report's (CFG-VAL-9), so a create output
+  holding an accepted `field_data` always fits the report. Nothing else is refused: a
+  NUL and any integer pass, and inventory judges them (INV-DYN-3). The answer is fixed text naming
   the first problem in document order by its key path (`field_data["vm"]["disks"][0]`)
   or the JSON type, never the value: a too-deep value as `<path> is nested deeper than
   63 levels`, naming the first container past the bound. Each key in a path is the JSON
@@ -601,8 +600,8 @@ consumer and the package validator.
   text stays under 6,500 characters whatever the value holds (before the review
   of issue #1835 a 1 MB key made a 1 MB text, logged twice). The validator reports it
   followed by `FIELD_DATA_RULE`. \
-  Enforced in: `services/execution/app/services/recipe_result.py` (`field_data_problem`, `_field_data_path`, `json_type_name`, `FIELD_DATA_RULE`, `FIELD_DATA_MAX_DEPTH`) \
-  Pinned by: `services/execution/tests/test_recipe_field_data.py` (`test_a_field_data_the_device_create_cannot_carry_is_named_by_path_or_type`, `test_a_field_data_the_device_create_can_carry_is_accepted`, `test_a_falsy_field_data_is_accepted_as_an_empty_object`, `test_every_refused_value_is_one_the_request_cannot_encode`, `test_every_accepted_value_encodes_and_reads_back_unchanged`, `test_the_first_problem_in_document_order_is_named`, `test_the_problem_never_quotes_a_value`, `test_the_depth_bound_is_measured_from_the_field_data_object`, `test_a_depth_problem_is_named_in_document_order`, `test_the_depth_bound_is_under_what_a_dict_field_can_serialize`, `test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion`, `test_the_problem_text_is_bounded_whatever_the_keys_hold`); `services/execution/tests/test_package_validator.py` (`test_a_create_whose_field_data_is_accepted_always_fits_the_report`)
+  Enforced in: `services/execution/app/services/recipe_result.py` (`field_data_problem`, `_field_data_path`, `json_type_name`, `FIELD_DATA_RULE`, `FIELD_DATA_MAX_DEPTH`); `services/common/herd_common/json_depth.py` (`JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/execution/tests/test_recipe_field_data.py` (`test_a_field_data_the_device_create_cannot_carry_is_named_by_path_or_type`, `test_a_field_data_the_device_create_can_carry_is_accepted`, `test_a_falsy_field_data_is_accepted_as_an_empty_object`, `test_every_refused_value_is_one_the_request_cannot_encode`, `test_every_accepted_value_encodes_and_reads_back_unchanged`, `test_the_first_problem_in_document_order_is_named`, `test_the_problem_never_quotes_a_value`, `test_the_depth_bound_is_measured_from_the_field_data_object`, `test_the_depth_bound_is_the_one_inventory_refuses_past`, `test_a_depth_problem_is_named_in_document_order`, `test_the_depth_bound_is_under_what_a_dict_field_can_serialize`, `test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion`, `test_the_problem_text_is_bounded_whatever_the_keys_hold`); `services/execution/tests/test_package_validator.py` (`test_a_create_whose_field_data_is_accepted_always_fits_the_report`)
 
 **Out of scope.** The validator's dry-run lifecycle (`device-configuration.md`); the
 physical drivers' looser rule (`provisioning-and-wiring.md`).
