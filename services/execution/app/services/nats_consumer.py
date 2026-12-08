@@ -1996,10 +1996,23 @@ async def _run_driver_with_retry(
 
     An attempt whose sandbox call raises leaves the error `driver raised <ClassName>`
     (`driver_sandbox.driver_raised_text`), the form a driver that raised in its child
-    has; the exception's message goes to the log only, with its traceback.
+    has; the exception's message goes to the log only, with its traceback, in the
+    `wiring_driver_call_raised` WARNING.
+
+    An attempt that returns failure without raising (a sandbox failure such as a
+    timeout, or a driver result that reports failure, `driver_result_failed`) logs one
+    `wiring_driver_call_failed` WARNING with the action, the device id, and the
+    attempt number, and nothing of the result (issue #1791). The device id is the
+    `HERD_device_id` the context's builder wrote (`DriverContext.written`), or None for
+    a context that carries no such entry, so no field value is ever logged in its place.
     """
     from app.services.driver_sandbox import driver_raised_text
 
+    device_id = (
+        context.get("HERD_device_id")
+        if "HERD_device_id" in getattr(context, "written", ())
+        else None
+    )
     await _prepare_driver_dependencies(driver_path)
     delay = WIRING_DRIVER_INITIAL_DELAY
     last_error: str | None = None
@@ -2044,6 +2057,23 @@ async def _run_driver_with_retry(
             if not op_failed:
                 return True, attempt, None, result
             last_error = op_error
+            # The run row keeps only the last attempt, so this line is the one trace of
+            # an earlier attempt that failed and may still have changed the switch
+            # (issue #1791). It carries the action, the device id, and the attempt
+            # number only: never the result, its error, or any other driver text.
+            logger.warning(
+                "Wiring driver call %s on device %s returned failure on attempt %d of %d",
+                action,
+                device_id,
+                attempt,
+                WIRING_DRIVER_ATTEMPTS,
+                extra={
+                    "action": "wiring_driver_call_failed",
+                    "driver_action": action,
+                    "device_id": device_id,
+                    "attempt": attempt,
+                },
+            )
         if attempt < WIRING_DRIVER_ATTEMPTS:
             await asyncio.sleep(min(delay, WIRING_DRIVER_MAX_DELAY))
             delay *= WIRING_DRIVER_BACKOFF_FACTOR

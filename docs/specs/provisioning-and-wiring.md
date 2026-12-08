@@ -1692,6 +1692,22 @@ it fails, and counted as done only when the driver's own answer says so.
   reaches no driver. An answer with no `field_data_withheld` key reads as false. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`wiring_switch_read_failure`, `wiring_field_data_withheld_reason`, `_apply_wiring_pairs`, `_run_vlan_definition_op`, `_apply_l2_memberships`, `_apply_l3_adjacency`, `_l3_driver_supports_vrf`); `services/execution/app/services/execution_service.py` (`device_field_data_withheld`) \
   Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_l1_pins_a_withheld_switchs_build_and_release_with_no_driver_load`, `test_l1_drives_the_same_switch_when_nothing_is_withheld`, `test_l2_pins_a_withheld_switchs_add_and_remove_with_no_driver_load`, `test_l2_vlan_definition_on_a_withheld_switch_parks_the_add_with_no_driver_load`, `test_l2_drives_the_same_switch_when_nothing_is_withheld`, `test_l3_pins_a_withheld_switchs_provision_and_deprovision_with_no_driver_load`, `test_l3_drives_the_same_switch_when_nothing_is_withheld`, `test_the_l3_vrf_gate_refuses_a_withheld_switch_with_no_driver_load`, `test_the_l3_vrf_gate_loads_the_same_switchs_driver_when_nothing_is_withheld`); `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`); `services/execution/tests/test_device_field_data_withheld.py` (`test_the_retry_tick_records_a_withheld_switch_with_no_attempt_counted`, `test_the_retry_tick_counts_the_attempt_of_another_gate_refusal`)
+- **WIRE-DRIVER-10.** Each attempt of a wiring driver action (WIRE-DRIVER-2) that
+  returns failure without raising, the sandbox reporting failure (a timeout among
+  them) or the driver's output reporting it (WIRE-DRIVER-3), logs one WARNING on the
+  `app.services.nats_consumer` logger, the last attempt included: the message
+  `Wiring driver call <action> on device <device id> returned failure on attempt <n>
+  of 3`, and the fields `action` (`wiring_driver_call_failed`), `driver_action`,
+  `device_id`, and `attempt`. Nothing of the result reaches the record, its error
+  included, and nothing of the context but the device id, which is the
+  `HERD_device_id` the context's builder wrote (`DriverContext.written`) and None for
+  a context without one, so a field's value is never logged in its place. An attempt
+  that raised logs only its `wiring_driver_call_raised` line (WIRE-DRIVER-5), and a
+  successful attempt logs neither. The run records only the last attempt, so this
+  line is the one trace of an earlier attempt that failed and may still have changed
+  the switch (issue #1791; section 13). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`) \
+  Pinned by: `services/execution/tests/test_wiring_driver_attempt_failure_log.py` (`test_each_attempt_that_returned_failure_logs_one_warning`, `test_every_retried_action_logs_its_returned_failures`, `test_the_device_id_is_logged_only_from_the_entry_the_builder_wrote`, `test_a_field_named_like_the_device_id_is_not_what_is_logged`, `test_no_driver_or_device_text_reaches_the_log_record`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_a_create_vlan_answered_on_a_retry_is_told_apart_by_its_failed_attempt_line`)
 
 **Out of scope.** Driver package loading, caching, and validation (`inventory.md`,
 `device-configuration.md`); the driver method contract (`DRIVERS.md`).
@@ -2892,7 +2908,13 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   attempt that succeeded), the WIRE-VLAN-9 retry on a later apply after every in-line attempt failed
   but one landed, and a crash or database error between the driver's success and the
   commit of `record_allocation_defined` (the switch stays pending and the next pass finds
-  the VLAN present). These err in the safe direction. A switch recorded this way is
+  the VLAN present). These err in the safe direction. The run of an in-line retry
+  records only the attempt that succeeded, so the earlier attempt is told apart by its
+  `create_vlan` log line inside that run's window: `wiring_driver_call_failed`, which
+  names the switch, when it returned failure, a timeout included (WIRE-DRIVER-10,
+  #1791), or `wiring_driver_call_raised`, which does not, when it raised
+  (WIRE-DRIVER-5); `docs/TROUBLESHOOTING.md`
+  (`vlan_delete_skipped_not_created`) says how to read them. A switch recorded this way is
   named in the release's `vlan_delete_skipped_not_created` line; in the crash case, an
   allocation released before any later pass records the switch has it in neither list,
   and no line names it. The record fails toward deleting in one known way: a driver

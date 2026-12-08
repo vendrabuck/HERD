@@ -670,9 +670,17 @@ in `output`. For the VLAN number in the line:
   be HERD's;
 - the first `create_vlan` run for that number on the switch answering `"created": false`,
   with none of the above: the VLAN was most likely the site's own, and nothing needs
-  doing. An in-line retry looks the same, since the run records only the last attempt:
-  a `wiring_driver_call_raised` line with `driver_action` `create_vlan` just before that
-  run is its only trace, and only when the failed attempt raised;
+  doing. An in-line retry looks the same in the runs, since a run records only its last
+  attempt; its trace is in the execution log, as a WARNING with `driver_action`
+  `create_vlan` logged between that run's `started_at` and `completed_at`. When the
+  failed attempt returned failure, a timeout included, the line's action is
+  `wiring_driver_call_failed`, its `device_id` is the switch's id, and its message is
+  `Wiring driver call create_vlan on device <switch id> returned failure on attempt <n>
+  of 3`. When it raised, the action is `wiring_driver_call_raised`, which names no
+  device, so match it by time alone (another switch's `create_vlan` running at the same
+  moment can log one too). Either line means an earlier attempt may have created the
+  VLAN, so it may be HERD's. Neither line carries the VLAN number: the run's time
+  window is what ties the line to the run;
 - no `created` key in any `create_vlan` run's `output`: the driver does not report it,
   and HERD cannot tell; check the switch's own history.
 
