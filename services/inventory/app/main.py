@@ -33,6 +33,7 @@ async def _seed_no_pool() -> None:
     from sqlalchemy.exc import IntegrityError
 
     from app.models.device_group import DeviceGroup
+    from app.services.db_refusal import UNIQUE_VIOLATION, sqlstate_of
     from app.services.device_group_service import get_no_pool_group
 
     async with AsyncSessionLocal() as db:
@@ -43,8 +44,12 @@ async def _seed_no_pool() -> None:
             db.add(DeviceGroup(name="No Pool", description="Default group for unassigned devices"))
             await db.commit()
             logger.info("Default device group 'No Pool' created.")
-        except IntegrityError:
+        except IntegrityError as exc:
             await db.rollback()
+            # Only a unique violation is another replica's 'No Pool' committed first;
+            # any other refusal propagates (issue #1829).
+            if sqlstate_of(exc) != UNIQUE_VIOLATION:
+                raise
             logger.debug("'No Pool' group already exists.")
 
 

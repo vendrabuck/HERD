@@ -439,6 +439,28 @@ async def _fetch_inventory_internal(path: str, what: str, not_found_detail: str)
         )
 
 
+# Inventory answers a device whose stored field_data nests deeper than its bound
+# without the top-level keys that make it so, and says so in this key (INV-DEV-19,
+# issue #1842). A driver given that device's context would run with fields missing.
+FIELD_DATA_WITHHELD_KEY = "field_data_withheld"
+
+DEVICE_FIELD_DATA_WITHHELD_ERROR = "device_field_data_withheld"
+DEVICE_FIELD_DATA_WITHHELD_MESSAGE = (
+    "Inventory answered this device without part of its stored field_data, which is "
+    "nested too deeply to answer, so no action can run against it until an admin "
+    "replaces its field_data."
+)
+
+
+def device_field_data_withheld(device_data: dict) -> bool:
+    """Whether inventory answered `device_data` with part of its stored field_data
+    withheld: THE one check of execution's driving paths (`fetch_device` for the
+    on-demand routes and the health poll, `nats_consumer.wiring_switch_withheld_reason`
+    for wiring). A missing key, as an inventory from before the field answers, reads as
+    False; any value but a missing key or False reads as True (fail closed)."""
+    return device_data.get(FIELD_DATA_WITHHELD_KEY, False) is not False
+
+
 async def fetch_device(device_id: uuid.UUID) -> dict:
     """Fetch device details from inventory service.
 
@@ -446,10 +468,30 @@ async def fetch_device(device_id: uuid.UUID) -> dict:
     (the health scheduler has no user JWT, and on-demand execution authenticates
     downstream with X-Internal-Token), so it must not hit the Bearer-only
     /devices/{id} route, which returns 401 for a token-only caller.
+
+    A device inventory answered with part of its field_data withheld
+    (`device_field_data_withheld`) is refused with 409 `{"error":
+    "device_field_data_withheld", "message": DEVICE_FIELD_DATA_WITHHELD_MESSAGE}`,
+    before any caller builds a context, writes a run, or loads a driver: a permanent
+    condition of the row, which retrying does not change (CFG-EXEC-17).
     """
-    return await _fetch_inventory_internal(
+    device_data = await _fetch_inventory_internal(
         f"/devices/{device_id}/internal", "device", f"Device {device_id} not found"
     )
+    if device_field_data_withheld(device_data):
+        logger.warning(
+            "Device %s was answered with part of its field_data withheld; refused",
+            device_id,
+            extra={"action": "device_field_data_withheld_refused", "device_id": str(device_id)},
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": DEVICE_FIELD_DATA_WITHHELD_ERROR,
+                "message": DEVICE_FIELD_DATA_WITHHELD_MESSAGE,
+            },
+        )
+    return device_data
 
 
 async def fetch_template(template_id: str) -> dict:

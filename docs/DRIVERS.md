@@ -1354,7 +1354,10 @@ still counts when either end carries routing intent, below). Since ADR 0014 phas
    Switch" schema; see the AI-config schema section), when the switch carries no
    routing intent. A switch with no config version, or whose latest config declares no
    routes, is skipped without error. This is the pre-phase-3 behavior, unchanged for
-   every switch that never expresses topology intent.
+   every switch that never expresses topology intent. A switch whose latest version
+   inventory refuses to answer (stored nested deeper than its 63-level bound) is not
+   skipped: it is recorded FAILED `l3_switch_unconfigured` (WIRE-ORDER-14 in
+   `docs/specs/provisioning-and-wiring.md`).
 
 At provision time the execution service pins the exact route list (from whichever
 source applied) in its `route_assignments` state, and deprovision removes exactly that
@@ -1774,9 +1777,28 @@ waiting on a remote hypervisor API is wall-clock time, not CPU time.
 |---|---|
 | login | `{"success": bool}` |
 | logout | `{"success": bool}` |
-| create_instance | `{"success": bool, "instance_ref": str, "field_data": dict}`; `success` must be present and true (a missing key is a failure here, unlike the physical contracts), and `instance_ref` must be a non-empty string, else the create counts as failed |
+| create_instance | `{"success": bool, "instance_ref": str, "field_data": dict}`; `success` must be present and true (a missing key is a failure here, unlike the physical contracts), and `instance_ref` must be a non-empty string, else the create counts as failed; `field_data` must be an object that can be sent as UTF-8 JSON (see "Returned field_data must be sendable" below) |
 | destroy_instance | `{"success": bool}`; `success` must be present and true, as for create; with `instance_ref=None`, success means the request-id-named instance was destroyed or does not exist |
 | status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
+
+### Returned field_data must be sendable
+
+`field_data` is sent to inventory as UTF-8 JSON, so a `create_instance` whose
+`field_data` is not an object, or holds, in any key or string at any depth, a surrogate
+code point (a string decoded with `surrogateescape`, for example, whose byte that is
+not UTF-8 becomes a low surrogate such as U+DCFF), or a number that is not finite (NaN,
+Infinity, -Infinity), or nests objects and arrays more than 63 levels deep (the
+`field_data` object itself is level 1; inventory refuses a deeper one, a bound well
+under the 255 levels past which no answer for the device could be serialized), is a
+failed create (issue #1835). The instance it reported is recorded
+by its `instance_ref` before the check, so the event is dead-lettered on its first
+delivery, the reservation fails with the reason `provisioning failed:
+RecipeResultRefused`, and teardown destroys the instance by ref; the execution log
+names the problem by key path or JSON type (`dynamic_instance_create_field_data_refused`).
+A missing `field_data` key, and a `field_data` of null, false, 0, an empty string, an
+empty array, or an empty object, is sent as an empty object; a NUL or a large integer
+is sent as given for inventory to judge. The package validator applies the same rule
+to a drafted recipe's `create_instance`.
 
 ### Credentials in returned field_data
 
@@ -1844,9 +1866,16 @@ draft is ever shown for review:
   raises or fails when called without an `instance_ref`, fails validation.
   `create_instance` and `destroy_instance` are judged by the execution
   consumer's own rule (the shared `app.services.recipe_result` predicates): an
-  explicit `"success": true`, plus a non-empty string `instance_ref` from
-  create, so a draft that validates green cannot fail every real provision on
-  either. The keyed step proves signature tolerance and result shape only, not
+  explicit `"success": true`, plus a non-empty string `instance_ref` and a
+  sendable `field_data` from create, so a draft that validates green cannot fail
+  every real provision on any of them. Every step must return an object (or nothing) and
+  write only objects to its transcript, each nested at most 64 levels deep: a method
+  that returns an array, a string, a number, or a boolean, or a transcript row that is
+  not an object, fails its step, named by its JSON type, and so does an output or a
+  row nested deeper, and a `config_schema()` nested deeper is left out of the report.
+  An answer the service cannot read (an integer past Python's 4,300-digit limit, or
+  nesting past its recursion limit) fails the step as an answer that is not JSON. The
+  keyed step proves signature tolerance and result shape only, not
   that the recipe resolves the instance by name (see Determinism contract).
 - Standard-library imports only: no `_deps/` vendoring, no
   `requirements.txt`. Package-local modules and the sandbox-provided
@@ -1963,14 +1992,27 @@ You should get back a run record with `status: SUCCESS` and your `{"success": tr
 
 ### 8. Iterate
 
-Update `driver.py`, rebuild the archive, upload via **Drivers > Edit > Replace file** (or `PUT /api/inventory/drivers/{id}/file`). The execution service detects the new SHA256, invalidates its cache, and re-extracts on next call. Each load extracts into its own directory under the cache path, `<driver id>-<random hex>` (issue #1097), so two first loads of one driver at once never share or remove each other's files.
+Update `driver.py` and rebuild the archive as in step 3. The Drivers page has no control that replaces a driver's file (a row offers only **Download** and **Delete**, and the page has no edit form either); an admin replaces the file through the API route `PUT /api/inventory/drivers/{id}/file`, which keeps the driver's id, name, description, and connection type, so the templates that use it need no change. The page does not show a driver's id; read it from the list, `GET /api/inventory/drivers` (each entry in `items` carries `id` and `name`; the list is sorted by name and returns at most 50 entries unless `limit` is given, at most 500, and `skip` pages past them):
+
+```bash
+curl -sS -X PUT "https://<host>/api/inventory/drivers/<driver-id>/file" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -F "file=@my-driver.zip"
+```
+
+The only form field is `file`, a `.zip` or `.tar.gz` within the size cap of step 3. The route needs an admin or superadmin token (any other role gets 403 `Admin or superadmin role required`) and answers 200 with the driver's record, whose `filename`, `size_bytes`, and `sha256` now describe the new archive; `uploaded_by` names the replacing admin, and `supports_dry_run` and `supports_vrf` are read again from the new archive's `driver_metadata.json` (false when it is missing). A refused replace changes nothing: 422 for a file type, file name, or archive metadata the upload refuses, and 422 `File too large: max <N> bytes` for an archive over the cap (the same refusals as an upload); a request body more than `MAX_REQUEST_BODY_BYTES` (256 KiB by default) over the cap is refused first, with 413 `body_too_large`, before the token is read; 404 `Driver package not found` when the driver is gone, and 409 `Driver file was replaced by another request during this upload; this file was not applied, upload it again` when another replace committed first (upload again). The replace is INV-DRV-12 in `docs/specs/inventory.md`; its routes table lists the route's other rules.
+
+Deleting the driver on the Drivers page and uploading the archive again is a second path only for a driver that no template references: a delete is refused with 409 `Cannot delete driver: templates still reference it` while any template uses it, and an upload creates a driver with a new id, which a template does not follow. For a driver in use, replace the file through the route above.
+
+After a replace, the execution service sees the new SHA256 on the next call, downloads the package, and checks that the downloaded bytes hash to that SHA256 before it extracts anything; only then does the new version replace the cached one, whose directory is removed. So a cache entry is used only for the version its SHA256 names, and a run records the SHA256 of the bytes the loader extracted into the directory it ran from (issue #1821); a cache hit does not read that directory from disk again, so a change made to it by hand afterward is not detected. A load that fails, the check included, leaves the cached entry of the previous version as it was. Each load extracts into its own directory under the cache path, `<driver id>-<random hex>` (issue #1097), so two first loads of one driver at once never share or remove each other's files.
 
 ## Debugging tips
 
 - **`TIMEOUT`**: your method took longer than `EXECUTION_TIMEOUT_SECONDS` (default 30). Raise it if the device is legitimately slow, or speed up the driver.
-- **`FAILED` with `error` reading `driver load failed: DriverPackageError`**: the package failed the load's structural check, so it can never load as uploaded: no `driver.py` at the root, a `driver.py` that does not parse, no plain top-level `class Driver`, or a required method of its connection type missing (see Package structure). The execution service log line `Driver load failed on run <id>` names the reason, for example `driver.py must define a class named Driver` or `Driver class is missing required method: status`. Fix the package and replace the file.
+- **`FAILED` with `error` reading `driver load failed: DriverPackageError`**: the package failed the load's structural check, so it can never load as uploaded: no `driver.py` at the root, a `driver.py` that does not parse, no plain top-level `class Driver`, or a required method of its connection type missing (see Package structure). The execution service log line `Driver load failed on run <id>` names the reason, for example `driver.py must define a class named Driver` or `Driver class is missing required method: status`. Fix the package and replace the file through `PUT /api/inventory/drivers/{id}/file` (see step 8 of the Packaging quickstart).
 - **`FAILED` with `error` reading `driver raised <ExceptionClassName>`**: the driver method raised (issue #840). The run row and any API response only ever carry the class name; the raw exception text is logged server-side on the execution service (`docker compose logs execution`, or `make logs`), keyed by the run id, and never stored or returned since it can carry hosts, paths, or credential-adjacent text. Check that log line for the actual message; most common cause is a credentials or network issue inside `login()`.
 - **`FAILED` with `error` reading `driver load failed: <ExceptionClassName>`**: loading the driver package itself failed (bad archive, an archive past the extraction ceilings (`PackageLimitError`), a `driver.py` that does not parse, a missing `Driver` class or required method), not a method call. An import error inside the package is not a load failure: the load only parses `driver.py`, so it surfaces as `driver raised <ExceptionClassName>` on the first call. The class name is the wrapped cause's class when the load error chains one via `__cause__`, else the load error's own class. Same sanitizing rule as above: the full text is in the execution service log, keyed by the run id, never on the row or in an API response.
+- **`FAILED` with `error` reading `driver load failed: DriverDigestMismatchError`**: the downloaded package did not hash to the SHA256 the device's template names, so nothing was extracted, cached, or run. The usual cause is a driver file replaced between execution's read of the device and its download; the next call reads the new SHA256 and loads. If it persists, the stored archive and the driver's recorded SHA256 disagree (storage edited by hand, a restored backup): replace the file again through `PUT /api/inventory/drivers/{id}/file` (see step 8 of the Packaging quickstart). The execution service log line names both digests. `driver load failed: DriverDigestInvalidError` means the record execution read carried no SHA256, or a value that is not 64 lowercase hexadecimal characters; the load is refused before anything is downloaded.
 - **`FAILED` with `error` reading `execution failed: <ExceptionClassName>`**: something outside the driver failed while the run was in progress (for example a database error while recording the driver cache), so the run was closed as `FAILED` rather than left `PENDING` or `RUNNING`. The full text is in the execution service log line `Run <id> interrupted by <ExceptionClassName>`; retrying the run is safe.
 - **`FAILED` with `error` reading `driver process exited with status N`**: the driver's child process failed without reporting a structured exception (for example it called `sys.exit`, or died before the runner's handler ran). The child's raw output is never stored either; it is in the same execution service log line, keyed by the run id.
 - **Debugging locally**: run `python -c "from driver import Driver; d = Driver({...}); print(d.status())"` from the package dir. The execution service uses the same import path; if it works locally it will work in the sandbox.

@@ -5,6 +5,7 @@ without `supports_dry_run: true` is in tests/test_dry_run_gate.py (inventory
 service). This file exercises the execution-side safety nets.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -322,7 +323,7 @@ async def test_load_driver_populates_cached_metadata(db, monkeypatch, tmp_path):
     # Stub the download and extract: we just want load_driver to find the
     # metadata file we wrote ourselves.
     driver_id = uuid.uuid4()
-    sha = "abc"
+    sha = hashlib.sha256(b"").hexdigest()
 
     async def fake_download(_driver_id):
         return b""

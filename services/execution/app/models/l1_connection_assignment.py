@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
 from app.database import Base
+from app.models.execution_run import PORT_MAX_LENGTH
 
 _schema = settings.db_schema or None
 
@@ -91,8 +92,9 @@ class L1ConnectionAssignment(Base):
     channels take: a retry stamps it `now + budget` under a compare-and-swap
     immediately before this row's own driver call and every record path clears it,
     so the manual channel and the background tick can never drive the same row at
-    once. The terminal teardown's park of a FAILED row also stamps it, for the
-    removal the teardown then drives with no claim (issue #1814). NULL means
+    once. The terminal teardown's park of a FAILED row, and the wiring_changed
+    reconcile's stale park, also stamp it, for the removal that pass then drives with
+    no claim (issues #1814, #1823). NULL means
     unclaimed; a stamp in the past is expired and reclaimable, so a process that dies
     mid-drive needs no reaper.
     """
@@ -111,8 +113,8 @@ class L1ConnectionAssignment(Base):
     switch_device_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), nullable=False, index=True
     )
-    port_a: Mapped[str] = mapped_column(String(128), nullable=False)
-    port_b: Mapped[str] = mapped_column(String(128), nullable=False)
+    port_a: Mapped[str] = mapped_column(String(PORT_MAX_LENGTH), nullable=False)
+    port_b: Mapped[str] = mapped_column(String(PORT_MAX_LENGTH), nullable=False)
     physical_connection_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True
     )

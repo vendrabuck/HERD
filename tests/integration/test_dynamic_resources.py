@@ -87,6 +87,40 @@ def _broken_recipe_tarball() -> bytes:
     return buf.getvalue()
 
 
+# A recipe whose create_instance answers a field_data with a NaN in it (issue #1835):
+# the checked-in mock hypervisor with its Driver class renamed and wrapped, so login,
+# logout, and both destroys are the mock's own, and the create adds `"load": NaN` to
+# the mock's answer. The instance it reports is the mock's deterministic one.
+_NAN_FIELD_DATA_SUFFIX = """
+
+
+class Driver(_MockHypervisorDriver):
+    def create_instance(self, **kwargs):
+        result = super().create_instance(**kwargs)
+        if result.get("success"):
+            result["field_data"] = dict(result.get("field_data") or {}, load=float("nan"))
+        return result
+"""
+
+
+def _nan_field_data_recipe_tarball() -> bytes:
+    source = (_MOCK_HV_DIR / "driver.py").read_text()
+    assert source.count("\nclass Driver:") == 1
+    source = source.replace("\nclass Driver:", "\nclass _MockHypervisorDriver:") + (
+        _NAN_FIELD_DATA_SUFFIX
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, content in (
+            ("driver.py", source.encode()),
+            ("driver_metadata.json", (_MOCK_HV_DIR / "driver_metadata.json").read_bytes()),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
 def _admin_session_client(base_url, admin_token):
     return httpx.AsyncClient(
         base_url=base_url,
@@ -300,6 +334,37 @@ async def broken_dynamic_template(base_url, admin_token, broken_recipe_driver, h
     """A dynamic template bound to the structurally broken recipe package."""
     async with _admin_session_client(base_url, admin_token) as client:
         payload = _dynamic_template_payload(broken_recipe_driver["id"], hypervisor["id"], [])
+        resp = await client.post("/inventory/templates", json=payload)
+        resp.raise_for_status()
+        template = resp.json()
+        yield template
+        await client.delete(f"/inventory/templates/{template['id']}")
+
+
+@pytest.fixture(scope="session")
+async def nan_field_data_driver(base_url, admin_token):
+    """Upload the recipe whose create_instance answers a NaN in field_data."""
+    async with _admin_session_client(base_url, admin_token) as client:
+        files = {
+            "file": ("nan_field_data.tar.gz", _nan_field_data_recipe_tarball(), "application/gzip")
+        }
+        data = {
+            "name": f"nan-hv-{uuid.uuid4().hex[:8]}",
+            "connection_type": "Hypervisor",
+            "description": "integration recipe whose field_data holds a NaN",
+        }
+        resp = await client.post("/inventory/drivers", files=files, data=data)
+        resp.raise_for_status()
+        driver = resp.json()
+        yield driver
+        await client.delete(f"/inventory/drivers/{driver['id']}")
+
+
+@pytest.fixture(scope="session")
+async def nan_field_data_template(base_url, admin_token, nan_field_data_driver, hypervisor):
+    """A dynamic template bound to the recipe whose field_data holds a NaN."""
+    async with _admin_session_client(base_url, admin_token) as client:
+        payload = _dynamic_template_payload(nan_field_data_driver["id"], hypervisor["id"], [])
         resp = await client.post("/inventory/templates", json=payload)
         resp.raise_for_status()
         template = resp.json()
@@ -817,6 +882,62 @@ async def test_broken_recipe_package_dead_letters_on_first_delivery(
             "broken-package provision_requested was not retained on herd.reservations.dlq.execution"
         )
         assert json.loads(retained)["event"] == "reservation.provision_requested"
+
+
+@pytest.mark.timeout(300)
+async def test_field_data_that_cannot_be_sent_fails_on_first_delivery_and_is_torn_down(
+    admin_client, nan_field_data_template, dynamic_template, fresh_device
+):
+    """Issue #1835, live (DYN-CREATE-31): create_instance succeeds with a usable ref and a
+    NaN in field_data, which the device create cannot encode. The consumer refuses it
+    on the FIRST delivery: exactly one create_instance run, no device, the reservation
+    FAILED, and teardown destroys the instance by its recorded ref (a by-ref
+    destroy_instance run, not a keyed one) and retires the row. Before #1835 the create
+    raised a bare ValueError, was retried on every delivery up to the fifth, and failed
+    as `provisioning failed: ValueError`.
+
+    The runs and the row are read after an ordering anchor booked once FAILED is seen
+    (issue #1147), so the reservation.failed event that drives teardown is consumed."""
+    reservation = await _reserve_dynamic(
+        admin_client, fresh_device["id"], nan_field_data_template["id"]
+    )
+    assert reservation["status"] == "PENDING_PROVISION", reservation
+    request_id = reservation["dynamic_requests"][0]["id"]
+    anchor_id = None
+    anchor_device_id = None
+    try:
+        failed = await _poll_reservation_status(
+            admin_client, reservation["id"], "FAILED", timeout=120.0, interval=1.0
+        )
+        assert failed is not None, "reservation never landed in FAILED"
+        anchor_id, anchor_device_id = await _book_dynamic_anchor(
+            admin_client, dynamic_template["id"]
+        )
+
+        creates = await _runs(admin_client, reservation["id"], "create_instance")
+        assert len(creates) == 1, f"a refused field_data must not be retried: {creates}"
+        assert creates[0]["status"] == "SUCCESS", creates[0]
+
+        prefix = f"{nan_field_data_template['name']}-{reservation['id'][:8]}"
+        assert await _devices_with_prefix(admin_client, prefix) == []
+
+        instance_ref = f"mock-vm-{request_id}"
+        destroys = await _runs(admin_client, reservation["id"], "destroy_instance")
+        assert [(r.get("input_params") or {}).get("method_kwargs") for r in destroys] == [
+            {"instance_ref": instance_ref}
+        ], destroys
+        deadline = asyncio.get_event_loop().time() + 30.0
+        row = _ledger_row(request_id)
+        while row != ("DESTROYED", instance_ref) and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(1.0)
+            row = _ledger_row(request_id)
+        assert row == ("DESTROYED", instance_ref), f"ledger row after teardown: {row}"
+
+        status = await _poll_device_status(admin_client, fresh_device["id"], "AVAILABLE")
+        assert status == "AVAILABLE", f"physical device stuck in {status} after FAILED"
+    finally:
+        if anchor_id:
+            await _cancel_and_drain(admin_client, anchor_id, anchor_device_id)
 
 
 @pytest.mark.timeout(180)

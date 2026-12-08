@@ -7,6 +7,7 @@ client so we can assert the state transitions without timing.
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,7 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.services import apply_scheduler
+from app.services.apply_outcome import STORED_CONFIG_TOO_DEEP_DETAIL
 from app.services.apply_scheduler import (
     CREATOR_UNAUTHORIZED_ERROR,
     DRIVER_CANNOT_CONFIGURE_ERROR,
@@ -30,6 +32,9 @@ from app.services.apply_scheduler import (
     fire_job,
 )
 from herd_common.enums import TopologyType
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
+from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -571,6 +576,70 @@ async def test_fire_job_fails_when_version_was_deleted(monkeypatch):
         assert "no longer exists" in (job.error or "")
 
 
+def _nested_config(levels: int) -> dict:
+    """A config object `levels` levels deep (the object itself is level 1)."""
+    value: object = "leaf"
+    for _ in range(levels - 1):
+        value = {"k": value}
+    return {"deep": value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "levels,refused",
+    [(JSON_OBJECT_MAX_DEPTH, False), (JSON_OBJECT_MAX_DEPTH + 1, True), (300, True)],
+    ids=["at-bound", "one-past", "300"],
+)
+async def test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution(
+    monkeypatch, caplog, levels, refused
+):
+    """Issue #1842: a scheduled job whose version stores a config nested past the
+    request bound fails with the fixed text the immediate apply answers, through the
+    claim's terminal write, and execution is never called; a version at the bound still
+    fires."""
+    async with TestSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        version, job = await _seed_version_and_job(db, scheduled_for=now)
+        version.config = _nested_config(levels)
+        await db.commit()
+
+        monkeypatch.setattr(
+            "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
+        )
+        _patch_creator_authorized(monkeypatch)
+        client = FakeClient(
+            post_responses={
+                "/execute/internal": FakeResponse(
+                    201, {"id": str(uuid.uuid4()), "status": "SUCCESS"}
+                ),
+            }
+        )
+        caplog.set_level(logging.INFO)
+        await fire_job(db, job, client)
+        await db.refresh(job)
+        warnings = [
+            (r.levelno, r.version_id, r.device_id)
+            for r in caplog.records
+            if getattr(r, "action", None) == "config_version_too_deep"
+        ]
+        assert warnings == (
+            [(logging.WARNING, str(version.id), str(version.device_id))] if refused else []
+        )
+        if refused:
+            assert (job.status, job.error, job.run_id) == (
+                "failed",
+                STORED_CONFIG_TOO_DEEP_DETAIL,
+                None,
+            )
+            assert job.fired_at is not None
+            assert client.posts == []
+        else:
+            assert (job.status, job.error) == ("success", None)
+            assert [body["method_kwargs"] for _url, body, _h in client.posts] == [
+                _nested_config(levels)
+            ]
+
+
 @pytest.mark.asyncio
 async def test_resweep_stale_running_requeues():
     """A row in `running` past the stale threshold with fired_at=None is re-queued."""
@@ -627,10 +696,11 @@ async def test_mark_failed_in_fresh_session_records_failure():
         now = datetime.now(timezone.utc)
         _, job = await _seed_version_and_job(db, scheduled_for=now)
         job.status = "running"
+        job.claimed_at = now
         await db.commit()
         job_id = job.id
 
-    await _mark_failed_in_fresh_session(TestSessionLocal, job_id, "scheduler crash")
+    assert await _mark_failed_in_fresh_session(TestSessionLocal, job_id, now, "scheduler crash")
 
     async with TestSessionLocal() as db:
         refreshed = await db.get(DeviceConfigApplyJob, job_id)
@@ -879,8 +949,13 @@ async def test_mark_failed_in_fresh_session_swallows_session_error():
     def _factory():
         return _BoomSession()
 
-    # Must not raise.
-    await _mark_failed_in_fresh_session(_factory, uuid.uuid4(), "crash")
+    # Must not raise, and reports that nothing was recorded.
+    assert (
+        await _mark_failed_in_fresh_session(
+            _factory, uuid.uuid4(), datetime.now(timezone.utc), "crash"
+        )
+        is False
+    )
 
 
 # --- run_scheduler_loop fires a due job -------------------------------------
@@ -901,7 +976,7 @@ async def test_run_scheduler_loop_fires_due_jobs(monkeypatch):
     async def fake_resweep(db, now):
         return 0
 
-    async def fake_fire(db, job, client):
+    async def fake_fire(db, job, client, *, claimed_at):
         fired.append(job.id)
 
     async def fake_sleep(seconds):
@@ -938,10 +1013,10 @@ async def test_run_scheduler_loop_recovers_when_fire_job_crashes(monkeypatch):
     async def fake_resweep(db, now):
         return 0
 
-    async def crashing_fire(db, job, client):
+    async def crashing_fire(db, job, client, *, claimed_at):
         raise RuntimeError("driver blew up")
 
-    async def fake_mark_failed(session_factory, jid, error):
+    async def fake_mark_failed(session_factory, jid, claimed_at, error):
         recorded.append(jid)
 
     async def fake_sleep(seconds):
@@ -1318,17 +1393,21 @@ async def test_mark_failed_in_fresh_session_writes_only_the_named_job():
         now = datetime.now(timezone.utc)
         _, job = await _seed_version_and_job(db, scheduled_for=now)
         _, other = await _seed_version_and_job(db, scheduled_for=now)
+        # Both claimed at the same instant: only the job id tells them apart.
         job.status = "running"
         other.status = "running"
+        job.claimed_at = other.claimed_at = now
         await db.commit()
         job_id, other_id = job.id, other.id
 
-    await _mark_failed_in_fresh_session(TestSessionLocal, job_id, "scheduler crash")
+    await _mark_failed_in_fresh_session(TestSessionLocal, job_id, now, "scheduler crash")
 
     status, _, fired_at, error = await _job_row(job_id)
     assert (status, error) == ("failed", "scheduler crash")
     assert fired_at is not None
-    assert await _job_row(other_id) == ("running", None, None, None)
+    status, claimed, fired_at, error = await _job_row(other_id)
+    assert (status, fired_at, error) == ("running", None, None)
+    assert claimed is not None
 
 
 @pytest.mark.asyncio
@@ -1360,3 +1439,429 @@ async def test_sweep_requeues_only_running_jobs_that_never_finished():
     assert (await _job_row(rows["cancelled"]))[0] == "cancelled"
     assert (await _job_row(rows["pending"]))[0] == "pending"
     assert (await _job_row(rows["finished"]))[0] == "running"
+
+
+# ---- every job status write is a compare-and-swap on its from-status (issue #1834) ----
+
+# The claim this scheduler made, and another one: a job the stale sweep re-queued
+# and another scheduler claimed again carries the other claim's time.
+_OURS = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+_THEIRS = datetime(2026, 1, 1, 12, 0, 0, 654321, tzinfo=timezone.utc)
+_EARLIER_FIRE = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+_ADMIN = {"sub": "00000000-0000-0000-0000-00000000a001", "role": "admin", "username": "a"}
+
+# Each starting row: (status, claimed_at, fired_at, error).
+_START_ROWS = {
+    "pending": ("pending", None, None, None),
+    "running under this claim": ("running", _OURS, None, None),
+    "running under another claim": ("running", _THEIRS, None, None),
+    "running with no claim time": ("running", None, None, None),
+    "success": ("success", _OURS, _EARLIER_FIRE, None),
+    "failed": ("failed", _OURS, _EARLIER_FIRE, "execution returned non-success status"),
+    "skipped": ("skipped", _OURS, _EARLIER_FIRE, "reservation not currently active"),
+    "cancelled": ("cancelled", None, None, None),
+    # No writer leaves a pending job with a claim time or a fire time (the stale sweep
+    # clears the claim and moves only a job with none); these two pin the terminal
+    # write's guard on a re-queue to exactly the row the sweep writes.
+    "pending with a claim time": ("pending", _THEIRS, None, None),
+    "pending with a fire time": ("pending", None, _EARLIER_FIRE, None),
+}
+
+
+async def _claim(job_id):
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, job_id)
+        await fire_job(db, job, FakeClient(), claimed_at=_OURS)
+
+
+async def _cancel(job_id):
+    from app.routers.apply_jobs import cancel_apply_job  # noqa: PLC0415
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    async with TestSessionLocal() as db:
+        with contextlib.suppress(HTTPException):
+            await cancel_apply_job(job_id, payload=_ADMIN, db=db)
+
+
+async def _sweep(job_id):
+    async with TestSessionLocal() as db:
+        # Every running row here was claimed (or, unclaimed, scheduled) long before.
+        await _resweep_stale_running(db, datetime.now(timezone.utc) + timedelta(days=400))
+
+
+async def _terminal_write(job_id):
+    async with TestSessionLocal() as db:
+        await apply_scheduler._finish(db, job_id, _OURS, "success", None, uuid.uuid4())
+        await db.commit()
+
+
+async def _crash_write(job_id):
+    await _mark_failed_in_fresh_session(TestSessionLocal, job_id, _OURS, "scheduler crash")
+
+
+# writer: (the call, {starting row it moves: the status it leaves}); every other
+# starting row is left exactly as it was.
+_WRITERS = {
+    # A claim that wins ends skipped (the creator check says no), unless the job
+    # already carries a fire time: then the terminal write refuses it and the claim
+    # leaves it running under this claim, for the stale sweep.
+    "claim": (
+        _claim,
+        {
+            "pending": "skipped",
+            "pending with a claim time": "skipped",
+            "pending with a fire time": "running",
+        },
+    ),
+    "cancel": (
+        _cancel,
+        {
+            "pending": "cancelled",
+            "pending with a claim time": "cancelled",
+            "pending with a fire time": "cancelled",
+        },
+    ),
+    "stale sweep": (
+        _sweep,
+        {
+            "running under this claim": "pending",
+            "running under another claim": "pending",
+            "running with no claim time": "pending",
+        },
+    ),
+    # The terminal write also lands on a job the stale sweep re-queued (pending, no
+    # claim time, no fire time) that nobody has claimed since (CFG-STATE-7).
+    "terminal write": (
+        _terminal_write,
+        {"running under this claim": "success", "pending": "success"},
+    ),
+    # The crash write stays strict: only a job running under this claim.
+    "crash write": (_crash_write, {"running under this claim": "failed"}),
+}
+
+
+def _naive(value):
+    return value.replace(tzinfo=None) if value is not None else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", list(_START_ROWS))
+@pytest.mark.parametrize("writer", list(_WRITERS))
+async def test_each_job_status_write_moves_only_the_status_it_moves_from(
+    monkeypatch, writer, start
+):
+    """CFG-STATE-2 to CFG-STATE-8: every writer of a job's status, against every
+    status the job can hold (a running job under this claim, another claim, or none),
+    changes the row only from the status it moves from, and leaves every other row
+    exactly as it was. A second job beside it is never touched."""
+    # The claim's own finish: the creator check says no, so a won claim ends skipped
+    # with no call to execution.
+    _patch_creator_authorized(monkeypatch, allowed=False)
+    status, claimed_at, fired_at, error = _START_ROWS[start]
+    async with TestSessionLocal() as db:
+        _, job = await _seed_version_and_job(
+            db, scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1)
+        )
+        _, other = await _seed_version_and_job(
+            db, scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1)
+        )
+        job.status, job.claimed_at, job.fired_at, job.error = status, claimed_at, fired_at, error
+        other.status, other.claimed_at = "running", _OURS
+        await db.commit()
+        job_id, other_id = job.id, other.id
+
+    call, moves = _WRITERS[writer]
+    await call(job_id)
+
+    after = await _job_row(job_id)
+    if start in moves:
+        assert after[0] == moves[start]
+    else:
+        assert after == (status, _naive(claimed_at), _naive(fired_at), error)
+    if writer != "stale sweep":
+        assert await _job_row(other_id) == ("running", _naive(_OURS), None, None)
+
+
+def _raising_fire(raise_for: set, exc: Exception, before_raise=None):
+    """fire_job for the jobs in `raise_for` raises `exc` (after `before_raise`, if
+    given) before its claim, as a claim statement that fails would; every other job
+    is fired for real."""
+    real = apply_scheduler.fire_job
+
+    async def fire(db, job, client, *, claimed_at):
+        if job.id in raise_for:
+            if before_raise is not None:
+                await before_raise(job.id)
+            raise exc
+        await real(db, job, client, claimed_at=claimed_at)
+
+    return fire
+
+
+_CLAIM_ERROR = OperationalError("UPDATE device_config_apply_jobs", {}, Exception("lost"))
+
+
+def _execute_answering(answer: FakeResponse) -> FakeClient:
+    return FakeClient(post_responses={"/execute/internal": answer})
+
+
+@pytest.mark.asyncio
+async def test_a_job_cancelled_between_the_listing_and_a_claim_that_raises_stays_cancelled(
+    monkeypatch,
+):
+    """The user cancels a listed job (the cancel's compare-and-swap wins, a 204), then
+    its claim raises: the crash write finds no job running under this claim, so the job
+    stays cancelled, with no error and no fire time (CFG-STATE-4, CFG-STATE-8)."""
+    async with TestSessionLocal() as db:
+        _, job = await _seed_version_and_job(
+            db, scheduled_for=datetime.now(timezone.utc) - timedelta(seconds=5)
+        )
+        job_id = job.id
+    listed = await apply_scheduler._list_due_job_ids(TestSessionLocal, datetime.now(timezone.utc))
+    assert listed == [job_id]
+
+    monkeypatch.setattr(
+        apply_scheduler, "fire_job", _raising_fire({job_id}, _CLAIM_ERROR, before_raise=_cancel)
+    )
+    await apply_scheduler._fire_jobs(TestSessionLocal, listed, FakeClient())
+
+    assert await _job_row(job_id) == ("cancelled", None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_raises", ["before its claim", "after its claim"])
+async def test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next(
+    monkeypatch, first_raises
+):
+    """One job's failure never fails another job's claim (CFG-SCHED-2, CFG-STATE-8):
+    the second job is claimed and fired. The first stays pending when its claim
+    raised, and is recorded failed with `scheduler crash` when it raised after its
+    claim."""
+    monkeypatch.setattr(
+        "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
+    )
+    _patch_creator_authorized(monkeypatch)
+    now = datetime.now(timezone.utc)
+    async with TestSessionLocal() as db:
+        _, first = await _seed_version_and_job(db, scheduled_for=now - timedelta(seconds=20))
+        _, second = await _seed_version_and_job(db, scheduled_for=now - timedelta(seconds=10))
+        first_id, second_id = first.id, second.id
+    listed = await apply_scheduler._list_due_job_ids(TestSessionLocal, now)
+    assert listed == [first_id, second_id]
+
+    client = _execute_answering(FakeResponse(201, {"status": "SUCCESS"}))
+    if first_raises == "before its claim":
+        monkeypatch.setattr(apply_scheduler, "fire_job", _raising_fire({first_id}, _CLAIM_ERROR))
+    else:
+        real_execute = apply_scheduler._post_internal_execute
+
+        async def execute(client, job, config):
+            if job.id == first_id:
+                raise RuntimeError("raised after the claim")
+            return await real_execute(client, job, config)
+
+        monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute)
+    await apply_scheduler._fire_jobs(TestSessionLocal, listed, client)
+
+    status, claimed, fired, error = await _job_row(first_id)
+    if first_raises == "before its claim":
+        assert (status, claimed, fired, error) == ("pending", None, None, None)
+    else:
+        assert (status, error) == ("failed", "scheduler crash")
+        assert claimed is not None and fired is not None
+    status, _, fired, error = await _job_row(second_id)
+    assert (status, error) == ("success", None)
+    assert fired is not None
+    assert [body["device_id"] for _, body, _ in client.posts][-1] == str(second.device_id)
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash(monkeypatch):
+    """A terminal write the database refuses inside a flush rolls the job's session
+    back. The crash is still recorded (the job is not left running for the stale
+    sweep to fire again), and nothing of the refused outcome is stored."""
+    _patch_creator_authorized(monkeypatch)
+    async with TestSessionLocal() as db:
+        device, version, job = await _seed_device_version_and_job(
+            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+        )
+        device_id, version_id, job_id = device.id, version.id, job.id
+
+    async def refused_pointer_move(db, device_id, version_id):
+        # An ORM change the database refuses (NOT NULL) when the commit flushes it.
+        (await db.get(Device, device_id)).name = None
+
+    monkeypatch.setattr(apply_scheduler, "move_current_config_pointer", refused_pointer_move)
+    run_id = str(uuid.uuid4())
+    await apply_scheduler._fire_jobs(
+        TestSessionLocal,
+        [job_id],
+        _execute_answering(FakeResponse(201, {"id": run_id, "status": "SUCCESS"})),
+    )
+
+    status, claimed, fired, error = await _job_row(job_id)
+    assert (status, error) == ("failed", "scheduler crash")
+    assert claimed is not None and fired is not None
+    async with TestSessionLocal() as s:
+        stored = await s.get(DeviceConfigApplyJob, job_id)
+        assert stored.run_id is None
+        assert (await s.get(DeviceConfigVersion, version_id)).last_apply_run_id is None
+    assert await _pointer(device_id) is None
+
+
+async def _reclaim_as_another_scheduler(job_id):
+    """Another scheduler, from a session of its own, claims the job again (as after
+    the stale sweep re-queued it)."""
+    async with TestSessionLocal() as other:
+        await other.execute(
+            update(DeviceConfigApplyJob)
+            .where(DeviceConfigApplyJob.id == job_id)
+            .values(status="running", claimed_at=_THEIRS)
+        )
+        await other.commit()
+
+
+# Each reachable exit of fire_job after its claim: the step patched to re-claim the
+# job just before the exit's terminal write, and the device's driver connection type.
+# The "version gone" exit is not here: a version's apply jobs are deleted with it
+# (ON DELETE CASCADE), so on a database that enforces the foreign key no job row is
+# left for that write to find.
+_EXITS = ("reservation inactive", "creator unauthorized", "driver cannot configure")
+_EXITS += ("execute success", "execute failure")
+
+
+def _patch_exit_with_a_reclaim(monkeypatch, exit_name, job_id):
+    """Patch fire_job's steps so another scheduler re-claims the job inside the last
+    patched step before the chosen exit. The driver gate is synchronous and its
+    device read is the session's own, so for that exit the re-claim runs inside the
+    creator check, the last step before it that can await another session; nothing
+    between the two writes the job."""
+
+    async def reservation_check(client, reservation_id):
+        await _reclaim_as_another_scheduler(job_id)
+        return False
+
+    async def creator_check(job):
+        if exit_name in ("creator unauthorized", "driver cannot configure"):
+            await _reclaim_as_another_scheduler(job_id)
+        return exit_name != "creator unauthorized"
+
+    async def execute(client, job, config):
+        await _reclaim_as_another_scheduler(job_id)
+        if exit_name == "execute success":
+            return "success", uuid.uuid4(), None
+        return "failed", None, "execution returned non-success status"
+
+    monkeypatch.setattr(apply_scheduler, "_reservation_active", reservation_check)
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_name", _EXITS)
+async def test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing(
+    monkeypatch, exit_name
+):
+    """At every exit of fire_job, a job another scheduler claimed since (after the
+    stale sweep re-queued it) is that claim's: this claim's terminal write is not
+    written over its row, and neither the version's run nor the device's pointer
+    moves (CFG-STATE-6, CFG-STATE-7)."""
+    connection_type = "Layer 3 Switch" if exit_name == "driver cannot configure" else "Management"
+    async with TestSessionLocal() as db:
+        device, version, job = await _seed_device_version_and_job(
+            db, connection_type=connection_type, scheduled_for=datetime.now(timezone.utc)
+        )
+        if exit_name == "reservation inactive":
+            job.reservation_id = uuid.uuid4()
+            await db.commit()
+        device_id, version_id, job_id = device.id, version.id, job.id
+
+    _patch_exit_with_a_reclaim(monkeypatch, exit_name, job_id)
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, job_id)
+        await fire_job(db, job, FakeClient(), claimed_at=_OURS)
+
+    assert await _job_row(job_id) == ("running", _naive(_THEIRS), None, None)
+    async with TestSessionLocal() as s:
+        assert (await s.get(DeviceConfigApplyJob, job_id)).run_id is None
+        assert (await s.get(DeviceConfigVersion, version_id)).last_apply_run_id is None
+    assert await _pointer(device_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_name", _EXITS)
+async def test_each_exit_without_a_reclaim_stores_its_outcome(monkeypatch, exit_name):
+    """The control for the test above: the same patched steps with no re-claim, so
+    each exit's terminal write is what stores the job's outcome (the parametrized
+    exits above are reached, not cut short)."""
+    connection_type = "Layer 3 Switch" if exit_name == "driver cannot configure" else "Management"
+    async with TestSessionLocal() as db:
+        _, _, job = await _seed_device_version_and_job(
+            db, connection_type=connection_type, scheduled_for=datetime.now(timezone.utc)
+        )
+        if exit_name == "reservation inactive":
+            job.reservation_id = uuid.uuid4()
+            await db.commit()
+        job_id = job.id
+
+    _patch_exit_with_a_reclaim(monkeypatch, exit_name, uuid.uuid4())  # re-claims no row
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, job_id)
+        await fire_job(db, job, FakeClient(), claimed_at=_OURS)
+
+    expected = {
+        "reservation inactive": ("skipped", "reservation not currently active"),
+        "creator unauthorized": ("skipped", CREATOR_UNAUTHORIZED_ERROR),
+        "driver cannot configure": ("failed", DRIVER_CANNOT_CONFIGURE_ERROR),
+        "execute success": ("success", None),
+        "execute failure": ("failed", "execution returned non-success status"),
+    }[exit_name]
+    status, _, fired_at, error = await _job_row(job_id)
+    assert (status, error) == expected
+    assert fired_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_job_the_sweep_requeued_during_its_execute_keeps_this_claims_outcome(
+    monkeypatch,
+):
+    """The stale sweep re-queues the job while its execute call is out and nobody
+    claims it again: the outcome the execute call gave is stored in full (the job
+    row, the version's run, the device's pointer), and the next tick finds nothing to
+    fire, so the configuration is applied once (CFG-STATE-7)."""
+    _patch_creator_authorized(monkeypatch)
+    async with TestSessionLocal() as db:
+        device, version, job = await _seed_device_version_and_job(
+            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+        )
+        device_id, version_id, job_id = device.id, version.id, job.id
+    run_id = uuid.uuid4()
+    executes = []
+
+    async def execute_while_requeued(client, fired_job, config):
+        executes.append(fired_job.id)
+        if len(executes) == 1:
+            async with TestSessionLocal() as other:
+                # Another replica's tick, past the stale threshold of this claim.
+                requeued = await _resweep_stale_running(
+                    other, datetime.now(timezone.utc) + timedelta(seconds=400)
+                )
+            assert requeued == 1
+            assert (await _job_row(job_id))[:2] == ("pending", None)
+        return "success", run_id, None
+
+    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute_while_requeued)
+    for _ in range(2):  # two ticks
+        listed = await apply_scheduler._list_due_job_ids(
+            TestSessionLocal, datetime.now(timezone.utc)
+        )
+        await apply_scheduler._fire_jobs(TestSessionLocal, listed, FakeClient())
+
+    assert executes == [job_id]
+    status, _, fired_at, error = await _job_row(job_id)
+    assert (status, error) == ("success", None)
+    assert fired_at is not None
+    async with TestSessionLocal() as s:
+        assert (await s.get(DeviceConfigApplyJob, job_id)).run_id == run_id
+        assert (await s.get(DeviceConfigVersion, version_id)).last_apply_run_id == run_id
+    assert await _pointer(device_id) == version_id

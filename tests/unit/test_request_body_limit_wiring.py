@@ -508,7 +508,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/execution/app/services/nats_consumer.py",
         "_create_dynamic_device",
-        'post POST f"{settings.inventory_service_url}/devices/internal"',
+        'build_request POST f"{settings.inventory_service_url}/devices/internal"',
     ): (
         "bounded",
         (None, "a template id, a reservation id, and the hypervisor driver's field_data"),

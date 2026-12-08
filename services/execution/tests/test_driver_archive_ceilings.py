@@ -22,6 +22,7 @@ validator with its internal route.
 import base64
 import dataclasses
 import gzip
+import hashlib
 import io
 import json
 import tarfile
@@ -635,7 +636,9 @@ async def _load(db, package: bytes, cache_root: Path, driver_id: uuid.UUID) -> s
         mock_settings.driver_cache_path = str(cache_root)
         mock_settings.inventory_service_url = "http://test"
         mock_settings.internal_api_token = "token"
-        return await load_driver(db, driver_id, "sha", "driver.tar.gz", "Layer 1 Switch")
+        return await load_driver(
+            db, driver_id, hashlib.sha256(package).hexdigest(), "driver.tar.gz", "Layer 1 Switch"
+        )
 
 
 @pytest.mark.parametrize("ceiling", _HOSTILE)

@@ -10,7 +10,10 @@ from app.database import Base
 _schema = settings.db_schema or None
 
 # The widths of the columns a manual execute writes its request's action and ports
-# to; `ManualExecuteRequest` bounds each field by them (#1803).
+# to; `ManualExecuteRequest` bounds each field by them (#1803). PORT_MAX_LENGTH is
+# also the width of the wiring ledgers' port columns (`l1_connection_assignments`
+# `port_a` and `port_b`, `l2_port_assignments.port`, issue #1822), as wide as the
+# port names cabling and inventory hold.
 ACTION_MAX_LENGTH = 50
 PORT_MAX_LENGTH = 255
 

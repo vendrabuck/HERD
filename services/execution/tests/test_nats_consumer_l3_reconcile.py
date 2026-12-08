@@ -643,43 +643,6 @@ async def test_reconcile_settles_stale_failed_provision_through_remove():
     assert await _rows("FAILED") == []
 
 
-async def test_the_reconciles_stale_park_leaves_the_pin_unclaimed_while_it_deprovisions():
-    """The full reconcile's stale park of a pin (issue #491) clears the pin's claim and
-    writes no hold, then drives the deprovision with no claim. Inside its first
-    remove_route the pin is FAILED intended RELEASED, attempts 0, unclaimed, and the
-    retry tick's due select answers it on this reservation, which is not frozen: the
-    park-then-tick window section 13 of the wiring specification lists as a known
-    limit. Issue #1814 held only the terminal teardown's parks and deliberately left
-    this one alone; a change that holds the pin through this park replaces this test."""
-    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
-    from app.services.route_service import due_failed_route_rows
-
-    rid = await _seed_l3_failed()
-    observed: dict = {}
-
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
-        if action == "remove_route" and "row" not in observed:
-            async with TestSessionLocal() as s:
-                row = await s.get(RouteAssignment, rid)
-                observed["row"] = (
-                    row.status,
-                    row.intended,
-                    row.attempts,
-                    row.last_error,
-                    row.claimed_until,
-                )
-                observed["due"] = {r.id for r in await due_failed_route_rows(s, 1000, 10)}
-                await s.rollback()
-        return True, 1, None, {"success": True, "output": {}, "error": None, "duration_ms": 1}
-
-    with patch("app.services.nats_consumer._run_driver_with_retry", side_effect=_driver):
-        await _reconcile([])
-
-    assert observed["row"] == ("FAILED", "RELEASED", 0, WIRING_STALE_BUILD_REASON, None)
-    assert rid in observed["due"], "the tick can select the pin the reconcile is driving"
-    assert [r.id for r in await _rows("RELEASED")] == [rid]
-
-
 async def test_reconcile_still_rebuilds_failed_provision_that_is_still_intended():
     """The asymmetry pin (issue #491): the deprovision diff is widened with FAILED
     intended-ACTIVE pins, but the ADD diff keeps comparing intended against ACTIVE rows
@@ -1918,18 +1881,24 @@ async def _last_applied():
         return state.last_applied_fork_version if state is not None else None
 
 
-def _inventory_config_patches(execute_fn, denied_status, config_body, l3_routes=None):
+def _inventory_config_patches(
+    execute_fn,
+    denied_status,
+    config_body,
+    l3_routes=None,
+    denied_detail="Invalid internal token",
+):
     """The `_patches` set, and a stub reader whose latest-config read is the REAL one
     (not stubbed) over an httpx client on a MockTransport answering `denied_status`
-    when set and otherwise 200 with `config_body`. Returns (patches, reader,
-    unexpected), `unexpected` recording any other request."""
+    (with `denied_detail`) when set and otherwise 200 with `config_body`. Returns
+    (patches, reader, unexpected), `unexpected` recording any other request."""
     config_path = f"/devices/{SW_L3}/config-versions/latest/internal"
     unexpected: list = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == config_path:
             if denied_status is not None:
-                return httpx.Response(denied_status, json={"detail": "Invalid internal token"})
+                return httpx.Response(denied_status, json={"detail": denied_detail})
             return httpx.Response(200, json=config_body)
         unexpected.append((request.method, str(request.url)))
         return httpx.Response(404, json={"detail": "unexpected request"})
@@ -2097,6 +2066,135 @@ async def test_manual_retry_config_read_token_refusal_reports_still_failed(statu
     assert [r["outcome"] for r in result["results"]] == ["reconnected"]
     assert {d for a, d in calls if a == "configure_route"} == {r["destination"] for r in ROUTES}
     assert unexpected == []
+
+
+# --- issue #1842: inventory refuses a stored latest config, never "no config" ---
+#
+# Inventory answers its internal latest read with 409 for a version stored nested
+# deeper than its bound (CFG-VER-3). Read as "no config", a switch whose routes come
+# from its config was skipped, or its unapplied FAILED row released, as having no
+# routes, with no FAILED row left to show the routes are missing. The 409 is its own
+# outcome (StoredConfigRefused): the switch is recorded FAILED intended ACTIVE
+# `l3_switch_unconfigured`, with no attempt counted and no driver loaded, and nothing
+# applied is removed. A 404 (no version) still reads as no config: the contrast case.
+# These run the REAL _fetch_latest_config on an httpx MockTransport.
+
+STORED_CONFIG_REFUSED_DETAIL = (
+    "Stored configuration is nested deeper than 63 levels and cannot be read or "
+    "restored; create a new version to replace it"
+)
+
+
+def _refused_config_run(status, l3_routes):
+    """The patches and reader of `_inventory_config_patches` answering `status` on the
+    latest read (409 with inventory's fixed detail, or 404), plus a held driver-load
+    mock entered after the helper's own, so the test can assert it was never awaited."""
+    execute_fn, calls = _l3_recorder()
+    detail = STORED_CONFIG_REFUSED_DETAIL if status == 409 else "No config versions for device"
+    patches, reader, unexpected = _inventory_config_patches(
+        execute_fn, status, None, l3_routes=l3_routes, denied_detail=detail
+    )
+    load = AsyncMock(return_value="/tmp/driver")
+    patches.append(patch("app.services.driver_loader.load_driver", new=load))
+    return patches, reader, unexpected, calls, load
+
+
+@pytest.mark.parametrize("prior_refusal", [False, True], ids=["fresh", "after-refused-intent"])
+@pytest.mark.parametrize("status", [409, 404])
+async def test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases(
+    status, prior_refusal
+):
+    """No intent, so the switch's routes come from its latest config. A 409 records the
+    switch FAILED intended ACTIVE `l3_switch_unconfigured` with 0 attempts, no driver
+    load, and no route call, and the event completes (the fork version is stamped, the
+    retry channel owns the row); the unapplied FAILED row of an earlier refusal is kept,
+    not released. A 404 (no version) is unchanged: nothing is written for a fresh
+    switch, and the unapplied row is released (WIRE-L3-4)."""
+    if prior_refusal:
+        await _refuse_first_adjacency()
+    patches, reader, unexpected, calls, load = _refused_config_run(status, l3_routes={})
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await handle_wiring_changed(
+            {"reservation_id": RES_ID, "fork_version": 2}, _db_session_factory(), reader=reader
+        )
+
+    assert calls == []
+    load.assert_not_awaited()
+    assert unexpected == []
+    assert await _last_applied() == 2
+    rows = await _rows()
+    if status == 409:
+        assert [
+            (str(r.device_id), r.status, r.intended, r.last_error, r.attempts, r.routes)
+            for r in rows
+        ] == [(SW_L3, "FAILED", "ACTIVE", "l3_switch_unconfigured", 0, [])]
+    elif prior_refusal:
+        assert [r.status for r in rows] == ["RELEASED"]
+    else:
+        assert rows == []
+
+
+@pytest.mark.parametrize("validated", [None, DEFAULT_CFG_VERSION_ID], ids=["unstamped", "stamped"])
+async def test_intent_gate_records_a_refused_stored_config_unconfigured(validated):
+    """With intent, both of the gate's reads (the stamp check, and the re-validation of
+    an unstamped route) take the 409 as `l3_switch_unconfigured` with no driver load and
+    no attempt counted, as for a switch with no config version (WIRE-L3-16)."""
+    intent = {SW_L3: [_intent_route("10.20.0.0/24", "eth1", validated_config_version_id=validated)]}
+    patches, reader, unexpected, calls, load = _refused_config_run(409, l3_routes=intent)
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await handle_wiring_changed(
+            {"reservation_id": RES_ID, "fork_version": 1}, _db_session_factory(), reader=reader
+        )
+
+    assert calls == []
+    load.assert_not_awaited()
+    assert unexpected == []
+    rows = await _rows()
+    assert [(r.status, r.intended, r.last_error, r.attempts) for r in rows] == [
+        ("FAILED", "ACTIVE", "l3_switch_unconfigured", 0)
+    ]
+
+
+@pytest.mark.parametrize("status", [409, 404])
+async def test_retry_tick_records_a_refused_stored_config_failed_never_releases(status):
+    """The retry channels' configured-routes read for a FAILED row that records no routes
+    and has no intent (issue #1004 fallback). A 409 records the row FAILED intended
+    ACTIVE `l3_switch_unconfigured` through the row's compare-and-swap, adding no
+    attempt, with no driver load: the outcome is still_failed, not released. A 404 (no
+    version) still releases it with no driver call (WIRE-L3-4)."""
+    from app.services.wiring_retry_service import run_wiring_retry_tick
+
+    await _refuse_first_adjacency()
+    [before] = await _rows()
+
+    patches, reader, unexpected, calls, load = _refused_config_run(status, l3_routes={})
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+
+    assert calls == []
+    load.assert_not_awaited()
+    assert unexpected == []
+    assert stats["reconnected"] == 0
+    [after] = await _rows()
+    assert after.id == before.id
+    if status == 409:
+        assert stats["released"] == 0
+        assert (after.status, after.intended, after.last_error, after.routes) == (
+            "FAILED",
+            "ACTIVE",
+            "l3_switch_unconfigured",
+            [],
+        )
+        assert after.attempts == before.attempts == 0
+    else:
+        assert stats["released"] == 1
+        assert after.status == "RELEASED"
 
 
 # --- Issue #1493: the per-switch route limit at drive time --------------------

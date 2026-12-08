@@ -23,11 +23,12 @@ from app.services.dispatchers import webhook as webhook_module
 from app.services.dispatchers.base import DispatchMessage
 from app.services.dispatchers.chat import ChatDispatcher
 from app.services.dispatchers.email import EmailDispatcher
-from app.services.dispatchers.outbound import _release, run_outbound
+from app.services.dispatchers.outbound import _release, already_delivered, run_outbound
 from app.services.dispatchers.webhook import WebhookDispatcher
 from herd_common import webhooks as shared_webhooks
 from herd_common.webhooks import sign_body
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -349,3 +350,30 @@ async def test_release_swallows_session_failure():
     msg = _msg(dedupe_key="HERD_RESERVATIONS:99")
     # Best-effort cleanup: the error is swallowed, not propagated.
     await _release(_broken_session_factory, "email", msg)
+
+
+@pytest.mark.asyncio
+async def test_only_a_unique_violation_is_an_earlier_claim():
+    """`already_delivered` answers True for a second claim of one (channel, user,
+    dedupe key), SQLSTATE 23505, and raises any other integrity refusal (a NULL event
+    type, 23502) instead of reading it as a claim (issue #1822)."""
+    msg = _msg(dedupe_key="HERD_RESERVATIONS:5")
+    assert await already_delivered(_session_factory, "email", msg) is False
+    assert await already_delivered(_session_factory, "email", msg) is True
+    refused = _msg(dedupe_key="HERD_RESERVATIONS:6")
+    refused.event_type = None
+    with pytest.raises(IntegrityError):
+        await already_delivered(_session_factory, "email", refused)
+    assert await _ledger_count("email") == 1
+
+
+@pytest.mark.asyncio
+async def test_run_outbound_raises_a_claim_refusal_that_is_not_a_duplicate(caplog):
+    refused = _msg(dedupe_key="HERD_RESERVATIONS:7")
+    refused.event_type = None
+    send = AsyncMock()
+    with pytest.raises(IntegrityError):
+        await run_outbound(_session_factory, "email", refused, send)
+    send.assert_not_awaited()
+    assert not [r for r in caplog.records if getattr(r, "action", None) == "notification_deduped"]
+    assert await _ledger_count("email") == 0

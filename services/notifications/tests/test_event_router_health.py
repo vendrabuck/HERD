@@ -132,3 +132,65 @@ async def test_event_with_one_message_per_recipient_carries_event_data():
     ):
         messages = await event_router.build_messages(event)
     assert messages[0].data == event
+
+
+# --- issue #1822: the title fits notifications.title for every device name ---------
+
+_TITLE_COLUMN = 256  # notifications.title, varchar(256); TITLE_MAX_LENGTH is read from it
+# Inventory holds a device name to 255 characters (devices.name); the walk below goes
+# well past it, so a longer name from any producer still fits.
+_DEVICE_NAME_MAX = 255
+_KINDS = [("bad_news", "unhealthy"), ("recovery", "recovered")]
+
+
+def _title(name: str, kind: str) -> str:
+    event = _health_event(transition_kind=kind)
+    event["device_name"] = name
+    return event_router._render_health_transition(event)[0]
+
+
+def test_title_width_is_read_from_the_model():
+    from app.models.notification import Notification
+
+    assert event_router.TITLE_MAX_LENGTH == Notification.__table__.c.title.type.length
+    assert event_router.TITLE_MAX_LENGTH == _TITLE_COLUMN
+
+
+@pytest.mark.parametrize(("kind", "verb"), _KINDS)
+def test_every_device_name_length_gives_a_title_within_the_column(kind, verb):
+    for length in range(1, 2 * _DEVICE_NAME_MAX + 1):
+        title = _title("n" * length, kind)
+        assert len(title) <= _TITLE_COLUMN, (length, len(title))
+        assert title.startswith("Device ")
+        assert title.endswith(f" {verb}")
+
+
+@pytest.mark.parametrize(("kind", "verb"), _KINDS)
+def test_a_name_that_fits_is_kept_whole_and_one_longer_is_cut_with_the_marker(kind, verb):
+    budget = _TITLE_COLUMN - len(f"Device  {verb}")
+    assert budget == 239
+    fits = "a" * (budget - 1) + "Z"
+    assert _title(fits, kind) == f"Device {fits} {verb}"
+    assert len(_title(fits, kind)) == _TITLE_COLUMN
+
+    over = "a" * budget + "Z"
+    cut = _title(over, kind)
+    assert cut == f"Device {'a' * (budget - 3)}... {verb}"
+    assert len(cut) == _TITLE_COLUMN
+
+    longest = "b" * _DEVICE_NAME_MAX
+    assert _title(longest, kind) == f"Device {'b' * (budget - 3)}... {verb}"
+
+
+@pytest.mark.parametrize(("kind", "verb"), _KINDS)
+def test_a_cut_never_splits_a_character_outside_the_basic_plane(kind, verb):
+    # Each U+1F600 is one character to Python and to PostgreSQL's varchar(n), and two
+    # UTF-16 code units: a cut by code units would leave half a surrogate pair.
+    name = "\U0001f600" * _DEVICE_NAME_MAX
+    title = _title(name, kind)
+    assert len(title) == _TITLE_COLUMN
+    assert title == f"Device {chr(0x1F600) * 236}... {verb}"
+    assert title.encode("utf-8").decode("utf-8") == title
+    assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in title)
+    whole = "\U0001f600" * 239
+    assert _title(whole, kind) == f"Device {whole} {verb}"

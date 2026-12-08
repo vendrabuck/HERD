@@ -1493,6 +1493,56 @@ async def test_cancelled_job_is_never_fired_by_a_later_claim(client):
     assert await _job_status(job_id) == "cancelled"
 
 
+@pytest.mark.asyncio
+async def test_a_cancel_answered_204_stays_cancelled_when_the_claim_then_raises(client):
+    """Issue #1834: the scheduler has listed the job; the user cancels it (204); the
+    scheduler's claim of it then raises. The crash write changes only a job running
+    under this scheduler's claim, so the job still reads `cancelled`, with no error
+    and no fire time, and nothing reached execution (CFG-STATE-4, CFG-STATE-8)."""
+    from app.models.device_config_apply_job import DeviceConfigApplyJob  # noqa: PLC0415
+    from app.services import apply_scheduler  # noqa: PLC0415
+    from sqlalchemy.exc import OperationalError  # noqa: PLC0415
+    from sqlalchemy.ext.asyncio import AsyncSession  # noqa: PLC0415
+    from sqlalchemy.sql.dml import Update  # noqa: PLC0415
+
+    _, job_id = await _schedule_job(client)
+    listed = await apply_scheduler._list_due_job_ids(
+        TestSessionLocal, datetime.now(timezone.utc) + timedelta(days=1)
+    )
+    assert listed == [uuid.UUID(job_id)]
+
+    resp = await client.delete(f"/apply-jobs/{job_id}")
+    assert resp.status_code == 204
+
+    real_execute = AsyncSession.execute
+    raised: list[bool] = []
+
+    async def claim_raises(self, statement, *args, **kwargs):
+        # The first job write after the cancel is the claim: it raises.
+        if (
+            isinstance(statement, Update)
+            and statement.table.name == DeviceConfigApplyJob.__tablename__
+            and not raised
+        ):
+            raised.append(True)
+            raise OperationalError("UPDATE device_config_apply_jobs", {}, Exception("lost"))
+        return await real_execute(self, statement, *args, **kwargs)
+
+    post = AsyncMock(return_value=("success", None, None))
+    with (
+        patch.object(AsyncSession, "execute", claim_raises),
+        patch("app.services.apply_scheduler._post_internal_execute", new=post),
+    ):
+        await apply_scheduler._fire_jobs(TestSessionLocal, listed, client=None)
+
+    assert raised == [True]
+    post.assert_not_awaited()
+    read = await client.get(f"/apply-jobs/{job_id}")
+    assert read.status_code == 200
+    body = read.json()
+    assert (body["status"], body["error"], body["fired_at"]) == ("cancelled", None, None)
+
+
 # ---- one success rule for both apply paths (issue #1094) ----
 
 

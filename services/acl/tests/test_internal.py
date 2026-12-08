@@ -121,6 +121,7 @@ async def test_internal_check_requires_valid_token(internal_client):
         "/internal/check", json=_body(), headers={"X-Internal-Token": "wrong"}
     )
     assert resp.status_code == 403
+    assert resp.json() == {"detail": "Invalid internal token"}
 
 
 @pytest.mark.asyncio
@@ -139,3 +140,4 @@ async def test_internal_check_503_when_token_not_configured(monkeypatch):
         )
     app.dependency_overrides.clear()
     assert resp.status_code == 503
+    assert resp.json() == {"detail": "Internal API token not configured"}

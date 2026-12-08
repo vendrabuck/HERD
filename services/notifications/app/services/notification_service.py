@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
+from herd_common.db_refusal import UNIQUE_VIOLATION, sqlstate_of
 from herd_common.pagination import paginate
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -110,6 +111,10 @@ async def create(
     exists (a NATS redelivery of the same source message), the insert hits the
     partial-unique index, is rolled back, and None is returned so the caller can
     ack the duplicate as a no-op. With no dedupe_key the insert is unconstrained.
+
+    Only a unique violation (SQLSTATE 23505, read through
+    `herd_common.db_refusal.sqlstate_of`) is a duplicate (issue #1822): any other
+    integrity refusal (a NOT NULL violation, for one) is rolled back and raised.
     """
     notification = Notification(
         user_id=user_id,
@@ -122,8 +127,10 @@ async def create(
     db.add(notification)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
         return None
     await db.refresh(notification)
     return notification

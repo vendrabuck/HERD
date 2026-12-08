@@ -128,6 +128,8 @@ beforeEach(() => {
 
 // The admin empty state with no filter (issue #1334); the default role here is admin.
 const ADMIN_NO_DEVICES_TEXT = "No devices yet. Add one under Administration, Add Device.";
+// The class an until-dismissed toast that carries operator text takes (BREAK_ANYWHERE_CLASS).
+const BREAK_ANYWHERE = "[overflow-wrap:anywhere]";
 
 describe("InventoryPage", () => {
   it("shows the loading skeleton while the device list is pending", () => {
@@ -947,6 +949,12 @@ describe("InventoryPage", () => {
   });
 
   describe("device copy", () => {
+    beforeEach(async () => {
+      const toastModule = await import("react-hot-toast");
+      vi.mocked(toastModule.default.success).mockClear();
+      vi.mocked(toastModule.default.error).mockClear();
+    });
+
     it("duplicates a device with its ports and reports the count", async () => {
       const toastModule = await import("react-hot-toast");
       server.use(
@@ -1097,11 +1105,15 @@ describe("InventoryPage", () => {
 
       fireEvent.click(screen.getByTitle("Duplicate device"));
 
-      await waitFor(() =>
-        expect(toastModule.default.success).toHaveBeenCalledWith(
-          "Device duplicated, but 1 port(s) failed to copy",
-        ),
+      // A partial copy names each port refused with the server's reason, in an
+      // error toast that stays until dismissed (issue #1827).
+      await waitFor(() => expect(toastModule.default.error).toHaveBeenCalledTimes(1));
+      const [message, options] = vi.mocked(toastModule.default.error).mock.calls[0];
+      expect(toastText(message)).toBe(
+        "Device duplicated, but 1 of 1 port(s) failed to copy: \u2068eth0\u2069 (\u2068port copy failed\u2069).",
       );
+      expect(options).toEqual({ className: BREAK_ANYWHERE, duration: Infinity });
+      expect(toastModule.default.success).not.toHaveBeenCalled();
     });
 
     it("shows an error toast when the device create itself fails", async () => {
@@ -1115,6 +1127,9 @@ describe("InventoryPage", () => {
             limit: 50,
           }),
         ),
+        http.get("/api/inventory/devices/aaaaaaaa-1111-2222-3333-444444444444/ports", () =>
+          HttpResponse.json([]),
+        ),
         http.post("/api/inventory/devices", () =>
           HttpResponse.json({ detail: "quota exceeded" }, { status: 422 }),
         ),
@@ -1124,9 +1139,367 @@ describe("InventoryPage", () => {
 
       fireEvent.click(screen.getByTitle("Duplicate device"));
 
+      // The server's reason, through errorDetail (issue #1827).
       await waitFor(() =>
-        expect(toastModule.default.error).toHaveBeenCalledWith("Failed to duplicate device"),
+        expect(toastModule.default.error).toHaveBeenCalledWith("quota exceeded"),
       );
+    });
+  });
+
+  describe("device copy of values with no template field (issue #1827)", () => {
+    const SRC = "aaaaaaaa-1111-2222-3333-444444444444";
+    // Operator text (a port name, a key) inside the toast is isolated, and an
+    // until-dismissed toast breaks anywhere (CONVENTIONS, Toasts).
+    const iso = (text: string) => `\u2068${text}\u2069`;
+    const UNTIL_DISMISSED = { className: BREAK_ANYWHERE, duration: Infinity };
+    // The device template after a rename: `password` became `admin_password`.
+    const DEVICE_SECTIONS = [
+      {
+        name: "Access",
+        fields: [
+          { key: "host", label: "Host", type: "string" },
+          { key: "admin_password", label: "Admin password", type: "password" },
+        ],
+      },
+    ];
+    // The port template after a re-case and a removal: `Speed` became `speed`,
+    // `duplex` is gone.
+    const PORT_SECTIONS = [{ name: "Link", fields: [{ key: "speed", label: "Speed", type: "string" }] }];
+
+    function sourcePort(id: string, name: string, fieldData: Record<string, unknown>) {
+      return {
+        id,
+        name,
+        device_id: SRC,
+        template_id: "pt-1",
+        template_name: "Ethernet",
+        template_icon: null,
+        field_data: fieldData,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      };
+    }
+
+    // `fails` answers 503; any other value is the sections the template read
+    // answers in place of the real ones.
+    type Template = "ok" | "fails" | { sections: unknown };
+
+    // Serves one source device and its ports, records every create body and
+    // every template read, and answers each create the way inventory does:
+    // 422 `Unknown fields: <keys>` for any key the template does not define.
+    function serveCopy(opts: {
+      deviceFieldData: Record<string, unknown>;
+      ports?: ReturnType<typeof sourcePort>[];
+      deviceTemplate?: Template;
+      portTemplate?: Template;
+    }) {
+      const sent = { device: [] as Record<string, unknown>[], ports: [] as Record<string, unknown>[] };
+      const templateReads: string[] = [];
+      // Every read and write of the copy, in the order the server saw them.
+      const events: string[] = [];
+      const unknown = (data: Record<string, unknown>, sections: typeof PORT_SECTIONS) => {
+        const defined = new Set(sections.flatMap((sec) => sec.fields.map((f) => f.key)));
+        return Object.keys(data).filter((k) => !defined.has(k)).sort();
+      };
+      server.use(
+        http.get("/api/inventory/devices", () =>
+          HttpResponse.json({
+            items: [makeDevice({ field_data: opts.deviceFieldData })],
+            total: 1,
+            skip: 0,
+            limit: 50,
+          }),
+        ),
+        http.get(`/api/inventory/devices/${SRC}/ports`, () => {
+          events.push("GET ports");
+          return HttpResponse.json(opts.ports ?? []);
+        }),
+        http.get("/api/inventory/templates/:id", ({ params }) => {
+          const id = String(params.id);
+          templateReads.push(id);
+          events.push(`GET template ${id}`);
+          const which = id === "tmpl-1" ? opts.deviceTemplate : opts.portTemplate;
+          if (which === "fails") return HttpResponse.json({ detail: "boom" }, { status: 503 });
+          return HttpResponse.json({
+            id,
+            name: id,
+            template_type: id === "tmpl-1" ? "device" : "port",
+            sections:
+              which !== undefined && which !== "ok"
+                ? which.sections
+                : id === "tmpl-1"
+                  ? DEVICE_SECTIONS
+                  : PORT_SECTIONS,
+          });
+        }),
+        http.post("/api/inventory/devices", async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          events.push("POST device");
+          sent.device.push(body);
+          const bad = unknown(body.field_data as Record<string, unknown>, DEVICE_SECTIONS);
+          if (bad.length > 0) {
+            return HttpResponse.json({ detail: `Unknown fields: ${bad.join(", ")}` }, { status: 422 });
+          }
+          return HttpResponse.json(makeDevice({ id: "new-device-id", name: body.name }), {
+            status: 201,
+          });
+        }),
+        http.post("/api/inventory/devices/new-device-id/ports", async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          events.push(`POST port ${String(body.name)}`);
+          sent.ports.push(body);
+          const bad = unknown(body.field_data as Record<string, unknown>, PORT_SECTIONS);
+          if (bad.length > 0) {
+            return HttpResponse.json({ detail: `Unknown fields: ${bad.join(", ")}` }, { status: 422 });
+          }
+          return HttpResponse.json({ id: `new-${String(body.name)}` }, { status: 201 });
+        }),
+      );
+      return { sent, templateReads, events };
+    }
+
+    async function duplicate() {
+      const toastModule = await import("react-hot-toast");
+      vi.mocked(toastModule.default.success).mockClear();
+      vi.mocked(toastModule.default.error).mockClear();
+      renderWithProviders(<InventoryPage />);
+      await waitFor(() => expect(screen.getByText("fw-edge-01")).toBeInTheDocument());
+      fireEvent.click(screen.getByTitle("Duplicate device"));
+      const success = vi.mocked(toastModule.default.success);
+      const error = vi.mocked(toastModule.default.error);
+      await waitFor(() => expect(success.mock.calls.length + error.mock.calls.length).toBe(1));
+      const [call, kind] =
+        success.mock.calls.length === 1 ? [success.mock.calls[0], "success"] : [error.mock.calls[0], "error"];
+      return { kind, text: toastText(call[0]), options: call[1] };
+    }
+
+    it("leaves the device's untyped keys out of the copy and names them", async () => {
+      const { sent, templateReads } = serveCopy({
+        deviceFieldData: { host: "h1", admin_password: "s1", password: "old", Host: "recased" },
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1", admin_password: "s1" }]);
+      expect(templateReads).toEqual(["tmpl-1"]);
+      expect(toast).toEqual({
+        kind: "success",
+        text: `Device duplicated. Values with no template field were left out: the device: ${iso("Host")}, ${iso("password")}.`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("leaves each port's untyped keys out of its copy and names them, reading the port template once", async () => {
+      const { sent, templateReads, events } = serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [
+          sourcePort("p1", "eth0", { speed: "10G", Speed: "1G", duplex: "full" }),
+          sourcePort("p2", "eth1", { speed: "1G" }),
+        ],
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1" }]);
+      expect(sent.ports).toEqual([
+        { name: "eth0", template_id: "pt-1", field_data: { speed: "10G" } },
+        { name: "eth1", template_id: "pt-1", field_data: { speed: "1G" } },
+      ]);
+      expect([...templateReads].sort()).toEqual(["pt-1", "tmpl-1"]);
+      // Everything is read before anything is written: the ports, then every
+      // template, then the device create, then the port creates.
+      const postDevice = events.indexOf("POST device");
+      const templateGets = events.flatMap((event, i) => (event.startsWith("GET template ") ? [i] : []));
+      expect(postDevice).toBeGreaterThan(-1);
+      expect(templateGets).toHaveLength(2);
+      for (const at of templateGets) expect(at).toBeLessThan(postDevice);
+      expect(events.indexOf("GET ports")).toBeLessThan(Math.min(...templateGets));
+      expect(events.slice(postDevice)).toEqual(["POST device", "POST port eth0", "POST port eth1"]);
+      expect(toast).toEqual({
+        kind: "success",
+        text:
+          "Device duplicated with 2 port(s). Values with no template field were left out: " +
+          `port ${iso("eth0")}: ${iso("Speed")}, ${iso("duplex")}.`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("leaves untyped keys out of the device and its ports together and names both", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1", password: "old" },
+        ports: [sourcePort("p1", "eth0", { speed: "10G", duplex: "full" })],
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1" }]);
+      expect(sent.ports.map((b) => b.field_data)).toEqual([{ speed: "10G" }]);
+      expect(toast.text).toBe(
+        "Device duplicated with 1 port(s). Values with no template field were left out: " +
+          `the device: ${iso("password")}; port ${iso("eth0")}: ${iso("duplex")}.`,
+      );
+    });
+
+    it("bounds the list of keys left out, per device or port and in all", async () => {
+      const ports = ["eth0", "eth1", "eth2", "eth3"].map((name, i) =>
+        sourcePort(`p${i}`, name, { speed: "1G", a: 1, b: 2, c: 3, d: 4 }),
+      );
+      serveCopy({ deviceFieldData: { host: "h1", k1: 1, k2: 2, k3: 3, k4: 4, k5: 5 }, ports });
+      const toast = await duplicate();
+      expect(toast.text).toBe(
+        "Device duplicated with 4 port(s). Values with no template field were left out: " +
+          `the device: ${iso("k1")}, ${iso("k2")}, ${iso("k3")}, and 2 more; ` +
+          `port ${iso("eth0")}: ${iso("a")}, ${iso("b")}, ${iso("c")}, and 1 more; ` +
+          `port ${iso("eth1")}: ${iso("a")}, ${iso("b")}, ${iso("c")}, and 1 more; and 2 more.`,
+      );
+    });
+
+    it("sends a port's values as stored when its template cannot be read, and names the refusal", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [
+          sourcePort("p1", "eth0", { speed: "10G", duplex: "full" }),
+          sourcePort("p2", "eth1", { speed: "1G" }),
+        ],
+        portTemplate: "fails",
+      });
+      const toast = await duplicate();
+      expect(sent.ports.map((b) => b.field_data)).toEqual([
+        { speed: "10G", duplex: "full" },
+        { speed: "1G" },
+      ]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso("eth0")} (${iso("Unknown fields: duplex")}).`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("names a port refused for another reason with its reason, never as keys left out", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [sourcePort("p1", "eth0", { speed: "10G", duplex: "full" })],
+      });
+      server.use(
+        http.post("/api/inventory/devices/new-device-id/ports", async ({ request }) => {
+          sent.ports.push((await request.json()) as Record<string, unknown>);
+          return HttpResponse.json({ detail: "Required field missing: mtu" }, { status: 422 });
+        }),
+      );
+      const toast = await duplicate();
+      expect(sent.ports.map((b) => b.field_data)).toEqual([{ speed: "10G" }]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (${iso("Required field missing: mtu")}).`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("sends the device's values as stored when its template cannot be read, and shows the refusal", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1", password: "old" },
+        deviceTemplate: "fails",
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1", password: "old" }]);
+      expect(sent.ports).toEqual([]);
+      expect(toast).toEqual({ kind: "error", text: "Unknown fields: password", options: undefined });
+    });
+
+    it("shows a 422 list's entries for a device create refused for another reason", async () => {
+      serveCopy({ deviceFieldData: { host: "h1" } });
+      server.use(
+        http.post("/api/inventory/devices", () =>
+          HttpResponse.json(
+            { detail: [{ type: "missing", loc: ["body", "name"], msg: "Field required", input: null }] },
+            { status: 422 },
+          ),
+        ),
+      );
+      const toast = await duplicate();
+      expect(toast).toEqual({ kind: "error", text: "name: Field required", options: undefined });
+    });
+
+    it("sends the values as stored when a template read answers sections that are not a list", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1", password: "old" },
+        deviceTemplate: { sections: null },
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1", password: "old" }]);
+      expect(toast).toEqual({ kind: "error", text: "Unknown fields: password", options: undefined });
+    });
+
+    it("sends a port's values as stored when its template's sections hold a non-object", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [sourcePort("p1", "eth0", { speed: "10G", duplex: "full" })],
+        portTemplate: { sections: [null, ...PORT_SECTIONS] },
+      });
+      const toast = await duplicate();
+      expect(sent.device.map((b) => b.field_data)).toEqual([{ host: "h1" }]);
+      expect(sent.ports.map((b) => b.field_data)).toEqual([{ speed: "10G", duplex: "full" }]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: `Device duplicated, but 1 of 1 port(s) failed to copy: ${iso("eth0")} (${iso("Unknown fields: duplex")}).`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("isolates a port name holding a direction control in the toast", async () => {
+      const name = "eth\u202E0";
+      serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [sourcePort("p1", name, { speed: "10G", "\u202Eduplex": "full" })],
+      });
+      const toast = await duplicate();
+      expect(toast).toEqual({
+        kind: "success",
+        text:
+          "Device duplicated with 1 port(s). Values with no template field were left out: " +
+          `port ${iso(name)}: ${iso("\u202Eduplex")}.`,
+        options: UNTIL_DISMISSED,
+      });
+    });
+
+    it("copies nothing when the device's own field data is not an object, and says why", async () => {
+      const { sent } = serveCopy({ deviceFieldData: null as unknown as Record<string, unknown> });
+      const toast = await duplicate();
+      expect(sent.device).toEqual([]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: "Could not read the device's values, so nothing was copied. The server's answer could not be read.",
+        options: undefined,
+      });
+    });
+
+    it.each([
+      ["an object", { items: [] }],
+      ["null", null],
+      ["a list holding a port with no name", [{ id: "p1", template_id: "pt-1", field_data: {} }]],
+      ["a list holding a port whose field data is null", [{ id: "p1", name: "eth0", template_id: "pt-1", field_data: null }]],
+    ])("copies nothing when the ports answer is %s, and says why", async (_kind, answer) => {
+      const { sent, templateReads } = serveCopy({ deviceFieldData: { host: "h1" } });
+      server.use(http.get(`/api/inventory/devices/${SRC}/ports`, () => HttpResponse.json(answer)));
+      const toast = await duplicate();
+      expect(sent.device).toEqual([]);
+      expect(templateReads).toEqual([]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: "Could not read the device's ports, so nothing was copied. The server's answer could not be read.",
+        options: undefined,
+      });
+    });
+
+    it("copies nothing when the ports cannot be read, and says why", async () => {
+      const { sent, templateReads } = serveCopy({ deviceFieldData: { host: "h1" } });
+      server.use(
+        http.get(`/api/inventory/devices/${SRC}/ports`, () =>
+          HttpResponse.json({ detail: "ports unavailable" }, { status: 503 }),
+        ),
+      );
+      const toast = await duplicate();
+      expect(sent.device).toEqual([]);
+      expect(templateReads).toEqual([]);
+      expect(toast).toEqual({
+        kind: "error",
+        text: "Could not read the device's ports, so nothing was copied. ports unavailable",
+        options: undefined,
+      });
     });
   });
 

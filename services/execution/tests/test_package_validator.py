@@ -10,6 +10,7 @@ temp-dir cleanup, the real drivers/mock_hypervisor package end to end, and
 the internal route (auth wording, unsupported connection type, report shape).
 """
 
+import ast
 import base64
 import io
 import json
@@ -24,10 +25,18 @@ import pytest
 from app.config import settings
 from app.main import app
 from app.services import driver_structure
+from app.services.driver_sandbox import ANSWER_UNPARSABLE_ERROR
 from app.services.package_validator import (
     KEYED_DESTROY_STEP,
     PackageDecodeError,
     validate_package,
+)
+from app.services.recipe_result import (
+    FIELD_DATA_MAX_DEPTH,
+    REPORT_MAX_DEPTH,
+    field_data_problem,
+    output_shape_problem,
+    transcript_object_rows,
 )
 from httpx import ASGITransport, AsyncClient
 
@@ -575,6 +584,7 @@ def test_validator_shares_the_consumer_predicates():
     assert package_validator.recipe_reported_success is nats_consumer._recipe_reported_success
     assert package_validator.created_instance_ref is nats_consumer._created_instance_ref
     assert package_validator.recipe_session_succeeded is nats_consumer._recipe_session_succeeded
+    assert package_validator.field_data_problem is nats_consumer.field_data_problem
 
 
 _CREATE_RULE_TEXT = (
@@ -607,6 +617,101 @@ def test_create_that_the_consumer_would_reject_fails_validation(create_return):
     assert by_action["create_instance"]["passed"] is False
     assert by_action["create_instance"]["error"] == _CREATE_RULE_TEXT
     assert report["valid"] is False
+
+
+_FIELD_DATA_RULE_TEXT = (
+    'create_instance must return "field_data" as an object, or leave it out or return a '
+    'falsy value (null, false, 0, "", or []), which is sent as an empty object; in the '
+    "object, nesting may go at most 63 levels deep, no key or string may hold a surrogate "
+    "code point, and every number must be finite: it is sent to inventory as UTF-8 JSON, "
+    "which can carry neither a surrogate nor a number that is not finite, and inventory "
+    "refuses a deeper one; the execution consumer treats anything else as a failed create"
+)
+
+
+@pytest.mark.parametrize(
+    ("field_data", "problem"),
+    [
+        (
+            '{"load": float("nan")}',
+            'field_data["load"] is a number that is not finite (NaN or Infinity)',
+        ),
+        (
+            '{"load": float("inf")}',
+            'field_data["load"] is a number that is not finite (NaN or Infinity)',
+        ),
+        (
+            '{"m": [{"x": float("-inf")}]}',
+            'field_data["m"][0]["x"] is a number that is not finite (NaN or Infinity)',
+        ),
+        ('{"name": "a" + chr(0xD800)}', 'field_data["name"] holds a surrogate code point'),
+        ('{"k" + chr(0xD800): "v"}', 'the key field_data["k\\ud800"] holds a surrogate code point'),
+        ('{"name": "a" + chr(0xDCFF)}', 'field_data["name"] holds a surrogate code point'),
+        ('{"k" + chr(0xDCFF): "v"}', 'the key field_data["k\\udcff"] holds a surrogate code point'),
+        (
+            # 63 arrays in the object: the 64th level, one past the bound.
+            '{"d": ' + "[" * 63 + "1" + "]" * 63 + "}",
+            'field_data["d"]' + "[0]" * 7 + "..." + "[0]" * 8 + " is nested deeper than 63 levels",
+        ),
+        ('["192.0.2.10"]', "field_data is an array, not an object"),
+        ('"192.0.2.10"', "field_data is a string, not an object"),
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "negative-infinity-nested",
+        "surrogate-value",
+        "surrogate-key",
+        "low-surrogate-value",
+        "low-surrogate-key",
+        "nested-past-the-bound",
+        "array",
+        "string",
+    ],
+)
+def test_create_whose_field_data_cannot_be_sent_fails_validation(field_data, problem):
+    """DYN-RESULT-5 in the validator (issue #1835): the consumer refuses such a create
+    on its first delivery, so a real driver child returning it fails validation with
+    the problem named, never quoting the value."""
+    original = '"field_data": {"management_ip": "192.0.2.10"},'
+    assert original in GOOD_DRIVER
+    driver = GOOD_DRIVER.replace(original, f'"field_data": {field_data},')
+    report = run(good_package_b64(**{"driver.py": driver}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    expected = f"{problem}; {_FIELD_DATA_RULE_TEXT}"
+    if problem.endswith("is nested deeper than 63 levels"):
+        # The create's output holds that field_data one level down, so the output is past
+        # the report's own bound as well, and is left out.
+        expected += (
+            "; create_instance returned a value nested deeper than 64 levels; a driver "
+            "method must return an object nested at most 64 levels deep"
+        )
+    assert by_action["create_instance"]["passed"] is False
+    assert by_action["create_instance"]["error"] == expected
+    assert "192.0.2.10" not in by_action["create_instance"]["error"]
+    assert report["valid"] is False
+    # The ref was usable, so the destroy still gets it.
+    assert by_action["destroy_instance"]["output"]["received_ref"].startswith("sim-")
+
+
+@pytest.mark.parametrize(
+    "field_data",
+    [
+        '{"name": "a" + chr(0) + "b", "n": 2**63}',
+        # 62 arrays in the object: 63 levels, the bound, and the output 64, the report's.
+        '{"d": ' + "[" * 62 + "1" + "]" * 62 + "}",
+        "None",
+        "[]",
+    ],
+    ids=["nul-and-wide-integer", "nested-to-the-bound", "null", "empty-array"],
+)
+def test_create_whose_field_data_can_be_sent_passes_validation(field_data):
+    original = '"field_data": {"management_ip": "192.0.2.10"},'
+    driver = GOOD_DRIVER.replace(original, f'"field_data": {field_data},')
+    report = run(good_package_b64(**{"driver.py": driver}))
+    by_action = {m["action"]: m for m in report["dry_run"]["methods"]}
+    assert by_action["create_instance"]["passed"] is True
+    assert report["valid"] is True
 
 
 def test_destroy_without_a_success_key_fails_validation():
@@ -1034,3 +1139,431 @@ def test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores():
     assert by_action["status"]["error"] == (
         "driver process exited with status 3: device said \\u0000 then left"
     )
+
+
+# --- a value of the wrong shape is the step's failure, never a 500 (issue #1836) ---
+
+
+# (id, the Python expression a driver returns or writes, its JSON type name)
+_JSON_VALUE_CLASSES = [
+    ("object", '{"k": 1}', "an object"),
+    ("array", "[1, 2]", "an array"),
+    ("string", '"up"', "a string"),
+    ("number", "7", "a number"),
+    ("float", "1.5", "a number"),
+    ("boolean", "True", "a boolean"),
+    ("null", "None", "null"),
+]
+_NOT_AN_OBJECT = [case for case in _JSON_VALUE_CLASSES if case[0] not in ("object", "null")]
+
+
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+def test_an_output_that_is_not_an_object_is_named_by_its_json_type(expression, type_name):
+    output = json.loads(json.dumps(ast.literal_eval(expression)))
+    problem = output_shape_problem("status", {"success": True, "output": output})
+    if type_name in ("an object", "null"):
+        assert problem is None
+    else:
+        assert problem == f"status returned {type_name}; a driver method must return an object"
+
+
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+def test_a_transcript_row_that_is_not_an_object_is_left_out_and_named(expression, type_name):
+    row = json.loads(json.dumps(ast.literal_eval(expression)))
+    first = {"command": "show version"}
+    rows, problem = transcript_object_rows("login", {"transcript": [first, row, first]})
+    if type_name == "an object":
+        assert (rows, problem) == ([first, row, first], None)
+    else:
+        assert rows == [first, first]
+        assert problem == (
+            f"transcript row 2 of login is {type_name}, not an object; a transcript row "
+            "must be an object nested at most 64 levels deep, and rows that are not are "
+            "left out of this report"
+        )
+
+
+def test_every_row_that_is_not_an_object_is_counted():
+    rows, problem = transcript_object_rows("logout", {"transcript": ["a", {"c": 1}, 2, None]})
+    assert rows == [{"c": 1}]
+    assert problem == (
+        "transcript row 1 of logout is a string, not an object, and 2 more rows cannot be "
+        "reported; a transcript row must be an object nested at most 64 levels deep, and "
+        "rows that are not are left out of this report"
+    )
+    one_more = transcript_object_rows("logout", {"transcript": ["a", 2]})[1]
+    assert ", and 1 more row cannot be reported;" in one_more
+    assert transcript_object_rows("logout", {"transcript": []}) == ([], None)
+    assert transcript_object_rows("logout", {}) == ([], None)
+
+
+_STATUS = '        return {"success": True, "state": "simulated"}'
+
+
+def _status_driver(body: str) -> str:
+    assert _STATUS in GOOD_DRIVER
+    return GOOD_DRIVER.replace(_STATUS, body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "type_name"),
+    [case[1:] for case in _JSON_VALUE_CLASSES],
+    ids=[case[0] for case in _JSON_VALUE_CLASSES],
+)
+async def test_any_value_a_method_returns_answers_a_report(client, expression, type_name):
+    """CFG-VAL-9: a real driver child whose status returns each JSON type. The route
+    answers 200 every time; an array, a string, a number, or a boolean is the step's
+    failure named by type, with no output (the model carries an object or null).
+    Before #1836 each of those answered 500."""
+    package = good_package_b64(**{"driver.py": _status_driver(f"        return {expression}")})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    if type_name in ("an object", "null"):
+        assert (status["passed"], status["error"], report["valid"]) == (True, None, True)
+        assert status["output"] == json.loads(json.dumps(ast.literal_eval(expression)))
+    else:
+        assert (status["passed"], status["output"], report["valid"]) == (False, None, False)
+        assert status["error"] == (
+            f"status returned {type_name}; a driver method must return an object"
+        )
+        assert status["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_create_that_is_not_an_object_reports_both_rules(client):
+    package = good_package_b64(
+        **{
+            "driver.py": GOOD_DRIVER.replace(
+                """        return {
+            "success": True,
+            "instance_ref": ref,
+            "field_data": {"management_ip": "192.0.2.10"},
+        }""",
+                "        return [True, ref]",
+            )
+        }
+    )
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    create = {m["action"]: m for m in resp.json()["dry_run"]["methods"]}["create_instance"]
+    assert (create["passed"], create["output"]) == (False, None)
+    assert create["error"] == (
+        f"{_CREATE_RULE_TEXT}; create_instance returned an array; a driver method must "
+        "return an object"
+    )
+
+
+# A transcript file holding one line of each JSON type, the object first.
+_TRANSCRIPT_LINES = '{"command": "show"}\\n[1]\\n"text"\\n7\\ntrue\\nnull\\nNaN\\n'
+
+
+@pytest.mark.asyncio
+async def test_any_transcript_row_a_driver_writes_answers_a_report(client):
+    """CFG-VAL-9: a real driver child that writes its transcript file itself, one line
+    of every JSON type (and NaN, which the parent's reader takes as a number). The
+    route answers 200; the object row is kept, the others are left out and named by
+    the first one's place and type and their count."""
+    body = (
+        "        import os\n"
+        "        with open(os.environ['HERD_TRANSCRIPT_PATH'], 'a') as f:\n"
+        f"            f.write('{_TRANSCRIPT_LINES}')\n"
+        '        return {"success": True, "state": "simulated"}'
+    )
+    package = good_package_b64(**{"driver.py": _status_driver(body)})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    assert status["transcript"] == [{"command": "show"}]
+    assert status["output"] == {"success": True, "state": "simulated"}
+    assert (status["passed"], report["valid"]) == (False, False)
+    assert status["error"] == (
+        "transcript row 2 of status is an array, not an object, and 5 more rows cannot be "
+        "reported; a transcript row must be an object nested at most 64 levels deep, and "
+        "rows that are not are left out of this report"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_raise_and_a_row_that_is_not_an_object_report_both(client):
+    body = (
+        "        import os\n"
+        "        with open(os.environ['HERD_TRANSCRIPT_PATH'], 'a') as f:\n"
+        "            f.write('\"loose\"\\n')\n"
+        "        raise RuntimeError('device said no')"
+    )
+    package = good_package_b64(**{"driver.py": _status_driver(body)})
+    resp = await client.post(
+        "/internal/validate-package", json={"package_b64": package}, headers=HEADERS
+    )
+    assert resp.status_code == 200, resp.text
+    status = {m["action"]: m for m in resp.json()["dry_run"]["methods"]}["status"]
+    assert status["error"] == (
+        "RuntimeError: device said no; transcript row 1 of status is a string, not an "
+        "object; a transcript row must be an object nested at most 64 levels deep, and "
+        "rows that are not are left out of this report"
+    )
+    assert status["transcript"] == []
+
+
+def _tar_package_b64(files: dict[str, str]) -> str:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        (
+            "import requests\n",
+            "h\\udcffx.py: import 'requests' is neither standard library nor package-local "
+            "(generated recipes are stdlib only in v1)",
+        ),
+        ("def broken(:\n", "h\\udcffx.py: failed to parse: invalid syntax (h\\udcffx.py, line 1)"),
+    ],
+    ids=["policy-import", "syntax-error"],
+)
+async def test_a_package_file_name_that_is_not_utf8_answers_a_report(client, content, error):
+    """CFG-VAL-9: a tar member name with a byte that is not UTF-8 is read with a
+    surrogate in it, and the policy section quotes the file name. Before #1836 that
+    report answered 500 (the response could not be encoded); now the surrogate is its
+    JSON escape."""
+    name = b"h\xffx.py".decode("utf-8", "surrogateescape")
+    package = _tar_package_b64(
+        {"driver.py": GOOD_DRIVER, "driver_metadata.json": json.dumps(GOOD_METADATA), name: content}
+    )
+    resp = await client.post(
+        "/internal/validate-package",
+        json={"package_b64": package, "filename": "package.tar.gz"},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["policy"] == {"passed": False, "errors": [error]}
+    assert report["structural"] == {"passed": True, "errors": []}
+
+
+# --- a value nested past the report's bound is the step's failure (issue #1836 review) ---
+
+
+def _nested(depth: int) -> dict:
+    """An object `depth` levels deep: the object, then `depth` - 1 nested arrays."""
+    value: object = 1
+    for _ in range(depth - 1):
+        value = [value]
+    return {"v": value}
+
+
+_OUTPUT_TOO_DEEP = (
+    "status returned a value nested deeper than 64 levels; a driver method must return an "
+    "object nested at most 64 levels deep"
+)
+_ROW_TOO_DEEP = (
+    "transcript row 1 of status is an object nested deeper than 64 levels; a transcript "
+    "row must be an object nested at most 64 levels deep, and rows that are not are left "
+    "out of this report"
+)
+
+
+def test_an_output_is_reported_up_to_the_depth_bound():
+    assert REPORT_MAX_DEPTH == 64
+    assert output_shape_problem("status", {"output": _nested(64)}) is None
+    assert output_shape_problem("status", {"output": {"a": {}, "b": _nested(63)}}) is None
+    assert output_shape_problem("status", {"output": _nested(65)}) == _OUTPUT_TOO_DEEP
+    # An empty container counts as a level of its own.
+    assert output_shape_problem("status", {"output": {"a": _nested(63)["v"] + [[]]}}) is None
+    too_deep = _nested(64)
+    leaf = too_deep["v"]
+    while isinstance(leaf[0], list):
+        leaf = leaf[0]
+    leaf[0] = {}
+    assert output_shape_problem("status", {"output": too_deep}) == _OUTPUT_TOO_DEEP
+
+
+def test_a_create_whose_field_data_is_accepted_always_fits_the_report():
+    """The two bounds agree: the deepest field_data the consumer accepts, inside the
+    create output that holds it, is an output the report carries, so the validator never
+    fails a create the consumer would send for its depth alone."""
+    deepest = _nested(FIELD_DATA_MAX_DEPTH)
+    result = {
+        "success": True,
+        "output": {"success": True, "instance_ref": "sim-1", "field_data": deepest},
+    }
+    assert field_data_problem(result) is None
+    assert output_shape_problem("create_instance", result) is None
+    deeper = {
+        **result,
+        "output": {**result["output"], "field_data": _nested(FIELD_DATA_MAX_DEPTH + 1)},
+    }
+    assert field_data_problem(deeper) is not None
+
+
+def test_a_transcript_row_is_reported_up_to_the_depth_bound():
+    rows, problem = transcript_object_rows("status", {"transcript": [_nested(64)]})
+    assert (rows, problem) == ([_nested(64)], None)
+    rows, problem = transcript_object_rows(
+        "status", {"transcript": [_nested(65), {"c": 1}, "x", _nested(300)]}
+    )
+    assert rows == [{"c": 1}]
+    assert problem == _ROW_TOO_DEEP.replace(
+        "64 levels;", "64 levels, and 2 more rows cannot be reported;", 1
+    )
+
+
+def _status_returning_depth(depth: int) -> str:
+    return _status_driver(
+        "        v = 1\n"
+        f"        for _ in range({depth - 1}):\n"
+        "            v = [v]\n"
+        '        return {"success": True, "v": v}'
+    )
+
+
+def _status_writing_a_row_of_depth(depth: int) -> str:
+    return _status_driver(
+        "        import os\n"
+        "        with open(os.environ['HERD_TRANSCRIPT_PATH'], 'a') as f:\n"
+        f"            n = {depth - 1}\n"
+        "            f.write('{\"v\": ' + '[' * n + '1' + ']' * n + '}\\n')\n"
+        '        return {"success": True, "state": "simulated"}'
+    )
+
+
+_SCHEMA_BODY = """        return {
+            "type": "object",
+            "properties": {"note": {"type": "string"}},
+            "additionalProperties": False,
+        }"""
+
+
+def _schema_of_depth(depth: int) -> str:
+    assert _SCHEMA_BODY in GOOD_DRIVER
+    return GOOD_DRIVER.replace(
+        _SCHEMA_BODY,
+        "        v = 1\n"
+        f"        for _ in range({depth - 1}):\n"
+        "            v = [v]\n"
+        '        return {"type": "object", "v": v}',
+    )
+
+
+async def _validate(client, driver: str) -> dict:
+    resp = await client.post(
+        "/internal/validate-package",
+        json={"package_b64": good_package_b64(**{"driver.py": driver})},
+        headers=HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [64, 65, 300])
+async def test_an_output_of_any_depth_answers_a_report(client, depth):
+    """CFG-VAL-9 through a real driver child: an output at the bound is reported as it
+    is; one level deeper, or 300 deep (pydantic-core refuses past 255, which answered
+    500), is the step's failure with no output."""
+    report = await _validate(client, _status_returning_depth(depth))
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    if depth <= 64:
+        assert (status["passed"], status["error"], report["valid"]) == (True, None, True)
+        assert status["output"] == {"success": True, "v": _nested(depth)["v"]}
+    else:
+        assert (status["passed"], status["output"], report["valid"]) == (False, None, False)
+        assert status["error"] == _OUTPUT_TOO_DEEP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [64, 65, 300])
+async def test_a_transcript_row_of_any_depth_answers_a_report(client, depth):
+    report = await _validate(client, _status_writing_a_row_of_depth(depth))
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    if depth <= 64:
+        assert (status["passed"], status["error"], report["valid"]) == (True, None, True)
+        assert status["transcript"] == [_nested(depth)]
+    else:
+        assert (status["passed"], status["transcript"], report["valid"]) == (False, [], False)
+        assert status["error"] == _ROW_TOO_DEEP
+        assert status["output"] == {"success": True, "state": "simulated"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [64, 65, 300])
+async def test_a_config_schema_of_any_depth_answers_a_report(client, depth):
+    """A published schema never gates validity, so a schema past the bound is left out
+    and named in the schema section, and the package stays valid."""
+    report = await _validate(client, _schema_of_depth(depth))
+    assert report["valid"] is True
+    if depth <= 64:
+        assert report["schema"] == {
+            "present": True,
+            "schema": {"type": "object", "v": _nested(depth)["v"]},
+            "error": None,
+        }
+    else:
+        assert report["schema"] == {
+            "present": False,
+            "schema": None,
+            "error": "config_schema() returned a value nested deeper than 64 levels",
+        }
+
+
+@pytest.mark.asyncio
+async def test_an_integer_the_parent_cannot_read_answers_a_report(client):
+    """A driver that lifts its own digit limit and returns 10**5000: the parent's
+    json.loads refuses the answer (ValueError), which used to escape the sandbox and
+    answer 500. It is the fixed `not JSON` failure of that step."""
+    report = await _validate(
+        client,
+        _status_driver(
+            "        import sys\n"
+            "        sys.set_int_max_str_digits(0)\n"
+            '        return {"success": True, "n": 10**5000}'
+        ),
+    )
+    status = {m["action"]: m for m in report["dry_run"]["methods"]}["status"]
+    assert (status["passed"], status["success"], status["output"]) == (False, False, None)
+    assert status["error"] == ANSWER_UNPARSABLE_ERROR
+    assert report["valid"] is False
+
+
+def test_a_create_that_breaks_both_rules_reports_the_success_and_ref_rule():
+    """The order of the create rules (issue #1835 review): the success and ref rule is
+    judged first, as the consumer judges it, so a create with no ref and a field_data
+    that cannot be sent reports the success and ref rule alone."""
+    original = """        return {
+            "success": True,
+            "instance_ref": ref,
+            "field_data": {"management_ip": "192.0.2.10"},
+        }"""
+    assert original in GOOD_DRIVER
+    driver = GOOD_DRIVER.replace(
+        original, '        return {"success": True, "field_data": {"load": float("nan")}}'
+    )
+    report = run(good_package_b64(**{"driver.py": driver}))
+    create = {m["action"]: m for m in report["dry_run"]["methods"]}["create_instance"]
+    assert (create["passed"], create["error"]) == (False, _CREATE_RULE_TEXT)

@@ -6,10 +6,17 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.device import Device
 from app.models.device_group import DeviceGroup, DeviceGroupDevice, DeviceGroupPermission
 from app.schemas.device_group import DeviceGroupUpdate
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +28,21 @@ async def create_device_group(
     db.add(group)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(status_code=409, detail=f"Device group '{name}' already exists")
-    await db.refresh(group)
-    return group
+        # Only a unique violation (SQLSTATE 23505) is a taken name; any other refusal
+        # propagates (issue #1829).
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
+        raise HTTPException(
+            status_code=409, detail=f"Device group '{name}' already exists"
+        ) from exc
+    # Read back: another request may have deleted the group since the commit (issue
+    # #1829); the answer is then the unknown group's.
+    stored = await read_committed(db, DeviceGroup, group.id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device group not found")
+    return stored
 
 
 async def list_device_groups(
@@ -72,15 +89,28 @@ async def update_device_group(
         setattr(group, field, value)
     if modified_by is not None:
         group.modified_by = modified_by
+    # The group can be deleted by another request after the route read it: the
+    # UPDATE then changes no row, or the read-back finds none, and the answer is the
+    # unknown group's (issue #1829).
+    group_id = group.id
     try:
         await db.commit()
-    except IntegrityError:
+    except StaleDataError:
         await db.rollback()
+        raise HTTPException(status_code=404, detail="Device group not found")
+    except IntegrityError as exc:
+        await db.rollback()
+        # Only a unique violation (SQLSTATE 23505) is a taken name; any other refusal
+        # propagates (issue #1829).
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
         raise HTTPException(
             status_code=409, detail=f"Device group '{conflict_name}' already exists"
-        )
-    await db.refresh(group)
-    return group
+        ) from exc
+    stored = await read_committed(db, DeviceGroup, group_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Device group not found")
+    return stored
 
 
 async def delete_device_group(db: AsyncSession, group: DeviceGroup) -> None:
@@ -114,46 +144,48 @@ async def bulk_add_devices(
     422 naming every unknown id, and nothing is added.
     """
     requested = set(device_ids)
-    if requested:
-        found = set(
-            (await db.execute(select(Device.id).where(Device.id.in_(requested)))).scalars().all()
-        )
-        missing = requested - found
-        if missing:
-            raise HTTPException(
-                status_code=422,
-                detail="Devices not found: " + ", ".join(sorted(str(m) for m in missing)),
-            )
+    await _refuse_unknown_devices(db, requested)
     added = 0
     skipped = 0
     added_ids: list[uuid.UUID] = []
-    for device_id in device_ids:
-        existing = await db.execute(
-            select(DeviceGroupDevice).where(
-                DeviceGroupDevice.device_group_id == group_id,
-                DeviceGroupDevice.device_id == device_id,
-            )
-        )
-        if existing.scalar_one_or_none():
-            skipped += 1
-            continue
-        entry = DeviceGroupDevice(device_group_id=group_id, device_id=device_id)
-        db.add(entry)
-        added_ids.append(device_id)
-        added += 1
-    # Auto-remove from "No Pool" when added to any other group
-    if added_ids:
-        no_pool = await get_no_pool_group(db)
-        if not no_pool or group_id != no_pool.id:
-            await _remove_from_no_pool(db, added_ids)
+    # The existence checks below flush the rows added before them, so a refusal can
+    # come at any of them as well as at the commit: one handler covers both.
     try:
+        for device_id in device_ids:
+            existing = await db.execute(
+                select(DeviceGroupDevice).where(
+                    DeviceGroupDevice.device_group_id == group_id,
+                    DeviceGroupDevice.device_id == device_id,
+                )
+            )
+            if existing.scalar_one_or_none():
+                skipped += 1
+                continue
+            entry = DeviceGroupDevice(device_group_id=group_id, device_id=device_id)
+            db.add(entry)
+            added_ids.append(device_id)
+            added += 1
+        # Auto-remove from "No Pool" when added to any other group
+        if added_ids:
+            no_pool = await get_no_pool_group(db)
+            if not no_pool or group_id != no_pool.id:
+                await _remove_from_no_pool(db, added_ids)
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
+        await db.rollback()
+        sqlstate = sqlstate_of(exc)
+        if sqlstate == FOREIGN_KEY_VIOLATION:
+            # A device, or the group, was deleted by another request after the
+            # checks above (issue #1829): the answer is the refusal for whichever
+            # is gone now, and nothing is added.
+            await _refuse_unknown_devices(db, requested)
+            raise HTTPException(status_code=404, detail="Device group not found") from exc
+        if sqlstate != UNIQUE_VIOLATION:
+            raise
         # A concurrent request added one or more of the same (group, device)
         # rows between our existence check and this commit, tripping the unique
         # constraint. Roll back and recount what is actually present so the
         # returned (added, skipped) reflects reality instead of raising a 500.
-        await db.rollback()
         present = await db.execute(
             select(DeviceGroupDevice.device_id).where(
                 DeviceGroupDevice.device_group_id == group_id,
@@ -164,6 +196,21 @@ async def bulk_add_devices(
         added = len(present_ids)
         skipped = len(set(device_ids)) - added
     return added, skipped
+
+
+async def _refuse_unknown_devices(db: AsyncSession, requested: set[uuid.UUID]) -> None:
+    """422 naming every requested device id that is not in `devices` (issue #1019)."""
+    if not requested:
+        return
+    found = set(
+        (await db.execute(select(Device.id).where(Device.id.in_(requested)))).scalars().all()
+    )
+    missing = requested - found
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail="Devices not found: " + ", ".join(sorted(str(m) for m in missing)),
+        )
 
 
 async def bulk_remove_devices(
@@ -196,28 +243,38 @@ async def bulk_add_user_groups(
 ) -> tuple[int, int]:
     added = 0
     skipped = 0
-    for ug_id in user_group_ids:
-        existing = await db.execute(
-            select(DeviceGroupPermission).where(
-                DeviceGroupPermission.device_group_id == group_id,
-                DeviceGroupPermission.user_group_id == ug_id,
-            )
-        )
-        if existing.scalar_one_or_none():
-            skipped += 1
-            continue
-        entry = DeviceGroupPermission(
-            device_group_id=group_id, user_group_id=ug_id, assigned_by=assigned_by
-        )
-        db.add(entry)
-        added += 1
+    # The existence checks below flush the rows added before them, so a refusal can
+    # come at any of them as well as at the commit: one handler covers both.
     try:
+        for ug_id in user_group_ids:
+            existing = await db.execute(
+                select(DeviceGroupPermission).where(
+                    DeviceGroupPermission.device_group_id == group_id,
+                    DeviceGroupPermission.user_group_id == ug_id,
+                )
+            )
+            if existing.scalar_one_or_none():
+                skipped += 1
+                continue
+            entry = DeviceGroupPermission(
+                device_group_id=group_id, user_group_id=ug_id, assigned_by=assigned_by
+            )
+            db.add(entry)
+            added += 1
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
+        await db.rollback()
+        sqlstate = sqlstate_of(exc)
+        if sqlstate == FOREIGN_KEY_VIOLATION:
+            # A grant references only its group (a user group id is not checked,
+            # INV-GRP-9): the group was deleted by another request after the route
+            # read it (issue #1829), and nothing is added.
+            raise HTTPException(status_code=404, detail="Device group not found") from exc
+        if sqlstate != UNIQUE_VIOLATION:
+            raise
         # Concurrent duplicate insert tripped the unique constraint between our
         # existence check and this commit. Roll back and recount the actually-
         # present rows so (added, skipped) stays correct instead of raising 500.
-        await db.rollback()
         present = await db.execute(
             select(DeviceGroupPermission.user_group_id).where(
                 DeviceGroupPermission.device_group_id == group_id,
@@ -307,7 +364,13 @@ async def get_no_pool_group(db: AsyncSession) -> DeviceGroup | None:
 
 
 async def add_device_to_no_pool(db: AsyncSession, device_id: uuid.UUID) -> None:
-    """Add a device to the 'No Pool' default group if it exists."""
+    """Add a device to the 'No Pool' default group if it exists.
+
+    A unique violation (the device is already a member) and a foreign-key refusal
+    (another request deleted the device, or the group, after the lookup) leave the
+    membership out and return: the rollback expires every instance the session
+    holds, so the caller reads its device back (``db_refusal.read_committed``) and
+    answers for what is stored (issue #1829). Any other refusal propagates."""
     no_pool = await get_no_pool_group(db)
     if not no_pool:
         return
@@ -315,5 +378,7 @@ async def add_device_to_no_pool(db: AsyncSession, device_id: uuid.UUID) -> None:
     db.add(entry)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
+        if sqlstate_of(exc) not in (UNIQUE_VIOLATION, FOREIGN_KEY_VIOLATION):
+            raise

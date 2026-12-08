@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import toast, { Toaster } from "react-hot-toast";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
+import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 
 // The REAL react-hot-toast Toaster, so the test sees what the admin sees: a
 // toast that outlives the default four seconds, and a Dismiss that removes it.
@@ -81,6 +81,25 @@ describe("toastErrorUntilDismissed", () => {
     act(() => {
       toast.dismiss(id);
     });
+    advance(5_000);
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+  });
+});
+
+describe("toastSuccessUntilDismissed", () => {
+  it("stays past the default success duration until its Dismiss button closes it, with the class on its box", () => {
+    render(<Toaster />);
+    act(() => {
+      toastSuccessUntilDismissed(TEXT, { className: "[overflow-wrap:anywhere]" });
+      toast.success("plain success");
+    });
+    advance(60_000);
+    advance(5_000);
+    expect(screen.queryByText("plain success")).not.toBeInTheDocument();
+    const status = screen.getByText(TEXT).closest('[role="status"]') as HTMLElement;
+    expect(screen.getByText(TEXT).closest(".\\[overflow-wrap\\:anywhere\\]")).not.toBeNull();
+
+    fireEvent.click(within(status).getByRole("button", { name: "Dismiss" }));
     advance(5_000);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
   });

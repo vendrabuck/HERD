@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated, Any
 
 from herd_common.column_text import ColumnText, refuse_nul_deep
+from herd_common.json_depth import refuse_too_deep
 from pydantic import AfterValidator, BaseModel, field_serializer
 
 
@@ -10,8 +11,12 @@ class DeviceConfigVersionCreate(BaseModel):
     # Stored as `json`, and sent to the device's driver as its keyword arguments when
     # the version is applied; the driver's transcript writes the command lines it
     # builds from them to a text column, so a NUL character in any string or key is
-    # refused when the version is created (INV-COL-6).
-    config: Annotated[dict[str, Any], AfterValidator(refuse_nul_deep)]
+    # refused when the version is created (INV-COL-6). It is answered back by
+    # `DeviceConfigVersionDetail`, so it nests at most JSON_OBJECT_MAX_DEPTH levels
+    # deep (INV-COL-7).
+    config: Annotated[
+        dict[str, Any], AfterValidator(refuse_nul_deep), AfterValidator(refuse_too_deep)
+    ]
     description: ColumnText | None = None
 
 

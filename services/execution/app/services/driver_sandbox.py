@@ -690,8 +690,9 @@ def execute_driver_method(
         returned; the package validator's report on a failed call is the one
         reader that shows it, `package_validator._validation_error_text`).
         An exit 0 whose stdout is empty or only JSON whitespace fails with
-        ANSWER_MISSING_ERROR, one whose stdout is not one JSON document with
-        ANSWER_UNPARSABLE_ERROR. A child the service could not start
+        ANSWER_MISSING_ERROR, one whose stdout is not one JSON document, or is one
+        this process cannot read (an integer past the digit limit, nesting past
+        the recursion limit), with ANSWER_UNPARSABLE_ERROR. A child the service could not start
         (`_run_child` raised `ChildStartRefused`: its watcher thread or its fork
         was refused, CFG-SBX-10) fails with SERVICE_LIMIT_REFUSED_ERROR; no
         driver code ran.
@@ -702,8 +703,7 @@ def execute_driver_method(
         timeout) is captured in the return dict. An exception raised in this
         process is not: for example an OSError from the temporary files or the
         spawn (other than `ChildStartRefused`), a UnicodeDecodeError from decoding
-        the child's output or transcript, a RecursionError from parsing a deeply
-        nested one, or a TypeError from a context that is not JSON. Callers that
+        the child's output, or a TypeError from a context that is not JSON. Callers that
         store a run record such a raise by its class name only
         (`execution_service._fail_run_unexpected`,
         `nats_consumer._run_driver_with_retry`, `nats_consumer._run_recipe_step`).
@@ -887,7 +887,11 @@ def execute_driver_method(
                 else:
                     try:
                         output = json.loads(result.stdout)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
+                        # Not one JSON document, or one this process cannot read: an
+                        # integer past the digit limit (a driver can lift its own with
+                        # sys.set_int_max_str_digits(0)) or nesting past the recursion
+                        # limit. Either way the answer is unusable, never a raise here.
                         answer_error = ANSWER_UNPARSABLE_ERROR
                         logger.error(
                             "Driver child exited 0 with an answer that is not JSON: %r",
@@ -1186,8 +1190,8 @@ def _parse_failure_answer(stdout: str | None) -> dict | None:
     object whose `exception_class` and `message` are strings, returns that
     object as parsed (the caller counts `limit_refused` only when it is
     `true`); returns None for anything else (empty, no marker, not JSON after
-    it, more than one document, any other value, any other whitespace character
-    around it). The
+    it or JSON this process cannot read, more than one document, any other value,
+    any other whitespace character around it). The
     class name is returned as written; `execute_driver_method` records it only
     when `is_recordable_class_name` accepts it.
 
@@ -1205,7 +1209,9 @@ def _parse_failure_answer(stdout: str | None) -> dict | None:
         return None
     try:
         parsed = json.loads(text[len(FAILURE_ANSWER_MARKER) :])
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # Not JSON, or JSON this process cannot read (an integer past the digit limit,
+        # nesting past the recursion limit): not a failure answer.
         return None
     if not isinstance(parsed, dict):
         return None

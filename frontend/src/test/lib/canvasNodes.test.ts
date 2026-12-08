@@ -73,6 +73,7 @@ function fullDevice(id: string): Device {
     topology_type: "PHYSICAL",
     status: "AVAILABLE",
     field_data: { password: "super-secret", host: "10.0.0.1" },
+    field_data_withheld: false,
     exclusive: true,
     driver_id: "driver-1",
     driver_name: "mock_l1",

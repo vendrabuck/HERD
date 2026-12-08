@@ -99,9 +99,10 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | job `pending` | job `running` | the apply scheduler (`fire_job`) | conditional update on `pending` | nothing | CFG-STATE-2 |
 | job `pending` | job `cancelled` | `DELETE /apply-jobs/{id}` | creator or admin; conditional update on `pending` | nothing | CFG-STATE-3, CFG-STATE-4 |
 | job `running` | job `pending` | the stale sweep | `fired_at` null and claimed (`claimed_at`) over 300 seconds ago | nothing | CFG-STATE-5 |
-| job `running` | job `skipped` | the apply scheduler | reservation not active, or creator not authorized | nothing | CFG-STATE-6 |
-| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome | nothing | CFG-STATE-7 |
-| any job status | job `failed` | the scheduler loop after `fire_job` raised | none (by id) | nothing | CFG-STATE-8 |
+| job `running` | job `skipped` | the apply scheduler | reservation not active, or creator not authorized; conditional update on `fired_at` null and on `running` with this claim's `claimed_at` | nothing | CFG-STATE-6, CFG-STATE-7 |
+| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome; conditional update on `fired_at` null and on `running` with this claim's `claimed_at` | nothing | CFG-STATE-7 |
+| job `pending` (re-queued by the stale sweep while this claim was firing it, not claimed since) | job `skipped`, `success`, or `failed` | the apply scheduler | the same write as the two rows above; conditional update on `fired_at` null and on `pending` with `claimed_at` null | nothing | CFG-STATE-7 |
+| job `running` | job `failed` | the scheduler loop after `fire_job` raised | conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-8 |
 | (none) | run `PENDING` | `run_driver_action` | the action gate passed | nothing | CFG-RUNSTATE-1 |
 | run `PENDING` | run `FAILED` | `run_driver_action` | driver load failed, or `configure` input refused | nothing | CFG-RUNSTATE-2 |
 | run `PENDING` | run `RUNNING` | `run_driver_action` | none | nothing | CFG-RUNSTATE-3 |
@@ -109,13 +110,19 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | run `RUNNING` | run `SUCCESS`, `FAILED`, or `TIMEOUT` | `run_driver_action` | the sandbox result | nothing | CFG-RUNSTATE-4 |
 | run `PENDING` or `RUNNING` | run `FAILED` | `run_driver_action` (`_fail_run_unexpected`) | an unexpected exception; conditional update on `PENDING` or `RUNNING` | nothing | CFG-RUNSTATE-5 |
 
-**Concurrency.** The scheduler's claim and the cancel are compare-and-swap updates on
-`pending`, so exactly one of them wins a pending job. `_due_jobs` also selects with
-`FOR UPDATE SKIP LOCKED` on Postgres, but the lock is released at the first commit
-inside `fire_job`, so the claim is what keeps two schedulers off one job. Every other
-job write and every run write reads the row and overwrites it, except the final
-`FAILED` write after an unexpected exception (CFG-RUNSTATE-5), which is conditional on
-`PENDING` or `RUNNING`.
+**Concurrency.** Every write of a job's status is a compare-and-swap on the status it
+moves from. The scheduler's claim and the cancel are conditional on `pending`, so
+exactly one of them wins a pending job. The stale sweep is conditional on `running`.
+The crash write is conditional on `running` and on the `claimed_at` the claim wrote.
+The terminal write is conditional on `fired_at` null and either on that same `running`
+claim or on `pending` with `claimed_at` null, which is exactly the row the stale sweep
+leaves when it re-queues a job whose fire is still out: that claim's outcome is then
+stored, and the job is not fired again. So a claim never writes a job another scheduler
+claimed since, or one that already has an outcome (issue #1834). `_due_jobs` also selects with `FOR UPDATE SKIP LOCKED` on Postgres, but
+the listing's session ends before any claim, so the claim is what keeps two schedulers
+off one job. Every run write reads the row and overwrites it, except the final `FAILED`
+write after an unexpected exception (CFG-RUNSTATE-5), which is conditional on `PENDING`
+or `RUNNING`.
 
 **Rules.**
 
@@ -125,9 +132,11 @@ job write and every run write reads the row and overwrites it, except the final
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`, `test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
 - **CFG-STATE-2.** The scheduler claims a due job with an update guarded on
   `status = 'pending'`; when it changes no row, another scheduler won and this one fires
-  nothing. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_due_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_bails_when_already_claimed`, `test_due_jobs_returns_only_pending_and_due`, `test_claim_takes_only_the_job_being_fired`)
+  nothing. After the claim's commit the job is read back (`db_refusal.read_committed`):
+  a job another request's device delete took with it (ON DELETE CASCADE) since the
+  claim is not fired, and no outcome is written, nothing raised (issue #1829). \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_due_jobs`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_bails_when_already_claimed`, `test_due_jobs_returns_only_pending_and_due`, `test_claim_takes_only_the_job_being_fired`, `test_each_job_status_write_moves_only_the_status_it_moves_from`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_job_deleted_between_its_claim_and_the_read_back_is_not_fired`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_job_deleted_between_its_claim_and_the_read_back_is_not_fired`)
 - **CFG-STATE-3.** A cancel sets a job read as `pending` to `cancelled`; any other status
   is refused (CFG-JOB-10). \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`cancel_apply_job`) \
@@ -136,7 +145,8 @@ job write and every run write reads the row and overwrites it, except the final
   guard as the claim (CFG-STATE-2), so exactly one of the two wins. A cancel that loses
   (the claim committed after the cancel read the row) changes nothing and answers 409
   `Job is '<status>', not cancellable` with the status it finds; a claim that loses
-  fires nothing. A 204 therefore means the job never fires. \
+  fires nothing. A 204 therefore means no claim fires the job after it; an execute call
+  already out for a claim the stale sweep re-queued is not stopped (CFG-STATE-7). \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`cancel_apply_job`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_cancel_loses_to_a_claim_that_committed_after_its_read`, `test_cancelled_job_is_never_fired_by_a_later_claim`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_cancel_holds_the_row_first_claim_fires_nothing`, `test_claim_holds_the_row_first_cancel_answers_409`)
 - **CFG-STATE-5.** The claim writes `claimed_at`. Each scheduler tick first returns to
@@ -150,18 +160,56 @@ job write and every run write reads the row and overwrites it, except the final
 - **CFG-STATE-6.** A claimed job becomes `skipped`, with its reason in `error` and
   `fired_at` set, when its reservation is not active (CFG-SCHED-5) or its creator fails
   the fire-time authority check (CFG-SCHED-6). \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_fire_job_skips_when_creator_no_longer_authorized`)
-- **CFG-STATE-7.** Otherwise a claimed job becomes `failed` (version gone, driver cannot
-  configure, or any non-success execute outcome) or `success`, with `run_id`, `error`,
-  and `fired_at` written together. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_post_internal_execute`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`)
-- **CFG-STATE-8.** When `fire_job` raises, the loop marks that job `failed` with
-  `scheduler crash` from a fresh session, by job id and with no status guard, and moves
-  on to the next job; a failure of that write is only logged. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_mark_failed_in_fresh_session`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`)
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_fire_job_skips_when_creator_no_longer_authorized`, `test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing`)
+- **CFG-STATE-7.** Otherwise a claimed job becomes `failed` (version gone, its config
+  stored past the depth bound, driver cannot configure, or any non-success execute
+  outcome) or `success`, with `run_id`, `error`,
+  and `fired_at` written together. This write, and the `skipped` write of CFG-STATE-6,
+  is one update conditional on `fired_at` being null and on either `status =
+  'running'` with the `claimed_at` the claim wrote, or `status = 'pending'` with
+  `claimed_at` null. The second is the row the stale sweep (CFG-STATE-5) writes when it
+  re-queues a job whose fire is still out past 300 seconds and nobody has claimed it
+  since: the outcome is stored in full (the job row, the version's
+  `last_apply_run_id`, the device's current config pointer, CFG-SCHED-10), so the next
+  tick finds the job finished and does not fire it again. When the write changes no row
+  (another scheduler claimed the job since, or it already has an outcome), nothing of
+  the outcome is stored: the job row, the run id, and the pointer are left to the claim
+  that holds the job. What remains: a job another scheduler claims after the sweep
+  re-queued it, while the first execute call is still out, is applied once per claim,
+  and only the last claim's outcome is stored. That takes a second inventory process
+  (one process sweeps only between its batches, never while its own fire is out) and a
+  fire still out 300 seconds after its claim (the execute call's timeout is 30 seconds
+  per network operation, the reservation check's 5); each further claim needs the one
+  before it to be 300 seconds old again with nothing stored, so a fire that stays out
+  for T seconds lets the job be claimed again at most T / 300 times. A cancel answered
+  204 on the re-queued job does not stop the execute already out (CFG-STATE-4); the
+  job stays `cancelled` and that execute's outcome is not stored. The "version gone"
+  exit leaves no job row to write on a database that enforces the foreign key: a
+  version's apply jobs are deleted with it (`ON DELETE CASCADE`). \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`, `_finishable_by_this_claim`, `_post_internal_execute`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing`, `test_each_exit_without_a_reclaim_stores_its_outcome`, `test_a_job_the_sweep_requeued_during_its_execute_keeps_this_claims_outcome`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_job_the_sweep_requeued_during_its_execute_stores_the_outcome_once`, `test_a_job_reclaimed_during_its_execute_stores_nothing_of_the_first_outcome`)
+- **CFG-STATE-8.** When `fire_job` raises, the loop closes that job's session (which
+  rolls it back), then marks the job `failed` with `scheduler crash` and `fired_at` from
+  a fresh session, with one update conditional on `status = 'running'` and on the
+  `claimed_at` this claim wrote; the job id and the claim time are fixed before
+  anything that can raise, so a crash inside a flush is recorded like any other. Then
+  it moves on to the next job; a failure of that write is only logged (issue #1834).
+  So the crash write changes a job only while this claim holds it, stricter than the
+  terminal write (CFG-STATE-7): a job whose claim raised stays as it is (`pending` is tried at the next tick; `cancelled`, `success`,
+  `failed`, and `skipped` are never changed, so a cancel answered 204 stays
+  `cancelled`, CFG-STATE-4), and a job another scheduler claimed since is not touched.
+  A job whose execute call had answered keeps that answer when its terminal write was
+  stored before the crash (committed, including a commit whose acknowledgement was
+  lost); when the crash came before that write was stored (the terminal write or its
+  commit failed with nothing stored, a refused pointer move included), the job is
+  recorded `failed` with `scheduler crash`, although execution may have run the
+  configuration. A job the stale sweep re-queued during its fire is not `running`
+  under this claim, so a crash after its execute answered leaves it `pending` (the
+  terminal write, if it was made, was rolled back with the session), and the next tick
+  fires it again. \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_fire_jobs`, `_mark_failed_in_fresh_session`, `_held_by_this_claim`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`, `test_mark_failed_in_fresh_session_writes_only_the_named_job`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_job_cancelled_between_the_listing_and_a_claim_that_raises_stays_cancelled`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`, `test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash`); `services/inventory/tests/test_device_configs.py` (`test_a_cancel_answered_204_stays_cancelled_when_the_claim_then_raises`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-RUNSTATE-1.** `run_driver_action` writes the run row as `PENDING` only after the
   action gate (CFG-GATE-4) passed, and before it loads the driver. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `create_execution_run`) \
@@ -357,9 +405,35 @@ internal route of section 7.
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_connection_type_for`) \
   Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_create_config_version_without_driver_connection_type_422`)
 - **CFG-VER-3.** The config is validated as 8.3 says, and a refusal is a 422 whose
-  `detail` is the validator's message. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`)
+  `detail` is the validator's message. Before that, the request model refuses a
+  `config` holding a NUL character (INV-COL-6) or nested deeper than 63 levels
+  (INV-COL-7, issue #1842), whatever schema the driver publishes. A restore copies a
+  stored config and is not judged by the NUL rule. A stored config nested deeper than
+  63 levels, which only a version stored before issue #1842 can hold, is refused with
+  409 `Stored configuration is nested deeper than 63 levels and cannot be read or
+  restored; create a new version to replace it` by every route that answers, copies,
+  or applies the config body: the detail read
+  `GET /devices/{id}/config-versions/{version_id}`, the internal latest read
+  `GET /devices/{id}/config-versions/latest/internal`, the restore, which refuses after
+  its 403 and 404 and before the reservations check (CFG-VER-12) and any write, and the
+  immediate apply, which refuses after its 404s and 403 and before the driver gate
+  (CFG-GATE-2), so it calls execution zero times and writes nothing (CFG-APPLY-2). A
+  scheduled job whose version stores such a config is `failed` with the same text and
+  calls execution zero times (CFG-SCHED-7). A config is one object a driver is given
+  whole, so it is never answered or applied with keys left out (as INV-DEV-19 does
+  for a device's `field_data`); past 255 levels no answer could serialize it, and the
+  restore committed its new version and then answered 500. Each refusal, the
+  scheduler's included, logs one WARNING with `action` `config_version_too_deep`,
+  `version_id`, and `device_id`, never the content. The version list and the device
+  reads do not carry the config and are not affected; the diff answers text built from
+  the two configs, not a config object, and is unchanged by this rule. Execution's
+  retry reads this 409 as a version it cannot read back (CFG-RUN-7); its L3 drive
+  reads the internal latest read's 409 as an outcome of its own, never as no config:
+  the switch is refused `l3_switch_unconfigured` with no driver loaded, recorded FAILED
+  rather than skipped or released as having no routes, and nothing already applied is
+  removed (WIRE-ORDER-14). \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`, `_refuse_too_deep_config`, `STORED_CONFIG_TOO_DEEP_DETAIL`, `get_config_version`, `get_latest_config_version_internal`, `restore_config_version`, `apply_config_version`); `services/inventory/app/services/apply_outcome.py` (`stored_config_too_deep`, `STORED_CONFIG_TOO_DEEP_DETAIL`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`); `services/inventory/tests/test_field_data_depth.py` (`test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_409`, `test_a_config_version_stored_at_the_bound_is_read_and_restored`, `test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`); `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution`)
 - **CFG-VER-4.** Creating or restoring a version never moves the device's current
   config pointer; only a successful apply does (CFG-APPLY-4, CFG-SCHED-10). \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`create_config_version`, `restore_config_version`) \
@@ -372,9 +446,17 @@ internal route of section 7.
   restore whose number collides rolls back, recomputes, and tries again, at most five
   times; then it answers 409
   `Could not allocate a config version number under concurrent writes; retry the request`.
-  Only a unique violation is retried. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_unique_violation_is_retried`)
+  Only a unique violation is retried. A foreign-key refusal (SQLSTATE 23503, through
+  `db_refusal.sqlstate_of`) means the device was deleted by another request after the
+  create or restore read it (a version references only its device and a version of
+  the same device, which goes with it): the write is rolled back and answers the
+  route's own 404 `Device not found`, never a 500 (issue #1829, a decision: the route's
+  unknown-device refusal). Any other refusal propagates, a 500. A device deleted
+  between the commit and the answer's read-back (`db_refusal.read_committed`) takes the
+  new version with it (ON DELETE CASCADE; no route deletes a version on its own), and
+  the read-back answers the same 404 `Device not found`. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `_read_back_version`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/services/db_refusal.py` (`read_committed`); `services/inventory/app/services/template_service.py` (`_integrity_kind`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_foreign_key_refusal_answers_the_unknown_device_404_without_a_retry`, `test_a_unique_violation_is_retried`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_config_write_refused_for_another_reason_propagates`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`)
 - **CFG-VER-6.** The list answers the device's versions newest number first, without
   their `config`, as `{items, total, skip, limit}`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`) \
@@ -579,11 +661,16 @@ versions to the device immediately and sees whether the push worked.
   `execution service unreachable (<ClassName>)`, and an execution status of 400 or more
   is `failed` with `execution answered HTTP <status>`, followed by `: <message>` only
   when the detail is an object carrying a non-empty string `message` (the structured
-  `driver_cannot_configure` and `device_has_no_driver` refusals). A plain string detail,
+  `driver_cannot_configure`, `device_has_no_driver`, and `device_field_data_withheld`
+  refusals). A plain string detail,
   a validation list, and a body that is not JSON are never relayed; the exception text
-  and the raw body go to the log message only. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_outcome.py` (`unreachable_error`, `refusal_error`) \
-  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_execution_transport_error`, `test_apply_handles_non_json_error_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_reports_execution_403_by_status_only`); `services/inventory/tests/test_apply_outcome_errors.py` (`test_unreachable_error_is_the_class_name_only`, `test_unreachable_error_names_each_transport_class`, `test_refusal_error_carries_status_and_structured_message_only`, `test_refusal_error_non_json_body_is_status_only_and_logged`)
+  and the raw body go to the log message only. A version whose stored config nests
+  deeper than 63 levels never reaches execution: the apply answers the fixed 409 of
+  CFG-VER-3 before the driver gate, calls execution zero times, and changes neither the
+  version's `last_apply_run_id` nor the device's pointer; a version at the bound applies
+  as any other. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`, `_refuse_too_deep_config`); `services/inventory/app/services/apply_outcome.py` (`unreachable_error`, `refusal_error`) \
+  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_execution_transport_error`, `test_apply_handles_non_json_error_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_reports_execution_403_by_status_only`); `services/inventory/tests/test_apply_outcome_errors.py` (`test_unreachable_error_is_the_class_name_only`, `test_unreachable_error_names_each_transport_class`, `test_refusal_error_carries_status_and_structured_message_only`, `test_refusal_error_non_json_body_is_status_only_and_logged`); `services/inventory/tests/test_field_data_depth.py` (`test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`)
 - **CFG-APPLY-3.** Both apply paths judge a 2xx answer by one rule: only a JSON object
   whose run `status` is `SUCCESS` (any case) is a success. A missing or null status is
   `failed` with `execution returned non-success status`, and a body that is not JSON, or
@@ -722,9 +809,17 @@ apply-job routes of sections 5 and 7.
   Pinned by: `services/inventory/tests/test_dry_run_gate.py` (`test_schedule_dry_run_rejected_against_non_supporting_driver`, `test_schedule_dry_run_rejected_when_metadata_absent`, `test_schedule_dry_run_succeeds_against_supporting_driver`)
 - **CFG-JOB-7.** A schedule stores the device, the version, `scheduled_for` as sent,
   the `reservation_id`, `dry_run`, status `pending`, the caller as `created_by`, and the
-  token's `username` as `author_name`, and answers 201 with the job. \
-  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`); `services/inventory/tests/test_device_audit.py` (`test_config_version_restore_and_schedule_stamp_the_acting_user`)
+  token's `username` as `author_name`, and answers 201 with the job. A device deleted
+  by another request after the schedule read it makes the foreign key refuse the job
+  at the commit (SQLSTATE 23503, through `db_refusal.sqlstate_of`; a version goes only
+  with its device, so 23503 always means the device): the write is rolled back and
+  answers the route's own 404 `Device not found` (issue #1829, a decision). Any other
+  refusal propagates, a 500. A device deleted between the commit and the answer's
+  read-back (`db_refusal.read_committed`) takes the job with it (ON DELETE CASCADE; no
+  route deletes a job on its own, a cancel only sets its status), and the read-back
+  answers the same 404. \
+  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`, `_commit_new_job`, `_read_back_job`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`); `services/inventory/tests/test_device_audit.py` (`test_config_version_restore_and_schedule_stamp_the_acting_user`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_config_write_refused_for_another_reason_propagates`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`)
 - **CFG-JOB-8.** A device's job list is ordered by `scheduled_for`, latest first, and
   jobs scheduled for the same instant by id ascending, so `skip` and `limit` pages never
   overlap or skip (issue #1589); an unknown device is 404 `Device not found`. \
@@ -750,9 +845,16 @@ apply-job routes of sections 5 and 7.
 - **CFG-JOB-12.** A confirm writes a new `pending` real job (not a dry run) for the same
   device and version, due 10 seconds from now, carrying the source's `reservation_id`
   and the confirming user as `created_by`, answers 201 with it, leaves the source
-  unchanged, and logs `apply_job_promoted_from_dry_run`. \
-  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`confirm_dry_run_apply`) \
-  Pinned by: `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`, `test_confirm_non_admin_owner_allowed`); `tests/e2e/test_device_config_apply_playwright.py` (`test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
+  unchanged, and logs `apply_job_promoted_from_dry_run`. A device deleted by another
+  request after the confirm read the source makes the foreign key refuse the new job
+  at the commit; the source job went with the device (ON DELETE CASCADE), so the write
+  is rolled back and answers this route's own 404 `Apply job not found` (issue #1829,
+  a decision: the route has no unknown-device refusal of its own). Any other refusal
+  propagates, a 500. A device deleted between the commit and the answer's read-back
+  (`db_refusal.read_committed`) takes both jobs with it, and the read-back answers the
+  same 404. \
+  Enforced in: `services/inventory/app/routers/apply_jobs.py` (`confirm_dry_run_apply`, `_commit_new_job`, `_read_back_job`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`, `test_confirm_non_admin_owner_allowed`); `tests/e2e/test_device_config_apply_playwright.py` (`test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`)
 - **CFG-JOB-13.** A confirm repeats none of the schedule-time checks (horizon,
   reservation, driver gate, dry-run support) and does not check device visibility; the
   scheduler's fire-time checks still apply to the new job. \
@@ -786,17 +888,20 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/main.py` (`run_scheduler_loop`); `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_fires_due_jobs`)
 - **CFG-SCHED-2.** Each tick runs the stale sweep (CFG-STATE-5), then takes at most 10
-  `pending` jobs whose time has come, oldest `scheduled_for` first, and fires them one
-  after another. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_due_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`)
+  `pending` jobs whose time has come, oldest `scheduled_for` first, in a session that
+  ends before any claim, and fires them one after another, each in a session of its
+  own, so a job that raises (an aborted transaction, a dropped connection, row locks)
+  never fails or holds up the claim of the next (issue #1834). \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_list_due_job_ids`, `_due_jobs`, `_fire_jobs`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-SCHED-3.** A tick that fails waits twice as long as the last, up to ten
   intervals or 300 seconds, whichever is larger; a good tick resets the wait. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_backs_off_on_db_failure_then_recovers`)
 - **CFG-SCHED-4.** After its claim a job is checked in this order: its reservation is
   active (when it names one), its creator is still authorized, its version exists, its
-  driver can configure (CFG-GATE-5); then it is fired. \
+  version's stored config nests at most 63 levels (CFG-SCHED-7), its driver can
+  configure (CFG-GATE-5); then it is fired. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_proceeds_when_reservation_active`, `test_fire_job_skips_when_reservation_active_but_creator_unauthorized`)
 - **CFG-SCHED-5.** The reservation check reads reservations `GET /internal/{id}` with the
@@ -810,9 +915,14 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_creator_still_authorized`, `fire_job`, `CREATOR_UNAUTHORIZED_ERROR`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_skips_when_authority_check_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`)
 - **CFG-SCHED-7.** A job whose version no longer exists fails with
-  `config version no longer exists`. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_when_version_was_deleted`)
+  `config version no longer exists`. A job whose version stores a config nested
+  deeper than 63 levels (CFG-VER-3) fails with the immediate apply's fixed text,
+  `Stored configuration is nested deeper than 63 levels and cannot be read or
+  restored; create a new version to replace it`, through the claim's terminal write
+  (CFG-STATE-7), with one `config_version_too_deep` WARNING, and execution is called
+  zero times; a version at the bound fires as any other. \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`); `services/inventory/app/services/apply_outcome.py` (`stored_config_too_deep`, `STORED_CONFIG_TOO_DEEP_DETAIL`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution`)
 - **CFG-SCHED-8.** A job is fired with execution `POST /execute/internal`, the internal
   token, and 30 seconds, sending `device_id`, `action` `configure`, `user_id` (the job's
   creator), the version's config as `method_kwargs`, `dry_run`, the job's
@@ -1082,6 +1192,28 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   not bounded: an over-long value matches no run. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/execution/app/models/execution_run.py` (`ACTION_MAX_LENGTH`, `PORT_MAX_LENGTH`); `services/common/herd_common/column_text.py` (`column_text`, `written_to`, `classification_problems`) \
   Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_field_at_its_column_length_passes_and_one_more_is_the_one_item`, `test_an_execute_one_past_a_column_is_a_422_before_any_run`, `test_an_execute_at_each_column_length_reaches_the_run_unchanged`); `services/execution/tests/test_request_column_bounds_live_pg.py` (`test_an_execute_one_past_a_column_is_a_422_with_no_statement`, `test_postgres_takes_a_run_at_the_column_length_and_refuses_one_more`, `test_an_over_long_status_filter_matches_no_run`)
+- **CFG-EXEC-17.** Every on-demand path that drives a device reads it through
+  `fetch_device` (`POST /execute`, `POST /execute/internal`, `POST /runs/{id}/retry`,
+  the device check of OPS-HEALTH-7, and the health poll of OPS-POLL-7), which refuses a
+  device inventory answered with `field_data_withheld` true (INV-DEV-19) with 409
+  `{"error": "device_field_data_withheld", "message": "Inventory answered this device
+  without part of its stored field_data, which is nested too deeply to answer, so no
+  action can run against it until an admin replaces its field_data."}`, after the
+  device read and before the template read, any run row, any driver load, and any
+  driver call; a driver given that device's context would run with fields missing. It
+  logs one WARNING with `action` `device_field_data_withheld_refused` and `device_id`.
+  The refusal is permanent for the row, like `device_has_no_driver` (CFG-GATE-4): the
+  routes answer it as a 409, inventory's apply paths record it as a failed apply with
+  the message (CFG-APPLY-2, CFG-SCHED-9), and the health poll records the read as failed,
+  `UNREACHABLE` (OPS-POLL-7), never `HEALTHY`. An answer with no `field_data_withheld`
+  key reads as false and any value but a missing key or `false` reads as withheld.
+  Upgrade execution with or before inventory: a new inventory beside an execution from
+  before issue #1842 has its key ignored, so a withheld device is driven with fields
+  missing, while a new execution beside an inventory from before the field gets no key
+  and drives every device as before. The one check is
+  `device_field_data_withheld`, which the wiring applies use too (WIRE-DRIVER-9). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `device_field_data_withheld`, `FIELD_DATA_WITHHELD_KEY`, `DEVICE_FIELD_DATA_WITHHELD_MESSAGE`) \
+  Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_the_one_check_reads_a_missing_key_and_false_as_not_withheld`, `test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`, `test_the_health_poll_records_a_withheld_device_unreachable_and_drives_nothing`, `test_the_health_poll_drives_the_same_device_when_nothing_is_withheld`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1149,7 +1281,8 @@ reservation can list the runs tagged with it.
   gives exactly the stored copy; the new run records the same `config_version_id`. A run
   with no `config_version_id` is 409
   `This run stores its configuration masked and names no config version to read it back from, so it cannot be retried; start a new run instead`;
-  a 404 or a configuration that does not match is 409
+  a 404, inventory's 409 for a version whose stored config it refuses to answer
+  (CFG-VER-3), or a configuration that does not match is 409
   `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead`;
   no token, a transport error, another non-200, or a body without a JSON object `config`
   is 503 `Could not read the run's config version; nothing was retried. Retry the request.`
@@ -1386,10 +1519,16 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
 **Rules.**
 
 - **CFG-LOAD-1.** The cache is one row per driver; it is used only when its SHA256
-  equals the one the device names and its directory still exists. A different SHA256
-  deletes the directory and the row; a missing directory deletes the row. \
+  equals the one the device names and its directory still exists. A row for another
+  SHA256 is a miss and is left exactly as it is, directory included, until a load of
+  the named version succeeds and replaces it (CFG-LOAD-5), so a load that fails (a
+  download that fails or does not hash to the named SHA256, CFG-LOAD-7, or a package
+  that cannot load) leaves the entry a device whose template still names that version
+  keeps using; before issue #1821 a different SHA256 deleted the row and its directory
+  before the download. A row for the named SHA256 whose directory is missing is
+  deleted. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`get_cached_driver`) \
-  Pinned by: `services/execution/tests/test_driver_loader_advanced.py` (`test_cache_miss`, `test_cache_hit`, `test_cache_sha256_mismatch`, `test_cache_path_missing`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_cache_hit`)
+  Pinned by: `services/execution/tests/test_driver_loader_advanced.py` (`test_cache_miss`, `test_cache_hit`, `test_cache_entry_for_another_sha256_is_a_miss_and_is_kept`, `test_cache_path_missing`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_cache_hit`, `test_a_failed_load_leaves_the_entry_for_another_version_exactly_as_it_was`); `services/execution/tests/test_config_schema_endpoint.py` (`test_config_schema_fails_open_and_never_answers_another_versions_schema`)
 - **CFG-LOAD-2.** A miss downloads the archive from inventory's internal download route
   with the internal token, httpx's 30 second timeout per phase, and a 120 second total
   deadline (`DRIVER_DOWNLOAD_DEADLINE_SECONDS`, a constant, issue #1498), so a response
@@ -1514,17 +1653,88 @@ is WIRE-DRIVER-7 in `provisioning-and-wiring.md`.
 - **CFG-LOAD-5.** A good package's SHA256, directory, metadata, and published schema
   are written to the driver's cache row. With no row, the row is inserted with
   `ON CONFLICT (driver_id) DO NOTHING` and read back. A row for another SHA256, or whose
-  directory is gone, is updated in place to this load's directory and the replaced
-  directory is removed. \
-  Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `_record_cache_row`) \
-  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_download_and_cache`, `test_load_driver_updates_existing_cache`, `test_load_driver_updates_existing_row_under_concurrent_insert`, `test_load_driver_replaces_row_of_another_package_and_removes_its_directory`)
+  directory is gone, is replaced in place (same id) by ONE compare-and-swap UPDATE,
+  guarded on the row id and on the `sha256` and `local_path` the load read, that writes
+  all four columns, so the row always holds one version's SHA256, directory, metadata,
+  and schema together (issue #1821). When it updates the row, the load commits, THEN
+  removes the replaced directory, and serves its own; a commit that fails leaves the row
+  and the replaced directory as they were and removes the load's own extraction, as
+  any exception while the row is written does. When it updates nothing (another load
+  changed the row after this load's read), the load reads the row again and starts
+  over: it adopts a row now holding its own version with its directory present
+  (CFG-LOAD-6), and otherwise tries the compare-and-swap against the row as it is now.
+  After `CACHE_ROW_WRITE_ATTEMPTS` (3) reads that each found the row changed before the
+  write, the load serves its own extraction for that call without recording it: no row
+  names that directory, so no later load removes it, and the loader cannot remove it
+  either, because the caller runs the driver from it after `load_driver` returns and
+  the loader is not told when that ends; it stays under the cache path until removed
+  by hand. The replace is the only place an entry for another SHA256 is removed, and
+  it runs only after the download was checked (CFG-LOAD-7) and the package checked
+  (CFG-LOAD-4). \
+  Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `_record_cache_row`, `CACHE_ROW_WRITE_ATTEMPTS`) \
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_download_and_cache`, `test_load_driver_updates_existing_cache`, `test_load_driver_updates_existing_row_under_concurrent_insert`, `test_load_driver_replaces_row_of_another_package_and_removes_its_directory`, `test_a_good_load_of_a_new_version_replaces_the_entry_and_removes_its_directory`, `test_two_versions_racing_leave_a_row_whose_four_columns_belong_to_one_version`, `test_a_failed_commit_on_the_replace_leaves_the_entry_and_its_directory`, `test_a_row_changed_by_other_loads_on_every_try_is_left_to_them`); `services/execution/tests/test_driver_cache_unchecked_entries_live_pg.py` (`test_two_versions_racing_after_the_upgrade_leave_one_versions_row`); `tests/integration/test_driver_flow.py` (`test_a_run_after_a_driver_file_replace_runs_the_new_bytes`)
 - **CFG-LOAD-6.** Concurrent first loads of one driver both succeed: each extracts into
   its own directory (CFG-LOAD-3), their schema extractions may run at the same time on
   worker threads (CFG-SCHEMA-11), the insert that loses the unique driver id does
   nothing, and the loser, finding the winner's row for the same SHA256 with its
-  directory present, returns the winner's directory and removes its own. \
+  directory present, returns the winner's directory and removes its own. The same
+  holds for concurrent loads of one version over a row for another (every row right
+  after migration 0026, CFG-LOAD-8, and every load after a driver file replace): one
+  compare-and-swap replaces the row (CFG-LOAD-5), every other finds its write refused,
+  reads the row again, and adopts the winner's directory, so one directory is left and
+  every caller gets it (issue #1821). \
   Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `_record_cache_row`); `services/execution/app/models/driver_cache.py` (`DriverCache`) \
-  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_concurrent_first_loads_of_one_driver_both_succeed`, `test_load_driver_adopts_row_written_after_its_own_read`); `services/execution/tests/test_driver_load_off_loop.py` (`test_two_first_loads_extract_concurrently_and_both_succeed`)
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_concurrent_first_loads_of_one_driver_both_succeed`, `test_load_driver_adopts_row_written_after_its_own_read`, `test_concurrent_loads_of_one_version_over_another_versions_entry_share_one_directory`); `services/execution/tests/test_driver_load_off_loop.py` (`test_two_first_loads_extract_concurrently_and_both_succeed`); `services/execution/tests/test_driver_cache_unchecked_entries_live_pg.py` (`test_concurrent_first_loads_after_the_upgrade_share_one_directory`)
+- **CFG-LOAD-7.** An entry is used only for the version its SHA256 names, and is
+  recorded only for downloaded bytes that hash to that SHA256 (issue #1821), so what
+  the loader extracted into an entry's directory is the package version its SHA256
+  names. A hit serves the recorded directory without reading it from disk again, so
+  a change made to the directory after the extraction is not detected. The SHA256 a load is given must be 64 lowercase hexadecimal
+  characters, the form inventory records; any other value (None, the callers'
+  `unknown` fallback for a record without the key, an empty, shorter, longer,
+  uppercase, or non-hexadecimal string, a value that is not a str) is refused before
+  the cache is read and before any download, with `DriverDigestInvalidError`, so it
+  never loads and never matches a row. On a miss the downloaded bytes, as held in
+  memory, are hashed before anything is extracted or written; a digest that differs
+  from the one given raises `DriverDigestMismatchError`: nothing is extracted, no
+  cache row is written, and an entry for another SHA256 stays as it was (CFG-LOAD-1).
+  The comparison is a plain one: the digest is not secret (inventory returns it in
+  every device and template read). Both errors are `RuntimeError`s and transient
+  (`is_permanent_load_failure` is false): a replace read across its commit (the device
+  read before it, the download after) is the ordinary cause, and the next attempt reads
+  the record again. The stored text is `driver load failed: DriverDigestMismatchError`
+  or `driver load failed: DriverDigestInvalidError` (the run, CFG-EXEC-9; the wiring
+  rows, WIRE-DRIVER-7, one attempt counted, so one that persists stops at
+  `WIRING_RETRY_MAX_ATTEMPTS`; a dynamic create is nacked and dead-lettered at the last
+  delivery with the class name in the failure callback, DYN-CREATE-13 and DYN-DLQ-1; a
+  teardown is nacked, DYN-DESTROY-8; the internal config-schema route answers
+  `has_schema: false`; the L3 VRF capability check returns the text as the drive
+  gate's reason, which the retry tick records with one attempt counted, so it stops at
+  `WIRING_RETRY_MAX_ATTEMPTS` and the downloads with it, and a reconcile records with
+  none, WIRE-L3-14). The execution service log line names the digest of the bytes it downloaded; the expected one is on the device's or template's record. A mismatch
+  that persists means the stored archive and the driver's recorded SHA256 disagree,
+  and a file replace of the right package repairs it. \
+  Enforced in: `services/execution/app/services/driver_loader.py` (`load_driver`, `is_sha256_hex`, `DriverDigestInvalidError`, `DriverDigestMismatchError`, `is_permanent_load_failure`) \
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_a_download_whose_bytes_do_not_hash_to_the_expected_sha256_is_refused`, `test_one_changed_byte_anywhere_in_the_download_is_refused`, `test_a_download_one_hex_character_away_from_the_expected_sha256_is_refused`, `test_a_download_whose_bytes_hash_to_the_expected_sha256_loads_and_is_recorded_under_it`, `test_mismatched_bytes_then_the_right_bytes_under_the_same_sha256_load_the_right_bytes`, `test_an_expected_value_that_is_not_a_sha256_never_loads_and_never_hits_a_row`, `test_is_sha256_hex_refuses_every_near_miss`, `test_is_sha256_hex_accepts_every_digest_inventory_records`); `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_records_a_download_that_does_not_hash_to_the_devices_sha256`, `test_run_driver_action_for_a_device_record_without_a_sha256_never_loads`); `services/execution/tests/test_wiring_driver_load_classification.py` (`test_a_digest_failure_is_transient_with_one_attempt_and_its_own_class_name`, `test_a_digest_mismatch_that_persists_ends_at_the_retry_attempts_cap`, `test_a_vrf_gate_digest_mismatch_counts_an_attempt_per_tick_and_stops_at_the_cap`, `test_the_reconcile_records_a_vrf_gate_refusal_over_the_sha256_with_no_attempt`); `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_recipe_digest_mismatch_naks_and_dead_letters_only_at_the_last_delivery`, `test_teardown_recipe_digest_mismatch_is_transient_and_leaves_the_row`); `services/execution/tests/test_config_schema_endpoint.py` (`test_config_schema_fails_open_and_never_answers_another_versions_schema`)
+- **CFG-LOAD-8.** Entries cached before CFG-LOAD-7 load once more: execution migration
+  0026 sets every existing row's `sha256` to `unchecked`, which no load can ask for
+  (CFG-LOAD-7), so each driver's next load is a miss that downloads, checks, and
+  replaces the row in place and removes the old directory (CFG-LOAD-5); until then the
+  row and its directory stay as they are. The cost is one extra download per cached
+  driver, and one consequence an operator sees: before the upgrade a cached driver kept
+  running through an inventory or package storage outage, while a marked row is never
+  served, so during such an outage, until one download of a driver has succeeded
+  since the upgrade, each load of it fails as a failed download does (CFG-LOAD-2). With `DB_MIGRATE_ON_START=false` the entries are
+  checked only once the migration has been run: until then every row keeps the SHA256
+  it was recorded under and is a hit for it. While replicas on the previous version and
+  this one overlap during a rolling upgrade, a previous-version replica reads a marked
+  row as an entry for another SHA256, deletes the row and its directory, and records
+  its fresh download under its caller's SHA256 without the check, which this version
+  then serves as a hit; the guarantee holds once the rollout is finished. The
+  downgrade is a no-op: the original values are not kept, and the previous loader
+  reads a marked row the same way and downloads once more. \
+  Enforced in: `services/execution/migrations/versions/0026_driver_cache_entries_load_once_more.py` (`upgrade`, `downgrade`, `UNCHECKED_MARKER`) \
+  Pinned by: `services/execution/tests/test_driver_loader_load.py` (`test_an_entry_recorded_before_the_check_loads_once_more_and_is_replaced`); `services/execution/tests/test_driver_cache_unchecked_entries_live_pg.py` (`test_migration_0026_makes_every_entry_load_once_more_and_downgrade_keeps_the_rows`, `test_the_execution_schema_records_only_the_marker_or_a_sha256`)
 
 **Out of scope.** Driver upload, replacement, and storage (`inventory.md`, INV-DRV-1 to
 INV-DRV-18); the method contract of each connection type ([DRIVERS.md](../DRIVERS.md)).
@@ -1766,12 +1976,17 @@ the child entry point `services/execution/app/services/_runner.py`;
   `sys.exit(0)` or `os._exit(0)` before the runner answered) fails with
   `driver process exited 0 without an answer`, and one whose stdout is not one JSON
   document (something other than the runner wrote to the answer channel, or a failure
-  answer with other text around it; JSON whitespace after the document is allowed) fails with
+  answer with other text around it; JSON whitespace after the document is allowed), or is
+  one the service cannot read (an integer past Python's 4,300-digit limit, which a driver
+  can lift for itself, or nesting past the recursion limit), fails with
   `driver process exited 0 with an answer that is not JSON`; neither stores an output,
   the first 1,000 characters of an unparsable answer go to one log line's message only,
   and the child's stderr rides on the `stderr` key (issue #1701; before it, such an exit
-  succeeded with `{"raw_output": <stdout>}`, and a driver that printed lost its answer).
-  One whole JSON document is the answer whoever wrote it: a driver that writes one to the
+  succeeded with `{"raw_output": <stdout>}`, and a driver that printed lost its answer;
+  before the review of issue #1836 an answer the service could not read raised out of
+  the sandbox: a run stored `execution failed: ValueError`, and the validation route
+  answered 500). A failure answer whose object the service cannot read is no failure
+  answer, and the exit status decides. One whole JSON document is the answer whoever wrote it: a driver that writes one to the
   answer channel itself has stated its own answer. A negative exit fails with
   `driver killed by signal <N> (likely a resource limit)`, whatever its stdout holds; any other exit fails with
   `driver process exited with status <N>`, the raw output
@@ -1779,8 +1994,8 @@ the child entry point `services/execution/app/services/_runner.py`;
   stderr when a failure carries stderr and no exception class; the package validator's
   report is the one reader that shows it, after the error, by the same decision as
   CFG-VAL-8). \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `is_recordable_class_name`, `FAILURE_ANSWER_MARKER`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`, `UNRECORDED_CLASS_NAME_ERROR`, `RECORDED_CLASS_NAME_MAX_CHARS`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `_parse_failure_answer`, `is_recordable_class_name`, `FAILURE_ANSWER_MARKER`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`, `UNRECORDED_CLASS_NAME_ERROR`, `RECORDED_CLASS_NAME_MAX_CHARS`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`, `test_an_answer_this_process_cannot_read_is_the_fixed_not_json_failure`, `test_a_failure_answer_this_process_cannot_read_is_no_failure_answer`, `test_a_run_whose_answer_cannot_be_read_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
 - **CFG-SBX-8.** A package's `requirements.txt` is installed into `_deps` (60 seconds,
   no resource limits, errors only logged) only when `ALLOW_DRIVER_PIP_INSTALL` is true
   and `_deps` does not exist yet, by `python -I -B -m pip install -r <requirements.txt>
@@ -1972,7 +2187,8 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
 - **CFG-VAL-7.** The package is `valid` exactly when every lifecycle step passed; the
   instance steps and the session steps are judged by the consumer's own rules
   (`dynamic-resources.md`, DYN-RESULT-3), and `status` passes when the call completed
-  and did not return `success` false. \
+  and did not return `success` false. Any step also fails when what it returned or
+  wrote does not have the report's shape (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_step_verdict`, `_run_dry_run_lifecycle`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_method_exception_fails_dry_run`, `test_driver_level_failure_verdict_fails_dry_run`, `test_recipe_that_cannot_destroy_without_instance_ref_fails_validation`)
 - **CFG-VAL-8.** A step that raised reports `<ClassName>: <message>`, unlike a driver
@@ -1988,9 +2204,34 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   (a byte that is not UTF-8 is read as one, CFG-EXEC-12) as its six-character JSON
   escape, as a run stores it (CFG-EXEC-15), in every string and key at any depth, never
   cut, so the report can always be sent; before issue #1804 a surrogate answered 500
-  and a NUL in an output went out raw. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`)
+  and a NUL in an output went out raw. So does the text of the structural and policy
+  errors, which can quote a package file's name or a parser message: a tar member name
+  holding a byte that is not UTF-8 is read with a surrogate in it, and before issue
+  #1836 such a report answered 500. The report carries a step's output as an object or
+  null and each transcript row as an object, each nested at most `REPORT_MAX_DEPTH`
+  (64) levels deep, the object itself being level 1 (the report's model serializes its
+  objects with pydantic-core, which refuses past 255 levels; an empty object or array
+  is a level too). A method that returns an array, a string, a number, or a boolean
+  fails its step with `<method> returned <type>; a driver method must return an object`
+  and no output; one that returns an object nested deeper fails it with
+  `<method> returned a value nested deeper than 64 levels; a driver method must return
+  an object nested at most 64 levels deep` and no output. A transcript row that is not
+  an object, or is nested deeper, is left out and fails its step with
+  `transcript row <n> of <method> is <type>, not an object` or
+  `transcript row <n> of <method> is an object nested deeper than 64 levels`, naming
+  the first such row (`, and <k> more rows cannot be reported`, or `1 more row`, when
+  there are others), followed by `; a transcript row must be an object nested at most 64
+  levels deep, and rows that are not are left out of this report`, each joined after the
+  step's own error with `; `, the value named by its JSON type only
+  (`recipe_result.output_shape_problem`, `recipe_result.transcript_object_rows`). A
+  published schema nested deeper than 64 levels is left out (`present` false) with the
+  error `config_schema() returned a value nested deeper than 64 levels`, and still does
+  not gate validity. Before issue #1836 each of them answered 500, and so, until its
+  review, did any of these values nested deeper than 255 levels. A method that returns nothing (null) keeps
+  the step's own verdict. An answer the service cannot read (CFG-SBX-7) is the step's
+  failure with `driver process exited 0 with an answer that is not JSON`. \
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`, `_sendable_errors`, `validate_package`); `services/execution/app/services/recipe_result.py` (`output_shape_problem`, `transcript_object_rows`, `json_type_name`, `REPORT_MAX_DEPTH`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`, `execute_driver_method`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`, `test_an_output_that_is_not_an_object_is_named_by_its_json_type`, `test_a_transcript_row_that_is_not_an_object_is_left_out_and_named`, `test_every_row_that_is_not_an_object_is_counted`, `test_any_value_a_method_returns_answers_a_report`, `test_a_create_that_is_not_an_object_reports_both_rules`, `test_any_transcript_row_a_driver_writes_answers_a_report`, `test_a_raise_and_a_row_that_is_not_an_object_report_both`, `test_a_package_file_name_that_is_not_utf8_answers_a_report`, `test_an_output_is_reported_up_to_the_depth_bound`, `test_a_transcript_row_is_reported_up_to_the_depth_bound`, `test_an_output_of_any_depth_answers_a_report`, `test_a_transcript_row_of_any_depth_answers_a_report`, `test_a_config_schema_of_any_depth_answers_a_report`, `test_an_integer_the_parent_cannot_read_answers_a_report`); `services/execution/tests/test_recipe_field_data.py` (`test_the_depth_bound_is_under_what_a_dict_field_can_serialize`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`, `test_wrong_shaped_answers_return_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.
@@ -2013,10 +2254,10 @@ status.
 | 403 | `Reservation not owned by caller` | a run list or transcript for a reservation the caller does not own | CFG-RUN-1, CFG-TX-5 |
 | 403 | `Admin or superadmin role required` | a non-admin run detail or retry | CFG-RUN-4, CFG-RUN-5 |
 | 403 | `Invalid internal token` | an internal route with a wrong token | CFG-VER-14, CFG-EXEC-6, CFG-VAL-1 |
-| 404 | `Device not found` | an unknown device, or a hidden one for a non-admin read | CFG-AUTH-5, CFG-AUTH-8, CFG-VER-14, CFG-JOB-8 |
+| 404 | `Device not found` | an unknown device, or a hidden one for a non-admin read; a version create or restore, or a schedule, whose device another request deleted before its commit or before its read-back | CFG-AUTH-5, CFG-AUTH-8, CFG-VER-5, CFG-VER-14, CFG-JOB-7, CFG-JOB-8 |
 | 404 | `Config version not found` | an unknown version, or one of another device | CFG-AUTH-8, CFG-VER-7, CFG-VER-8 |
 | 404 | `No config versions for device` | the internal latest read of a device with no versions | CFG-VER-14 |
-| 404 | `Apply job not found` | an unknown job, or a job of a hidden device on the read | CFG-AUTH-5, CFG-JOB-9, CFG-JOB-10, CFG-JOB-11 |
+| 404 | `Apply job not found` | an unknown job, or a job of a hidden device on the read; a confirm whose device (and so its source job) another request deleted before its commit or before its read-back | CFG-AUTH-5, CFG-JOB-9, CFG-JOB-10, CFG-JOB-11, CFG-JOB-12 |
 | 404 | `Driver package not found` | the schema proxy for an unknown driver | CFG-SCHEMA-9 |
 | 404 | `Device <id> not found`, `Template <id> not found` | execution cannot find the device or its template | CFG-EXEC-4 |
 | 404 | `Execution run not found` | an unknown run, or, on a non-admin transcript read, a run on a device the caller may not see | CFG-RUN-4, CFG-RUN-5, CFG-TX-5 |
@@ -2024,12 +2265,14 @@ status.
 | 409 | `{"error": "driver_cannot_configure", "connection_type", "driver", "message"}` | a push to a device whose driver cannot configure | CFG-GATE-2, CFG-GATE-4 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | any execution action on a device with no driver | CFG-GATE-4 |
 | 409 | `{"message": "Device has active reservations; restore blocked", "reservations": [...]}` | a restore while another user's reservation holds the device | CFG-VER-12 |
+| 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
+| 409 | `{"error": "device_field_data_withheld", "message"}` | any execution action on a device inventory answered with `field_data_withheld` true, and the device check | CFG-EXEC-17 |
 | 409 | `Job is '<status>', not cancellable` | a cancel of a job that is not `pending`, or one the scheduler claimed first | CFG-JOB-10, CFG-STATE-4 |
 | 409 | `Could not allocate a config version number under concurrent writes; retry the request` | a create or restore that collided five times | CFG-VER-5 |
 | 409 | `Source job is not a dry-run; nothing to promote`, `Source dry-run is '<status>'; only successful dry-runs can be promoted` | a confirm of the wrong kind of job | CFG-JOB-11 |
 | 409 | `This run does not record whether it was a dry run, so it cannot be retried; start a new run instead` | a retry of a run written before runs recorded `dry_run` | CFG-RUN-6 |
 | 409 | `This run stores its configuration masked and names no config version to read it back from, so it cannot be retried; start a new run instead` | a retry of a masked run with no `config_version_id` | CFG-RUN-7 |
-| 409 | `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead` | a retry whose config version is unknown or no longer matches | CFG-RUN-7 |
+| 409 | `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead` | a retry whose config version is unknown, refused by inventory (CFG-VER-3), or no longer matches | CFG-RUN-7 |
 | 422 | `Device has no driver-defined connection_type; cannot validate config` | a version for a device without a driver connection type | CFG-VER-2 |
 | 422 | `device '<name>': config failed schema validation at <path>: <rule>` and the other validator messages | a config the schema refuses | CFG-VER-3, CFG-SCHEMA-3, CFG-SCHEMA-4, CFG-SCHEMA-13, CFG-EXEC-10 |
 | 422 | `scheduled_for must be in the future`, `scheduled_for must be within <N> days from now` | a bad schedule time | CFG-JOB-1, CFG-JOB-2 |

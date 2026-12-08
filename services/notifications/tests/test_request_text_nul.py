@@ -45,9 +45,8 @@ COLUMN_EXEMPTIONS = {
     "notifications.dedupe_key": f"{_FROM_EVENT}: the event's dedupe key",
     "notifications.title": (
         f"{_FROM_EVENT}: a fixed text, or `Device <name> unhealthy` (and `recovered`) "
-        "with inventory's device name, which inventory holds to 255 characters, so a "
-        "long name can pass this varchar(256): a value derived from another service's "
-        "request string, which the walk cannot see"
+        "with inventory's device name cut to fit this varchar(256) "
+        "(`event_router._health_title`, issue #1822)"
     ),
     "notifications.body": (
         f"{_FROM_EVENT}: a fixed text with the device name (at most 255 characters), a "
