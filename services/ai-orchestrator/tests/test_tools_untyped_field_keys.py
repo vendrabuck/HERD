@@ -22,8 +22,10 @@ from app.services.tools import ToolDispatcher
 
 TOKEN = "user-jwt"
 RESERVATION_ID = uuid.uuid4()
-DEVICE = uuid.uuid4()
-TEMPLATE = str(uuid.uuid4())
+# Fixed ids no sentinel below can spell: a random id's hex digits can (#1921).
+DEVICE = uuid.UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+TEMPLATE = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+ROW_ID = "00000000-0000-4000-8000-000000000000"
 
 SECTIONS = [
     {
@@ -70,7 +72,7 @@ def _dispatcher(
     if template_type is not None:
         template["template_type"] = template_type
     row = {
-        "id": str(uuid.uuid4()),
+        "id": ROW_ID,
         "name": "r",
         "template_id": template_id,
         "field_data": STORED if stored is None else stored,
@@ -99,8 +101,9 @@ async def _tool_field_data(template_type: str | None, tool: str, **row) -> tuple
         result = await d.dispatch(tool, {"device_id": str(DEVICE)})
     assert result.get("is_error") is not True, result
     body = json.loads(result["content"])
-    row = body[0] if tool == "get_device_ports" else body
-    return row["field_data"], result["content"]
+    rows = body if tool == "get_device_ports" else [body]
+    assert len(rows) == 1, rows
+    return rows[0]["field_data"], result["content"]
 
 
 @pytest.mark.asyncio
