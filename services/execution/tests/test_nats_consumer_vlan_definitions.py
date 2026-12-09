@@ -38,10 +38,12 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    FirstAttemptFails,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
     assert_text_stored_nowhere,
+    failed_attempt_lines,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -2088,3 +2090,119 @@ async def test_a_define_that_lost_to_a_release_leaves_a_vlan_it_did_not_create(a
         [SW_L2],
         [SW_L2],
     )
+
+
+def _create_retried_after(first: str):
+    """(execute_fn, calls): every call succeeds, except SW_L2's first create_vlan, which
+    answers `first`: a sandbox timeout, a driver result reporting failure, or (`none`)
+    a direct `created: false`. SW_L2's next create_vlan answers `created: false`, the
+    answer a retry gets once the first attempt's VLAN is on the switch (issue #1791)."""
+    calls = []
+    failures = {
+        "timeout": {
+            "success": False,
+            "output": None,
+            "error": "Execution timed out after 30s",
+            "duration_ms": 1,
+        },
+        "reported": {
+            "success": True,
+            "output": {"success": False, "error": "commit refused"},
+            "error": None,
+            "duration_ms": 1,
+        },
+    }
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        mk = kwargs.get("method_kwargs") or {}
+        device_id = context.get("HERD_device_id")
+        calls.append((action, device_id, mk.get("port"), mk.get("vlan_id")))
+        if action != "create_vlan":
+            return SUCCESS_RESULT
+        creates = [c for c in calls if c[0] == "create_vlan" and c[1] == device_id]
+        if device_id == SW_L2 and len(creates) == 1 and first in failures:
+            return failures[first]
+        return _create_result(False)
+
+    return execute_fn, calls
+
+
+@pytest.mark.parametrize(
+    ("first", "failed_lines"),
+    [("timeout", [1]), ("reported", [1]), ("none", [])],
+    ids=["first_attempt_timed_out", "first_attempt_reported_failure", "first_answer"],
+)
+async def test_a_create_vlan_answered_on_a_retry_is_told_apart_by_its_failed_attempt_line(
+    first, failed_lines, caplog
+):
+    """The reproduction (issue #1791): SW_L2's first create_vlan attempt returns failure
+    without raising (it may have created the VLAN), and the in-line retry answers
+    `created: false`. The run records only that last answer, and the switch is recorded
+    as defined and not created, exactly as for a VLAN that was already there; the
+    `wiring_driver_call_failed` WARNING for attempt 1 on SW_L2 is what tells the two
+    apart, logged inside that run's window, and a create_vlan answered on its first
+    attempt logs none."""
+    execute_fn, calls = _create_retried_after(first)
+    wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
+    with no_retry_backoff(), caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
+        await _reconcile(wires, fork_version=1, execute_fn=execute_fn, calls=calls)
+
+    creates = [c for c in calls if c[0] == "create_vlan"]
+    assert len(creates) == 1 + len(failed_lines)
+    (row,) = await _allocation("ACTIVE")
+    assert (row.defined_switch_ids, row.created_switch_ids) == ([SW_L2], [])
+    (run,) = [r for r in await read_runs(TestSessionLocal) if r.action == "create_vlan"]
+    assert (run.status, json.loads(run.output)) == ("SUCCESS", {"result": True, "created": False})
+
+    failed = [
+        r
+        for r in caplog.records
+        if r.name == "app.services.nats_consumer"
+        and getattr(r, "action", None) == "wiring_driver_call_failed"
+    ]
+    assert [(r.levelno, r.driver_action, r.device_id, r.attempt) for r in failed] == [
+        (logging.WARNING, "create_vlan", SW_L2, n) for n in failed_lines
+    ]
+    assert [r.getMessage() for r in failed] == [
+        f"Wiring driver call create_vlan on device {SW_L2} returned failure on attempt {n} of 3"
+        for n in failed_lines
+    ]
+    # The line falls inside the run's window, which is how an operator ties it to the
+    # run (docs/TROUBLESHOOTING.md, `vlan_delete_skipped_not_created`).
+    window = (utc(run.started_at).timestamp(), utc(run.completed_at).timestamp())
+    assert all(window[0] <= r.created <= window[1] for r in failed)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
+        released = await _reconcile([], fork_version=2)
+    assert [c for c in released if c[0] == "delete_vlan"] == []
+    (skipped,) = [
+        r for r in caplog.records if getattr(r, "action", None) == "vlan_delete_skipped_not_created"
+    ]
+    assert skipped.switch_ids == [SW_L2]
+
+
+async def test_each_failed_definition_attempt_line_names_the_switch_the_call_ran_on(caplog):
+    """WIRE-DRIVER-10 through the VLAN definition path: the chain defines the VLAN on
+    both member switches and the transit-only SW_MID, and the release deletes it from
+    all three, every driver call failing once and succeeding on its retry. Each failed
+    attempt, the definition session's login, create_vlan or delete_vlan, and logout
+    included, logs one `wiring_driver_call_failed` line whose device id is the id of
+    the switch the call ran on."""
+    inner, _calls = _recorder()
+    sandbox = FirstAttemptFails(inner)
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        await _reconcile(CHAIN_WIRES, fork_version=1, execute_fn=sandbox, calls=[])
+        await _reconcile([], fork_version=2, execute_fn=sandbox, calls=[])
+
+    switches = (SW_L2, SW_MID, SW_L2_B)
+    for op in ("create_vlan", "delete_vlan"):
+        assert sorted(s for action, s in sandbox.failed if action == op) == sorted(switches)
+    assert {s for action, s in sandbox.failed if action in ("login", "logout")} == set(switches)
+    assert failed_attempt_lines(caplog.records) == [
+        (action, switch, 1) for action, switch in sandbox.failed
+    ]
+    assert len(await _allocation("RELEASED")) == 1
