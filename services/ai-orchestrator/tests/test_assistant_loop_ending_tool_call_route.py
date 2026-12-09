@@ -49,7 +49,7 @@ from app.models.conversation import AssistantConversation, AssistantMessage, Mes
 from app.routes.reservation_assistant import get_reservation_seed_dep
 from app.services.ai_client import (
     CLOSING_CALL_NUDGE,
-    CLOSING_CALL_REFUSED_ERRORS,
+    PROVIDER_REFUSED_ERRORS,
     AIClient,
     get_ai_client,
 )
@@ -695,7 +695,7 @@ async def test_each_sdk_raises_the_class_the_stand_in_raises(wire_name, status):
     if status in STATUS_ERRORS:
         assert type(error).__name__ == STATUS_ERRORS[status]
         assert type(error) is type(sdk_status_error(WIRES[wire_name].sdk, status))
-    assert isinstance(error, CLOSING_CALL_REFUSED_ERRORS) is (status in (400, 422))
+    assert isinstance(error, PROVIDER_REFUSED_ERRORS) is (status in (400, 422))
 
 
 CAPPED = (None, [GET], "tool_use")
