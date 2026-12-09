@@ -16,6 +16,7 @@ import { exportTemplates, importTemplates } from "@/api/bulk";
 import type { DeviceTemplate } from "@/types/template.types";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function fieldCount(template: DeviceTemplate): number {
@@ -277,7 +278,13 @@ export function TemplatesPage() {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete Template"
-        description={`Delete "${deleteTarget?.name}"? This cannot be undone. Templates with existing devices cannot be deleted.`}
+        description={
+          <>
+            Delete &quot;
+            {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.name)}</bdi>}
+            &quot;? This cannot be undone. Templates with existing devices cannot be deleted.
+          </>
+        }
         confirmLabel="Delete"
         destructive
         onConfirm={handleDelete}

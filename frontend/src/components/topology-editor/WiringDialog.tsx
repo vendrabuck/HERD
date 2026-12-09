@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
@@ -11,6 +11,7 @@ import { LayerBadge } from "./wiring/LayerBadge";
 import { LAYER_STYLES } from "./edges/layerStyles";
 import { resolveEdgeStroke } from "./edges/edgeStatus";
 import { genId } from "@/lib/id";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { EdgeLayerType } from "@/types/topology.types";
 import type { TopologyType } from "@/types/device.types";
 import type { Port } from "@/types/port.types";
@@ -165,7 +166,8 @@ export function WiringDialog({
   const [filter, setFilterState] = useState<Record<Side, string>>({ source: "", target: "" });
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // A message naming a port holds the name in its own <bdi> (issue #1854).
+  const [errorMessage, setErrorMessage] = useState<ReactNode>(null);
   const [lineGeoms, setLineGeoms] = useState<LineGeom[]>([]);
   // The wiring area's measured width (issue #517 review round 3 item 2): SVG
   // path data must be numeric pixel coordinates. Percentages ("50%", "100%")
@@ -296,11 +298,11 @@ export function WiringDialog({
       if (connectionsUnknown) return;
       const visual = visuals[side].get(port.id);
       if (visual?.status === "session-wired") {
-        setErrorMessage(`${port.name} already has a line in this session`);
+        setErrorMessage(<><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> already has a line in this session</>);
         return;
       }
       if (visual?.status === "canvas-wired") {
-        setErrorMessage(`${port.name} is already connected on the canvas`);
+        setErrorMessage(<><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> is already connected on the canvas</>);
         return;
       }
       if (!pendingSource) {
@@ -321,7 +323,11 @@ export function WiringDialog({
       const armedVisual = visuals[pendingSource.side].get(pendingSource.port.id);
       if (armedVisual?.status !== "free") {
         setPendingSource(null);
-        setErrorMessage(`${pendingSource.port.name} is no longer available; pick a source port again`);
+        setErrorMessage(
+          <>
+            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> is no longer available; pick a source port again
+          </>,
+        );
         return;
       }
       completeConnection(pendingSource, { side, port });
@@ -532,7 +538,7 @@ export function WiringDialog({
   const hint = dragFrom
     ? "Release on a highlighted port"
     : pendingSource
-      ? `${pendingSource.port.name} selected. Click a target port to connect`
+      ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> selected. Click a target port to connect</>
       : "Drag from a source port to a target port, or click one then the other";
 
   const confirmLabel = useMemo(() => {
@@ -591,7 +597,11 @@ export function WiringDialog({
     <Modal
       open={open}
       onClose={onCancel}
-      title={`Wire ${sourceDeviceName} to ${targetDeviceName}`}
+      title={
+        <>
+          Wire <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(sourceDeviceName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(targetDeviceName)}</bdi>
+        </>
+      }
       className="max-w-[824px]"
       bodyClassName="p-0"
     >

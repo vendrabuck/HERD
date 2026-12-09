@@ -50,6 +50,7 @@ x-extra-stack-built-service: &extra-stack-built-service
 services:
   config: *extra-stack-built-service
   restarter: *extra-stack-built-service
+  socket-proxy: *extra-stack-service
   traefik:
     <<: *extra-stack-service
     # docker-compose.yml's three entries less the plain-HTTP one (see the top of
@@ -79,6 +80,8 @@ networks:
   herd-net:
     labels: *extra-stack-label
   herd-ctl:
+    labels: *extra-stack-label
+  herd-sock:
     labels: *extra-stack-label
 
 volumes:

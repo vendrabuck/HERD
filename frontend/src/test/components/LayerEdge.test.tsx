@@ -33,6 +33,22 @@ function renderEdge(data: Record<string, unknown> | undefined) {
 }
 
 describe("LayerEdge", () => {
+  it("labels the cable with both port names, each contained in its <bdi>, even when one holds a stray U+2069, an open isolate, or a separator (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    renderEdge({ layer: "L2", source_port_name: "eth\u2069\u202E1", target_port_name: "0/0\u2029\u2067x" });
+    const label = Array.from(document.querySelectorAll("span")).find((span) => span.querySelector("bdi")) as HTMLElement;
+    const bdis = label.querySelectorAll("bdi");
+    expect(Array.from(bdis, (b) => b.textContent)).toEqual(["eth\u202E1", "0/0 \u2067x\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    expect(label.textContent).toBe("eth\u202E1 - 0/0 \u2067x\u2069");
+  });
+
+  it("labels the cable with the one port name it has, as it is", () => {
+    renderEdge({ layer: "L2", source_port_name: "eth1" });
+    expect(screen.getByText("eth1")).toBeInTheDocument();
+    expect(document.querySelector("bdi")).toBeNull();
+  });
+
   it("uses a thicker stroke (3px) so cables read clearly on the canvas", () => {
     renderEdge({ layer: "L2" });
     expect(screen.getByTestId("edge").getAttribute("data-stroke-width")).toBe("3");

@@ -3,8 +3,9 @@
 Status: Accepted 2026-11-14 and built in the same pull request. The owner chose the
 restarter sidecar (option B below) with the non-root config user, an allowlist restart
 set, no token, the project name from compose, single flight, a documented one-time
-volume fix, and a nightly run of the real restart path. Traefik's own socket is out of
-scope and tracked as issue #1424. Context verified against the HERD-public tree at
+volume fix, and a nightly run of the real restart path. Traefik's own socket was out of
+scope and tracked as issue #1424, which put it behind a read-only socket proxy on
+2026-12-08 (see the addendum at the end). Context verified against the HERD-public tree at
 `86765c9e` on 2026-11-14.
 
 ## Context
@@ -54,7 +55,8 @@ config service yields beyond it.
 
 A new container, `restarter`, built from `infra/restarter/` (one standard-library
 Python file, no third-party package, no `herd_common`), is the only HERD container
-that holds the socket. It is infrastructure, not a thirteenth service: no database, no
+that holds the socket (as decided here; since issue #1424 the socket proxy of the
+addendum holds it too). It is infrastructure, not a thirteenth service: no database, no
 FastAPI app, no Alembic chain, no gateway route, so it lives under `infra/` and not
 under `services/`.
 
@@ -182,7 +184,7 @@ Let D(c) be the set of Docker API requests a process in container c can cause.
 | An unset or blank project makes no Docker request | `infra/restarter/tests/test_restarter_docker.py` (`test_unset_or_blank_project_refuses_with_no_docker_request`) |
 | A pass ends by one fixed deadline whatever the number of containers, under the config client's timeout | `infra/restarter/tests/test_restarter_docker.py` (`test_the_whole_pass_ends_at_the_pass_deadline_however_many_containers_match`); `tests/unit/test_restarter_compose_guard.py` (`test_config_client_outlasts_the_restarters_worst_case`) |
 | One restart pass at a time | `infra/restarter/tests/test_restarter_http.py` (`test_single_flight_under_twenty_concurrent_calls`) |
-| Socket holders in both compose files are exactly {restarter, traefik} | `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_traefik`) |
+| Socket holders in both compose files are exactly {restarter, socket-proxy} (since issue #1424; Traefik holds none) | `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_socket_proxy`) |
 | The restarter is on `herd-ctl` only, with no ports and no `traefik.*` label; only config and restarter join `herd-ctl`, which is internal | `tests/unit/test_restarter_compose_guard.py` (`test_restarter_is_on_herd_ctl_only_with_no_ports_or_gateway_route`, `test_only_config_and_restarter_join_the_internal_herd_ctl`) |
 | A equals the services that mount `herd-config:/etc/herd:ro` | `tests/unit/test_restarter_compose_guard.py` (`test_restart_allowlist_equals_the_services_that_read_config_json`) |
 | The restarter runs read-only with no capabilities and no-new-privileges | `tests/unit/test_restarter_compose_guard.py` (`test_restarter_runs_read_only_without_capabilities`) |
@@ -235,7 +237,7 @@ Let D(c) be the set of Docker API requests a process in container c can cause.
 - Residual risk: a flaw in the restarter itself is host root. Its input is one
   parameterless request from one peer on an internal network, parsed by the standard
   library, which is the smallest surface any socket holder in this design can have.
-  Traefik still holds the full socket (issue #1424).
+  Traefik held the full socket until issue #1424 (addendum below).
 
 ## Revisit when
 
@@ -248,4 +250,76 @@ Let D(c) be the set of Docker API requests a process in container c can cause.
   holds and the restart fails until it is revisited;
 - Docker raises its minimum API version above the pinned `v1.44`: every restart then
   fails with `Cannot list containers: DockerAPIError` until `DOCKER_API_VERSION` moves;
-- issue #1424 lands and Traefik's socket goes behind a read-only proxy.
+- the socket proxy's allowlist has to widen, or Traefik's discovery starts making a
+  request the proxy refuses (addendum below).
+
+## Addendum: Traefik behind a read-only socket proxy (issue #1424, 2026-12-08)
+
+Owner decision 2026-12-05: Traefik reads Docker through `wollomatic/socket-proxy` at a
+release outside GHSA-c7vj-4cqh-8cv9 (1.13.0 or later), pinned by tag and digest, with a
+GET-only regular expression allowlist for ping, version, container list, container
+inspect, and events, and no POST, on an `internal: true` network shared only with
+Traefik. Rejected: `tecnativa/docker-socket-proxy` with `CONTAINERS=1` and `EVENTS=1`,
+which allows by API section, so it would also open GET `/containers/{id}/export` and
+`/archive`.
+
+What was built:
+
+- A `socket-proxy` service (`wollomatic/socket-proxy:1.14.0` with its digest) holds the
+  socket, on `herd-sock` only (`internal: true`, joined by `traefik` and the proxy). It
+  forwards only GET, and only a path the proxy's expression
+  `(/_ping|/v1\.[0-9]+/(version|containers/json|containers/[0-9a-f]{64}/json|events))`
+  matches whole; any other method is 405 and any other path 403. That filtering is the
+  whole protection: the socket is bind-mounted read-only, but a read-only mount does
+  not stop a process from connecting to a socket, so the mount option by itself limits
+  nothing the proxy can ask the daemon. The proxy answers only requests from the address
+  `traefik` resolves to: it accepts a connection from any peer and answers another
+  peer's request 403 before it reads the method or the path. It runs as uid 0 with no
+  capabilities, a read-only root filesystem, and no-new-privileges, for D7's reason.
+- Traefik mounts no socket; its Docker provider's endpoint is
+  `tcp://socket-proxy:2375`, and it waits for the proxy's health check.
+- The request set is the one Traefik v3.8.0's Docker provider makes with its client
+  (moby client v0.6.0): HEAD `/_ping`, falling back to GET `/_ping` when the HEAD is
+  refused (so HEAD needs no allowlist), then `/v1.<n>/version`, the container list
+  (all containers), an inspect of each listed container by its 64-hex id, and
+  `/v1.<n>/events`. It was read from their source, not observed on a daemon; the
+  integration test proves discovery works through the proxy.
+
+Invariant, with D(c) as above: D(traefik) is a subset of {GET `/_ping`, GET the version,
+GET the container list, GET the inspect of a container by id, GET the event stream}. No
+create, exec, start, stop, restart, archive, or export. Pinned statically by
+`tests/unit/test_socket_proxy_guard.py` (the allowlist text exactly, the paths it
+admits out of the Engine API, the proxy's definition, Traefik's endpoint and network,
+and `herd-sock`'s members) and on a running stack by
+`tests/integration/test_socket_proxy.py`.
+
+Residual risk, recorded by decision: this is a reduction, not an elimination. A
+container inspect returns the container's configuration, its environment included,
+and Traefik's discovery lists and inspects every container on the host, other
+compose projects included, so a flaw in Traefik still lets it read the settings, and
+so the secrets, of any container on the host. It can no longer start, stop, change,
+or create one, read a container's files, or run a command in one. A flaw in the proxy
+itself is host root, as for the restarter; its input is HTTP from one peer on an
+internal network.
+
+The proxy judges a request by its method and path only, so within the five reads:
+
+- The query string is not checked. The container list and the inspect accept `size=1`,
+  which makes the daemon compute container sizes, reading the host's disk; the event
+  stream accepts `since=`, so a request can ask for past events the daemon still holds,
+  not only new ones.
+- The event stream covers every container on the host, other compose projects
+  included, and an exec event carries the command line the exec ran.
+
+None of these is narrowed: the proxy has no query or response filter, and Traefik's
+provider asks for the list and the event stream of the whole host.
+
+Revisit when:
+
+- a Traefik upgrade changes the Docker client so that a refused HEAD `/_ping` no longer
+  falls back to GET; the integration test then sees every route missing. (The
+  proxy's README asks Traefik users to allow HEAD `/_ping` because its example GET
+  expression does not admit the unversioned `/_ping`; this one does.)
+- Traefik needs another Docker request (a swarm provider, for example);
+- inspect output can be narrowed (an environment-free inspect, or labels from another
+  source), which would close the residual read.

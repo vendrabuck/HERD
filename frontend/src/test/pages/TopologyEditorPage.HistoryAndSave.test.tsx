@@ -257,7 +257,7 @@ describe("TopologyEditorPage save as template", () => {
 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
     // It carries a link, so it stays 6 s rather than the 2 s default.
-    expect(toastSuccess.mock.calls[0][1]).toEqual({ duration: 6000 });
+    expect(toastSuccess.mock.calls[0][1]).toEqual({ duration: 6000, className: "[overflow-wrap:anywhere]" });
     // The toast body is an element; render it where a router can resolve the
     // link and follow it, as a user would from the toast.
     const body = toastSuccess.mock.calls[0][0] as React.ReactElement;
@@ -272,12 +272,39 @@ describe("TopologyEditorPage save as template", () => {
     );
     const toastBody = within(toastView.getByTestId("toast-body"));
     expect(toastView.getByTestId("toast-body")).toHaveTextContent(
-      'Template "Spine pair" saved. View topology templates',
+      'Template "\u2068Spine pair\u2069" saved. View topology templates',
     );
     const link = toastBody.getByRole("link", { name: "View topology templates" });
     expect(link).toHaveAttribute("href", "/topology-templates");
     fireEvent.click(link);
     expect(await toastView.findByText("topology templates page")).toBeInTheDocument();
+  });
+
+  it("the saved toast holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    server.use(
+      ...baseHandlers(),
+      http.post(`/api/cabling/templates/from-topology/${TOPO_ID}`, () =>
+        HttpResponse.json({ id: "tpl-1", name: "x" }),
+      ),
+    );
+    await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save as Template" }));
+    fireEvent.change(await screen.findByLabelText("Template name"), {
+      target: { value: "spine\u2069\u202E-1\u2029\u2067x" },
+    });
+    fireEvent.click(within(templateForm()).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
+    const toastView = render(
+      <MemoryDataRouter initialEntries={["/topology/x"]}>
+        <div data-testid="toast-body">{toastSuccess.mock.calls[0][0] as React.ReactElement}</div>
+      </MemoryDataRouter>,
+    );
+    expect(toastView.getByTestId("toast-body").textContent).toBe(
+      'Template "\u2068spine\u202E-1 \u2067x\u2069\u2069" saved. View topology templates',
+    );
   });
 
   it("a failed submit shows the server's detail message and keeps the modal open", async () => {
