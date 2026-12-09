@@ -16,6 +16,28 @@ The rules are the script's module docstring. What is pinned here:
 - the errors (a read-only directory, a missing template, a directory in place of the
   file, a file that appears while the script runs, no arguments) name paths and
   reasons only, write nothing, and leave no temporary file;
+- a SIGINT, SIGTERM, SIGHUP, or SIGQUIT the moment the temporary file is created,
+  during its write, and as `_write_temp` returns it, and with no hard links the moment
+  the new `.env` is created and during its write: with the script started with the
+  signal at its default it stops the run with 128 plus the signal's number, writes
+  nothing, and leaves no temporary file and no empty or partial `.env`; as the
+  temporary file is removed once the new `.env` is whole, it leaves that `.env` and
+  nothing else; started with it ignored, the signal stays ignored and the run
+  completes; started with it blocked, it stays blocked, the run completes, and the
+  script ends with the mask it started with. Every pair of the four, and all four,
+  sent while the script holds them stop the run once, with the lowest-numbered
+  signal's status and no traceback. A second stop signal landing while `_stop`
+  switches the handlers ends the run with its own status; one after the run but before
+  `main`'s final switch ends it with its status and keeps the whole `.env`. A file the
+  system refuses to remove (the directory made read-only) on a signal, on the normal
+  path, and on an error is named on standard error, with no traceback and the status
+  the run would have had (128 plus the signal's number, 0, 1); a file another process
+  puts at the temporary name after the replace is left alone, and a SIGKILL once the
+  new `.env` is whole leaves only that `.env`. Each test sets the dispositions its
+  script starts with (`tests/unit/_signals.py`), so the result does not depend on
+  what the pytest process inherited, and asserts the markers its hook writes (above
+  the hooks), or an outcome only its hook can cause, so a hook never reached fails
+  and a signal held where it should act at once fails too;
 - output: each key it set is named, no generated value is printed but the superadmin
   password, printed once;
 - the generated values: drawn from the `secrets` module, in an alphabet that needs no
@@ -53,6 +75,7 @@ import ast
 import base64
 import importlib.util
 import io
+import itertools
 import json
 import logging
 import os
@@ -70,6 +93,8 @@ import pytest
 import yaml
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
+
+from tests.unit._signals import _default_signals
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "init_env.py"
@@ -866,35 +891,814 @@ def test_a_failed_write_leaves_no_temporary_file(tmp_path):
     assert list(created.iterdir()) == []
 
 
-# Signals the script's own process from inside the temporary file's fsync: the
-# signal lands while the new content is written and before it is in place.
-_SIGNAL_IN_FSYNC = """
-import os, signal
-_real = os.fsync
+# The signal tests send signals to the script's own process at a named point of a
+# write. `run_cli`'s prelude replaces one function the script calls at that point with
+# a wrapper that sends the signals and then, in a `finally`, writes the `sent` marker,
+# so the marker exists once the signals were sent, whether the script's handler raised
+# right there or they waited (held, blocked, or ignored). When the send returned
+# without raising, the wrapper also writes the `went-on` marker and goes on with the
+# call. Every signal test asserts `sent`, so a test whose hook was never reached fails,
+# and asserts `went-on` both ways: a signal at its default raises at the send at every
+# point but those where the script holds the four signals (`_HELD_POINTS`: while it
+# installs its handlers, and the moment each file is created) or has finished
+# (`_SETTLED_POINTS`), which shows that the script never writes, sets a mode, or syncs
+# with them held. An atexit hook writes the signal mask the script ends with to
+# `mask`, and the handlers of the four to `handlers`, which every test compares with
+# the ones the script started with. The hook points are implementation details of
+# scripts/init_env.py: when the script stops calling the hooked function at a point
+# (`os.fsync` replaced by `os.fdatasync`, say, or the files created by another call
+# than `os.open`), point the hook in `_HOOKS` at what it calls there now.
+_SEND = """
+import atexit, os, signal
+def _send():
+    try:
+        for name in {names!r}:
+            os.kill(os.getpid(), getattr(signal, name))
+    finally:
+        open({sent!r}, "w").close()
+    open({went_on!r}, "w").close()
+def _named(handler):
+    return handler.name if isinstance(handler, signal.Handlers) else handler.__name__
+def _end_mask():
+    with open({mask!r}, "w") as f:
+        f.write(repr(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))))
+    names = ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT")
+    with open({handlers!r}, "w") as f:
+        f.write(repr({{n: _named(signal.getsignal(getattr(signal, n))) for n in names}}))
+atexit.register(_end_mask)
+"""
+
+# Right after os.open has created the named file (the temporary file inside
+# tempfile.mkstemp, or the exclusively created `.env`), before the script has the
+# descriptor: the gap between a file's creation and the script's record of it.
+_AFTER_OPEN = """
+_real_open = os.open
+def _open(path, flags, mode=0o777, *, dir_fd=None):
+    fd = _real_open(path, flags, mode, dir_fd=dir_fd)
+    if os.path.basename(os.fspath(path)).{test}:
+        os.open = _real_open
+        _send()
+    return fd
+os.open = _open
+"""
+
+# The first write to the first file the script opens with os.fdopen: the temporary
+# file's content, the first thing done to it once the hold ends.
+_IN_WRITE = """
+_real_fdopen = os.fdopen
+class _Handle:
+    def __init__(self, handle):
+        self._handle = handle
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self._handle.close()
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+    def write(self, data):
+        _send()
+        return self._handle.write(data)
+def _fdopen(fd, *args, **kwargs):
+    os.fdopen = _real_fdopen
+    return _Handle(_real_fdopen(fd, *args, **kwargs))
+os.fdopen = _fdopen
+"""
+
+# The nth call of os.fchmod: the second (with no hard links) is the exclusively
+# created `.env`'s, the first thing done to it once the hold ends.
+_IN_FCHMOD = """
+_real_fchmod = os.fchmod
+_fchmods = []
+def _fchmod(fd, mode):
+    _fchmods.append(fd)
+    if len(_fchmods) == {nth}:
+        os.fchmod = _real_fchmod
+        _send()
+    return _real_fchmod(fd, mode)
+os.fchmod = _fchmod
+"""
+
+# The nth call of os.fsync: the first is the temporary file's, the second (with no
+# hard links) the exclusively created `.env`'s; the signal lands while that file's
+# content is written.
+_IN_FSYNC = """
+_real_fsync = os.fsync
+_fsyncs = []
 def _fsync(fd):
-    os.fsync = _real
-    os.kill(os.getpid(), signal.{name})
-    return _real(fd)
+    _fsyncs.append(fd)
+    if len(_fsyncs) == {nth}:
+        os.fsync = _real_fsync
+        _send()
+    return _real_fsync(fd)
 os.fsync = _fsync
 """
 
+# The moment `_write_temp` returns the finished temporary file to its caller (a
+# profile hook on its return), before the caller does anything with it.
+_AT_RETURN = """
+import sys
+def _profile(frame, event, arg):
+    if event == "return" and frame.f_code.co_name == "_write_temp":
+        sys.setprofile(None)
+        _send()
+sys.setprofile(_profile)
+"""
 
-@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
-def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name):
+# The script's own removal of the temporary file once the new `.env` is in place
+# (os.unlink of a `.env.init-` name on the normal path): the `.env` is whole by then.
+_AT_UNLINK = """
+_real_unlink = os.unlink
+def _unlink(path, *args, **kwargs):
+    if os.path.basename(os.fspath(path)).startswith(".env.init-"):
+        os.unlink = _real_unlink
+        _send()
+    return _real_unlink(path, *args, **kwargs)
+os.unlink = _unlink
+"""
+
+# Right after `main` has installed `_stop` for the first stop signal, while it installs
+# the rest (it holds the four meanwhile).
+_INSTALLING = """
+_real_signal = signal.signal
+def _signal(signum, handler):
+    old = _real_signal(signum, handler)
+    if getattr(handler, "__name__", "") == "_stop":
+        signal.signal = _real_signal
+        _send()
+    return old
+signal.signal = _signal
+"""
+
+# As `main` starts putting back the handlers it found, the run over and the file whole:
+# the first call of signal.signal with a handler that is not one of the script's own.
+_RESTORING = """
+_real_signal = signal.signal
+def _signal(signum, handler):
+    if getattr(handler, "__name__", "") not in ("_stop", "_nothing"):
+        signal.signal = _real_signal
+        _send()
+    return _real_signal(signum, handler)
+signal.signal = _signal
+"""
+
+# Another process creates the `.env` just before the script links its own into place,
+# so the run ends on an error with its temporary file to remove.
+_APPEARS = """
+def _appears(source, target):
+    with open(target, "w") as f:
+        f.write("THEIRS=1\\n")
+    raise FileExistsError(17, "File exists")
+os.link = _appears
+"""
+
+# The file system has no hard links: the script creates the new `.env` with O_EXCL.
+_NO_LINKS = """
+def _no_links(source, target):
+    raise PermissionError(1, "Operation not permitted")
+os.link = _no_links
+"""
+
+# The `.env`'s directory made read-only (0555) just before the signals are sent, so the
+# system refuses to remove a file in it. It redefines `_send`, which every hook above
+# looks up by name when it fires.
+_READ_ONLY_FIRST = """
+import sys
+_send_now = _send
+def _send():
+    env_file = sys.argv[sys.argv.index("--env-file") + 1]
+    os.chmod(os.path.dirname(os.path.abspath(env_file)), 0o555)
+    _send_now()
+"""
+
+# As `main` calls `_disarm` once the run is over (a profile hook on the call), before
+# it has switched any stop signal to `_nothing`.
+_AT_FINAL_SWITCH = """
+import sys
+def _profile(frame, event, arg):
+    if (
+        event == "call"
+        and frame.f_code.co_name == "_disarm"
+        and frame.f_back.f_code.co_name == "main"
+    ):
+        sys.setprofile(None)
+        _send()
+sys.setprofile(_profile)
+"""
+
+# As `_stop` switches the first stop signal to `_nothing`, another stop signal, whose
+# handler is still `_stop`, is sent.
+_WHILE_SWITCHING = """
+_real_signal = signal.signal
+def _switching(signum, handler):
+    old = _real_signal(signum, handler)
+    if getattr(handler, "__name__", "") == "_nothing":
+        signal.signal = _real_signal
+        os.kill(os.getpid(), signal.{name})
+    return old
+signal.signal = _switching
+"""
+
+# Another process puts a file at the temporary file's name right after `os.replace`
+# has made the temporary file the `.env`.
+_FOREIGN_AT_TEMPORARY_NAME = """
+_real_replace = os.replace
+def _replace_then_foreign(source, target):
+    _real_replace(source, target)
+    os.replace = _real_replace
+    with open(source, "w") as f:
+        f.write("SOMEONE ELSE\\n")
+os.replace = _replace_then_foreign
+"""
+
+# The script asks git whether it ignores the file it wrote: the run's files are
+# settled by then.
+_AT_GIT = """
+import subprocess
+_real_run = subprocess.run
+def _run(args, *more, **kwargs):
+    if args and args[0] == "git":
+        subprocess.run = _real_run
+        _send()
+    return _real_run(args, *more, **kwargs)
+subprocess.run = _run
+"""
+
+_HOOKS = {
+    "temporary-file-created": _AFTER_OPEN.format(test="startswith('.env.init-')"),
+    "temporary-file-write": _IN_WRITE,
+    "temporary-file-fsync": _IN_FSYNC.format(nth=1),
+    "temporary-file-returned": _AT_RETURN,
+    "exclusive-file-created": _NO_LINKS + _AFTER_OPEN.format(test="__eq__('.env')"),
+    "exclusive-file-fchmod": _NO_LINKS + _IN_FCHMOD.format(nth=2),
+    "exclusive-file-fsync": _NO_LINKS + _IN_FSYNC.format(nth=2),
+    "temporary-file-removed": _AT_UNLINK,
+    "temporary-file-removed-no-links": _NO_LINKS + _AT_UNLINK,
+    "handlers-installing": _INSTALLING,
+    "handlers-restoring": _RESTORING,
+    "error-removing-temporary-file": _APPEARS + _AT_UNLINK,
+    "read-only-temporary-file-returned": _AT_RETURN + _READ_ONLY_FIRST,
+    "run-over-final-switch": _AT_FINAL_SWITCH,
+    "foreign-file-then-git": _FOREIGN_AT_TEMPORARY_NAME + _AT_GIT,
+    **{
+        f"temporary-file-fsync-then-{name}-while-switching": (
+            _IN_FSYNC.format(nth=1) + _WHILE_SWITCHING.format(name=name)
+        )
+        for name in ("SIGTERM", "SIGHUP", "SIGQUIT")
+    },
+}
+_TEMPORARY_POINTS = [
+    "temporary-file-created",
+    "temporary-file-write",
+    "temporary-file-fsync",
+    "temporary-file-returned",
+]
+_EXCLUSIVE_POINTS = ["exclusive-file-created", "exclusive-file-fchmod", "exclusive-file-fsync"]
+# After the new `.env` is whole: only a run that creates the file reaches these.
+_REMOVAL_POINTS = ["temporary-file-removed", "temporary-file-removed-no-links"]
+# Where the script holds the four signals: one sent there waits for the release.
+_HELD_POINTS = ["handlers-installing", "temporary-file-created", "exclusive-file-created"]
+# Where the run is over and a stop signal does nothing.
+_SETTLED_POINTS = ["handlers-restoring"]
+
+_STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
+
+
+def _start(names, disposition, *, blocked: bool):
+    """A preexec_fn: the gate's four signals at their defaults and unblocked
+    (`_default_signals`), then each of `names` at `disposition`, and blocked when
+    `blocked`; and no core file, so a SIGQUIT the script failed to handle cannot dump
+    one in the test's working directory."""
+
+    def prepare() -> None:
+        _default_signals()
+        nums = [getattr(signal, name) for name in names]
+        for signum in nums:
+            signal.signal(signum, disposition)
+        if blocked:
+            signal.pthread_sigmask(signal.SIG_BLOCK, nums)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+    return prepare
+
+
+def _signalled(
+    tmp_path: Path, env_file: Path, names, point: str, disposition, tag: str, blocked=False
+):
+    """The script on `env_file`, sent the signals `names` at `point`, started with each
+    at `disposition` (and blocked when `blocked`). Asserts the signals were sent, and
+    that the send raised exactly when a handled signal reached the script at once (at
+    its default, not blocked, at a point where the script neither holds them nor has
+    finished), and that the script ended with the handlers it started with. Returns the
+    result and the signal mask the script ended with."""
+    kinds = ("sent", "went-on", "mask", "handlers")
+    marks = {kind: tmp_path / f"{kind}-{tag}" for kind in kinds}
+    prelude = _SEND.format(
+        names=list(names),
+        sent=str(marks["sent"]),
+        went_on=str(marks["went-on"]),
+        mask=str(marks["mask"]),
+        handlers=str(marks["handlers"]),
+    )
+    result = run_cli(
+        "--env-file",
+        str(env_file),
+        "--example",
+        str(EXAMPLE),
+        prelude=prelude + _HOOKS[point],
+        preexec_fn=_start(names, disposition, blocked=blocked),
+    )
+    assert marks["sent"].exists(), (
+        f"no marker from the hook at {point} (status {result.returncode}): the hook was "
+        "never reached, or the signal ended the script before any cleanup ran"
+    )
+    quiet = _HELD_POINTS + _SETTLED_POINTS
+    at_once = disposition == signal.SIG_DFL and not blocked and point not in quiet
+    assert marks["went-on"].exists() is not at_once, (
+        f"at {point}, the send {'returned' if at_once else 'raised'} where it should "
+        f"{'raise' if at_once else 'return'} (status {result.returncode}, {result.stderr!r})"
+    )
+    started = {
+        n: "SIG_IGN" if n in names and disposition == signal.SIG_IGN else "SIG_DFL"
+        for n in _STOP_SIGNALS
+    }
+    if started["SIGINT"] == "SIG_DFL":
+        started["SIGINT"] = "default_int_handler"
+    ended = marks["handlers"].read_text() if marks["handlers"].exists() else "none written"
+    assert ended == repr(started), (ended, result.stderr)
+    mask = marks["mask"].read_text() if marks["mask"].exists() else "no mask written"
+    return result, mask
+
+
+def _is_whole_new_file(env_file: Path) -> bool:
+    filled = values(env_file)
+    return mode(env_file) == 0o600 and all(filled.get(key) for key in ALWAYS | NEW_FILE | SEED)
+
+
+@pytest.mark.parametrize("point", _TEMPORARY_POINTS)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_during_the_write_leaves_no_temporary_file(tmp_path, name, point):
+    # From the moment the temporary file is created to the moment `_write_temp` hands
+    # it back: the run stops with the signal's status and leaves no file it made.
     env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
     os.chmod(env_file, 0o644)
-    prelude = _SIGNAL_IN_FSYNC.format(name=name)
-    args = ("--env-file", str(env_file), "--example", str(EXAMPLE))
-    result = run_cli(*args, prelude=prelude)
-    assert result.returncode == 128 + getattr(signal, name)
+    result, mask = _signalled(tmp_path, env_file, [name], point, signal.SIG_DFL, "existing")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
     assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
     assert env_file.read_text() == "POSTGRES_USER=herd\n"
     assert leftovers(tmp_path) == []
     created = tmp_path / "new"
     created.mkdir()
-    fresh = run_cli("--env-file", str(created / ".env"), "--example", str(EXAMPLE), prelude=prelude)
-    assert fresh.returncode == 128 + getattr(signal, name)
+    fresh, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert fresh.returncode == 128 + getattr(signal, name), fresh.stderr
+    assert fresh.stderr == "make init: interrupted\n"
+    assert mask == "[]"
     assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("point", _TEMPORARY_POINTS)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_ignored_when_it_starts_stays_ignored_and_the_run_completes(tmp_path, name, point):
+    # The same signal at the same point, to a script started with it ignored (the
+    # SIGINT and SIGQUIT of a command a shell without job control runs with `&`, a
+    # `nohup` SIGHUP): it stops nothing, and the run writes the file and ends as it
+    # would have without it.
+    env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    result, _ = _signalled(tmp_path, env_file, [name], point, signal.SIG_IGN, "existing")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    filled = values(env_file)
+    assert filled["POSTGRES_USER"] == "herd"
+    assert all(filled[key] for key in ALWAYS)
+    assert mode(env_file) == 0o644
+    assert leftovers(tmp_path) == []
+    created = tmp_path / "new"
+    created.mkdir()
+    fresh, _ = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_IGN, "new")
+    assert fresh.returncode == 0, fresh.stderr
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+@pytest.mark.parametrize("disposition", ["default", "ignored"])
+@pytest.mark.parametrize("point", _EXCLUSIVE_POINTS)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_without_hard_links_a_signal_leaves_no_empty_or_partial_file(
+    tmp_path, name, point, disposition
+):
+    # With no hard links the new `.env` itself is created first and then written. A
+    # signal at its default, from the moment the file exists to its last fsync, stops
+    # the run and leaves no `.env` and no temporary file; one the script started with
+    # ignored stops nothing, and the run writes the whole file.
+    created = tmp_path / "new"
+    created.mkdir()
+    ignored = disposition == "ignored"
+    how = signal.SIG_IGN if ignored else signal.SIG_DFL
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, how, "new")
+    assert mask == "[]"
+    if ignored:
+        assert result.returncode == 0, result.stderr
+        assert sorted(p.name for p in created.iterdir()) == [".env"]
+        assert _is_whole_new_file(created / ".env")
+    else:
+        assert result.returncode == 128 + getattr(signal, name), result.stderr
+        assert result.stderr == "make init: interrupted\n"
+        assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("point", _REMOVAL_POINTS)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_as_the_temporary_file_is_removed_leaves_the_whole_env_only(tmp_path, name, point):
+    # The new `.env` is whole (linked into place, or with no hard links written and
+    # synced) when the script starts removing its temporary file: the signal stops the
+    # run with its status, the temporary file goes, and the whole `.env` stays.
+    created = tmp_path / "new"
+    created.mkdir()
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+_EVERY_POINT = (
+    _HELD_POINTS[:1] + _TEMPORARY_POINTS + _EXCLUSIVE_POINTS + _REMOVAL_POINTS + _SETTLED_POINTS
+)
+
+
+@pytest.mark.parametrize("point", _EVERY_POINT)
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_blocked_when_it_starts_stays_blocked_and_the_run_completes(tmp_path, name, point):
+    # A signal the script was started with blocked stays blocked: the script's hold
+    # ends by putting back the mask it found, not by unblocking the four, so the signal
+    # sent at any point waits past the end of the run, which completes, and the script
+    # ends with the mask it started with.
+    signum = int(getattr(signal, name))
+    if point in _TEMPORARY_POINTS:
+        env_file = write(tmp_path / ".env", "POSTGRES_USER=herd\n")
+        os.chmod(env_file, 0o644)
+        result, mask = _signalled(
+            tmp_path, env_file, [name], point, signal.SIG_DFL, "existing", blocked=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+        assert mask == repr([signum])
+        assert values(env_file)["POSTGRES_USER"] == "herd"
+        assert all(values(env_file)[key] for key in ALWAYS)
+        assert mode(env_file) == 0o644
+        assert leftovers(tmp_path) == []
+    created = tmp_path / "new"
+    created.mkdir()
+    fresh, mask = _signalled(
+        tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new", blocked=True
+    )
+    assert fresh.returncode == 0, fresh.stderr
+    assert fresh.stderr == ""
+    assert mask == repr([signum])
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+_TOGETHER = [list(pair) for pair in itertools.combinations(_STOP_SIGNALS, 2)] + [_STOP_SIGNALS]
+
+
+@pytest.mark.parametrize("point", _HELD_POINTS)
+@pytest.mark.parametrize("names", _TOGETHER, ids="+".join)
+def test_signals_pending_together_are_acted_on_once_with_the_lowest_numbered_status(
+    tmp_path, names, point
+):
+    # Two or more of the four sent while the script holds them are all pending when
+    # the hold ends. CPython runs the handlers of pending signals in signal-number
+    # order, so the lowest-numbered is acted on first: it removes the files the run
+    # made and ends the run with its status, and the others wait in a handler that
+    # does nothing, so none interrupts the removal or the exit (no traceback, never
+    # status 1).
+    created = tmp_path / "new"
+    created.mkdir()
+    result, mask = _signalled(tmp_path, created / ".env", names, point, signal.SIG_DFL, "new")
+    first = min(getattr(signal, name) for name in names)
+    assert result.returncode == 128 + first, result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
+    assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_while_the_handlers_are_installed_stops_the_run_before_any_file(tmp_path, name):
+    # `main` holds the four while it installs its handler, so a signal sent then is
+    # acted on once every handler it replaced is known: the run stops with the
+    # signal's status, creates nothing, and the script ends with the handlers it found.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = "handlers-installing"
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
+    assert list(created.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_after_the_run_has_ended_does_nothing(tmp_path, name):
+    # Once the run is over and the file whole, as the script puts back the handlers it
+    # found, a stop signal does nothing: the status stays 0, with no traceback.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = "handlers-restoring"
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert mask == "[]"
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_during_the_removal_an_error_started_removes_every_file(tmp_path, name):
+    # The run ends on an error (another process created the `.env` first) and starts
+    # removing its temporary file; a signal that lands as that removal starts removes
+    # every file the run still has and ends it with the signal's status, after the
+    # error's message. The other process's `.env` is not touched.
+    created = tmp_path / "new"
+    created.mkdir()
+    env_file = created / ".env"
+    point = "error-removing-temporary-file"
+    result, mask = _signalled(tmp_path, env_file, [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
+    assert result.stderr == (
+        f"make init: {env_file} appeared while make init ran; nothing was written, run it "
+        "again\nmake init: interrupted\n"
+    )
+    assert mask == "[]"
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert env_file.read_text() == "THEIRS=1\n"
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_after_the_run_but_before_the_final_switch_ends_it_and_keeps_the_env(
+    tmp_path, name
+):
+    # The run is over and the `.env` whole, and `main` is about to switch the stop
+    # signals to `_nothing`: a signal there still runs `_stop`, which finds nothing to
+    # remove, so the run ends with the signal's status after its normal output, and the
+    # whole `.env` stays.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = "run-over-final-switch"
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert f"make init: created {created / '.env'} from {EXAMPLE}, mode 0600\n" in result.stdout
+    assert mask == "[]"
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+@pytest.mark.parametrize("second", ["SIGTERM", "SIGHUP", "SIGQUIT"])
+def test_a_second_signal_while_the_handlers_are_switched_ends_the_run_with_its_status(
+    tmp_path, second
+):
+    # SIGINT is acted on during the temporary file's write; as `_stop` switches SIGINT
+    # to `_nothing`, another stop signal arrives whose handler is still `_stop`. It runs
+    # `_stop` in the first one's place: the run ends with ITS status, removes every
+    # file, and prints one `interrupted` line.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = f"temporary-file-fsync-then-{second}-while-switching"
+    result, mask = _signalled(tmp_path, created / ".env", ["SIGINT"], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, second), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
+    assert list(created.iterdir()) == []
+
+
+def _cannot_remove(path: Path) -> str:
+    return f"make init: could not remove {path}: Permission denied; delete it, it holds credentials"
+
+
+def _new_content_of(path: Path) -> dict:
+    filled = values(path)
+    return {key: bool(filled.get(key)) for key in sorted(ALWAYS | NEW_FILE | SEED)}
+
+
+_ALL_FILLED = {key: True for key in sorted(ALWAYS | NEW_FILE | SEED)}
+
+
+@not_root
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_file_the_system_refuses_to_remove_on_a_signal_is_named_and_stays(tmp_path, name):
+    # The directory turns read-only just before a stop signal lands while the run owns
+    # its temporary file: the handler cannot remove it, the run still ends with the
+    # signal's status and no traceback, and the file is named on standard error.
+    for kind in ("existing", "new"):
+        directory = tmp_path / kind
+        directory.mkdir()
+        env_file = directory / ".env"
+        if kind == "existing":
+            write(env_file, "POSTGRES_USER=herd\n")
+            os.chmod(env_file, 0o644)
+        point = "read-only-temporary-file-returned"
+        try:
+            result, mask = _signalled(tmp_path, env_file, [name], point, signal.SIG_DFL, kind)
+        finally:
+            directory.chmod(0o700)
+        left = leftovers(directory)
+        assert len(left) == 1, (left, result.stderr)
+        temp = directory.resolve() / left[0]
+        assert result.returncode == 128 + getattr(signal, name), result.stderr
+        assert result.stderr == f"make init: interrupted\n{_cannot_remove(temp)}\n"
+        assert mask == "[]"
+        if kind == "existing":
+            assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+            assert env_file.read_text() == "POSTGRES_USER=herd\n"
+            assert values(temp)["POSTGRES_USER"] == "herd"
+            assert all(values(temp)[key] for key in ALWAYS)
+        else:
+            assert sorted(p.name for p in directory.iterdir()) == [left[0]]
+            assert _new_content_of(temp) == _ALL_FILLED
+            assert mode(temp) == 0o600
+
+
+# The directory turns read-only as the script removes its temporary file once the new
+# `.env` is whole (the os.unlink of a `.env.init-` name), so the removal is refused.
+_READ_ONLY_AT_UNLINK = """
+import os
+_real_unlink = os.unlink
+def _unlink(path, *args, **kwargs):
+    if os.path.basename(os.fspath(path)).startswith(".env.init-"):
+        os.unlink = _real_unlink
+        os.chmod(os.path.dirname(os.fspath(path)), 0o555)
+        open({mark!r}, "w").close()
+    return _real_unlink(path, *args, **kwargs)
+os.unlink = _unlink
+"""
+
+
+@not_root
+@pytest.mark.parametrize("links", ["links", "no-links"])
+def test_a_file_the_system_refuses_to_remove_on_the_normal_path_is_named_and_the_run_succeeds(
+    tmp_path, links
+):
+    # The new `.env` is whole when the directory turns read-only, so the run ends
+    # normally with status 0, and the one sign of the temporary file it could not
+    # remove is the line naming it.
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    mark = tmp_path / "read-only"
+    prelude = _READ_ONLY_AT_UNLINK.format(mark=str(mark))
+    if links == "no-links":
+        prelude = "import os\n" + _NO_LINKS + prelude
+    try:
+        result = init(env_file, prelude=prelude, preexec_fn=_default_signals)
+    finally:
+        directory.chmod(0o700)
+    assert mark.exists(), (result.returncode, result.stderr)
+    left = leftovers(directory)
+    assert len(left) == 1, (left, result.stderr)
+    temp = directory.resolve() / left[0]
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == f"{_cannot_remove(temp)}\n"
+    assert f"make init: created {env_file} from {EXAMPLE}, mode 0600\n" in result.stdout
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert _is_whole_new_file(env_file)
+    assert temp.read_bytes() == env_file.read_bytes()
+
+
+# Two errors whose files the run must remove, each after the directory has turned
+# read-only: another process creates the `.env` before the script links its own (the
+# temporary file is left), and, with no hard links, the exclusively created `.env`'s
+# sync fails (the temporary file and that `.env` are left).
+_READ_ONLY_ON_ERROR = {
+    "appeared": """
+import os
+def _appears(source, target):
+    with open(target, "w") as f:
+        f.write("THEIRS=1\\n")
+    os.chmod(os.path.dirname(target), 0o555)
+    raise FileExistsError(17, "File exists")
+os.link = _appears
+""",
+    "exclusive-sync-failed": "import os\n"
+    + _NO_LINKS
+    + """
+_real_fsync = os.fsync
+_fsyncs = []
+def _fsync(fd):
+    _fsyncs.append(fd)
+    if len(_fsyncs) == 2:
+        import sys
+        env_file = sys.argv[sys.argv.index("--env-file") + 1]
+        os.chmod(os.path.dirname(os.path.abspath(env_file)), 0o555)
+        raise OSError(28, "No space left on device")
+    return _real_fsync(fd)
+os.fsync = _fsync
+""",
+}
+
+
+@not_root
+@pytest.mark.parametrize("error", sorted(_READ_ONLY_ON_ERROR))
+def test_a_file_the_system_refuses_to_remove_on_an_error_is_named_and_the_status_is_1(
+    tmp_path, error
+):
+    # The run ends on an error and removes its files, but the directory has turned
+    # read-only: status 1 after the error's message, no traceback, and one line naming
+    # each file it could not remove (in no fixed order).
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    try:
+        result = init(env_file, prelude=_READ_ONLY_ON_ERROR[error], preexec_fn=_default_signals)
+    finally:
+        directory.chmod(0o700)
+    left = leftovers(directory)
+    assert len(left) == 1, (left, result.stderr)
+    temp = directory.resolve() / left[0]
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    lines = result.stderr.splitlines()
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert _new_content_of(temp) == _ALL_FILLED
+    if error == "appeared":
+        assert lines == [
+            f"make init: {env_file} appeared while make init ran; nothing was written, run "
+            "it again",
+            _cannot_remove(temp),
+        ]
+        assert env_file.read_text() == "THEIRS=1\n"
+    else:
+        assert lines[0] == f"make init: cannot write {env_file}: No space left on device"
+        assert sorted(lines[1:]) == sorted(
+            [_cannot_remove(temp), _cannot_remove(directory.resolve() / ".env")]
+        )
+        assert env_file.read_bytes() == temp.read_bytes()
+    assert result.stderr.endswith("\n")
+
+
+@pytest.mark.parametrize("kind", ["normal", "signal"])
+def test_a_file_at_the_temporary_name_after_the_replace_is_not_the_run_s_to_remove(tmp_path, kind):
+    # Once `os.replace` has made the temporary file the `.env`, a file another process
+    # puts at the temporary name is not the run's: a normal run, and a stop signal as
+    # the run asks git about the file it wrote, both leave it.
+    directory = tmp_path / kind
+    directory.mkdir()
+    env_file = write(directory / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    if kind == "normal":
+        result = init(
+            env_file,
+            prelude="import os\n" + _FOREIGN_AT_TEMPORARY_NAME,
+            preexec_fn=_default_signals,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+    else:
+        point = "foreign-file-then-git"
+        result, mask = _signalled(tmp_path, env_file, ["SIGTERM"], point, signal.SIG_DFL, kind)
+        assert result.returncode == 128 + signal.SIGTERM, result.stderr
+        assert result.stderr == "make init: interrupted\n"
+        assert mask == "[]"
+    left = leftovers(directory)
+    assert len(left) == 1, (kind, left, result.stderr)
+    assert (directory / left[0]).read_text() == "SOMEONE ELSE\n"
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert values(env_file)["POSTGRES_USER"] == "herd"
+    assert all(values(env_file)[key] for key in ALWAYS)
+    assert mode(env_file) == 0o644
+
+
+# SIGKILL as the script asks git about the file it wrote, the run's files settled.
+_KILLED_AT_GIT = """
+import os, signal, subprocess
+def _killed(args, *more, **kwargs):
+    if args and args[0] == "git":
+        open({mark!r}, "w").close()
+        os.kill(os.getpid(), signal.SIGKILL)
+    raise AssertionError("only git is run")
+subprocess.run = _killed
+"""
+
+
+@pytest.mark.parametrize("links", ["links", "no-links"])
+def test_a_sigkill_once_the_new_env_is_whole_leaves_only_the_env(tmp_path, links):
+    # The temporary file is removed as soon as the new `.env` is whole, not at the end
+    # of the run, so a SIGKILL (which no cleanup survives) after that point leaves the
+    # `.env` alone, with or without hard links.
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    mark = tmp_path / "git-called"
+    prelude = _KILLED_AT_GIT.format(mark=str(mark))
+    if links == "no-links":
+        prelude = "import os\n" + _NO_LINKS + prelude
+    result = init(env_file, prelude=prelude, preexec_fn=_default_signals)
+    assert mark.exists(), (result.returncode, result.stderr)
+    assert result.returncode == -signal.SIGKILL, result.stderr
+    assert sorted(p.name for p in directory.iterdir()) == [".env"]
+    assert _is_whole_new_file(env_file)
 
 
 @pytest.mark.parametrize("appears", ["file", "link"])

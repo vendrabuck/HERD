@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import log_cleanup_failure, pw_api, pw_login
+from .conftest import log_cleanup_failure, pw_api, pw_login, pw_refuse_preference_writes
 from .test_topologies_list_playwright import (
     WAIT_MS,
     _open_page,
@@ -116,6 +116,8 @@ def admin_prefs(pw_page, in_use_and_free):
     try:
         yield saved
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         saved.restore()
 
 

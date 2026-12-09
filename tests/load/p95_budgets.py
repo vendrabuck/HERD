@@ -1,39 +1,85 @@
-"""Per-endpoint p95 latency budgets for `make test-load` (issue #1305).
+"""Per-endpoint p95 latency budgets for `make test-load` (issues #1305 and #1739).
 
 The budget table is `p95_budgets.json`, next to this file. It is derived, never typed
-by hand: run this file with five green nightly run ids and it reads each run's locust
-stats, then writes the table with the run ids and the date.
+by hand, from the stats of every green nightly on main that carries the
+`nightly-load-stats` artifact. Those stats are kept in the store,
+`tests/unit/fixtures/load_p95/`: one `<run id>.csv` per run (the artifact's
+`load_stats.csv`, byte for byte as downloaded, CRLF line ends included) and
+`runs.json`, one record per run: what `gh run list` reported about the run (id,
+created and started times, commit, branch, workflow, conclusion, event, attempt),
+the repository, what the artifact listing reported about its artifact (id, digest,
+created time), and `csv_sha256`, the SHA-256 of the CSV computed when it was
+fetched. GitHub's artifact digest is of the zip it serves, not of the CSV in it, so
+it names which artifact was read; `csv_sha256` is what `read_store` checks, so a
+stored CSV edited after the fetch is refused. Neither proves the fetch itself read
+the right file. Refresh the store and the table with
 
-    uv run python tests/load/p95_budgets.py 47543791190 47494446751 ...
+    uv run python tests/load/p95_budgets.py
 
-For each run it reads, through the read-only `gh` CLI, the `load_stats.csv` of the
-run's `nightly-load-stats` artifact, or, for a run older than that artifact, the
-final `Response time percentiles (approximated)` table the run's log prints after the
-last `Shutting down (exit code 0)` line (the nightly's `make test-load` step is its
-last locust run). A run that is not a successful `Nightly` run is refused, and so is
-a log whose last locust run did not exit 0. `--source RUN_ID=PATH` reads a saved log
-or stats CSV instead of fetching that run, and `--save-dir DIR` keeps what was read of
-each fetched run (`<id>.csv`, or `<id>.txt`, the log excerpt `log_excerpt` returns).
-The unit tests derive the table again from the five runs' files kept under
-`tests/unit/fixtures/load_p95/` and compare it with the checked-in one, so a new
-derivation saves its runs there with `--save-dir` and removes the old files.
+which lists the green Nightly runs on main of REPOSITORY through the read-only `gh`
+CLI, downloads the artifact of each run the store does not hold yet, and derives the
+table from every run in the store. A run whose artifact is gone (runs before #1305
+have none, and GitHub deletes it after 30 days) is skipped and named; a run already
+in the store stays there and counts for good, also after its artifact expires.
+`--offline` derives from the store alone. The unit tests derive the table again from
+the store and compare it with the checked-in one.
 
-The rule, for each stats row (`METHOD name`) present in all five runs:
+Green: a run counts only when `gh` reports it as a run of the `Nightly` workflow on
+the `main` branch whose conclusion is `success`, whether the schedule or a dispatch
+started it. `gh run list --status success` asks for nothing else, and the derivation
+refuses any record in the store that is not green, so a red run's numbers are never
+counted. A run's conclusion is its latest attempt's, so a run on attempt 2 or later
+is refused unless its artifact was created after that attempt started (an earlier
+attempt's artifact was created before it); a run with more than one live artifact of
+that name is refused too, since the download could read either. The listing asks for
+the newest LIST_LIMIT green runs; when it returns that many and the oldest of them
+was created after the newest stored run (or the store is empty), green runs between
+the two may be missing, and the refresh fails instead of deriving from a cut list.
+
+The rule, for each stats row (`METHOD name`) any run of the store recorded:
 
 - a row with at least MIN_REQUESTS requests in every run is budgeted:
-  budget = max(ceil(MARGIN x the median of its five p95 values), FLOOR_MS);
-- a row with fewer requests in any run is listed under `too_few_requests` and not
-  budgeted. Locust's p95 of n <= 20 requests is the slowest request, so the p95 of a
-  smaller row is one request's time, not a percentile; from 21 to 40 requests it is
-  the second slowest, so the minimum is a floor on what the number means, not a
-  promise that it is a stable percentile;
-- a row missing from any of the five runs is not in the table at all.
+  budget = max(ceil(MARGIN x the worst of its p95 values), FLOOR_MS), then rounded
+  up to the recording step locust uses at that size (below);
+- a row with fewer requests in any run, a run that did not record it counting as
+  0, is listed under `too_few_requests` and not budgeted. Locust's p95 of n <= 20
+  requests is the slowest request, so the p95 of a smaller row is one request's
+  time, not a percentile; from 21 to 40 requests it is the second slowest, so the
+  minimum is a floor on what the number means, not a promise that it is a stable
+  percentile.
 
-MARGIN is the owner's decision (2026-11-28). MIN_REQUESTS comes from the five runs the
-first table was derived from, and FLOOR_MS from 40 green nightlies judged against it
-(150 ms left two rows within 7 percent of failing; at 250 ms the slowest single
-request of every row at the floor stays at or under it); docs/LOAD_TESTING.md, "p95
-latency budgets", gives the numbers.
+Locust's recording steps (`locust.stats.bucket_response_time`): before it computes a
+percentile, locust rounds each response time with Python's `round` (a tie goes to
+the even neighbour), to the nearest 1 ms below 100 ms, the nearest 10 ms from 100 to
+under 1000 ms, the nearest 100 ms from 1000 to under 10000 ms, and the nearest
+1000 ms from 10000 ms up; the percentile is then held between the run's fastest and
+slowest single request. `recording_step_ms` mirrors those steps and `recorded_ms`
+the rounding, and the unit tests compare `recorded_ms` with locust's own function, so
+a locust upgrade that changes them fails there. A budget that is not a recordable
+value judges like the next recordable value below it (with 790 ms as the worst,
+1185 ms passes only what locust records as 1100 ms); rounded up to the step, a run
+whose p95 is exactly MARGIN times the worst green p95 records at most the budget and
+passes, and the next recorded value above the budget fails.
+
+A budget must fail on a regression and never on noise. The worst green p95 is noise
+the stack has already shown it makes on a GitHub runner, so the budget sits MARGIN
+times above it: a run fails only when the row is half as slow again as the slowest
+green run ever measured. MARGIN is the owner's decision (2026-12-08, issue #1739; it
+replaced 1.5 x the median). FLOOR_MS is from issue #1305: 40 green nightly runs,
+some on branches, judged against the first table, left two rows within 7 percent of
+150 ms; docs/LOAD_TESTING.md, "p95 latency budgets", gives the numbers. With the
+worst value as the base, adding a green run can only keep or raise a budget, never
+lower it.
+
+Order and ties: the runs are ordered by the time each was created (`created_at`),
+equal times by the run id as a number; a row's `worst_run` is the first run in that
+order with the worst p95.
+
+MIN_RUNS is the fewest runs the table is derived from. One run is one draw of a
+noisy number: if the green runs' p95 values of a row are exchangeable, the chance
+that the next green run is slower than the worst of n is 1 / (n + 1), so a table from
+one run is beaten by every other run half the time, and from five runs at most one
+time in six; MARGIN covers how far past the worst such a run lands.
 
 How a run is judged (`evaluate`), from the stats locust keeps for the whole run:
 
@@ -52,29 +98,54 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import math
 import re
-import statistics
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 MARGIN = 1.5
 FLOOR_MS = 250
 MIN_REQUESTS = 21
-RUNS = 5
+MIN_RUNS = 5
 PERCENT = 0.95
 
+# Locust's recording steps (module docstring), as powers of ten: (below this many ms,
+# round to 10 ** this many ms), and the power for everything above the last bound.
+RECORDING_STEPS = ((100, 0), (1000, 1), (10_000, 2))
+TOP_RECORDING_POWER = 3
+
 BUDGET_FILE = Path(__file__).with_name("p95_budgets.json")
+STORE_DIR = Path(__file__).resolve().parents[1] / "unit" / "fixtures" / "load_p95"
+MANIFEST = "runs.json"
+REPOSITORY = "vendrabuck/HERD"
 NIGHTLY_WORKFLOW = "Nightly"
+NIGHTLY_WORKFLOW_FILE = "nightly.yml"
+MAIN_BRANCH = "main"
+GREEN_CONCLUSION = "success"
 STATS_ARTIFACT = "nightly-load-stats"
 STATS_CSV = "load_stats.csv"
+LIST_LIMIT = 200
+
+# Rows the locustfile can send that no run in the store recorded, each with the reason.
+# tests/unit/test_load_p95_budgets.py fails on a row the locustfile sends that is
+# neither in the table nor here, on an entry here that the table holds, and on an
+# entry here the locustfile no longer sends. A pull request that adds a request adds
+# its row here; the refresh after it reaches the nightlies moves it into the table,
+# and the test then asks for the entry to be removed.
+NOT_IN_THE_DATA = {
+    "DELETE /api/reservations/[id] [config load device release]": (
+        "DeviceConfigUser sends it only when a ReservationUser booked its device before "
+        "on_stop, which no green run in the store did"
+    ),
+}
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 _SHUTDOWN = re.compile(r"Shutting down \(exit code (\d+)\)")
@@ -91,13 +162,110 @@ class Row:
     p95_ms: int
 
 
+@dataclass(frozen=True)
+class Artifact:
+    """One `nightly-load-stats` artifact as the repository's artifact listing reports
+    it."""
+
+    id: int
+    run_id: str
+    digest: str | None
+    created_at: str | None
+
+
+@dataclass(frozen=True)
+class Run:
+    """One workflow run as `gh run list` reports it, and, once its stats are stored,
+    the repository, its artifact's id, digest and creation time, and the SHA-256 of
+    its CSV as fetched."""
+
+    id: str
+    created_at: str
+    started_at: str
+    head_sha: str
+    branch: str
+    workflow: str
+    conclusion: str
+    event: str
+    attempt: int
+    repository: str | None = None
+    artifact_id: int | None = None
+    artifact_digest: str | None = None
+    artifact_created_at: str | None = None
+    csv_sha256: str | None = None
+
+    def not_green(self) -> str | None:
+        """Why this run is not a green main nightly, or None when it is one."""
+        wanted = (NIGHTLY_WORKFLOW, MAIN_BRANCH, GREEN_CONCLUSION)
+        if (self.workflow, self.branch, self.conclusion) == wanted:
+            return None
+        return (
+            f"run {self.id} is a {self.conclusion!r} run of {self.workflow!r} on "
+            f"{self.branch!r}, not a {GREEN_CONCLUSION!r} {NIGHTLY_WORKFLOW!r} run on "
+            f"{MAIN_BRANCH!r}"
+        )
+
+    def artifact_problem(self, artifacts: Sequence[Artifact]) -> str | None:
+        """Why the run's live artifacts cannot be taken as its green attempt's, or None
+        when exactly one is and it can (module docstring)."""
+        if len(artifacts) != 1:
+            ids = sorted(a.id for a in artifacts)
+            return (
+                f"run {self.id} has {len(artifacts)} live {STATS_ARTIFACT} artifacts "
+                f"{ids}, so which one the download reads cannot be told"
+            )
+        if self.attempt <= 1:
+            return None
+        made = artifacts[0].created_at
+        if not made or not self.started_at:
+            return (
+                f"run {self.id} is on attempt {self.attempt} and gh reports no creation "
+                f"time for its artifact or no start time for that attempt, so which "
+                "attempt made the artifact cannot be told"
+            )
+        if made <= self.started_at:
+            return (
+                f"run {self.id} is on attempt {self.attempt}, which started at "
+                f"{self.started_at}, and its artifact was created at {made}, so an "
+                "earlier attempt may have made it"
+            )
+        return None
+
+    @classmethod
+    def from_gh(cls, record: Mapping) -> Run:
+        """A run from one record of `gh run list --json` (RUN_FIELDS)."""
+        return cls(
+            id=str(record["databaseId"]),
+            created_at=record["createdAt"],
+            started_at=record["startedAt"],
+            head_sha=record["headSha"],
+            branch=record["headBranch"],
+            workflow=record["workflowName"],
+            conclusion=record["conclusion"],
+            event=record["event"],
+            attempt=int(record["attempt"]),
+        )
+
+
+RUN_FIELDS = (
+    "databaseId,createdAt,startedAt,headSha,headBranch,workflowName,conclusion,event,attempt"
+)
+
+
+def start_order(run: Run) -> tuple[str, int]:
+    """The key that orders runs by the time each was created, equal times by the id
+    as a number."""
+    return run.created_at, int(run.id)
+
+
 # --- Reading locust stats ----------------------------------------------------------
 
 
-def _final_table(text: str) -> tuple[list[str], tuple[int, int, int], dict[str, Row]]:
-    """The log's lines as given; the indexes of the last `Shutting down` line, of the
-    percentile table's header after it, and of the separator that ends the table's
-    rows; and those rows. A line's `gh run view --log` prefix is ignored."""
+def parse_log(text: str) -> dict[str, Row]:
+    """The rows of the percentile table locust printed after the LAST `Shutting down`
+    line of `text` (a `gh run view --log` dump or a plain console log), keyed
+    `METHOD name`. ValueError when there is no such table or that run did not exit 0.
+    For reading a log by hand; the derivation reads only the artifact's CSV."""
     lines = [_LOG_PREFIX.sub("", raw) for raw in text.splitlines()]
     shutdowns = [i for i, line in enumerate(lines) if _SHUTDOWN.search(line)]
     if not shutdowns:
@@ -127,21 +295,7 @@ def _final_table(text: str) -> tuple[list[str], tuple[int, int, int], dict[str, 
         end += 1
     if not rows:
         raise ValueError("the percentile table after the last `Shutting down` line is empty")
-    return text.splitlines(), (last, header, end), rows
-
-
-def parse_log(text: str) -> dict[str, Row]:
-    """The rows of the percentile table locust printed after the LAST `Shutting down`
-    line of `text` (a `gh run view --log` dump or a plain console log), keyed
-    `METHOD name`. ValueError when there is no such table or that run did not exit 0."""
-    return _final_table(text)[2]
-
-
-def log_excerpt(text: str) -> str:
-    """The part of a log `parse_log` reads, unchanged: the last `Shutting down` line,
-    then the percentile table after it to its Aggregated row."""
-    raw, (last, header, end), _ = _final_table(text)
-    return "\n".join([raw[last], *raw[header : end + 2]]) + "\n"
+    return rows
 
 
 def parse_stats_csv(text: str) -> dict[str, Row]:
@@ -163,13 +317,6 @@ def parse_stats_csv(text: str) -> dict[str, Row]:
     return rows
 
 
-def parse_stats(text: str) -> dict[str, Row]:
-    """A stats CSV (it starts with locust's `Type,Name,` header) or a log."""
-    if text.startswith("Type,Name,"):
-        return parse_stats_csv(text)
-    return parse_log(text)
-
-
 def observed(entries: Mapping[object, object]) -> dict[str, Row]:
     """The rows of a live locust `RequestStats.entries`, keyed `METHOD name`, with the
     same p95 locust prints (`get_response_time_percentile(0.95)`)."""
@@ -185,45 +332,88 @@ def observed(entries: Mapping[object, object]) -> dict[str, Row]:
 # --- Deriving the table ------------------------------------------------------------
 
 
+def _recording_power(ms: float) -> int:
+    for below, power in RECORDING_STEPS:
+        if ms < below:
+            return power
+    return TOP_RECORDING_POWER
+
+
+def recording_step_ms(ms: float) -> int:
+    """The step, in ms, to which locust rounds a response time of `ms` before it
+    computes a percentile (RECORDING_STEPS, the module docstring)."""
+    return 10 ** _recording_power(ms)
+
+
+def recorded_ms(ms: float) -> int:
+    """The time locust keeps for a response of `ms`: rounded with Python's `round` to
+    its recording step, as `locust.stats.bucket_response_time` does."""
+    return int(round(ms, -_recording_power(ms)))
+
+
 def budget_ms(p95_values: Iterable[int]) -> int:
-    """MARGIN times the median of the values, rounded up, and never below FLOOR_MS."""
-    return max(math.ceil(MARGIN * statistics.median(p95_values)), FLOOR_MS)
+    """MARGIN times the worst (largest) value, rounded up to a whole ms, never below
+    FLOOR_MS, then rounded up to the recording step at that size, so the budget is a
+    value locust can record and a p95 of MARGIN times the worst, as locust records
+    it, is at most the budget."""
+    raw = max(math.ceil(MARGIN * max(p95_values)), FLOOR_MS)
+    step = recording_step_ms(raw)
+    return -(-raw // step) * step
 
 
-def derive(runs: Mapping[str, Mapping[str, Row]], sources: Mapping[str, str], derived_on: str):
-    """The budget table for exactly RUNS runs (run id to its rows), in run-id order as
-    given. `sources` names where each run's stats were read from."""
-    if len(runs) != RUNS:
-        raise ValueError(f"the budgets come from exactly {RUNS} runs, not {len(runs)}")
-    ids = list(runs)
-    common = set.intersection(*(set(runs[i]) for i in ids))
+def derive(runs: Sequence[tuple[Run, Mapping[str, Row]]], derived_on: str) -> dict:
+    """The budget table for the given runs (each with its stats rows), in start_order.
+    ValueError when there are fewer than MIN_RUNS runs, a run is given twice, or a
+    run is not a green main nightly."""
+    if len(runs) < MIN_RUNS:
+        raise ValueError(f"the budgets come from at least {MIN_RUNS} green runs, not {len(runs)}")
+    ids = [run.id for run, _ in runs]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"a run is given twice: {sorted(ids)}")
+    for run, _ in runs:
+        reason = run.not_green()
+        if reason:
+            raise ValueError(f"{reason}; only green runs count")
+    ordered = sorted(runs, key=lambda pair: start_order(pair[0]))
+    keys = set().union(*(set(rows) for _, rows in ordered))
     budgets, too_few = {}, {}
-    for key in sorted(common):
-        requests = [runs[i][key].requests for i in ids]
-        p95 = [runs[i][key].p95_ms for i in ids]
+    for key in sorted(keys):
+        found = [rows.get(key) for _, rows in ordered]
+        requests = [row.requests if row else 0 for row in found]
         if min(requests) >= MIN_REQUESTS:
+            p95 = [row.p95_ms for row in found]
+            worst = max(p95)
             budgets[key] = {
                 "requests": requests,
                 "p95_ms": p95,
-                "median_ms": int(statistics.median(p95)),
+                "worst_ms": worst,
+                "worst_run": ordered[p95.index(worst)][0].id,
                 "budget_ms": budget_ms(p95),
             }
         else:
             too_few[key] = {"requests": requests}
     return {
-        "issue": 1305,
+        "issue": 1739,
         "derived_on": derived_on,
         "rule": (
-            f"budget = max(ceil({MARGIN} x median of the {RUNS} p95 values), {FLOOR_MS} ms) "
-            f"for a row with at least {MIN_REQUESTS} requests in every run; a run fails "
-            "when a budgeted row's p95 is over its budget, whatever its request count in "
-            "that run, or when it recorded no requests; a row under too_few_requests or not in "
-            "the table at all passes"
+            f"budget = max(ceil({MARGIN} x the worst p95 of every green main nightly with "
+            f"the {STATS_ARTIFACT} artifact), {FLOOR_MS} ms), rounded up to locust's "
+            "recording step at that size (1 ms below 100 ms, 10 ms below 1000 ms, 100 ms "
+            f"below 10000 ms, 1000 ms from there up), for a row with at least {MIN_REQUESTS} "
+            f"requests in every run, from at least {MIN_RUNS} runs; a run "
+            "fails when a budgeted row's p95 is over its budget, whatever its request "
+            "count in that run, or when it recorded no requests; a row under "
+            "too_few_requests or not in the table at all passes"
         ),
         "margin": MARGIN,
         "floor_ms": FLOOR_MS,
         "min_requests": MIN_REQUESTS,
-        "runs": [{"id": i, "source": sources[i]} for i in ids],
+        "min_runs": MIN_RUNS,
+        "stats": f"{STATS_ARTIFACT}/{STATS_CSV}",
+        "runs": [
+            {"id": run.id, "created_at": run.created_at, "head_sha": run.head_sha}
+            for run, _ in ordered
+        ],
         "budgets": budgets,
         "too_few_requests": too_few,
     }
@@ -348,7 +538,59 @@ def evaluate(table: Mapping, rows: Mapping[str, Row]) -> Verdict:
     return verdict
 
 
-# --- The derivation command --------------------------------------------------------
+# --- The store of runs -------------------------------------------------------------
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_store(store: Path) -> list[tuple[Run, dict[str, Row], bytes]]:
+    """Every run of the store with its rows and its CSV bytes; an empty list when the
+    store does not exist or is empty. ValueError when a listed run has no CSV, a CSV's
+    SHA-256 is not the `csv_sha256` its record holds (where it holds one), or the
+    store holds a file the manifest does not list (a store without a manifest lists
+    none)."""
+    manifest = store / MANIFEST
+    runs = []
+    if not manifest.is_file():
+        stray = sorted(path.name for path in store.iterdir()) if store.is_dir() else []
+        if stray:
+            raise ValueError(f"{store} holds files but no {MANIFEST}: {stray}")
+        return []
+    for record in json.loads(manifest.read_text()):
+        run = Run(**record)
+        path = store / f"{run.id}.csv"
+        if not path.is_file():
+            raise ValueError(f"{store}: run {run.id} is listed in {MANIFEST} but has no CSV")
+        data = path.read_bytes()
+        if run.csv_sha256 is not None and sha256_hex(data) != run.csv_sha256:
+            raise ValueError(
+                f"{store}: {path.name} has SHA-256 {sha256_hex(data)}, but {MANIFEST} "
+                f"records {run.csv_sha256} from the fetch: the file changed after it was "
+                "fetched"
+            )
+        runs.append((run, parse_stats_csv(data.decode("utf-8")), data))
+    expected = {MANIFEST, *(f"{run.id}.csv" for run, _, _ in runs)}
+    stray = sorted(path.name for path in store.iterdir() if path.name not in expected)
+    if stray:
+        raise ValueError(f"{store} holds files {MANIFEST} does not list: {stray}")
+    return runs
+
+
+def write_store(store: Path, runs: Sequence[tuple[Run, Mapping[str, Row], bytes]]) -> None:
+    """Write every run's CSV bytes unchanged and the manifest, in start_order."""
+    store.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(runs, key=lambda item: start_order(item[0]))
+    for run, _, data in ordered:
+        (store / f"{run.id}.csv").write_bytes(data)
+    records = [asdict(run) for run, _, _ in ordered]
+    (store / MANIFEST).write_text(
+        "[\n" + ",\n".join(f"  {json.dumps(r)}" for r in records) + "\n]\n"
+    )
+
+
+# --- Reading GitHub (read-only) ----------------------------------------------------
 
 
 def _run_gh(args: list[str]) -> str:
@@ -358,29 +600,109 @@ def _run_gh(args: list[str]) -> str:
     return result.stdout
 
 
-def fetch_run(
-    run_id: str, gh: Callable[[list[str]], str] = _run_gh
-) -> tuple[dict[str, Row], str, str, str]:
-    """One nightly run's rows, where they came from, and a file name and text to keep
-    them under: the stats artifact's CSV when the run has one, else the excerpt of the
-    run's log that was read. RuntimeError when the run is not a successful Nightly run."""
-    info = json.loads(gh(["run", "view", run_id, "--json", "conclusion,workflowName"]))
-    if info.get("workflowName") != NIGHTLY_WORKFLOW or info.get("conclusion") != "success":
-        raise RuntimeError(
-            f"run {run_id} is a {info.get('conclusion')!r} run of {info.get('workflowName')!r}, "
-            f"not a successful {NIGHTLY_WORKFLOW!r} run"
+def list_green_runs(
+    gh: Callable[[list[str]], str] = _run_gh, newest_stored: Run | None = None
+) -> tuple[list[Run], list[str]]:
+    """The green Nightly runs on main of REPOSITORY, and a line for each listed run
+    that is not green (never counted). RuntimeError when the listing returns
+    LIST_LIMIT records and the oldest of them was created after `newest_stored` (or
+    the store is empty): runs older than the listing may then be missing from both."""
+    listed = json.loads(
+        gh(
+            [
+                "run",
+                "list",
+                "--repo",
+                REPOSITORY,
+                "--workflow",
+                NIGHTLY_WORKFLOW_FILE,
+                "--branch",
+                MAIN_BRANCH,
+                "--status",
+                GREEN_CONCLUSION,
+                "--limit",
+                str(LIST_LIMIT),
+                "--json",
+                RUN_FIELDS,
+            ]
         )
+    )
+    runs = [Run.from_gh(record) for record in listed]
+    if len(runs) >= LIST_LIMIT:
+        oldest = min(runs, key=start_order)
+        if newest_stored is None or start_order(oldest) > start_order(newest_stored):
+            stored = (
+                "the store holds no run"
+                if newest_stored is None
+                else f"the newest stored run, {newest_stored.id}, was created at "
+                f"{newest_stored.created_at}"
+            )
+            raise RuntimeError(
+                f"gh run list returned {len(runs)} runs, the limit LIST_LIMIT, and the "
+                f"oldest of them, {oldest.id}, was created at {oldest.created_at}, while "
+                f"{stored}: green runs between the two may be missing; raise LIST_LIMIT"
+            )
+    green, refused = [], []
+    for run in runs:
+        reason = run.not_green()
+        if reason:
+            refused.append(f"{reason}: not counted")
+        else:
+            green.append(run)
+    return green, refused
+
+
+def live_artifacts(gh: Callable[[list[str]], str] = _run_gh) -> dict[str, list[Artifact]]:
+    """The unexpired `nightly-load-stats` artifacts of REPOSITORY by run id, in one
+    paginated listing of the repository's artifacts of that name."""
+    listed = gh(
+        [
+            "api",
+            "--paginate",
+            f"repos/{REPOSITORY}/actions/artifacts?name={STATS_ARTIFACT}&per_page=100",
+            "--jq",
+            ".artifacts[] | select(.expired | not) | "
+            "{id, run_id: .workflow_run.id, digest, created_at} | @json",
+        ]
+    )
+    found: dict[str, list[Artifact]] = {}
+    for line in listed.splitlines():
+        if line.strip():
+            record = json.loads(line)
+            artifact = Artifact(
+                id=int(record["id"]),
+                run_id=str(record["run_id"]),
+                digest=record.get("digest"),
+                created_at=record.get("created_at"),
+            )
+            found.setdefault(artifact.run_id, []).append(artifact)
+    return found
+
+
+def fetch_stats(run_id: str, gh: Callable[[list[str]], str] = _run_gh) -> bytes:
+    """The bytes of the `load_stats.csv` of the run's `nightly-load-stats` artifact.
+    RuntimeError when it cannot be downloaded or holds no load_stats.csv."""
     with tempfile.TemporaryDirectory() as tmp:
-        try:
-            gh(["run", "download", run_id, "--name", STATS_ARTIFACT, "--dir", tmp])
-        except RuntimeError:
-            pass
+        gh(
+            [
+                "run",
+                "download",
+                run_id,
+                "--repo",
+                REPOSITORY,
+                "--name",
+                STATS_ARTIFACT,
+                "--dir",
+                tmp,
+            ]
+        )
         stats = Path(tmp) / STATS_CSV
-        if stats.is_file():
-            text = stats.read_text()
-            return parse_stats_csv(text), f"{STATS_ARTIFACT}/{STATS_CSV}", f"{run_id}.csv", text
-    log = gh(["run", "view", run_id, "--log"])
-    return parse_log(log), "run log", f"{run_id}.txt", log_excerpt(log)
+        if not stats.is_file():
+            raise RuntimeError(f"run {run_id}: the {STATS_ARTIFACT} artifact has no {STATS_CSV}")
+        return stats.read_bytes()
+
+
+# --- The derivation command --------------------------------------------------------
 
 
 def main(
@@ -388,57 +710,69 @@ def main(
     gh: Callable[[list[str]], str] = _run_gh,
     clock: Callable[[timezone], datetime] = datetime.now,
 ) -> int:
-    """The derivation command; `gh` and `clock` are replaceable for the tests."""
+    """The refresh command; `gh` and `clock` are replaceable for the tests."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("runs", nargs="+", help=f"{RUNS} green nightly run ids")
     parser.add_argument(
-        "--source",
-        action="append",
-        default=[],
-        metavar="RUN_ID=PATH",
-        help=(
-            "read this run's stats from a saved log or stats CSV instead of fetching it; "
-            "nothing then checks that the run was a successful Nightly run (a saved log's "
-            "last locust run must still have exited 0; a CSV is not checked at all)"
-        ),
+        "--offline", action="store_true", help="derive from the store alone; call no gh"
+    )
+    parser.add_argument(
+        "--store", type=Path, default=STORE_DIR, help="the runs' stats (<id>.csv and runs.json)"
     )
     parser.add_argument("--out", type=Path, default=BUDGET_FILE, help="where to write the table")
     parser.add_argument("--date", help="the derivation date (default: today, UTC)")
-    parser.add_argument(
-        "--save-dir",
-        type=Path,
-        help="also keep each fetched run's stats here (<id>.csv, or <id>.txt: the log excerpt)",
-    )
     args = parser.parse_args(argv)
-    if len(args.runs) != RUNS or len(set(args.runs)) != RUNS:
-        parser.error(f"give exactly {RUNS} different run ids")
-    saved = {}
-    for item in args.source:
-        run_id, sep, path = item.partition("=")
-        if not sep or run_id not in args.runs:
-            parser.error(f"--source {item!r} does not name one of the run ids as RUN_ID=PATH")
-        saved[run_id] = Path(path)
-    runs, sources = {}, {}
     try:
-        for run_id in args.runs:
-            if run_id in saved:
-                runs[run_id] = parse_stats(saved[run_id].read_text())
-                sources[run_id] = f"saved file {saved[run_id].name}"
-            else:
-                runs[run_id], sources[run_id], name, text = fetch_run(run_id, gh)
-                if args.save_dir is not None:
-                    args.save_dir.mkdir(parents=True, exist_ok=True)
-                    (args.save_dir / name).write_text(text)
-    except (OSError, RuntimeError, ValueError) as exc:
+        stored = read_store(args.store)
+        added = []
+        if not args.offline:
+            newest = max((run for run, _, _ in stored), key=start_order, default=None)
+            green, refused = list_green_runs(gh, newest)
+            for line in refused:
+                print(line)
+            known = {run.id for run, _, _ in stored}
+            live = live_artifacts(gh)
+            missing = [run.id for run in green if run.id not in known and run.id not in live]
+            if missing:
+                print(
+                    f"{len(missing)} green runs from {missing[-1]} to {missing[0]} have no live "
+                    f"{STATS_ARTIFACT} artifact (none before #1305; GitHub deletes it after "
+                    "30 days): not counted"
+                )
+            for run in green:
+                if run.id in known or run.id not in live:
+                    continue
+                problem = run.artifact_problem(live[run.id])
+                if problem:
+                    print(f"{problem}: not counted")
+                    continue
+                artifact = live[run.id][0]
+                data = fetch_stats(run.id, gh)
+                run = replace(
+                    run,
+                    repository=REPOSITORY,
+                    artifact_id=artifact.id,
+                    artifact_digest=artifact.digest,
+                    artifact_created_at=artifact.created_at,
+                    csv_sha256=sha256_hex(data),
+                )
+                added.append((run, parse_stats_csv(data.decode("utf-8")), data))
+        everything = stored + added
+        derived_on = args.date or clock(timezone.utc).date().isoformat()
+        table = derive([(run, rows) for run, rows, _ in everything], derived_on)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    derived_on = args.date or clock(timezone.utc).date().isoformat()
-    table = derive(runs, sources, derived_on)
+    write_store(args.store, everything)
     args.out.write_text(dump_table(table))
-    print(f"wrote {args.out}: {len(table['budgets'])} budgeted rows")
+    new_ids = sorted(run.id for run, _, _ in added)
+    print(
+        f"wrote {args.out}: {len(table['budgets'])} budgeted rows from "
+        f"{len(table['runs'])} green runs ({len(added)} new"
+        + (f": {', '.join(new_ids)})" if new_ids else ")")
+    )
     for key, entry in table["budgets"].items():
         print(
-            f"  {key}: p95 {entry['p95_ms']} median {entry['median_ms']} "
+            f"  {key}: worst p95 {entry['worst_ms']} ms (run {entry['worst_run']}), "
             f"budget {entry['budget_ms']} ms"
         )
     return 0

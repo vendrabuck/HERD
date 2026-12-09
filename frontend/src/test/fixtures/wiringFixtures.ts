@@ -25,6 +25,7 @@ function port(id: string, deviceId: string, name: string): Port {
     template_icon: null,
     exclusive: true,
     field_data: {},
+    field_data_withheld: false,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
   };

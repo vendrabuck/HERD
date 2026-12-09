@@ -98,13 +98,18 @@ def database():
 
 def _encoded_user_url(database: str) -> str:
     """The database's URL with the user name's first character percent-encoded: the
-    same login, a `%` in the text."""
-    url = _database_url(PG_DSN, database)
-    user = make_url(url).username or ""
-    plain = f"//{quote(user, safe='')}:"
-    assert plain in url
-    encoded = f"//%{ord(user[0]):02X}{quote(user[1:], safe='')}:"
-    return url.replace(plain, encoded, 1)
+    same login, a `%` in the text. The DSN may carry a password or not (a server that
+    trusts the connection needs none): SQLAlchemy renders the URL around a placeholder
+    user, which the encoded name then replaces."""
+    parsed = make_url(_database_url(PG_DSN, database))
+    user = parsed.username or ""
+    assert user, "HERD_TEST_PG_DSN must name a user: this suite percent-encodes it"
+    placeholder = f"user{uuid.uuid4().hex}"
+    url = parsed.set(username=placeholder).render_as_string(hide_password=False)
+    first = "".join(f"%{byte:02X}" for byte in user[0].encode())
+    encoded = first + quote(user[1:], safe="")
+    assert url.count(f"//{placeholder}") == 1
+    return url.replace(f"//{placeholder}", f"//{encoded}", 1)
 
 
 def _child(service: str, database: str, work_dir: Path, *args: str) -> subprocess.Popen:

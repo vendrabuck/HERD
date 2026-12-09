@@ -823,6 +823,76 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     );
   });
 
+  // Issue #1908: with the panel below the toolbar, the toolbar's History button
+  // is reachable while the panel is open, so closing through it must end a
+  // history view the same way the panel's close button does.
+  it.each([
+    { view: "preview", route: "the toolbar's History button" },
+    { view: "preview", route: "the panel's close button" },
+    { view: "diff", route: "the toolbar's History button" },
+    { view: "diff", route: "the panel's close button" },
+  ] as const)(
+    "closing the history panel by $route while a $view is up ends it and unlocks the canvas (issue #1908)",
+    async ({ view, route }) => {
+      const fork = makeFork();
+      server.use(
+        ...baseHandlers(fork),
+        http.get(`/api/reservations/${RES_ID}/fork/versions/fv-1`, () =>
+          HttpResponse.json({
+            id: "fv-1",
+            fork_id: "fork-1",
+            version_number: 1,
+            restored_from_id: null,
+            created_at: "2026-06-01T00:00:00Z",
+            canvas_data: { nodes: [forkNode("v1-node", "d-v1")], edges: [], selectedEdgeLayer: "L2" },
+          }),
+        ),
+      );
+      renderPage();
+      await waitFor(() =>
+        expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+      );
+      await waitForCanvasReady();
+      expect(rfProps.current?.nodesDraggable).toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: "History" }));
+      if (view === "preview") {
+        fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: "Diff" }));
+        fireEvent.click(screen.getByRole("button", { name: "Compare" }));
+      }
+      // A diff of v1 against the current draft draws the draft's own nodes
+      // (it annotates edges only), so only a preview changes the nodes.
+      const banner = view === "preview" ? "HISTORY PREVIEW" : "COMPARING VERSIONS";
+      await screen.findByText(banner);
+      if (view === "preview") {
+        await waitFor(() =>
+          expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]),
+        );
+      }
+      expect(rfProps.current?.nodesDraggable).toBe(false);
+
+      fireEvent.click(
+        route === "the toolbar's History button"
+          ? screen.getByRole("button", { name: "History" })
+          : screen.getByRole("button", { name: "Close history panel" }),
+      );
+
+      expect(
+        screen.queryByRole("complementary", { name: "Fork version history panel" }),
+      ).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText(banner)).not.toBeInTheDocument());
+      expect(screen.queryByRole("button", { name: /Exit (preview|diff)/ })).not.toBeInTheDocument();
+      expect(screen.getByText("EDITING LIVE RESERVATION")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["fork-node"]),
+      );
+      expect(rfProps.current?.nodesDraggable).toBe(true);
+      expect(rfProps.current?.nodesConnectable).toBe(true);
+    },
+  );
+
   it("a diff overlay's removed-edge annotation never fires a pathfind request for that pair (issue #622 review)", async () => {
     // The current draft has two devices and NO edge between them; v1 (the
     // diff base) had an edge between the same two devices. Diffing v1 to
