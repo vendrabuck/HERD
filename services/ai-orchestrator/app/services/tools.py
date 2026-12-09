@@ -36,6 +36,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -672,6 +673,24 @@ def withhold_deep_tool_inputs(blocks: list[ContentBlock]) -> list[ContentBlock]:
         if isinstance(block, ToolUseBlock) and tool_input_too_deep(block.input)
         else block
         for block in blocks
+    ]
+
+
+def without_unanswered_tool_calls(
+    blocks: list[ContentBlock], answered_ids: Collection[str] = ()
+) -> list[ContentBlock]:
+    """`blocks` as a new list without each tool_use block whose id is not in
+    `answered_ids`; every other block is kept as it is, in order (issue #1929,
+    AI-LOOP-9). Both providers refuse a history holding a tool call that no result
+    answers, so a call with no result is never kept: the assistant loop passes no ids
+    for a reply that ends the loop, whose calls are never dispatched, and a resent
+    history passes the ids answered in the message right after the call
+    (`conversation_repo._drop_unanswered_replayed_calls`). No result is invented for
+    a dropped call: no handler ran, and a result would read as if dispatch had."""
+    return [
+        block
+        for block in blocks
+        if not (isinstance(block, ToolUseBlock) and block.id not in answered_ids)
     ]
 
 

@@ -47,7 +47,11 @@ from app.services.llm_provider import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from app.services.tools import mask_replayed_tool_result, withhold_deep_tool_inputs
+from app.services.tools import (
+    mask_replayed_tool_result,
+    withhold_deep_tool_inputs,
+    without_unanswered_tool_calls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,24 +204,52 @@ async def load_messages(db: AsyncSession, *, conversation_id: uuid.UUID) -> list
     for row in rows:
         role = "assistant" if row.role == MessageRole.ASSISTANT else "user"
         messages.append(Message(role=role, content=_blocks_from_json(row.content_blocks)))
-    return _mask_replayed_tool_results(messages)
+    return _mask_replayed_tool_results(_drop_unanswered_replayed_calls(messages))
+
+
+def _drop_unanswered_replayed_calls(messages: list[Message]) -> list[Message]:
+    """`messages` with every tool_use block that the message right after it does not
+    answer with a tool_result of the same id left out (issue #1929, AI-LOOP-9): a turn
+    stored before the loop dropped the calls of a reply that ended it holds such a
+    call, and either provider refuses the whole history while it is resent. A paired
+    call, the only kind the loop stores now, is kept as stored, and so is every other
+    block. Returns new Message objects; rows are not changed."""
+    repaired: list[Message] = []
+    for index, message in enumerate(messages):
+        if message.role == "assistant":
+            following = messages[index + 1] if index + 1 < len(messages) else None
+            answered = (
+                {b.tool_use_id for b in following.content if isinstance(b, ToolResultBlock)}
+                if following is not None and following.role == "user"
+                else set()
+            )
+            message = Message(
+                role=message.role,
+                content=without_unanswered_tool_calls(message.content, answered),
+            )
+        repaired.append(message)
+    return repaired
 
 
 def _mask_replayed_tool_results(messages: list[Message]) -> list[Message]:
     """Mask every stored tool_result block before it is resent (issue #1464,
     AI-TOOL-13): a conversation stored before the assistant's tools masked
     configs holds them unmasked. Each result is matched to its tool by the
-    tool_use block of the same id; an unmatched result is masked too. Text
-    blocks are resent as stored (masking prose would cut ordinary chat at any
-    mention of a password). Returns new Message objects; rows are not changed.
+    tool_use block of the same id in the assistant message right before the
+    result's message, the call it answers: a provider can reuse a call id in a
+    later reply, and that later call names no earlier result's tool. An
+    unmatched result is masked too. Text blocks are resent as stored (masking
+    prose would cut ordinary chat at any mention of a password). Returns new
+    Message objects; rows are not changed.
     """
-    tool_names: dict[str, str] = {}
-    for message in messages:
-        for block in message.content:
-            if isinstance(block, ToolUseBlock):
-                tool_names[block.id] = block.name
     masked_messages: list[Message] = []
-    for message in messages:
+    for index, message in enumerate(messages):
+        before = messages[index - 1] if index > 0 else None
+        tool_names = (
+            {b.id: b.name for b in before.content if isinstance(b, ToolUseBlock)}
+            if before is not None and before.role == "assistant"
+            else {}
+        )
         blocks: list[ContentBlock] = []
         for block in message.content:
             if isinstance(block, ToolResultBlock):

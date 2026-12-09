@@ -564,10 +564,47 @@ both services.
 - **CFG-SCHEMA-5.** A published schema is used only after cleaning: it must be a JSON
   object, any `$ref` that is not a local `#` pointer rejects it whole, every `$id`,
   `$anchor`, `$dynamicAnchor`, `$dynamicRef`, and `$schema` key is removed, and the
-  result must be a valid draft 2020-12 schema. A rejected schema raises
-  `PublishedSchemaError`, and every caller then validates against the registry instead. \
-  Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_is_local_ref`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`)
+  result must be a valid draft 2020-12 schema. A schema that cannot be read at all is
+  unusable for every config: one nested too deeply to clean (`RecursionError`), and one
+  whose validity check raises anything but the library's own refusal, such as a
+  `pattern` or a `patternProperties` key whose repetition count is past the regex
+  engine's limit (`a{4294967296}` raises `OverflowError`, which the check's regex test,
+  catching only `re.error`, lets through). A schema the schema library cannot judge a
+  config with is unusable for that config: one whose `$ref`s recurse without end (a
+  `$ref` to `#` at the top or under `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`,
+  `else`, or `dependentSchemas`, a `$defs` cycle) or through a chain long enough to
+  pass the interpreter's recursion limit, one whose `$ref` the library cannot follow (a
+  missing target, an anchor, which cleaning removed, a malformed pointer) or lands on a
+  list, a string, a number, or null, and one whose `multipleOf` the library cannot
+  divide a config's number by. Each raises `PublishedSchemaError`, and every caller
+  then validates against the registry instead. This fallback is decided PER CONFIG:
+  the library runs only the parts of the schema a config reaches, so one published
+  schema can judge one config and be unusable for another (a `$ref` to a missing
+  target under a property is never followed for a config without that property), and a
+  config that reaches a broken part is judged by the registry, the schema that judges
+  every config of a driver publishing none (ADR 0002). That is the accepted behavior.
+  So the validator either judges the config or raises `PublishedSchemaError`, with one
+  exception: for a config nested deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the
+  bound of CFG-VER-3 and CFG-EXEC-18; only a retry of a run stored before that bound
+  can bring one, since a retry is not bounded there), a `RecursionError` while judging
+  it is re-raised unchanged, whatever caused it, a cyclic schema included. Within the
+  bound a `RecursionError` is read as the schema's: a self-referencing schema judges as
+  it always did (`properties` holding a `$ref` to `#` judges a config 63 levels deep),
+  while a schema with a long `$ref` chain at every level of the config can pass the
+  limit on a config within the bound, which then falls back. The error's text is fixed:
+  `published schema is not a JSON object`,
+  `published schema uses a non-local $ref; remote references are forbidden`,
+  `published schema is not a valid JSON Schema (draft 2020-12)`,
+  `published schema could not be read (<ClassName>)`, or
+  `published schema could not judge the config (<ClassName>)`, each class the one
+  that was raised; it holds nothing the driver wrote and has no cause or context, and
+  both callers log it in one WARNING. No schema causes a fetch. Before issue #1923 a
+  cyclic `$ref` made inventory's create and restore answer 500 and every `configure` on
+  the driver end `FAILED` with `execution failed: RecursionError` (an uncompilable
+  pattern the same with `OverflowError`), and the error's text
+  quoted the refused `$ref` or the library's message about the schema. \
+  Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_clean_published_schema`, `_is_local_ref`, `_published_best_match`, `validate_device_config_with_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
+  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_the_check_cannot_compile_is_unusable`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`); `tests/integration/test_unjudgeable_published_schema.py` (`test_a_cyclic_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-6.** A usable published schema replaces the registry entirely: it can
   accept a config the registry refuses and refuse one the registry accepts. \
   Enforced in: `services/common/herd_common/device_config.py` (`validate_device_config_with_schema`) \

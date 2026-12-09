@@ -625,8 +625,8 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
     validation: a non-local $ref raises PublishedSchemaError, the caller falls
     back to the registry. Registry-valid kwargs then pass; registry-invalid
     kwargs are rejected (the published schema cannot smuggle `commands` through).
-    The fallback's log line carries the error's class in `extra` and its text, which
-    quotes the schema, in the message only."""
+    The fallback's log line carries the error's class in `extra` and the error's
+    fixed text in the message; nothing the driver wrote reaches either (issue #1923)."""
     hostile_schema = {
         "type": "object",
         "properties": {"x": {"$ref": "http://169.254.169.254/latest/meta-data/"}},
@@ -655,7 +655,10 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
     ]
     assert record.error_class == "PublishedSchemaError"
     assert "169.254.169.254" not in json.dumps(record_extras(record), default=str)
-    assert "169.254.169.254" in record.getMessage()
+    assert record.getMessage() == (
+        "Driver-published schema unusable (PublishedSchemaError); falling back to registry: "
+        "published schema uses a non-local $ref; remote references are forbidden"
+    )
 
     # Fell back to registry, which rejects commands: the hostile schema did not
     # widen the vocabulary.
