@@ -463,6 +463,173 @@ async def test_cancelling_the_read_kills_and_reaps_the_child(tmp_path, monkeypat
         os.killpg(pid, 0)
 
 
+# --- Watching the exit without a pidfd (issue #1807) ---
+
+
+def _without_pidfd(monkeypatch) -> None:
+    """The reader sees an interpreter without ``os.pidfd_open``. Only the reader's own
+    lookup is replaced: asyncio's child watcher uses the function too where it exists,
+    and the child must still start."""
+    monkeypatch.setattr(capped_child, "_pidfd_open", lambda: None)
+
+
+def _exit_watchers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "capped-child-exit"]
+
+
+_GRANDCHILD_HOLDS_THE_PIPES = (
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    time.sleep(600)\n"
+    "    os._exit(0)\n"
+    "os.write(1, str(pid).encode())\n"
+    "os.write(2, b'FAKE-STATUS ok\\n')\n"
+    "os._exit(0)\n"
+)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("way", ["read", "grandchild", "deadline", "cancelled"])
+async def test_without_pidfd_open_the_exit_is_watched_on_a_thread(
+    tmp_path, monkeypatch, caplog, way
+):
+    """An interpreter built without ``os.pidfd_open`` (uv's python-build-standalone
+    3.12.12 and 3.14.0) sees the exit through ``os.waitid`` on a thread: every way out
+    ends as it does with a pidfd, a grandchild holding the pipes cannot hold the read to
+    the deadline, no child or group member is left, and no watcher thread outlives the
+    read. A watcher that reports after its read was cancelled (the deadline, a cancelled
+    request) finds the wait already ended and settles nothing: setting the result of a
+    cancelled future would raise InvalidStateError in a loop callback, which the loop
+    only logs, as an ERROR on the ``asyncio`` logger."""
+    caplog.set_level(logging.ERROR, logger="asyncio")
+    _without_pidfd(monkeypatch)
+    children = live_children()
+    start = time.monotonic()
+    if way == "read":
+        script = _script(tmp_path, "os.write(1, b'text')\nos.write(2, b'FAKE-STATUS ok\\n')\n")
+        result = await _run(script)
+        assert (result.outcome, result.stdout) == (Outcome.OK, b"text")
+    elif way == "grandchild":
+        result = await _run(_script(tmp_path, _GRANDCHILD_HOLDS_THE_PIPES), wall=20)
+        assert result.outcome is Outcome.OK
+        assert time.monotonic() - start < 5
+        assert await _wait_gone(int(result.stdout))
+    elif way == "deadline":
+        result = await _run(_script(tmp_path, "time.sleep(600)\n"), wall=1)
+        assert result.outcome is Outcome.DEADLINE
+        assert time.monotonic() - start < 3
+    else:
+        past = _past_the_start(monkeypatch)
+        task = asyncio.ensure_future(_run(_script(tmp_path, "time.sleep(600)\n"), wall=60))
+        await asyncio.wait_for(past.wait(), 10)
+        (pid,) = live_children() - children
+        await _until(lambda: len(_exit_watchers()) == 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+    assert live_children() == children
+    await _until(lambda: not _exit_watchers(), seconds=5)
+    # The watcher handed its report to the loop before it ended; let the loop run it.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert [r.getMessage() for r in caplog.records if r.name == "asyncio"] == []
+
+
+def test_the_pidfd_lookup_answers_what_the_interpreter_has(monkeypatch):
+    """The tests above replace ``_pidfd_open``; this pins the lookup itself: the
+    interpreter's function where it has one, None where it has none."""
+
+    def stand_in(pid: int) -> int:
+        raise AssertionError("not called")
+
+    monkeypatch.setattr(os, "pidfd_open", stand_in, raising=False)
+    assert capped_child._pidfd_open() is stand_in
+    monkeypatch.delattr(os, "pidfd_open")
+    assert capped_child._pidfd_open() is None
+
+
+async def test_the_exit_watch_thread_sees_the_exit_and_leaves_the_child_unreaped():
+    """The watch returns once the child exits and does not reap it: the child stays a
+    zombie, so its pid and group id stay reserved until its owner reaps it (asyncio, in
+    a read). A watch that reaped would leave asyncio's watcher a pid it cannot wait
+    for."""
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        await asyncio.wait_for(capped_child._exited_on_thread(proc.pid), 10)
+        assert _process_gone(proc.pid)
+        # Still waitable: an exited child nobody reaped (WNOWAIT keeps it so).
+        waitable = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        assert waitable is not None and waitable.si_pid == proc.pid
+    finally:
+        proc.wait()
+
+
+async def test_the_exit_watch_thread_takes_a_child_already_reaped_as_exited(monkeypatch):
+    """A child reaped before the watcher's ``waitid`` (ChildProcessError) has exited:
+    the watch returns instead of failing the read."""
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    await asyncio.wait_for(capped_child._exited_on_thread(proc.pid), 5)
+
+
+def _refuse_pidfd(monkeypatch) -> None:
+    def refused(pid: int) -> int:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(capped_child, "_pidfd_open", lambda: refused)
+
+
+def _refuse_thread(monkeypatch) -> None:
+    class Refused(threading.Thread):
+        """Refuses only the exit watcher: asyncio's own child watcher, a thread on an
+        interpreter without pidfd_open, must still start for the child to start."""
+
+        def start(self) -> None:
+            if self.name == "capped-child-exit":
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    _without_pidfd(monkeypatch)
+    monkeypatch.setattr(capped_child.threading, "Thread", Refused)
+
+
+def _refuse_waitid(monkeypatch) -> None:
+    def refused(*args) -> None:
+        raise OSError(22, "Invalid argument")
+
+    _without_pidfd(monkeypatch)
+    monkeypatch.setattr(capped_child.os, "waitid", refused)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "refuse",
+    [_refuse_pidfd, _refuse_thread, _refuse_waitid],
+    ids=["pidfd-refused", "thread-refused", "waitid-failed"],
+)
+async def test_an_exit_that_cannot_be_watched_is_a_start_failure_and_the_child_is_reaped(
+    tmp_path, monkeypatch, refuse
+):
+    """Fail closed: a pidfd the kernel refuses, a watcher thread that cannot start, or a
+    wait that fails is the reader failure, and the child is killed and reaped before
+    the read returns."""
+    script = _script(tmp_path, "time.sleep(600)\n")
+    refuse(monkeypatch)
+    children = live_children()
+    start = time.monotonic()
+    result = await _run(script, wall=60)
+    assert result.outcome is Outcome.START_FAILED
+    assert time.monotonic() - start < 10
+    assert live_children() == children
+    await _until(lambda: not _exit_watchers(), seconds=5)
+
+
 @pytest.mark.parametrize("wait", [1, 15], ids=["wait-runs-out", "wait-suffices"])
 async def test_at_most_the_cap_of_children_run_at_once(tmp_path, monkeypatch, wait):
     """Three reads at once with a cap of two, each child holding its slot two seconds:

@@ -1,0 +1,6 @@
+# The load-test store keeps each nightly's load_stats.csv byte for byte as the
+# artifact holds it (CRLF line ends included), and runs.json records each file's
+# SHA-256; without this, a committer whose core.autocrlf is input or true would
+# commit LF line ends and the digest check in tests/unit/test_load_p95_budgets.py
+# would fail on every checkout.
+tests/unit/fixtures/load_p95/*.csv -text

@@ -3,6 +3,7 @@ stores, and the one walk that measures it (issue #1842)."""
 
 from __future__ import annotations
 
+import logging
 import sys
 import tracemalloc
 from typing import Annotated, Any, TypedDict
@@ -15,6 +16,7 @@ from herd_common.json_depth import (
     JSON_OBJECT_MAX_DEPTH,
     JSON_TOO_DEEP_MESSAGE,
     JSON_TOO_DEEP_TYPE,
+    answer_stored_object,
     answerable_object,
     json_too_deep_refusal,
     nested_deeper_than,
@@ -235,6 +237,44 @@ def test_a_value_far_past_the_recursion_limit_is_answered_without_recursion():
     levels = sys.getrecursionlimit() * 20
     answer, withheld = answerable_object({"ok": 1, "deep": _mixed(levels)})
     assert (answer, withheld) == ({"ok": 1}, 1)
+
+
+_ANSWER_LOGGER = logging.getLogger("test.answer_stored_object")
+_ROW_EXTRA = {"action": "thing_withheld", "thing_id": "t-1"}
+
+
+def test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning(caplog):
+    caplog.set_level(logging.DEBUG)
+    for value in ({}, {"a": 1}, _objects(JSON_OBJECT_MAX_DEPTH)):
+        answer, withheld = answer_stored_object(
+            value, logger=_ANSWER_LOGGER, row="Thing t-1 has a stored v", extra=_ROW_EXTRA
+        )
+        assert (answer is value, withheld) == (True, False)
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300, 2000])
+def test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning(caplog, levels):
+    """The answer is `answerable_object`'s, the flag true, and one WARNING in the fixed
+    words naming the row, with the extras given and nothing of the value: one for the
+    answer, never one per key left out (two keys nest past the bound here)."""
+    caplog.set_level(logging.DEBUG)
+    stored = {"ok": 1, "deep": _mixed(levels - 1), "deeper": _mixed(levels)}
+    answer, withheld = answer_stored_object(
+        stored, logger=_ANSWER_LOGGER, row="Thing t-1 has a stored v", extra=_ROW_EXTRA
+    )
+    assert (answer, withheld) == ({"ok": 1}, True)
+    assert [(r.name, r.levelno, r.getMessage(), r.action, r.thing_id) for r in caplog.records] == [
+        (
+            "test.answer_stored_object",
+            logging.WARNING,
+            "Thing t-1 has a stored v nested deeper than 63 levels; answered without the "
+            "keys that nest past it",
+            "thing_withheld",
+            "t-1",
+        )
+    ]
+    assert "leaf" not in repr(vars(caplog.records[0]))
 
 
 def test_the_walk_puts_no_scalar_on_its_stack():

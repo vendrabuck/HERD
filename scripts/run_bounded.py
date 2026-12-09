@@ -201,7 +201,10 @@ def run(args: argparse.Namespace) -> int:
         first = received[0]
         signal.signal(first, signal.SIG_DFL)
         os.kill(os.getpid(), first)
-        # Not reached for the four signals sent on: their default action ends the process.
+        # The default action of each of the four signals sent on ends the process here,
+        # unless that signal is blocked in the mask the script inherited (its handler
+        # then ran only by a direct call, as in the forwarding test's driver): the kill
+        # stays pending and this returns the status a shell reports for that signal.
         return 128 + first
     return 128 - status if status < 0 else status
 

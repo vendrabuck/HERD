@@ -7,6 +7,9 @@ export interface Port {
   template_icon: string | null;
   exclusive: boolean;
   field_data: Record<string, unknown>;
+  /** True when the stored field_data nests too deeply to answer and `field_data`
+   * leaves out the values that make it so (INV-PORT-12). */
+  field_data_withheld: boolean;
   created_at: string;
   updated_at: string;
 }

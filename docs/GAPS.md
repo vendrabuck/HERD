@@ -238,31 +238,28 @@ test provider, only in the OIDC-mode stack phase (`HERD_LOAD_OIDC=1`); a 30 s ru
 five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
 Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
-seven rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
-budgets", which has the numbers for each row from 40 green nightlies). The six rows
-at the 250 ms floor are judged only against it: an added delay fails every one of
-those runs only once it is over about 220 to 250 ms (a 2 s delay always does), and a
-slowdown only once it is large (a threefold slowdown of the device list failed 1 of
-the 40 runs, a fourfold one 5); the login, at 930 ms, needs an added 490 ms, or a
-slowdown of 1.7 times to fail half the runs.
+eight rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
+budgets", which has the numbers for each row from the 15 green nightlies the table
+came from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never
+under 250 ms, rounded up to the step to which locust records a time of that size. The
+seven rows at the 250 ms floor are judged only against it: an added delay fails every
+one of those runs only once it is over 226 to 251 ms, by row (a 2 s delay always does),
+and a slowdown only once it is large (a threefold slowdown of the topology list failed
+3 of the 15 runs); the login, at 1200 ms, needs an added delay over 800 ms to fail
+every run, or a slowdown over 2.2 times to fail half.
 Busy rows with no budget, judged by nothing but request errors:
 
-- `GET /api/inventory/devices/[id]` (37 to 65 requests a run, among the most
-  requested) and `GET /api/reservations/calendar` (20 to 42 over its per-window
-  rows): #1305 gave them a fixed name, so
-  the five runs the table came from have no row under that name.
-- `GET /api/inventory/templates` (15 to 48 requests a run; under 21 in one of the
-  five runs) and `POST /api/reservations/ [create]` (8 to 28; 21 or more in only 3 of
-  40 runs): too few requests.
-- `POST /api/reservations/ [create several]` (issue #1351): added after the five runs.
+- `GET /api/reservations/calendar` (18 to 30 requests a run over its per-window
+  rows, 21 or more in 12 of the 15 runs) and `GET /api/inventory/templates` (20 to
+  41; 21 or more in 14 of the 15): too few requests in some runs.
+- `POST /api/reservations/ [create]` (5 to 18) and
+  `POST /api/reservations/ [create several]` (issue #1351; 8 to 20): under 21 in
+  every one of the 15 runs.
 
-They can be budgeted once five green nightlies carry the `nightly-load-stats`
-artifact with the fixed names: remove the old runs' files under
-`tests/unit/fixtures/load_p95/`, then run
-`uv run python tests/load/p95_budgets.py <five run ids> --save-dir tests/unit/fixtures/load_p95`
-(docs/LOAD_TESTING.md, "Deriving the table again"). A row still enters only if it has
-21 requests in each of the five runs, so the two create rows may stay out at the
-one-minute run length.
+A row enters the table only with 21 requests in every stored run, so these may stay
+out at the one-minute run length; each refresh of the data
+(`uv run python tests/load/p95_budgets.py`, docs/LOAD_TESTING.md, "Refreshing the
+data") budgets any that reach it.
 Missing coverage:
 
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated
