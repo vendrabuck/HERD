@@ -1145,6 +1145,44 @@ def pw_prefs_patch_carries(response, page_key: str, expected, key=_WHOLE_FILTER)
     return isinstance(saved, dict) and saved.get(key) == expected
 
 
+# The page's own preferences calls (GET and PATCH /api/user-profile/preferences).
+PREFERENCES_ROUTE = "**/api/user-profile/preferences**"
+
+
+def pw_refuse_preference_write(route) -> None:
+    """Route handler: the page may read the user's preferences, never write them."""
+    if route.request.method == "GET":
+        route.continue_()
+    else:
+        route.abort()
+
+
+def pw_refuse_preference_writes(page) -> None:
+    """Refuse every preference write `page` sends from now until its context closes.
+
+    The pages save a changed search, filter, sort, or page size as a debounced
+    PATCH (a typed search waits 300 ms, then the store waits 200 ms more), so a
+    write can leave the page after the test's last line. Nothing removes this
+    route: a test that unrouted it in its `finally` let such a late write save
+    its typed search for the shared admin, and every later Inventory test saw a
+    filtered empty list (nightly runs 48197259884 and 48219229231). Once the
+    context is closing, Playwright stalls an intercepted request instead of
+    handing it to the handler, so a write sent then never leaves either.
+
+    Two uses: from the start of a test whose UI actions must persist nothing,
+    and as the first step of a `finally` (or fixture teardown) that restores a
+    preference baseline through the API, so the restore is the last write the
+    server takes. A write already on the wire when the route is added can still
+    land; the route covers every request the page sends after it. A closed page
+    sends nothing, so on one this returns without routing, and the restore that
+    follows it in a `finally` still runs.
+    `tests/unit/test_e2e_preference_writes.py` keeps both uses in place.
+    """
+    if page.is_closed():
+        return
+    page.route(PREFERENCES_ROUTE, pw_refuse_preference_write)
+
+
 # A point clear of the bottom-centre toast stack (issue #942): a toast is
 # centred and far narrower than any e2e viewport (a success toast at most 350 px,
 # the fork save custom toast about 450 px), so the left edge is never over one.

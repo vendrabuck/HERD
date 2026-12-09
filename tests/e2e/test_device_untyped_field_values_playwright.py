@@ -24,7 +24,8 @@ Duplicate on the Inventory page leaves such keys out of the copy (INV-LIST-20, i
 #1827): a create refuses every key the template does not define. The third test renames
 a field on the device template and on the port template, duplicates the device from the
 Inventory page, and checks the toast that names the keys left out and the copy read back
-through the API. Its preference writes are refused, so the search it types is never saved.
+through the API. Its preference writes are refused until the page's context closes, so
+the search it types is never saved, not even by a write the page sends after the test.
 """
 
 from __future__ import annotations
@@ -37,7 +38,13 @@ from pathlib import Path
 
 from playwright.sync_api import expect
 
-from .conftest import log_cleanup_failure, pw_api, pw_click_for_response, pw_login
+from .conftest import (
+    log_cleanup_failure,
+    pw_api,
+    pw_click_for_response,
+    pw_login,
+    pw_refuse_preference_writes,
+)
 
 TOAST_BARS = "[data-rht-toaster] [role='status']"
 
@@ -272,13 +279,6 @@ def _isolated(text: str) -> str:
     return f"\u2068{text}\u2069"
 
 
-def _refuse_preference_writes(route):
-    if route.request.method == "GET":
-        route.continue_()
-    else:
-        route.abort()
-
-
 def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page):
     """INV-LIST-20 in the browser: after a field is renamed on the device template and
     on the port template, Duplicate creates the copy without the values left under the
@@ -288,7 +288,10 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
     suffix = uuid.uuid4().hex[:8]
     device_name = f"pw-untyped-dev-{suffix}"
     seed: dict = {}
-    pw_page.route("**/api/user-profile/preferences**", _refuse_preference_writes)
+    # Refused until the context closes, never unrouted: the search typed below
+    # is saved by a debounced PATCH about 500 ms later, which can leave the page
+    # after the last assertion (nightly runs 48197259884 and 48219229231).
+    pw_refuse_preference_writes(pw_page)
     try:
         seed = _seed(pw_page, suffix)
         _seed_port(pw_page, seed, suffix, {"speed": "10G", "community": PORT_SECRET})
@@ -348,5 +351,4 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
         expect(pw_page.locator("body")).not_to_contain_text(PORT_SECRET)
         expect(pw_page.locator("body")).not_to_contain_text(STORED_VALUE)
     finally:
-        pw_page.unroute("**/api/user-profile/preferences**", _refuse_preference_writes)
         _teardown(pw_page, seed, copy_name=f"Copy of {device_name}")

@@ -37,6 +37,7 @@ from .conftest import (
     pw_api,
     pw_login,
     pw_prefs_patch_carries,
+    pw_refuse_preference_writes,
 )
 
 WAIT_MS = 15000
@@ -315,6 +316,8 @@ def test_search_and_status_filters_and_bulk_on_a_filtered_list(pw_page, filter_t
         expect(search).to_have_value("")
         assert (_read_prefs(page).get("saved_filters") or {}).get(FILTER_PREF_KEY) == {"search": ""}
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(page)
         _set_prefs(page, baseline_filter, baseline_sort)
         restored = pw_api(page, "GET", "/user-profile/preferences", allow_errors=True)
         if restored.status_code == 200:
