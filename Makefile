@@ -1835,6 +1835,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_pending_fork_prune_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_reservation_ended_at_migration_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

@@ -131,6 +131,17 @@ class Reservation(Base):
     provision_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # When the row entered COMPLETED, CANCELLED, or FAILED: its real end, which an
+    # early release or cancel puts before end_time (issue #1938). Written only by
+    # _claim_status_transition, in the same conditional UPDATE that makes the
+    # transition, with the clock its caller read before the claim; a non-terminal
+    # claim never writes it and a lost claim writes nothing, so a live row reads
+    # NULL and a terminal row keeps the value its one winning transition wrote.
+    # Migration 0023 filled it for rows already terminal from
+    # purpose_classify_requested_at (never earlier than the real end) and left the
+    # rest NULL. The utilization report counts a reservation to the earlier of
+    # end_time and this.
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     modified_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     # Set only when an admin cancels a reservation they do not own (issue #340).
     # Owner self-cancel leaves this NULL, so a non-null value is the audit record

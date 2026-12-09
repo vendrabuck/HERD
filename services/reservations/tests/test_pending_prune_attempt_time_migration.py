@@ -128,6 +128,8 @@ def test_reservations_chain_is_linear_and_0021_revises_0020():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
 
+    # One head; which revision it is belongs to the newest revision's own test
+    # (0023, test_reservation_ended_at_migration.py).
     assert len(script.get_heads()) == 1
     assert script.get_revision("0021").down_revision == "0020"
     assert script.get_revision("0020").down_revision == "0019"

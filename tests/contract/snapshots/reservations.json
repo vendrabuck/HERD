@@ -481,6 +481,7 @@
         "device_ids": "array",
         "dynamic_requests": "array",
         "end_time": "string",
+        "ended_at": "anyOf",
         "id": "string",
         "long_running_declared_at": "anyOf",
         "long_running_note": "anyOf",
