@@ -376,6 +376,60 @@ def test_a_tool_that_is_not_offered_is_answered_not_called():
     assert reply.calls == []
 
 
+def test_deep_calls_get_device_with_an_input_nested_as_asked():
+    question = _user(f"herd-ai-mock:deep 4 {DEVICE}")
+    assert _calls_of(_assistant(question)[1]) == [
+        ("get_device", {"device_id": DEVICE, "nest": {"k": {"k": {}}}})
+    ]
+    [(_name, deepest)] = _calls_of(_assistant(_user(f"herd-ai-mock:deep 5000 {DEVICE}"))[1])
+    levels, node = 1, deepest
+    while node:
+        node = next(value for value in node.values() if isinstance(value, dict))
+        levels += 1
+    assert levels == 5000
+
+
+def test_deep_answers_with_the_message_of_the_refusal():
+    refusal = {"is_error": True, "message": "get_device input is too deep"}
+    reply = _assistant(
+        _user(f"herd-ai-mock:deep 64 {DEVICE}"),
+        _calls("get_device"),
+        _results(refusal, errors=(0,)),
+    )[1]
+    assert (
+        reply.text
+        == "herd-ai-mock answer: get_device refused the call: get_device input is too deep"
+    )
+    assert reply.calls == []
+
+
+@pytest.mark.parametrize(
+    ("result", "errors", "expected"),
+    [
+        ({"name": "x"}, (), "get_device ran the nested call"),
+        ("not json", (0,), "get_device refused the call: None"),
+        ("[1]", (0,), "get_device refused the call: None"),
+    ],
+    ids=["ran", "error-not-json", "error-not-an-object"],
+)
+def test_deep_answers_each_other_result(result, errors, expected):
+    reply = _assistant(
+        _user(f"herd-ai-mock:deep 64 {DEVICE}"),
+        _calls("get_device"),
+        _results(result, errors=errors),
+    )[1]
+    assert reply.text == f"herd-ai-mock answer: {expected}"
+
+
+@pytest.mark.parametrize("arguments", [f"1 {DEVICE}", f"5001 {DEVICE}", "64", f"x {DEVICE}"])
+def test_deep_needs_a_level_count_in_range_and_a_device_id(arguments):
+    reply = _assistant(_user(f"herd-ai-mock:deep {arguments}"))[1]
+    assert reply.text == (
+        "herd-ai-mock answer: deep needs a level count of 2 to 5000 and a device id"
+    )
+    assert reply.calls == []
+
+
 def _write(*messages):
     return _assistant(_user(f"herd-ai-mock:write {DEVICE} demo-fw-1"), *messages)[1]
 

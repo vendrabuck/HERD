@@ -476,6 +476,57 @@ async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, m
     assert result.iteration == 3
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_stack_twin_the_deep_script_is_refused_at_dispatch(ai, provider, streaming):
+    """tests/integration/test_ai_assistant_tools.py::
+    test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock (issue #1914): the
+    provider's SDK parses the deep tool call, the real dispatcher refuses it before
+    the device scope check (it has no upstream here, so a read would fail
+    differently), the model reads the refusal, and the kept call holds the
+    placeholder. Streaming covers the Anthropic provider's own stream and the OpenAI
+    provider's fallback to the buffered loop. The calls are 5000 levels deep, the
+    input itself level 1, except on the Anthropic stream: its SDK's incremental JSON
+    parser fails on a call nested past about 200 levels (201 parses, 202 does not),
+    as an AIError before any dispatch, so the call there is 200 levels deep."""
+    refusal = (
+        "an argument of get_device is nested deeper than 63 levels; "
+        "call it again with a flatter value"
+    )
+    levels = 200 if streaming and provider[0] == "anthropic" else 5000
+    dispatcher = ToolDispatcher(token="t", reservation_id=uuid.uuid4())
+    messages = _seed_question(f"herd-ai-mock:deep {levels} {DEVICE}")
+    try:
+        if streaming:
+            events = [
+                e
+                async for e in ai.answer_reservation_question_streaming(
+                    messages=messages, dispatcher=dispatcher
+                )
+            ]
+            assert isinstance(events[-1], AssistantDone)
+            result = events[-1].result
+        else:
+            result = await ai.answer_reservation_question_with_tools(
+                messages=messages, dispatcher=dispatcher
+            )
+    finally:
+        await dispatcher.aclose()
+    assert [(r.name, r.arguments_summary, r.error) for r in dispatcher.call_log] == [
+        ("get_device", "", refusal)
+    ]
+    assert result.answer == f"herd-ai-mock answer: get_device refused the call: {refusal}"
+    assert result.iteration == 2
+    [kept] = result.segments[0].assistant_blocks
+    assert kept.name == "get_device"
+    assert kept.input == {
+        "withheld": True,
+        "note": (
+            "HERD withheld this tool call's input because an argument of it is nested "
+            "deeper than 63 levels."
+        ),
+    }
+
+
 async def test_stack_twin_a_question_without_a_directive_gets_the_default_answer(ai):
     """test_assistant_without_a_directive_on_the_mock_gets_the_default_answer and the
     chat e2e test's question."""

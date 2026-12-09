@@ -30,7 +30,11 @@ Who uses it:
   is not finite) in document order by key path, which a yes-or-no walk cannot;
 - execution's driver config schema capture and its one read, at the report's bound
   (`driver_loader.CONFIG_SCHEMA_MAX_DEPTH`, CFG-SCHEMA-14), measured with
-  `nested_deeper_than`: a deeper schema is stored, and a stored one read, as none.
+  `nested_deeper_than`: a deeper schema is stored, and a stored one read, as none;
+- ai-orchestrator, for model output rather than a caller's: an assistant tool call
+  with an argument nested deeper is refused at dispatch, before any handler runs, and
+  kept with a placeholder input (AI-TOOL-14), and a deeper topology proposal is no
+  usable answer (AI-GEN-17).
 
 A row stored before the bound existed may be deeper. Inventory's device and port
 answers, execution's run answers, reservations' answers of a purpose suggestion, and
