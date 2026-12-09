@@ -47,7 +47,7 @@ from app.services.llm_provider import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from app.services.tools import mask_replayed_tool_result
+from app.services.tools import mask_replayed_tool_result, withhold_deep_tool_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,16 @@ def _json_to_block(raw: dict[str, Any]) -> ContentBlock:
 
 
 def _blocks_to_json(blocks: list[ContentBlock]) -> list[dict[str, Any]]:
-    return [_block_to_json(b) for b in blocks]
+    """The stored form of `blocks`. A tool_use block whose input nests deeper than
+    `JSON_OBJECT_MAX_DEPTH` levels is stored with the placeholder input of
+    `withhold_deep_tool_inputs` (issue #1914, AI-TOOL-14), so no block can make the
+    write fail on depth. The assistant loop already withholds such an input before a
+    turn reaches here; a block withheld here instead logs one WARNING,
+    `ai_tool_input_withheld_at_persistence`, with nothing of the block in it."""
+    stored = withhold_deep_tool_inputs(blocks)
+    if any(kept is not block for kept, block in zip(stored, blocks, strict=True)):
+        logger.warning("ai_tool_input_withheld_at_persistence")
+    return [_block_to_json(b) for b in stored]
 
 
 def _blocks_from_json(raws: list[dict[str, Any]]) -> list[ContentBlock]:

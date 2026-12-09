@@ -20,6 +20,11 @@ herd_common.config_redaction, the same rule execution applies to stored run
 arguments (CFG-EXEC-8), and marks the result with `redacted` and a fixed note.
 A result that cannot be masked is withheld, never sent as stored: a tool result
 reaches the model provider and is stored in assistant_messages.content_blocks.
+
+Tool input depth (issue #1914, AI-TOOL-14): a tool call whose input nests deeper
+than `JSON_OBJECT_MAX_DEPTH` levels is refused in dispatch() before any handler
+runs, and `withhold_deep_tool_inputs` puts a fixed placeholder in place of that
+input wherever the call is kept (the history the loop resends, the stored turn).
 """
 
 from __future__ import annotations
@@ -29,17 +34,19 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
 from herd_common.field_masking import keys_treated_as_password, password_field_keys
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 
 from app.config import settings
 from app.services import docs_sources, docs_web
 from app.services.docs_sources import DocsLookupError
+from app.services.llm_provider import ContentBlock, ToolUseBlock
 
 logger = logging.getLogger(__name__)
 
@@ -617,6 +624,39 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
         return json.dumps({"withheld": True, "note": REPLAY_WITHHELD_NOTE})
 
 
+TOOL_INPUT_WITHHELD_NOTE = (
+    "HERD withheld this tool call's input because it is nested deeper than "
+    f"{JSON_OBJECT_MAX_DEPTH} levels."
+)
+
+
+def tool_input_too_deep_refusal(tool_name: str) -> str:
+    """The tool error for a call whose input nests deeper than `JSON_OBJECT_MAX_DEPTH`
+    levels (issue #1914, AI-TOOL-14). It names the tool and the bound, never the
+    input; dispatch() builds it only for a tool HERD has a handler for, so the name
+    is always one of HERD's own."""
+    return (
+        f"{tool_name} input is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels; "
+        "call it again with a flatter input"
+    )
+
+
+def withhold_deep_tool_inputs(blocks: list[ContentBlock]) -> list[ContentBlock]:
+    """`blocks` as a new list in which every tool_use block whose input nests deeper
+    than `JSON_OBJECT_MAX_DEPTH` levels (the input itself level 1) is replaced by a
+    copy whose input is `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}`, the
+    shape a withheld replayed tool result takes (AI-TOOL-13); every other block is
+    kept as it is. The copy keeps the call's id and name, so its tool_result still
+    pairs with it when the history is resent (issue #1914, AI-TOOL-14)."""
+    return [
+        replace(block, input={"withheld": True, "note": TOOL_INPUT_WITHHELD_NOTE})
+        if isinstance(block, ToolUseBlock)
+        and nested_deeper_than(block.input, JSON_OBJECT_MAX_DEPTH)
+        else block
+        for block in blocks
+    ]
+
+
 def _holds_redacted_marker(node: Any) -> bool:
     """True when REDACTED_VALUE appears in any string or key of the payload."""
     if isinstance(node, str):
@@ -719,9 +759,12 @@ class ToolDispatcher:
         documentation tools carry the same gate: a docs call with every source
         disabled is refused here, and a read_doc naming the web source while
         AI_DOCS_WEB_ENABLED is false is refused in the handler for the same
-        reason. A device-id argument outside the reservation's device list is
-        refused here too, before the handler runs (_enforce_device_scope,
-        issue #1054). The
+        reason. An input nested deeper than JSON_OBJECT_MAX_DEPTH levels is
+        refused next, before the device scope check reads it and before any
+        handler runs, with a message naming only the tool and the bound, and
+        its argument summary is empty (issue #1914). A device-id argument
+        outside the reservation's device list is refused here too, before the
+        handler runs (_enforce_device_scope, issue #1054). The
         ToolError flows through the except branch into an is_error result the
         model can recover from; the finally block records all attempts (success,
         error, write-gate rejection) in call_log so the route can surface the
@@ -744,6 +787,8 @@ class ToolDispatcher:
         started = time.monotonic()
         error: str | None = None
         content: Any
+        # Issue #1914 (AI-TOOL-14): measured once, before anything reads the input.
+        too_deep = nested_deeper_than(tool_input, JSON_OBJECT_MAX_DEPTH)
         try:
             if tool_name in WRITE_TOOL_NAMES and not settings.ai_write_tools_enabled:
                 raise ToolError("write tools are disabled")
@@ -752,6 +797,8 @@ class ToolDispatcher:
             handler = getattr(self, f"_tool_{tool_name}", None)
             if handler is None:
                 raise ToolError(f"unknown tool: {tool_name}")
+            if too_deep:
+                raise ToolError(tool_input_too_deep_refusal(tool_name))
             await self._enforce_device_scope(tool_name, tool_input)
             content = await handler(tool_input)
         except ToolError as exc:
@@ -773,7 +820,8 @@ class ToolDispatcher:
             self.call_log.append(
                 ToolCallRecord(
                     name=tool_name,
-                    arguments_summary=_summarise_args(tool_input),
+                    # A deep input is summarized as nothing: its text is not walked.
+                    arguments_summary="" if too_deep else _summarise_args(tool_input),
                     duration_ms=duration_ms,
                     error=error,
                 )

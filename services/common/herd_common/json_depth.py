@@ -26,6 +26,9 @@ Who uses it:
   `nested_deeper_than`; `field_data_problem` keeps a walk of its own, by decision,
   since it names the first problem of three kinds (depth, a surrogate, a number that
   is not finite) in document order by key path, which a yes-or-no walk cannot.
+- ai-orchestrator, for model output rather than a caller's: an assistant tool call
+  whose input is deeper is refused before dispatch and kept with a placeholder input
+  (AI-TOOL-14), and a deeper topology proposal is no usable answer (AI-GEN-17).
 
 A row stored before the bound existed may be deeper. Inventory's device and port
 answers, execution's run answers, and user-profile's preferences answers read a stored

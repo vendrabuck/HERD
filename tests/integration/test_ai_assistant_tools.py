@@ -519,6 +519,42 @@ async def test_assistant_docs_lookup_on_the_mock_reads_the_manual(
     assert body["answer"] != prefix + "None"
 
 
+async def test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock(
+    base_url, admin_token, admin_reservation
+):
+    """Issue #1914 (AI-TOOL-14): a get_device call nested 5000 levels deep is refused
+    before it reaches inventory, the script answers with the refusal it read, the turn
+    is stored (the route answers 200, not 500), and the stored turn replays: the next
+    turn of the same conversation reads the device."""
+    require_ai_mock()
+    reservation, device = admin_reservation
+    refusal = "get_device input is nested deeper than 63 levels; call it again with a flatter input"
+
+    body = await _ask_on_the_mock(
+        base_url, admin_token, reservation["id"], f"herd-ai-mock:deep 5000 {device['id']}"
+    )
+
+    calls = [(c["name"], c["arguments_summary"], c["error"]) for c in body["tool_calls"]]
+    assert calls == [("get_device", "", refusal)], body
+    assert body["tool_iterations"] == 2
+    assert body["answer"] == f"herd-ai-mock answer: get_device refused the call: {refusal}"
+
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/reservations/{reservation['id']}/assistant",
+            json={
+                "question": f"herd-ai-mock:read {device['id']}",
+                "conversation_id": body["conversation_id"],
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    follow_up = resp.json()
+    assert follow_up["conversation_id"] == body["conversation_id"]
+    assert [(c["name"], c["error"]) for c in follow_up["tool_calls"]] == [("get_device", None)]
+    assert follow_up["answer"] == f"herd-ai-mock answer: the device is named {device['name']}"
+
+
 async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(
     base_url, admin_token, admin_reservation
 ):
