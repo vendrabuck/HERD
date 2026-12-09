@@ -451,6 +451,93 @@ describe("PurposeReviewPage", () => {
       });
       await waitFor(() => expect(acceptedBody).toEqual({ purpose_category: "training" }));
     });
+
+    // The group headings, read from each <details>'s <summary> in page order.
+    function groupHeadings(): string[] {
+      return Array.from(document.querySelectorAll("summary")).map(
+        (el) => (el.querySelector("span") as HTMLElement).textContent ?? "",
+      );
+    }
+
+    it("groups a withheld row with no top category under Suggestion not shown, never No suggestion", async () => {
+      mockReview([ITEM_1, WITHHELD_NO_TOP]);
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("withheld top")).closest("li") as HTMLElement;
+      const group = row.closest("details") as HTMLElement;
+      expect(within(group).getByText("Suggestion not shown").closest("summary")).not.toBeNull();
+      expect(groupHeadings()).toEqual(["QA and regression", "Suggestion not shown"]);
+      expect(screen.queryByText("No suggestion")).not.toBeInTheDocument();
+    });
+
+    it("keeps a category named like a fixed heading's key in its own group", async () => {
+      const namedWithheld = {
+        ...ITEM_1,
+        reservation_id: "r-5",
+        purpose: "named withheld",
+        purpose_suggestion: { ...SUGGESTION_QA, top_category: "withheld" },
+      };
+      const namedNone = {
+        ...ITEM_1,
+        reservation_id: "r-6",
+        purpose: "named none",
+        purpose_suggestion: { ...SUGGESTION_QA, top_category: "none" },
+      };
+      mockReview([namedWithheld, WITHHELD_NO_TOP, namedNone]);
+      renderWithProviders(<PurposeReviewPage />);
+      await screen.findByText("withheld top");
+      expect(groupHeadings().sort()).toEqual(["None", "Suggestion not shown", "Withheld"]);
+    });
+
+    it("shows why Accept is disabled as text in the row, named by its aria-describedby", async () => {
+      mockReview([ITEM_1, WITHHELD_NO_TOP]);
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("withheld top")).closest("li") as HTMLElement;
+      const accept = within(row).getByRole("button", { name: "Accept" });
+      const reason = within(row).getByText("The suggested category is not shown");
+      expect(reason.id).not.toBe("");
+      expect(accept).toHaveAttribute("aria-describedby", reason.id);
+      expect(accept).toHaveAccessibleDescription("The suggested category is not shown");
+      expect(accept).toHaveAttribute("title", "The suggested category is not shown");
+      expect(accept).toHaveClass("disabled:cursor-not-allowed");
+
+      // A row whose Accept is enabled gives no reason and describes nothing.
+      const other = screen.getByText("regression suite").closest("li") as HTMLElement;
+      const otherAccept = within(other).getByRole("button", { name: "Accept" });
+      expect(otherAccept).toBeEnabled();
+      expect(otherAccept).not.toHaveAttribute("aria-describedby");
+      expect(otherAccept).not.toHaveAttribute("title");
+      expect(within(other).queryByText("The suggested category is not shown")).toBeNull();
+      expect(screen.getAllByText("The suggested category is not shown")).toHaveLength(1);
+    });
+
+    it("treats a top category that is not a string as not shown", async () => {
+      const nonString = {
+        ...ITEM_1,
+        reservation_id: "r-7",
+        purpose: "number top",
+        purpose_suggestion: { ...SUGGESTION_QA, top_category: 7 },
+      };
+      mockReview([nonString]);
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("number top")).closest("li") as HTMLElement;
+      expect(groupHeadings()).toEqual(["No suggestion"]);
+      expect(within(row).getByRole("button", { name: "Accept" })).toBeDisabled();
+      expect(within(row).getByText("The suggested category is not shown")).toBeInTheDocument();
+    });
+
+    it("renders a distribution that is not a list as no distribution", async () => {
+      const objectDistribution = {
+        ...ITEM_1,
+        reservation_id: "r-8",
+        purpose: "object distribution",
+        purpose_suggestion: { ...SUGGESTION_QA, distribution: { qa_regression: 0.8 } },
+      };
+      mockReview([objectDistribution]);
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("object distribution")).closest("li") as HTMLElement;
+      expect(within(row).queryByText(/%$/)).not.toBeInTheDocument();
+      expect(within(row).getByRole("button", { name: "Accept" })).toBeEnabled();
+    });
   });
 
   it("renders pagination controls once total exceeds the page size", async () => {

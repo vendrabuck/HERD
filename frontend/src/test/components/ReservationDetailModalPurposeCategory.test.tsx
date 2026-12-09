@@ -298,9 +298,74 @@ describe("ReservationDetailModal AI purpose suggestion", () => {
   });
 
   it("shows no marker when the flag is false or missing", () => {
-    renderModal({ ...BASE, purpose_suggestion: SUGGESTION, purpose_suggestion_withheld: false });
+    const { unmount } = renderModal({
+      ...BASE,
+      purpose_suggestion: SUGGESTION,
+      purpose_suggestion_withheld: false,
+    });
     expect(screen.getByText(/AI suggested: Training 65%/)).toBeInTheDocument();
     expect(screen.queryByText("Values withheld")).not.toBeInTheDocument();
+    unmount();
+
+    // The key absent, as in an answer from before issue #1904.
+    const missing: Reservation = { ...BASE, purpose_suggestion: SUGGESTION };
+    expect("purpose_suggestion_withheld" in missing).toBe(false);
+    renderModal(missing);
+    expect(screen.getByText(/AI suggested: Training 65%/)).toBeInTheDocument();
+    expect(screen.queryByText("Values withheld")).not.toBeInTheDocument();
+  });
+
+  // The share shown is the top category's own entry, never the first entry's: the
+  // first entry need not be the top category, and a withheld answer can hold a
+  // distribution with no top category to name (RES-PURPOSE-17).
+  it("shows the top category's own share when the first entry is another category", () => {
+    renderModal({
+      ...BASE,
+      purpose_suggestion: {
+        ...SUGGESTION,
+        distribution: [
+          { category: "qa_regression", probability: 0.25 },
+          { category: "training", probability: 0.65 },
+        ],
+      },
+    });
+    expect(screen.getByText(/AI suggested:/)).toHaveTextContent(/^AI suggested: Training 65%$/);
+  });
+
+  it("shows no share when the top category is withheld but the distribution is kept", () => {
+    const { top_category: _t, ...rest } = SUGGESTION;
+    renderModal({
+      ...BASE,
+      purpose_suggestion: rest as typeof SUGGESTION,
+      purpose_suggestion_withheld: true,
+    });
+    expect(screen.getByText(/AI suggested:/)).toHaveTextContent(
+      /^AI suggested: category not shown$/,
+    );
+  });
+
+  it("shows no share when the top category is absent from the distribution", () => {
+    renderModal({
+      ...BASE,
+      purpose_suggestion: {
+        ...SUGGESTION,
+        distribution: [
+          { category: "qa_regression", probability: 0.25 },
+          { category: "other", probability: 0.1 },
+        ],
+      },
+    });
+    expect(screen.getByText(/AI suggested:/)).toHaveTextContent(/^AI suggested: Training$/);
+  });
+
+  it("says the category is not shown when the answer's top category is not a string", () => {
+    renderModal({
+      ...BASE,
+      purpose_suggestion: { ...SUGGESTION, top_category: 7 as unknown as string },
+    });
+    expect(screen.getByText(/AI suggested:/)).toHaveTextContent(
+      /^AI suggested: category not shown$/,
+    );
   });
 
   it("shows the suggestion for a third user too (read-only, same as the tag)", () => {

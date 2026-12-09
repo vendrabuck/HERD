@@ -52,3 +52,21 @@ export function suggestionTopCategory(
   const top = suggestion?.top_category;
   return typeof top === "string" ? top : null;
 }
+
+// The share of the top category the suggestion shows: the probability of the
+// distribution entry whose category is that top category, never simply the
+// first entry's. Null when no top category is shown, when no entry names it,
+// or when that entry carries no numeric probability; an entry that is not an
+// object is passed over.
+export function suggestionTopShare(
+  suggestion: PurposeClassification | null | undefined,
+): number | null {
+  const top = suggestionTopCategory(suggestion);
+  if (top === null) return null;
+  const entry: unknown = suggestionDistribution(suggestion).find(
+    (e: unknown) =>
+      typeof e === "object" && e !== null && (e as { category?: unknown }).category === top,
+  );
+  const probability = (entry as { probability?: unknown } | undefined)?.probability;
+  return typeof probability === "number" ? probability : null;
+}

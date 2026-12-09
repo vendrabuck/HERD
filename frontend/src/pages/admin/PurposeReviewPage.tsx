@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import {
   useAcceptPurposeSuggestion,
@@ -53,16 +53,27 @@ export function PurposeReviewPage() {
   const state = loadState(reviewQuery, () => items.length === 0);
   const total = data?.total ?? 0;
 
+  // Rows are grouped by the top category the answer shows. A row with none shown
+  // goes under one of two fixed headings: "Suggestion not shown" when the answer
+  // withheld part of its suggestion (RES-PURPOSE-17), "No suggestion" otherwise.
+  // The map key carries a prefix so a category named like a fixed heading's key
+  // never shares its group.
   const groups = useMemo(() => {
-    const byCategory = new Map<string, PurposeReviewItem[]>();
+    const byKey = new Map<string, { heading: string; rows: PurposeReviewItem[] }>();
     for (const item of items) {
-      const key = suggestionTopCategory(item.purpose_suggestion) ?? "unknown";
-      const list = byCategory.get(key);
-      if (list) list.push(item);
-      else byCategory.set(key, [item]);
+      const top = suggestionTopCategory(item.purpose_suggestion);
+      const [key, heading] =
+        top !== null
+          ? [`category:${top}`, purposeCategoryLabel(top)]
+          : item.purpose_suggestion_withheld === true
+            ? ["withheld", "Suggestion not shown"]
+            : ["none", "No suggestion"];
+      const group = byKey.get(key);
+      if (group) group.rows.push(item);
+      else byKey.set(key, { heading, rows: [item] });
     }
-    return Array.from(byCategory.entries())
-      .map(([category, rows]) => ({ category, rows }))
+    return Array.from(byKey.entries())
+      .map(([key, group]) => ({ key, ...group }))
       .sort((a, b) => b.rows.length - a.rows.length);
   }, [items]);
 
@@ -167,16 +178,12 @@ export function PurposeReviewPage() {
           <div className="space-y-3">
             {groups.map((group) => (
               <details
-                key={group.category}
+                key={group.key}
                 open
                 className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden"
               >
                 <summary className="px-4 py-3 border-b border-gray-200 cursor-pointer text-sm font-semibold text-gray-900 flex items-center justify-between list-none">
-                  <span>
-                    {group.category === "unknown"
-                      ? "No suggestion"
-                      : purposeCategoryLabel(group.category)}
-                  </span>
+                  <span>{group.heading}</span>
                   <span className="text-xs font-normal text-gray-500">{group.rows.length}</span>
                 </summary>
                 <ul className="divide-y divide-gray-100">
@@ -202,6 +209,9 @@ export function PurposeReviewPage() {
   );
 }
 
+// Why Accept is disabled on a row whose answer shows no top category.
+const ACCEPT_UNAVAILABLE_REASON = "The suggested category is not shown";
+
 function PurposeReviewRow({
   item,
   categories,
@@ -222,6 +232,9 @@ function PurposeReviewRow({
   // that holds no top category has nothing the admin saw to accept, so only an
   // explicit category (Accept as...) or Dismiss is offered.
   const acceptable = suggestionTopCategory(item.purpose_suggestion) !== null;
+  // The reason a disabled Accept gives is shown as text in the row and named by
+  // its aria-describedby: a keyboard user never reaches a disabled button's title.
+  const acceptReasonId = useId();
   const start = new Date(item.start_time).toLocaleDateString();
   const end = new Date(item.end_time).toLocaleDateString();
 
@@ -260,8 +273,9 @@ function PurposeReviewRow({
           type="button"
           onClick={() => onAccept(null)}
           disabled={!acceptable}
-          title={acceptable ? undefined : "The suggested category is not shown"}
-          className="text-xs px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:hover:bg-blue-600"
+          title={acceptable ? undefined : ACCEPT_UNAVAILABLE_REASON}
+          aria-describedby={acceptable ? undefined : acceptReasonId}
+          className="text-xs px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-blue-600"
         >
           Accept
         </button>
@@ -287,6 +301,11 @@ function PurposeReviewRow({
         >
           Dismiss
         </button>
+        {!acceptable && (
+          <span id={acceptReasonId} className="text-xs text-gray-500">
+            {ACCEPT_UNAVAILABLE_REASON}
+          </span>
+        )}
       </div>
     </li>
   );

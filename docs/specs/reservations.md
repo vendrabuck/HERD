@@ -1237,11 +1237,12 @@ routes in section 5; background work `purpose_classify_loop` every
   breaks any part of the rule above. It is logged as one WARNING with the fixed action
   `purpose_classify_bad_body`, a fixed `reason` (`not_json`, `too_deep`, `wrong_shape`,
   or `bad_text`), and the parsed top-level type's name as `body_type`, never body or
-  exception text. An object with a string `top_category` is judged for depth first,
-  with the one depth walk (`nested_deeper_than`, issue #1906), so one nested past 32
-  levels is `too_deep` whatever else it holds. The shared read of issue #1577 refuses a number that is not finite
+  exception text. The shared read of issue #1577 refuses a number that is not finite
   and an unpaired surrogate before the shape check, so those two are logged `not_json`
-  with `body_type` null; `bad_text` is a NUL. \
+  with `body_type` null, however deep the body; `bad_text` is a NUL. An object with a
+  string `top_category` is judged for depth first, with the one depth walk
+  (`nested_deeper_than`, issue #1906), so one nested past 32 levels that also holds a
+  NUL is logged `too_deep`, never `bad_text`. \
   Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `_bump_purpose_classify_attempts`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
   Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`)
 - **RES-PURPOSE-8.** A 200 whose body is a usable suggestion (RES-PURPOSE-7) stores it
@@ -1325,13 +1326,18 @@ routes in section 5; background work `purpose_classify_loop` every
   so one nested past the bound, which the answer leaves out, is refused with the 422
   of RES-PURPOSE-1 and nothing is written; dismiss sets only its time and Classify now
   answers 409 `already_suggested`. The review page marks such a row `Values withheld`
-  with the marker of INV-DEV-20 and disables its Accept when the answer holds no
-  `top_category` (Accept as and Dismiss stay); the reservation detail marks it the same
-  way and shows only the category and share the answer holds. A flag that is false or
-  missing shows no marker. No browser end-to-end test covers this: no route stores
+  with the marker of INV-DEV-20 and disables its Accept when the answer holds no string
+  `top_category` (Accept as and Dismiss stay), saying why in the row as the text `The
+  suggested category is not shown`, which the button names as its description; it
+  groups a row with no string `top_category` under `Suggestion not shown` when the
+  flag is true and under `No suggestion` otherwise, each apart from any category's
+  group. The reservation detail marks it the same way and shows the top category only
+  when the answer holds a string one, and a share only beside a shown top category:
+  the probability of the distribution entry that names it, never the first entry's,
+  and none when no entry does. A flag that is false or missing shows no marker. No browser end-to-end test covers this: no route stores
   such a suggestion, so no test can seed one through the stack. \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`answer_stored_suggestion`, `PurposeReviewItem`, `ReservationResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`); `services/reservations/app/services/purpose_service.py` (`accept_purpose_suggestion`); `frontend/src/pages/admin/PurposeReviewPage.tsx` (`PurposeReviewRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/purposeClassify.ts` (`suggestionDistribution`, `suggestionTopCategory`) \
-  Pinned by: `services/reservations/tests/test_purpose_suggestion_depth.py` (`test_the_review_list_answers_a_suggestion_stored_past_the_bound_beside_a_shallow_one`, `test_every_reservation_answer_reads_a_suggestion_stored_past_the_bound_withheld`, `test_a_suggestion_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_a_reservation_with_no_suggestion_answers_the_flag_false`, `test_a_suggestion_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_accept_null_on_a_withheld_suggestion_takes_the_stored_top_category`, `test_accept_null_refuses_a_top_category_left_out_of_the_answer_and_writes_nothing`, `test_classify_now_on_a_withheld_suggestion_is_409_and_writes_nothing`); `services/reservations/tests/test_purpose_suggestion_reset_live_pg.py` (`test_a_suggestion_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `frontend/src/test/pages/PurposeReviewPage.test.tsx` (`an item answered with purpose_suggestion_withheld (RES-PURPOSE-17, #1904)`); `frontend/src/test/components/ReservationDetailModalPurposeCategory.test.tsx` (`marks a suggestion answered with keys withheld, showing only what the answer holds (RES-PURPOSE-17)`, `says the category is not shown when the withheld answer has none`, `shows no marker when the flag is false or missing`)
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`answer_stored_suggestion`, `PurposeReviewItem`, `ReservationResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`); `services/reservations/app/services/purpose_service.py` (`accept_purpose_suggestion`); `frontend/src/pages/admin/PurposeReviewPage.tsx` (`PurposeReviewRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/purposeClassify.ts` (`suggestionDistribution`, `suggestionTopCategory`, `suggestionTopShare`) \
+  Pinned by: `services/reservations/tests/test_purpose_suggestion_depth.py` (`test_the_review_list_answers_a_suggestion_stored_past_the_bound_beside_a_shallow_one`, `test_every_reservation_answer_reads_a_suggestion_stored_past_the_bound_withheld`, `test_a_suggestion_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_a_reservation_with_no_suggestion_answers_the_flag_false`, `test_a_suggestion_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_accept_null_on_a_withheld_suggestion_takes_the_stored_top_category`, `test_accept_null_refuses_a_top_category_left_out_of_the_answer_and_writes_nothing`, `test_classify_now_on_a_withheld_suggestion_is_409_and_writes_nothing`); `services/reservations/tests/test_purpose_suggestion_reset_live_pg.py` (`test_a_suggestion_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `frontend/src/test/pages/PurposeReviewPage.test.tsx` (`an item answered with purpose_suggestion_withheld (RES-PURPOSE-17, #1904)`); `frontend/src/test/components/ReservationDetailModalPurposeCategory.test.tsx` (`marks a suggestion answered with keys withheld, showing only what the answer holds (RES-PURPOSE-17)`, `says the category is not shown when the withheld answer has none`, `shows no marker when the flag is false or missing`, `shows the top category's own share when the first entry is another category`, `shows no share when the top category is withheld but the distribution is kept`, `shows no share when the top category is absent from the distribution`, `says the category is not shown when the answer's top category is not a string`); `frontend/src/test/lib/purposeClassify.test.ts` (`suggestionTopCategory`, `suggestionDistribution`, `suggestionTopShare`)
 
 **Out of scope.** The classifier, its prompt, and its feature gate are
 ai-orchestrator's (`ai-features.md`, [AI_PURPOSE_CLASSIFICATION.md](../AI_PURPOSE_CLASSIFICATION.md)).

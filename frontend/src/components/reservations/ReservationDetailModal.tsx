@@ -23,8 +23,8 @@ import {
   PURPOSE_CLASSIFY_NOT_ELIGIBLE_MESSAGE,
   PURPOSE_CLASSIFY_OUTCOME_MESSAGES,
   purposeClassifySuccessMessage,
-  suggestionDistribution,
   suggestionTopCategory,
+  suggestionTopShare,
 } from "@/lib/purposeClassify";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
@@ -168,13 +168,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     }
   };
   // A suggestion answered with keys withheld (RES-PURPOSE-17) can miss its top
-  // category or its distribution; each is shown only when the answer holds it.
+  // category or its distribution; each is shown only when the answer holds it,
+  // and the share shown is the top category's own entry, never another one's.
   const suggestedTop = suggestionTopCategory(reservation.purpose_suggestion);
-  const suggestedFirst = suggestionDistribution(reservation.purpose_suggestion)[0];
-  const suggestedShare =
-    typeof suggestedFirst?.probability === "number"
-      ? Math.round(suggestedFirst.probability * 100)
-      : null;
+  const suggestedTopShare = suggestionTopShare(reservation.purpose_suggestion);
+  const suggestedShare = suggestedTopShare !== null ? Math.round(suggestedTopShare * 100) : null;
   const canClassifyAct =
     isAdminRole(user?.role) &&
     canClassifyPurpose(reservation) &&
