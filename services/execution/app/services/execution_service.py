@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.execution_command import ExecutionCommand
-from app.models.execution_run import ExecutionRun
+from app.models.execution_run import ExecutionRun, RunInitiator
 from app.services.driver_loader import (
     DriverPackageError,
     driver_load_failure_text,
@@ -56,7 +56,23 @@ async def create_execution_run(
     dedupe_key: str | None = None,
     dry_run: bool = False,
     config_version_id: uuid.UUID | None = None,
+    *,
+    initiator: RunInitiator,
+    retried_by: uuid.UUID | None = None,
 ) -> ExecutionRun:
+    """Write a run row, PENDING, and return it.
+
+    `initiator` is required and has no default (issue #1937, CFG-RUN-10): every writer
+    says what started the run, in the same INSERT as the row. A value outside
+    `RunInitiator`, and `unknown` (the value only migration 0027 writes), raise
+    ValueError before anything is written. `retried_by` is the retrying admin's id,
+    given exactly when the initiator is `retry`; anything else raises ValueError.
+    """
+    initiator = RunInitiator(initiator)
+    if initiator is RunInitiator.UNKNOWN:
+        raise ValueError("a run's initiator must name what started it, not 'unknown'")
+    if (initiator is RunInitiator.RETRY) != (retried_by is not None):
+        raise ValueError("retried_by is given exactly when the initiator is 'retry'")
     input_params = dict(input_params)
     # The keyword arguments are kept for queryability in a MASKED form only
     # (herd_common.config_redaction): a `configure` call's arguments are the
@@ -89,6 +105,8 @@ async def create_execution_run(
         status="PENDING",
         reservation_id=reservation_id,
         user_id=user_id,
+        initiator=initiator.value,
+        retried_by=retried_by,
         input_params=input_params,
         port_a=port_a,
         port_b=port_b,
@@ -282,15 +300,26 @@ async def list_execution_runs(
     skip: int = 0,
     limit: int = 50,
     visible_device_ids: set[uuid.UUID] | None = None,
+    initiators: list[RunInitiator] | None = None,
+    exclude_initiators: list[RunInitiator] | None = None,
 ) -> tuple[list[ExecutionRun], int]:
     """Filter, count, and page execution runs, newest first.
 
     `visible_device_ids` None means no device filter (an admin); a set keeps only
     runs on those devices, an empty set none, so the count and the page agree.
+    `initiators` keeps runs whose initiator is any of them and `exclude_initiators`
+    drops runs whose initiator is any of them (CFG-RUN-2); None or an empty list is
+    no filter. Every filter narrows the visibility filter, never widens it.
     """
     query = select(ExecutionRun)
     if visible_device_ids is not None:
         query = query.where(ExecutionRun.device_id.in_(visible_device_ids))
+    if initiators:
+        query = query.where(ExecutionRun.initiator.in_([RunInitiator(v).value for v in initiators]))
+    if exclude_initiators:
+        query = query.where(
+            ExecutionRun.initiator.not_in([RunInitiator(v).value for v in exclude_initiators])
+        )
     if device_id is not None:
         query = query.where(ExecutionRun.device_id == device_id)
     if reservation_id is not None:
@@ -669,8 +698,15 @@ async def run_driver_action(
     method_kwargs: dict | None = None,
     dry_run: bool = False,
     config_version_id: uuid.UUID | None = None,
+    *,
+    initiator: RunInitiator,
+    retried_by: uuid.UUID | None = None,
 ) -> ExecutionRun:
-    """Core execution logic: build context, load driver, run in sandbox, record result."""
+    """Core execution logic: build context, load driver, run in sandbox, record result.
+
+    `initiator` (required, no default) and `retried_by` are written on the run as
+    `create_execution_run` takes them (CFG-RUN-10).
+    """
     _assert_action_permitted(device_data, action)
     device_id = uuid.UUID(device_data["id"])
     driver_id = uuid.UUID(device_data["driver_id"])
@@ -725,6 +761,8 @@ async def run_driver_action(
         method_kwargs=method_kwargs,
         dry_run=dry_run,
         config_version_id=config_version_id,
+        initiator=initiator,
+        retried_by=retried_by,
     )
     run_id = run.id
 

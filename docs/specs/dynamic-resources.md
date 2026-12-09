@@ -795,8 +795,9 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_execute_dynamic_teardown`, `_run_recipe_step`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_rerun_retries_a_failed_keyed_destroy`)
 - **DYN-DESTROY-16.** Teardown runs as the event's `user_id`, and its run records carry
-  the row's `hypervisor_id` as device id. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
+  the row's `hypervisor_id` as device id and the initiator `dynamic_instance`, as every
+  recipe step's run does (CFG-RUN-10), so they do not read as runs that user started. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_run_recipe_step`) \
   Pinned by: none
 - **DYN-DESTROY-17.** A 5xx or transport error, or a 401 or 403 (an
   `INTERNAL_API_TOKEN` rotation), reading the row's template, hypervisor, or secret

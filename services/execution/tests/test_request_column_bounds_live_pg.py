@@ -136,7 +136,7 @@ def _run(**values) -> ExecutionRun:
         status="PENDING",
         user_id=uuid.uuid4(),
         input_params={},
-        **{"action": "configure", **values},
+        **{"action": "configure", "initiator": "user", **values},
     )
 
 

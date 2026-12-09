@@ -64,6 +64,7 @@ const REPORT = {
   total_hours: 42.5,
   total_reservations: 7,
   execution_run_count: 3,
+  health_poll_run_count: 1440,
   by_user: [
     { user_id: "user-aaaa1111", owner_name: "alice", reservation_count: 4, hours: 30.0 },
     { user_id: "user-bbbb2222", owner_name: "", reservation_count: 3, hours: 12.5 },

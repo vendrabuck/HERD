@@ -115,6 +115,7 @@ async def _seed(input_params: dict, status: str = "SUCCESS") -> str:
             status=status,
             user_id=uuid.UUID(USER_ID),
             input_params=input_params,
+            initiator="user",
         )
         session.add(run)
         await session.commit()
@@ -250,6 +251,7 @@ def test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing(caplog, a
         "action": "configure",
         "status": "SUCCESS",
         "user_id": uuid.UUID(USER_ID),
+        "initiator": "user",
         "input_params": _stored(300),
         "created_at": "2026-12-01T00:00:00Z",
     }

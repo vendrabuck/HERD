@@ -950,8 +950,99 @@ async def test_an_execution_answer_the_report_cannot_use_is_a_null_run_count(
         _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
         runs = router.get(url__startswith=EXECUTION_RUNS_URL).mock(return_value=answer(200, body))
         resp = await _report(admin_client, "json")
-    assert runs.call_count == 1
+    assert runs.call_count == 2
     assert resp.status_code == 200, resp.text
     assert resp.json()["execution_run_count"] is None
+    assert resp.json()["health_poll_run_count"] is None
     assert resp.json()["fleet"]["device_count"] == 1
     assert_nothing_leaked(resp.text, caplog.text)
+
+
+# --- Issue #1937: the run count leaves out HERD's own polls and device checks --------
+
+RUN_COUNT_TOTAL = 5
+POLL_COUNT_TOTAL = 1440
+
+
+def _runs_by_initiator_filter(seen: list[httpx.Request], fail: str | None = None, how=None):
+    """Answer execution's GET /runs by which initiator filter the request carries:
+    `exclude` (the headline count) or `polls` (the health-poll count). The one named in
+    `fail` answers `how` (an httpx.Response, or an exception to raise)."""
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        params = request.url.params
+        kind = "polls" if params.get_list("initiator") else "exclude"
+        if kind == fail:
+            if isinstance(how, Exception):
+                raise how
+            return how
+        total = POLL_COUNT_TOTAL if kind == "polls" else RUN_COUNT_TOTAL
+        return httpx.Response(200, json={"items": [], "total": total, "skip": 0, "limit": 1})
+
+    return _answer
+
+
+@pytest.mark.asyncio
+async def test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own(
+    admin_client,
+):
+    """OPS-REPORT-12: `execution_run_count` is execution's total for the window with
+    `exclude_initiator=health_poll&exclude_initiator=device_check`, and
+    `health_poll_run_count` its total with `initiator=health_poll`, both asked with the
+    caller's token over the window in UTC, one run per page."""
+    seen: list[httpx.Request] = []
+    with respx.mock(assert_all_called=False) as router:
+        _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
+        router.get(url__startswith=EXECUTION_RUNS_URL).mock(
+            side_effect=_runs_by_initiator_filter(seen)
+        )
+        resp = await _report(admin_client, "json")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["execution_run_count"] == RUN_COUNT_TOTAL
+    assert resp.json()["health_poll_run_count"] == POLL_COUNT_TOTAL
+    sent = sorted((sorted(r.url.params.multi_items()) for r in seen), key=lambda items: len(items))
+    window = [
+        ("created_after", WINDOW_START.isoformat()),
+        ("created_before", WINDOW_END.isoformat()),
+        ("limit", "1"),
+    ]
+    assert sent == [
+        sorted([*window, ("initiator", "health_poll")]),
+        sorted(
+            [*window, ("exclude_initiator", "health_poll"), ("exclude_initiator", "device_check")]
+        ),
+    ]
+    assert all(r.headers["Authorization"] == CALLER_BEARER for r in seen)
+    assert all(str(r.url).startswith(f"{EXECUTION_RUNS_URL}?") for r in seen)
+
+
+FAILED_COUNT_ANSWERS = {
+    "transport": httpx.ConnectError("refused"),
+    "non_200": httpx.Response(503, text="down"),
+    "not_an_object": httpx.Response(200, json=[1]),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["exclude", "polls"])
+@pytest.mark.parametrize("how", FAILED_COUNT_ANSWERS.values(), ids=FAILED_COUNT_ANSWERS.keys())
+async def test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it(
+    admin_client, failing, how
+):
+    """OPS-REPORT-12: each count is null when its own read fails, the other count and
+    the rest of the report unaffected."""
+    seen: list[httpx.Request] = []
+    with respx.mock(assert_all_called=False) as router:
+        _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
+        router.get(url__startswith=EXECUTION_RUNS_URL).mock(
+            side_effect=_runs_by_initiator_filter(seen, failing, how)
+        )
+        resp = await _report(admin_client, "json")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(seen) == 2
+    assert (body["execution_run_count"], body["health_poll_run_count"]) == (
+        (None, POLL_COUNT_TOTAL) if failing == "exclude" else (RUN_COUNT_TOTAL, None)
+    )
+    assert body["fleet"]["device_count"] == 1

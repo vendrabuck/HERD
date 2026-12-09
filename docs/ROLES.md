@@ -1459,8 +1459,11 @@ Authorization: Bearer <token>
 ```
 
 Supports query params: `device_id`, `reservation_id`, `status`, `created_after`,
-`created_before` (ISO 8601 timestamps bounding the run's creation time), `skip`, and
-`limit` (default 50, at most 500).
+`created_before` (ISO 8601 timestamps bounding the run's creation time), `initiator`
+and `exclude_initiator` (each repeatable; what started the run, one of `user`,
+`api_token`, `scheduled_apply`, `retry`, `health_poll`, `device_check`, `wiring`,
+`dynamic_instance`, `unknown`; any other value is 422), `skip`, and `limit` (default
+50, at most 500).
 
 Auth: admin or superadmin can list with any combination of filters (including
 the unscoped form with no `reservation_id`). Non-admin callers must supply a

@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.models.execution_run import ExecutionRun
+from app.models.execution_run import ExecutionRun, RunInitiator
 from app.models.vlan_assignment import VlanAssignment
 from app.schemas.command_log import CommandLogEntry
 from app.schemas.execution import (
@@ -121,6 +121,18 @@ async def _user_has_acl_manage(
         authorization=authorization,
         acl_service_url=settings.acl_service_url,
     )
+
+
+def execute_initiator(payload: dict) -> RunInitiator:
+    """The initiator of a run `POST /execute` writes (CFG-RUN-10).
+
+    `api_token` exactly when the caller's JWT carries the claim `auth_source` equal to
+    the string `api_token` (auth puts it in the token an API token is exchanged for and
+    in no other), `user` for any other token, a login session's included.
+    """
+    if payload.get("auth_source") == "api_token":
+        return RunInitiator.API_TOKEN
+    return RunInitiator.USER
 
 
 async def _user_owns_reservation(reservation_id: uuid.UUID, authorization: str | None) -> bool:
@@ -286,6 +298,8 @@ async def list_runs(
     status_filter: ColumnText | None = Query(None, alias="status"),
     created_after: datetime | None = Query(None),
     created_before: datetime | None = Query(None),
+    initiator: list[RunInitiator] | None = Query(None),
+    exclude_initiator: list[RunInitiator] | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
     visible_device_ids: set[uuid.UUID] | None = Depends(_authorize_runs_list),
@@ -294,7 +308,9 @@ async def list_runs(
     """List execution runs. Admin (any filter) or reservation owner (with reservation_id).
 
     A non-admin's list holds only runs on devices they may see; the filter is in
-    the query, so `total` and paging count only those runs.
+    the query, so `total` and paging count only those runs. `initiator` (repeatable)
+    keeps runs started by any of the values named, `exclude_initiator` (repeatable)
+    drops runs started by any of them; a value outside `RunInitiator` is 422.
     """
     items, total = await list_execution_runs(
         db,
@@ -306,6 +322,8 @@ async def list_runs(
         skip=skip,
         limit=limit,
         visible_device_ids=visible_device_ids,
+        initiators=initiator,
+        exclude_initiators=exclude_initiator,
     )
     return PaginatedExecutionRunResponse(items=items, total=total, skip=skip, limit=limit)
 
@@ -411,7 +429,9 @@ async def device_check(
     template_data = await fetch_template(device_data["template_id"])
 
     # Execute login, then status, then logout.
-    login_run = await run_driver_action(db, device_data, template_data, "login", body.user_id)
+    login_run = await run_driver_action(
+        db, device_data, template_data, "login", body.user_id, initiator=RunInitiator.DEVICE_CHECK
+    )
     if login_run.status != "SUCCESS":
         return DeviceCheckResponse(
             run_id=login_run.id,
@@ -420,7 +440,9 @@ async def device_check(
             error=login_run.error,
         )
 
-    status_run = await run_driver_action(db, device_data, template_data, "status", body.user_id)
+    status_run = await run_driver_action(
+        db, device_data, template_data, "status", body.user_id, initiator=RunInitiator.DEVICE_CHECK
+    )
 
     # The answer is built from the status run BEFORE logout runs (issue #1702):
     # a logout whose sandbox call raises is finished by `_fail_run_unexpected`,
@@ -444,7 +466,9 @@ async def device_check(
             error=status_run.error,
         )
 
-    await run_driver_action(db, device_data, template_data, "logout", body.user_id)
+    await run_driver_action(
+        db, device_data, template_data, "logout", body.user_id, initiator=RunInitiator.DEVICE_CHECK
+    )
 
     return answer
 
@@ -506,6 +530,7 @@ async def manual_execute(
         method_kwargs=body.method_kwargs,
         dry_run=body.dry_run,
         config_version_id=body.config_version_id,
+        initiator=execute_initiator(payload),
     )
     return run
 
@@ -553,6 +578,7 @@ async def internal_execute(
         method_kwargs=body.method_kwargs,
         dry_run=body.dry_run,
         config_version_id=body.config_version_id,
+        initiator=RunInitiator.SCHEDULED_APPLY,
     )
 
 
@@ -628,11 +654,15 @@ async def _recover_masked_kwargs(run: ExecutionRun, authorization: str | None) -
 @router.post("/runs/{run_id}/retry", response_model=ExecutionRunResponse)
 async def retry_run(
     run_id: uuid.UUID,
-    _: dict = Depends(require_admin),
+    admin: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     authorization: str | None = Header(None),
 ):
-    """Retry a failed execution run. Admin only."""
+    """Retry a failed execution run. Admin only.
+
+    The new run keeps the original run's user (CFG-RUN-5); its initiator is `retry`
+    and its `retried_by` is the retrying admin's JWT subject (CFG-RUN-10).
+    """
     original = await get_execution_run(db, run_id)
     if not original:
         raise HTTPException(status_code=404, detail=RUN_NOT_FOUND_DETAIL)
@@ -681,6 +711,8 @@ async def retry_run(
         method_kwargs=original_kwargs,
         dry_run=recorded_dry_run,
         config_version_id=config_version_id,
+        initiator=RunInitiator.RETRY,
+        retried_by=uuid.UUID(admin["sub"]),
     )
     return run
 

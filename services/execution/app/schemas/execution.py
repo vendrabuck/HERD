@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.models.execution_run import ACTION_MAX_LENGTH, PORT_MAX_LENGTH
+from app.models.execution_run import ACTION_MAX_LENGTH, PORT_MAX_LENGTH, RunInitiator
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,12 @@ class ExecutionRunResponse(BaseModel):
     status: str
     reservation_id: uuid.UUID | None = None
     user_id: uuid.UUID
+    # What started the run (CFG-RUN-10): one `RunInitiator` value, `unknown` only on a
+    # run written before the record existed whose writer cannot be told from the row.
+    initiator: RunInitiator
+    # The admin whose retry started the run; null on every run whose initiator is not
+    # `retry` (CFG-RUN-5).
+    retried_by: uuid.UUID | None = None
     input_params: dict
     # True when the stored input_params nests deeper than JSON_OBJECT_MAX_DEPTH levels
     # and `input_params` leaves out the top-level keys that make it so (CFG-RUN-9):
@@ -80,7 +86,7 @@ class ExecutionRunResponse(BaseModel):
     def serialize_uuid(self, value: uuid.UUID) -> str:
         return str(value)
 
-    @field_serializer("reservation_id")
+    @field_serializer("reservation_id", "retried_by")
     def serialize_optional_uuid(self, value: uuid.UUID | None) -> str | None:
         return str(value) if value else None
 

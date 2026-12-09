@@ -798,16 +798,30 @@ def rollup_by_group(
     return sorted(buckets, key=lambda b: b.hours, reverse=True)
 
 
-async def fetch_execution_run_count(
+# Execution's run initiators (its `RunInitiator`, CFG-RUN-10) the report names. The
+# headline run count leaves out HERD's own device checks; the polls are counted on
+# their own (OPS-REPORT-12, issue #1937).
+HEALTH_POLL_INITIATOR = "health_poll"
+DEVICE_CHECK_INITIATOR = "device_check"
+RUN_COUNT_EXCLUDED_INITIATORS = (HEALTH_POLL_INITIATOR, DEVICE_CHECK_INITIATOR)
+
+
+async def _fetch_run_total(
     window_start: datetime,
     window_end: datetime,
     auth_header: str | None,
+    initiator_params: dict[str, list[str]],
+    label: str,
+    unusable_action: str,
 ) -> int | None:
-    """Query the execution service for the number of runs started in the window.
+    """Ask execution's `GET /runs` for the `total` of the runs created in the window
+    that `initiator_params` keeps, with the caller's token and 5 seconds.
 
-    Returns None if the execution service is unreachable, responds with an error,
-    or answers a 200 whose body does not parse or is not an object (issue #1577).
-    The report remains useful either way; the caller decides how to render a None.
+    Returns None without a token, when execution is unreachable or answers a
+    non-200, or when it answers a 200 whose body does not parse or is not an object
+    (issue #1577), or whose `total` is not an integer. `label` names the count in the
+    log lines (`run-count`, `health-poll run-count`), and `unusable_action` is the
+    `action` of the line logged for a body that cannot be read.
     """
     if not auth_header:
         return None
@@ -819,16 +833,17 @@ async def fetch_execution_run_count(
                     "created_after": window_start.isoformat(),
                     "created_before": window_end.isoformat(),
                     "limit": 1,
+                    **initiator_params,
                 },
                 headers={"Authorization": auth_header},
             )
     except httpx.HTTPError as exc:
         logger.warning(
-            "execution service unreachable for run-count lookup (%s)", failure_label(exc)
+            "execution service unreachable for %s lookup (%s)", label, failure_label(exc)
         )
         return None
     if resp.status_code != 200:
-        logger.warning("execution run-count returned %s", resp.status_code)
+        logger.warning("execution %s returned %s", label, resp.status_code)
         return None
     try:
         data = read_json_body(resp, expect=dict)
@@ -836,13 +851,54 @@ async def fetch_execution_run_count(
         # Issue #1577: a 200 that does not parse or is not an object is the same
         # null as an execution that cannot answer (OPS-REPORT-12).
         logger.warning(
-            "execution run-count answered a body that could not be read (%s)",
+            "execution %s answered a body that could not be read (%s)",
+            label,
             exc.reason,
-            extra={"action": "execution_run_count_unusable", "reason": exc.reason},
+            extra={"action": unusable_action, "reason": exc.reason},
         )
         return None
     total = data.get("total")
     return int(total) if isinstance(total, int) else None
+
+
+async def fetch_execution_run_count(
+    window_start: datetime,
+    window_end: datetime,
+    auth_header: str | None,
+) -> int | None:
+    """The number of runs created in the window that HERD's own health polls and
+    device checks did not start (OPS-REPORT-12): execution's `GET /runs` with
+    `exclude_initiator=health_poll&exclude_initiator=device_check`.
+
+    None when execution cannot answer, as `_fetch_run_total` says; the report
+    remains useful either way and the caller decides how to render a None.
+    """
+    return await _fetch_run_total(
+        window_start,
+        window_end,
+        auth_header,
+        {"exclude_initiator": list(RUN_COUNT_EXCLUDED_INITIATORS)},
+        "run-count",
+        "execution_run_count_unusable",
+    )
+
+
+async def fetch_health_poll_run_count(
+    window_start: datetime,
+    window_end: datetime,
+    auth_header: str | None,
+) -> int | None:
+    """The number of runs the health poll created in the window (OPS-REPORT-12):
+    execution's `GET /runs` with `initiator=health_poll`. None when execution cannot
+    answer, as `_fetch_run_total` says."""
+    return await _fetch_run_total(
+        window_start,
+        window_end,
+        auth_header,
+        {"initiator": [HEALTH_POLL_INITIATOR]},
+        "health-poll run-count",
+        "health_poll_run_count_unusable",
+    )
 
 
 def report_to_csv(report: UtilizationReport, section: str) -> str:

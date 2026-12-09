@@ -237,7 +237,12 @@ async def test_run_driver_action_keeps_password_fields_named_like_recipe_keys_ou
     caplog.set_level(logging.DEBUG)
     async with TestSessionLocal() as db:
         run = await run_driver_action(
-            db, device, _password_template(DEVICE_FIELDS), "status", uuid.UUID(USER_ID)
+            db,
+            device,
+            _password_template(DEVICE_FIELDS),
+            "status",
+            uuid.UUID(USER_ID),
+            initiator="user",
         )
     assert run.status == "SUCCESS", run.error
     stored = await _stored_inputs()
@@ -361,7 +366,9 @@ async def test_run_driver_action_carries_a_text_field_beside_its_key_upper_cased
         "sections": [{"name": "S", "fields": [{"key": "host", "type": "string"}]}],
     }
     async with TestSessionLocal() as db:
-        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+        run = await run_driver_action(
+            db, device, template, "status", uuid.UUID(USER_ID), initiator="user"
+        )
     assert run.status == "SUCCESS", run.error
     [env] = children
     assert env["HERD_HOST"] == "10.0.0.5"
@@ -390,7 +397,9 @@ async def test_run_driver_action_on_a_dynamic_instance_carries_its_recipe_attrib
         "sections": [{"name": "S", "fields": [{"key": "root_password", "type": "password"}]}],
     }
     async with TestSessionLocal() as db:
-        run = await run_driver_action(db, device, template, "status", uuid.UUID(USER_ID))
+        run = await run_driver_action(
+            db, device, template, "status", uuid.UUID(USER_ID), initiator="user"
+        )
     assert run.status == "SUCCESS", run.error
     [env] = children
     assert (env["HERD_MGMT_ADDRESS"], env["HERD_IMAGE"]) == ("10.9.9.9", "debian-12")

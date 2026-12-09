@@ -35,6 +35,7 @@ from herd_common.retry import retry_with_backoff
 from sqlalchemy import select
 
 from app.config import settings
+from app.models.execution_run import RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
@@ -617,7 +618,9 @@ async def _run_recipe_step(
     recipe actions are auditable alongside physical provisioning. There is no
     device yet for a create, so device_id is the hypervisor id: the recipe acts
     on the hypervisor, and create and teardown runs group under it. Recipe steps
-    get the long recipe timeout, not the 30s driver default.
+    get the long recipe timeout, not the 30s driver default. The run's user is the
+    `user_id` given (the event's, the reservation owner) and its initiator is
+    `dynamic_instance` (CFG-RUN-10), so it does not read as a run that user started.
 
     The row's status follows the physical runs' rule (``driver_result_failed``,
     as in run_driver_action): a call that completed but returned a present,
@@ -649,6 +652,7 @@ async def _run_recipe_step(
         reservation_id,
         method_kwargs=method_kwargs,
         dedupe_key=dedupe_key,
+        initiator=RunInitiator.DYNAMIC_INSTANCE,
     )
     started = datetime.now(timezone.utc)
     try:
@@ -1803,6 +1807,8 @@ async def _execute_dynamic_teardown(
 
 # System actor for consumer-driven execution runs: wiring_changed carries no acting
 # user (it is a reconcile, not a user action), so runs are attributed to the nil UUID.
+# Every run written under it carries initiator `wiring` (CFG-RUN-10); the nil UUID
+# alone does not tell a wiring run from a health poll's.
 WIRING_SYSTEM_USER = uuid.UUID(int=0)
 
 
@@ -2291,6 +2297,7 @@ async def _apply_wiring_pairs(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -2408,6 +2415,7 @@ async def _apply_wiring_pairs(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
@@ -2500,6 +2508,7 @@ async def _apply_one_port_action(
         port_a,
         port_b,
         method_kwargs=port_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -2713,6 +2722,7 @@ async def _run_vlan_definition_op(
             redacted,
             res_uuid,
             method_kwargs=method_kwargs,
+            initiator=RunInitiator.WIRING,
         )
         started = datetime.now(timezone.utc)
         login_ok, login_attempts, login_err, _lr = await _run_driver_with_retry(
@@ -3615,6 +3625,7 @@ async def _apply_l2_memberships(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -3718,6 +3729,7 @@ async def _apply_l2_memberships(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
@@ -3811,6 +3823,7 @@ async def _undo_lost_join(
         res_uuid,
         port,
         method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, _attempts, err, result = await _run_driver_with_retry(
@@ -3927,6 +3940,7 @@ async def _apply_one_vlan_action(
         res_uuid,
         port,
         method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -4651,6 +4665,7 @@ async def _drive_l3_route(
         ident_a,
         ident_b,
         method_kwargs=route_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     op_started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -5050,6 +5065,7 @@ async def _apply_l3_adjacency(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -5130,6 +5146,7 @@ async def _apply_l3_adjacency(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(

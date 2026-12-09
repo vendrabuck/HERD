@@ -178,6 +178,7 @@ async def _create_run(db, **overrides) -> uuid.UUID:
         "action": "configure",
         "user_id": uuid.uuid4(),
         "input_params": {},
+        "initiator": "user",
     }
     defaults.update(overrides)
     run = await create_execution_run(db, **defaults)
