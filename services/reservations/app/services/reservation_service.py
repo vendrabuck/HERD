@@ -2399,7 +2399,9 @@ async def create_reservation(
             # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip
             # window is seconds long, and a cancel committed inside it owns the
             # row. Losing means stage nothing and return the row as it now is.
-            if not await _claim_provision_transition(db, reservation.id, ReservationStatus.FAILED):
+            if not await _claim_provision_transition(
+                db, reservation.id, ReservationStatus.FAILED, ended_at=datetime.now(timezone.utc)
+            ):
                 return await _lost_activation_race(db, reservation, tried)
             await db.refresh(reservation)
             # A terminal-transition site (ADR 0013 point 8): mark the row eligible
@@ -2497,11 +2499,17 @@ async def create_reservation(
     return reservation
 
 
+CLAIM_TERMINAL_NEEDS_ENDED_AT = "a transition into a terminal status needs ended_at"
+CLAIM_LIVE_TAKES_NO_ENDED_AT = "only a transition into a terminal status takes ended_at"
+
+
 async def _claim_status_transition(
     db: AsyncSession,
     reservation_id: uuid.UUID,
     expected: Iterable[ReservationStatus],
     new_status: ReservationStatus,
+    *,
+    ended_at: datetime | None = None,
 ) -> bool:
     """Compare-and-swap a reservation's status (issues #276, #897, #898, #899).
 
@@ -2525,14 +2533,29 @@ async def _claim_status_transition(
     status. A conditional UPDATE is enforceable on both Postgres and the
     in-memory SQLite used by unit tests, where SELECT ... FOR UPDATE is a silent
     no-op.
+
+    The real end (issue #1938, RES-STATUS-4): a claim into COMPLETED, CANCELLED, or
+    FAILED must pass `ended_at`, the clock its caller read before the claim, and
+    the same UPDATE writes it beside the status; a claim into any other status
+    must not pass it and writes none. Either mistake raises ValueError before any
+    statement is sent. This is the one writer of `ended_at`, so a lost claim
+    writes nothing and a terminal row, which no claim matches again, keeps the
+    value its winning transition wrote.
     """
+    values: dict[str, object] = {"status": new_status}
+    if new_status in _TERMINAL_STATUSES:
+        if ended_at is None:
+            raise ValueError(CLAIM_TERMINAL_NEEDS_ENDED_AT)
+        values["ended_at"] = ended_at
+    elif ended_at is not None:
+        raise ValueError(CLAIM_LIVE_TAKES_NO_ENDED_AT)
     result = await db.execute(
         update(Reservation)
         .where(
             Reservation.id == reservation_id,
             Reservation.status.in_(list(expected)),
         )
-        .values(status=new_status)
+        .values(**values)
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
@@ -2542,6 +2565,8 @@ async def _claim_provision_transition(
     db: AsyncSession,
     reservation_id: uuid.UUID,
     new_status: ReservationStatus,
+    *,
+    ended_at: datetime | None = None,
 ) -> bool:
     """Atomically move a reservation out of PENDING_PROVISION (issue #276).
 
@@ -2549,10 +2574,11 @@ async def _claim_provision_transition(
     {PENDING_PROVISION}: of the writers that can leave this state (the
     provision-result callback, the expiration task's timeout backstops, and the
     create and scheduled activation paths), exactly one finds the row still
-    PENDING_PROVISION and performs the transition.
+    PENDING_PROVISION and performs the transition. `ended_at` is passed through
+    unchanged: required for FAILED, refused for any other target.
     """
     return await _claim_status_transition(
-        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status
+        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status, ended_at=ended_at
     )
 
 
@@ -2606,8 +2632,14 @@ async def apply_provision_result(
     # concurrent callback) committed a terminal status between the db.get above
     # and here, this claim matches zero rows and we lose: reload the winner's
     # status and no-op with applied=False, emitting no event and touching no
-    # devices, so we never resurrect or double-transition the row.
-    if not await _claim_provision_transition(db, reservation_id, target):
+    # devices, so we never resurrect or double-transition the row. A failure is
+    # terminal and records the callback's clock as the real end (RES-STATUS-4).
+    if not await _claim_provision_transition(
+        db,
+        reservation_id,
+        target,
+        ended_at=None if succeeded else datetime.now(timezone.utc),
+    ):
         await db.refresh(reservation)
         return reservation, False
 
@@ -3457,10 +3489,13 @@ async def cancel_reservation(
     # try again, and if it went terminal a concurrent writer already ended it: a
     # clean no-op with no event and no release, like the early return above.
     held_devices = False
+    # The real end (RES-STATUS-4): the request's clock, read once before the first
+    # claim, so it is never later than the transition whichever attempt wins.
+    cancelled_at = datetime.now(timezone.utc)
     for _ in range(3):
         leaving = reservation.status
         if await _claim_status_transition(
-            db, reservation.id, (leaving,), ReservationStatus.CANCELLED
+            db, reservation.id, (leaving,), ReservationStatus.CANCELLED, ended_at=cancelled_at
         ):
             held_devices = leaving in _DEVICE_HOLDING_STATUSES
             break
@@ -3559,9 +3594,14 @@ async def release_reservation(
         return reservation
     # Compare-and-swap out of ACTIVE (issue #899): the auto-complete sweep or a
     # cancel may have ended the row since it was loaded; the loser stages no
-    # event and releases nothing.
+    # event and releases nothing. The request's clock is the real end
+    # (RES-STATUS-4).
     if not await _claim_status_transition(
-        db, reservation.id, (ReservationStatus.ACTIVE,), ReservationStatus.COMPLETED
+        db,
+        reservation.id,
+        (ReservationStatus.ACTIVE,),
+        ReservationStatus.COMPLETED,
+        ended_at=datetime.now(timezone.utc),
     ):
         await db.refresh(reservation)
         return reservation

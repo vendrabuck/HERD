@@ -263,14 +263,16 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
 
 
 async def _complete_expired_rows(
-    db: AsyncSession, expired: Sequence[Reservation]
+    db: AsyncSession, expired: Sequence[Reservation], now: datetime
 ) -> list[Reservation]:
     """Auto-complete `expired` ACTIVE rows, staging one reservation.completed each.
 
     Extracted from _run_expiration_cycle so the ACTIVE-to-COMPLETED
     compare-and-swap can be raced against release_reservation in isolation
     (test_reservation_status_cas_live_pg.py). Returns only the rows THIS call
-    completed; the caller commits and releases devices for exactly those.
+    completed; the caller commits and releases devices for exactly those. `now`
+    is the cycle's clock, the instant the rows were selected against; each
+    completion records it as the row's real end (RES-STATUS-4).
     """
     completed: list[Reservation] = []
     for res in expired:
@@ -279,7 +281,7 @@ async def _complete_expired_rows(
         # no second terminal event is staged and its devices are not
         # released twice. Only rows this call completed join `completed`.
         if not await _claim_status_transition(
-            db, res.id, (ReservationStatus.ACTIVE,), ReservationStatus.COMPLETED
+            db, res.id, (ReservationStatus.ACTIVE,), ReservationStatus.COMPLETED, ended_at=now
         ):
             continue
         completed.append(res)
@@ -402,7 +404,7 @@ async def _run_expiration_cycle() -> None:
         )
         for res in result.scalars().all():
             if not await _claim_status_transition(
-                db, res.id, (ReservationStatus.PENDING,), ReservationStatus.FAILED
+                db, res.id, (ReservationStatus.PENDING,), ReservationStatus.FAILED, ended_at=now
             ):
                 continue
             stamp_purpose_classify_requested(res)
@@ -430,7 +432,7 @@ async def _run_expiration_cycle() -> None:
         # reservation's full set (every device in the topology), not just the
         # exclusive subset released in inventory below. The eager-loaded
         # device_ids is read here while the row is attached, before the commit.
-        completed = await _complete_expired_rows(db, expired)
+        completed = await _complete_expired_rows(db, expired, now)
 
         # Timeout backstop (ADR 0004): fail dynamic-carrying reservations stuck
         # in PENDING_PROVISION past provision_timeout_seconds, so a lost
@@ -470,7 +472,9 @@ async def _run_expiration_cycle() -> None:
                 # activated. Only rows this call actually failed join `stuck`, so
                 # the release loop below never touches a reservation another
                 # writer just activated.
-                if not await _claim_provision_transition(db, res.id, ReservationStatus.FAILED):
+                if not await _claim_provision_transition(
+                    db, res.id, ReservationStatus.FAILED, ended_at=now
+                ):
                     continue
                 stuck.append(res)
                 # A terminal-transition site (issue #646 phase 2, ADR 0013 point

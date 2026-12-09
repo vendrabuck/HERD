@@ -53,6 +53,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Pending prune marker | Device ids removed from an ACTIVE reservation whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
 | Pending prune attempt stamp | When the pending-prune reconciler last took the row in a batch, stamped before it handles the row and never cleared; the batch is ordered by it, never-stamped rows first (RES-FORK-17). Null on rows the reconciler has never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
 | Provision clock | When the row last entered `PENDING_PROVISION`, written in the same statement as each entry (the create path's insert, the sweep's claim) and never cleared; the two provisioning backstops measure their timeout from it. Null on rows that predate migration 0017, which fall back to `updated_at` | reservations | `reservations.provision_started_at` |
+| Real end | When the row entered `COMPLETED`, `CANCELLED`, or `FAILED`, written by the status compare-and-swap that made the transition, with the clock its caller read before it (RES-STATUS-4); earlier than `end_time` for an early release or cancel. Null on every live row. Migration 0022 filled it for rows already ended from `purpose_classify_requested_at` (never earlier than the real end) and left it null on ended rows without that stamp. Returned as `ended_at` in every `ReservationResponse`; the utilization report counts a reservation up to it (`operations-and-observability.md` OPS-REPORT-2) | reservations | `reservations.ended_at` |
 
 ## 4. State model
 
@@ -75,18 +76,21 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | (none) | `PENDING_PROVISION` | `POST /` | starts now; at least one exclusive device or dynamic request | `reservation.provision_requested` when there is no exclusive device, else nothing | RES-CREATE-14, RES-DYN-4 |
 | `PENDING_PROVISION` | `ACTIVE` | `POST /` after the inventory flip | no dynamic request | `reservation.created` | RES-CREATE-14 |
 | `PENDING_PROVISION` | `PENDING_PROVISION` | `POST /` after the inventory flip; scheduled activation after the flip | dynamic requests present | `reservation.provision_requested` | RES-DYN-4, RES-DYN-5 |
-| `PENDING_PROVISION` | `FAILED` | `POST /` | the inventory flip exhausted its attempts | `reservation.failed` | RES-CREATE-15 |
+| `PENDING_PROVISION` | `FAILED` | `POST /` | the inventory flip exhausted its attempts | `reservation.failed`; `ended_at` is the request's clock | RES-CREATE-15, RES-STATUS-4 |
 | `PENDING` | `PENDING_PROVISION` | expiration sweep (claim) | `start_time <= now < end_time` | nothing | RES-SWEEP-1, RES-STATUS-3 |
 | `PENDING_PROVISION` | `ACTIVE` | scheduled activation after the inventory flip | no dynamic request | `reservation.created` | RES-SWEEP-1 |
 | `PENDING_PROVISION` | `PENDING` | scheduled activation | the inventory flip exhausted its attempts | nothing | RES-SWEEP-2 |
-| `PENDING` | `FAILED` | expiration sweep | `end_time <= now` | `reservation.failed` | RES-SWEEP-3 |
+| `PENDING` | `FAILED` | expiration sweep | `end_time <= now` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-3, RES-STATUS-4 |
 | `PENDING_PROVISION` | `ACTIVE` | `POST /internal/{id}/provision-result` | succeeded | `reservation.created` | RES-DYN-6, RES-DYN-7 |
-| `PENDING_PROVISION` | `FAILED` | `POST /internal/{id}/provision-result` | failed | `reservation.failed` | RES-DYN-6, RES-DYN-8 |
-| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed` | RES-SWEEP-6, RES-SWEEP-8 |
+| `PENDING_PROVISION` | `FAILED` | `POST /internal/{id}/provision-result` | failed | `reservation.failed`; `ended_at` is the callback's clock | RES-DYN-6, RES-DYN-8, RES-STATUS-4 |
+| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-6, RES-SWEEP-8, RES-STATUS-4 |
 | `PENDING_PROVISION` | `PENDING` | expiration sweep (restart backstop) | no dynamic request; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | nothing (the row's exclusive devices are released, holder-aware) | RES-SWEEP-7, RES-SWEEP-8 |
-| `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed` | RES-SWEEP-4 |
-| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner only | `reservation.completed` | RES-RELEASE-3, RES-RELEASE-4 |
-| `PENDING`, `PENDING_PROVISION`, `ACTIVE` | `CANCELLED` | `DELETE /{id}` | owner or admin | `reservation.cancelled` | RES-CANCEL-3, RES-CANCEL-4, RES-CANCEL-5 |
+| `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed`; `ended_at` is the cycle's `now` | RES-SWEEP-4, RES-STATUS-4 |
+| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner only | `reservation.completed`; `ended_at` is the request's clock | RES-RELEASE-3, RES-RELEASE-4, RES-STATUS-4 |
+| `PENDING`, `PENDING_PROVISION`, `ACTIVE` | `CANCELLED` | `DELETE /{id}` | owner or admin | `reservation.cancelled`; `ended_at` is the request's clock | RES-CANCEL-3, RES-CANCEL-4, RES-CANCEL-5, RES-STATUS-4 |
+
+These seven rows are every transition into a terminal status, and the only writers of
+`ended_at`; no other transition writes it (RES-STATUS-4).
 
 **Concurrency.** Every transition except the sweep's `PENDING` to `PENDING_PROVISION`
 claim is a compare-and-swap through `_claim_status_transition` (RES-STATUS-1). The
@@ -112,7 +116,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_claim_provision_transition`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_exclusive_enqueues_created_event_in_txn`)
 - **RES-CREATE-15.** When the inventory flip exhausts its attempts, the reservation
-  moves to `FAILED` with `reservation.failed` and the purpose marker in that
+  moves to `FAILED`, with the create's clock as `ended_at` (RES-STATUS-4), with
+  `reservation.failed` and the purpose marker in that
   transaction, and the caller gets 503. When an attempt may have applied the batch (an
   answer lost after inventory committed, a 5xx), the whole batch is sent `AVAILABLE`
   once through the holder check (RES-HOLD-3, RES-HOLD-11), so no device is left
@@ -156,7 +161,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   backstop owns it (RES-SWEEP-6). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ProvisionResultRequest`); `services/reservations/app/services/reservation_service.py` (`apply_provision_result`) \
   Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_callback_success_activates_and_attaches_devices`, `test_dynamic_only_callback_success_attaches_instances`, `test_callback_success_with_repeated_device_ids_attaches_each_once`, `test_callback_success_attaches_each_spelling_of_one_id_once`, `test_callback_success_attaches_every_spelling_together_once`, `test_callback_with_a_malformed_device_id_is_422_and_changes_nothing`)
-- **RES-DYN-8.** A failed callback moves to `FAILED` with `reservation.failed` and the
+- **RES-DYN-8.** A failed callback moves to `FAILED`, with the callback's clock as
+  `ended_at` (RES-STATUS-4), with `reservation.failed` and the
   purpose marker in that transaction, then releases exclusive devices (holder-aware) and
   archives the fork. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`apply_provision_result`) \
@@ -176,19 +182,22 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
   Pinned by: `services/reservations/tests/test_expiration.py` (`test_activation_inventory_failure_stays_pending`); `services/reservations/tests/test_expiration_hold_invariant.py` (`test_failed_successor_flip_releases_the_device_its_predecessor_skipped`, `test_failed_successor_flip_does_not_release_a_device_a_third_row_holds`)
 - **RES-SWEEP-3.** A `PENDING` row whose `end_time` has passed is moved to `FAILED` by
-  compare-and-swap with `reservation.failed` and the purpose marker, logging
+  compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4), with
+  `reservation.failed` and the purpose marker, logging
   `reservation_window_elapsed`; it is never activated, and no inventory or fork call is
   made. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
   Pinned by: `services/reservations/tests/test_expiration_hold_invariant.py` (`test_expired_pending_row_is_failed_not_activated`, `test_expired_pending_row_logs_fixed_action`)
 - **RES-SWEEP-4.** An `ACTIVE` row with `end_time <= now` is moved to `COMPLETED` by
-  compare-and-swap with `reservation.completed` and the purpose marker; a row a
+  compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4), with
+  `reservation.completed` and the purpose marker; a row a
   concurrent release or cancel already ended is skipped. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`) \
   Pinned by: `services/reservations/tests/test_expiration.py` (`test_expiration_completes_expired_active`, `test_expiration_stages_one_completed_event_per_reservation`); `services/reservations/tests/test_expiration_status_cas.py` (`test_auto_complete_loses_to_a_concurrent_release_is_a_noop`)
 - **RES-SWEEP-6.** A `PENDING_PROVISION` row with dynamic requests that entered
   `PENDING_PROVISION` more than `PROVISION_TIMEOUT_SECONDS` (default 900) ago is moved
-  to `FAILED` by compare-and-swap with `reservation.failed` and the purpose marker, then
+  to `FAILED` by compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4),
+  with `reservation.failed` and the purpose marker, then
   its devices are released and its fork archived. Both provisioning backstops (this one
   and RES-SWEEP-7) measure the timeout from `provision_started_at`, which every
   transition into `PENDING_PROVISION` writes in the same statement (the create path's
@@ -220,7 +229,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   meanwhile is a clean no-op. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_cancel_retries_with_the_fresh_status_when_the_row_moved_forward`, `test_cancel_cas_exhaustion_warns_with_fixed_action_and_stages_nothing`, `test_cancel_loses_to_any_terminal_winner_is_a_noop`, `test_cancel_loses_to_a_non_terminal_winner_retries_and_cancels`)
-- **RES-CANCEL-5.** A winning cancel stages `reservation.cancelled` whose `user_id` is
+- **RES-CANCEL-5.** A winning cancel writes the request's clock, read before its first
+  attempt, as `ended_at` (RES-STATUS-4), stages `reservation.cancelled` whose `user_id` is
   the owner (also on an admin cancel), stamps the purpose marker, then releases devices
   only if it left `PENDING_PROVISION` or `ACTIVE`, then requests a fork archive (a
   no-op for a `PENDING` row, which has no fork). \
@@ -230,7 +240,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   reservation unchanged. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_release_non_active_reservation`, `test_release_pending_reservation`)
-- **RES-RELEASE-4.** A winning release compare-and-swaps `ACTIVE` to `COMPLETED`, stages
+- **RES-RELEASE-4.** A winning release compare-and-swaps `ACTIVE` to `COMPLETED` with
+  the request's clock as `ended_at` (RES-STATUS-4), stages
   `reservation.completed` and the purpose marker in that transaction, then releases
   devices and archives the fork; a release that loses to a cancel or auto-complete is a
   no-op. \
@@ -242,7 +253,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   inventory for the transition it claimed. The loser stages no event and calls no
   cabling. A create or scheduled activation that tried to reserve devices before it
   lost releases them under RES-HOLD-11 (RES-CREATE-16, RES-STATUS-2); no other loser
-  writes inventory. \
+  writes inventory. A claim into a terminal status writes the real end in the same
+  UPDATE (RES-STATUS-4). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`) \
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_claim_status_transition_matches_only_expected_statuses`, `test_claim_provision_transition_is_the_pending_provision_wrapper`); `services/reservations/tests/test_dynamic_requests.py` (`test_claim_provision_transition_is_single_winner`)
 - **RES-STATUS-2.** A scheduled activation that loses to a cancel during its flip
@@ -260,6 +272,25 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   `reservation.cancelled` and no `reservation.created`. On SQLite the lock is a no-op. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_due_pending_stmt`, `_claim_due_pending_rows`) \
   Pinned by: `services/reservations/tests/test_sweep_claim_cancel_race_live_pg.py` (`test_claim_holds_the_row_first_cancel_blocks_then_cancels_from_provision`, `test_cancel_holds_the_row_first_claim_skips_it`)
+- **RES-STATUS-4.** A reservation records its real end (issue #1938). A claim into
+  `COMPLETED`, `CANCELLED`, or `FAILED` through `_claim_status_transition` (or its
+  `_claim_provision_transition` wrapper) must pass `ended_at`, and the same conditional
+  UPDATE that writes the status writes it; a claim into `PENDING`,
+  `PENDING_PROVISION`, or `ACTIVE` must not pass it and writes none. Either mistake
+  raises `ValueError` (`a transition into a terminal status needs ended_at`, `only a
+  transition into a terminal status takes ended_at`) before any statement is sent.
+  Nothing else writes the column, so a live row reads null, a lost claim writes
+  nothing, and a terminal row, which no claim matches again, keeps the value its
+  winning transition wrote. The time is the clock the caller read before its claim, so
+  it is never later than the transition: the request's clock for a release and a cancel
+  (a cancel reads it once, before its first attempt), the create's clock for its
+  inventory-flip failure, the callback's clock for a failed provision result, and the
+  cycle's `now` for the sweep's auto-complete, its elapsed-window failure, and its
+  dynamic timeout failure, the instant those rows were selected against, so a
+  completion records a time at or after `end_time`. A cancel before the window opens
+  records a time before `start_time`. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`, `create_reservation`, `apply_provision_result`, `cancel_reservation`, `release_reservation`); `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`, `_run_expiration_cycle`); `services/reservations/app/models/reservation.py` (`ended_at`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`) \
+  Pinned by: `services/reservations/tests/test_reservation_ended_at.py` (`test_a_claim_into_each_terminal_status_writes_the_time_it_is_given`, `test_a_claim_into_a_terminal_status_without_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_with_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_leaves_ended_at_null`, `test_a_lost_claim_keeps_the_winners_time`, `test_the_provision_wrapper_passes_the_time_through_and_refuses_the_same_mistakes`, `test_site_create_flip_failure_stores_the_create_clock`, `test_site_provision_result_failure_stores_the_callback_clock`, `test_site_cancel_from_each_live_status_stores_the_request_clock`, `test_site_cancel_of_a_row_that_has_not_started_stores_a_time_before_its_start`, `test_site_release_stores_the_request_clock_before_end_time`, `test_the_sweeps_three_terminal_sites_store_the_cycle_clock`, `test_create_into_a_live_status_leaves_ended_at_null`, `test_create_of_a_dynamic_booking_and_its_successful_callback_leave_ended_at_null`, `test_the_sweeps_live_sites_leave_ended_at_null`, `test_a_patch_same_status_claim_leaves_ended_at_null`, `test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended_at`, `test_the_guard_fails_each_way_of_skipping_or_bypassing_the_time`, `test_the_guard_passes_honest_claims_and_reads`, `test_the_guard_counts_each_honest_terminal_claim_once`); `services/reservations/tests/test_report_real_end.py` (`test_release_and_cancel_answer_and_store_the_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_release_racing_the_sweep_stores_the_winners_end`, `test_cancel_racing_release_stores_the_winners_end`); `services/reservations/tests/test_reservation_ended_at_migration.py` (`test_upgrade_fills_exactly_the_ended_rows_that_hold_a_stamp`, `test_the_fill_leaves_a_value_already_set`, `test_downgrade_drops_the_column_and_keeps_the_rows_and_a_second_upgrade_fills_again`, `test_upgrade_honours_db_schema`, `test_offline_sql_on_postgres_is_one_add_one_fill_and_one_drop`, `test_the_fill_names_every_terminal_status_and_no_other`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0022_is_the_head_revising_0021`); `services/reservations/tests/test_reservation_ended_at_migration_live_pg.py` (`test_migration_0022_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 
 ## 5. API surface
 
@@ -1511,7 +1542,7 @@ reconcile on the expiration loop.
   by its text. The clear rewrites only a non-empty list: any other stored value is left
   exactly as stored, for the heal (RES-FORK-20) (issue #1554). \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_pending_prune_reconcile`, `_pending_prune_stmt`, `_PENDING_PRUNE_BATCH`); `services/reservations/app/services/reservation_service.py` (`_clear_pending_fork_prune`, `_parse_prune_marker_entry`, `_stamp_pending_prune_attempt`); `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/migrations/versions/0020_pending_fork_prune_attempted_at.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_is_the_head_revising_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
+  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_revises_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
@@ -2024,6 +2055,22 @@ None.
   device `AVAILABLE` until that booking's row changes state. A 3xx answer counts as an
   unknown outcome too; the call follows no redirect. Recorded in the docstring of
   `_revert_flipped_devices_best_effort`.
+
+- A row that ended from `PENDING` (cancelled before activation, or failed because its
+  window elapsed before activation) held nothing in inventory (RES-HOLD-1), but the
+  utilization report still counts it from `start_time` to the earlier of `end_time` and
+  `ended_at` when the report's `status` list includes `CANCELLED` or `FAILED`: zero for a
+  cancel before the window opened, the hours up to the cancel for one after, and up to
+  `end_time` for an elapsed-window failure. The default report counts only `COMPLETED`
+  rows (OPS-REPORT-3). Telling these rows apart needs the status the row left, which is
+  not recorded. Recorded with issue #1938 (its open question 2, the default taken).
+- `ended_at` on a row that ended before migration 0022 is `purpose_classify_requested_at`,
+  which is the real end for a row that ended after that stamp shipped and later than the
+  real end for an older row the admin backfill stamped; an ended row with neither is null
+  and the report counts it to `end_time`. The report's minimum with `end_time` keeps
+  either from adding hours. Recorded in the docstring of migration 0022.
+- The v1 facade (`integration.md`) does not carry `ended_at`; its reservation view is
+  frozen and adding the field is a decision of its own (issue #1938, open question 3).
 
 ### Rules with no test
 

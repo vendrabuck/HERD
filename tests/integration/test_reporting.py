@@ -54,6 +54,39 @@ async def test_utilization_report_reflects_reservation(admin_client, fresh_devic
         await admin_client.delete(f"/reservations/{reservation['id']}")
 
 
+async def test_an_early_release_counts_to_its_real_end_in_the_report(admin_client, fresh_device):
+    """Issue #1938, RES-STATUS-4 and OPS-REPORT-2: a three-hour booking released at once
+    records its real end and counts only up to it, not for the booked three hours."""
+    reservation = await _create_short_reservation(admin_client, fresh_device["id"], hours=3)
+    released = await admin_client.put(f"/reservations/{reservation['id']}/release")
+    assert released.status_code == 200, released.text
+    body = released.json()
+    assert body["status"] == "COMPLETED"
+    assert body["ended_at"] is not None
+    ended_at = datetime.fromisoformat(body["ended_at"])
+    assert ended_at < datetime.fromisoformat(reservation["end_time"])
+
+    read_back = await admin_client.get(f"/reservations/{reservation['id']}")
+    assert read_back.status_code == 200
+    assert datetime.fromisoformat(read_back.json()["ended_at"]) == ended_at
+
+    start = datetime.fromisoformat(reservation["start_time"])
+    resp = await admin_client.get(
+        "/reservations/reports/utilization",
+        params={
+            "start": (start - timedelta(hours=1)).isoformat(),
+            "end": (start + timedelta(hours=4)).isoformat(),
+            "status": "COMPLETED",
+            "include_transit": "false",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    hours = {b["device_id"]: b["hours"] for b in resp.json()["by_device"]}
+    # The booking ended within seconds of its start: far below the booked 3 hours. A
+    # release in the same second as the start counts no hours and has no bucket.
+    assert hours.get(fresh_device["id"], 0.0) < 0.05
+
+
 # Each offset with the UTC hours at which a start written in it has a local date that
 # is not its UTC date: -12:00 puts it on the day before while the UTC hour is under 12,
 # +14:00 on the day after from 10:00 UTC on. Both are real zones.

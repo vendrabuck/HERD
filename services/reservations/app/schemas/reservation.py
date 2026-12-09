@@ -365,6 +365,10 @@ class ReservationResponse(BaseModel):
     start_time: datetime
     end_time: datetime
     status: ReservationStatus
+    # When the reservation entered its terminal status (issue #1938, RES-STATUS-4):
+    # null while it is live, and on a row that ended before migration 0022 with no
+    # purpose marker to fill it from.
+    ended_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
     modified_by: uuid.UUID | None = None

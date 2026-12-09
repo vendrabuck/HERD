@@ -69,6 +69,10 @@ export interface Reservation {
   start_time: string;
   end_time: string;
   status: ReservationStatus;
+  // When the reservation entered COMPLETED, CANCELLED, or FAILED (#1938); null
+  // while it is live, and on some rows that ended before it was recorded.
+  // Optional here so fixtures and older responses stay valid.
+  ended_at?: string | null;
   created_at: string;
   // The row's latest write. Always present in backend responses; optional here
   // so fixtures stay valid. Status polling dates a PENDING_PROVISION row's

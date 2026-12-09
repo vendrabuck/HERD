@@ -337,7 +337,15 @@ async def build_utilization_report(
 
     for r in reservations:
         effective_start = max(to_utc_instant(r.start_time), window_start)
-        effective_end = min(to_utc_instant(r.end_time), window_end)
+        # A reservation counts to its real end when it has one (issue #1938,
+        # OPS-REPORT-2): a release or cancel before end_time stops the hours there,
+        # and a sweep that completed it after end_time adds none. The query above
+        # still selects on the booked window, so a row whose real end falls before
+        # the window or before its own start is loaded and skipped below.
+        real_end = to_utc_instant(r.end_time)
+        if r.ended_at is not None:
+            real_end = min(real_end, to_utc_instant(r.ended_at))
+        effective_end = min(real_end, window_end)
         hours = (effective_end - effective_start).total_seconds() / 3600.0
         if hours <= 0:
             continue

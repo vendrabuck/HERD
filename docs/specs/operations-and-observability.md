@@ -2463,13 +2463,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` or `end` answers 5xx (issue #1523). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
-- **OPS-REPORT-2.** A reservation counts for the hours it overlaps the window, clipped to
-  the window; one with no overlap is skipped. The report query loads only reservations
-  that end after the window's start and start before its end, in a status the user,
-  device, or fleet section counts; a zero-length reservation inside the window is loaded
-  and skipped. \
+- **OPS-REPORT-2.** A reservation counts for the hours from its `start_time` to its real
+  end, clipped to the window: the real end is the earlier of `end_time` and `ended_at`
+  (`reservations.md` RES-STATUS-4), or `end_time` when `ended_at` is null (issue #1938).
+  So a reservation released or cancelled early counts only up to that instant, and one
+  the sweep completed after its `end_time` counts no more than its booking. One with no
+  hours in the window, including one that ended at or before its own start or before
+  the window opens, is skipped: it adds nothing to any section, its reservation count
+  included, and never a negative number. Every section takes these hours: user, device
+  (reserved and transit), topology type, day, group, purpose, and fleet. The report query
+  loads only reservations whose booked window ends after the window's start and starts
+  before its end, in a status the user, device, or fleet section counts; a zero-length
+  reservation inside the window, and one whose real end makes it zero, is loaded and
+  skipped. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`); `services/reservations/tests/test_report_real_end.py` (`test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end`, `test_every_section_counts_an_early_release_to_its_real_end`, `test_the_report_route_counts_an_early_release_to_its_real_end`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 - **OPS-REPORT-3.** Without `status`, the user, device, topology type, day, group, and
   purpose sections count only `COMPLETED` reservations and the fleet section counts
   `ACTIVE` and `COMPLETED`; a given `status` list applies to every section. \
@@ -2480,7 +2488,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` and `end` may carry any UTC offset, and a value without one is UTC (never the
   host's zone): both routes convert the bounds to UTC before anything reads them, and
   the split converts on its own, so its slices are positive, contiguous, and sum to the
-  overlap, the day hours sum to `total_hours` within the four-decimal rounding of each
+  hours OPS-REPORT-2 counts, the day hours sum to `total_hours` within the four-decimal rounding of each
   value (each day bucket and the total are rounded on their own), and the report echoes
   the window in UTC (issue #1523). The split also holds on the first and the last
   representable UTC day: a slice on 9999-12-31 runs to the window's end, and a day

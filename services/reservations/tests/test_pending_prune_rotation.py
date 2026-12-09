@@ -470,7 +470,11 @@ async def test_a_status_cas_committed_between_the_select_and_the_stamp_survives_
     async def cancel_then_stamp(reservation_id, attempted_at):
         async with TestSessionLocal() as db:
             assert await _claim_status_transition(
-                db, reservation_id, (ReservationStatus.ACTIVE,), ReservationStatus.CANCELLED
+                db,
+                reservation_id,
+                (ReservationStatus.ACTIVE,),
+                ReservationStatus.CANCELLED,
+                ended_at=datetime.now(timezone.utc),
             )
             await db.commit()
         cas_updated_at.append((await _row(reservation_id)).updated_at)

@@ -259,9 +259,9 @@ def _racing_claim(rid, winner_status):
     """Wrap the real CAS so a concurrent winner's write lands first, on a second session."""
     real = svc._claim_status_transition
 
-    async def wrapper(db, reservation_id, expected, new_status):
+    async def wrapper(db, reservation_id, expected, new_status, *, ended_at=None):
         await _set_status_on_second_session(rid, winner_status)
-        return await real(db, reservation_id, expected, new_status)
+        return await real(db, reservation_id, expected, new_status, ended_at=ended_at)
 
     return wrapper
 

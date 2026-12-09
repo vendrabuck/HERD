@@ -466,6 +466,7 @@
         "device_ids": "array",
         "dynamic_requests": "array",
         "end_time": "string",
+        "ended_at": "anyOf",
         "id": "string",
         "modified_by": "anyOf",
         "owner_name": "string",

@@ -103,7 +103,7 @@
 
     <ol class="legend">
       <li><b>Window picker.</b> 7 days, 30 days, or Custom (two date pickers, UTC-anchored so the numbers match the backend regardless of your timezone).</li>
-      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window.</li>
+      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. A reservation released or cancelled before its end counts only up to the moment it really ended, not its whole booking.</li>
       <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days correctly.</li>
       <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, and Purpose tables.</li>
       <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>
@@ -113,6 +113,7 @@
     <p class="sectitle">Reading the numbers honestly</p>
     <ul class="list">
       <li><b>Reservations are clamped to the window.</b> A 30-day booking seen through a 7-day window contributes 7 days, not 30. The numbers are about <em>this</em> period, not lifetime totals.</li>
+      <li><b>Early endings count to the real end.</b> A week-long booking released after an hour contributes one hour, in every table and the fleet card. A booking cancelled before it started contributes nothing.</li>
       <li><b>Cancelled and failed bookings are excluded</b> by default &mdash; only real usage counts.</li>
       <li><b>"Execution runs" can read <code>n/a</code></b> if the execution service is briefly unreachable. The rest of the report still renders; that one card just can't be sourced.</li>
     </ul>

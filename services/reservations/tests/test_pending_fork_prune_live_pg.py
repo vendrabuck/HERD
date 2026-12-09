@@ -774,7 +774,11 @@ async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wro
             cas_trans = await cas_conn.begin()
             cas_session = async_sessionmaker(bind=cas_conn, expire_on_commit=False)()
             assert await _claim_status_transition(
-                cas_session, rid, (ReservationStatus.PENDING,), ReservationStatus.CANCELLED
+                cas_session,
+                rid,
+                (ReservationStatus.PENDING,),
+                ReservationStatus.CANCELLED,
+                ended_at=datetime.now(timezone.utc),
             )
             cas_updated_at = (
                 await cas_conn.execute(
