@@ -51,13 +51,13 @@ from app.services.execution_service import (
 )
 from app.services.health_scheduler import fire_poll
 from app.services.nats_consumer import (
-    ForkIntent,
     _apply_l2_memberships,
     _apply_l3_adjacency,
     _apply_wiring_pairs,
     _gate_l3_drive_routes,
     wiring_field_data_withheld_reason,
 )
+from app.services.wiring.upstream import ForkIntent
 from app.services.wiring_retry_service import is_retryable_failure
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select

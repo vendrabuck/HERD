@@ -7,6 +7,7 @@ import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
 // Plain-words rendering of cabling's InvalidEdge.reason vocabulary, shared
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import type {
   AICommitRequest,
   AICommitResponse,
@@ -116,10 +117,15 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
     } catch (err) {
       const unwireable = aiCommitTopologyUnwireableDetail(err);
       if (unwireable) {
+        // A role's name goes through `isolated` (issue #1854), so none breaks
+        // its line or reorders the rest of it.
         const lines = unwireable.invalid_edges.map(
-          (edge) => `${edge.source_role} to ${edge.target_role}: ${invalidEdgeReasonText(edge.reason)}`,
+          (edge) =>
+            `${isolated(edge.source_role)} to ${isolated(edge.target_role)}: ${invalidEdgeReasonText(edge.reason)}`,
         );
-        toast.error(`Commit failed: cannot wire this topology\n${lines.join("\n")}`);
+        toast.error(`Commit failed: cannot wire this topology\n${lines.join("\n")}`, {
+          className: BREAK_ANYWHERE_CLASS,
+        });
       } else {
         const detail = errorDetail(err, "");
         toast.error(detail ? `Commit failed: ${detail}` : "Commit failed");

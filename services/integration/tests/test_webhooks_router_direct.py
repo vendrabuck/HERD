@@ -21,8 +21,11 @@ from app.database import Base
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
 from fastapi import HTTPException
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
+
+from tests._fresh_process import run_fresh
 
 
 @pytest.fixture
@@ -172,6 +175,61 @@ async def test_update_webhook_direct_toggles_is_active(session_factory):
 
     async with session_factory() as db2:
         assert (await db2.get(WebhookSubscription, sub.id)).is_active is True
+
+
+@pytest.fixture
+async def file_session_factory(tmp_path):
+    """A file-backed SQLite database with a connection per session, so a second
+    session's commit is a separate transaction, as another request's is."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/t.db", poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("meanwhile", ["a delete began", "nothing"])
+async def test_a_pause_answers_the_row_as_stored_after_its_commit(file_session_factory, meanwhile):
+    """INTEG-HOOK-6: the PATCH answer is the subscription as stored once the PATCH
+    committed. A delete that marks the row (`delete_started_at`) after the PATCH
+    loaded it and before the PATCH commits shows in the answer as `delete_pending`
+    true; with nothing in between it is false."""
+    from app.schemas.webhook import WebhookUpdate
+
+    async with file_session_factory() as s:
+        sub = WebhookSubscription(
+            target_url="https://x.example/h",
+            event_types=["reservation.created"],
+            signing_key_id=uuid.uuid4(),
+        )
+        s.add(sub)
+        await s.commit()
+        sid = sub.id
+
+    async with file_session_factory() as db:
+        real_commit = db.commit
+
+        async def _commit_after_another_request():
+            if meanwhile == "a delete began":
+                async with file_session_factory() as other:
+                    await other.execute(
+                        update(WebhookSubscription)
+                        .where(WebhookSubscription.id == sid)
+                        .values(delete_started_at=datetime.now(timezone.utc))
+                    )
+                    await other.commit()
+            await real_commit()
+
+        db.commit = _commit_after_another_request
+        answer = await webhooks_mod.update_webhook(
+            sid, WebhookUpdate(is_active=False), _payload(), db
+        )
+
+    marked = meanwhile == "a delete began"
+    assert (answer.id, answer.is_active, answer.delete_pending) == (sid, False, marked)
+    async with file_session_factory() as s:
+        stored = await s.get(WebhookSubscription, sid)
+    assert (stored.is_active, stored.delete_started_at is not None) == (False, marked)
 
 
 async def test_update_webhook_direct_404_raises_http_exception(session_factory):
@@ -436,15 +494,42 @@ async def test_echo_receiver_ignores_bodies_without_a_string_event_id():
 
 
 async def test_echo_receiver_hit_table_is_bounded():
+    """INTEG-SINK-3: at most 1000 ids, the oldest dropped first. The bound is the
+    spec's number, not the module's constant, so a changed constant fails here."""
     webhooks_mod._sink_hits.clear()
-    for i in range(webhooks_mod._SINK_HITS_MAX_KEYS + 5):
+    webhooks_mod._sink_signatures.clear()
+    admin = _payload()
+    for i in range(1000):
         await webhooks_mod.echo_receiver(_sink_request(json.dumps({"event_id": str(i)}).encode()))
+    assert len(webhooks_mod._sink_hits) == 1000
+    assert (await webhooks_mod.echo_hits("0", admin))["count"] == 1
 
-    assert len(webhooks_mod._sink_hits) == webhooks_mod._SINK_HITS_MAX_KEYS
-    assert "0" not in webhooks_mod._sink_hits
+    await webhooks_mod.echo_receiver(_sink_request(b'{"event_id": "1000"}'))
+    assert len(webhooks_mod._sink_hits) == 1000
+    assert (await webhooks_mod.echo_hits("0", admin))["count"] == 0
+    assert (await webhooks_mod.echo_hits("1", admin))["count"] == 1
+    assert (await webhooks_mod.echo_hits("1000", admin))["count"] == 1
+
+
+async def test_echo_receiver_keeps_at_most_16_signatures_per_event_id():
+    """INTEG-SINK-3: 16 distinct signatures are all kept, in arrival order; the
+    17th drops the oldest."""
+    webhooks_mod._sink_hits.clear()
+    webhooks_mod._sink_signatures.clear()
+    admin = _payload()
+    body = json.dumps({"event_id": "evt-16"}).encode()
+    sent = [f"sha256={i:02x}" for i in range(17)]
+    for signature in sent[:16]:
+        await webhooks_mod.echo_receiver(_sink_request(body, signature))
+    assert (await webhooks_mod.echo_hits("evt-16", admin))["signatures"] == sent[:16]
+
+    await webhooks_mod.echo_receiver(_sink_request(body, sent[16]))
+    assert (await webhooks_mod.echo_hits("evt-16", admin))["signatures"] == sent[1:]
 
 
 async def test_echo_receiver_delay_ms_sleeps_and_is_clamped(monkeypatch):
+    """INTEG-SINK-2: `delay_ms` clamped into 0 to 10000, so 10000 and anything above
+    it sleep 10 seconds and a negative one not at all."""
     slept = []
 
     async def fake_sleep(seconds):
@@ -452,12 +537,27 @@ async def test_echo_receiver_delay_ms_sleeps_and_is_clamped(monkeypatch):
 
     monkeypatch.setattr(webhooks_mod.asyncio, "sleep", fake_sleep)
 
-    await webhooks_mod.echo_receiver(_sink_request(b"{}"), delay_ms=0)
-    await webhooks_mod.echo_receiver(_sink_request(b"{}"), delay_ms=6000)
-    await webhooks_mod.echo_receiver(_sink_request(b"{}"), delay_ms=10**9)
-    await webhooks_mod.echo_receiver(_sink_request(b"{}"), delay_ms=-5)
+    for delay_ms in (0, 6000, 9_999, 10_000, 10_001, 10**9, -5):
+        await webhooks_mod.echo_receiver(_sink_request(b"{}"), delay_ms=delay_ms)
 
-    assert slept == [6.0, webhooks_mod.SINK_MAX_DELAY_MS / 1000]
+    assert slept == [6.0, 9.999, 10.0, 10.0, 10.0]
+
+
+async def test_echo_receiver_answers_without_sleeping_when_no_delay_is_asked(monkeypatch):
+    """Through the route, a POST without `delay_ms` is answered at once."""
+    from httpx import ASGITransport, AsyncClient
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    webhooks_mod._sink_hits.clear()
+    monkeypatch.setattr(webhooks_mod.asyncio, "sleep", fake_sleep)
+    async with AsyncClient(transport=ASGITransport(app=_sink_app()), base_url="http://t") as c:
+        resp = await c.post("/webhooks/echo", content=b'{"event_id": "evt-now"}')
+    assert resp.status_code == 200
+    assert slept == []
 
 
 def _routes(routes) -> list[tuple[str, set[str]]]:
@@ -487,6 +587,35 @@ def test_sink_routes_stay_out_of_the_published_schema():
     assert "/webhooks/echo" in paths
     assert "/webhooks/echo/hits" in paths
     assert not [p for p in app.openapi()["paths"] if p.startswith("/webhooks/echo")]
+
+
+# The service's app, imported in a fresh process with the environment given, posts
+# one delivery-shaped body to the sink path and prints the status it got.
+_SINK_PROBE = """
+import asyncio
+from httpx import ASGITransport, AsyncClient
+from app.main import app
+
+async def main():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        resp = await c.post("/webhooks/echo", content=b'{"event_id": "evt-probe"}')
+    print(resp.status_code)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize(
+    "enabled,status", [(None, 405), ("false", 405), ("true", 200)], ids=["unset", "false", "true"]
+)
+def test_the_sink_is_served_only_when_the_setting_enables_it(tmp_path, enabled, status):
+    """INTEG-SINK-1, through the real app as a process starts it: with
+    WEBHOOK_TEST_SINK_ENABLED unset or false no sink route exists (the path is only
+    the subscription route's `/{webhook_id}`, which takes no POST); with it true the
+    sink answers. The process's environment holds nothing else the developer
+    exported (tests/_fresh_process.py)."""
+    setting = {} if enabled is None else {"WEBHOOK_TEST_SINK_ENABLED": enabled}
+    assert run_fresh(_SINK_PROBE, tmp_path, **setting)[-1] == str(status)
 
 
 # --- test sink gate (issue #1107) ---------------------------------------------

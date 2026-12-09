@@ -32,10 +32,10 @@ import pytest
 from app.services.nats_consumer import (
     NATS_NAK_BACKOFF_SECONDS,
     ReservationEventVerification,
-    TransientUpstreamError,
     _verify_reservation_event,
     process_reservation_message,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 
 TERMINAL_EVENTS = ("reservation.cancelled", "reservation.completed", "reservation.failed")
 GATED_EVENTS = TERMINAL_EVENTS + (

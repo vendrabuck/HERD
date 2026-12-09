@@ -236,7 +236,36 @@ describe("AICommitDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Commit" }));
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        "Commit failed: cannot wire this topology\nfw-a to sw-a: no cable path",
+        "Commit failed: cannot wire this topology\n\u2068fw-a\u2069 to \u2068sw-a\u2069: no cable path",
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+  });
+
+  it("holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", async () => {
+    // The stray U+2069 is dropped, the U+000A is a space (no new line), the open U+2067 is closed.
+    server.use(
+      http.post("/api/ai/commit", () =>
+        HttpResponse.json(
+          {
+            detail: {
+              error: "topology_unwireable",
+              invalid_edges: [
+                { edge_id: "e1", source_role: "fw\u2069\u202E-a", target_role: "sw\n\u2067x", reason: "no_path" },
+              ],
+              message: "1 proposed connection cannot be wired with the current cabling",
+            },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "Commit failed: cannot wire this topology\n\u2068fw\u202E-a\u2069 to \u2068sw \u2067x\u2069\u2069: no cable path",
+        { className: "[overflow-wrap:anywhere]" },
       ),
     );
   });

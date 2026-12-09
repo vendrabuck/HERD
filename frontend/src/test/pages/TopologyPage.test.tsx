@@ -65,6 +65,7 @@ const TOPO_MINE: TopologyListItem = {
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-02T00:00:00Z",
   modified_by: null,
+  revision: 0,
 };
 
 const TOPO_OTHER: TopologyListItem = {
@@ -75,6 +76,7 @@ const TOPO_OTHER: TopologyListItem = {
   created_at: "2026-01-03T00:00:00Z",
   updated_at: "2026-01-04T00:00:00Z",
   modified_by: null,
+  revision: 0,
 };
 
 function renderPage() {

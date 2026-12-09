@@ -154,10 +154,17 @@ def seed_frr_topology(client: httpx.Client, device_ids: list[str]) -> str | None
     # unbound reservation gets no editable fork). Refresh its canvas so a
     # re-seed keeps the r1 to r2 link current.
     tid = existing[name]
+    # The save names the revision this read answered (TOPO-EDIT-7), so a canvas
+    # someone saved between the read and the save is refused, not replaced.
+    current = expect(client.get(f"{BASE}/cabling/topologies/{tid}"), {200}).json()
     expect(
         client.put(
             f"{BASE}/cabling/topologies/{tid}",
-            json={"canvas_data": canvas, "description": description},
+            json={
+                "canvas_data": canvas,
+                "description": description,
+                "expected_revision": current["revision"],
+            },
         ),
         {200},
     )

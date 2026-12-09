@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import toast from "react-hot-toast";
 
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { canvasNodeLabel } from "@/lib/canvasNodes";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { ForkVersionSummary } from "@/types/reservation.types";
 import type { ForkDiffCompareTarget, UseForkVersionPreviewResult } from "@/hooks/useForkVersionPreview";
 
@@ -38,13 +39,34 @@ function nodeLabel(node: { id: string; data?: unknown }): string {
   return canvasNodeLabel(node, node.id);
 }
 
-function edgeLabel(edge: { data?: unknown }): string {
-  const data = edge.data as { layer?: string; source_port_name?: string; target_port_name?: string } | undefined;
+/** Operator text (a port's or a device's name) in a diff line, in its own <bdi> (issue #1854). */
+function named(text: string): ReactNode {
+  return <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(text)}</bdi>;
+}
+
+function edgeLabel(edge: { data?: unknown }): ReactNode {
+  const data = edge.data as
+    | { layer?: string; source_port_name?: string | null; target_port_name?: string | null }
+    | undefined;
+  // A stored name that is not text reads as its String() form, as the
+  // template string this replaced read it. With neither name present (null
+  // or absent, both valid stored shapes) the line reads "unnamed ports".
+  const single = data?.source_port_name ?? data?.target_port_name;
   const ports =
-    data?.source_port_name && data?.target_port_name
-      ? `${data.source_port_name} - ${data.target_port_name}`
-      : (data?.source_port_name ?? data?.target_port_name ?? "unnamed ports");
-  return `${data?.layer ?? "?"}: ${ports}`;
+    data?.source_port_name && data?.target_port_name ? (
+      <>
+        {named(String(data.source_port_name))} - {named(String(data.target_port_name))}
+      </>
+    ) : single == null ? (
+      "unnamed ports"
+    ) : (
+      named(String(single))
+    );
+  return (
+    <>
+      {data?.layer ?? "?"}: {ports}
+    </>
+  );
 }
 
 // The version history for a reservation fork (ADR 0006 Decision 6, ADR 0006
@@ -253,7 +275,11 @@ export function ForkHistoryPanel({
               <DiffList
                 title="Routing changed"
                 items={preview.diffResult.routingChangedNodes.map(
-                  (r) => `Routing changed on ${nodeLabel(r.node)}: +${r.added} routes, -${r.removed} routes`,
+                  (r) => (
+                    <>
+                      Routing changed on {named(nodeLabel(r.node))}: +{r.added} routes, -{r.removed} routes
+                    </>
+                  ),
                 )}
                 color="text-yellow-700"
               />
@@ -281,7 +307,7 @@ export function ForkHistoryPanel({
   );
 }
 
-function DiffList({ title, items, color }: { title: string; items: string[]; color: string }) {
+function DiffList({ title, items, color }: { title: string; items: ReactNode[]; color: string }) {
   if (items.length === 0) return null;
   return (
     <div>

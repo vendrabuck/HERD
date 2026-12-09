@@ -24,6 +24,7 @@ Each entry is a few lines and links its issue when one is open.
 Security:
 
 - **Per-service Postgres roles.** The services connect with one shared database role, and schema isolation holds by convention (no cross-schema foreign keys or joins), as [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) says. Per-service roles would have the database enforce it. It has no design yet.
+- **Refresh token in an HttpOnly cookie.** The web app keeps its refresh token in `localStorage`, where any script in the origin can read it; ADR 0016 keeps that model and lists the change as out of scope. Planned: an `HttpOnly; Secure; SameSite=Strict` cookie scoped to `/api/auth/refresh` (issue #1332 added the Content-Security-Policy in the meantime). It has no design yet.
 - **Compliance posture, including FedRAMP alignment.** A control-mapping document that ties HERD's controls to a recognized framework. Two of its building blocks have shipped (encrypted-at-rest secrets and group-based access grants); the audit trail and SSO above are the other two. Aspirational, not a near-term deliverable.
 
 Product direction:

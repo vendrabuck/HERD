@@ -414,7 +414,7 @@ async def test_teardown_upstream_error_naks_and_keeps_rows_active():
     for a NAK and leaves the ledger rows ACTIVE, so the redelivery retries the teardown.
     Re-expresses the retired legacy keeps-rows-active-on-transient pin at the ledger
     level: a transient is not a driver failure, so no FAILED row is written either."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     await _seed_l1()
     execute_fn, _calls = _recorder()
@@ -781,11 +781,8 @@ async def test_teardown_inventory_auth_error_naks_and_never_pins(layer, resource
     case by design (#1001): teardown parks it intended RELEASED before the switch is
     read, so the NAKed delivery changes it and the release-direction retry tick finishes
     it; that is the same as a 5xx and is not what this test pins."""
-    from app.services.nats_consumer import (
-        NATS_NAK_BACKOFF_SECONDS,
-        WIRING_UNRESOLVABLE_REASON,
-        TransientUpstreamError,
-    )
+    from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS, WIRING_UNRESOLVABLE_REASON
+    from app.services.wiring.upstream import TransientUpstreamError
 
     await _seed_l1()
     await _seed_l2()
@@ -866,7 +863,8 @@ async def test_cancelled_event_whose_check_is_refused_naks_then_tears_down(statu
     reservations answers 200 CANCELLED, runs the full teardown: every ledger row
     released through the driver and the dynamic teardown run."""
     from app.config import settings
-    from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS, TransientUpstreamError
+    from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS
+    from app.services.wiring.upstream import TransientUpstreamError
 
     await _seed_l1()
     await _seed_l2()
@@ -928,7 +926,7 @@ async def test_teardown_release_tail_upstream_failure_releases_every_other_alloc
     is untouched. Before #1209 the error escaped the L2 apply: the teardown raised
     before L3, and whichever of A and C came after B in the release stayed ACTIVE with
     no memberships."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
     from herd_common.logging import JSONFormatter
 
     upstream_text = "inventory answered 500: db password=hunter2 at 10.9.8.7"

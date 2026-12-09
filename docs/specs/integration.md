@@ -195,9 +195,12 @@ the web interface's API does.
 
 - **INTEG-FACADE-1.** Every facade route needs a bearer access token verified locally
   (IAM-CLAIM-1 in `identity-and-access.md`); no header answers 401 `Not authenticated`
-  with `WWW-Authenticate: Bearer`, an invalid token 401. The facade checks no role. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`get_current_user_payload`, `bearer_scheme`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_missing_jwt_is_rejected`, `test_invalid_jwt_is_401`, `test_wiring_status_requires_jwt`); `tests/integration/test_v1_facade.py` (`test_v1_requires_authentication`)
+  with `WWW-Authenticate: Bearer`, an invalid token 401. The facade checks no role. The
+  token is verified with the algorithm the `ALGORITHM` setting names (HS256 when it is
+  unset), on the facade and the webhook routes alike: a token signed with another
+  algorithm under the same key is 401 `Could not validate credentials`. \
+  Enforced in: `services/integration/app/routers/reservations.py` (`get_current_user_payload`, `bearer_scheme`); `services/integration/app/routers/webhooks.py` (`_get_current_user_payload`); `services/integration/app/config.py` (`algorithm`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_missing_jwt_is_rejected`, `test_invalid_jwt_is_401`, `test_wiring_status_requires_jwt`, `test_the_configured_algorithm_is_the_one_accepted`); `tests/integration/test_v1_facade.py` (`test_v1_requires_authentication`)
 - **INTEG-FACADE-2.** The facade forwards the caller's own bearer token to reservations,
   never an internal token, so ownership, visibility, and every reservation rule are
   decided there as for an interactive user; an exchanged API token works the same way. \
@@ -209,7 +212,7 @@ the web interface's API does.
   are forwarded naming the instant the caller wrote, a value with no offset still without
   one, so reservations judges them under its own rule (RES-CREATE-20: no offset means UTC). \
   Enforced in: `services/integration/app/routers/reservations.py` (`create_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`, `test_create_forwards_the_instant_the_caller_wrote_in_every_form`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`, `test_create_forwards_the_instant_the_caller_wrote_in_every_form`, `test_a_create_forwards_the_topology_id_as_given_or_null`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
 - **INTEG-FACADE-4.** The facade validates its own request body before any upstream call:
   `device_ids` holds 1 to 200 UUIDs, `start_time` and `end_time` are required datetimes,
   `purpose` is at most 2000 characters; a failure is 422 with the
@@ -224,37 +227,37 @@ the web interface's API does.
   facade passed it on, httpx could not encode the forwarded body, and the facade
   answered 500. \
   Enforced in: `services/integration/app/schemas/reservation.py` (`V1ReservationRequest`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_validation_error_envelope_shape`, `test_a_lone_surrogate_in_a_facade_body_is_refused_before_the_upstream`); `tests/integration/test_purpose_category_flow.py` (`test_a_lone_surrogate_in_a_facade_create_is_a_422_not_a_500`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_validation_error_envelope_shape`, `test_a_lone_surrogate_in_a_facade_body_is_refused_before_the_upstream`, `test_a_create_on_the_edge_of_its_bounds_is_forwarded`, `test_a_create_one_past_its_bounds_is_refused_before_any_forward`); `tests/integration/test_purpose_category_flow.py` (`test_a_lone_surrogate_in_a_facade_create_is_a_422_not_a_500`)
 - **INTEG-FACADE-5.** Every reservation in a facade answer carries exactly `id`, `status`
   (a plain string, not an enumeration), `device_ids`, `topology_id`, `start_time`,
   `end_time`, `created_at`, and `purpose_category`; every other field reservations
   returns is dropped. \
   Enforced in: `services/integration/app/routers/reservations.py` (`_to_v1`); `services/integration/app/schemas/reservation.py` (`V1ReservationResponse`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_get_status_maps`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_get_status_maps`, `test_every_reservation_answer_carries_the_upstream_topology_id`)
 - **INTEG-FACADE-6.** The list forwards only `skip` (at least 0, default 0) and `limit`
   (1 to 500, default 50); any other query parameter, including every list filter
   reservations accepts, is ignored. By decision; see issue #959 and the docstring of
   `test_list_does_not_pass_through_internal_filters`. \
   Enforced in: `services/integration/app/routers/reservations.py` (`list_reservations`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_list_does_not_pass_through_internal_filters`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_list_does_not_pass_through_internal_filters`, `test_the_list_forwards_skip_and_limit_inside_their_bounds`, `test_the_list_refuses_skip_and_limit_outside_their_bounds`)
 - **INTEG-FACADE-7.** The list answers `{items, total, skip, limit}` with `total`,
   `skip`, and `limit` taken from reservations' answer, falling back to the caller's own
-  `skip` and `limit` when reservations omits them. \
+  `skip` and `limit`, and to a `total` of 0, when reservations omits them. \
   Enforced in: `services/integration/app/routers/reservations.py` (`list_reservations`); `services/integration/app/schemas/reservation.py` (`V1ReservationList`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_list_does_not_pass_through_internal_filters`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_list_does_not_pass_through_internal_filters`, `test_the_list_falls_back_to_zero_and_the_callers_paging_when_upstream_omits_them`)
 - **INTEG-FACADE-8.** A cancel forwards to reservations' `DELETE /{id}` and answers 204
-  with no body. \
+  with no body and no `content-type` header. \
   Enforced in: `services/integration/app/routers/reservations.py` (`cancel_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_cancel_returns_204`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_cancel_returns_204`, `test_a_cancel_answers_204_with_no_body_and_no_content_type`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
 - **INTEG-FACADE-9.** A release forwards to reservations' `PUT /{id}/release` and answers
   the v1 view of the released reservation. \
   Enforced in: `services/integration/app/routers/reservations.py` (`release_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_release_maps`); `tests/integration/test_v1_facade.py` (`test_v1_reserve_status_list_release`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_release_maps`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`); `tests/integration/test_v1_facade.py` (`test_v1_reserve_status_list_release`)
 - **INTEG-FACADE-10.** The wiring status answer is relayed verbatim, not frozen into a
   v1 model, because its shape is owned by reservations and execution and grows
   additively. By decision; see the docstring of `get_reservation_wiring_status`. \
   Enforced in: `services/integration/app/routers/reservations.py` (`get_reservation_wiring_status`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_wiring_status_relays_layered_payload_verbatim`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_wiring_status_relays_layered_payload_verbatim`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
 - **INTEG-FACADE-11.** The facade exposes no other reservation route: no edit, no
   purpose-category change, no fork, no dynamic requests, and no manual wiring retry. By
   decision for the retry; see the docstring of `get_reservation_wiring_status`. \
@@ -266,12 +269,12 @@ the web interface's API does.
   `Unknown purpose_category; allowed: <list>`, which does not hold the submitted value
   (RES-PURPOSE-1 in `reservations.md`). \
   Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_upstream_error_is_propagated`, `test_an_unknown_purpose_category_relays_the_detail_without_the_value`); `tests/integration/test_v1_facade.py` (`test_v1_propagates_not_found`); `tests/integration/test_purpose_category_flow.py` (`test_purpose_category_unknown_value_rejected_through_facade`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_upstream_error_is_propagated`, `test_an_unknown_purpose_category_relays_the_detail_without_the_value`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`); `tests/integration/test_v1_facade.py` (`test_v1_propagates_not_found`); `tests/integration/test_purpose_category_flow.py` (`test_purpose_category_unknown_value_rejected_through_facade`)
 - **INTEG-FACADE-13.** When the upstream error body is JSON without a `detail` key, the
   whole body becomes the `detail`; when it is not JSON, the raw text does, or `Upstream
   error` when the text is empty. \
   Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`) \
-  Pinned by: none
+  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
 - **INTEG-FACADE-14.** A transport error or a timeout reaching reservations answers 503
   `Reservations service unavailable`, fail closed. The timeout is
   `RESERVATIONS_TIMEOUT_SECONDS` (10 seconds by default) for each phase of the forward:
@@ -315,11 +318,23 @@ contract.
   a parameter change does not. `GET /health` is part of the contract. \
   Enforced in: `tests/contract/test_openapi_schema.py` (`_signature`, `_schema_signature`) \
   Pinned by: `tests/contract/test_openapi_schema.py` (`test_openapi_signature_matches_snapshot`)
-- **INTEG-VERSION-4.** The published contract is maintained by hand and nothing compares
-  it with the running service. At this commit its paths and schemas equal the service's
-  generated document exactly; only `info.title` and `info.description` differ. \
-  Enforced in: `docs/api/v1-openapi.json` (`HERD External API`) \
-  Pinned by: none
+- **INTEG-VERSION-4.** The published contract is a checked-in file, and a unit test
+  compares it with the service's generated document. The two must be equal except for
+  three pieces of prose: each operation's `description` (the published ones are
+  shorter), `info.title`, and `info.description`. Everything else is compared: the
+  `openapi` release, `info.version`, every operation (operation id, summary, tags,
+  parameters, request body, each response with its status, description, and schema, and
+  security), and every component, field descriptions and FastAPI's validation error
+  schemas included. The file is in the form a refresh writes (two-space indent, sorted
+  keys, a final newline). A refresh, `cd services/integration &&
+  HERD_UPDATE_OPENAPI_SNAPSHOTS=1 uv run pytest tests/test_published_contract.py`,
+  rewrites the file from the generated document, keeping the published operation
+  descriptions, `info.title`, and `info.description` (an operation the file does not
+  hold yet takes its generated description), and then runs the comparison; any run of
+  the integration unit suite with that variable set refreshes it the same way. Each
+  failed comparison names the command. \
+  Enforced in: `docs/api/v1-openapi.json` (`HERD External API`); `services/integration/tests/test_published_contract.py` (`refreshed`, `serialized`) \
+  Pinned by: `services/integration/tests/test_published_contract.py` (`test_the_published_document_differs_from_the_generated_one_only_in_its_prose`, `test_the_published_document_names_the_served_openapi_release_and_contract_version`, `test_both_documents_hold_the_same_operations`, `test_every_operation_is_published_exactly_as_the_service_serves_it`, `test_every_component_schema_is_published`, `test_the_published_file_is_in_the_form_a_refresh_writes`, `test_a_refresh_keeps_the_published_prose_and_takes_everything_else_from_the_service`, `test_each_operation_promises_its_success_status_and_shape`)
 
 **Out of scope.** The deprecation policy for a future `/api/v2` is prose in
 [EXTERNAL_API.md](../EXTERNAL_API.md) (Versioning and deprecation policy); no code
@@ -353,8 +368,8 @@ and read each one's delivery history.
   inside a CIDR entry counts as allowed. A refusal is 422 `target_url must resolve to a
   public address` and nothing is stored. The check and the later connection resolve DNS
   separately (the limit AI-DOCS-11 shares). \
-  Enforced in: `services/integration/app/schemas/webhook.py` (`WebhookCreate`, `_validate_url`); `services/integration/app/routers/webhooks.py` (`create_webhook`); `services/integration/app/services/destination.py` (`destination_allowed`, `destination_allowed_sync`, `parse_allowed_hosts`, `TARGET_NOT_PUBLIC_DETAIL`); `services/common/herd_common/public_address.py` (`is_public_address`, `default_resolver`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_rejects_non_http_url`); `services/integration/tests/test_webhook_destinations.py` (`test_webhook_target_must_be_public`, `test_webhook_target_public_address_is_accepted`, `test_webhook_target_refused_when_any_answer_is_not_public`, `test_webhook_target_refused_when_host_does_not_resolve`, `test_webhook_target_ip_literal_is_judged_without_resolving`, `test_allowed_hosts_admits_a_named_host_without_resolving`, `test_allowed_hosts_name_match_is_exact`, `test_allowed_hosts_admits_addresses_inside_a_cidr`, `test_allowed_hosts_cidr_does_not_admit_other_private_addresses`, `test_malformed_cidr_refuses_to_boot`); `services/common/tests/test_public_address.py` (`test_refused_address_classes`); `tests/integration/test_webhooks_flow.py` (`test_webhook_target_must_be_public`)
+  Enforced in: `services/integration/app/schemas/webhook.py` (`WebhookCreate`, `_validate_url`); `services/integration/app/routers/webhooks.py` (`create_webhook`); `services/integration/app/services/destination.py` (`destination_allowed`, `destination_allowed_sync`, `parse_allowed_hosts`, `TARGET_NOT_PUBLIC_DETAIL`); `services/common/herd_common/public_address.py` (`is_public_address`, `default_resolver`); `services/integration/app/config.py` (`_validate_allowed_hosts`) \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_rejects_non_http_url`); `services/integration/tests/test_webhook_destinations.py` (`test_webhook_target_must_be_public`, `test_webhook_target_public_address_is_accepted`, `test_webhook_target_refused_when_any_answer_is_not_public`, `test_webhook_target_refused_when_host_does_not_resolve`, `test_webhook_target_ip_literal_is_judged_without_resolving`, `test_allowed_hosts_admits_a_named_host_without_resolving`, `test_allowed_hosts_name_match_is_exact`, `test_allowed_hosts_admits_addresses_inside_a_cidr`, `test_allowed_hosts_cidr_does_not_admit_other_private_addresses`, `test_malformed_cidr_refuses_to_boot`, `test_a_cidr_entry_with_host_bits_set_admits_its_whole_network`, `test_the_loaded_allowlist_setting_is_the_one_registration_applies`); `services/common/tests/test_public_address.py` (`test_refused_address_classes`); `tests/integration/test_webhooks_flow.py` (`test_webhook_target_must_be_public`); `services/integration/tests/test_webhook_registration_rules.py` (`test_a_registration_past_a_bound_is_the_exact_item_and_stores_nothing`)
 - **INTEG-HOOK-3.** `event_types` is a non-empty list whose every entry is one of the
   seven names in `KNOWN_EVENT_TYPES` (the six reservation names `created`, `updated`,
   `cancelled`, `completed`, `failed`, `expiring_soon` under `reservation.`, and
@@ -370,20 +385,26 @@ and read each one's delivery history.
   return it too, INTEG-HOOK-24), and `created_by` is the caller's `sub` when it is a
   UUID, else null. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_principal_id`); `services/integration/app/schemas/webhook.py` (`WebhookCreated`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_generates_secret_when_omitted`, `test_create_accepts_explicit_secret`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_principal_id_none_on_malformed_sub`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_generates_secret_when_omitted`, `test_create_accepts_explicit_secret`); `services/integration/tests/test_webhooks_router_direct.py` (`test_create_webhook_direct_sets_created_by_from_sub`, `test_principal_id_none_on_malformed_sub`); `services/integration/tests/test_webhook_registration_rules.py` (`test_a_registration_past_a_bound_is_the_exact_item_and_stores_nothing`, `test_a_512_character_secret_is_the_key_stored_and_answered`, `test_a_generated_key_is_32_random_bytes_new_for_every_registration_and_stored`)
 - **INTEG-HOOK-6.** The list (newest first) and the single read never carry the secret;
   an unknown id is 404 `Webhook not found`. Every subscription answer (the list, the
   single read, the PATCH answer, and the registration's 201) carries `delete_pending`,
-  true exactly when `delete_started_at` is set (INTEG-HOOK-25). \
+  true exactly when `delete_started_at` is set (INTEG-HOOK-25). The PATCH answer is the
+  row as stored after the PATCH committed, so a delete mark another request committed
+  between the PATCH's read and its commit shows as `delete_pending` true. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`list_webhooks`, `get_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookResponse`); `services/integration/app/models/webhook.py` (`delete_pending`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
-- **INTEG-HOOK-7.** A delete answers 204; an unknown id is 404 `Webhook not found`. \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`, `test_a_pause_answers_the_row_as_stored_after_its_commit`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
+- **INTEG-HOOK-7.** A delete answers 204 with no body and no `content-type` header; an
+  unknown id is 404 `Webhook not found`. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_delete_returns_204`); `services/integration/tests/test_webhooks_router_direct.py` (`test_delete_webhook_direct_404_raises_http_exception`)
-- **INTEG-HOOK-8.** Deleting a subscription deletes its delivery ledger rows through the
-  `ON DELETE CASCADE` foreign key. \
+- **INTEG-HOOK-8.** Every delivery ledger row holds its subscription, its event id, its
+  event name, its status, its attempt count, and its creation time: the table refuses a
+  row that sets any of them to null (a row that leaves the creation time out gets the
+  time of the insert). Deleting a subscription deletes its delivery ledger rows through
+  the `ON DELETE CASCADE` foreign key. \
   Enforced in: `services/integration/migrations/versions/0002_webhooks.py` (`CASCADE`); `services/integration/app/models/webhook.py` (`WebhookDelivery`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_subscription_delete_cascades_to_ledger_rows_when_fks_are_enforced`); `tests/integration/test_webhooks_flow.py` (`test_deleting_a_subscription_deletes_its_ledger_rows`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_subscription_delete_cascades_to_ledger_rows_when_fks_are_enforced`); `tests/integration/test_webhooks_flow.py` (`test_deleting_a_subscription_deletes_its_ledger_rows`); `services/integration/tests/test_delivery_rules.py` (`test_the_ledger_refuses_a_row_missing_a_required_column`)
 - **INTEG-HOOK-9.** A subscription is created with `is_active` true. `PATCH
   /webhooks/{webhook_id}` with the body `{"is_active": <boolean>}` pauses (false) or
   resumes (true) it and answers the subscription without its secret (#1078). Any other
@@ -407,7 +428,7 @@ and read each one's delivery history.
   `limit` defaults to 100 and is clamped into 1 to 500 rather than refused; an unknown
   subscription is 404 `Webhook not found`. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`list_deliveries`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_deliveries_endpoint_lists_ledger`, `test_deliveries_endpoint_404_for_missing_webhook`, `test_deliveries_endpoint_clamps_limit`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_deliveries_direct_orders_newest_first_and_returns_rows`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_deliveries_endpoint_lists_ledger`, `test_deliveries_endpoint_404_for_missing_webhook`, `test_deliveries_endpoint_clamps_limit`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_deliveries_direct_orders_newest_first_and_returns_rows`); `services/integration/tests/test_webhook_registration_rules.py` (`test_the_delivery_history_answers_100_by_default_and_at_most_500`)
 
 - **INTEG-HOOK-24.** A registration stores the signing key (the given `secret`, or the
   generated one) in the secrets service before the subscription row is written: one
@@ -427,7 +448,8 @@ and read each one's delivery history.
   `webhook_signing_key_store_failed`. When the commit of the row raises after the key
   was stored, or the request is cancelled while the commit runs, a cleanup runs to its
   end, shielded from cancellation, before the error or the cancellation propagates: it
-  rolls the session back and reads the row again by id. When no row is found the key is
+  rolls the session back and reads the row again by id. When the cleanup itself raises,
+  the cleanup's error propagates instead, with the commit's error as its context. When no row is found the key is
   deleted through the internal delete of INTEG-HOOK-25, and a delete that fails is logged with action
   `webhook_signing_key_orphaned`. When the row is found (the commit
   reached the database before the error) the key is kept and the log action is
@@ -440,7 +462,7 @@ and read each one's delivery history.
   for the log action has the command, which runs on the HERD host inside the secrets
   container. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`create_webhook`, `_run_to_completion`, `_settle_unwritten_registration`, `_remove_orphaned_key`); `services/integration/app/services/signing_keys.py` (`store_signing_key`, `delete_signing_key`, `signing_key_name`, `SIGNING_KEY_FIELD`, `MANAGED_BY`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_store_without_an_internal_token_stores_nothing_and_sends_nothing`, `test_store_refuses_every_answer_but_a_201_with_an_id`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_registration_stores_the_key_in_secrets_and_only_its_id_in_the_row`, `test_no_table_of_the_integration_schema_holds_the_key`, `test_registration_is_503_and_stores_nothing_when_the_key_cannot_be_stored`, `test_a_row_that_cannot_be_written_removes_the_stored_key`, `test_a_key_that_cannot_be_removed_after_a_failed_insert_is_logged_by_name`, `test_a_failed_insert_whose_outcome_cannot_be_read_keeps_the_key`, `test_a_commit_that_wrote_the_row_and_then_raised_keeps_the_key`, `test_a_request_cancelled_at_the_commit_still_removes_the_stored_key`, `test_a_cancellation_during_the_cleanup_of_a_failed_insert_finishes_it_and_propagates`, `test_store_posts_the_key_over_the_internal_route_as_a_managed_secret`, `test_store_without_an_internal_token_stores_nothing_and_sends_nothing`, `test_store_refuses_every_answer_but_a_201_with_an_id`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`); `services/integration/tests/test_webhook_registration_rules.py` (`test_a_row_not_written_removes_its_key_whatever_other_rows_exist`, `test_a_row_not_written_through_the_route_removes_its_key_and_answers_500`, `test_a_cleanup_that_itself_fails_is_raised_not_swallowed`)
 - **INTEG-HOOK-25.** A delete of a subscription with a `signing_key_id` makes three
   writes, in order (issue #1771). First it sets `delete_started_at` and commits, unless an
   earlier attempt set it (the first attempt's time is kept); from then on the
@@ -542,11 +564,11 @@ and then recorded as dead without holding up anyone else.
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_2xx_writes_delivered_row`, `test_sign_body_is_stable_and_verifiable`)
 - **INTEG-HOOK-13.** Each attempt is bounded by `WEBHOOK_DELIVERY_TIMEOUT_SECONDS`; a
   timeout, transport error, or non-2xx answer is retried up to
-  `WEBHOOK_DELIVERY_ATTEMPTS` attempts in all, 0.5 seconds apart at first and doubling to
+  `WEBHOOK_DELIVERY_ATTEMPTS` attempts in all (4 by default), 0.5 seconds apart at first and doubling to
   a 5 second cap. Redirects are not followed: a 3xx answer is a failed attempt. A 2xx
   writes a `delivered` row with the attempt count, the status code, and `delivered_at`. \
-  Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `RETRY_INITIAL_DELAY`, `RETRY_MAX_DELAY`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_2xx_writes_delivered_row`, `test_delivery_persistent_failure_retries_then_dead`, `test_delivery_connection_error_is_retried_then_dead`); `services/integration/tests/test_webhook_destinations.py` (`test_delivery_does_not_follow_redirects`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`)
+  Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `RETRY_INITIAL_DELAY`, `RETRY_MAX_DELAY`); `services/integration/app/config.py` (`webhook_delivery_attempts`) \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_2xx_writes_delivered_row`, `test_delivery_persistent_failure_retries_then_dead`, `test_delivery_connection_error_is_retried_then_dead`); `services/integration/tests/test_webhook_destinations.py` (`test_delivery_does_not_follow_redirects`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`); `services/integration/tests/test_delivery_rules.py` (`test_the_waits_between_attempts_double_from_half_a_second_to_a_5_second_cap`, `test_with_nothing_configured_an_event_is_attempted_4_times`, `test_each_attempt_is_cut_at_the_delivery_timeout`)
 - **INTEG-HOOK-14.** When every attempt fails the row is written `dead`, with the attempt
   count, the status of the last answer received (null when none came), and `last_error`,
   which is only `upstream answered HTTP <status>` when the last attempt got an answer or
@@ -554,7 +576,7 @@ and then recorded as dead without holding up anyone else.
   URL and transport detail) goes to the log message (`webhook_delivery_dead`), never to
   the row or the deliveries read. \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`, `delivery_error_text`, `_record`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_persistent_failure_retries_then_dead`, `test_delivery_connection_error_is_retried_then_dead`); `services/integration/tests/test_webhook_destinations.py` (`test_delivery_ledger_records_the_answer_status_only`, `test_delivery_ledger_records_the_exception_class_only`); `tests/integration/test_webhooks_flow.py` (`test_webhook_failure_dead_letters`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_delivery_persistent_failure_retries_then_dead`, `test_delivery_connection_error_is_retried_then_dead`); `services/integration/tests/test_webhook_destinations.py` (`test_delivery_ledger_records_the_answer_status_only`, `test_delivery_ledger_records_the_exception_class_only`); `tests/integration/test_webhooks_flow.py` (`test_webhook_failure_dead_letters`); `services/integration/tests/test_delivery_rules.py` (`test_the_ledger_refuses_a_row_missing_a_required_column`)
 - **INTEG-HOOK-15.** A redelivered or republished event whose row is `dead` is POSTed
   again, and the same row is overwritten with the new outcome and a fresh attempt
   count; `response_status` and `last_error` are those of the new pass. \
@@ -568,7 +590,7 @@ and then recorded as dead without holding up anyone else.
 - **INTEG-HOOK-17.** A redelivered or republished event whose row for a subscription is
   `delivered` is not POSTed again and gains no second row. \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`); `services/integration/app/models/webhook.py` (`uq_webhook_delivery_subscription_event`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_redelivered_event_with_delivered_row_is_skipped`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_redelivered_event_with_delivered_row_is_skipped`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`); `services/integration/tests/test_delivery_rules.py` (`test_a_delivered_row_of_another_event_or_subscription_never_skips_a_delivery`)
 - **INTEG-HOOK-18.** The ledger key is the payload's `event_id`, else the message's
   `<stream>:<sequence>`. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/outbox.py` (`event_dedupe_key`) \
@@ -580,7 +602,7 @@ and then recorded as dead without holding up anyone else.
   `handle_event`. The one delivery outcome that fails the message is a signing key that
   could not be read (INTEG-HOOK-27). \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
-  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_swallows_unexpected_delivery_exception`)
+  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_swallows_unexpected_delivery_exception`, `test_handle_event_logs_no_error_when_every_delivery_returns_an_outcome`)
 - **INTEG-HOOK-20.** An event without an `event` field, or with no matching subscription,
   is delivered nowhere and acked. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
@@ -588,7 +610,7 @@ and then recorded as dead without holding up anyone else.
 - **INTEG-HOOK-21.** The deliveries for one event run concurrently, each in its own
   database session, with the timeout and attempt count read from settings. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
-  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`)
+  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`); `services/integration/tests/test_delivery_rules.py` (`test_with_nothing_configured_an_event_is_attempted_4_times`)
 - **INTEG-HOOK-22.** When a message has neither an `event_id` nor JetStream metadata, the
   ledger key is the text `None`, shared by every such message. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
@@ -635,8 +657,8 @@ and then recorded as dead without holding up anyone else.
   logged and raised with a fixed reason only (an HTTP status, a transport exception's
   class name, or a fixed code), and the exceptions of `signing_keys` carry neither a
   cause nor a context. \
-  Enforced in: `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `store_signing_key`, `delete_signing_key`); `services/integration/app/routers/webhooks.py` (`create_webhook`, `delete_webhook`); `services/integration/app/services/nats_consumer.py` (`SigningKeyRetry`) \
-  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_no_log_record_of_a_full_cycle_holds_the_key`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_store_refuses_every_answer_but_a_201_with_an_id`, `test_the_retry_exception_carries_fixed_text_only`)
+  Enforced in: `services/integration/app/services/signing_keys.py` (`fetch_signing_key`, `store_signing_key`, `delete_signing_key`, `_ReasonError`); `services/integration/app/routers/webhooks.py` (`create_webhook`, `delete_webhook`); `services/integration/app/services/nats_consumer.py` (`SigningKeyRetry`) \
+  Pinned by: `services/integration/tests/test_webhook_signing_keys.py` (`test_no_log_record_of_a_full_cycle_holds_the_key`, `test_fetch_classifies_every_answer_and_never_yields_a_key`, `test_store_refuses_every_answer_but_a_201_with_an_id`, `test_the_retry_exception_carries_fixed_text_only`, `test_each_signing_key_failure_reads_as_its_summary_and_fixed_reason`)
 - **INTEG-HOOK-29.** A registration whose `target_url` or `description` holds a NUL
   character, anywhere in the string, answers 422 with one item `{"type":
   "text_holds_nul", "loc": ["body", "<field>"], "msg": "Value holds a NUL character,
@@ -729,7 +751,7 @@ durable-consumer runtime (`run_durable_consumer`, `stop_durable_consumer`,
 - **INTEG-CONSUME-4.** On a migration-managed schema missing a model table, the consumers
   start only once the tables exist, so events wait on the stream. \
   Enforced in: `services/integration/app/main.py` (`lifespan`); `services/common/herd_common/consumer_schema_gate.py` (`start_consumer_when_schema_ready`) \
-  Pinned by: `services/common/tests/test_consumer_schema_gate.py` (`test_gated_defers_then_starts_when_table_appears`, `test_managed_schema_with_no_drift_starts_immediately`)
+  Pinned by: `services/common/tests/test_consumer_schema_gate.py` (`test_gated_defers_then_starts_when_table_appears`, `test_managed_schema_with_no_drift_starts_immediately`); `services/integration/tests/test_lifespan_schema.py` (`test_a_fresh_database_gets_the_tables_and_the_chain_head_before_the_consumer`, `test_a_database_stamped_by_a_newer_build_refuses_the_start`, `test_a_pending_consumer_gate_is_ended_at_shutdown_without_starting_it`)
 - **INTEG-CONSUME-5.** While a fetched message is handled, it gets an in-progress signal
   every half of `ack_wait`, so a fan-out longer than `ack_wait` is not redelivered to a
   peer consumer while it runs. \
@@ -783,7 +805,7 @@ registered by `services/integration/app/main.py`; `docker-compose.override.yml`.
   true, which only `docker-compose.override.yml` sets, and neither appears in the
   OpenAPI document. \
   Enforced in: `services/integration/app/main.py` (`webhook_test_sink_enabled`); `docker-compose.override.yml` (`WEBHOOK_TEST_SINK_ENABLED`) \
-  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_sink_routes_stay_out_of_the_published_schema`)
+  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_sink_routes_stay_out_of_the_published_schema`, `test_the_sink_is_served_only_when_the_setting_enables_it`)
 - **INTEG-SINK-2.** `POST /webhooks/echo` takes no token (its sender is integration's
   own delivery worker, which sends only the signing headers) but accepts only a request
   made inside the stack network: a request carrying `X-Forwarded-For` or `X-Real-Ip`,
@@ -791,9 +813,9 @@ registered by `services/integration/app/main.py`; `docker-compose.override.yml`.
   refused with 403 `The test sink accepts deliveries from inside the stack network only`
   before its body is read or counted, logged with action `webhook_sink_gateway_refused`
   (#1107). An accepted POST answers 200 `{"ok": true, "received_bytes": N}`, after
-  sleeping `delay_ms` clamped into 0 to 10000. \
+  sleeping `delay_ms` milliseconds clamped into 0 to 10000 (none when it is not given). \
   Enforced in: `services/integration/app/routers/webhooks.py` (`echo_receiver`, `_arrived_through_gateway`, `SINK_GATEWAY_REFUSED_DETAIL`, `SINK_MAX_DELAY_MS`) \
-  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_reports_received_byte_count`, `test_echo_receiver_delay_ms_sleeps_and_is_clamped`, `test_echo_receiver_refuses_a_request_that_came_through_the_gateway`, `test_echo_receiver_accepts_a_direct_in_network_delivery`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_webhook_delivered_exactly_once`)
+  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_reports_received_byte_count`, `test_echo_receiver_delay_ms_sleeps_and_is_clamped`, `test_echo_receiver_refuses_a_request_that_came_through_the_gateway`, `test_echo_receiver_accepts_a_direct_in_network_delivery`, `test_echo_receiver_answers_without_sleeping_when_no_delay_is_asked`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_webhook_delivered_exactly_once`)
 - **INTEG-SINK-3.** The sink counts each arrival by the body's string `event_id` before
   any delay, keeps at most 1000 ids (oldest dropped), ignores bodies without one, and
   records the distinct `X-HERD-Signature` values each id arrived with, in arrival order,
@@ -802,7 +824,7 @@ registered by `services/integration/app/main.py`; `docker-compose.override.yml`.
   superadmin only (INTEG-HOOK-1's gate; any other role is 403, no token is refused)
   (#1107, #1106). \
   Enforced in: `services/integration/app/routers/webhooks.py` (`_record_sink_hit`, `echo_hits`, `require_admin`, `_SINK_HITS_MAX_KEYS`, `_SINK_SIGNATURES_MAX_PER_EVENT`) \
-  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_counts_arrivals_per_event_id`, `test_echo_receiver_records_each_distinct_signature_per_event_id`, `test_echo_receiver_accepts_a_direct_in_network_delivery`, `test_echo_receiver_ignores_bodies_without_a_string_event_id`, `test_echo_receiver_hit_table_is_bounded`, `test_echo_hits_requires_an_admin_token`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_signing_key_lives_in_the_secrets_service`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
+  Pinned by: `services/integration/tests/test_webhooks_router_direct.py` (`test_echo_receiver_counts_arrivals_per_event_id`, `test_echo_receiver_records_each_distinct_signature_per_event_id`, `test_echo_receiver_accepts_a_direct_in_network_delivery`, `test_echo_receiver_ignores_bodies_without_a_string_event_id`, `test_echo_receiver_hit_table_is_bounded`, `test_echo_hits_requires_an_admin_token`, `test_echo_receiver_keeps_at_most_16_signatures_per_event_id`); `tests/integration/test_webhooks_flow.py` (`test_echo_sink_is_closed_through_the_gateway`, `test_signing_key_lives_in_the_secrets_service`); `tests/integration/test_webhook_slow_receiver_live.py` (`test_slow_receiver_gets_the_event_exactly_once`)
 - **INTEG-SINK-4.** The development and test stack pins integration's
   `NATS_ACK_WAIT_SECONDS` to 4, and only integration's, so a live test's slow receiver
   outlasts `ack_wait` inside the test time limit. \
@@ -1251,20 +1273,38 @@ kinds on the Settings page.
 **Rules.**
 
 - **INTEG-UI-1.** The bell renders nothing for a signed-out visitor; for a signed-in user
-  it polls the unread count every 30 seconds and shows it as a badge when above zero. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`); `frontend/src/api/notifications.ts` (`useUnreadCount`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`returns null when not authenticated`, `shows unread badge when count > 0`); `frontend/src/test/api/notifications.test.tsx` (`useUnreadCount is disabled when not authenticated`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_renders_for_admin`)
+  it polls the unread count every 30 seconds and shows it as a badge when above zero. The
+  count goes through `loadState` (issue #1800): while the first read is out the bell shows
+  no badge and no marker, and so does a first read that failed while its retry is pending
+  (the app's client retries a failed read once); a read that fails before any succeeded
+  is never shown as zero: the bell shows a neutral `?` marker (gray, where the badge sits,
+  titled `Unread count unavailable`) and its accessible name is `Notifications, unread
+  count unavailable` instead of `Notifications`, until a read succeeds; a read that fails
+  after one succeeded keeps the last count, with no marker. The service answers a SQL
+  count, so a usable `count` is a whole number of zero or more no greater than
+  `Number.MAX_SAFE_INTEGER`; any other answer (an empty object, a text or null `count`, a
+  negative or fractional `count`, one past that bound or one that parses to Infinity, a
+  list, `null`) is a failed read (`fetchUnreadCount` rejects it), never zero. \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `countState`, `countUnavailable`); `frontend/src/api/notifications.ts` (`useUnreadCount`, `fetchUnreadCount`); `frontend/src/lib/loadState.ts` (`loadState`); `frontend/src/queryClient.ts` (`queryClient`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`returns null when not authenticated`, `shows unread badge when count > 0`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`, `while the first count read is out, the bell shows no marker and no badge, and Mark all read follows the list`, `with the app's own retry setting, the marker shows only once the retry of the first count read has also failed`, `a count read that fails (%s) after one succeeded keeps the last count and shows no marker`, `the marker goes once a count read succeeds, and the bell shows that count`); `frontend/src/test/api/notifications.test.tsx` (`useUnreadCount is disabled when not authenticated`, `fetchUnreadCount answers a count of %i as that count`, `fetchUnreadCount rejects %s as an answer without a usable count`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_renders_for_admin`)
 - **INTEG-UI-2.** Opening the panel refetches the 20 newest notifications and lists them,
   or shows `No notifications yet.` when the read succeeds with none; its Settings button
   goes to `/settings`. The list goes through `loadState` (issue #1781): while the first
   read is out the panel shows `Loading notifications...`; a read that fails before any
   succeeded shows `Could not load notifications.` with the reason and Retry (`LoadError`),
   never the empty text; a read that fails after rows were shown keeps them, under `Could
-  not refresh notifications.` with the reason and Retry (`LoadErrorNotice`). The badge and
-  Mark all read follow the unread-count read alone: when it fails before any succeeded, no
-  badge shows and Mark all read stays disabled. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `listState`); `frontend/src/lib/loadState.ts` (`loadState`, `noItems`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`opens the panel and lists notifications`, `shows empty state when there are no notifications`, `a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text`, `Retry after a failed list read lists the stored notifications`, `an empty list read on open still says No notifications yet., with no load error`, `shows Loading notifications... while the first list read is out, not the empty text`, `%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_opens_panel`, `test_notifications_settings_link_navigates`)
+  not refresh notifications.` with the reason and Retry (`LoadErrorNotice`). An answer
+  whose items hold a row that is not a JSON object (a null, a string, a number, a list)
+  is not usable (issue #1800, `rowsAreObjects`, the `isValid` the list passes to
+  `loadState` and `LoadErrorNotice`): it is a failed read, shown as `Could not load
+  notifications.` with Retry, so neither the panel nor the check behind Mark all read
+  reaches a row it cannot read, and the bell, which sits outside every route's error
+  boundary, still renders with the panel closed. The badge follows the unread-count read
+  alone (INTEG-UI-1); Mark all read follows either read (INTEG-UI-4), so with the list
+  read failed and the count read failed before any succeeded, the bell shows the
+  unavailable marker and Mark all read stays disabled. \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `listState`, `rowsAreObjects`); `frontend/src/lib/loadState.ts` (`loadState`, `noItems`, `isPlainObject`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`a list answer holding a row that is %s, while the count read %s, is a failed list read: the bell renders with the panel closed, the panel shows the load error, and a later good answer recovers`, `opens the panel and lists notifications`, `shows empty state when there are no notifications`, `a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text`, `Retry after a failed list read lists the stored notifications`, `an empty list read on open still says No notifications yet., with no load error`, `shows Loading notifications... while the first list read is out, not the empty text`, `%s that fails, followed by a list read that fails, shows both the action's failure and that the list could not be refreshed`); `tests/e2e/test_notifications_bell.py` (`test_notifications_bell_opens_panel`, `test_notifications_settings_link_navigates`)
 - **INTEG-UI-3.** Each listed notification is a list item holding two sibling buttons,
   never one inside the other: the notification itself and its `Delete notification`
   control, each a separate keyboard stop with its own accessible name; the list query
@@ -1272,9 +1312,14 @@ kinds on the Settings page.
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`NotificationBell`, `handleDelete`); `frontend/src/api/notifications.ts` (`useNotifications`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`makes no list request while signed out`, `Delete removes that notification through the API and does not mark it read`, `the item and its Delete are separate keyboard stops with their own names`, `never nests a button inside a button`)
 - **INTEG-UI-4.** Clicking an unread notification marks it read; Mark all read is
-  disabled while nothing is unread. \
-  Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`) \
-  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
+  enabled when either read shows something unread, a count above zero (the last count
+  that succeeded) or at least one unread row anywhere in the list the panel shows, and
+  disabled otherwise (issue #1800), as well as while its own request is out
+  (INTEG-UI-10): a count read that failed before any succeeded shows nothing unread, and
+  neither does a list read that shows no rows (still out, failed, or of a shape the panel
+  cannot read, a row that is not a JSON object included). \
+  Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`, `listShowsUnread`, `somethingUnread`, `rowsAreObjects`) \
+  Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`, `a list answer holding a row that is %s, while the count read %s, is a failed list read: the bell renders with the panel closed, the panel shows the load error, and a later good answer recovers`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
 - **INTEG-UI-5.** The Settings page shows the in-app toggle, the three outbound toggles
   (off unless stored on), and one toggle per event kind for the seven kinds notifications
   renders (`Reservation failed` since #1077), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
@@ -1641,8 +1686,6 @@ None at present.
 
 ### Rules with no test
 
-- INTEG-FACADE-13: the error detail fallbacks for a body without `detail` or not JSON.
-- INTEG-VERSION-4: the published contract compared with the running service.
 - INTEG-HOOK-4: repeated event names stored once.
 - INTEG-HOOK-22: the ledger key with neither an event id nor metadata.
 - INTEG-INAPP-7: marking a read notification read again.

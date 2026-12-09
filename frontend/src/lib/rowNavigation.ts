@@ -76,22 +76,15 @@ export function reservationOpenLabel(shortId: string, purpose: string | null | u
   return cut ? `${base}: ${cut}` : base;
 }
 
-/** The purpose, whitespace collapsed and cut to RESERVATION_NAME_PURPOSE_MAX code points, or "". */
-function shortPurpose(purpose: string | null | undefined): string {
+/**
+ * The purpose, whitespace collapsed and cut to RESERVATION_NAME_PURPOSE_MAX
+ * code points, or "": the row's control name and its cancel confirm both name
+ * the purpose this way.
+ */
+export function shortPurpose(purpose: string | null | undefined): string {
   const text = (purpose ?? "").replace(/\s+/g, " ").trim();
   const points = Array.from(text);
   return points.length > RESERVATION_NAME_PURPOSE_MAX
     ? `${points.slice(0, RESERVATION_NAME_PURPOSE_MAX - 3).join("").trimEnd()}...`
     : text;
-}
-
-/**
- * Names one reservation in a row's confirm (issue #1331 review): the short id
- * the row shows, then its purpose in quotes, cut as in `reservationOpenLabel`,
- * when it has one. A list that refreshes can reorder its rows while a confirm
- * is open, so the confirm says which reservation it acts on.
- */
-export function reservationConfirmName(shortId: string, purpose: string | null | undefined): string {
-  const cut = shortPurpose(purpose);
-  return cut ? `${shortId} ("${cut}")` : shortId;
 }

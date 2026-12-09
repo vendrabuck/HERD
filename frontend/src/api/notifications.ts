@@ -54,9 +54,21 @@ export async function fetchNotifications(params?: {
   return resp.data;
 }
 
+/**
+ * The unread count. The service answers a SQL count, so a usable `count` is a
+ * non-negative safe integer; any other answer (no body, a missing field, a
+ * string, a null, a negative, a fraction, a number past
+ * `Number.MAX_SAFE_INTEGER` or one that parsed to Infinity) rejects like a
+ * failed request, so the bell reads it as a count it could not read, never as
+ * zero (INTEG-UI-1).
+ */
 export async function fetchUnreadCount(): Promise<number> {
-  const resp = await apiClient.get<UnreadCount>("/notifications/notifications/unread-count");
-  return resp.data.count;
+  const resp = await apiClient.get<unknown>("/notifications/notifications/unread-count");
+  const count = (resp.data as Partial<UnreadCount> | null | undefined)?.count;
+  if (!Number.isSafeInteger(count) || (count as number) < 0) {
+    throw new TypeError("an unread-count answer has no count that is a whole number of zero or more");
+  }
+  return count as number;
 }
 
 export async function markNotificationRead(id: string): Promise<Notification> {

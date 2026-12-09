@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { server } from "../mocks/server";
 import { NotificationBell } from "@/components/NotificationBell";
 import { useAuthStore } from "@/stores/authStore";
+import { queryClient as appQueryClient } from "@/queryClient";
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = createQueryClient({
@@ -299,6 +300,7 @@ describe("NotificationBell", () => {
       body: "Second body",
     };
     const NOT_FOUND = "Notification not found";
+    const UNAVAILABLE = "Notifications, unread count unavailable";
 
     type Answer = () => Response | Promise<Response>;
     let stored: (typeof FIRST)[] = [];
@@ -309,10 +311,11 @@ describe("NotificationBell", () => {
     // first when `applied` is true.
     let answer: { response: Answer; applied: boolean };
     // When set, the list or the count read gets this answer instead; a set
-    // gate holds every list read until it opens.
+    // gate holds every list or count read until it opens.
     let listFailure: Answer | null = null;
-    let countFailure: Answer | null = null;
+    let countAnswer: Answer | null = null;
     let listGate: Promise<void> | null = null;
+    let countGate: Promise<void> | null = null;
 
     let unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
@@ -329,14 +332,16 @@ describe("NotificationBell", () => {
       requests = [];
       answer = { response: ok, applied: true };
       listFailure = null;
-      countFailure = null;
+      countAnswer = null;
       listGate = null;
+      countGate = null;
       unhandled = [];
       process.on("unhandledRejection", onUnhandled);
       server.use(
-        http.get(`${LIST_URL}/unread-count`, () => {
+        http.get(`${LIST_URL}/unread-count`, async () => {
           countReads += 1;
-          if (countFailure) return countFailure();
+          if (countGate) await countGate;
+          if (countAnswer) return countAnswer();
           return HttpResponse.json({ count: stored.filter((n) => !n.read_at).length });
         }),
         http.get(LIST_URL, async () => {
@@ -651,26 +656,284 @@ describe("NotificationBell", () => {
       "a list read that fails on open (%s, the count read %s) shows the load error with Retry, never the empty text",
       async (_label, _count, response, reason, countAnswers) => {
         listFailure = response;
-        if (!countAnswers) countFailure = () => new HttpResponse("Internal Server Error", { status: 500 });
+        if (!countAnswers) countAnswer = () => new HttpResponse("Internal Server Error", { status: 500 });
         render(<NotificationBell />, { wrapper });
-        fireEvent.click(await screen.findByLabelText("Notifications"));
+        fireEvent.click(await screen.findByRole("button", { name: /^Notifications/ }));
         const alert = await screen.findByRole("alert");
         expect(alert).toHaveTextContent(`Could not load notifications. ${reason}`);
         expect(within(alert).getByRole("button", { name: "Retry loading notifications" })).toBeInTheDocument();
         expect(screen.queryByText(/No notifications yet/)).not.toBeInTheDocument();
         expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
-        // The badge and Mark all read follow the count read alone.
+        // With no list shown, the count read alone says whether anything is unread.
         await waitFor(() => expect(countReads).toBeGreaterThan(0));
         if (countAnswers) {
-          expect(await screen.findByText("2")).toBeInTheDocument();
-          await waitFor(() => expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled());
+          const bell = await screen.findByRole("button", { name: "Notifications" });
+          await waitFor(() => expect(bell.textContent).toBe("2"));
+          expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled();
         } else {
-          await waitFor(() => expect(screen.getByRole("button", { name: "Mark all read" })).toBeDisabled());
-          expect(screen.queryByText("2")).not.toBeInTheDocument();
+          // Not read as zero: the bell says the count is unavailable.
+          const bell = await screen.findByRole("button", { name: UNAVAILABLE });
+          expect(bell.textContent).toBe("?");
+          expect(screen.getByRole("button", { name: "Mark all read" })).toBeDisabled();
         }
         await noUnhandledRejection();
       },
     );
+
+    // The unread-count read (issue #1800). The bell's text is the badge or
+    // the marker alone (the icon is an SVG with no text), so its textContent
+    // is "" with neither, the count with the badge, and "?" with the marker.
+    const countReadFailures: Array<[string, Answer]> = [
+      ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 })],
+      ["a gateway 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
+      ["a network error", () => HttpResponse.error()],
+      [
+        "an unreadable 2xx",
+        () => new HttpResponse("<!doctype html><title>x</title>", { status: 200, headers: { "Content-Type": "text/html" } }),
+      ],
+      ["a body with no count", () => HttpResponse.json({})],
+      ["a count that is text", () => HttpResponse.json({ count: "2" })],
+      ["a null count", () => HttpResponse.json({ count: null })],
+      ["a body that is a list", () => HttpResponse.json([2])],
+      ["a body that is null", () => HttpResponse.json(null)],
+      // A usable count is a non-negative safe integer (the service answers a SQL count).
+      ["a negative count", () => HttpResponse.json({ count: -3 })],
+      ["a fractional count", () => HttpResponse.json({ count: 2.5 })],
+      [
+        "a count that parses to Infinity",
+        () => new HttpResponse('{"count": 1e999}', { headers: { "Content-Type": "application/json" } }),
+      ],
+      ["a count one past Number.MAX_SAFE_INTEGER", () => HttpResponse.json({ count: Number.MAX_SAFE_INTEGER + 1 })],
+    ];
+    // What the list read on open shows; true when it shows an unread row.
+    const listReadShapes: Array<[string, () => void, boolean]> = [
+      ["lists an unread row", () => {}, true],
+      ["lists only read rows", () => stored.forEach((n) => markRead(n.id)), false],
+      // Mixed lists, so "some row" is told apart from "every row", the first, and the last.
+      ["lists an unread row then a read row", () => markRead(SECOND.id), true],
+      ["lists a read row then an unread row", () => markRead(FIRST.id), true],
+      ["fails", () => (listFailure = () => new HttpResponse("Internal Server Error", { status: 500 })), false],
+      [
+        "answers with no items list",
+        () => (listFailure = () => HttpResponse.json({ items: "x", total: 1, unread: 1 })),
+        false,
+      ],
+    ];
+
+    /** Opens the bell and waits until the list read on open has settled. */
+    async function openAndSettleList(listShowsRows: boolean) {
+      render(<NotificationBell />, { wrapper });
+      fireEvent.click(await screen.findByRole("button", { name: /^Notifications/ }));
+      if (listShowsRows) await screen.findByText("Reservation confirmed");
+      else await screen.findByText("Could not load notifications.", { exact: false });
+    }
+
+    const countFailureCases = countReadFailures.flatMap(([countLabel, response]) =>
+      listReadShapes.map(([listLabel, setup, unreadRow]) => [countLabel, listLabel, response, setup, unreadRow] as const),
+    );
+
+    it.each(countFailureCases)(
+      "a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows",
+      async (_countLabel, _listLabel, response, setup, unreadRow) => {
+        countAnswer = response;
+        setup();
+        await openAndSettleList(!listFailure);
+        const bell = await screen.findByRole("button", { name: UNAVAILABLE });
+        expect(bell.textContent).toBe("?");
+        expect(within(bell).getByText("?")).toHaveAttribute("title", "Unread count unavailable");
+        expect(within(bell).getByText("?")).toHaveAttribute("aria-hidden", "true");
+        expect(screen.queryByRole("button", { name: "Notifications" })).not.toBeInTheDocument();
+        // Mark all read is offered only when the list shows an unread row.
+        const markAll = screen.getByRole("button", { name: "Mark all read" });
+        if (unreadRow) expect(markAll).toBeEnabled();
+        else expect(markAll).toBeDisabled();
+        await noUnhandledRejection();
+      },
+    );
+
+    const countAnswerCases = [0, 2].flatMap((count) =>
+      listReadShapes.map(([listLabel, setup, unreadRow]) => [count, listLabel, setup, unreadRow] as const),
+    );
+
+    it.each(countAnswerCases)(
+      "a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read",
+      async (count, _listLabel, setup, unreadRow) => {
+        countAnswer = () => HttpResponse.json({ count });
+        setup();
+        await openAndSettleList(!listFailure);
+        await waitFor(() => expect(countReads).toBeGreaterThan(0));
+        const bell = await screen.findByRole("button", { name: "Notifications" });
+        await waitFor(() => expect(bell.textContent).toBe(count > 0 ? String(count) : ""));
+        expect(screen.queryByRole("button", { name: UNAVAILABLE })).not.toBeInTheDocument();
+        const markAll = screen.getByRole("button", { name: "Mark all read" });
+        if (count > 0 || unreadRow) expect(markAll).toBeEnabled();
+        else expect(markAll).toBeDisabled();
+        await noUnhandledRejection();
+      },
+    );
+
+    it("while the first count read is out, the bell shows no marker and no badge, and Mark all read follows the list", async () => {
+      let open: () => void = () => {};
+      countGate = new Promise<void>((resolve) => {
+        open = () => {
+          countGate = null;
+          resolve();
+        };
+      });
+      await openAndSettleList(true);
+      expect(countReads).toBe(1);
+      const bell = screen.getByRole("button", { name: "Notifications" });
+      expect(bell.textContent).toBe("");
+      expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled();
+      await act(async () => {
+        open();
+      });
+      await waitFor(() => expect(bell.textContent).toBe("2"));
+      await noUnhandledRejection();
+    });
+
+    it.each(countReadFailures)(
+      "a count read that fails (%s) after one succeeded keeps the last count and shows no marker",
+      async (_label, response) => {
+        // A refused mark read changes nothing and reads the count again.
+        answer = { response: () => new HttpResponse(null, { status: 403 }), applied: false };
+        await openBell();
+        const bell = screen.getByRole("button", { name: "Notifications" });
+        const counts = countReads;
+        countAnswer = response;
+        actions["mark read"].click();
+        await screen.findByRole("alert");
+        await waitFor(() => expect(countReads).toBe(counts + 1));
+        // Let the failed read land before reading the bell.
+        await noUnhandledRejection();
+        expect(bell).toHaveAccessibleName("Notifications");
+        expect(bell.textContent).toBe("2");
+        expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled();
+      },
+    );
+
+    it("the marker goes once a count read succeeds, and the bell shows that count", async () => {
+      countAnswer = () => HttpResponse.json({});
+      await openAndSettleList(true);
+      const bell = await screen.findByRole("button", { name: UNAVAILABLE });
+      expect(bell.textContent).toBe("?");
+      // A mark read the server takes reads the count again, which now answers.
+      countAnswer = null;
+      actions["mark read"].click();
+      await waitFor(() => expect(bell).toHaveAccessibleName("Notifications"));
+      expect(bell.textContent).toBe("1");
+      await noUnhandledRejection();
+    });
+
+    /** Renders the bell on a client this test holds, so it can tell when every read has settled. */
+    function renderOnClient(retry: number | boolean = false) {
+      const client = createQueryClient({ defaultOptions: { queries: { retry, refetchInterval: false } } });
+      const view = render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <NotificationBell />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      return { client, view };
+    }
+
+    // A list answer whose items hold a row that is not a JSON object is a
+    // failed list read (INTEG-UI-2): the bell sits outside every route's error
+    // boundary, so a row it cannot read must never reach the panel or the
+    // check behind Mark all read, panel closed or open.
+    const unusableRows: Array<[string, unknown]> = [
+      ["null", null],
+      ["a string", "x"],
+      ["a number", 7],
+      ["a list", []],
+    ];
+    // The count read beside it: [label, answer, the bell's name, its text, Mark all read enabled].
+    const countBeside: Array<[string, Answer, string, string, boolean]> = [
+      ["fails", () => new HttpResponse("Internal Server Error", { status: 500 }), UNAVAILABLE, "?", false],
+      ["answers 0", () => HttpResponse.json({ count: 0 }), "Notifications", "", false],
+      ["answers 2", () => HttpResponse.json({ count: 2 }), "Notifications", "2", true],
+    ];
+    const unusableRowCases = unusableRows.flatMap(([rowLabel, row]) =>
+      countBeside.map(([countLabel, count, name, text, enabled]) => [rowLabel, countLabel, row, count, name, text, enabled] as const),
+    );
+
+    it.each(unusableRowCases)(
+      "a list answer holding a row that is %s, while the count read %s, is a failed list read: the bell renders with the panel closed, the panel shows the load error, and a later good answer recovers",
+      async (_rowLabel, _countLabel, row, count, name, text, markAllEnabled) => {
+        countAnswer = count;
+        listFailure = () => HttpResponse.json({ items: [row], total: 1, unread: 1 });
+        const { client, view } = renderOnClient();
+        // Panel closed: both reads on mount land, and the bell is still drawn.
+        await waitFor(() => expect(listReads).toBe(1));
+        await waitFor(() => expect(countReads).toBe(1));
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        await noUnhandledRejection();
+        const bell = screen.getByRole("button", { name });
+        expect(bell.textContent).toBe(text);
+        expect(view.container).toContainElement(bell);
+        // Panel open: its own list read gets the same answer, so the load error shows, no rows.
+        fireEvent.click(bell);
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("Could not load notifications. The server's answer could not be read.");
+        expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+        expect(screen.queryByText(/No notifications yet/)).not.toBeInTheDocument();
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        const markAll = screen.getByRole("button", { name: "Mark all read" });
+        if (markAllEnabled) expect(markAll).toBeEnabled();
+        else expect(markAll).toBeDisabled();
+        // A Retry that fails outright still shows the full load error, not the
+        // refresh notice: rows that could not be read were never shown.
+        listFailure = () => new HttpResponse("Internal Server Error", { status: 500 });
+        fireEvent.click(within(alert).getByRole("button", { name: "Retry loading notifications" }));
+        await waitFor(() =>
+          expect(screen.getByRole("alert")).toHaveTextContent(
+            "Could not load notifications. The server answered with HTTP 500.",
+          ),
+        );
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        expect(screen.queryByText(/Could not refresh notifications/)).not.toBeInTheDocument();
+        expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+        // A later good answer recovers: Retry lists the stored notifications.
+        listFailure = null;
+        fireEvent.click(screen.getByRole("button", { name: "Retry loading notifications" }));
+        await screen.findByText("Reservation confirmed");
+        expect(screen.getByText("Reservation ended")).toBeInTheDocument();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Mark all read" })).toBeEnabled();
+        await noUnhandledRejection();
+      },
+    );
+
+    it("with the app's own retry setting, the marker shows only once the retry of the first count read has also failed", async () => {
+      // The production client retries a failed read once (src/queryClient.ts).
+      const retry = appQueryClient.getDefaultOptions().queries?.retry;
+      expect(retry).toBe(1);
+      countAnswer = () => new HttpResponse("Internal Server Error", { status: 500 });
+      renderOnClient(retry as number);
+      const bell = await screen.findByRole("button", { name: "Notifications" });
+      await waitFor(() => expect(countReads).toBe(1));
+      // Hold the retry when it comes (TanStack Query waits about a second first).
+      let release: () => void = () => {};
+      countGate = new Promise<void>((resolve) => {
+        release = () => {
+          countGate = null;
+          resolve();
+        };
+      });
+      // The first read has failed and its retry is pending: no marker, the plain name.
+      await waitFor(() => expect(countReads).toBe(2), { timeout: 5000 });
+      expect(bell).toHaveAccessibleName("Notifications");
+      expect(bell.textContent).toBe("");
+      // The retry fails too: now the marker shows.
+      await act(async () => {
+        release();
+      });
+      await waitFor(() => expect(bell).toHaveAccessibleName(UNAVAILABLE));
+      expect(bell.textContent).toBe("?");
+      expect(countReads).toBe(2);
+      await noUnhandledRejection();
+    });
 
     it("Retry after a failed list read lists the stored notifications", async () => {
       listFailure = () => new HttpResponse("Internal Server Error", { status: 500 });

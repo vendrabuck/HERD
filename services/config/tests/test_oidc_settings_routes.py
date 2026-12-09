@@ -279,7 +279,7 @@ async def test_the_editor_read_names_a_second_spelling_instead_of_hiding_it(
 
 
 async def test_every_second_spelling_is_named_in_the_files_order(client):
-    hand = {"oidc_require_https": "maybe", "MAX_REQUEST_BODY_BYTES": "65536", "auth_method": "x"}
+    hand = {"oidc_require_https": "maybe", "HAND_PLACED_KEY": "65536", "auth_method": "x"}
     with open(config_store.CONFIG_FILE, "w") as f:
         json.dump({**LOCAL, **hand}, f)
     expected = [
@@ -294,14 +294,14 @@ async def test_every_second_spelling_is_named_in_the_files_order(client):
 
 async def test_removing_the_second_spelling_lets_the_read_and_the_save_through(client):
     with open(config_store.CONFIG_FILE, "w") as f:
-        json.dump({**LOCAL, "auth_method": "oidc", "MAX_REQUEST_BODY_BYTES": "65536"}, f)
+        json.dump({**LOCAL, "auth_method": "oidc", "HAND_PLACED_KEY": "65536"}, f)
     assert (await client.put("/settings", json={"values": LOCAL})).status_code == 422
     with open(config_store.CONFIG_FILE, "w") as f:
-        json.dump({**LOCAL, "MAX_REQUEST_BODY_BYTES": "65536"}, f)
+        json.dump({**LOCAL, "HAND_PLACED_KEY": "65536"}, f)
     assert (await client.get("/settings")).status_code == 200
     resp = await client.put("/settings", json={"values": LOCAL})
     assert resp.status_code == 200, resp.text
-    assert load_config() == {**LOCAL, "MAX_REQUEST_BODY_BYTES": "65536"}
+    assert load_config() == {**LOCAL, "HAND_PLACED_KEY": "65536"}
 
 
 def _case_variants(key):

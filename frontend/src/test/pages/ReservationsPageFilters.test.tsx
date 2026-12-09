@@ -24,6 +24,9 @@ import { ReservationsPage } from "@/pages/ReservationsPage";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
+// A row's purpose cell; each row's closed cancel confirm also holds the purpose, in a <bdi>.
+const ROW_PURPOSE = { selector: "td span" };
+
 const ME = "me-1";
 
 function setRole(role: string) {
@@ -120,7 +123,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("sends no filter params by default", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     for (const key of [
       "search",
       "status",
@@ -137,7 +140,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("the status filter sends status", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     fireEvent.change(panel().getByLabelText("Status"), { target: { value: "CANCELLED" } });
     await waitFor(() => expect(last(seen).getAll("status")).toEqual(["CANCELLED"]));
   });
@@ -157,7 +160,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("each period sends its window from one anchor instant", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     const select = panel().getByLabelText("Period");
 
     fireEvent.change(select, { target: { value: "upcoming" } });
@@ -179,7 +182,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("paging keeps the period anchor fixed", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     fireEvent.change(panel().getByLabelText("Period"), { target: { value: "past" } });
     await waitFor(() => expect(last(seen).has("ends_before")).toBe(true));
     const anchor = last(seen).get("ends_before");
@@ -191,7 +194,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("the search is debounced and sent trimmed", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     fireEvent.change(panel().getByLabelText("Search reservations"), {
       target: { value: "  lab run " },
     });
@@ -202,7 +205,7 @@ describe("ReservationsPage filters (issue #959)", () => {
     setRole("admin");
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     fireEvent.click(panel().getByLabelText("All reservations"));
     fireEvent.click(screen.getByRole("button", { name: "Status" }));
     fireEvent.change(panel().getByLabelText("Status"), { target: { value: "FAILED" } });
@@ -219,7 +222,7 @@ describe("ReservationsPage filters (issue #959)", () => {
     setRole("admin");
     serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     const toggle = screen.getByRole("checkbox", { name: "All reservations" });
     expect(screen.getByRole("region", { name: "Filters" })).toContainElement(toggle);
   });
@@ -227,7 +230,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("any filter change returns to page one", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     for (const [label, value] of [
       ["Status", "ACTIVE"],
       ["Period", "past"],
@@ -309,7 +312,7 @@ describe("ReservationsPage filters (issue #959)", () => {
   it("a saved search that loads after mount applies at once and survives a filter change", async () => {
     const seen = serve();
     renderPage();
-    await screen.findByText("purpose 1");
+    await screen.findByText("purpose 1", ROW_PURPOSE);
     // The preferences arrive after the first list request, as on a page reload.
     act(() => {
       usePreferencesStore.setState({ savedFilters: { reservations: { search: "late" } } });
