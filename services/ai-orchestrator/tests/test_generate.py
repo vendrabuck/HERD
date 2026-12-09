@@ -37,7 +37,7 @@ from herd_common.bounded_tar import MAX_TAR_READ_BYTES
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from tests._tgz_helpers import child_wrapper
+from tests._tgz_helpers import address_space_past_the_childs_start, child_wrapper
 
 _USER_ID = str(uuid.uuid4())
 _TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -1770,14 +1770,21 @@ async def test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_cha
 ):
     """Issue #1409: a tgz whose walk needs more memory than the child's address space
     allows (the limit is lowered here so an honest archive with a raised character
-    budget passes it) answers the upload path's 400 with a fixed detail, is charged
-    against the quota like a PDF read at a limit, and calls neither inventory nor the
-    provider. The service process is the one answering, so it survived the read."""
+    budget passes it) answers the upload path's 400 with the fixed memory detail, is
+    charged against the quota like a PDF read at a limit, and calls neither inventory
+    nor the provider. The service process is the one answering, so it survived the
+    read. The limit is the child's start on this interpreter plus a margin (issue
+    #1894): the same archive under it with the default budget extracts, which catches a
+    child that starts but cannot finish an honest read under the limit; a child that
+    cannot start already fails the 400 assertion, since that is the reader failure's
+    500."""
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100_000)
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
-    monkeypatch.setattr(extractor_module, "TGZ_ADDRESS_SPACE_BYTES", 32 * 1024 * 1024)
-    # Three wide members: since issue #1648 one is read whole in about 30 MiB, under
-    # the lowered limit; three need about 54 MiB.
+    monkeypatch.setattr(
+        extractor_module, "TGZ_ADDRESS_SPACE_BYTES", address_space_past_the_childs_start()
+    )
+    # Three wide members, which the walk reads whole in about 34 MiB above the child's
+    # start with the raised budget (the tgz child tests measure it), past the margin.
     content = "\U0001f600".encode() * 1_200_000
     data = _tgz_of_tar_bytes(b"".join(_tar_member(f"big-{k}.log", content) for k in range(3)))
     assert len(data) < 64 * 1024
@@ -1787,13 +1794,14 @@ async def test_generate_tgz_past_the_readers_memory_limit_answers_400_and_is_cha
     resp = await _post_one_tgz(async_client, data)
 
     assert resp.status_code == 400
-    assert resp.json()["detail"] in {
-        extractor_module.TGZ_MEMORY_DETAIL,
-        extractor_module.TGZ_KILLED_DETAIL,
-    }
+    assert resp.json()["detail"] == extractor_module.TGZ_MEMORY_DETAIL
     assert calls["n"] == 0
     async with _TestSessionLocal() as db:
         assert await usage_repo.get_today_total(db, uuid.UUID(_USER_ID)) == 20_000
+
+    # The control: under the same limit, the default budget's read starts and extracts.
+    text = await extractor_module._extract_tgz(data, 80_000)
+    assert text == "--- big-0.log ---\n" + "\U0001f600" * (80_000 + 1 - 18)
 
 
 async def test_read_uploads_runs_the_extraction_off_the_event_loop(monkeypatch):
