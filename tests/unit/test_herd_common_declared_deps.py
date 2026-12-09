@@ -61,9 +61,13 @@ What is seen. Imports at module level AND inside functions and classes
 (`import x.y`, `from x import y`, `import x as z`), including one inside
 `try: ... except ImportError:` (an optional import must still be declared), and one
 under `if TYPE_CHECKING:`, which counts like any other (a type checker, or a
-hermetic build, needs the package even though the interpreter does not). A call
-`importlib.import_module("x")`, `import_module("x")`, or `__import__("x")` whose
-first argument is a string literal counts as an import of `x`.
+hermetic build, needs the package even though the interpreter does not). Any call
+whose function is named `import_module` or `__import__`, bare (`import_module("x")`)
+or as an attribute of anything (`importlib.import_module("x")`), whose first
+positional argument is a non-empty string literal that does not start with a dot,
+counts as an import of `x`. The match is on the name alone, so an unrelated method
+of that name counts too (`loader.import_module("x")` is read as an import of `x`, an
+over-read).
 
 How part 2 follows a `herd_common` import. `import herd_common`,
 `import herd_common.<mod>`, `from herd_common import <mod>`,
@@ -77,9 +81,10 @@ over-approximation, by design).
 What is NOT seen, so it must be reviewed by hand:
 
 - an import whose name is computed (`importlib.import_module(name)`, an f-string, a
-  variable), one passed by keyword (`import_module(name="x")`), one reached through
-  `getattr(importlib, "import_module")("x")`, `pkgutil.resolve_name("x.y")`, `exec`,
-  a plugin entry point, or a lazy-loading hook;
+  variable), one passed by keyword (`import_module(name="x")`), one made through an
+  alias (`from importlib import import_module as im` then `im("x")`), one reached
+  through `getattr(importlib, "import_module")("x")`, `pkgutil.resolve_name("x.y")`,
+  `exec`, a plugin entry point, or a lazy-loading hook;
 - a package imported only by a non-Python file, or only by a `.pyi` stub (only
   `*.py` is read);
 - a package a module needs at RUN time without importing it, or only through a
@@ -116,10 +121,11 @@ way a service can reach a module behind an extra, and part 3 for each source a
 declaration can come from (the service, herd-common, a herd-common extra the
 service names) and each it cannot (an unnamed or `dev` extra of herd-common, the
 service's own extras, a dependency's dependency), the trees it reads and skips, and
-the script-sibling excuse. One test pins the blind spots a tree can show (a keyword
-or `getattr` dynamic import, `pkgutil.resolve_name`, a `.pyi` stub, a renamed `dev`
-extra, a namespace package, a requirement's own extras), so the docstring cannot
-drift from the code on those.
+the script-sibling excuse. One test pins the blind spots a tree can show (a keyword,
+aliased, or `getattr` dynamic import, `pkgutil.resolve_name`, a `.pyi` stub, a
+renamed `dev` extra, a namespace package, a requirement's own extras), so the
+docstring cannot drift from the code on those; another pins the name-only over-read
+of `loader.import_module("x")`.
 """
 
 from __future__ import annotations
@@ -176,8 +182,9 @@ EXTRA_BY_SYMBOL = {
 }
 
 # Top-level names a service's image holds itself (`/app/app` and `/app/migrations`):
-# an import of one of these is the service's own code, never a distribution.
-FIRST_PARTY = frozenset({"app", "migrations"})
+# an import of one of these is the service's own code, never a distribution. Derived
+# from the trees the scan reads, so it cannot excuse a name the image does not hold.
+FIRST_PARTY = frozenset(SERVICE_TREES)
 
 # Files that run as a script with their own directory on `sys.path`, so they import a
 # module beside them by its bare name. The path, relative to the repo root, to the
@@ -639,17 +646,52 @@ def test_dropping_a_declaration_issue_1806_added_fails(monkeypatch, service, dis
     assert all(p.startswith(f"services/{service}/app/") for p in problems)
 
 
+def stale_script_sibling_entries(table: dict[str, frozenset[str]], root: Path) -> list[str]:
+    """One message per entry of a `SCRIPT_SIBLING_IMPORTS`-shaped table, read against
+    `root`, whose file is gone, whose file no longer imports a listed name, or whose
+    listed name has no `<name>.py` beside the file."""
+    problems = []
+    for relative, names in sorted(table.items()):
+        path = root / relative
+        if not path.is_file():
+            problems.append(f"{relative} is not a file")
+            continue
+        imported = {item.module.split(".")[0] for item in imports_in(path.read_text())}
+        for name in sorted(names):
+            if name not in imported:
+                problems.append(f"{relative} no longer imports {name}")
+            if not (path.parent / f"{name}.py").is_file():
+                problems.append(f"{name}.py is not beside {relative}")
+    return problems
+
+
 def test_each_script_sibling_import_is_a_module_beside_it():
     """An entry of `SCRIPT_SIBLING_IMPORTS` names a file that exists and imports each
     listed name, and each name is a module beside that file, so a stale entry cannot
     excuse a third-party import."""
-    for relative, names in SCRIPT_SIBLING_IMPORTS.items():
-        path = REPO_ROOT / relative
-        assert path.is_file(), relative
-        imported = {item.module.split(".")[0] for item in imports_in(path.read_text())}
-        for name in names:
-            assert name in imported, f"{relative} no longer imports {name}"
-            assert (path.parent / f"{name}.py").is_file(), f"{name}.py is not beside {relative}"
+    assert SCRIPT_SIBLING_IMPORTS
+    assert stale_script_sibling_entries(SCRIPT_SIBLING_IMPORTS, REPO_ROOT) == []
+
+
+def test_a_stale_script_sibling_entry_is_named(tmp_path):
+    """Each way an entry goes stale is reported, and a current entry is not."""
+    run = tmp_path / "svc" / "app"
+    run.mkdir(parents=True)
+    (run / "current.py").write_text("import _helper\n")
+    (run / "_helper.py").write_text("")
+    (run / "no_sibling.py").write_text("import _gone\n")
+    (run / "no_import.py").write_text("import os\n")
+    table = {
+        "svc/app/current.py": frozenset({"_helper"}),
+        "svc/app/no_sibling.py": frozenset({"_gone"}),
+        "svc/app/no_import.py": frozenset({"_helper"}),
+        "svc/app/missing.py": frozenset({"_helper"}),
+    }
+    assert stale_script_sibling_entries(table, tmp_path) == [
+        "svc/app/missing.py is not a file",
+        "svc/app/no_import.py no longer imports _helper",
+        "_gone.py is not beside svc/app/no_sibling.py",
+    ]
 
 
 # Synthetic-tree tests: each is the proof, in one direction, that the scan above fails
@@ -800,13 +842,18 @@ def test_a_string_literal_dynamic_import_counts_and_a_computed_one_is_not_seen(t
         "importlib.import_module('.sibling', 'herd_common')\n"
         "__import__('asyncpg.pool')\n"
         "importlib.import_module(f'x{name}')\n"
+        # A stated over-read: the match is on the called name alone, so any object's
+        # method named `import_module` counts.
+        "loader.import_module('yaml')\n"
     )
     package, pyproject = _tree(tmp_path, {"a.py": source}, _pyproject("fastapi"))
     problems = undeclared_imports(package, pyproject)
     assert [p.split(" imports ")[0] for p in problems] == [
         "herd_common/a.py:2:",
         "herd_common/a.py:5:",
+        "herd_common/a.py:7:",
     ]
+    assert problems[2].startswith("herd_common/a.py:7: imports 'yaml'")
 
 
 def test_a_module_in_a_subpackage_is_scanned(tmp_path):
@@ -822,6 +869,7 @@ def test_the_blind_spots_the_docstring_lists_are_real(tmp_path):
     blind = {
         "keyword.py": "import importlib\nimportlib.import_module(name='httpx')\n",
         "getattr.py": "import importlib\ngetattr(importlib, 'import_module')('httpx')\n",
+        "alias.py": "from importlib import import_module as im\nim('httpx')\n",
         "resolve.py": "import pkgutil\npkgutil.resolve_name('httpx.Client')\n",
         "stub.pyi": "import httpx\n",
     }
@@ -1156,9 +1204,11 @@ def test_a_service_import_declared_by_the_service_passes(tmp_path):
 
 
 def test_herd_common_dependencies_count_only_for_a_service_that_depends_on_it(tmp_path):
+    """The herd-common requirement is matched after PEP 503 normalisation, so
+    `Herd_Common` names it."""
     common = _common(tmp_path)
     body = {"m.py": "from pydantic import BaseModel\n"}
-    _service(tmp_path, "user", "herd-common", app=body)
+    _service(tmp_path, "user", "Herd_Common", app=body)
     _service(tmp_path, "free", "fastapi", app=body)
     problems = _service_problems(tmp_path, common)
     assert len(problems) == 1 and problems[0].startswith("services/free/app/m.py:1:")
@@ -1207,6 +1257,27 @@ def test_first_party_stdlib_relative_and_herd_common_imports_are_ignored(tmp_pat
     )
     _service(tmp_path, "s", "fastapi", app={"m.py": source})
     assert _service_problems(tmp_path, common) == []
+
+
+def test_only_the_trees_the_image_holds_are_first_party(tmp_path):
+    """`FIRST_PARTY` is the service trees and nothing else: `alembic`, which every
+    migrations tree imports, is a distribution the service must declare."""
+    common = _common(tmp_path)
+    _service(
+        tmp_path,
+        "s",
+        "fastapi",
+        app={"m.py": "import alembic.config\n"},
+        files={"migrations/env.py": "from alembic import context\n"},
+    )
+    problems = _service_problems(tmp_path, common)
+    assert [p.split(", but")[0] for p in problems] == [
+        "services/s/app/m.py:1: imports 'alembic.config'",
+        "services/s/migrations/env.py:1: imports 'alembic'",
+    ]
+    assert all("distribution 'alembic' is not declared" in p for p in problems)
+    _service(tmp_path / "ok", "s", "fastapi", "alembic>=1", app={"m.py": "import alembic\n"})
+    assert _service_problems(tmp_path / "ok", _common(tmp_path / "ok")) == []
 
 
 def test_a_service_migrations_tree_is_read_and_its_tests_and_scripts_are_not(tmp_path):
