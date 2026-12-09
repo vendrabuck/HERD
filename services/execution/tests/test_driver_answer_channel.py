@@ -259,7 +259,9 @@ def test_a_printing_driver_still_publishes_its_config_schema(case):
     result = extract_config_schema(driver_dir)
     assert result["success"] is True, result
     assert result["output"] == {"has_schema": True, "schema": SCHEMA}
-    assert extract_config_schema_json(Path(driver_dir)) == json.dumps(SCHEMA)
+    assert extract_config_schema_json(Path(driver_dir), driver_id=uuid.uuid4()) == json.dumps(
+        SCHEMA
+    )
 
 
 def test_a_config_schema_that_exits_before_answering_publishes_no_schema():
@@ -278,7 +280,7 @@ class Driver:
     result = extract_config_schema(driver_dir)
     assert (result["success"], result["output"]) == (False, None)
     assert result["error"] == "driver process exited 0 without an answer"
-    assert extract_config_schema_json(Path(driver_dir)) is None
+    assert extract_config_schema_json(Path(driver_dir), driver_id=uuid.uuid4()) is None
 
 
 # --- what is stored for an exit 0 without one JSON document ---

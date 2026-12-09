@@ -23,6 +23,7 @@ from herd_common.bounded_tar import (
     TarReadLimitError,
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES as MAX_TAR_READ_BYTES
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -42,6 +43,19 @@ from app.services.driver_structure import DriverSourceError, driver_structure_er
 DEFAULT_DRIVER_METADATA: dict = {"supports_dry_run": False, "supports_vrf": False}
 
 logger = logging.getLogger(__name__)
+
+# How deep a driver's published config schema may nest, the schema itself being level
+# 1 (CFG-SCHEMA-14, issue #1905). The package validation report shows a published
+# schema as present up to `recipe_result.REPORT_MAX_DEPTH` levels and leaves out a
+# deeper one (CFG-VAL-9), so the load captures exactly the schemas that report shows:
+# this is that bound, one level over a stored JSON object's, and
+# `test_config_schema_depth.py` holds the two equal (recipe_result imports
+# execution_service, which imports this module, so it cannot be imported here). The
+# deepest schema HERD ships nests 7 levels (the Layer 3 registry entry), and the one
+# shipped driver that publishes a schema (`frr_mgmt`) 4. A deeper schema is stored as
+# none: the internal config-schema route answers the schema through pydantic's
+# serializer, which refuses a value nested past 255 levels, so the route answered 500.
+CONFIG_SCHEMA_MAX_DEPTH = JSON_OBJECT_MAX_DEPTH + 1
 
 
 class DriverPackageError(Exception):
@@ -401,7 +415,7 @@ def read_driver_metadata(driver_dir: Path) -> dict:
         return dict(DEFAULT_DRIVER_METADATA)
 
 
-def extract_config_schema_json(driver_dir: Path) -> str | None:
+def extract_config_schema_json(driver_dir: Path, *, driver_id: uuid.UUID) -> str | None:
     """Extract the driver-published config schema and return it JSON-encoded.
 
     Synchronous: it waits on the sandbox's driver child (and, with
@@ -412,7 +426,9 @@ def extract_config_schema_json(driver_dir: Path) -> str | None:
     Runs the `__config_schema__` sentinel in the sandbox (which reads
     Driver.config_schema() on the class object, never instantiating it). Returns
     the JSON-encoded schema dict, or None when the driver published no schema,
-    returned a non-dict, or the extraction failed/timed out. This is fail-open
+    returned a non-dict, returned a dict nested deeper than CONFIG_SCHEMA_MAX_DEPTH
+    levels (one WARNING naming `driver_id`, never the schema, CFG-SCHEMA-14), or the
+    extraction failed/timed out. This is fail-open
     by design: a broken config_schema() must never block a driver load; the
     validation path falls back to the registry. See issue #23.
 
@@ -451,6 +467,14 @@ def extract_config_schema_json(driver_dir: Path) -> str | None:
             type(schema).__name__,
         )
         return None
+    if nested_deeper_than(schema, CONFIG_SCHEMA_MAX_DEPTH):
+        logger.warning(
+            "Driver %s published a config schema nested deeper than %d levels; stored no schema",
+            driver_id,
+            CONFIG_SCHEMA_MAX_DEPTH,
+            extra={"action": "driver_config_schema_too_deep", "driver_id": str(driver_id)},
+        )
+        return None
     return json.dumps(schema)
 
 
@@ -482,8 +506,9 @@ class _SchemaExtraction:
     _RUNNING = "running"
     _DONE = "done"
 
-    def __init__(self, driver_dir: Path) -> None:
+    def __init__(self, driver_dir: Path, driver_id: uuid.UUID) -> None:
         self._dir = driver_dir
+        self._driver_id = driver_id
         self._lock = threading.Lock()
         self._state = self._NOT_STARTED
         self._abandoned = False
@@ -494,7 +519,7 @@ class _SchemaExtraction:
                 return None
             self._state = self._RUNNING
         try:
-            return extract_config_schema_json(self._dir)
+            return extract_config_schema_json(self._dir, driver_id=self._driver_id)
         finally:
             with self._lock:
                 self._state = self._DONE
@@ -532,6 +557,13 @@ async def get_driver_config_schema(db: AsyncSession, driver_id: uuid.UUID) -> di
     need the freshest schema must call `load_driver` first (which populates the
     cache as a side effect). None signals "no published schema; use the
     registry".
+
+    A row captured before CONFIG_SCHEMA_MAX_DEPTH existed can hold a schema nested
+    deeper, or one too deep for the JSON reader itself (which raises
+    `RecursionError`): either is read as None, with one WARNING naming the driver by
+    id and nothing of the schema (CFG-SCHEMA-14), so the config-schema route answers
+    `has_schema` false and a configure validates against the registry. The row is
+    left as it is.
     """
     result = await db.execute(select(DriverCache).where(DriverCache.driver_id == driver_id))
     entry = result.scalar_one_or_none()
@@ -540,6 +572,19 @@ async def get_driver_config_schema(db: AsyncSession, driver_id: uuid.UUID) -> di
     try:
         data = json.loads(entry.config_schema_json)
     except json.JSONDecodeError:
+        return None
+    except RecursionError:
+        data = None
+        too_deep = True
+    else:
+        too_deep = nested_deeper_than(data, CONFIG_SCHEMA_MAX_DEPTH)
+    if too_deep:
+        logger.warning(
+            "Driver %s has a stored config schema nested deeper than %d levels; read as no schema",
+            driver_id,
+            CONFIG_SCHEMA_MAX_DEPTH,
+            extra={"action": "stored_driver_config_schema_too_deep", "driver_id": str(driver_id)},
+        )
         return None
     if not isinstance(data, dict):
         return None
@@ -690,7 +735,7 @@ async def load_driver(
     # exception, a cancellation included, _SchemaExtraction removes the directory
     # once the worker is done with it, and the exception reaches the caller
     # unchanged.
-    config_schema_json = await _SchemaExtraction(dest_dir).result()
+    config_schema_json = await _SchemaExtraction(dest_dir, driver_id).result()
 
     # Record the cache row (issue #1097): a real insert-or-nothing on the unique
     # driver_id, then a re-read, so a concurrent first load of the same driver

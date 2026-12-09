@@ -14,11 +14,12 @@ one warning naming the run by id, carrying nothing of the value; a shallow run b
 it in the list, `total`, and paging are unaffected; the row is not changed. Seeded one
 past the bound (64), at the serializer's edge (255 and 256), at 300, and at 2000, past
 the interpreter's recursion limit; a row at the bound (63) is answered whole with no
-warning. The answers of an execute, an internal execute, and a retry carry the flag
-false, and a retry of a run answered withheld pushes the arguments the row stores,
-never the answered ones; arguments stored 2000 levels deep, past what the sandbox
-writes, end the retry's new run FAILED, never a 500. Two keys past the bound still log
-one warning per answer, and an answer validated once more keeps its flag.
+warning. The answers of an execute and an internal execute (arguments at the bound,
+the most either takes) and of a retry carry the flag false, and a retry of a run
+answered withheld pushes the arguments the row stores, never the answered ones;
+arguments stored 2000 levels deep, past what the sandbox writes, end the retry's new
+run FAILED, never a 500. Two keys past the bound still log one warning per answer, and
+an answer validated once more keeps its flag.
 
 The Postgres side (the real `json` column) is in
 `test_driver_text_nul_live_pg.py`.
@@ -292,8 +293,9 @@ def _mock_pipeline(monkeypatch) -> MagicMock:
 async def test_an_execute_answers_its_new_run_whole_with_the_flag_false(
     client, monkeypatch, caplog, path
 ):
-    """Arguments nested 300 levels are stored masked (cut at 32 levels), so the new
-    run's answer is the whole stored value, the flag false and no warning."""
+    """Arguments nested 63 levels, the most an execute takes (CFG-EXEC-18), are stored
+    masked (cut at 32 levels), so the new run's answer is the whole stored value, the
+    flag false and no warning."""
     _mock_pipeline(monkeypatch)
     caplog.set_level(logging.INFO)
     resp = await client.post(
@@ -302,7 +304,7 @@ async def test_an_execute_answers_its_new_run_whole_with_the_flag_false(
             "device_id": DEVICE_ID,
             "action": "configure",
             "user_id": USER_ID,
-            "method_kwargs": {"deep": _nested(300)},
+            "method_kwargs": {"deep": _nested(BOUND - 1)},
         },
     )
     assert resp.status_code == 201, resp.text
