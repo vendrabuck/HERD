@@ -25,7 +25,13 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, pw_api, pw_login, pw_prefs_patch_carries
+from .conftest import (
+    HOST_BASE_URL,
+    pw_api,
+    pw_login,
+    pw_prefs_patch_carries,
+    pw_refuse_preference_writes,
+)
 
 PREFS_GLOB = "**/api/user-profile/preferences"
 
@@ -136,6 +142,8 @@ def test_late_loading_saved_search_survives_an_immediate_filter_change(pw_page):
         expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(saved_search)
         expect(pw_page.get_by_label("Status", exact=True)).to_have_value("MAINTENANCE")
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         pw_api(
             pw_page,
             "PATCH",
@@ -212,6 +220,8 @@ def test_filter_change_while_preferences_load_is_held_keeps_saved_search(pw_page
         expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(saved_search)
         expect(status_select).to_have_value("MAINTENANCE")
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         pw_api(
             pw_page,
             "PATCH",
