@@ -17,6 +17,8 @@ Who uses it:
 
 - inventory's `JsonObject` (a device's or port's `field_data`) and a device
   configuration version's `config` (INV-COL-7);
+- execution's `ManualExecuteRequest.method_kwargs`, the arguments an execute hands a
+  driver, which inventory's apply paths fill with that `config` (CFG-EXEC-18);
 - user-profile's `JsonbObject` (`saved_filters`, `page_sizes`, `extras`, OPS-PREF-9);
 - execution's recipe rule for a create's `field_data` (`FIELD_DATA_MAX_DEPTH`,
   DYN-RESULT-5), which equals this bound so the consumer refuses exactly what
@@ -25,7 +27,10 @@ Who uses it:
   `field_data` fits the report. The report's own checks measure depth with
   `nested_deeper_than`; `field_data_problem` keeps a walk of its own, by decision,
   since it names the first problem of three kinds (depth, a surrogate, a number that
-  is not finite) in document order by key path, which a yes-or-no walk cannot.
+  is not finite) in document order by key path, which a yes-or-no walk cannot;
+- execution's driver config schema capture and its one read, at the report's bound
+  (`driver_loader.CONFIG_SCHEMA_MAX_DEPTH`, CFG-SCHEMA-14), measured with
+  `nested_deeper_than`: a deeper schema is stored, and a stored one read, as none.
 
 A row stored before the bound existed may be deeper. Inventory's device and port
 answers, execution's run answers, reservations' answers of a purpose suggestion, and

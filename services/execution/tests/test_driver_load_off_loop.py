@@ -183,7 +183,7 @@ async def test_load_driver_keeps_the_event_loop_running_during_schema_extraction
     loop_ticked = threading.Event()
     seen: list[tuple[bool, bool]] = []
 
-    def slow_extraction(driver_dir):
+    def slow_extraction(driver_dir, *, driver_id):
         released = loop_ticked.wait(timeout=STUB_WAIT_SECONDS)
         seen.append((released, threading.current_thread() is threading.main_thread()))
         return None
@@ -223,7 +223,7 @@ async def test_two_first_loads_extract_concurrently_and_both_succeed(sessions, c
     both_inside = threading.Barrier(2, timeout=STUB_WAIT_SECONDS)
     extracted_dirs: list[Path] = []
 
-    def overlapping_extraction(driver_dir):
+    def overlapping_extraction(driver_dir, *, driver_id):
         extracted_dirs.append(Path(driver_dir))
         both_inside.wait()
         return '{"type": "object"}'
@@ -264,7 +264,7 @@ async def test_cancel_while_the_worker_runs_removes_the_directory_after_the_work
     release = threading.Event()
     seen_dir: list[Path] = []
 
-    def extraction_that_writes_late(driver_dir):
+    def extraction_that_writes_late(driver_dir, *, driver_id):
         seen_dir.append(Path(driver_dir))
         entered.set()
         release.wait(timeout=STUB_WAIT_SECONDS)
@@ -342,7 +342,7 @@ async def test_an_extraction_that_raises_removes_the_directory_and_reraises(sess
     removed."""
     boom = RuntimeError("schema extraction crashed")
 
-    def raising_extraction(driver_dir):
+    def raising_extraction(driver_dir, *, driver_id):
         raise boom
 
     with pytest.raises(RuntimeError) as exc:
@@ -369,13 +369,13 @@ def _attempt_dir(tmp_path) -> Path:
 def test_handoff_completed_unabandoned_keeps_the_directory(tmp_path):
     d = _attempt_dir(tmp_path)
     with patch.object(driver_loader, "extract_config_schema_json", return_value="{}"):
-        assert _call_bounded(_SchemaExtraction(d).run) == "{}"
+        assert _call_bounded(_SchemaExtraction(d, uuid.uuid4()).run) == "{}"
     assert d.is_dir()
 
 
 def test_handoff_abandon_after_the_worker_finished_removes_the_directory(tmp_path):
     d = _attempt_dir(tmp_path)
-    handoff = _SchemaExtraction(d)
+    handoff = _SchemaExtraction(d, uuid.uuid4())
     with patch.object(driver_loader, "extract_config_schema_json", return_value=None):
         _call_bounded(handoff.run)
     assert d.is_dir()
@@ -385,7 +385,7 @@ def test_handoff_abandon_after_the_worker_finished_removes_the_directory(tmp_pat
 
 def test_handoff_abandon_before_the_worker_starts_removes_it_and_skips_the_extraction(tmp_path):
     d = _attempt_dir(tmp_path)
-    handoff = _SchemaExtraction(d)
+    handoff = _SchemaExtraction(d, uuid.uuid4())
     _call_bounded(handoff.abandon)
     assert not d.exists()
     with patch.object(driver_loader, "extract_config_schema_json") as extraction:
@@ -399,11 +399,11 @@ def test_handoff_abandon_while_the_worker_runs_leaves_removal_to_the_worker(tmp_
     coroutine does, and must return at once: a regression that holds the lock across
     the extraction blocks it, and the bounded join fails the test."""
     d = _attempt_dir(tmp_path)
-    handoff = _SchemaExtraction(d)
+    handoff = _SchemaExtraction(d, uuid.uuid4())
     abandoner_returned: list[bool] = []
     during: list[bool] = []
 
-    def extraction(driver_dir):
+    def extraction(driver_dir, *, driver_id):
         abandoner = threading.Thread(target=handoff.abandon, name="abandoner", daemon=True)
         abandoner.start()
         abandoner.join(timeout=STUB_WAIT_SECONDS)
@@ -424,7 +424,7 @@ def test_handoff_worker_exception_still_marks_it_done(tmp_path):
     """A raising extraction still records DONE, so a later abandon removes the
     directory instead of waiting on a worker that has already left."""
     d = _attempt_dir(tmp_path)
-    handoff = _SchemaExtraction(d)
+    handoff = _SchemaExtraction(d, uuid.uuid4())
     with patch.object(driver_loader, "extract_config_schema_json", side_effect=ValueError("x")):
         with pytest.raises(ValueError):
             _call_bounded(handoff.run)
@@ -473,7 +473,7 @@ class _PausingExtraction(_SchemaExtraction):
         self.__dict__["_paused"] = False
         self.__dict__["_progressed"] = abandoner_progressed
         self.__dict__["runner_read"] = threading.Event()
-        super().__init__(driver_dir)
+        super().__init__(driver_dir, uuid.uuid4())
 
     @property
     def _abandoned(self) -> bool:
@@ -502,7 +502,7 @@ def test_abandon_between_runs_check_and_start_waits_for_the_lock(tmp_path):
 
     during: list[bool] = []
 
-    def extraction(driver_dir):
+    def extraction(driver_dir, *, driver_id):
         during.append(Path(driver_dir).is_dir())
         os.makedirs(Path(driver_dir) / "_deps", exist_ok=True)
         return None

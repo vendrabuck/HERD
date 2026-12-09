@@ -1583,7 +1583,10 @@ runs after the driver is loaded, so the published schema is cached for the
 current SHA. The checked-in `drivers/frr_mgmt/driver.py` is the worked example:
 its `config_schema()` returns an object schema for `{commands, command}` (raw
 vtysh config lines), which the registry's `additionalProperties: false`
-Management schema would otherwise reject.
+Management schema would otherwise reject. A schema may nest at most 64 levels, the
+schema object itself being level 1: a deeper one is not used, the load stores no
+schema and logs one warning naming the driver, and the registry applies (issue #1905);
+the package validation report leaves such a schema out the same way.
 
 A config your schema refuses is answered (and, for a `configure` run, stored on the
 run) as `device '<name>': config failed schema validation at <path>: <rule>`, for

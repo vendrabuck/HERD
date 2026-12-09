@@ -24,7 +24,13 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
+from .conftest import (
+    HOST_BASE_URL,
+    log_cleanup_failure,
+    pw_api,
+    pw_login,
+    pw_refuse_preference_writes,
+)
 
 WAIT_MS = 15000
 FILTER_KEY = "topologies"
@@ -113,6 +119,8 @@ def admin_prefs(pw_page, seeded_topologies):
     try:
         yield saved
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         saved.restore()
 
 
@@ -251,6 +259,7 @@ def test_non_owner_non_admin_gets_no_delete_action_on_someone_elses_topology(
 
     user_prefs = _SavedPrefs(token)
     user_prefs.reset()
+    page = None
     try:
         page = pw_contexts.new(ignore_https_errors=True).new_page()
         pw_login(page, USER1["email"], USER1["password"])
@@ -279,4 +288,7 @@ def test_non_owner_non_admin_gets_no_delete_action_on_someone_elses_topology(
         still = pw_api(pw_page, "GET", f"/cabling/topologies/{target['id']}", allow_errors=True)
         assert still.status_code == 200
     finally:
+        if page is not None:
+            # The restore below must be the last preference write: refuse the page's own.
+            pw_refuse_preference_writes(page)
         user_prefs.restore()

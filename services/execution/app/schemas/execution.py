@@ -5,7 +5,7 @@ from typing import Annotated
 
 from herd_common.column_text import column_text, refuse_nul_deep
 from herd_common.device_config import withhold_legacy_refusal_text
-from herd_common.json_depth import answer_stored_object
+from herd_common.json_depth import answer_stored_object, refuse_too_deep
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -120,8 +120,13 @@ class ManualExecuteRequest(BaseModel):
     port_b: column_text(PORT_MAX_LENGTH) | None = None
     # The driver's keyword arguments, stored as `json` but turned by the driver into
     # command lines its transcript writes to a text column: a NUL character in any
-    # string or key is refused before any run (CFG-EXEC-14).
-    method_kwargs: Annotated[dict, AfterValidator(refuse_nul_deep)] | None = None
+    # string or key is refused before any run (CFG-EXEC-14). The sandbox hands them
+    # to the driver whole through a JSON file, so they nest at most
+    # JSON_OBJECT_MAX_DEPTH levels deep, the bound inventory holds the `config` it
+    # forwards here to (CFG-EXEC-18, INV-COL-7).
+    method_kwargs: (
+        Annotated[dict, AfterValidator(refuse_nul_deep), AfterValidator(refuse_too_deep)] | None
+    ) = None
     dry_run: bool = False
     # The config version `method_kwargs` came from, when there is one (inventory's
     # apply paths send it). The run stores its arguments masked, so a retry reads
