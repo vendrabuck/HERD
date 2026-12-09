@@ -382,7 +382,7 @@ def test_main_prints_one_line_and_exits_zero_for_either_answer(monkeypatch, caps
             "evil\n::set-output name=mode::docs-only.md",
             '"evil\\n::set-output name=mode::docs-only.md"',
         ),
-        ("x y.md", '"x\\u2028y.md"'),
+        ("x\u2028y.md", '"x\\u2028y.md"'),
         ("café.md", '"caf\\u00e9.md"'),
         ('a"b.md', '"a\\"b.md"'),
     ],

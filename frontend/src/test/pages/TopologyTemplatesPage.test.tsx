@@ -291,8 +291,35 @@ describe("TopologyTemplatesPage instantiate dialog", () => {
     fireEvent.change(screen.getByLabelText("New topology name"), { target: { value: "Lab 1" } });
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
-    expect(mockToastError).toHaveBeenCalledWith("Pick a device for role spine");
+    expect(mockToastError).toHaveBeenCalledWith("Pick a device for role \u2068spine\u2069", { className: "[overflow-wrap:anywhere]" });
     expect(mockInstantiate.mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("holds a template name and a role name with a stray U+2069, an open isolate, or a separator inside their isolates (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const role = "sp\u2069\u202Eine\u2029\u2067x";
+    mockUseTopologyTemplate.mockReturnValue({
+      data: {
+        ...TEMPLATE_DETAIL,
+        name: "Spine\u2069\u202E Leaf\u2029\u2067x",
+        canvas_data: { nodes: [{ id: "n1", data: { device: { role } } }], edges: [] },
+      },
+      isLoading: false,
+    });
+    renderPage();
+    fireEvent.click(screen.getAllByText("Use")[0]);
+    const title = screen.getByRole("dialog").querySelector("h2") as HTMLElement;
+    const bdis = title.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("Spine\u202E Leaf \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(title.textContent).toBe('Instantiate "Spine\u202E Leaf \u2067x\u2069"');
+
+    fireEvent.change(screen.getByLabelText("New topology name"), { target: { value: "Lab 1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(mockToastError).toHaveBeenCalledWith("Pick a device for role \u2068sp\u202Eine \u2067x\u2069\u2069", {
+      className: "[overflow-wrap:anywhere]",
+    });
   });
 
   it("submits name and role_assignments once every role has a device, then navigates", async () => {

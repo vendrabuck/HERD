@@ -1752,9 +1752,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Enforced in: `frontend/src/lib/canvasPersist.ts` (`persistableCanvasOf`, `stripTransientNodeFields`, `stripTransientEdgeFields`, `NODE_VIEW_FIELDS`, `EDGE_VIEW_FIELDS`); `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `strippedEdges`) \
   Pinned by: `frontend/src/test/lib/canvasPersist.test.ts` (`stripTransientNodeFields (issue #1655)`, `stripTransientEdgeFields`, `persistableCanvasOf: the canvas a Save sends (issue #1655)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Save sends no React Flow view field on any node or line, and the saved canvas reads clean when opened again (issue #1655)`, `a Save after only selecting, dragging a node back, and a re-measure sends the same canvas as the Save before it (issue #1655)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`the fork autosave and the fork save send no React Flow view field on a node or a line (issue #1655)`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_save_that_only_follows_a_selection_appends_no_version`); `tests/e2e/test_topology_keyboard_building_playwright.py` (`test_keyboard_only_add_two_devices_connect_and_save`)
 - **TOPO-UI-8.** After a save, when the canvas carries routing intent, the editor
-  validates and toasts the blocking problems only; with no intent it does not validate. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleSave`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.L3Routing.test.tsx` (`does not call validate after a save when the canvas carries no data.l3`, `calls validate after a save when the canvas carries data.l3, and toasts the problem count with device[index] reason labels`, `does not toast an error or mark the badge invalid for a duplicate-only validate result`)
+  validates and toasts the blocking problems only, as
+  `Routing intent has <N> problems: <label>, <label>, <label>` (`problem` for one), N
+  counting every blocking problem and the list naming the first three; with no intent it
+  does not validate. Each problem is labelled `<device>[<index>] <reason>`, the device's
+  name through `isolated` (`containedText` of it between U+2068 and U+2069; CONVENTIONS,
+  Toasts), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleSave`); `frontend/src/lib/l3.ts` (`routeProblemLabel`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.L3Routing.test.tsx` (`does not call validate after a save when the canvas carries no data.l3`, `calls validate after a save when the canvas carries data.l3, and toasts the problem count with device[index] reason labels`, `does not toast an error or mark the badge invalid for a duplicate-only validate result`, `names the first three problems of four and counts all four in the toast (issue #1854)`, `the problem toast holds a device name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/l3.test.ts` (`holds a device name with %s inside its isolate, the label around it exact (issue #1854)`)
 - **TOPO-UI-9.** Reserve is enabled for a canvas with devices or placeholders and
   disabled while any line is invalid; it sends placeholders as dynamic requests, count
   per template. \
@@ -1772,9 +1777,11 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   `Topology templates` link in the Topologies page header (TOPO-UI-23) is the path every
   user has. The templates page cannot address one template, and the list's newest-first
   order (TOPO-TMPL-1) puts the new one first. A refused save toasts nothing and keeps its
-  text inside the dialog (TOPO-UI-10, TOPO-TMPL-10) (issue #1328). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TemplateSavedToast`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/components/topology-editor/TemplateSavedToast.tsx` (`TemplateSavedToast`); `frontend/src/lib/topologyTemplateLinks.ts` (`templateSavedText`, `VIEW_TOPOLOGY_TEMPLATES_LABEL`, `TEMPLATE_SAVED_TOAST_MS`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a successful save toasts the template's name with a link to the topology templates page (issue #1328)`, `a failed submit shows the server's detail message and keeps the modal open`); `tests/e2e/test_topology_templates_ui.py` (`test_save_as_template_toast_leads_to_the_new_template_and_back`)
+  text inside the dialog (TOPO-UI-10, TOPO-TMPL-10) (issue #1328). The name in the toast
+  goes through `isolated` (`containedText` of it between U+2068 and U+2069; CONVENTIONS,
+  Toasts), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TemplateSavedToast`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/components/topology-editor/TemplateSavedToast.tsx` (`TemplateSavedToast`); `frontend/src/lib/topologyTemplateLinks.ts` (`templateSavedText`, `VIEW_TOPOLOGY_TEMPLATES_LABEL`, `TEMPLATE_SAVED_TOAST_MS`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a successful save toasts the template's name with a link to the topology templates page (issue #1328)`, `a failed submit shows the server's detail message and keeps the modal open`); `tests/e2e/test_topology_templates_ui.py` (`test_save_as_template_toast_leads_to_the_new_template_and_back`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`the saved toast holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **TOPO-UI-11.** A version restore refused for live reservations shows the blocking
   list instead of restoring. A restore that succeeds loads its canvas as TOPO-UI-30 says.
   From the dialog's Restore click until the restore's canvas load has finished or the
@@ -1796,9 +1803,12 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   canvas on screen is not the restored one` (it names the click, as a View whose version
   fetch then fails supersedes it too and opens nothing), and one whose answer carries no canvas loads nothing, ends no
   preview, keeps the canvas kept for Exit, and says `Restored vN, which has no canvas; the
-  canvas on screen was not changed`. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `restoreLoading`, `restoreLoadingRef`, `restoreDialogRef`, `openRestoreDialog`, `closeRestoreDialog`); `frontend/src/api/inventory.ts` (`HYDRATION_TIMEOUT_MS`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `a refusal that answers after the editor unmounted, with its dialog still open, is one toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`)
+  canvas on screen was not changed`. The dialog's offer to restore the topology's name too
+  names the stored name in a `<bdi>` holding `containedText` of it and broken anywhere
+  (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); that label still names the checkbox
+  (issue #1854). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `restoreLoading`, `restoreLoadingRef`, `restoreDialogRef`, `openRestoreDialog`, `closeRestoreDialog`); `frontend/src/api/inventory.ts` (`HYDRATION_TIMEOUT_MS`); `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (`RestoreConfirmDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `a refusal that answers after the editor unmounted, with its dialog still open, is one toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`offers to restore the stored name, quoted, as the checkbox's name`, `holds a stored name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`)
 - **TOPO-UI-33.** A plain version preview keeps the canvas Exit puts back only once the
   version's canvas lands on screen, and keeps the live canvas as the canvas store holds it
   at that moment: the canvas stays editable while the version loads, so an edit made after
@@ -1814,14 +1824,22 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   #1659). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handlePreviewVersion`, `handleExitPreview`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`TopologyEditorPage parent-topology preview that never loads`, `a preview exited before its late hydration lands keeps nothing: an edit made after the Exit survives the next preview's Exit`, `TopologyEditorPage parent-topology preview: an edit made while it loads`, `discards a late hydration result once Exit preview has already run`, `a preview asked for while another is on screen keeps the canvas the first kept: Exit puts back the live canvas`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`edits made before a preview are still at stake while it shows`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`the preview lands with the version's stored data once HYDRATION_TIMEOUT_MS passes, not before`)
-- **TOPO-UI-12.** The template page derives a template's roles from its canvas and
-  refuses to instantiate until every role has a device. A role's device is read only
-  from the dialog's own assignments, so a role named like a member every JavaScript
-  object inherits (`toString`, `constructor`, `__proto__`), which a caller-authored
-  template canvas may carry, shows an empty picker and blocks instantiation until a
-  device is picked, and the picked device is sent under the role's name (issue #1772). \
-  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`); `frontend/src/lib/ownValue.ts` (`ownValue`) \
-  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`derives unique roles from canvas_data nodes, filtering out nodes with no role`, `blocks submit with a toast when a role has no device assigned`, `submits name and role_assignments once every role has a device, then navigates`); `frontend/src/test/pages/TopologyTemplatesRoleKeys.test.tsx` (`TopologyTemplatesPage instantiate roles named like inherited members (issue #1772)`)
+- **TOPO-UI-12.** The template page derives a template's roles from its canvas, text roles
+  only (a stored role that is a number or `true` is left out, and cabling's own check
+  refuses the instantiate, TOPO-TMPL-8), and refuses to instantiate until every role has a
+  device. A role's device is read only from the dialog's own assignments, so a role named
+  like a member every JavaScript object inherits (`toString`, `constructor`, `__proto__`),
+  which a caller-authored template canvas may carry, shows an empty picker and blocks
+  instantiation until a device is picked, and the picked device is sent under the role's
+  name (issue #1772). The instantiate dialog's title, `Instantiate "<name>"`, holds the
+  template's name in a `<bdi>` holding `containedText` of it and broken anywhere
+  (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts), and the `Pick a device for role <role>`
+  toast puts the role through `isolated` and takes `BREAK_ANYWHERE_CLASS` (issue #1854).
+  Each device option's label, which takes text only, puts the device's name and its
+  template's name through `isolated` (`?` for no template), and its value stays the
+  device's id (issue #1854). \
+  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`TopologyTemplatesPage`); `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/lib/operatorText.ts` (`containedText`, `isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`derives unique roles from canvas_data nodes, filtering out nodes with no role`, `blocks submit with a toast when a role has no device assigned`, `submits name and role_assignments once every role has a device, then navigates`); `frontend/src/test/pages/TopologyTemplatesRoleKeys.test.tsx` (`TopologyTemplatesPage instantiate roles named like inherited members (issue #1772)`, `lists and demands only the text role, and Create toasts its name instead of throwing`, `names each device and its template through their isolates, the value the device's id`); `frontend/src/test/pages/TopologyTemplatesPage.test.tsx` (`holds a template name and a role name with a stray U+2069, an open isolate, or a separator inside their isolates (issue #1854)`)
 - **TOPO-UI-23.** The topology templates page is reached and left by clicking: the
   Topologies page header carries a `Topology templates` link to `/topology-templates`
   beside New Topology in every load state, and the templates page header carries a `Back
@@ -2041,9 +2059,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   blue, green), never the status color, so the layer reads from the badge; the port pair
   neutral gray; a status label green or red; a bundle's count gray-900, or red when any
   member is invalid. Every such color is in one list, which the test checks whole and
-  requires every rendered color to belong to (issue #1323). \
-  Enforced in: `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveLayerEdgeLabel`, `resolveEdgeStroke`, `EDGE_LABEL_TEXT_COLORS`, `EDGE_STATUS_TEXT`, `EDGE_DIFF_TEXT`); `frontend/src/components/topology-editor/edges/layerStyles.ts` (`LAYER_STYLES`); `frontend/src/components/topology-editor/edges/LayerEdge.tsx` (`LayerEdge`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`) \
-  Pinned by: `frontend/src/test/components/edgeLabelContrast.test.tsx` (`the contrast formula matches WCAG on known pairs`, `every registered label text color meets 4.5:1 on the label background`, `the status cases reach every status text color and no other`, `bundled line labels pass for every member layer and status, and each member pill keeps its layer color`, `a bundle with no invalid member shows its count in the neutral text color`)
+  requires every rendered color to belong to (issue #1323). A line's port label naming
+  both ports, `<port> - <port>`, holds each name in a `<bdi>` holding `containedText` of
+  it and carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts); the label is
+  `whitespace-nowrap`, so it never wraps and the class has no effect there. A label naming
+  one port shows it as it is (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveLayerEdgeLabel`, `resolveEdgeStroke`, `EDGE_LABEL_TEXT_COLORS`, `EDGE_STATUS_TEXT`, `EDGE_DIFF_TEXT`); `frontend/src/components/topology-editor/edges/layerStyles.ts` (`LAYER_STYLES`); `frontend/src/components/topology-editor/edges/LayerEdge.tsx` (`LayerEdge`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/edgeLabelContrast.test.tsx` (`the contrast formula matches WCAG on known pairs`, `every registered label text color meets 4.5:1 on the label background`, `the status cases reach every status text color and no other`, `bundled line labels pass for every member layer and status, and each member pill keeps its layer color`, `a bundle with no invalid member shows its count in the neutral text color`); `frontend/src/test/components/LayerEdge.test.tsx` (`labels the cable with both port names, each contained in its <bdi>, even when one holds a stray U+2069, an open isolate, or a separator (issue #1854)`, `labels the cable with the one port name it has, as it is`)
 - **TOPO-UI-20.** When the palette's device answer is empty and no search or filter was
   sent, the message depends on the viewer's role (issue #1334): any role other than
   `admin` and `superadmin`, or no account loaded, reads `No devices to show. You can see
@@ -2083,18 +2105,28 @@ layer. Many lines between the same two devices draw as one thick line with a cou
 **Rules.**
 
 - **TOPO-WIRE-1.** Drawing a line between two devices opens the wiring dialog; the Quick
-  connect toggle opens the one-pair popover instead, which links back to the dialog. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`drawing a line opens the full wiring dialog by default (primary post-draw surface)`, `toggling Quick connect opens the compact popover instead, with an escalation link back to the full dialog`)
+  connect toggle opens the one-pair popover instead, which links back to the dialog. The
+  popover's field labels, `Source port (<device>)` and `Target port (<device>)`, hold each
+  device's name in a `<bdi>` holding `containedText` of it and carrying
+  `BREAK_ANYWHERE_CLASS`, and each port option's label, which takes text only, puts the
+  port's name through `isolated` while its value stays the port's id and the line it adds
+  carries the raw name (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/lib/operatorText.ts` (`containedText`, `isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`drawing a line opens the full wiring dialog by default (primary post-draw surface)`, `toggling Quick connect opens the compact popover instead, with an escalation link back to the full dialog`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`holds each device name in its label's <bdi> and each port name isolated in its option, values and the edge raw`, `appends '(no cable)' to ports with no physical connection`, `a port already wired to the counterpart by an existing canvas edge is disabled with '(already connected)' (review item 8)`)
 - **TOPO-WIRE-2.** Confirming N lines adds N edges in one store update, each carrying its
   port ids, port names, layer, and cabled flag; edges are never merged or deduplicated. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleWiringConfirm`, `handleConnectionConfirm`); `frontend/src/stores/topologyStore.ts` (`useTopologyStore`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`confirming N lines in the wiring dialog adds N edges to the store in a single commit`, `a second quick-connect line for an already-wired pair is not silently dropped (review item 5)`); `frontend/src/test/components/WiringDialog.test.tsx` (`confirm calls onConfirm once with every session line's port ids, names, and layer`)
 - **TOPO-WIRE-3.** A port with any registered cable is selectable and tagged CABLED; a
   port already wired on the canvas, to any device, is unavailable; a port used earlier in
-  the session cannot take a second line. \
-  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`) \
-  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`)
+  the session cannot take a second line. The wiring dialog's title
+  (`Wire <device> to <device>`), its armed-port hint, and its messages for a port used in
+  the session, wired on the canvas, or gone stale hold each name in a `<bdi>` holding
+  `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts);
+  a line's Delete line and Remove controls keep the raw names in their accessible names
+  (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`, `is contained in the title, the armed hint, and the line-in-session message`, `the line's controls keep the raw name as their accessible name`, `is contained in the already-connected message`, `is contained in the no-longer-available message`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`)
 - **TOPO-WIRE-4.** While the cabling query loads, ports are inert and confirm is
   disabled. \
   Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
@@ -2111,15 +2143,21 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   Pinned by: `frontend/src/test/components/BundledEdge.test.tsx` (`two or more edges sharing an unordered device pair collapse into one bundledEdge`, `does not mutate or drop the underlying edges: grouping is render-only`, `keeps proposal edges and edges for other device pairs rendered individually`); `frontend/src/test/components/groupEdgesForRender.test.tsx` (`excludes a diff overlay edge from bundling even when it shares a pair with another diff edge`)
 - **TOPO-WIRE-7.** A bundle is selected when any member is, turns red when any member is
   invalid, offers per-member delete except in read-only mode, and a remove on the bundle
-  removes every member while a replace is not expanded. \
-  Enforced in: `frontend/src/components/topology-editor/edges/groupEdgesForRender.ts` (`groupEdgesForRender`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleEdgesChange`) \
-  Pinned by: `frontend/src/test/components/BundledEdge.test.tsx` (`projects selected true onto the bundle when ANY member is selected, so React Flow's controlled reconciliation can see it (review item 1)`, `renders red the moment any member is invalid (uncabled port), never averaging it away (review item 4b)`, `hides the per-member delete control in read-only mode, closing the store-bypass (review round 3 item 3)`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a remove change on a bundled edge id expands to every member id before reaching the store`, `a replace change targeting a bundle id is NOT expanded, so the synthetic bundle shape never gets written into a real edge slot (review round 3 item 11)`, `one changeset mixing select, remove, and replace on bundles expands select and remove, passes the bundle replace through, and strips a replaced edge's server reason`)
+  removes every member while a replace is not expanded. Each member line in the expanded
+  list, `<port> to <port>`, holds each port's name in a `<bdi>` holding `containedText` of
+  it and carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts); the line is `truncate`, so
+  it never wraps and the class has no effect there. The member's delete control keeps
+  the raw names in its accessible name, `Remove <port> to <port>` (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/edges/groupEdgesForRender.ts` (`groupEdgesForRender`); `frontend/src/components/topology-editor/edges/BundledEdge.tsx` (`BundledEdge`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleEdgesChange`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/BundledEdge.test.tsx` (`projects selected true onto the bundle when ANY member is selected, so React Flow's controlled reconciliation can see it (review item 1)`, `renders red the moment any member is invalid (uncabled port), never averaging it away (review item 4b)`, `hides the per-member delete control in read-only mode, closing the store-bypass (review round 3 item 3)`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a remove change on a bundled edge id expands to every member id before reaching the store`, `a replace change targeting a bundle id is NOT expanded, so the synthetic bundle shape never gets written into a real edge slot (review round 3 item 11)`, `one changeset mixing select, remove, and replace on bundles expands select and remove, passes the bundle replace through, and strips a replaced edge's server reason`); `frontend/src/test/components/BundledEdge.test.tsx` (`a member's port names holding a stray U+2069, an open isolate, and a separator are each contained in a <bdi>, the line around them exact (issue #1854)`)
 - **TOPO-WIRE-8.** The attach dialog lets a user pick several ports of the device, never a
   port already wired on the canvas, and adds one attachment edge per port with the device
   as source and the port in `source_port_name`; an element-first line is turned around
-  when both ends exist. \
-  Enforced in: `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleElementAttachConfirm`); `frontend/src/stores/topologyStore.ts` (`normalizeElementDirection`) \
-  Pinned by: `frontend/src/test/components/ElementAttachDialog.test.tsx` (`multi-select: clicking multiple ports selects all of them (not an arm-then-pair single selection)`, `a port already wired on the canvas (existingWiredPortIds) is unavailable`, `Confirm emits every selected port as one attach selection in a single onConfirm call`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`confirm adds one attachment edge per selected port, device as source, and clears the pending state`); `frontend/src/test/stores/topologyStore.test.ts` (`addEnrichedEdge normalizes an element-first connection so the device becomes source`)
+  when both ends exist. Its title, `Attach <device> to <element label>`, holds each name
+  in a `<bdi>` holding `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`;
+  CONVENTIONS, Toasts) (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleElementAttachConfirm`); `frontend/src/stores/topologyStore.ts` (`normalizeElementDirection`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/ElementAttachDialog.test.tsx` (`multi-select: clicking multiple ports selects all of them (not an arm-then-pair single selection)`, `a port already wired on the canvas (existingWiredPortIds) is unavailable`, `Confirm emits every selected port as one attach selection in a single onConfirm call`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`confirm adds one attachment edge per selected port, device as source, and clears the pending state`); `frontend/src/test/stores/topologyStore.test.ts` (`addEnrichedEdge normalizes an element-first connection so the device becomes source`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`the title holds a device name and an element label with a stray U+2069, an open isolate, and a separator, each contained in its <bdi>`)
 
 **Out of scope.** The admin multi-connect dialog, which shares the port primitives but
 creates real cables, is section 8.19. The shared-shell refactor is issue #539.
@@ -2139,9 +2177,13 @@ creating them in one batch, or one pair at a time.
 **Rules.**
 
 - **TOPO-ADMINUI-1.** The page creates through the multi-line dialog by default, with a
-  toggle back to the single-pair form. \
-  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`) \
-  Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`)
+  toggle back to the single-pair form. In the multi-line dialog the armed-port hint, the
+  messages for a port used in the session or gone stale, and a selected line's `<port> to
+  <port>` hold each port's name in a `<bdi>` holding `containedText` of it and broken
+  anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); a line's control names keep the
+  raw names (issue #1854). \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`is contained in the armed hint, the line-in-session message, and the selected line`, `is contained in the no-longer-available message`)
 - **TOPO-ADMINUI-2.** A port that already has a cable is tagged but stays selectable, and
   a line duplicating an existing connection is flagged but can still be created. \
   Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`existingPairKeys`) \
@@ -2268,19 +2310,29 @@ reservation's fork opens read-only.
   Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
   Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`)
 - **TOPO-UIFORK-8.** The fork diff matches lines by source node, target node, and both
-  port names (not the edge id) with multiset counting, and compares routes as raw text. \
-  Enforced in: `frontend/src/lib/forkDiff.ts` (`edgeIdentityKey`, `diffForkCanvases`) \
-  Pinned by: `frontend/src/test/lib/forkDiff.test.ts` (`does not report churn for the same wire re-drawn under a new edge id`, `uses multiset semantics for same-key edges, not set membership (coordinator review)`, `differs when the port names differ`, `reports a change when the destination text differs, even if it would canonicalize to the same network`)
+  port names (not the edge id) with multiset counting, and compares routes as raw text. In
+  the diff lists a line's port names (`<layer>: <port> - <port>`, or the one name it has;
+  `<layer>: unnamed ports`, with no isolate, when both are null or absent) and the device named in
+  `Routing changed on <device>: +A routes, -B routes` each sit in a `<bdi>` holding
+  `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts)
+  (issue #1854). \
+  Enforced in: `frontend/src/lib/forkDiff.ts` (`edgeIdentityKey`, `diffForkCanvases`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/lib/forkDiff.test.ts` (`does not report churn for the same wire re-drawn under a new edge id`, `uses multiset semantics for same-key edges, not set membership (coordinator review)`, `differs when the port names differ`, `reports a change when the destination text differs, even if it would canonicalize to the same network`); `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders the added/removed lists from a resolved diff result`, `renders the routing-changed line with the device's label and the added/removed counts`, `holds a port or device name with a stray U+2069, an open isolate, and a separator in its <bdi>, each line around it exact (issue #1854)`, `reads 'unnamed ports' for a line whose port names are both null or both absent, with no isolate (issue #1854)`)
 - **TOPO-UIFORK-9.** A successful commit shows the version and the released, built, and
   unchanged counts, with the skipped attachment count only when above zero, and a
   `Routes released N, built M` line from `l3_routes_released` and `l3_routes_built`
   when either is above zero (a missing field reads as 0, issue #1321). When the
   save lists `constrained_edges_skipped` (TOPO-FORK-18), the toast names each such line
   as device name and port to device name and port (short id when the canvas has no
-  name, "any port" for an unconstrained side) outside the expandable detail, and the
-  toast stays until dismissed (issue #1007). \
-  Enforced in: `frontend/src/components/topology-editor/ForkSaveResultToast.tsx` (`ForkSaveResultToast`); `frontend/src/lib/forkSaveResult.ts` (`skippedEdgeText`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`) \
-  Pinned by: `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`shows the version and released/built/unchanged counts`, `omits the element attachments clause when the count is undefined or zero`, `shows the element attachments clause when the count is greater than zero`, `names each line the save could not wire on its chosen ports (issue #1007)`, `omits the not-wired block when the list is absent or empty`, `L3 routes only: a routing-only commit reports the routes it built and released`, `mixed: wires on every layer plus routes are all reported`, `all zero: only the connection line, no route line`, `an older response without the route fields reads as zero routes`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`)
+  name or an empty one, "any port" for an unconstrained side, whose port is null or
+  empty) outside the expandable detail, and the
+  toast stays until dismissed (issue #1007). In a skipped line a device's name and a
+  port's name each go through `isolated` (`containedText` of it between U+2068 and U+2069;
+  a short id and "any port" do not), and in the expandable detail each port's name sits
+  in a `<bdi>` holding `containedText` of it and broken anywhere
+  (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts) (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/ForkSaveResultToast.tsx` (`ForkSaveResultToast`); `frontend/src/lib/forkSaveResult.ts` (`skippedEdgeText`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`shows the version and released/built/unchanged counts`, `omits the element attachments clause when the count is undefined or zero`, `shows the element attachments clause when the count is greater than zero`, `names each line the save could not wire on its chosen ports (issue #1007)`, `omits the not-wired block when the list is absent or empty`, `L3 routes only: a routing-only commit reports the routes it built and released`, `mixed: wires on every layer plus routes are all reported`, `all zero: only the connection line, no route line`, `an older response without the route fields reads as zero routes`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`); `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`skippedEdgeText uses the label map and defaults to an empty one`, `skippedEdgeText holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `skippedEdgeText reads an empty port name as 'any port' and an empty label as the short id, never an empty isolate (issue #1854)`, `holds a port name with a stray U+2069, an open isolate, or a separator in its <bdi>, the line around it exact (issue #1854)`)
 
 - **TOPO-UIFORK-10.** The `invalid_edges` of the newest draft PUT, when the canvas on
   screen is still the one that PUT carried, mark each named line red with its reason in
@@ -2297,19 +2349,23 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/lib/edgeProblems.test.ts` (`maps each reported edge id to its reason`, `replaces every no_port_path verdict with the save's skipped list and keeps other reasons`, `overlays the reason on copies of the matched edges only, never mutating the input`); `frontend/src/test/hooks/useForkAutosave.test.tsx` (`drops an older PUT's answer that settles after a newer PUT was sent`, `drops an answer for a canvas that changed while the PUT was in flight`, `never calls back after unmount`); `frontend/src/test/pages/TopologyEditorForkServerEdges.test.tsx` (`paints a line the draft PUT reported, inside its bundle, without touching the store`, `stays red until the next PUT answer says otherwise`, `clears the verdicts when a fork-history preview replaces the canvas, and they do not return on exit`, `a fork save refreshes the no_port_path verdicts from its skipped list and keeps the others`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a replace on a real edge strips the render-only server reason before the store sees it (issue #1066)`); `frontend/src/test/components/LayerEdge.test.tsx` (`renders red with the server's reason, above a reachable device pair`); `frontend/src/test/components/LiveEditBar.test.tsx` (`states server-reported lines without blocking commit`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`)
 - **TOPO-UIFORK-11.** Live edit reads its reservation by id (`GET /reservations/{id}`,
   owner only, RES-VIEW-1), never by scanning a page of the owner's list; that read
-  supplies the header's purpose, the `ACTIVE` status that shows Restore, and the current
-  device set the pre-save add unions with the canvas (TOPO-UIFORK-2). Commit stays
-  disabled, reading `Loading reservation...`, until the read lands. A failed read keeps
-  it disabled under a red line: the 404 anyone but the owner gets reads
-  `Only the reservation's owner can commit from this editor`, and any other failure
-  says the reservation could not be loaded and to reload the page. A commit triggered anyway
+  supplies the header's purpose (`Editing reservation (<purpose>)`, or
+  `As-built (read-only) (<purpose>)` for an archived fork, the purpose in a `<bdi>`
+  holding `containedText` of it and carrying `BREAK_ANYWHERE_CLASS`, CONVENTIONS, Toasts,
+  issue #1854; a reservation with no purpose, or one not read, adds no parenthesis), the
+  `ACTIVE` status that shows Restore, and the current device set the pre-save add unions
+  with the canvas (TOPO-UIFORK-2). Commit stays disabled, reading
+  `Loading reservation...`, until the read lands. A failed read keeps it disabled under a
+  red line: the 404 anyone but the owner gets reads
+  `Only the reservation's owner can commit from this editor`, and any other failure says
+  the reservation could not be loaded and to reload the page. A commit triggered anyway
   sends neither the device-set PATCH nor the fork save, so the union is never computed
-  without the reservation's own set (issue #1319). A copy already read stays in force
-  when a later background refetch fails: Commit stays enabled and unions with that
-  copy, and the server still refuses a save or PATCH for a reservation that has left
-  `ACTIVE` (RES-FORK-6). \
-  Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`)
+  without the reservation's own set (issue #1319). A copy already read stays in force when
+  a later background refetch fails: Commit stays enabled and unions with that copy, and
+  the server still refuses a save or PATCH for a reservation that has left `ACTIVE`
+  (RES-FORK-6). \
+  Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is

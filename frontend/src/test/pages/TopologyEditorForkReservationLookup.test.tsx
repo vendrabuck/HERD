@@ -178,6 +178,13 @@ function handlers(
   ];
 }
 
+// The header chip by its whole text: the purpose sits in its own <bdi>
+// (issue #1854), which the default matcher does not read as the chip's text.
+function chip(text: string) {
+  return (_content: string, element: Element | null) =>
+    element?.tagName === "SPAN" && element.textContent === text;
+}
+
 function newTraffic(): Traffic {
   return { listReads: 0, patches: [], calls: [] };
 }
@@ -228,7 +235,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     renderPage();
     await canvasLoaded();
 
-    expect(await screen.findByText("Editing reservation (past the first page)")).toBeInTheDocument();
+    expect(await screen.findByText(chip("Editing reservation (past the first page)"))).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "History" }));
     expect(screen.getByRole("button", { name: "Restore" })).toBeInTheDocument();
@@ -287,7 +294,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     );
     expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeDisabled();
     // No purpose to show, and Restore stays hidden without a known ACTIVE status.
-    expect(screen.getByText("Editing reservation")).toBeInTheDocument();
+    expect(screen.getByText(chip("Editing reservation"))).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "History" }));
     expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
 
@@ -304,7 +311,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     server.use(...handlers(traffic, () => HttpResponse.json(RESERVATION)));
     const client = renderPage();
     await canvasLoaded();
-    await screen.findByText("Editing reservation (past the first page)");
+    await screen.findByText(chip("Editing reservation (past the first page)"));
 
     // The next read of the reservation fails; refetch only that query.
     server.use(
@@ -321,7 +328,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     // the editor keeps it rather than closing Commit; the server still refuses
     // a reservation that has left ACTIVE.
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByText("Editing reservation (past the first page)")).toBeInTheDocument();
+    expect(screen.getByText(chip("Editing reservation (past the first page)"))).toBeInTheDocument();
     const commit = screen.getByRole("button", { name: "Commit to reservation" });
     expect(commit).toBeEnabled();
     fireEvent.click(commit);

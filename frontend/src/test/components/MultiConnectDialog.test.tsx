@@ -10,6 +10,7 @@ import {
   mockStandardPorts,
   connectionFixture,
   failedQuery,
+  wholeText,
 } from "../fixtures/wiringFixtures";
 import type { BulkConnectionResult } from "@/types/connection.types";
 import type { Port } from "@/types/port.types";
@@ -85,8 +86,9 @@ function baseProps(overrides: Partial<React.ComponentProps<typeof MultiConnectDi
   };
 }
 
+// A port named in a message or title sits in that sentence's <bdi> too (issue #1854).
 function rowFor(text: string): HTMLElement {
-  return screen.getByText(text).closest("[data-port-id]") as HTMLElement;
+  return screen.getByText(text, { ignore: "script, style, bdi" }).closest("[data-port-id]") as HTMLElement;
 }
 
 // The full mousedown/mouseup/click sequence a real plain click dispatches, with
@@ -196,7 +198,7 @@ describe("MultiConnectDialog", () => {
 
     clickPort("eth1");
     expect(
-      screen.getByText("eth1 selected. Click a port on the other side to connect"),
+      screen.getByText(wholeText("P", "eth1 selected. Click a port on the other side to connect")),
     ).toBeInTheDocument();
 
     clickPort("0/0/1");
@@ -218,7 +220,7 @@ describe("MultiConnectDialog", () => {
     connectViaClick("eth1", "0/0/1");
 
     clickPort("eth1");
-    expect(screen.getByText("eth1 already has a line in this session")).toBeInTheDocument();
+    expect(screen.getByText(wholeText("P", "eth1 already has a line in this session"))).toBeInTheDocument();
     // Still exactly one line: the refusal staged nothing.
     expect(screen.getByRole("button", { name: "Review (1)" })).toBeInTheDocument();
   });
@@ -686,7 +688,7 @@ describe("MultiConnectDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
     // eth1 was wired by the bulk action, so the arm pointing at it must go.
     expect(
-      screen.queryByText("eth1 selected. Click a port on the other side to connect"),
+      screen.queryByText(wholeText("P", "eth1 selected. Click a port on the other side to connect")),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create 3 connections" })).toBeEnabled();
   });
@@ -697,7 +699,7 @@ describe("MultiConnectDialog", () => {
     pickBothDevices();
     clickPort("eth1");
     expect(
-      screen.getByText("eth1 selected. Click a port on the other side to connect"),
+      screen.getByText(wholeText("P", "eth1 selected. Click a port on the other side to connect")),
     ).toBeInTheDocument();
 
     // eth1 is deleted from the device and the ports query refetches. The arm
@@ -712,9 +714,71 @@ describe("MultiConnectDialog", () => {
 
     clickPort("0/0/1");
     expect(
-      screen.getByText("eth1 is no longer available; pick a source port again"),
+      screen.getByText(wholeText("P", "eth1 is no longer available; pick a source port again")),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create connections" })).toBeDisabled();
+  });
+
+  describe("a port name holding a stray U+2069, an open isolate, and a separator (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const TRICKY = "eth\u2069\u202E-1\u2029\u2067x";
+    const SHOWN = "eth\u202E-1 \u2067x\u2069";
+    const trickySource = SOURCE_PORTS.map((p, i) => (i === 0 ? { ...p, name: TRICKY } : p));
+    const clickSp1 = () => clickRow(screen.getByTestId("port-row-sp1"));
+    /** `element` holds each name in its own <bdi>, and reads `text` in all. */
+    const contained = (element: Element, names: string[], text: string) => {
+      const bdis = element.querySelectorAll("bdi");
+      expect(Array.from(bdis, (b) => b.textContent)).toEqual(names);
+      bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+      expect(element.textContent).toBe(text);
+    };
+
+    beforeEach(() => {
+      mockUsePorts.mockImplementation((deviceId: string | undefined) => {
+        if (deviceId === SOURCE_DEVICE) return { data: trickySource, isLoading: false };
+        if (deviceId === TARGET_DEVICE) return { data: TARGET_PORTS, isLoading: false };
+        return { data: EMPTY_PORTS, isLoading: false };
+      });
+    });
+
+    it("is contained in the armed hint, the line-in-session message, and the selected line", () => {
+      render(<MultiConnectDialog {...baseProps()} />);
+      pickBothDevices();
+      clickSp1();
+      const armed = `${SHOWN} selected. Click a port on the other side to connect`;
+      contained(screen.getByText(wholeText("P", armed)), [SHOWN], armed);
+
+      clickPort("0/0/1");
+      clickSp1();
+      const again = `${SHOWN} already has a line in this session`;
+      contained(screen.getByText(wholeText("P", again)), [SHOWN], again);
+
+      // Each control's accessible name keeps the raw text.
+      fireEvent.click(screen.getByRole("button", { name: `Select line ${TRICKY} to 0/0/1` }));
+      const line = `${SHOWN} to 0/0/1`;
+      contained(screen.getByText(wholeText("SPAN", line)), [SHOWN, "0/0/1"], line);
+      expect(screen.getByRole("button", { name: `Delete line ${TRICKY} to 0/0/1` })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(
+        within(screen.getByTestId("review-strip")).getByRole("button", { name: `Remove ${TRICKY} to 0/0/1` }),
+      ).toBeInTheDocument();
+    });
+
+    it("is contained in the no-longer-available message", () => {
+      const props = baseProps();
+      const { rerender } = render(<MultiConnectDialog {...props} />);
+      pickBothDevices();
+      clickSp1();
+      mockUsePorts.mockImplementation((deviceId: string | undefined) => {
+        if (deviceId === SOURCE_DEVICE) return { data: SOURCE_PORTS_MINUS_ETH1, isLoading: false };
+        if (deviceId === TARGET_DEVICE) return { data: TARGET_PORTS, isLoading: false };
+        return { data: EMPTY_PORTS, isLoading: false };
+      });
+      rerender(<MultiConnectDialog {...props} />);
+      clickPort("0/0/1");
+      const gone = `${SHOWN} is no longer available; pick a source port again`;
+      contained(screen.getByText(wholeText("P", gone)), [SHOWN], gone);
+    });
   });
 
   it("target ports come from device B, not device A", () => {

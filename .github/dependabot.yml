@@ -85,7 +85,11 @@ updates:
         update-types:
           - "version-update:semver-minor"
 
-  # Images named by `image:` in the compose files.
+  # Images named by `image:` in the compose files: at the root, Traefik, the Docker
+  # socket proxy that Traefik reads (wollomatic/socket-proxy, issue #1424; a release
+  # that no longer reads its command-line flags stops the gateway from routing, which
+  # the integration job sees), PostgreSQL, NATS, and Selenium; then the three test
+  # labs.
   - package-ecosystem: "docker-compose"
     directories:
       - "/"

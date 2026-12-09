@@ -1,3 +1,5 @@
+import { isolated } from "@/lib/operatorText";
+
 /**
  * THE paths and copy that make the topology templates page reachable without
  * typing its URL (issue #1328): the Topologies page links to it, it links
@@ -30,9 +32,12 @@ export const NO_TOPOLOGY_TEMPLATES_LINK = "open a topology";
 export const NO_TOPOLOGY_TEMPLATES_REST =
   "and choose Save as Template. The template copies the topology's last saved canvas, with each device replaced by a role.";
 
-/** The editor's Save as Template success toast. */
+/**
+ * The editor's Save as Template success toast. The name is operator text
+ * inside the toast's sentence, so it goes through `isolated` (issue #1854).
+ */
 export function templateSavedText(name: string): string {
-  return `Template "${name}" saved.`;
+  return `Template "${isolated(name)}" saved.`;
 }
 export const VIEW_TOPOLOGY_TEMPLATES_LABEL = "View topology templates";
 

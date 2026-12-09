@@ -1,4 +1,4 @@
-"""Static pin: who holds the Docker socket, and how the restarter is wired (issue #1326).
+"""Static pin: who holds the Docker socket, and how the restarter is wired (issues #1326, #1424).
 
 ADR 0017 moves Save and Restart's Docker access out of the gateway-routed config
 service into the restarter (`infra/restarter/`). Compose merges
@@ -20,7 +20,8 @@ do not.
 
 What is checked:
 
-- Socket holders are exactly {restarter, traefik}, over both files. A service holds
+- Socket holders are exactly {restarter, socket-proxy}, over both files, so Traefik,
+  which reads Docker through the socket proxy since issue #1424, holds none. A service holds
   the socket when one of its mounts has a host path that reaches it: a bind mount
   (short or long syntax), or a named volume whose top-level definition, in either
   file, sets `driver_opts.device` to such a path; or when it uses a top-level
@@ -29,7 +30,6 @@ What is checked:
   the socket. No service in either file uses `volumes_from` or `extends`, or sets a
   `network_mode` of `service:...` or `container:...` (each would borrow another
   container's mounts, definition, or namespace).
-- Traefik's mounts that reach the socket name the socket path itself, not a parent.
 - The restarter's base definition mounts exactly one volume, the host's
   `/var/run/docker.sock` at `/var/run/docker.sock`, and the override adds none. In
   neither file does it set `user`, `devices`, `privileged`, `cap_add`, `pid`, `ipc`,
@@ -63,8 +63,9 @@ Limits:
   judged.
 - A path spelled through a variable (`${SOCK}:/x`) is read as text, so one that
   resolves to the socket is missed; none exists today.
-- Traefik is out of scope by decision (issue #1424): its other mounts and its other
-  keys are not judged, only that its socket mount names the socket itself.
+- The socket proxy's own definition (its one mount, its allowlist, its network) is
+  pinned by tests/unit/test_socket_proxy_guard.py, not here; Traefik's keys other
+  than its mounts are not judged here either.
 - An `!override` or `!reset` YAML tag is not understood and fails the load.
 """
 
@@ -87,7 +88,7 @@ CONFIG_CLIENT_PATH = REPO_ROOT / "services" / "config" / "app" / "docker_ctl.py"
 
 SOCKET = "/var/run/docker.sock"
 SOCKET_PATHS = (PurePosixPath(SOCKET), PurePosixPath("/run/docker.sock"))
-SOCKET_HOLDERS = {"restarter", "traefik"}
+SOCKET_HOLDERS = {"restarter", "socket-proxy"}
 CTL_NETWORK = "herd-ctl"
 CTL_MEMBERS = {"config", "restarter"}
 CONFIG_VOLUME = "herd-config"
@@ -241,10 +242,6 @@ def socket_problems(base: dict, override: dict) -> list[str]:
             for key, entries in file_entries.items():
                 if _used(service, key) & set(entries):
                     holders.add(name)
-            if name == "traefik":
-                loose = [p for p in reached if host_path(p) not in SOCKET_PATHS]
-                if loose:
-                    problems.append(f"{label}: traefik mounts {loose}, not the socket itself")
             for key in ("volumes_from", "extends"):
                 if key in service:
                     problems.append(f"{label}: {name} uses {key}")
@@ -376,7 +373,7 @@ def restarter_module():
     return _load_module("herd_restarter_probe", RESTARTER_PATH)
 
 
-def test_socket_holders_are_exactly_restarter_and_traefik(files):
+def test_socket_holders_are_exactly_restarter_and_socket_proxy(files):
     assert socket_problems(*files) == []
 
 
@@ -542,6 +539,18 @@ BROKEN = {
     "traefik-mounts-a-parent": (
         socket_problems,
         lambda b, o: _add_volume(b, "traefik", "/var/run:/var/run:ro"),
+    ),
+    "traefik-mounts-the-socket-again": (
+        socket_problems,
+        lambda b, o: _add_volume(b, "traefik", "/var/run/docker.sock:/var/run/docker.sock:ro"),
+    ),
+    "traefik-socket-in-override": (
+        socket_problems,
+        lambda b, o: _add_volume(o, "traefik", "/run/docker.sock:/var/run/docker.sock:ro"),
+    ),
+    "socket-proxy-lost-the-socket": (
+        socket_problems,
+        lambda b, o: _set(b, "socket-proxy", "volumes", []),
     ),
     "restarter-lost-the-socket": (
         socket_problems,

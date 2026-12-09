@@ -10,6 +10,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import { definedFieldTypes, fieldValueText } from "@/lib/untypedFieldKeys";
@@ -371,7 +372,13 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete Port"
-        description={`Delete port "${deleteTarget?.name}"? This cannot be undone.`}
+        description={
+          <>
+            Delete port &quot;
+            {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.name)}</bdi>}
+            &quot;? This cannot be undone.
+          </>
+        }
         confirmLabel="Delete"
         destructive
         onConfirm={handleDelete}
