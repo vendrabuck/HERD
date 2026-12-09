@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 import httpx
 from herd_common.error_details import unknown_value_detail
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.json_depth import nested_deeper_than
 from herd_common.pagination import paginate
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import select, update
@@ -216,17 +217,20 @@ def _suggestion_refusal(body: object) -> str | None:
     non-finite number (`NaN`, `Infinity`, or a literal such as `1e400` that Python
     reads as infinity: none is JSON, and Postgres refuses the stored text), and
     holding no string, dict keys included, that `_unstorable_text` refuses.
-    Reasons: "wrong_shape", "too_deep", "not_json", "bad_text". Walked
-    iteratively, pushing only containers, so the check itself cannot hit a
-    recursion limit and a flat answer is one pass.
+    Reasons: "wrong_shape", "too_deep", "not_json", "bad_text", judged in that order:
+    the depth is measured first, with the ONE depth walk
+    (`herd_common.json_depth.nested_deeper_than`, issue #1906), so a body that is too
+    deep is "too_deep" whatever else it holds; the text and number checks then walk a
+    body no deeper than the bound. Both walks are iterative, pushing only containers,
+    so neither can hit a recursion limit.
     """
     if not isinstance(body, dict) or not isinstance(body.get("top_category"), str):
         return "wrong_shape"
-    pending: list[tuple[dict | list, int]] = [(body, 1)]
+    if nested_deeper_than(body, _PURPOSE_SUGGESTION_MAX_DEPTH):
+        return "too_deep"
+    pending: list[dict | list] = [body]
     while pending:
-        container, depth = pending.pop()
-        if depth > _PURPOSE_SUGGESTION_MAX_DEPTH:
-            return "too_deep"
+        container = pending.pop()
         if isinstance(container, dict):
             if any(_unstorable_text(key) for key in container):
                 return "bad_text"
@@ -235,7 +239,7 @@ def _suggestion_refusal(body: object) -> str | None:
             children = container
         for child in children:
             if isinstance(child, (dict, list)):
-                pending.append((child, depth + 1))
+                pending.append(child)
             elif isinstance(child, str):
                 if _unstorable_text(child):
                     return "bad_text"
