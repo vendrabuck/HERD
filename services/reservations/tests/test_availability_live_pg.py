@@ -2,8 +2,9 @@
 
 test_availability_runs.py and test_availability_routes.py pin the helper and the
 routes on SQLite, which has no advisory locks and stores a datetime as text. This file
-runs the one range read `_holding_windows` on the real `timestamptz` columns and the
-real advisory locks:
+runs the two reads of `device_holds`, the conflict predicate `_overlapping_device_ids`
+and the span read `_holding_windows`, on the real `timestamptz` columns and the real
+advisory locks:
 
   - a create that has passed its conflict check and holds its device lock, not yet
     committed, and a second create of an overlapping window started after it: the

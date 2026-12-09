@@ -214,9 +214,10 @@ class ReservationUser(HerdUser):
     @task(2)
     def check_availability(self):
         """Ask whether every listed device is free over the coming week (issue #1939):
-        one statement for the whole set, whatever the number of devices, reading the
-        holding windows of those devices over the week widened by the duration cap on
-        each side (RES-CONFLICT-7), never a run of bookings past that span."""
+        at most two statements for the whole set, whatever the number of devices, the
+        conflict predicate and then, for the busy devices only, their holding windows
+        over the week widened by the duration cap on each side (RES-CONFLICT-7), never
+        a run of bookings past that span."""
         if not self._listed_device_ids:
             return
         now = datetime.now(timezone.utc)

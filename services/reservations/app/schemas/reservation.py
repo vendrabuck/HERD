@@ -280,8 +280,12 @@ class AvailabilityRequest(BaseModel):
     @model_validator(mode="after")
     def window_within_the_duration_cap(self) -> "AvailabilityRequest":
         """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS with create's
-        sentence: no booking can ask about a longer one, and the read behind the
-        answer reaches that far past each side of the window (issue #1939)."""
+        sentence (issue #1939). The cap bounds the cost of the read behind the answer,
+        which reaches that far past each side of the window. It does not bound every
+        window a booking is judged over: a PATCH that only adds a device judges the
+        reservation's remaining window without the cap, so a client previewing that
+        edit of a reservation booked under a larger cap gets this 422 where the PATCH
+        itself would be answered."""
         check_max_duration(self.start_time, self.end_time)
         return self
 
@@ -308,10 +312,13 @@ class DeviceAvailability(BaseModel):
     free is false exactly when a booking's time-conflict check would refuse this
     device over the window; that is not a booking's only check (a start-now booking
     of a device that is not AVAILABLE is refused before it), so free promises nothing
-    about the others; free_at is then
-    the end of its last run (it may be after the window's end), else null, and
-    free_at_is_lower_bound is true when that run reaches the end of what was read, so
-    the device may stay held past free_at. A non-exclusive device is always free.
+    about the others. free_at is the end of its last run when it is busy (it may be
+    after the window's end), else null. free_at_is_lower_bound is true when that run
+    reaches the end of what was read, so the device may or may not stay held past
+    free_at; when it is false, free_at is exact. A read with no end (the duration cap
+    disabled or too large, or the window's end within the cap of the largest datetime)
+    never sets it, and a free device never has it. A non-exclusive device is always
+    free.
     """
 
     device_id: uuid.UUID
@@ -343,8 +350,10 @@ class AvailabilityResponseWithHolders(AvailabilityResponse):
 
 class ConflictingDevice(BaseModel):
     """One entry of a window-conflict 409's `conflicts` list (issue #1939): the refused
-    device, when it is free again (free_at_is_lower_bound true when it may stay held
-    past that), and the runs that hold it. No holder identity, for any caller."""
+    device, when it is free again, and the runs that hold it. free_at is exact when
+    free_at_is_lower_bound is false; when it is true the last run reaches the end of
+    what was read and the device may stay held past free_at. No holder identity, for
+    any caller."""
 
     device_id: uuid.UUID
     free_at: datetime

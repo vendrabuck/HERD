@@ -1678,15 +1678,17 @@ class DeviceHolds:
     """What holds one requested device over a window (issue #1939).
 
     `busy` is every run that meets the window, in time order, joined from the holding
-    windows the one range read returns (`_holding_windows`); it is empty for a
-    non-exclusive device (RES-CONFLICT-3). The device is free exactly when it is empty,
-    and `free_at` is then None; otherwise it is the end of the last run, which may be
-    after the window's end, and from it to the window's end no holding window exists.
+    windows the span read returns (`_holding_windows`); it is empty for a non-exclusive
+    device (RES-CONFLICT-3) and for a device the overlap read did not name. The device
+    is free exactly when it is empty, and `free_at` is then None; otherwise it is the
+    end of the last run, which may be after the window's end, and from it to the
+    window's end no holding window exists.
 
-    The read reaches `read_until` (None when it is unbounded): a last run that ends
-    before it ends there in truth, so `free_at` is exact; one that ends at or after it
-    may go on past what was read, so `free_at` is then only a lower bound on when the
-    device is free again, and `free_at_is_lower_bound` says so.
+    The span read reaches `read_until` (None when it is unbounded). When
+    `free_at_is_lower_bound` is false, `free_at` is exact: the last run ends before
+    `read_until`, so it ends there in truth, or the span has no end. When it is true,
+    the last run reaches `read_until` and may or may not go on past what was read, so
+    `free_at` is only a lower bound on when the device is free again.
     """
 
     device_id: uuid.UUID
@@ -1715,12 +1717,18 @@ def held_runs(windows: Iterable[HoldingWindow], start: datetime, end: datetime) 
     `start`), which is exactly when one of its windows does, since a run is the union
     of its windows with no gap; so, given every holding window that overlaps the
     window, a device has a run here exactly when the conflict predicate names it.
+
+    A sort, then one pass: each window either extends the current run in place (its
+    end, and its id list appended to, never copied) or starts a new run, so a run of N
+    windows costs the sort and then O(N).
     """
     runs: list[tuple[datetime, datetime, list[uuid.UUID]]] = []
     for w in sorted(windows, key=lambda w: (w.start_time, w.end_time, str(w.reservation_id))):
         if runs and w.start_time <= runs[-1][1]:
             run_start, run_end, ids = runs[-1]
-            runs[-1] = (run_start, max(run_end, w.end_time), ids + [w.reservation_id])
+            ids.append(w.reservation_id)
+            if w.end_time > run_end:
+                runs[-1] = (run_start, w.end_time, ids)
         else:
             runs.append((w.start_time, w.end_time, [w.reservation_id]))
     return [HeldRun(s, e, tuple(ids)) for s, e, ids in runs if s < end and e > start]
@@ -1730,8 +1738,10 @@ def holding_read_range(
     start_time: datetime, end_time: datetime
 ) -> tuple[datetime | None, datetime | None]:
     """The span `device_holds` reads for the window [start_time, end_time):
-    [start_time - H, end_time + H), H being RESERVATION_MAX_DURATION_SECONDS, the
-    longest window create and PATCH accept (issue #1939).
+    [start_time - H, end_time + H), H being RESERVATION_MAX_DURATION_SECONDS, the cap
+    create and a PATCH of the end time enforce (issue #1939). It bounds the cost of the
+    read; it does not bound every window judged (a PATCH that only adds a device judges
+    the reservation's remaining window without the cap, RES-PATCH-9).
 
     A bound is None where the read has none: both when the cap is 0 (disabled, so no
     horizon is known) or too large for a timedelta, and the one side whose instant
@@ -1756,6 +1766,43 @@ def holding_read_range(
     return read_from, read_until
 
 
+async def _overlapping_device_ids(
+    db: AsyncSession,
+    device_ids: Iterable[uuid.UUID],
+    start_time: datetime,
+    end_time: datetime,
+    *,
+    exclude_id: uuid.UUID | None = None,
+) -> set[uuid.UUID]:
+    """The conflict predicate (RES-CONFLICT-1), the first of `device_holds`'s two
+    statements (RES-CONFLICT-7, issue #1939): those of `device_ids` that belong to a
+    reservation in PENDING, PENDING_PROVISION, or ACTIVE (not `exclude_id`) whose
+    window overlaps the half-open [start_time, end_time).
+
+    One statement, not recursive, over the reservation_devices join, the conflict
+    query as it was before #1939 (DISTINCT device ids, the window's own bounds), so a
+    device that is free costs what it cost then. Callers pass only the devices to judge
+    (the exclusive ones, RES-CONFLICT-3).
+    """
+    requested = sorted({uuid.UUID(str(d)) for d in device_ids}, key=str)
+    if not requested:
+        return set()
+    query = (
+        select(ReservationDevice.device_id)
+        .join(Reservation, Reservation.id == ReservationDevice.reservation_id)
+        .where(
+            ReservationDevice.device_id.in_(requested),
+            Reservation.status.in_(_WINDOW_HOLDING_STATUSES),
+            Reservation.start_time < end_time,
+            Reservation.end_time > start_time,
+        )
+        .distinct()
+    )
+    if exclude_id is not None:
+        query = query.where(Reservation.id != exclude_id)
+    return {uuid.UUID(str(d)) for d in (await db.execute(query)).scalars().all()}
+
+
 async def _holding_windows(
     db: AsyncSession,
     device_ids: Iterable[uuid.UUID],
@@ -1764,18 +1811,18 @@ async def _holding_windows(
     *,
     exclude_id: uuid.UUID | None = None,
 ) -> list[HoldingWindow]:
-    """THE window read under the conflict check (RES-CONFLICT-1, RES-CONFLICT-7, issue
-    #1939).
+    """The span read under the conflict check, the second of `device_holds`'s two
+    statements (RES-CONFLICT-7, issue #1939).
 
     One statement, not recursive: every window of one of `device_ids` held by a
     reservation in PENDING, PENDING_PROVISION, or ACTIVE (not `exclude_id`) that
     intersects the half-open [read_from, read_until) (a None bound is no bound), over
-    the reservation_devices join, the shape of the conflict query before #1939 with
-    the read span in place of the window, so Postgres plans it over the same indexes
-    (device_id on reservation_devices; start_time, end_time, and status on
-    reservations). What it returns is bounded by the devices asked and the span;
-    unlike a recursive read, it never follows a run past the span. Callers pass only
-    the devices to judge (the exclusive ones, RES-CONFLICT-3).
+    the reservation_devices join, the shape of `_overlapping_device_ids` with the read
+    span in place of the window, so the same indexes are available to it (device_id on
+    reservation_devices; start_time, end_time, and status on reservations). What it
+    returns is bounded by the devices asked and the span; unlike a recursive read, it
+    never follows a run past the span. `device_holds` passes only the devices the
+    overlap read named busy.
     """
     requested = sorted({uuid.UUID(str(d)) for d in device_ids}, key=str)
     if not requested:
@@ -1824,27 +1871,51 @@ async def device_holds(
     distinct device in request order (issue #1939).
 
     The ONE answer the conflict check, the 409's `conflicts` list, and
-    `POST /availability` all read, through the one range read `_holding_windows` over
-    `holding_read_range`. Only the devices in `exclusive_device_ids` are judged (every
-    device when it is None); a non-exclusive device is never busy (RES-CONFLICT-3).
+    `POST /availability` all read (RES-CONFLICT-7). Only the devices in
+    `exclusive_device_ids` are judged (every device when it is None); a non-exclusive
+    device is never busy (RES-CONFLICT-3).
 
-    The span read contains the window, so the busy or free verdict is exactly the
-    conflict predicate. Within it the runs are exact: a run that meets the window
-    ends where it ends in truth when that is before the span's end (a window that
-    continued it would start at or before that end, inside the span, and be read),
-    and starts where it starts in truth when that is after the span's start (the same
-    argument mirrored). A last run that reaches the span's end is reported with
-    `free_at_is_lower_bound`; a first run that starts at or before the span's start
-    may have begun earlier than its `start_time`.
+    At most two statements, neither recursive, however many devices are asked about.
+    The first, `_overlapping_device_ids`, is the conflict predicate itself and names
+    the busy devices; when it names none, the answer is every device free and nothing
+    else is read, so a free device costs what the conflict check cost before #1939.
+    The second, `_holding_windows`, reads the windows of the named devices only, over
+    the span `holding_read_range` gives, and joins them into runs. The span contains
+    the window, so a named device has a run that meets the window unless the ledger
+    changed between the two statements.
+
+    It can: each statement sees what was committed when it began (READ COMMITTED). On
+    create and PATCH-add the caller holds the devices' advisory locks, so no other
+    create or device-add books them in between, but nothing stops a holding
+    reservation from being cancelled or ending meanwhile, and the PATCH extension and
+    `POST /availability` hold no device lock at all. A named device whose second read
+    finds no window that meets the window is answered free, with no runs, as a single
+    read after the change would answer it. A device the first read did not name is
+    answered free whatever was committed after it.
+
+    Inside the span the runs are exact: a run that meets the window ends where it ends
+    in truth when that is before the span's end (a window that continued it would
+    start at or before that end, inside the span, and be read), and starts where it
+    starts in truth when that is after the span's start (the same argument mirrored).
+    A last run that reaches the span's end is reported with `free_at_is_lower_bound`;
+    a first run that starts at or before the span's start may have begun earlier than
+    its `start_time`.
     """
     ordered = list(dict.fromkeys(uuid.UUID(str(d)) for d in device_ids))
     exclusive = [
         d for d in ordered if exclusive_device_ids is None or str(d) in exclusive_device_ids
     ]
+    named = await _overlapping_device_ids(
+        db, exclusive, start_time, end_time, exclude_id=exclude_id
+    )
     read_from, read_until = holding_read_range(start_time, end_time)
     windows: dict[uuid.UUID, list[HoldingWindow]] = {}
-    for w in await _holding_windows(db, exclusive, read_from, read_until, exclude_id=exclude_id):
-        windows.setdefault(w.device_id, []).append(w)
+    busy_devices = [d for d in exclusive if d in named]
+    if busy_devices:
+        for w in await _holding_windows(
+            db, busy_devices, read_from, read_until, exclude_id=exclude_id
+        ):
+            windows.setdefault(w.device_id, []).append(w)
     judged = set(exclusive)
     return [
         DeviceHolds(

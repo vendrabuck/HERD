@@ -1392,10 +1392,15 @@ Before booking, any authenticated user can ask whether devices are free over a w
 and, for each busy one, when it is free again (issue #1939). A device answered busy is
 one a booking's time-conflict check would refuse for that window. It is not a
 booking's only check: a start-now booking of a device that is not `AVAILABLE` is
-refused before it, so a free answer does not promise the booking succeeds. A window longer than `RESERVATION_MAX_DURATION_SECONDS` is refused
-with 422, as on create. The read looks that far past each side of the window, so when
-a device's bookings run on to the end of what was read, `free_at_is_lower_bound` is
-true: the device may stay held after `free_at`.
+refused before it, so a free answer does not promise the booking succeeds. A window
+longer than `RESERVATION_MAX_DURATION_SECONDS` is refused with 422, as on create: the
+cap bounds the cost of the read, which looks that far past each side of the window.
+It does not bound every window a booking is judged over. Adding a device to an
+existing reservation judges its whole remaining window without the cap, so for a
+reservation booked under a larger cap, previewing that edit here gets the 422 while
+the edit itself is answered. When a device's bookings run on to the end of what was
+read, `free_at_is_lower_bound` is true and the device may stay held after `free_at`;
+when it is false, `free_at` is exact.
 
 ```
 POST /api/reservations/availability

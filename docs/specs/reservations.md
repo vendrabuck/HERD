@@ -505,35 +505,50 @@ check ahead of a booking (section 8.17).
   window (RES-AVAIL-2), with the edited reservation excluded on a PATCH. It names no holder, for any caller. Every other 409 of
   these routes, the lost status guard of RES-PATCH-10 included, keeps its plain body. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`_window_conflict_response`, `create_new_reservation`, `update_reservation_by_id`); `services/reservations/app/services/reservation_service.py` (`WindowConflict`, `_assert_no_window_conflicts`) \
-  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_for_several_devices_at_once`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_lost_status_guard_still_answers_its_plain_409`, `test_a_creates_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_adds_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_extensions_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_conflict_check_is_judged_by_the_instant_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`); `services/integration/tests/test_facade.py` (`test_a_window_conflict_create_is_relayed_as_its_sentence_alone`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_detail_reads_a_window_conflict_409_as_its_sentence`); `frontend/src/test/lib/errors.test.ts` (`shows a window conflict's sentence whatever the conflicts list beside it holds (issue #1939)`)
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_for_several_devices_at_once`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_lost_status_guard_still_answers_its_plain_409`, `test_a_creates_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_adds_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_extensions_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_conflict_check_is_judged_by_the_instant_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`); `services/integration/tests/test_facade.py` (`test_a_window_conflict_create_is_relayed_as_its_sentence_alone`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_detail_reads_a_window_conflict_409_as_its_sentence`); `frontend/src/test/lib/errors.test.ts` (`shows a window conflict's sentence whatever the conflicts list beside it holds (issue #1939)`)
 - **RES-CONFLICT-7.** The conflict check of create and both PATCH paths, the 409's
-  `conflicts`, and `POST /availability` read one answer, `device_holds`, built from one
-  read, `_holding_windows`: a single statement, not recursive, over the
-  `reservation_devices` join to `reservations` for the whole device set, never one per
-  device, the shape of the conflict query before issue #1939 with a wider span. It
-  returns every window of a requested device held in RES-CONFLICT-1's statuses (the
-  excluded reservation left out) that intersects the read span
-  `[start_time - H, end_time + H)`, H being `RESERVATION_MAX_DURATION_SECONDS`, the cap
-  create and PATCH enforce (`holding_read_range`); with the cap at 0 the span has no
-  bounds, and a side whose instant would fall outside the datetime range has none. The
-  span contains the window, so every holding window that overlaps the window is read
-  and a device is answered busy exactly when the time-conflict check of a booking of
-  that window would refuse it, by construction, given the same reading of which
-  devices are exclusive. That check is not a booking's only one: RES-CREATE-11's
-  now-check runs before it, so a device answered free can still be refused, and one
-  answered busy can be refused first for another reason. What the read returns is bounded by the
-  devices asked (at most 200) and by the span; it never follows a run past the span,
-  and Postgres plans it over the same indexes as the conflict query before #1939. The
-  windows read are joined into runs (RES-AVAIL-2), and inside the span a run is exact: a run
-  that meets the window and ends before the span's end ends there in truth, since a
-  window continuing it would start at or before that end, inside the span; one that
-  starts after the span's start starts there in truth, by the same argument mirrored.
-  Only the last run can reach the span's end: when its end is at or past it,
-  `free_at_is_lower_bound` is true and the device may be held after `free_at`; it is
-  false otherwise, and for a free device. Only the first run can start at or before the
-  span's start, and it may then have begun earlier than its `start_time`. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
-  Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_one_statement_reads_the_windows_of_every_device_asked`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
+  `conflicts`, and `POST /availability` read one answer, `device_holds`, built from at
+  most two statements, neither recursive, each over the `reservation_devices` join to
+  `reservations` for the whole device set, never one per device, so their count does
+  not grow with the number of devices asked. The first, `_overlapping_device_ids`, is
+  the conflict query as it was before issue #1939: the requested devices held by a
+  reservation in RES-CONFLICT-1's statuses (the excluded reservation left out) whose
+  window overlaps the requested one. It names the busy devices; when it names none,
+  nothing else is read, so a free device costs what the conflict check cost before
+  #1939. The second, `_holding_windows`, runs only for the devices the first named and
+  returns every window of theirs held in those statuses (the excluded reservation left
+  out) that intersects the read span `[start_time - H, end_time + H)`, H being
+  `RESERVATION_MAX_DURATION_SECONDS` (`holding_read_range`); with the cap at 0, or too
+  large for a timedelta, the span has no bounds, and a side whose instant would fall
+  outside the datetime range has none. A device is answered busy when the first statement names it and the second
+  finds a window of it that overlaps the requested window. The span contains the
+  window, so when nothing changes between the two statements a device is answered
+  busy exactly when the time-conflict check of a booking of that window would refuse
+  it, by construction, given the same reading of which devices are exclusive. Each
+  statement reads what was committed when it began (READ COMMITTED), and a holding
+  reservation can be cancelled or end between them: create and PATCH-add hold the
+  devices' advisory locks across both, so no other create or device-add books those
+  devices meanwhile, but the PATCH extension and `POST /availability` take no device
+  lock. A device the first statement named whose windows the second no longer finds
+  overlapping the window is answered free with no runs, as a read after the change
+  would answer it. That check is not a booking's only one: RES-CREATE-11's now-check
+  runs before it, so a device answered free can still be refused, and one answered
+  busy can be refused first for another reason. What the second statement returns is
+  bounded by the busy devices (at most 200) and by the span; it never follows a run
+  past the span, and the same indexes as the conflict query's are available to it,
+  though on a dense ledger Postgres may choose a sequential scan with a hash join
+  instead. The windows read are joined into runs (RES-AVAIL-2) by a sort and one pass,
+  and inside the span a run is exact: a run that meets the window and ends before the
+  span's end ends there in truth, since a window continuing it would start at or
+  before that end, inside the span; one that starts after the span's start starts
+  there in truth, by the same argument mirrored. Only the last run can reach the
+  span's end: when its end is at or past it, `free_at_is_lower_bound` is true and the
+  device may or may not be held after `free_at`; when it is false, `free_at` is exact.
+  It is always false for a free device and when the span has no end. Only the first run can start at or before the span's
+  start, and it may then have begun earlier than its `start_time`; that side carries
+  no flag. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_overlapping_device_ids`, `_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
+  Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_at_most_two_statements_read_the_devices_however_many_are_asked`, `test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free`, `test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
 
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
@@ -1872,8 +1887,13 @@ dialogs).
   window is at most `RESERVATION_MAX_DURATION_SECONDS` long, judged by create's
   `check_max_duration` with create's sentence (`reservation duration exceeds the
   maximum of <N>s`): exactly the cap passes, one microsecond more fails, and a cap of 0
-  bounds nothing; no booking can ask about a longer window, and the read behind the
-  answer reaches that far past each side (RES-CONFLICT-7). A body that breaks any of
+  bounds nothing. The cap bounds the cost of the read behind the answer, which reaches
+  that far past each side of the window (RES-CONFLICT-7). It does not bound every
+  window a booking is judged over: a PATCH that adds a device judges the reservation's
+  whole remaining window and does not check the cap (RES-PATCH-9), so a reservation
+  booked under a larger cap is judged over a longer window than this route answers
+  for, and a client previewing such a device-add gets this 422 where the PATCH itself
+  would be answered. A body that breaks any of
   these is a 422 validation list before any lookup. Neither time is bounded against
   now. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`AvailabilityRequest`, `request_utc_instant`, `check_max_duration`) \
@@ -1890,10 +1910,13 @@ dialogs).
   null; otherwise it is the end of the last run, which may be after `end_time`, and from
   `free_at` to `end_time`, when it is earlier, no holding window exists.
   `free_at_is_lower_bound` is true exactly when that last run reaches the span's end
-  (`free_at` at or after `end_time + H`), so the device may stay held after `free_at`;
-  it is false for a free device and whenever `free_at` is exact. Every time is UTC. \
+  (`free_at` at or after `end_time + H`); the run may or may not go on past what was
+  read, so the device may stay held after `free_at`. When the flag is false, `free_at`
+  is exact. When the span has no end (the cap at 0 or too large for a timedelta, or
+  `end_time + H` past the datetime range) there is no edge to reach and the flag is
+  always false; it is false for a free device too. Every time is UTC. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `held_runs`, `DeviceHolds`) \
-  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_non_admin_answer_carries_no_holder_field`, `test_a_run_reaches_past_the_window_and_free_at_says_when_it_ends`, `test_a_gap_inside_the_window_gives_two_runs_and_free_at_is_the_last_end`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`); `services/reservations/tests/test_availability_runs.py` (`test_held_runs_case_by_case`, `test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`)
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_non_admin_answer_carries_no_holder_field`, `test_a_run_reaches_past_the_window_and_free_at_says_when_it_ends`, `test_a_gap_inside_the_window_gives_two_runs_and_free_at_is_the_last_end`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`, `test_with_the_cap_disabled_any_window_is_answered_and_never_flagged`); `services/reservations/tests/test_availability_runs.py` (`test_held_runs_case_by_case`, `test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`)
 - **RES-AVAIL-3.** Which devices are exclusive is read from inventory's device batch
   with the caller's token (`exclusive`, true when the key is absent, as on create); a
   non-exclusive device is always free with no runs (RES-CONFLICT-3). When that read
@@ -1931,10 +1954,13 @@ dialogs).
   Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_an_exclude_id_must_be_the_callers_own_reservation`, `test_an_admin_may_exclude_anyones_reservation`, `test_visibility_is_judged_before_the_exclude_id`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`)
 - **RES-AVAIL-7.** The route only reads: it takes no lock, writes nothing, and answers
   from committed rows, so a booking still being created is not seen until it commits.
+  Its two statements (RES-CONFLICT-7) can each see a different set of commits: a
+  device the first names busy whose holding window is gone by the second is answered
+  free.
   The answer is advice; a create remains the judge and refuses a booking that lost a
   race with RES-CONFLICT-6's body. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`_holding_windows`) \
-  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_reads_without_writing`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`)
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `_overlapping_device_ids`, `_holding_windows`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_reads_without_writing`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`)
 
 **Out of scope.** Offering substitute devices, any change to the AI planner, a waitlist,
 and inventory status (`OFFLINE`, `MAINTENANCE`): a device's status now is the create

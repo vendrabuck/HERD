@@ -533,6 +533,59 @@ async def test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_th
     ]
 
 
+# With a 2-hour cap the read for [T, T+2h) spans [T-2h, T+4h). Each case books runs
+# that a gap splits inside the window: (runs as hour offsets, the flag the 409 and the
+# answer must carry). Only the LAST run decides the flag.
+TWO_RUN_EDGE_CASES = {
+    # The first run is short; the last reaches the span's end.
+    "only-the-last-run-reaches-the-edge": ([(0, 0.5), (1, 4)], True),
+    # The first run is long, begun before the span's start; the last ends inside it.
+    "only-the-first-run-is-long": ([(-3, 0.5), (1, 1.5)], False),
+}
+
+
+@pytest.mark.parametrize("case", list(TWO_RUN_EDGE_CASES))
+async def test_a_creates_409_flags_free_at_by_the_last_run_alone(case, as_user, visible, inventory):
+    runs, flagged = TWO_RUN_EDGE_CASES[case]
+    for s, e in runs:
+        await _insert(ReservationStatus.PENDING, [DEVICE], T + s * H, T + e * H)
+    with patch.object(settings, "reservation_max_duration_seconds", 7200):
+        async with as_user() as client:
+            created = await _create(client, [DEVICE], T, T + 2 * H)
+        answer = await _availability(as_user, [DEVICE], T, T + 2 * H)
+    assert created.status_code == 409, created.text
+    [conflict] = created.json()["conflicts"]
+    assert conflict == {
+        "device_id": DEVICE,
+        "free_at": _iso(T + runs[-1][1] * H),
+        "free_at_is_lower_bound": flagged,
+        "busy": [{"start_time": _iso(T + s * H), "end_time": _iso(T + e * H)} for s, e in runs],
+    }
+    assert conflict == _conflict_view(_entry(answer.json(), DEVICE))
+
+
+async def test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free(
+    as_user, visible, inventory
+):
+    """The route holds no lock, so a holding reservation can be cancelled between the
+    overlap read and the span read (RES-CONFLICT-7): the device is then answered free,
+    with no runs."""
+    await _insert(ReservationStatus.PENDING, [DEVICE], T, T + 2 * H)
+    with patch(f"{SVC}._holding_windows", new=AsyncMock(return_value=[])) as span_read:
+        resp = await _availability(as_user, [DEVICE], T, T + H)
+    assert resp.status_code == 200, resp.text
+    assert _entry(resp.json(), DEVICE) == {
+        "device_id": DEVICE,
+        "exclusive": True,
+        "free": True,
+        "free_at": None,
+        "free_at_is_lower_bound": False,
+        "busy": [],
+    }
+    span_read.assert_awaited_once()
+    assert span_read.await_args.args[1] == [uuid.UUID(DEVICE)]
+
+
 async def test_two_hundred_devices_is_the_bound_and_is_accepted(as_admin, inventory):
     ids = [str(uuid.uuid4()) for _ in range(200)]
     resp = await _availability(as_admin, ids, T, T + H)

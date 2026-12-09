@@ -1,10 +1,13 @@
 """The run and free_at arithmetic of the shared window-conflict helper (issue #1939).
 
 `held_runs` joins one device's holding windows into runs on half-open windows;
-`device_holds` answers per device through the one range read `_holding_windows` over
-`holding_read_range`, [start - H, end + H) with H the duration cap, and
-`_check_conflicts` names exactly the devices it answers busy. The first block pins the
-arithmetic case by case; the next pins the read span, the one statement, and the
+`device_holds` answers per device through the conflict predicate
+`_overlapping_device_ids` and then, for the devices it names, the span read
+`_holding_windows` over `holding_read_range`, [start - H, end + H) with H the duration
+cap, and `_check_conflicts` names exactly the devices it answers busy. The first block
+pins the arithmetic case by case and a 20,000-window run; the next pins the read span,
+the statements (the predicate alone for a device it does not name, at most two for 1
+device and for 200), a device whose windows are gone by the span read, and the
 lower-bound flag at its edge, microsecond by microsecond; the property block compares
 the helper, on the SQLite test database, against a brute-force reading of random
 ledgers under several caps (the cap disabled, the default, and caps shorter than the
@@ -23,6 +26,8 @@ from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.services.reservation_service import (
     HeldRun,
     HoldingWindow,
+    WindowConflict,
+    _assert_no_window_conflicts,
     _check_conflicts,
     _holding_windows,
     device_holds,
@@ -37,6 +42,7 @@ T0 = datetime(2030, 1, 7, 0, 0, tzinfo=timezone.utc)
 H = timedelta(hours=1)
 US = timedelta(microseconds=1)
 DEV = uuid.uuid4()
+SVC = "app.services.reservation_service"
 HOLDING = {
     ReservationStatus.PENDING,
     ReservationStatus.PENDING_PROVISION,
@@ -82,6 +88,29 @@ def test_a_run_names_its_reservations_in_the_order_their_windows_start():
     a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     runs = held_runs([_w(5, 6, c), _w(1, 3, a), _w(3, 5, b)], T0 + 2 * H, T0 + 4 * H)
     assert [r.reservation_ids for r in runs] == [(a, b, c)]
+
+
+def test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order():
+    """A chain of 20,000 back-to-back one-minute windows, given shuffled, then a gap and
+    one more window: two runs, the first naming every one of its 20,000 reservations
+    once, in the order their windows start. The merge appends each id to its run in
+    place (issue #1939), so this costs the sort and one pass, not a copy of the run's
+    id list per window."""
+    n = 20_000
+    minute = timedelta(minutes=1)
+    chain = [uuid.uuid4() for _ in range(n)]
+    after_gap = uuid.uuid4()
+    windows = [
+        HoldingWindow(DEV, rid, T0 + i * minute, T0 + (i + 1) * minute)
+        for i, rid in enumerate(chain)
+    ]
+    windows.append(HoldingWindow(DEV, after_gap, T0 + (n + 10) * minute, T0 + (n + 11) * minute))
+    random.Random(1939).shuffle(windows)
+    runs = held_runs(windows, T0, T0 + (n + 20) * minute)
+    assert runs == [
+        HeldRun(T0, T0 + n * minute, tuple(chain)),
+        HeldRun(T0 + (n + 10) * minute, T0 + (n + 11) * minute, (after_gap,)),
+    ]
 
 
 # --- the read span and its lower-bound flag ------------------------------------------
@@ -179,26 +208,141 @@ async def test_the_range_read_returns_the_holding_windows_that_intersect_the_spa
     assert len(unbounded) == 7
 
 
-async def test_one_statement_reads_the_windows_of_every_device_asked():
-    """The helper's work is one non-recursive statement whatever the number of devices."""
+async def _read(devices, start, end, *, exclusive_device_ids=None, exclude_id=None):
+    """device_holds for `devices`, with every statement it sent and the devices each
+    call of the span read was asked about."""
     seen: list[str] = []
+    span_asked: list[set[uuid.UUID]] = []
 
     def record(conn, cursor, statement, params, context, executemany):
         seen.append(statement)
 
-    devices = [uuid.uuid4() for _ in range(200)]
-    for i, d in enumerate(devices[:20]):
-        await _book(d, T0 + i * H, T0 + (i + 1) * H)
+    async def spy(db, device_ids, *args, **kwargs):
+        device_ids = list(device_ids)
+        span_asked.append(set(device_ids))
+        return await _holding_windows(db, device_ids, *args, **kwargs)
+
     event.listen(engine.sync_engine, "before_cursor_execute", record)
     try:
-        async with TestSessionLocal() as s:
-            holds = await device_holds(s, devices, T0, T0 + 30 * H, exclusive_device_ids=None)
+        with patch(f"{SVC}._holding_windows", new=spy):
+            async with TestSessionLocal() as s:
+                holds = await device_holds(
+                    s,
+                    devices,
+                    start,
+                    end,
+                    exclusive_device_ids=exclusive_device_ids,
+                    exclude_id=exclude_id,
+                )
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", record)
-    assert len([h for h in holds if not h.free]) == 20
-    assert len(seen) == 1, seen
-    assert "RECURSIVE" not in seen[0].upper()
-    assert "reservation_devices" in seen[0]
+    return holds, seen, span_asked
+
+
+# A booking of the one device against the window [T0, T0 + 1h) that the conflict
+# predicate does not name: (start, end, status, excluded, judged exclusive).
+UNNAMED = {
+    "ends-exactly-at-the-start": (T0 - H, T0, ReservationStatus.ACTIVE, False, True),
+    "starts-exactly-at-the-end": (T0 + H, T0 + 2 * H, ReservationStatus.PENDING, False, True),
+    "the-excluded-reservation": (T0, T0 + H, ReservationStatus.PENDING, True, True),
+    "completed": (T0, T0 + H, ReservationStatus.COMPLETED, False, True),
+    "cancelled": (T0, T0 + H, ReservationStatus.CANCELLED, False, True),
+    "failed": (T0, T0 + H, ReservationStatus.FAILED, False, True),
+    "non-exclusive-device": (T0, T0 + H, ReservationStatus.ACTIVE, False, False),
+}
+
+
+@pytest.mark.parametrize("case", list(UNNAMED))
+async def test_a_device_the_conflict_predicate_does_not_name_costs_the_predicate_alone(case):
+    """The first statement is exactly the conflict predicate: a device it does not name
+    (a window that only touches, the excluded reservation, a terminal status, a
+    non-exclusive device) is free, and nothing but that one statement is read for it,
+    whatever the span would hold (a chain on both sides of the window here)."""
+    start, end, status, excluded, exclusive = UNNAMED[case]
+    dev = uuid.uuid4()
+    rid = await _book(dev, start, end, status)
+    await _book(dev, T0 - 3 * H, T0 - H)
+    await _book(dev, T0 + 2 * H, T0 + 4 * H)
+    holds, seen, span_asked = await _read(
+        [dev],
+        T0,
+        T0 + H,
+        exclusive_device_ids={str(dev)} if exclusive else set(),
+        exclude_id=rid if excluded else None,
+    )
+    assert [(h.device_id, h.exclusive, h.free, h.busy) for h in holds] == [
+        (dev, exclusive, True, ())
+    ]
+    assert span_asked == []
+    assert len(seen) == (1 if exclusive else 0), seen
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["all-free", "some-busy"])
+async def test_at_most_two_statements_read_the_devices_however_many_are_asked(busy):
+    """One device or 200, the same count: the overlap predicate alone when every device
+    is free, so a free device costs what the conflict check cost before #1939; the
+    predicate and then the span read when some are busy. Neither is recursive, and the
+    span read is asked about the busy devices only."""
+    devices = [uuid.uuid4() for _ in range(200)]
+    if busy:
+        for i, d in enumerate(devices[:20]):
+            await _book(d, T0 + i * H, T0 + (i + 1) * H)
+    counts = []
+    for asked in (devices[:1], devices):
+        holds, seen, span_asked = await _read(asked, T0, T0 + 30 * H)
+        expected_busy = set(asked[:20]) if busy else set()
+        assert {h.device_id for h in holds if not h.free} == expected_busy
+        assert not any("RECURSIVE" in st.upper() for st in seen), seen
+        assert all("reservation_devices" in st for st in seen), seen
+        # The first statement is the plain predicate: distinct device ids, no windows.
+        assert seen[0].upper().startswith("SELECT DISTINCT RESERVATION_DEVICES.DEVICE_ID"), seen
+        assert "reservations.start_time," not in seen[0], seen
+        assert span_asked == ([expected_busy] if busy else [])
+        counts.append(len(seen))
+    assert counts == ([2, 2] if busy else [1, 1])
+
+
+async def test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free():
+    """Between the two statements a holding reservation can be cancelled or end (and
+    the availability route and the PATCH extension hold no device lock at all): a
+    device the overlap read named but whose span read finds no window meeting the
+    window is answered free, with no runs, by every reader of the helper."""
+    gone, moved, held = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    for d in (gone, moved):
+        await _book(d, T0, T0 + 2 * H)
+    held_by = await _book(held, T0, T0 + 2 * H)
+    real = _holding_windows
+
+    async def changed_meanwhile(db, device_ids, *args, **kwargs):
+        windows = await real(db, device_ids, *args, **kwargs)
+        out = []
+        for w in windows:
+            if w.device_id == gone:
+                continue  # cancelled between the two statements
+            if w.device_id == moved:
+                # Now a window that only touches the requested window's end.
+                w = HoldingWindow(w.device_id, w.reservation_id, T0 + H, T0 + 3 * H)
+            out.append(w)
+        return out
+
+    with patch(f"{SVC}._holding_windows", new=changed_meanwhile):
+        async with TestSessionLocal() as s:
+            holds = await device_holds(
+                s, [gone, moved, held], T0, T0 + H, exclusive_device_ids=None
+            )
+            conflicts = await _check_conflicts(s, [gone, moved, held], T0, T0 + H)
+            with pytest.raises(WindowConflict) as refused:
+                await _assert_no_window_conflicts(
+                    s, [gone, moved, held], T0, T0 + H, exclusive_device_ids=None
+                )
+    answers = {h.device_id: (h.free, h.busy, h.free_at, h.free_at_is_lower_bound) for h in holds}
+    assert answers == {
+        gone: (True, (), None, False),
+        moved: (True, (), None, False),
+        held: (False, (HeldRun(T0, T0 + 2 * H, (held_by,)),), T0 + 2 * H, False),
+    }
+    assert conflicts == [held]
+    assert [h.device_id for h in refused.value.conflicts] == [held]
 
 
 # The cap is 2 hours and the window [T0, T0 + 1h), so the read reaches T0 + 3h. A chain
