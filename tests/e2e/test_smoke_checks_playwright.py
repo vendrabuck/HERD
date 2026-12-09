@@ -520,32 +520,40 @@ def test_a_last_control_covered_at_its_final_position_fails(pw_page):
     assert _check(pw_page) == []
 
 
-# A reservation block of ReservationCalendarPage.tsx (`absolute top-1
-# h-[calc(100%-8px)]`, `truncate`, the owner's name as its text) at `left` %
-# of its row, as wide as the 0.5 % minimum of a week (0.595238 % in the
-# failed run's page.html, issue #1899).
+# A reservation block of ReservationCalendarPage.tsx as issue #1903 draws it:
+# a button with no padding and `overflow-hidden`, the owner's name in an inner
+# span with `block truncate px-1`, at `left` % of its row and as wide as the
+# 0.5 % minimum of a week (0.595238 % in the failed run's page.html, issue
+# #1899). In a row of one lane it is inset 4 px top and bottom (`top-1
+# h-[calc(100%-8px)]`); in a row of N lanes it is 36 px tall at 4 + 40k px.
 _BLOCK = (
-    "<button style='position:absolute;top:4px;height:calc(100% - 8px);left:{left}%;"
-    "width:0.595238%;font-size:10px;padding:0 4px;overflow:hidden;white-space:nowrap;"
-    "border:0'>admin</button>"
+    "<button style='position:absolute;top:{top};height:{height};left:{left}%;"
+    "width:0.595238%;font-size:10px;padding:0;overflow:hidden;border:0'>"
+    "<span style='display:block;padding:0 4px;overflow:hidden;white-space:nowrap;"
+    "text-overflow:ellipsis'>admin</span></button>"
 )
+_ONE_LANE = ("4px", "calc(100% - 8px)")
 
 
-def _calendar(rows: int, last_row: tuple[float, ...]) -> str:
+def _calendar(rows: int, last_row: tuple[tuple[float, str, str], ...], track: int = 40) -> str:
     """The calendar's week view: the page's `h-full overflow-y-auto` wrapper,
     its controls, and an `overflow-x-auto` timeline of `rows` device rows, one
-    block each, the last row holding a block at each of `last_row`. 290 rows
-    are about 12,600 px, the failed run's page."""
+    block each, the last row holding a block at each `(left, top, height)` of
+    `last_row` on a track at least `track` px tall. 290 rows are about
+    12,600 px, the failed run's page."""
 
-    def row(i: int, lefts: tuple[float, ...]) -> str:
-        blocks = "".join(_BLOCK.format(left=left) for left in lefts)
+    def row(i: int, blocks: tuple[tuple[float, str, str], ...], min_height: int) -> str:
+        drawn = "".join(
+            _BLOCK.format(left=left, top=top, height=height) for left, top, height in blocks
+        )
         return (
             "<div style='display:flex;border-bottom:1px solid #eee'>"
             f"<div style='width:160px;flex:none;padding:12px'>dev{i:04d}</div>"
-            f"<div style='flex:1;position:relative;min-height:40px'>{blocks}</div></div>"
+            f"<div style='flex:1;position:relative;min-height:{min_height}px'>{drawn}</div></div>"
         )
 
-    body = "".join(row(i, (43.7328,)) for i in range(rows - 1)) + row(rows - 1, last_row)
+    body = "".join(row(i, ((43.7328, *_ONE_LANE),), 40) for i in range(rows - 1))
+    body += row(rows - 1, last_row, track)
     return _layout(
         f"<div style='{SCROLLS}'><div style='padding:24px'><h1>Settings</h1>"
         "<div><button>Prev</button><button>Today</button><button>Next</button></div>"
@@ -555,19 +563,21 @@ def _calendar(rows: int, last_row: tuple[float, ...]) -> str:
 
 
 @pytest.mark.parametrize("rows", [290, 1200])
-def test_a_calendar_block_under_its_twin_is_covered_not_out_of_the_wheels_reach(pw_page, rows):
-    # The failed run's last device row held two blocks of the same owner at
-    # 43.721 % and 43.7212 %: the later one paints over the earlier one, which
-    # is the last control (the first of the tied bottoms). The wheel brings it
-    # into view in two steps on a page of 12,600 or 51,700 px, far inside the
-    # bound in force, and the page then fails as covered, by the other block.
-    _serve(pw_page, _calendar(rows, (43.721, 43.7212)))
+def test_a_control_drawn_under_its_twin_is_covered_not_out_of_the_wheels_reach(pw_page, rows):
+    # Two controls drawn on top of each other, the shape the calendar had
+    # before issue #1903: the failed run's last device row held two blocks of
+    # the same owner in one lane at 43.721 % and 43.7212 %, and the later one
+    # paints over the earlier one, which is the last control (the first of the
+    # tied bottoms). The wheel brings it into view in two steps on a page of
+    # 12,600 or 51,700 px, far inside the bound in force, and the page then
+    # fails as covered, by the other block's label.
+    _serve(pw_page, _calendar(rows, ((43.721, *_ONE_LANE), (43.7212, *_ONE_LANE))))
     problems = _check(pw_page)
     assert len(problems) == 1, problems
     covered = _wheel_problem(problems[0], _wheels(pw_page))
     assert covered["label"] == 'button "admin"', problems
     assert covered["verdict"] == "is covered where a user points at it", problems
-    assert covered["hit"] == 'button "admin", another element', problems
+    assert covered["hit"] == 'span "admin", another element', problems
     assert 0 < int(covered["y"]) <= 720, problems
     # Two steps that move it and six still ones: the stop names all eight.
     assert int(covered["turned"]) == 2 + smoke_checks.STILL_STEPS, problems
@@ -577,7 +587,19 @@ def test_a_calendar_block_under_its_twin_is_covered_not_out_of_the_wheels_reach(
     assert int(covered["steps"]) == -(-int(covered["distance"]) // smoke_checks.WHEEL_DELTA_PX)
     assert int(covered["distance"]) > (rows - 10) * 40, problems
     # One block in the last row: the same page, the same height, passes.
-    _serve(pw_page, _calendar(rows, (43.721,)))
+    _serve(pw_page, _calendar(rows, ((43.721, *_ONE_LANE),)))
+    assert _check(pw_page) == []
+
+
+@pytest.mark.parametrize("rows", [290, 1200])
+def test_a_calendar_row_with_overlapping_blocks_in_two_lanes_passes(pw_page, rows):
+    # Issue #1903's acceptance: the same two blocks in the last row of the
+    # same tall page, now in two lanes of a row grown to 84 px (36 px blocks
+    # at 4 px and 44 px), pass the last-control check: the lower block, the
+    # last control, is the element under its own centre once the wheel has
+    # brought it into view.
+    lanes = ((43.721, "4px", "36px"), (43.7212, "44px", "36px"))
+    _serve(pw_page, _calendar(rows, lanes, track=84))
     assert _check(pw_page) == []
 
 

@@ -731,20 +731,26 @@ def execute_driver_method(
         context = DriverContext({**context, "dry_run": True}, written=written_context_keys(context))
 
     # Write context to a temp file (not CLI args, to avoid exposing passwords in process list)
-    context_file = None
-    kwargs_file = None
+    # Every file this call makes is added to `call_files` as soon as it exists,
+    # before anything is written to it, and the `finally` below removes each one
+    # however the call ends (CFG-SBX-1): a value JSON cannot write (which raises
+    # with the file half written), a raise before or while the child runs, a
+    # BaseException such as a cancellation, or any end of the child itself.
+    call_files: list[str] = []
     transcript_file = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False, prefix="herd_ctx_"
         ) as f:
-            json.dump(context, f)
+            call_files.append(f.name)
             context_file = f.name
+            json.dump(context, f)
 
         # Empty file the subprocess will append JSONL rows to via driver_transcript.record_command.
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".jsonl", delete=False, prefix="herd_tx_"
         ) as f:
+            call_files.append(f.name)
             transcript_file = f.name
 
         # Isolated mode (issue #1180). `-I` keeps every package file out of the
@@ -770,13 +776,13 @@ def execute_driver_method(
             # are the device configuration, and the child's command line is
             # readable by any process in the container (/proc/<pid>/cmdline,
             # ps). Only the file's path is on argv. Same lifecycle and
-            # permissions as the context file (mode 0600, deleted below).
+            # permissions as the context file (mode 0600, removed below).
             with tempfile.NamedTemporaryFile(
                 mode="w", suffix=".json", delete=False, prefix="herd_kw_"
             ) as f:
+                call_files.append(f.name)
+                cmd.append(f.name)
                 json.dump(effective_kwargs, f)
-                kwargs_file = f.name
-            cmd.append(kwargs_file)
 
         # Inject HERD_ context values as env vars for debugging/observability,
         # but strip password-typed entries so device credentials are not duplicated
@@ -972,12 +978,27 @@ def execute_driver_method(
                 "transcript": [],
             }
     finally:
-        if context_file and os.path.exists(context_file):
-            os.unlink(context_file)
-        if kwargs_file and os.path.exists(kwargs_file):
-            os.unlink(kwargs_file)
-        if transcript_file and os.path.exists(transcript_file):
-            os.unlink(transcript_file)
+        _remove_call_files(call_files)
+
+
+def _remove_call_files(paths: list[str]) -> None:
+    """Remove each file in `paths`, skipping one that is already gone.
+
+    Every removal is tried whatever became of the ones before it, so a file that
+    cannot be removed never keeps the others on disk; the first such OSError is
+    raised after the last removal (CFG-SBX-1).
+    """
+    refused: OSError | None = None
+    for path in paths:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if refused is None:
+                refused = exc
+    if refused is not None:
+        raise refused
 
 
 def extract_config_schema(driver_path: str, timeout: int | None = None) -> dict:

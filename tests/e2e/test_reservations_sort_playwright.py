@@ -35,7 +35,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
+from .conftest import (
+    HOST_BASE_URL,
+    log_cleanup_failure,
+    pw_api,
+    pw_login,
+    pw_refuse_preference_writes,
+)
 
 WAIT_MS = 15000
 # The preferences key ReservationsPage persists its sort under
@@ -184,6 +190,8 @@ def test_sort_by_start_time_desc_matches_api_readback(pw_page, pw_two_future_res
             "sortDir": "desc",
         }
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         _set_sort_preference(pw_page, baseline_sort)
         restored = pw_api(pw_page, "GET", "/user-profile/preferences", allow_errors=True)
         if restored.status_code == 200:

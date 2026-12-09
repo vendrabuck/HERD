@@ -31,7 +31,12 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, pw_login, pw_prefs_patch_carries
+from .conftest import (
+    HOST_BASE_URL,
+    pw_login,
+    pw_prefs_patch_carries,
+    pw_refuse_preference_writes,
+)
 
 
 def _token(page) -> str | None:
@@ -203,6 +208,8 @@ def test_inventory_expanded_shows_device_info_panel(pw_page):
         expect(created_by_dd).to_have_text(fetched.get("created_by_name") or "Unknown")
         expect(modified_by_dd).to_have_text(fetched.get("modified_by_name") or "Unknown")
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         _api(pw_page, "DELETE", f"/inventory/devices/{device_id}", allow_errors=True)
         _restore_inventory_filter(pw_page, baseline_inventory_filter)
 
@@ -320,6 +327,8 @@ def test_inventory_expansion_survives_delayed_search_refetch(pw_page):
         # The refetch kept device A, so its panel must still be open.
         expect(panel_row.get_by_text("Modified by:", exact=True)).to_be_visible()
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         for device_id in created_ids:
             _api(pw_page, "DELETE", f"/inventory/devices/{device_id}", allow_errors=True)
         _restore_inventory_filter(pw_page, baseline_inventory_filter)
