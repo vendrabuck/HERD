@@ -5,8 +5,10 @@ current directory is a service's directory (`services/<svc>`), for the reason
 `_migration_parity_child.py` gives: every service names its package `app` and its
 migrations read `DB_SCHEMA` when they load. The environment is
 `_migration_parity.child_environment`'s, with `DATABASE_URL` naming the test's own
-database and no `DB_SCHEMA`: the service's own `env.py` and `create_all_and_stamp` set
-it from `Settings.db_schema` (issue #1830), as a hand-run outside compose meets it. Two
+database and no `DB_SCHEMA`, as a hand-run outside compose meets it: in `prepare` the
+service's own `env.py` sets it from `Settings.db_schema`, and in `start`
+`create_all_and_stamp` sets it before it reads the chain and the `env.py` it runs then
+finds it set (issue #1830). Two
 modes, each writing a JSON result to the file its first argument names:
 
 - `prepare <revision>`: `alembic upgrade <revision>` through the service's own

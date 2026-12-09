@@ -17,9 +17,10 @@ The parent creates two empty databases for the service, runs
 - `MIGRATION_PARITY_FRESH_URL`: the FRESH database;
 - the few settings each service refuses to start without, as throwaway values, a
   `HERD_CONFIG_FILE` that does not exist, and no `DB_SCHEMA`: the schema is the
-  service's own `Settings.db_schema` default, which the service's own `env.py` and
-  `create_all_and_stamp` put into the environment before the chain's modules load
-  (issue #1830), so nothing here sets it;
+  service's own `Settings.db_schema` default, which the service's own `env.py` puts
+  into the environment in step 2 before the chain's modules load again and run
+  (issue #1830; step 1 loads them with the variable unset only to read the heads),
+  and which `create_all_and_stamp` in step 3 then finds set, so nothing here sets it;
 - `MIGRATION_PARITY_REPLAY_REVISION`, for a service that has one (step 7).
 
 It then, recording each step's outcome in the JSON file named by its one argument:

@@ -109,12 +109,20 @@ class SchemaStartRefused(RuntimeError):
 def export_db_schema(db_schema: str | None) -> None:
     """Set ``DB_SCHEMA`` to the service's ``db_schema`` when the environment lacks it.
 
-    The revision files read ``DB_SCHEMA`` when Alembic loads them, which it does after
-    ``env.py`` has run up to ``context.run_migrations()``. A value already in the
+    The revision files read ``DB_SCHEMA`` when Alembic loads them. A command that runs
+    ``env.py`` (``upgrade``, ``downgrade``, ``stamp``, and ``current`` among them)
+    loads them after ``env.py`` has run up to ``context.run_migrations()``, so they find
+    what this call set. ``alembic history`` (without ``-i``), ``heads``, ``branches``,
+    ``show``, and a plain ``revision -m`` load them without running ``env.py`` at all,
+    with the variable as the environment holds it (unset, in a hand-run outside
+    compose); those connect to no database (they print,
+    and ``revision`` writes a new file from the template). A value already in the
     environment, the empty string included, is left as it is (``docker-compose.yml``
-    sets it for every service). An empty ``db_schema`` (the schemaless
-    SQLite test databases) sets nothing: a revision reads an unset variable as the
-    database's default schema, as the models read an empty ``db_schema``.
+    sets it for every service). An empty ``db_schema`` (the schemaless SQLite test
+    databases) sets nothing: every revision but inventory's
+    ``0006_add_device_name_unique`` reads an unset variable as the database's default
+    schema, as the models read an empty ``db_schema``; that one reads it as
+    ``inventory``.
     """
     if db_schema:
         os.environ.setdefault(DB_SCHEMA_VARIABLE, db_schema)
