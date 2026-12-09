@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
@@ -202,6 +202,61 @@ describe("ReservationsPage", () => {
       RESERVATION.id,
     );
   });
+
+  // The facts the e2e locator for a row's purpose relies on
+  // (tests/e2e/test_device_config_apply_playwright.py): in the row, exactly one
+  // element carries the purpose as its title, the purpose cell's span, and a
+  // click on it opens the detail. An exact text match in the row is not
+  // unique: the row's closed cancel confirm holds the purpose, cut as in the
+  // row's control name, in a <bdi> (issue #1854), so a purpose short enough to
+  // be held whole there is exact text twice. Each matched element here holds
+  // the purpose as its only text, so its own text is its whole text.
+  it.each([
+    {
+      kind: "a purpose held whole in the confirm",
+      purpose: "e2e config apply 718e242a",
+      confirmText: "e2e config apply 718e242a",
+      exactTextTags: ["SPAN", "BDI"],
+    },
+    {
+      kind: "a purpose the confirm cuts",
+      purpose: `e2e config apply ${"a".repeat(50)}`,
+      confirmText: `e2e config apply ${"a".repeat(40)}...`,
+      exactTextTags: ["SPAN"],
+    },
+  ])(
+    "a row names its purpose once by title and the click on it opens the detail, $kind",
+    async ({ purpose, confirmText, exactTextTags }) => {
+      server.use(
+        http.get("/api/reservations/", () =>
+          HttpResponse.json({
+            items: [{ ...RESERVATION, purpose }],
+            total: 1,
+            skip: 0,
+            limit: 50,
+          }),
+        ),
+      );
+      renderWithProviders(<ReservationsPage />);
+      const row = (await screen.findByText("alice")).closest("tr") as HTMLElement;
+
+      const titled = within(row).getAllByTitle(purpose);
+      expect(titled).toHaveLength(1);
+      expect(titled[0].tagName).toBe("SPAN");
+      expect(titled[0]).toHaveTextContent(purpose);
+
+      const confirmBdi = row.querySelector("dialog p bdi") as HTMLElement;
+      expect(confirmBdi.textContent).toBe(confirmText);
+      expect(confirmBdi.closest("dialog")?.open).toBe(false);
+      const exact = within(row).getAllByText(purpose);
+      expect(exact.map((element) => element.tagName)).toEqual(exactTextTags);
+
+      fireEvent.click(titled[0]);
+      expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(
+        RESERVATION.id,
+      );
+    },
+  );
 
   it("hides the all-reservations toggle from non-admins", async () => {
     server.use(
