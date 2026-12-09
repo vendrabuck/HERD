@@ -164,15 +164,18 @@ def test_seed_frr_topology_builds_two_node_chain():
 
         def post(self, url, json=None):
             created["name"] = json["name"]
-            return _FakeResp(201, {"id": "topo-id"})
+            return _FakeResp(201, {"id": "topo-id", "revision": 0})
 
         def put(self, url, json=None):
             created["canvas"] = json["canvas_data"]
+            created["expected_revision"] = json["expected_revision"]
             return _FakeResp(200, {"id": "topo-id"})
 
     tid = frr_demo.seed_frr_topology(_FakeClient(), [r1, r2])
     assert tid == "topo-id"
     assert created["name"] == "FRR Live-Config Demo"
+    # The save names the revision the create answered (TOPO-EDIT-7).
+    assert created["expected_revision"] == 0
     canvas = created["canvas"]
     assert len(canvas["nodes"]) == 2
     assert len(canvas["edges"]) == 1  # single chain link r1 -- r2

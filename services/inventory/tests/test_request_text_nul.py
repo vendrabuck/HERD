@@ -3,12 +3,13 @@ column refuses a NUL character (issue #1764, INV-COL-6).
 
 PostgreSQL refuses a NUL in a bound text value (SQLSTATE 22021), in a write or in a
 WHERE clause; SQLite takes one, so these unit tests pin the refusal at the request.
-Inventory's own copy of the rule (`app/schemas/column_bounds.py`, `_refuse_nul`, with
-its own wording, section 8.17) guards the fields it covered before issue #1764; the
-shared `herd_common.column_text` refusal guards the rest. `CLASSIFICATION` is the
-space: the walk over the app's routes (`request_text_fields`) must find exactly these
-leaves, and each leaf classified as bound for a text or jsonb column must carry one of
-the two refusals.
+The shared `herd_common.column_text` refusal guards every one of them, the fields of
+section 8.17 through `app/schemas/column_bounds.py` (`ColumnText`, `column_string`,
+INV-COL-2) as well as the rest (INV-COL-6), so each answers the same item (#1805).
+`CLASSIFICATION` is the space: the walk over the app's routes (`request_text_fields`)
+must find exactly these leaves, and each leaf classified as bound for a text or jsonb
+column must carry that refusal; the walk is given no other refuser, so a field guarded
+by a copy of the rule with its own wording fails it.
 """
 
 import io
@@ -26,7 +27,6 @@ from app.models.driver_package import VALID_CONNECTION_TYPES, DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
-from app.schemas import column_bounds
 from app.services.driver_service import FILENAME_NUL_DETAIL
 from app.storage import FILE_NAME_MAX_BYTES
 from herd_common.column_text import (
@@ -175,7 +175,7 @@ COLUMN_EXEMPTIONS = {
 
 
 def test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul():
-    fields = request_text_fields(app, refusers=[column_bounds._refuse_nul])
+    fields = request_text_fields(app)
     assert classification_problems(fields, CLASSIFICATION) == []
 
 

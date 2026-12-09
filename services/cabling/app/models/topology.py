@@ -11,6 +11,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    literal_column,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +37,18 @@ class Topology(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
     modified_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    # Issue #1813: the count of writes to this row, the precondition a canvas save
+    # names (TOPO-EDIT-7). 0 at create; every UPDATE of the row adds one, through this
+    # onupdate for the ORM writers (restore, import, a version-race retry) and
+    # explicitly in the save route's compare-and-swap (update_topology). After an ORM
+    # flush the attribute is expired, so a reader refreshes the row first.
+    revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        onupdate=literal_column("revision") + 1,
+    )
 
 
 _topology_fk = f"{_schema}.topologies.id" if _schema else "topologies.id"

@@ -370,7 +370,9 @@ async def test_teardown_park_before_the_driver_call_is_durable(layer):
     row_id = await _seed(layer, "FAILED", "ACTIVE")
     observed: dict = {}
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         if action == RELEASE_ACTION[layer]:
             observed["row"] = await _row(layer, row_id)
         return True, 1, None, SUCCESS
@@ -1111,7 +1113,9 @@ async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case)
     observed: dict = {}
     driven: list[str] = []
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         driven.append(action)
         if action == RELEASE_ACTION[layer] and "stamp" not in observed:
             observed["now"] = datetime.now(timezone.utc)
@@ -1240,7 +1244,9 @@ async def test_a_cancelled_teardown_clears_the_holds_it_wrote(case):
     entered = asyncio.Event()
     observed: dict = {}
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         if action == RELEASE_ACTION[layer]:
             observed["stamp"] = await _stamp(layer, row_id)
             entered.set()
@@ -1318,7 +1324,9 @@ async def test_a_teardown_clears_the_hold_its_release_did_not_reach():
     await _freeze()
     other = await _allocation(vlan=VLAN + 1)
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         if action == "remove_from_vlan":
             async with TestSessionLocal() as s:
                 (await s.get(L2PortAssignment, row_id)).vlan_assignment_id = other

@@ -13,8 +13,9 @@ Issue #1328: the page is also reached by clicking, never by URL. From the
 Topologies page the header link "Topology templates" opens it and its
 "Back to topologies" link returns; a template saved in the editor with Save as
 Template toasts `Template "<name>" saved.` with a "View topology templates"
-link that opens the list holding it. The wording mirrors
-`frontend/src/lib/topologyTemplateLinks.ts` by hand.
+link that opens the list holding it; the name sits between U+2068 and U+2069
+(issue #1854). The wording mirrors `frontend/src/lib/topologyTemplateLinks.ts`
+by hand.
 """
 
 import uuid
@@ -249,7 +250,8 @@ def test_save_as_template_toast_leads_to_the_new_template_and_back(
         form = name_input.find_element(By.XPATH, "./ancestor::form")
         form.find_element(By.XPATH, ".//button[@type='submit']").click()
 
-        toast_text = f'Template "{tmpl_name}" saved.'
+        # The name sits between U+2068 and U+2069 (issue #1854).
+        toast_text = f'Template "\u2068{tmpl_name}\u2069" saved.'
         toast = wait.until(
             EC.visibility_of_element_located(
                 (By.XPATH, f"//*[@role='status'][contains(normalize-space(), '{toast_text}')]")

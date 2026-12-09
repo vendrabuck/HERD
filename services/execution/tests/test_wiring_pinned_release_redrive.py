@@ -50,12 +50,12 @@ from app.services.nats_consumer import (
     WIRING_PACKAGE_UNLOADABLE_PREFIX,
     WIRING_STALE_BUILD_REASON,
     WIRING_UNRESOLVABLE_REASON,
-    TransientUpstreamError,
     _teardown_from_ledgers,
     _wiring_load_failure,
     wiring_field_data_withheld_reason,
     wiring_template_missing_reason,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import (
     WiringReservationNotFrozen,
     is_redrivable_pinned_release,

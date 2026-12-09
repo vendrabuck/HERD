@@ -102,6 +102,8 @@ const PARENT_TOPOLOGY = {
   owner_name: "u",
   created_at: "2026-05-01T00:00:00Z",
   updated_at: "2026-05-01T00:00:00Z",
+  modified_by: null,
+  revision: 3,
   canvas_data: null,
 };
 

@@ -18,7 +18,7 @@ Guard rails, in both modes:
 
 - An empty string saved in `config.json` means "unset": the key falls through to the environment, so clearing an optional field in the UI hands it back to `.env`. Required fields cannot be cleared in the UI (the save is rejected); to hand a required key back to the environment, edit or delete `config.json` on the `herd-config` volume (deleting it re-runs the auto-bootstrap on the next config-service start).
 - The database connection is set in `.env` only, never in `config.json`; see [Database connection](#database-connection).
-- Keys outside the config schema (the dev/test knobs, `SECRETS_KEK`, and so on) never appear in `config.json` and always resolve from the environment.
+- Keys outside the config schema (the dev/test knobs, `SECRETS_KEK`, and so on) are never written to `config.json` by the config page and resolve from the environment. A `config.json` that holds by hand, under any case of its name, one that names a setting a service reads (such as `DB_POOL_SIZE` or `SECRETS_KEK`) is refused by the config page, its read and every save, until the key is removed (OPS-CONFIG-38 in [specs/operations-and-observability.md](specs/operations-and-observability.md)); see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-refuses-a-key-in-configjson).
 - A `config.json` path that does not hold a readable JSON object (unparseable, not UTF-8, a list or a scalar, a directory, a FIFO, a dangling link, an unreadable file) is judged by who wrote it. While `config.bootstrapped` is beside it, it is the first-boot copy of the environment: each service logs one WARNING naming the path and the reason and resolves every key from the environment. Without the marker it holds settings an operator chose, and every service but config refuses to start with an error naming the path, the reason, and the remedy, rather than run on environment defaults that could differ from those settings (an `AUTH_METHOD` of `ldap` falling back to `local`, a rotated secret coming back); see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-service-exits-at-startup-naming-configjson). The config service keeps serving its page either way. A value of the wrong type inside a valid file (`"LOG_LEVEL": 5`) does stop the service at startup: that setting refuses it, as it refuses a bad environment value, and the error names the setting, never the value. The config page's save and the first-boot bootstrap refuse every such value before writing it, naming the setting and what it allows (operations-and-observability.md, OPS-CONFIG-36), so only a hand edit of the file can put one there.
 
 Upgrading from a version without the marker: an existing `config.json` with no `config.bootstrapped` beside it is treated as UI-saved (file-first). To hand control back to the environment, create an empty `config.bootstrapped` file next to `config.json` on the volume.
@@ -72,7 +72,7 @@ Read by every database service (auth, inventory, reservations, cabling, acl, exe
 
 ## Request body limit
 
-Read by every service, config included (issue #1466), the same way everywhere: ASCII decimal digits, surrounding whitespace ignored, at least 65536 (`MIN_MAX_REQUEST_BODY_BYTES`); a sign, a decimal point, an exponent, or an underscore is refused. The eleven `herd_common` services read it through `HerdBaseSettings` and refuse to start on a value they refuse (a number in `config.json` is held to the same floor); config reads it in `services/config/app/request_limits.py`, where such a value logs a warning and is the default. Config reads only its environment: a `MAX_REQUEST_BODY_BYTES` key written into `config.json` by hand reaches the other services but not config. `docker-compose.yml` passes it to all twelve.
+Read by every service, config included (issue #1466), the same way everywhere: ASCII decimal digits, surrounding whitespace ignored, at least 65536 (`MIN_MAX_REQUEST_BODY_BYTES`); a sign, a decimal point, an exponent, or an underscore is refused. The eleven `herd_common` services read it through `HerdBaseSettings` and refuse to start on a value they refuse (a number in `config.json` is held to the same floor); config reads it in `services/config/app/request_limits.py`, where such a value logs a warning and is the default. Config reads only its environment: a `MAX_REQUEST_BODY_BYTES` key written into `config.json` by hand would reach the other services but not config, and the config page refuses a file that holds one (OPS-CONFIG-38), so set it in the environment. `docker-compose.yml` passes it to all twelve.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -280,12 +280,15 @@ login fail. The same limit applies to `SUPERADMIN_PASSWORD`.
 
 The config page saves only the settings its schema lists (`GET /api/config/schema`): a save
 naming any other key is refused with 422 and writes nothing. A key you place in
-`config.json` by hand outside the schema is not shown in the editor and is carried over
-unchanged by the next save; edit or remove it by hand. The exception is a key that is a
-second spelling of a schema setting (the same name in another case, such as
-`auth_method`, or the name the services rename a setting to, such as `SECRET_KEY`): while
-the file holds one, the editor does not load and every save is refused until it is
-removed (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-says-a-setting-is-also-in-configjson-under-another-name)).
+`config.json` by hand outside the schema is refused like a second spelling of a schema
+setting (the same name in another case, such as `auth_method`, or the name the services
+rename a setting to, such as `SECRET_KEY`) when it is a `database_url` key in any case
+(OPS-CONFIG-37) or its lower-cased name is a setting a service reads, such as
+`DB_POOL_SIZE` or `SECRETS_KEK` (OPS-CONFIG-38): while the file holds one, the editor
+does not load and every save is refused until it is removed by hand (see
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-refuses-a-key-in-configjson)).
+Only a key that names no setting, such as `POSTGRES_USER`, is carried over unchanged by
+the next save; it is not shown in the editor, so edit or remove it by hand.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -395,7 +398,7 @@ Same shape, different `AI_BASE_URL`:
 | `EXECUTION_TIMEOUT_SECONDS` | `30` | Subprocess timeout for a driver method call (non-status). |
 | `STATUS_CHECK_TIMEOUT_SECONDS` | `10` | Shorter timeout for the `status` method. |
 | `RECIPE_TIMEOUT_SECONDS` | `300` | Wall-clock subprocess timeout for a `Hypervisor`-connection-type recipe's `login`/`create_instance`/`destroy_instance`/`logout` calls, run by the NATS consumer's dynamic-resources create and teardown flows (ADR 0004, issue #32), not `POST /execution/execute`. Longer than `EXECUTION_TIMEOUT_SECONDS` because a hypervisor create or destroy can take minutes; `DRIVER_RLIMIT_CPU_SECONDS` still applies unchanged, since waiting on a remote API is not CPU time. |
-  | `VALIDATE_PACKAGE_MAX_BYTES` | `10485760` | Size cap on the decoded archive accepted by the internal `POST /internal/validate-package` endpoint (ADR 0005, issue #28), which validates unapproved AI-drafted recipe packages without loading them as drivers. Matches inventory's `DRIVER_MAX_SIZE_BYTES` default. |
+| `VALIDATE_PACKAGE_MAX_BYTES` | `10485760` | Size cap on the decoded archive accepted by the internal `POST /internal/validate-package` endpoint (ADR 0005, issue #28), which validates unapproved AI-drafted recipe packages without loading them as drivers. Matches inventory's `DRIVER_MAX_SIZE_BYTES` default. |
 | `VALIDATE_DRY_RUN_TIMEOUT_SECONDS` | `10` | Per-method wall-clock timeout for the validate-package endpoint's sandboxed dry-run lifecycle. Dry-run methods simulate and return without wire I/O, so they get a status-check-style timeout, not `RECIPE_TIMEOUT_SECONDS`. |
 | `DRIVER_CACHE_PATH` | `/data/driver-cache` | Local driver cache path. Volume-backed. |
 | `DRIVER_RLIMIT_AS_BYTES` | `268435456` | POSIX `RLIMIT_AS` (address space) for the driver subprocess, in bytes; 256 MB default. `0` disables. Raise or disable for numpy/pandas/BLAS drivers, which reserve large virtual address space. |
@@ -474,17 +477,17 @@ Transport config for the email, chat, and webhook dispatchers. All are instance-
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SMTP_HOST` | empty | SMTP server host. Email channel is configured only when `SMTP_HOST` and `EMAIL_FROM` are both set. |
+| `SMTP_HOST` | (empty) | SMTP server host. Email channel is configured only when `SMTP_HOST` and `EMAIL_FROM` are both set. |
 | `SMTP_PORT` | `587` | SMTP server port. |
-| `SMTP_USERNAME` | empty | SMTP auth username. When empty, no login is attempted (open relay or IP-allowlisted server). |
-| `SMTP_PASSWORD` | empty | SMTP auth password. Use a secrets mechanism, not a plaintext `.env`, in production. |
+| `SMTP_USERNAME` | (empty) | SMTP auth username. When empty, no login is attempted (open relay or IP-allowlisted server). |
+| `SMTP_PASSWORD` | (empty) | SMTP auth password. Use a secrets mechanism, not a plaintext `.env`, in production. |
 | `SMTP_USE_TLS` | `true` | Issue STARTTLS before sending. |
 | `SMTP_TIMEOUT_SECONDS` | `10` | Socket timeout for the SMTP send. |
-| `EMAIL_FROM` | empty | From-address on outbound email. Required (with `SMTP_HOST`) to enable the email channel. |
-| `CHAT_WEBHOOK_URL` | empty | Slack-style incoming-webhook URL. The chat message is POSTed as `{"text": ...}`, which Slack, Mattermost, and Rocket.Chat all accept. Setting this enables the chat channel. |
+| `EMAIL_FROM` | (empty) | From-address on outbound email. Required (with `SMTP_HOST`) to enable the email channel. |
+| `CHAT_WEBHOOK_URL` | (empty) | Slack-style incoming-webhook URL. The chat message is POSTed as `{"text": ...}`, which Slack, Mattermost, and Rocket.Chat all accept. Setting this enables the chat channel. |
 | `CHAT_TIMEOUT_SECONDS` | `10` | HTTP timeout for the chat POST. |
-| `OUTBOUND_WEBHOOK_URL` | empty | Destination for the outbound webhook. Webhook channel is configured only when this and `WEBHOOK_SIGNING_SECRET` are both set. |
-| `WEBHOOK_SIGNING_SECRET` | empty | HMAC-SHA256 key. The notification body is signed and sent as `X-HERD-Signature: sha256=<hex>`; the receiver recomputes the HMAC over the received bytes to authenticate the payload. An unsigned outbound webhook is never sent. |
+| `OUTBOUND_WEBHOOK_URL` | (empty) | Destination for the outbound webhook. Webhook channel is configured only when this and `WEBHOOK_SIGNING_SECRET` are both set. |
+| `WEBHOOK_SIGNING_SECRET` | (empty) | HMAC-SHA256 key. The notification body is signed and sent as `X-HERD-Signature: sha256=<hex>`; the receiver recomputes the HMAC over the received bytes to authenticate the payload. An unsigned outbound webhook is never sent. |
 | `WEBHOOK_TIMEOUT_SECONDS` | `10` | HTTP timeout for the webhook POST. |
 
 `AUTH_SERVICE_URL` (above) also backs the email and chat dispatchers' recipient lookup via auth's `/internal/users/{id}/contact` endpoint, so `INTERNAL_API_TOKEN` must match on auth and notifications for outbound email and chat to resolve an address.
@@ -529,7 +532,7 @@ outbound webhooks, consumed via its own two NATS durable consumers (one on
 | `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10.0` | HTTP timeout for a single outbound webhook delivery attempt. |
 | `WEBHOOK_DELIVERY_ATTEMPTS` | `4` | Maximum delivery attempts (including the first) before a webhook delivery is recorded as dead-lettered. |
 | `WEBHOOK_TEST_SINK_ENABLED` | `false` | When true, registers the test-only sink (`POST /webhooks/echo` and `GET /webhooks/echo/hits`) used to assert webhook deliveries in integration tests. The POST answers only callers inside the stack network: a request carrying `X-Forwarded-For` or `X-Real-Ip`, which Traefik adds to everything it forwards, is refused with 403. The hit count requires an admin token (issue #1107). Only `docker-compose.override.yml` sets it; leave it off outside test environments. |
-| `WEBHOOK_ALLOWED_HOSTS` | empty | Comma-separated hostnames or CIDRs that a webhook `target_url` may use even though they resolve to non-public addresses. A hostname matches the URL host exactly (case-insensitive) and is admitted without resolving it; a CIDR (or a single address) admits any resolved address inside it. With it empty, every destination host must resolve to public addresses only, checked at registration (422 `target_url must resolve to a public address`) and again before each delivery (a `failed` ledger row with `destination not allowed`). A malformed CIDR refuses to start the service. `docker-compose.override.yml` sets `integration,reservations` for the live tests; `make prod` leaves it empty. |
+| `WEBHOOK_ALLOWED_HOSTS` | (empty) | Comma-separated hostnames or CIDRs that a webhook `target_url` may use even though they resolve to non-public addresses. A hostname matches the URL host exactly (case-insensitive) and is admitted without resolving it; a CIDR (or a single address) admits any resolved address inside it. With it empty, every destination host must resolve to public addresses only, checked at registration (422 `target_url must resolve to a public address`) and again before each delivery (a `failed` ledger row with `destination not allowed`). A malformed CIDR refuses to start the service. `docker-compose.override.yml` sets `integration,reservations` for the live tests; `make prod` leaves it empty. |
 
 ## Build identifier (issue #846)
 
@@ -585,7 +588,7 @@ Knobs read by `tests/e2e/conftest.py` and `pytest tests/e2e/`, not by the runnin
 
 ## Database connection
 
-Every service connects with the `DATABASE_URL` in its own environment, and when its environment has none, with a URL derived from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` in `config.json`, against `postgres:5432`. Under compose the first always applies: `docker-compose.yml` sets `DATABASE_URL` for every database service from the three `POSTGRES_*` values in `.env`, the same values the postgres container is created with, so `.env` is the one place the database credentials are set. The config page neither shows nor saves them (issue #1755; before it, the page offered all three and a save stored them, with no effect on any connection under compose). A `config.json` saved before then may still hold them: a save keeps them unchanged, as it keeps every key outside the schema, and they matter only to a service started outside compose without `DATABASE_URL`. A `database_url` key in `config.json`, in any case, is refused: the services would read it in place of compose's `DATABASE_URL`, so while the file holds one the config page does not load and every save is refused until it is removed by hand ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-says-a-setting-is-also-in-configjson-under-another-name)). To point a service at another database, set its `DATABASE_URL` in the compose environment, for example `postgresql+asyncpg://user:pass@host:5432/db`. Changing the database password is a database change as well: a running postgres container keeps the password it was created with, so change it in the database (`ALTER ROLE`) and in `.env`, then recreate the services.
+Every service connects with the `DATABASE_URL` in its own environment, and when its environment has none, with a URL derived from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` in `config.json`, against `postgres:5432`. Under compose the first always applies: `docker-compose.yml` sets `DATABASE_URL` for every database service from the three `POSTGRES_*` values in `.env`, the same values the postgres container is created with, so `.env` is the one place the database credentials are set. The config page neither shows nor saves them (issue #1755; before it, the page offered all three and a save stored them, with no effect on any connection under compose). A `config.json` saved before then may still hold them: a save keeps them unchanged, as it keeps every key outside the schema that names no setting a service reads (OPS-CONFIG-38), and they matter only to a service started outside compose without `DATABASE_URL`. A `database_url` key in `config.json`, in any case, is refused: the services would read it in place of compose's `DATABASE_URL`, so while the file holds one the config page does not load and every save is refused until it is removed by hand ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-config-page-refuses-a-key-in-configjson)). To point a service at another database, set its `DATABASE_URL` in the compose environment, for example `postgresql+asyncpg://user:pass@host:5432/db`. Changing the database password is a database change as well: a running postgres container keeps the password it was created with, so change it in the database (`ALTER ROLE`) and in `.env`, then recreate the services.
 
 Every DB-backed service also reads `DB_SCHEMA`, the Postgres schema it owns, defaulting to its own name: `auth`, `inventory`, `reservations`, `cabling`, `acl`, `execution`, `ai_orchestrator`, `user_profile`, `notifications`, `integration`, `secrets`. `docker-compose.yml` pins each one explicitly. Changing a value means the matching `CREATE SCHEMA` in `infra/postgres/init.sql` has to change too, and that file runs only on a fresh Postgres volume, so this is not a knob to turn on a live stack. The `config` service has no database and no `DB_SCHEMA`.
 
@@ -593,7 +596,7 @@ Every DB-backed service also reads `DB_SCHEMA`, the Postgres schema it owns, def
 
 1. Add the field to the service's `app/config.py` Settings class (Pydantic).
 2. Add it to `config_schema.py` in the config service so it appears on the config page.
-3. Add it here with name, default, and purpose.
+3. Add it here with name, default, and purpose, in a table whose header cells are exactly `Variable` and `Default`, not indented. Write the default as a code span at the start of the `Default` cell (`` `30` ``, `` `true` ``); a list default as its items joined by commas with no spaces (`` `a,b,c` ``); an empty default as `(empty)`, not as `""`. A note may follow the span. `tests/unit/test_env_vars_default_column.py` compares the cell with the Settings default for every Settings field that has a default and is set through one variable (a required field and `DATABASE_URL` are not compared). Such a field's variable must have a row; a variable listed in the guard's `DEFAULT_CELL_EXEMPTIONS` with a reason is held to nothing more. Otherwise the guard fails when every row of the variable is in a table without a `Default` column (unless it is listed in `NO_DEFAULT_CELL` with a reason) and when a `Default` cell of it does not state the default.
 4. Add an example to `.env.example`.
 
 Secrets (API keys, passwords) should use Pydantic's `SecretStr` in `app/config.py` and be marked as password-type in `config_schema.py` so the config UI masks the input and redacts in GET responses.

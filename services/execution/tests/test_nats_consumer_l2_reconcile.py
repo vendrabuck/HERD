@@ -8,6 +8,7 @@ and result-gated ledger writes, all driven through handle_wiring_changed with an
 in-memory SQLite DB and a mocked sandbox, the pattern the L1 wiring_changed tests use.
 """
 
+import logging
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -31,10 +32,12 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    FirstAttemptFails,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
     assert_text_stored_nowhere,
+    failed_attempt_lines,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -293,6 +296,31 @@ async def test_reconcile_failed_add_lands_failed_not_active():
     assert active == {}, "a driver-reported failure never records an ACTIVE membership"
 
 
+async def test_each_failed_l2_attempt_line_names_the_switch_the_call_ran_on(caplog):
+    """WIRE-DRIVER-10 through the L2 path: a join on each of two switches, every driver
+    call failing once and succeeding on its retry. Each failed attempt, the VLAN
+    definition's login, create_vlan, and logout and the membership session's login,
+    add_to_vlan, and logout on each switch, logs one `wiring_driver_call_failed` line
+    whose device id is the id of the switch the call ran on, and both ports join."""
+    inner, _calls = _l2_recorder()
+    sandbox = FirstAttemptFails(inner)
+    wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1"), _wire(DUT2, "eth0", SW_L2_B, "0/0/1")]
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        await _reconcile(wires, execute_fn=sandbox, calls=[])
+
+    per_switch = ["login", "create_vlan", "logout", "login", "add_to_vlan", "logout"]
+    assert sorted(sandbox.failed) == sorted(
+        (action, switch) for switch in (SW_L2, SW_L2_B) for action in per_switch
+    )
+    assert failed_attempt_lines(caplog.records) == [
+        (action, switch, 1) for action, switch in sandbox.failed
+    ]
+    assert set(await _active_memberships()) == {(SW_L2, "0/0/1"), (SW_L2_B, "0/0/1")}
+
+
 async def test_reconcile_present_key_falsy_result_is_failure():
     """A driver returning success=False (transport ok) is a failure (issue #393)."""
 
@@ -395,7 +423,7 @@ async def test_allocation_fails_closed_when_fabric_lookup_fails():
     from contextlib import ExitStack
     from unittest.mock import MagicMock
 
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     class _Cabling503:
         async def __aenter__(self):

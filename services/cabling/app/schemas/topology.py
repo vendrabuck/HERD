@@ -24,6 +24,22 @@ class TopologyUpdate(BaseModel):
     name: ColumnText | None = Field(default=None, min_length=1, max_length=NAME_MAX_LENGTH)
     canvas_data: CanvasData | None = None
     description: ColumnText | None = Field(default=None, max_length=2000)
+    # Issue #1813 (TOPO-EDIT-7): the topology's `revision` as the caller read it. The
+    # update is written only while the stored row still holds this revision (409
+    # topology_changed otherwise). Without it, a canvas is accepted only onto a
+    # topology that has never stored one (428 revision_required otherwise).
+    expected_revision: int | None = Field(
+        default=None,
+        ge=0,
+        le=2_147_483_647,
+        description=(
+            "The topology's revision as the caller read it. The update is written only "
+            "while the stored topology still holds this revision; otherwise 409 "
+            "topology_changed with the current revision. Required to replace a stored "
+            "canvas: a canvas sent without it is accepted only when the topology has "
+            "never stored one (428 revision_required otherwise)."
+        ),
+    )
 
 
 class TopologyResponse(BaseModel):
@@ -34,6 +50,9 @@ class TopologyResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     modified_by: OptionalUUIDStr = None
+    # Issue #1813: the count of writes to the row; a canvas save names it as its
+    # precondition (`TopologyUpdate.expected_revision`).
+    revision: int
 
     model_config = {"from_attributes": True}
 

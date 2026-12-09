@@ -1,4 +1,4 @@
-"""HERD restarter: the one HERD process that holds the Docker socket (issue #1326, ADR 0017).
+"""HERD restarter: one of two HERD processes that hold the Docker socket (issue #1326, ADR 0017).
 
 The config service's Save and Restart asks this process, over the internal `herd-ctl`
 network, to restart the services that read `config.json`. Its whole API:

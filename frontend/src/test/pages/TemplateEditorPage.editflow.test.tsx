@@ -177,7 +177,10 @@ describe("TemplateEditorPage view mode (existing template, not editing)", () => 
     expect(screen.getByText("Template Details")).toBeInTheDocument();
     expect(screen.getByText("Edge Router")).toBeInTheDocument();
     expect(screen.getByText("existing description")).toBeInTheDocument();
-    expect(screen.getByText("Junos Driver (Management)")).toBeInTheDocument();
+    // The driver's name sits in its own <bdi> (issue #1854).
+    const driver = screen.getByText((_content, element) => element?.tagName === "P" && element.textContent === "Junos Driver (Management)");
+    expect(Array.from(driver.querySelectorAll("bdi"), (b) => b.textContent)).toEqual(["Junos Driver"]);
+    expect(driver.querySelector("bdi")).toHaveClass("[overflow-wrap:anywhere]");
     expect(screen.getByText("Cisco")).toBeInTheDocument();
     expect(screen.getByText("ISR4451")).toBeInTheDocument();
     expect(screen.getByText("ISR4451-X/K9")).toBeInTheDocument();
@@ -592,9 +595,32 @@ describe("TemplateEditorPage AI suggest-identity", () => {
     await waitFor(() => expect(screen.getByLabelText("Vendor *")).toHaveValue("Arista"));
     expect(screen.getByLabelText("Model *")).toHaveValue("7050X3");
     expect(screen.getByLabelText("Part Number")).toHaveValue("DCS-7050SX3-48YC8");
-    expect(mockToastSuccess).toHaveBeenCalledWith(
-      "Suggested: Arista, 7050X3 (confidence: high)",
-    );
+    // The vendor and model are isolated, and the toast breaks a long one (issue #1854).
+    expect(mockToastSuccess.mock.calls).toEqual([
+      ["Suggested: \u2068Arista\u2069, \u20687050X3\u2069 (confidence: high)", { className: "[overflow-wrap:anywhere]" }],
+    ]);
+  });
+
+  it("holds a suggested vendor and model with a stray U+2069, an open isolate, or a separator inside their isolates (issue #1854)", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockSuggestIdentity.mutateAsync.mockResolvedValue({
+      vendor: "Ari\u2069\u202Esta",
+      model: "70\u2029\u2067X",
+      part_number: null,
+      confidence: "high",
+    });
+    renderEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
+    await waitFor(() => expect(mockToastSuccess).toHaveBeenCalled());
+    expect(mockToastSuccess.mock.calls).toEqual([
+      [
+        "Suggested: \u2068Ari\u202Esta\u2069, \u206870 \u2067X\u2069\u2069 (confidence: high)",
+        { className: "[overflow-wrap:anywhere]" },
+      ],
+    ]);
+    // The form fields keep the raw text.
+    expect(screen.getByLabelText("Vendor *")).toHaveValue("Ari\u2069\u202Esta");
   });
 
   it("does not overwrite part number when the suggestion omits it", async () => {

@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
@@ -94,6 +94,9 @@ function renderWithProviders(
   );
 }
 
+// A row's purpose cell; each row's closed cancel confirm also holds the purpose, in a <bdi>.
+const ROW_PURPOSE = { selector: "td span" };
+
 const RESERVATION = {
   id: "11111111-2222-3333-4444-555555555555",
   user_id: "user-1",
@@ -178,7 +181,7 @@ describe("ReservationsPage", () => {
     await waitFor(() => expect(screen.getByText("alice")).toBeInTheDocument());
     expect(screen.getByText("ACTIVE")).toBeInTheDocument();
     expect(screen.getByText("2 devices")).toBeInTheDocument();
-    expect(screen.getByText("fw test")).toBeInTheDocument();
+    expect(screen.getByText("fw test", ROW_PURPOSE)).toBeInTheDocument();
   });
 
   it("clicking a row opens the detail modal", async () => {
@@ -199,6 +202,62 @@ describe("ReservationsPage", () => {
       RESERVATION.id,
     );
   });
+
+  // The facts the e2e locator for a row's purpose relies on
+  // (tests/e2e/test_device_config_apply_playwright.py): in the row, exactly one
+  // element carries the purpose as its title, the purpose cell's span, and a
+  // click on it opens the detail. An exact text match in the row is not
+  // unique: the row's closed cancel confirm holds the purpose, cut as in the
+  // row's control name, in a <bdi> (issue #1854), so a purpose short enough to
+  // be held whole there is exact text twice. Each matched element here holds
+  // the purpose as its only text, so its own text is its whole text.
+  it.each([
+    {
+      kind: "a purpose held whole in the confirm",
+      purpose: "e2e config apply 718e242a",
+      confirmText: "e2e config apply 718e242a",
+      exactTextTags: ["SPAN", "BDI"],
+    },
+    {
+      kind: "a purpose the confirm cuts",
+      purpose: `e2e config apply ${"a".repeat(50)}`,
+      confirmText: `e2e config apply ${"a".repeat(40)}...`,
+      exactTextTags: ["SPAN"],
+    },
+  ])(
+    "a row names its purpose once by title and the click on it opens the detail, $kind",
+    async ({ purpose, confirmText, exactTextTags }) => {
+      server.use(
+        http.get("/api/reservations/", () =>
+          HttpResponse.json({
+            items: [{ ...RESERVATION, purpose }],
+            total: 1,
+            skip: 0,
+            limit: 50,
+          }),
+        ),
+      );
+      renderWithProviders(<ReservationsPage />);
+      const row = (await screen.findByText("alice")).closest("tr") as HTMLElement;
+
+      const titled = within(row).getAllByTitle(purpose);
+      expect(titled).toHaveLength(1);
+      expect(titled[0].tagName).toBe("SPAN");
+      expect(titled[0]).toHaveTextContent(purpose);
+
+      const confirmBdi = row.querySelector("dialog p bdi") as HTMLElement | null;
+      expect(confirmBdi).not.toBeNull();
+      expect(confirmBdi?.textContent).toBe(confirmText);
+      expect(confirmBdi?.closest("dialog")?.open).toBe(false);
+      const exact = within(row).getAllByText(purpose);
+      expect(exact.map((element) => element.tagName)).toEqual(exactTextTags);
+
+      fireEvent.click(titled[0]);
+      expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(
+        RESERVATION.id,
+      );
+    },
+  );
 
   it("hides the all-reservations toggle from non-admins", async () => {
     server.use(
@@ -348,6 +407,31 @@ describe("ReservationsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel reservation 99999999" }));
     await waitFor(() =>
       expect(openDescription()).toBe("Cancel reservation 99999999? This releases its devices and cannot be undone."),
+    );
+  });
+
+  it("the cancel confirm holds a purpose with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({
+          items: [{ ...RESERVATION, purpose: "fw\u2069\u202E test\u2029\u2067x" }],
+          total: 1,
+          skip: 0,
+          limit: 50,
+        }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel reservation 11111111" }));
+    const text = await waitFor(() => document.querySelector("dialog[open] p") as HTMLElement);
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("fw\u202E test \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe(
+      'Cancel reservation 11111111 ("fw\u202E test \u2067x\u2069")? This releases its devices and cannot be undone.',
     );
   });
 
@@ -770,7 +854,7 @@ describe("ReservationsPage", () => {
       // total 100 with two rows: the page holds two, the list holds more.
       serveList([row(1, "ACTIVE"), row(2, "PENDING")], 100);
       renderWithProviders(<ReservationsPage />);
-      await screen.findByText("purpose 1");
+      await screen.findByText("purpose 1", ROW_PURPOSE);
 
       fireEvent.click(selectAllBox());
       expect(rowBox(1)).toBeChecked();
@@ -839,7 +923,7 @@ describe("ReservationsPage", () => {
         }),
       );
       renderWithProviders(<ReservationsPage />);
-      await screen.findByText("purpose 1");
+      await screen.findByText("purpose 1", ROW_PURPOSE);
       fireEvent.click(selectAllBox());
       fireEvent.click(screen.getByRole("button", { name: "Cancel selected" }));
 
@@ -864,7 +948,7 @@ describe("ReservationsPage", () => {
     it("disables an action with an explanation when no selected row is eligible", async () => {
       serveList([row(1, "PENDING"), row(2, "COMPLETED")]);
       renderWithProviders(<ReservationsPage />);
-      await screen.findByText("purpose 1");
+      await screen.findByText("purpose 1", ROW_PURPOSE);
       fireEvent.click(selectAllBox());
 
       const release = screen.getByRole("button", { name: "Release selected" });
@@ -915,7 +999,7 @@ describe("ReservationsPage", () => {
       });
       const invalidate = vi.spyOn(client, "invalidateQueries");
       renderWithProviders(<ReservationsPage />, client);
-      await screen.findByText("purpose 1");
+      await screen.findByText("purpose 1", ROW_PURPOSE);
       fireEvent.click(selectAllBox());
       fireEvent.click(screen.getByRole("button", { name: "Cancel selected" }));
       fireEvent.click(await screen.findByRole("button", { name: "Cancel 3 reservations" }));
@@ -943,7 +1027,7 @@ describe("ReservationsPage", () => {
         ),
       );
       renderWithProviders(<ReservationsPage />);
-      await screen.findByText("purpose 1");
+      await screen.findByText("purpose 1", ROW_PURPOSE);
       fireEvent.click(selectAllBox());
       fireEvent.click(screen.getByRole("button", { name: "Release selected" }));
       fireEvent.click(await screen.findByRole("button", { name: "Release 2 reservations" }));

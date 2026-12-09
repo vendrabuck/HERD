@@ -76,26 +76,32 @@ shows only schema keys), so this comes from a script or a hand-built request. Se
 outside the schema, such as `SECRETS_KEK` or a `*_SERVICE_URL`, belong in `.env` or the
 compose environment. See [ENV_VARS.md](ENV_VARS.md#config-service).
 
-### The config page says a setting is also in config.json under another name
+### The config page refuses a key in config.json
 
-The page shows `Could not load the saved configuration.` followed by `<SETTING> is also in
-config.json as <key>, a second spelling the config service refuses; remove <key> from
-/data/herd-config/config.json by hand`, and no form; a save refused for the same reason
-shows the same sentence above the Save buttons. It means `config.json` holds, beside a
-setting the page edits, a key placed there by hand that is a second spelling of it: the
-same name in another case (`auth_method` beside `AUTH_METHOD`), or, in any case, the name
-the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The services
-read a key into the setting of its lower-cased name and the last key of a name wins, so
-such a key can be what a service runs with in place of the value the page would show.
-The config service refuses a second spelling by name, whatever its value, including the
-few no service reads (a case variant of `AUTH_SECRET_KEY` and the other three renamed
-settings), so the file keeps one spelling of each setting (OPS-CONFIG-35 in
-[specs/operations-and-observability.md](specs/operations-and-observability.md)). A
-`database_url` key, in any case, is refused the same way, with `DATABASE_URL is in
-config.json as <key>, which the config service refuses: the database connection is set in
-.env only; remove <key> from /data/herd-config/config.json by hand`: the services would
-read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Remove
-it with the command below.
+The page shows `Could not load the saved configuration.` followed by one or more reasons,
+joined by `; `, and no form; a save refused for the same reason shows the same reasons
+above the Save buttons. Each reason names a key placed in `config.json` by hand that the
+config service refuses by name, whatever its value, and ends with `remove <key> from
+/data/herd-config/config.json by hand`. The services read each key of the file into the
+setting of its lower-cased name, so such a key can decide what they run with while the
+page neither shows nor checks it. Each reason is one of these, word for word apart from
+the key and the setting:
+
+- `<SETTING> is also in config.json as <key>, a second spelling the config service refuses; remove <key> from /data/herd-config/config.json by hand`: a second spelling of a setting the page edits, the same name in another case (`auth_method` beside `AUTH_METHOD`) or, in any case, the name the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The last key of a name wins, so it can be what a service runs with in place of the value the page would show. The few second spellings no service reads (a case variant of `AUTH_SECRET_KEY` and of the other three renamed settings) are refused too, so the file keeps one spelling of each setting (OPS-CONFIG-35 in [specs/operations-and-observability.md](specs/operations-and-observability.md)).
+- `DATABASE_URL is in config.json as <key>, which the config service refuses: the database connection is set in .env only; remove <key> from /data/herd-config/config.json by hand`: a `database_url` key in any case. The services would read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37).
+- `<key> is in config.json, which the config service refuses: the services read it as their <setting> setting, which the config page does not offer; remove <key> from /data/herd-config/config.json by hand`: any other key whose lower-cased name is a setting a service reads, such as `DB_POOL_SIZE`, `SECRETS_KEK`, or `SECRETS_SERVICE_URL` (OPS-CONFIG-38). A key that names no setting, such as `POSTGRES_USER`, is not refused.
+
+Before you remove a key that names a setting, decide where that setting's value comes
+from next. The services may be running with the file's value; once the key is gone and
+they restart, they run with their environment's value, or the setting's default where the
+environment has none. If you rely on the file's value (for example `SECRETS_KEK`, or a
+tuned `DB_POOL_SIZE`), put it in the environment first. `.env` reaches a service only
+where `docker-compose.yml` passes the variable to it through a `${NAME}` line
+([ENV_VARS.md](ENV_VARS.md) lists each setting). `DB_SCHEMA` and every `*_SERVICE_URL`
+have no such line: `docker-compose.yml` sets some of them as fixed text and leaves the
+rest at their defaults, so `.env` cannot change them, and removing such a key hands the
+setting back to compose's value or the default. Then remove the key with the command
+below.
 
 The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
 container, the path the message names, and read-only at `/etc/herd/config.json` in the
@@ -111,14 +117,18 @@ Put the key the message names in place of `auth_method`, exactly as written: cas
 matters. The command prints `removed <key>`, or `not present: <key>` when the file has
 no such key, in which case the keys stay as they were. Then click **Retry** on the page:
 the config service reads `config.json` on every request, so the page loads without a
-restart once no second spelling is left. The page shows at most the first 1000
-characters of the reason, so when the file holds many second spellings it names only
-the first several: remove those, click **Retry**, and repeat until the form loads.
+restart once no refused key is left. The page shows at most the first 1000 characters
+of the reasons, so when the file holds many refused keys it names only the first
+several. This lists every one, a line each, or prints `none`:
+
+```bash
+docker compose exec config python -c 'from app.config_store import load_config, refused_file_keys; print("\n".join(refused_file_keys(load_config())) or "none")'
+```
 
 The other services read `config.json` only when they start. If they started while the
-file held the other key, they still run with what they read then: **Save and Restart**
-on the page, or `docker compose restart` of those services, has them read the file as
-it is now.
+file held the key, they still run with what they read then: **Save and Restart** on the
+page, or `docker compose restart` of those services, has them read the file as it is
+now.
 
 ### Services crash-loop on startup
 
@@ -193,6 +203,15 @@ Remedy: use the gate stack as it is, or run `make gate-down` and then `make up`.
 
 Before this guard, starting anyway produced two failures. The dev Traefik could not bind the ports and stayed `Created`, and the dev `postgres` and `nats` could come up with no network attached, so every service died with `socket.gaierror: Temporary failure in name resolution` (`dependency ... is unhealthy` from compose). Worse, the gate stack's own Traefik read the dev stack's containers over the shared Docker socket, because both stacks carry the same `traefik.*` labels, and load-balanced each route across both stacks' containers; the dev ones sit on a network the gate Traefik cannot reach, so about half of the requests to `/` and `/api/config/status` hung and the page never finished loading. Each stack's Traefik now admits only containers of its own compose project (a `--providers.docker.constraints` rule on the `com.docker.compose.project` label in `docker-compose.yml`), so a second project on the host can no longer change what a running stack serves. If you still see a route with servers from two stacks (`curl -s http://127.0.0.1:8080/api/http/services` lists more than one server for `config@docker`), that Traefik predates the fix: recreate it with `docker compose -p <project> up -d --no-deps --force-recreate traefik`. Recreate, never restart, a Traefik from before the fix: restarting it fails with a `not a directory` mount error and leaves a root-owned `infra/traefik/traefik.yml` directory behind (see the upgrade note in `docs/OPERATIONS.md`; remove it with `sudo rmdir infra/traefik/traefik.yml`).
 
+### Every path answers Traefik's `404 page not found`, or the stack waits on `socket-proxy`
+
+Traefik builds its routes from container labels, which it reads through the `socket-proxy` container (issue #1424), and it starts only once that proxy's health check passes. So:
+
+- Traefik, which waits for the proxy's health check, does not start, and nothing answers on 443: the proxy cannot reach the Docker socket. The proxy tries the socket once at start and, when it cannot connect, logs `socket not available` and exits with code 2; its restart policy starts it again, so `docker compose ps -a socket-proxy` shows it exited or restarting with code 2, not merely unhealthy. It mounts the host's `/var/run/docker.sock` and opens it as uid 0 with no capabilities. Rootless Docker is not supported: its daemon's socket is not at `/var/run/docker.sock` (it is under `/run/user/<uid>/`), so the mount does not reach that daemon. A daemon with user namespace remapping is not supported either: uid 0 in the container is then an unprivileged uid on the host, which cannot open the root-owned socket. `docker compose logs socket-proxy` names the socket error.
+- Every path, the page included, answers `404 page not found` in plain text: Traefik is up but has no routes from Docker. `docker compose logs traefik` shows `providerName=docker` errors, and `docker compose logs socket-proxy` shows each refused request as a `blocked request` warning with its method, path, and reason (`forbidden IP`, `method not allowed`, or `path not allowed`). One `HEAD /_ping` refusal per Traefik connect is normal (its Docker client retries the ping as a GET). A `path not allowed` for another path means the running Traefik asks for a request discovery did not need before, for example after a Traefik upgrade; the proxy's allowlist is the `-allowGET` flag in `docker-compose.yml`, pinned by `tests/unit/test_socket_proxy_guard.py` (OPS-GUARD-14), and widening it is a design change (ADR 0017, addendum). A `forbidden IP` means the request did not come from the address `traefik` resolves to on `herd-sock`.
+
+Recreate, not restart, after fixing the cause: `docker compose up -d` (add `-f docker-compose.yml` under `make prod`, `-p <dir>-gate` for a gate stack).
+
 ### The browser warns about the certificate at the `HERD_GATEWAY_BIND` address, or `https://localhost` is refused
 
 With `HERD_GATEWAY_BIND` set in `.env` (issue #1256), Traefik publishes ports 80 and 443 on that one address, so `https://localhost` and every other interface answer `connection refused`, by design; browse to `https://<that address>` (`make gateway-url` prints it). A browser there warns about the certificate until you trust it by hand (FRESH_SETUP.md step 3): `make certs` generates a self-signed certificate that names the address, but only when the checkout has no key yet, so after setting or changing `HERD_GATEWAY_BIND` on a checkout that already has one run `make certs CERT_FORCE=1` and recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`). The host-side harnesses (seed, integration, contract, e2e, load) skip certificate verification, so they are unaffected. To serve on every interface again, remove the line (or set `0.0.0.0`) and run `make up`, which recreates Traefik with the new ports.
@@ -202,6 +221,12 @@ With `HERD_GATEWAY_BIND` set in `.env` (issue #1256), Traefik publishes ports 80
 The gateway answers no TLS handshake at all: the browser reports the connection was closed or reset, `curl -k` fails with `SSL_ERROR_SYSCALL` or `unexpected eof`, `openssl s_client -connect <address>:443` prints `no peer certificate available`, and `make _master-wait-healthy` times out although every container is healthy. Traefik's log has `Unable to parse certificate /etc/traefik/certs/server-chain.crt` followed by `Error while creating certificate store ... tlsStoreName=default`. Traefik could not load the pair `infra/traefik/dynamic.yml` names (`server-chain.crt` and `server.key` under `infra/traefik/certs/`: missing, empty, or not matching), and because that pair is also the default store's certificate (issue #1239), it has no certificate to offer any client; it does NOT fall back to its built-in `TRAEFIK DEFAULT CERT`. The usual cause is a stack started with a bare `docker compose up` on a checkout where `make certs` never ran: only `make up`, `make dev`, `make prod`, and the gates run it, and the CI and nightly workflows run it as a step of their own before their `docker compose up`.
 
 Remedy: run `make certs`, then recreate Traefik so it loads the files: `docker compose up -d --no-deps --force-recreate traefik`. If the key exists but does not match the certificate (Traefik logs `private key does not match public key`), run `make certs CERT_FORCE=1` instead, then recreate Traefik and trust the new certificate on your clients (FRESH_SETUP.md step 3). If `make certs` fails with `Permission denied`, Docker created `infra/traefik/certs` as root before the checkout had it: `sudo chown -R "$(id -u):$(id -g)" infra/traefik/certs` and run it again. A page that shows `TRAEFIK DEFAULT CERT` instead means a Traefik still running the `dynamic.yml` from before #1239; recreate it the same way.
+
+### Every path answers 404 after an edit to `infra/traefik/dynamic.yml`
+
+The Traefik command attaches the `security-headers@file` middleware to the HTTPS entry point (issue #1332, OPS-GUARD-15), and that middleware is defined in `infra/traefik/dynamic.yml`. When Traefik starts (or is recreated) with a `dynamic.yml` it cannot load (a YAML error, say), nothing from the file is loaded, `security-headers@file` included, so every router on the entry point names a middleware that does not exist and is left in error: no router serves, and Traefik answers every path, `/` included, with its own 404. The file also holds the certificate settings, so the gateway falls back to its default certificate too.
+
+Remedy: fix the file, check it with `uv run --frozen pytest tests/unit/test_gateway_security_headers.py`, which reads it as YAML and pins every value in it, then recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`): the file is a single-file bind mount, so a fix that replaces it (a git checkout, or an editor that saves by renaming) does not reach the running container. `curl -s http://127.0.0.1:8080/api/http/routers` (the loopback-only dashboard port) lists each router with its status.
 
 ### Login succeeds but every API call returns 401
 
@@ -670,9 +695,28 @@ in `output`. For the VLAN number in the line:
   be HERD's;
 - the first `create_vlan` run for that number on the switch answering `"created": false`,
   with none of the above: the VLAN was most likely the site's own, and nothing needs
-  doing. An in-line retry looks the same, since the run records only the last attempt:
-  a `wiring_driver_call_raised` line with `driver_action` `create_vlan` just before that
-  run is its only trace, and only when the failed attempt raised;
+  doing. An in-line retry looks the same in the runs, since a run records only its last
+  attempt; its trace is in the execution log, as a WARNING with `driver_action`
+  `create_vlan` and `device_id` the switch's id, written inside that run's window. When
+  the failed attempt returned failure, a timeout included, the line's action is
+  `wiring_driver_call_failed` and its message is `Wiring driver call create_vlan on
+  device <switch id> returned failure on attempt <n> of 3`; when it raised, the action
+  is `wiring_driver_call_raised` and its message is `Wiring driver call create_vlan
+  raised <ClassName> on attempt <n> of 3: <error text>`. Either line means an earlier
+  attempt may have created the VLAN, so it may be HERD's. To place a line in the
+  window: the log's `timestamp` is `YYYY-MM-DD HH:MM:SS`, whole seconds with the
+  fraction dropped (not rounded) and no zone, in the container's local time, which is
+  UTC: the execution image keeps its Debian base's UTC default and the compose files
+  set no zone (a deployment that sets `TZ` or mounts `/etc/localtime` shifts it); the
+  run's `started_at` and `completed_at` are UTC to the microsecond. Round both down to
+  the second and compare to the second: the line is in the window when its `timestamp`
+  is at or after the rounded `started_at` and at or before the rounded `completed_at`,
+  so a line written in the same second as `started_at` counts even though it reads as
+  earlier. Neither line carries the VLAN number, so when two runs for different VLANs
+  overlap on the same switch, device and time cannot tell their lines apart, and a
+  line inside both windows may belong to either run. With more than one execution
+  replica, "the execution log" means the logs of every replica: the line is in the log
+  of the replica that ran the call;
 - no `created` key in any `create_vlan` run's `output`: the driver does not report it,
   and HERD cannot tell; check the switch's own history.
 
@@ -1357,6 +1401,24 @@ attached to the node's own staticd. The checked-in compose file runs the node un
 `staticd (enforce)` means the node predates the option or was started from an edited
 compose file; `make nos-reset` recreates it. `docs/NOS_LAB.md` ("The two nodes") has the
 mechanism.
+
+### NOS lab: every FRR test fails at setup with `lab zebra is down`
+
+The FRR node answers SSH but its zebra daemon does not: `docker exec nos-test-frr vtysh -c
+'show ip route summary'` printed `zebra is not running`. staticd may still accept routes,
+but nothing installs them, so the suites stop before any route assertion. zebra's own log
+is `/var/log/frr/zebra.log` in the node (`docker exec nos-test-frr cat
+/var/log/frr/zebra.log`, or `make _collect-nos-lab-diagnostics`, which also copies
+staticd's log, the node's process list, and the host's kernel log); the container log
+(`make nos-logs`) holds watchfrr's `zebra state -> down` line. watchfrr restarts a dead
+zebra about 60 s after it exits. The node's health does not always show it: Docker turns
+a healthy node unhealthy only after `retries: 30` consecutive failed probes `interval: 3s`
+apart (infra/nos-test/docker-compose.yml), about 90 s, so a zebra that dies after the node
+was healthy and comes back within the minute never shows as unhealthy, and a zebra lost at
+boot leaves the node `starting` until the restart. `make nos-reset` reboots the lab.
+`could not ask the lab's zebra whether it is up` means the probe itself failed (no
+`docker`, no such container, a timeout), not that zebra is down. `docs/NOS_LAB.md`
+("The FRR node's health and daemon logs") has the detail.
 
 ## Logs and where to look
 

@@ -1,4 +1,4 @@
-"""Every third-party package `herd_common` imports is declared by herd-common (issue #1415).
+"""Every third-party package `herd_common` or a service imports is declared (#1415, #1806).
 
 `herd_common` is one package shared by eleven services. Each service image installs
 only what its own `uv export --frozen --package herd-<svc>` names, and the uv
@@ -6,9 +6,11 @@ workspace shares one environment in tests, so a package that a `herd_common` mod
 imports but `services/common/pyproject.toml` does not declare is supplied by luck:
 every service that happens to declare it. A service that then starts using that
 module without the package passes every test and fails with `ModuleNotFoundError`
-in its own image, and herd-common cannot be built or tested alone.
+in its own image, and herd-common cannot be built or tested alone. The same holds
+for a service's own code: a package its tree imports that arrives only because a
+declared dependency depends on it (`starlette` through FastAPI) is supplied by luck.
 
-The invariant, in two halves:
+The invariant, in three parts:
 
 1. Every distribution that any module under `services/common/herd_common/` imports
    is in herd-common's `dependencies` or in a RUNTIME extra (any extra but `dev`:
@@ -22,6 +24,23 @@ The invariant, in two halves:
    in extras, directly or through another `herd_common` module it imports. When one
    distribution sits in several extras, naming any one of them satisfies the need
    (the failure message names all of them).
+3. Every distribution that any module in a service's `app/` or `migrations/` tree
+   imports is declared for that service (issue #1806). `undeclared_service_imports`
+   is the scan; the file, the line, and the missing distribution are named in each
+   failure. Declared for a service, by choice, means what its image installs by
+   declaration (`service_declarations`): a name in the service's own `dependencies`;
+   and, only when those name `herd-common`, a name in herd-common's `dependencies`
+   or in a herd-common runtime extra the service names (`herd-common[nats]` brings
+   `nats-py`). So a distribution supplied only through herd-common counts for a
+   service that depends on herd-common, and never for one that does not (`config`).
+   None of the service's own extras count, `dev` or any other (the image's export
+   names no extra), and nothing a declared distribution brings by depending on it
+   counts. Ignored, as the service's own code: the top-level names `FIRST_PARTY`
+   (`app` and `migrations`, the two trees the image holds), relative imports, the
+   standard library, `herd_common` (parts 1 and 2 judge it), and, in a file
+   `SCRIPT_SIBLING_IMPORTS` lists, the names it lists (execution's sandbox runner
+   puts its own directory on `sys.path` and imports `_rlimits` from beside it; a
+   test checks each entry's file still imports a module that sits beside it).
 
 What is read: the Python files and pyproject files as text, with `ast` and `tomllib`.
 No stack, no network, nothing is imported. Extra names are compared after PEP 503
@@ -42,11 +61,15 @@ What is seen. Imports at module level AND inside functions and classes
 (`import x.y`, `from x import y`, `import x as z`), including one inside
 `try: ... except ImportError:` (an optional import must still be declared), and one
 under `if TYPE_CHECKING:`, which counts like any other (a type checker, or a
-hermetic build, needs the package even though the interpreter does not). A call
-`importlib.import_module("x")`, `import_module("x")`, or `__import__("x")` whose
-first argument is a string literal counts as an import of `x`.
+hermetic build, needs the package even though the interpreter does not). Any call
+whose function is named `import_module` or `__import__`, bare (`import_module("x")`)
+or as an attribute of anything (`importlib.import_module("x")`), whose first
+positional argument is a non-empty string literal that does not start with a dot,
+counts as an import of `x`. The match is on the name alone, so an unrelated method
+of that name counts too (`loader.import_module("x")` is read as an import of `x`, an
+over-read).
 
-How the service half follows a `herd_common` import. `import herd_common`,
+How part 2 follows a `herd_common` import. `import herd_common`,
 `import herd_common.<mod>`, `from herd_common import <mod>`,
 `from herd_common.<pkg> import <mod>`, and `from herd_common.<mod> import <name>` each
 charge the modules they name, and every ancestor package's `__init__.py` (a package
@@ -58,9 +81,10 @@ over-approximation, by design).
 What is NOT seen, so it must be reviewed by hand:
 
 - an import whose name is computed (`importlib.import_module(name)`, an f-string, a
-  variable), one passed by keyword (`import_module(name="x")`), one reached through
-  `getattr(importlib, "import_module")("x")`, `pkgutil.resolve_name("x.y")`, `exec`,
-  a plugin entry point, or a lazy-loading hook;
+  variable), one passed by keyword (`import_module(name="x")`), one made through an
+  alias (`from importlib import import_module as im` then `im("x")`), one reached
+  through `getattr(importlib, "import_module")("x")`, `pkgutil.resolve_name("x.y")`,
+  `exec`, a plugin entry point, or a lazy-loading hook;
 - a package imported only by a non-Python file, or only by a `.pyi` stub (only
   `*.py` is read);
 - a package a module needs at RUN time without importing it, or only through a
@@ -71,30 +95,37 @@ What is NOT seen, so it must be reviewed by hand:
   `sqlalchemy[asyncio]` (`test_sqlalchemy_keeps_its_asyncio_extra`);
 - `NON_RUNTIME_EXTRAS` is a fixed list holding `dev`: renaming the test-tools extra
   would make its tools count as declarations until the list is edited;
-- relative imports (`from . import x`) are ignored for the third-party half, and
-  are not followed when working out which extras a module needs (`herd_common`
-  imports its own modules by absolute name, and this scan follows those only);
-- in the service half, only a service's `app/` and `migrations/` trees are read
-  (what its image copies), not its tests or scripts, and a symbol-level extra
+- relative imports (`from . import x`) are ignored for parts 1 and 3, and are not
+  followed when working out which extras a module needs (`herd_common` imports its
+  own modules by absolute name, and this scan follows those only);
+- in parts 2 and 3, only a service's `app/` and `migrations/` trees are read (what
+  its image copies), not its tests or scripts; in part 2 a symbol-level extra
   (`EXTRA_BY_SYMBOL`) is seen only through `from herd_common.<mod> import <symbol>`,
   not through `<mod>.<symbol>(...)` after `from herd_common import <mod>`;
+- in part 3, a third-party distribution whose top-level import name is `app` or
+  `migrations` would be taken for the service's own code;
 - the version floors: only the NAME of each distribution is compared, never its
   specifier.
 
 The `config` service's `app/` imports nothing from `herd_common` (its pyproject
-names no `herd-common`), so the service half has nothing to say about it; its tests
-do import `herd_common` (for example `services/config/tests/test_auth_rules.py`),
-which this guard does not read.
+names no `herd-common`), so part 2 has nothing to say about it and part 3 counts
+only its own `dependencies`; its tests do import `herd_common` (for example
+`services/config/tests/test_auth_rules.py`), which this guard does not read.
 
-The tests below the real-tree ones feed both scans a synthetic tree in `tmp_path`:
+The tests below the real-tree ones feed the scans a synthetic tree in `tmp_path`:
 an undeclared import fails, a declared one passes, an import satisfied only by an
 extra passes, a function-level import is seen, a name that differs from its
 distribution resolves, and the standard library, relative imports, and
-`herd_common` itself are ignored; the service half has its own pass and fail cases
-for each way a service can reach a module behind an extra. One last test pins the
-blind spots a tree can show (a keyword or `getattr` dynamic import,
-`pkgutil.resolve_name`, a `.pyi` stub, a renamed `dev` extra, a namespace package, a
-requirement's own extras), so the docstring cannot drift from the code on those.
+`herd_common` itself are ignored; part 2 has its own pass and fail cases for each
+way a service can reach a module behind an extra, and part 3 for each source a
+declaration can come from (the service, herd-common, a herd-common extra the
+service names) and each it cannot (an unnamed or `dev` extra of herd-common, the
+service's own extras, a dependency's dependency), the trees it reads and skips, and
+the script-sibling excuse. One test pins the blind spots a tree can show (a keyword,
+aliased, or `getattr` dynamic import, `pkgutil.resolve_name`, a `.pyi` stub, a
+renamed `dev` extra, a namespace package, a requirement's own extras), so the
+docstring cannot drift from the code on those; another pins the name-only over-read
+of `loader.import_module("x")`.
 """
 
 from __future__ import annotations
@@ -105,6 +136,7 @@ import tomllib
 from pathlib import Path
 from typing import NamedTuple
 
+import pytest
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
@@ -147,6 +179,21 @@ DISTRIBUTION_OF = {
 # and needs no extra.
 EXTRA_BY_SYMBOL = {
     ("herd_common.jwt_codec", "decode_id_token"): "crypto",
+}
+
+# Top-level names a service's image holds itself (`/app/app` and `/app/migrations`):
+# an import of one of these is the service's own code, never a distribution. Derived
+# from the trees the scan reads, so it cannot excuse a name the image does not hold.
+FIRST_PARTY = frozenset(SERVICE_TREES)
+
+# Files that run as a script with their own directory on `sys.path`, so they import a
+# module beside them by its bare name. The path, relative to the repo root, to the
+# names it imports that way. `test_each_script_sibling_import_is_a_module_beside_it`
+# fails on an entry whose file or sibling module is gone.
+SCRIPT_SIBLING_IMPORTS = {
+    # The driver sandbox child: `driver_sandbox` runs it as `python -I -B <path>`, and
+    # it inserts its own directory at the front of `sys.path` before `import _rlimits`.
+    "services/execution/app/services/_runner.py": frozenset({"_rlimits"}),
 }
 
 
@@ -387,6 +434,53 @@ def missing_service_extras(services_dir: Path, package_dir: Path, pyproject: Pat
     return problems
 
 
+def service_declarations(service_pyproject: Path, common_pyproject: Path) -> set[str]:
+    """The distributions, normalised, a service's image installs by declaration: its
+    own `dependencies` (none of its extras: the image's `uv export` names no extra),
+    and, when those name `herd-common`, herd-common's `dependencies` and every
+    distribution of a herd-common runtime extra the service names."""
+    project = tomllib.loads(service_pyproject.read_text())["project"]
+    own = {canonicalize_name(Requirement(text).name) for text in project.get("dependencies", [])}
+    if COMMON_DISTRIBUTION not in own:
+        return own
+    named = _service_extras_named(service_pyproject)
+    common = runtime_declarations(common_pyproject.read_text())
+    return own | {name for name, place in common.items() if place.base or place.extras & named}
+
+
+def undeclared_service_imports(services_dir: Path, common_pyproject: Path) -> list[str]:
+    """One message per third-party import, in a service's `app/` or `migrations/`,
+    whose distribution `service_declarations` does not hold."""
+    problems = []
+    for service_pyproject in sorted(services_dir.glob("*/pyproject.toml")):
+        service_dir = service_pyproject.parent
+        if service_dir == common_pyproject.parent:
+            continue
+        declared = service_declarations(service_pyproject, common_pyproject)
+        service_shown = service_pyproject.relative_to(services_dir.parent)
+        if COMMON_DISTRIBUTION in declared:
+            where = f"{service_shown} or herd-common (its dependencies, or an extra it names)"
+        else:
+            where = f"{service_shown}, which does not depend on herd-common"
+        for tree in SERVICE_TREES:
+            for path in sorted((service_dir / tree).rglob("*.py")):
+                shown = path.relative_to(services_dir.parent)
+                siblings = SCRIPT_SIBLING_IMPORTS.get(shown.as_posix(), frozenset())
+                for item in third_party(imports_in(path.read_text())):
+                    top = item.module.split(".")[0]
+                    if top in FIRST_PARTY or top in siblings:
+                        continue
+                    distribution = distribution_of(item.module)
+                    if distribution not in declared:
+                        problems.append(
+                            f"{shown}:{item.line}: imports {item.module!r}, but the "
+                            f"distribution {distribution!r} is not declared by {where} "
+                            f"(add it to the service's `dependencies`; if it installs under "
+                            f"another name, add the import name to DISTRIBUTION_OF)"
+                        )
+    return problems
+
+
 # Real-tree tests.
 
 
@@ -489,6 +583,115 @@ def test_the_dev_extra_is_not_a_runtime_declaration():
     declared = runtime_declarations(COMMON_PYPROJECT.read_text())
     assert "pytest" not in declared
     assert "pytest-asyncio" not in declared
+
+
+def test_every_service_import_is_declared():
+    problems = undeclared_service_imports(SERVICES_DIR, COMMON_PYPROJECT)
+    assert not problems, "\n".join(problems)
+
+
+def test_the_real_service_import_scan_reaches_every_service(monkeypatch):
+    """The service import half is not vacuous: with nothing declared anywhere, every
+    service's tree is flagged, including each import issue #1806 named, and no
+    first-party or script-sibling name is."""
+    monkeypatch.setattr(sys.modules[__name__], "service_declarations", lambda *paths: set())
+    problems = undeclared_service_imports(SERVICES_DIR, COMMON_PYPROJECT)
+    services = {
+        pyproject.parent.name
+        for pyproject in SERVICES_DIR.glob("*/pyproject.toml")
+        if pyproject.parent != COMMON_DIR
+    }
+    assert len(services) == 12
+    assert {problem.split("/")[1] for problem in problems} == services
+    seen = {(p.split("/")[1], p.split("distribution ")[1].split(" is")[0]) for p in problems}
+    for expected in [
+        ("config", "'pydantic'"),
+        ("config", "'starlette'"),
+        ("config", "'anyio'"),
+        ("inventory", "'certifi'"),
+        ("inventory", "'urllib3'"),
+    ]:
+        assert expected in seen
+    assert not {name for _, name in seen} & {"'app'", "'migrations'", "'-rlimits'"}
+    assert any("/migrations/" in problem for problem in problems)
+
+
+ISSUE_1806_DECLARATIONS = [
+    ("config", "pydantic", "services/config/app/main.py:"),
+    ("config", "starlette", "services/config/app/validation_errors.py:"),
+    ("config", "anyio", "services/config/app/validation_errors.py:"),
+    ("inventory", "certifi", "services/inventory/app/storage.py:"),
+    ("inventory", "urllib3", "services/inventory/app/storage.py:"),
+]
+
+
+@pytest.mark.parametrize(("service", "distribution", "where"), ISSUE_1806_DECLARATIONS)
+def test_dropping_a_declaration_issue_1806_added_fails(monkeypatch, service, distribution, where):
+    """Each declaration #1806 added is load-bearing: without it the scan names the
+    service's file and line and the distribution."""
+    real = service_declarations
+
+    def without(service_pyproject: Path, common_pyproject: Path) -> set[str]:
+        declared = real(service_pyproject, common_pyproject)
+        if service_pyproject.parent.name == service:
+            assert distribution in declared
+            declared = declared - {distribution}
+        return declared
+
+    monkeypatch.setattr(sys.modules[__name__], "service_declarations", without)
+    problems = undeclared_service_imports(SERVICES_DIR, COMMON_PYPROJECT)
+    assert problems
+    assert all(f"distribution {distribution!r} is not declared" in p for p in problems)
+    assert any(p.startswith(where) for p in problems)
+    assert all(p.startswith(f"services/{service}/app/") for p in problems)
+
+
+def stale_script_sibling_entries(table: dict[str, frozenset[str]], root: Path) -> list[str]:
+    """One message per entry of a `SCRIPT_SIBLING_IMPORTS`-shaped table, read against
+    `root`, whose file is gone, whose file no longer imports a listed name, or whose
+    listed name has no `<name>.py` beside the file."""
+    problems = []
+    for relative, names in sorted(table.items()):
+        path = root / relative
+        if not path.is_file():
+            problems.append(f"{relative} is not a file")
+            continue
+        imported = {item.module.split(".")[0] for item in imports_in(path.read_text())}
+        for name in sorted(names):
+            if name not in imported:
+                problems.append(f"{relative} no longer imports {name}")
+            if not (path.parent / f"{name}.py").is_file():
+                problems.append(f"{name}.py is not beside {relative}")
+    return problems
+
+
+def test_each_script_sibling_import_is_a_module_beside_it():
+    """An entry of `SCRIPT_SIBLING_IMPORTS` names a file that exists and imports each
+    listed name, and each name is a module beside that file, so a stale entry cannot
+    excuse a third-party import."""
+    assert SCRIPT_SIBLING_IMPORTS
+    assert stale_script_sibling_entries(SCRIPT_SIBLING_IMPORTS, REPO_ROOT) == []
+
+
+def test_a_stale_script_sibling_entry_is_named(tmp_path):
+    """Each way an entry goes stale is reported, and a current entry is not."""
+    run = tmp_path / "svc" / "app"
+    run.mkdir(parents=True)
+    (run / "current.py").write_text("import _helper\n")
+    (run / "_helper.py").write_text("")
+    (run / "no_sibling.py").write_text("import _gone\n")
+    (run / "no_import.py").write_text("import os\n")
+    table = {
+        "svc/app/current.py": frozenset({"_helper"}),
+        "svc/app/no_sibling.py": frozenset({"_gone"}),
+        "svc/app/no_import.py": frozenset({"_helper"}),
+        "svc/app/missing.py": frozenset({"_helper"}),
+    }
+    assert stale_script_sibling_entries(table, tmp_path) == [
+        "svc/app/missing.py is not a file",
+        "svc/app/no_import.py no longer imports _helper",
+        "_gone.py is not beside svc/app/no_sibling.py",
+    ]
 
 
 # Synthetic-tree tests: each is the proof, in one direction, that the scan above fails
@@ -639,13 +842,18 @@ def test_a_string_literal_dynamic_import_counts_and_a_computed_one_is_not_seen(t
         "importlib.import_module('.sibling', 'herd_common')\n"
         "__import__('asyncpg.pool')\n"
         "importlib.import_module(f'x{name}')\n"
+        # A stated over-read: the match is on the called name alone, so any object's
+        # method named `import_module` counts.
+        "loader.import_module('yaml')\n"
     )
     package, pyproject = _tree(tmp_path, {"a.py": source}, _pyproject("fastapi"))
     problems = undeclared_imports(package, pyproject)
     assert [p.split(" imports ")[0] for p in problems] == [
         "herd_common/a.py:2:",
         "herd_common/a.py:5:",
+        "herd_common/a.py:7:",
     ]
+    assert problems[2].startswith("herd_common/a.py:7: imports 'yaml'")
 
 
 def test_a_module_in_a_subpackage_is_scanned(tmp_path):
@@ -661,6 +869,7 @@ def test_the_blind_spots_the_docstring_lists_are_real(tmp_path):
     blind = {
         "keyword.py": "import importlib\nimportlib.import_module(name='httpx')\n",
         "getattr.py": "import importlib\ngetattr(importlib, 'import_module')('httpx')\n",
+        "alias.py": "from importlib import import_module as im\nim('httpx')\n",
         "resolve.py": "import pkgutil\npkgutil.resolve_name('httpx.Client')\n",
         "stub.pyi": "import httpx\n",
     }
@@ -692,8 +901,10 @@ def _service(
     *dependencies: str,
     app: dict[str, str] | None = None,
     files: dict[str, str] | None = None,
+    extras: dict[str, list[str]] | None = None,
 ) -> None:
-    """A service dir: `app` is the content of app/, `files` any other relative paths."""
+    """A service dir: `app` is the content of app/, `files` any other relative paths,
+    `extras` the service's own optional dependencies."""
     root = tmp_path / "services" / name
     root.mkdir(parents=True, exist_ok=True)
     everything = {f"app/{file}": source for file, source in (app or {}).items()}
@@ -701,7 +912,7 @@ def _service(
     for relative, source in everything.items():
         (root / relative).parent.mkdir(parents=True, exist_ok=True)
         (root / relative).write_text(source)
-    (root / "pyproject.toml").write_text(_pyproject(*dependencies))
+    (root / "pyproject.toml").write_text(_pyproject(*dependencies, extras=extras))
 
 
 def _extras_tree(tmp_path: Path):
@@ -943,3 +1154,182 @@ def test_a_name_taken_from_a_package_is_charged_when_it_is_a_module(tmp_path):
     problems = _problems(tmp_path, package, pyproject)
     assert len(problems) == 1
     assert problems[0].startswith("services/mod/app/m.py:1: imports herd_common.sub.js")
+
+
+# The service import half (issue #1806), on synthetic trees.
+
+
+def _common(tmp_path: Path) -> Path:
+    """A herd-common with `pydantic` in `dependencies`, `nats-py` behind the `nats`
+    extra, and `pytest` in the `dev` extra; returns its pyproject."""
+    _, pyproject = _tree(
+        tmp_path,
+        {},
+        _pyproject("pydantic>=2", extras={"nats": ["nats-py"], "dev": ["pytest"]}),
+    )
+    return pyproject
+
+
+def _service_problems(tmp_path: Path, common_pyproject: Path) -> list[str]:
+    return undeclared_service_imports(tmp_path / "services", common_pyproject)
+
+
+def test_an_undeclared_service_import_fails_and_names_file_line_and_distribution(tmp_path):
+    common = _common(tmp_path)
+    _service(tmp_path, "cfg", "fastapi", app={"m.py": "import os\n\nfrom pydantic import X\n"})
+    _service(tmp_path, "inv", "herd-common", app={"m.py": "import urllib3.util\n"})
+    assert _service_problems(tmp_path, common) == [
+        "services/cfg/app/m.py:3: imports 'pydantic', but the distribution 'pydantic' is not "
+        "declared by services/cfg/pyproject.toml, which does not depend on herd-common (add it "
+        "to the service's `dependencies`; if it installs under another name, add the import "
+        "name to DISTRIBUTION_OF)",
+        "services/inv/app/m.py:1: imports 'urllib3.util', but the distribution 'urllib3' is not "
+        "declared by services/inv/pyproject.toml or herd-common (its dependencies, or an extra "
+        "it names) (add it to the service's `dependencies`; if it installs under another name, "
+        "add the import name to DISTRIBUTION_OF)",
+    ]
+
+
+def test_a_service_import_declared_by_the_service_passes(tmp_path):
+    common = _common(tmp_path)
+    source = "import jwt\nfrom starlette.middleware import Middleware\nimport anyio.lowlevel\n"
+    _service(tmp_path, "cfg", "PyJWT>=2", "Starlette[full]>=1", "anyio", app={"m.py": source})
+    assert _service_problems(tmp_path, common) == []
+    _service(tmp_path / "bare", "cfg", "pyjwt", app={"m.py": source})
+    problems = _service_problems(tmp_path / "bare", _common(tmp_path / "bare"))
+    assert [p.split(" imports ")[0] for p in problems] == [
+        "services/cfg/app/m.py:2:",
+        "services/cfg/app/m.py:3:",
+    ]
+
+
+def test_herd_common_dependencies_count_only_for_a_service_that_depends_on_it(tmp_path):
+    """The herd-common requirement is matched after PEP 503 normalisation, so
+    `Herd_Common` names it."""
+    common = _common(tmp_path)
+    body = {"m.py": "from pydantic import BaseModel\n"}
+    _service(tmp_path, "user", "Herd_Common", app=body)
+    _service(tmp_path, "free", "fastapi", app=body)
+    problems = _service_problems(tmp_path, common)
+    assert len(problems) == 1 and problems[0].startswith("services/free/app/m.py:1:")
+
+
+def test_a_herd_common_extra_counts_only_when_the_service_names_it(tmp_path):
+    common = _common(tmp_path)
+    _service(tmp_path, "named", "herd-common[NATS]", app={"m.py": "import nats\n"})
+    _service(tmp_path, "unnamed", "herd-common", app={"m.py": "import nats\n"})
+    _service(tmp_path, "devonly", "herd-common[dev]", app={"m.py": "import pytest\n"})
+    problems = _service_problems(tmp_path, common)
+    shown = [p.split(":")[0] + " " + p.split("distribution ")[1].split(" is")[0] for p in problems]
+    assert shown == [
+        "services/devonly/app/m.py 'pytest'",
+        "services/unnamed/app/m.py 'nats-py'",
+    ]
+
+
+def test_a_service_s_own_extras_are_not_declarations(tmp_path):
+    """The image's `uv export` names no extra, so neither a `dev` extra nor any other
+    extra of the service declares what its tree imports."""
+    common = _common(tmp_path)
+    _service(
+        tmp_path,
+        "s",
+        "fastapi",
+        app={"m.py": "import anyio\nimport httpx\n"},
+        extras={"dev": ["anyio"], "runtime": ["httpx"]},
+    )
+    problems = _service_problems(tmp_path, common)
+    assert [p.split("distribution ")[1].split(" is")[0] for p in problems] == ["'anyio'", "'httpx'"]
+
+
+def test_first_party_stdlib_relative_and_herd_common_imports_are_ignored(tmp_path):
+    common = _common(tmp_path)
+    source = (
+        "import os\n"
+        "import app.core\n"
+        "from app import models\n"
+        "from migrations import helpers\n"
+        "from . import sibling\n"
+        "from .sibling import thing\n"
+        "from herd_common.jetstream import x\n"
+        "import importlib\n"
+        "importlib.import_module('app.plugins')\n"
+    )
+    _service(tmp_path, "s", "fastapi", app={"m.py": source})
+    assert _service_problems(tmp_path, common) == []
+
+
+def test_only_the_trees_the_image_holds_are_first_party(tmp_path):
+    """`FIRST_PARTY` is the service trees and nothing else: `alembic`, which every
+    migrations tree imports, is a distribution the service must declare."""
+    common = _common(tmp_path)
+    _service(
+        tmp_path,
+        "s",
+        "fastapi",
+        app={"m.py": "import alembic.config\n"},
+        files={"migrations/env.py": "from alembic import context\n"},
+    )
+    problems = _service_problems(tmp_path, common)
+    assert [p.split(", but")[0] for p in problems] == [
+        "services/s/app/m.py:1: imports 'alembic.config'",
+        "services/s/migrations/env.py:1: imports 'alembic'",
+    ]
+    assert all("distribution 'alembic' is not declared" in p for p in problems)
+    _service(tmp_path / "ok", "s", "fastapi", "alembic>=1", app={"m.py": "import alembic\n"})
+    assert _service_problems(tmp_path / "ok", _common(tmp_path / "ok")) == []
+
+
+def test_a_service_migrations_tree_is_read_and_its_tests_and_scripts_are_not(tmp_path):
+    common = _common(tmp_path)
+    body = "def upgrade():\n    import httpx\n"
+    _service(
+        tmp_path,
+        "s",
+        "fastapi",
+        files={"migrations/versions/0001.py": body, "tests/t.py": body, "scripts/x.py": body},
+    )
+    (tmp_path / "services" / "common" / "app").mkdir()
+    (tmp_path / "services" / "common" / "app" / "m.py").write_text(body)
+    problems = _service_problems(tmp_path, common)
+    assert len(problems) == 1
+    assert problems[0].startswith("services/s/migrations/versions/0001.py:2: imports 'httpx'")
+
+
+def test_a_script_sibling_import_is_excused_only_in_the_file_the_table_names(tmp_path):
+    common = _common(tmp_path)
+    body = "import _rlimits\n"
+    _service(
+        tmp_path,
+        "execution",
+        "fastapi",
+        files={"app/services/_runner.py": body, "app/services/other.py": body},
+    )
+    _service(tmp_path, "inventory", "fastapi", files={"app/services/_runner.py": body})
+    problems = _service_problems(tmp_path, common)
+    assert [p.split(" imports ")[0] for p in problems] == [
+        "services/execution/app/services/other.py:1:",
+        "services/inventory/app/services/_runner.py:1:",
+    ]
+    # The runner's excuse covers only the names listed for it.
+    _service(
+        tmp_path / "more",
+        "execution",
+        "fastapi",
+        files={"app/services/_runner.py": "import _rlimits\nimport httpx\n"},
+    )
+    problems = _service_problems(tmp_path / "more", _common(tmp_path / "more"))
+    assert len(problems) == 1 and "distribution 'httpx'" in problems[0]
+
+
+def test_a_package_only_a_declared_dependency_brings_is_not_declared(tmp_path):
+    """FastAPI depends on starlette, pydantic, and anyio, which is exactly the luck the
+    service half refuses: only a direct declaration counts."""
+    common = _common(tmp_path)
+    _service(
+        tmp_path,
+        "s",
+        "fastapi",
+        app={"m.py": "import starlette\nimport anyio\nfrom pydantic import X\n"},
+    )
+    assert len(_service_problems(tmp_path, common)) == 3
