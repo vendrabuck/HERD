@@ -5,6 +5,7 @@ import { LoadError } from "@/components/ui/LoadError";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
 import { LayerSegmentedControl } from "./wiring/LayerSegmentedControl";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
 
 export interface QuickConnectPopoverProps {
@@ -34,6 +35,10 @@ export interface QuickConnectPopoverProps {
  * selectable and marks the edge portsCabled true; an uncabled port stays
  * selectable too, with the "(no cable)" suffix, and lands portsCabled false
  * (the existing soft canvas warning). Nothing is blocked by cabling state.
+ *
+ * A device's name in a field label sits in its own <bdi>; a port's name in an
+ * option's label, which takes text only, goes through `isolated`, while the
+ * option's value stays the port's id (issue #1854).
  */
 export function QuickConnectPopover({
   open,
@@ -85,7 +90,7 @@ export function QuickConnectPopover({
 
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">
-            Source port ({sourceDeviceName})
+            Source port (<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(sourceDeviceName)}</bdi>)
           </label>
           {source.loadError ? (
             <LoadError
@@ -113,7 +118,7 @@ export function QuickConnectPopover({
                 const cabled = source.cabled.has(port.name);
                 return (
                   <option key={port.id} value={port.id} disabled={alreadyWired}>
-                    {port.name}
+                    {isolated(port.name)}
                     {alreadyWired ? " (already connected)" : cabled ? "" : " (no cable)"}
                   </option>
                 );
@@ -127,7 +132,7 @@ export function QuickConnectPopover({
 
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">
-            Target port ({targetDeviceName})
+            Target port (<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(targetDeviceName)}</bdi>)
           </label>
           {target.loadError ? (
             <LoadError
@@ -155,7 +160,7 @@ export function QuickConnectPopover({
                 const cabled = target.cabled.has(port.name);
                 return (
                   <option key={port.id} value={port.id} disabled={alreadyWired}>
-                    {port.name}
+                    {isolated(port.name)}
                     {alreadyWired ? " (already connected)" : cabled ? "" : " (no cable)"}
                   </option>
                 );

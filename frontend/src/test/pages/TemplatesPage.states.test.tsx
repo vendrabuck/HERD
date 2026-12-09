@@ -223,7 +223,29 @@ describe("TemplatesPage delete flow", () => {
     renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     expect(screen.getByText("Delete Template")).toBeInTheDocument();
-    expect(screen.getByText(/Delete "Edge Router"\?/)).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Delete Template" })).toHaveAccessibleDescription(
+      'Delete "Edge Router"? This cannot be undone. Templates with existing devices cannot be deleted.',
+    );
+  });
+
+  it("the confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePaginatedTemplates.mockReturnValue({
+      data: { items: [{ ...DEVICE_TEMPLATE, name: "Edge\u2069\u202E-1\u2029\u2067x" }], total: 1, skip: 0, limit: 50 },
+      isLoading: false,
+      isError: false,
+    });
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirm = screen.getByRole("dialog", { name: "Delete Template" });
+    const text = document.getElementById(confirm.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("Edge\u202E-1 \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe(
+      'Delete "Edge\u202E-1 \u2067x\u2069"? This cannot be undone. Templates with existing devices cannot be deleted.',
+    );
   });
 
   it("confirming delete calls the mutation with the row id and toasts success", async () => {

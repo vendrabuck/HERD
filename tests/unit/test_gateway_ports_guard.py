@@ -1280,7 +1280,8 @@ EXPECTED_STATIC_FLAGS = [
     "--entryPoints.web.http.redirections.entryPoint.to=websecure",
     "--entryPoints.web.http.redirections.entryPoint.scheme=https",
     "--entryPoints.websecure.address=:443",
-    "--providers.docker.endpoint=unix:///var/run/docker.sock",
+    # The socket proxy, not the host socket (issue #1424; tests/unit/test_socket_proxy_guard.py).
+    "--providers.docker.endpoint=tcp://socket-proxy:2375",
     "--providers.docker.exposedByDefault=false",
     "--providers.file.filename=/etc/traefik/dynamic.yml",
     "--providers.file.watch=true",
@@ -1302,7 +1303,8 @@ def _flag(command: list[str], name: str) -> str:
 
 def test_traefik_static_flags_are_exactly_the_old_files_settings():
     """Every setting of the deleted traefik.yml, one for one (dashboard on 8080,
-    the http to https redirect, TLS through the file provider, access log)."""
+    the http to https redirect, TLS through the file provider, access log), with the
+    Docker endpoint moved to the socket proxy since issue #1424."""
     command = _traefik(BASE_COMPOSE)["command"]
     static = [c for c in command if not c.startswith(INTERPOLATED_FLAGS)]
     assert static == EXPECTED_STATIC_FLAGS

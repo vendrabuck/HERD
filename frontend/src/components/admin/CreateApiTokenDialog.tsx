@@ -100,8 +100,10 @@ export function CreateApiTokenDialog({
   );
 }
 
+// An option's label takes text only: the account's username goes through
+// `isolated`, the option's value stays the id (issue #1854).
 function principalLabel(user: User): string {
-  return `${user.username} (${user.role}${user.is_active ? "" : ", inactive"})`;
+  return `${isolated(user.username)} (${user.role}${user.is_active ? "" : ", inactive"})`;
 }
 
 function CreateApiTokenFlow({

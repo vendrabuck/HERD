@@ -4,6 +4,7 @@ import {
   SOURCE_DEVICE,
   TARGET_DEVICE,
   OTHER_DEVICE,
+  SOURCE_PORTS,
   TARGET_PORTS,
   EMPTY_PORTS,
   mockStandardPorts,
@@ -53,10 +54,10 @@ describe("QuickConnectPopover - cabling semantics", () => {
   it("appends '(no cable)' to ports with no physical connection", () => {
     render(<QuickConnectPopover {...baseProps()} />);
     const labels = screen.getAllByRole("option", { hidden: true }).map((o) => o.textContent);
-    expect(labels).toContain("eth1 (no cable)");
-    expect(labels).toContain("eth2 (no cable)");
-    expect(labels).toContain("0/0/1 (no cable)");
-    expect(labels).toContain("0/0/2 (no cable)");
+    expect(labels).toContain("\u2068eth1\u2069 (no cable)");
+    expect(labels).toContain("\u2068eth2\u2069 (no cable)");
+    expect(labels).toContain("\u20680/0/1\u2069 (no cable)");
+    expect(labels).toContain("\u20680/0/2\u2069 (no cable)");
   });
 
   it("omits '(no cable)' for a port with an existing physical connection, to ANY device (HERD fabric shape: DUT through an L1 switch, not directly to the counterpart)", () => {
@@ -68,8 +69,8 @@ describe("QuickConnectPopover - cabling semantics", () => {
     });
     render(<QuickConnectPopover {...baseProps()} />);
     const labels = screen.getAllByRole("option", { hidden: true }).map((o) => o.textContent);
-    expect(labels).toContain("eth1"); // cabled (to a third device), no suffix
-    expect(labels).toContain("eth2 (no cable)");
+    expect(labels).toContain("\u2068eth1\u2069"); // cabled (to a third device), no suffix
+    expect(labels).toContain("\u2068eth2\u2069 (no cable)");
   });
 
   it("no option is ever disabled by cabling state alone", () => {
@@ -191,10 +192,10 @@ describe("QuickConnectPopover - cabling semantics", () => {
     const options = screen.getAllByRole("option", { hidden: true }) as HTMLOptionElement[];
     const sourceDisabled = options.find((o) => o.value === "sp1")!;
     expect(sourceDisabled.disabled).toBe(true);
-    expect(sourceDisabled.textContent).toBe("eth1 (already connected)");
+    expect(sourceDisabled.textContent).toBe("\u2068eth1\u2069 (already connected)");
     const targetDisabled = options.find((o) => o.value === "tp1")!;
     expect(targetDisabled.disabled).toBe(true);
-    expect(targetDisabled.textContent).toBe("0/0/1 (already connected)");
+    expect(targetDisabled.textContent).toBe("\u20680/0/1\u2069 (already connected)");
 
     const freeOption = options.find((o) => o.value === "sp2")!;
     expect(freeOption.disabled).toBe(false);
@@ -210,6 +211,51 @@ describe("QuickConnectPopover - cabling semantics", () => {
     expect(screen.getByText("No ports configured")).toBeInTheDocument();
     const selects = screen.getAllByRole("combobox", { hidden: true }) as HTMLSelectElement[];
     expect(selects[0]).toBeDisabled();
+  });
+});
+
+// Issue #1854: a device's name in a field label sits in its own <bdi>, and a
+// port's name in an option's label goes through `isolated`; the option's value
+// and the emitted edge keep the raw text.
+describe("QuickConnectPopover operator names (issue #1854)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockNoConnections(mockUseDeviceConnections);
+  });
+
+  it("holds each device name in its label's <bdi> and each port name isolated in its option, values and the edge raw", () => {
+    // One stable array, as the real query returns (see the fixtures' note).
+    const sourcePorts = [{ ...SOURCE_PORTS[0], id: "sx", name: "et\u2069\u202E1\u2029\u2067x" }];
+    mockUsePorts.mockImplementation((deviceId: string) =>
+      deviceId === SOURCE_DEVICE
+        ? { data: sourcePorts, isLoading: false }
+        : { data: TARGET_PORTS, isLoading: false },
+    );
+    const onConfirm = vi.fn();
+    render(
+      <QuickConnectPopover
+        {...baseProps({ sourceDeviceName: "dut\u2069\u202E-01", targetDeviceName: "sw\u2067-01", onConfirm })}
+      />,
+    );
+    const labels = Array.from(document.querySelectorAll("label")).filter((l) => l.querySelector("bdi"));
+    expect(labels.map((l) => l.textContent)).toEqual([
+      "Source port (dut\u202E-01)",
+      "Target port (sw\u2067-01\u2069)",
+    ]);
+    for (const label of labels) expect(label.querySelector("bdi")).toHaveClass("[overflow-wrap:anywhere]");
+
+    const option = (screen.getAllByRole("option", { hidden: true }) as HTMLOptionElement[]).find(
+      (o) => o.value === "sx",
+    )!;
+    expect(option.textContent).toBe("\u2068et\u202E1 \u2067x\u2069\u2069 (no cable)");
+
+    const [sourceSelect, targetSelect] = screen.getAllByRole("combobox", { hidden: true });
+    fireEvent.change(sourceSelect, { target: { value: "sx" } });
+    fireEvent.change(targetSelect, { target: { value: "tp1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(onConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({ source_port_id: "sx", source_port_name: "et\u2069\u202E1\u2029\u2067x" }),
+    );
   });
 });
 
@@ -249,7 +295,7 @@ describe("QuickConnectPopover load failures", () => {
     );
     // The target side lists no ports at all, so none reads "(no cable)" there.
     const labels = screen.queryAllByRole("option", { hidden: true }).map((o) => o.textContent);
-    expect(labels.some((l) => l?.startsWith("0/0/"))).toBe(false);
+    expect(labels.some((l) => l?.includes("0/0/"))).toBe(false);
     // The source select is not usable while cabling is unknown.
     for (const select of screen.queryAllByRole("combobox")) expect(select).toBeDisabled();
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
