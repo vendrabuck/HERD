@@ -241,11 +241,12 @@ Since issue #1305 `make test-load` also fails on a p95 over budget, but only for
 eight rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
 budgets", which has the numbers for each row from the 15 green nightlies the table
 came from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never
-under 250 ms. The seven rows at the 250 ms floor are judged only against it: an added
-delay fails every one of those runs only once it is over about 220 to 250 ms (a 2 s
-delay always does), and a slowdown only once it is large (a threefold slowdown of
-the topology list failed 3 of the 15 runs); the login, at 1185 ms, needs an added
-delay over 735 ms to fail every run, or a slowdown over 2.1 times to fail half.
+under 250 ms, rounded up to the step to which locust records a time of that size. The
+seven rows at the 250 ms floor are judged only against it: an added delay fails every
+one of those runs only once it is over 226 to 251 ms, by row (a 2 s delay always does),
+and a slowdown only once it is large (a threefold slowdown of the topology list failed
+3 of the 15 runs); the login, at 1200 ms, needs an added delay over 800 ms to fail
+every run, or a slowdown over 2.2 times to fail half.
 Busy rows with no budget, judged by nothing but request errors:
 
 - `GET /api/reservations/calendar` (18 to 30 requests a run over its per-window

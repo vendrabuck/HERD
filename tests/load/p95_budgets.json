@@ -1,7 +1,7 @@
 {
   "issue": 1739,
   "derived_on": "2026-12-09",
-  "rule": "budget = max(ceil(1.5 x the worst p95 of every green main nightly with the nightly-load-stats artifact), 250 ms) for a row with at least 21 requests in every run, from at least 5 runs; a run fails when a budgeted row's p95 is over its budget, whatever its request count in that run, or when it recorded no requests; a row under too_few_requests or not in the table at all passes",
+  "rule": "budget = max(ceil(1.5 x the worst p95 of every green main nightly with the nightly-load-stats artifact), 250 ms), rounded up to locust's recording step at that size (1 ms below 100 ms, 10 ms below 1000 ms, 100 ms below 10000 ms, 1000 ms from there up), for a row with at least 21 requests in every run, from at least 5 runs; a run fails when a budgeted row's p95 is over its budget, whatever its request count in that run, or when it recorded no requests; a row under too_few_requests or not in the table at all passes",
   "margin": 1.5,
   "floor_ms": 250,
   "min_requests": 21,
@@ -31,7 +31,7 @@
     "GET /api/notifications/notifications/unread-count": {"requests": [26, 30, 23, 32, 26, 34, 28, 37, 29, 25, 26, 37, 28, 32, 26], "p95_ms": [9, 10, 14, 10, 11, 10, 9, 7, 11, 17, 7, 10, 11, 9, 9], "worst_ms": 17, "worst_run": "47739123125", "budget_ms": 250},
     "GET /api/reservations/": {"requests": [38, 30, 34, 45, 39, 41, 34, 47, 34, 37, 32, 33, 32, 38, 42], "p95_ms": [26, 25, 39, 27, 23, 30, 22, 19, 30, 27, 35, 24, 80, 25, 24], "worst_ms": 80, "worst_run": "47964917796", "budget_ms": 250},
     "POST /api/acl/check/batch": {"requests": [34, 32, 42, 36, 34, 35, 28, 40, 33, 35, 31, 39, 40, 33, 33], "p95_ms": [24, 20, 28, 27, 24, 23, 25, 14, 37, 53, 17, 20, 23, 15, 19], "worst_ms": 53, "worst_run": "47739123125", "budget_ms": 250},
-    "POST /api/auth/login": {"requests": [103, 102, 108, 103, 99, 103, 104, 98, 113, 104, 102, 103, 108, 103, 102], "p95_ms": [550, 520, 660, 560, 450, 550, 570, 470, 790, 640, 540, 560, 680, 550, 560], "worst_ms": 790, "worst_run": "47720867091", "budget_ms": 1185},
+    "POST /api/auth/login": {"requests": [103, 102, 108, 103, 99, 103, 104, 98, 113, 104, 102, 103, 108, 103, 102], "p95_ms": [550, 520, 660, 560, 450, 550, 570, 470, 790, 640, 540, 560, 680, 550, 560], "worst_ms": 790, "worst_run": "47720867091", "budget_ms": 1200},
     "POST /api/auth/login [429 attempt limit]": {"requests": [67, 67, 62, 67, 71, 65, 66, 73, 57, 67, 65, 67, 63, 68, 68], "p95_ms": [5, 5, 9, 4, 5, 6, 5, 4, 8, 5, 6, 4, 5, 4, 4], "worst_ms": 9, "worst_run": "47604703592", "budget_ms": 250}
   },
   "too_few_requests": {
