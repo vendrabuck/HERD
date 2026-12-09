@@ -57,10 +57,20 @@ session-level Postgres advisory lock on ``schema_upgrade_lock_key(schema)``, hel
 dedicated connection, and re-reads the schema once it holds the lock: of two
 processes starting together, one does the work and the other waits, then finds the
 schema done. SQLite (the unit suites) takes no lock.
+
+Where a revision finds its schema (issue #1830). The revision files read ``DB_SCHEMA``
+from the process environment when they load, while ``env.py`` and the models take the
+schema from ``Settings.db_schema``. ``export_db_schema`` puts the service's
+``db_schema`` into ``DB_SCHEMA`` when the environment does not set it, and never
+changes a set value: every ``migrations/env.py`` calls it before it runs the
+migrations, and ``create_all_and_stamp`` calls it before it reads the chain, so a
+hand-run ``alembic upgrade head`` with the variable unset builds the schema the models
+declare.
 """
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -88,9 +98,26 @@ SCHEMA_UPGRADE_LOCK_PREFIX = "herd-schema-upgrade:"
 MIGRATE_ON_START_VARIABLE = "DB_MIGRATE_ON_START"
 _REMEDY_DOC = "docs/OPERATIONS.md, Upgrade path"
 
+# The variable every revision reads its schema from when it loads (issue #1830).
+DB_SCHEMA_VARIABLE = "DB_SCHEMA"
+
 
 class SchemaStartRefused(RuntimeError):
     """The service must not start on this schema. The message is the logged line."""
+
+
+def export_db_schema(db_schema: str | None) -> None:
+    """Set ``DB_SCHEMA`` to the service's ``db_schema`` when the environment lacks it.
+
+    The revision files read ``DB_SCHEMA`` when Alembic loads them, which it does after
+    ``env.py`` has run up to ``context.run_migrations()``. A value already in the
+    environment, the empty string included, is left as it is (``docker-compose.yml``
+    sets it for every service). An empty ``db_schema`` (the schemaless
+    SQLite test databases) sets nothing: a revision reads an unset variable as the
+    database's default schema, as the models read an empty ``db_schema``.
+    """
+    if db_schema:
+        os.environ.setdefault(DB_SCHEMA_VARIABLE, db_schema)
 
 
 def alembic_config_value(value: str) -> str:
@@ -586,7 +613,9 @@ async def create_all_and_stamp(
     ``schema`` is the service's ``db_schema`` (None for the schemaless SQLite
     test databases). ``script_location`` points at the service's ``migrations``
     directory. ``service`` names the service in the log lines (the schema name
-    when None). Idempotent: safe on every startup.
+    when None). Idempotent: safe on every startup. A ``schema`` is first exported as
+    ``DB_SCHEMA`` when the environment does not set it (``export_db_schema``), so the
+    revisions this call loads and runs use it.
 
     A fresh schema gets ``create_all`` and the head stamp; an unstamped schema with
     tables (legacy) gets ``create_all`` and a warning. A schema with an
@@ -607,6 +636,8 @@ async def create_all_and_stamp(
     """
     log = log or logger
     script_location = str(script_location)
+    # Before anything below loads a revision file (issue #1830).
+    export_db_schema(schema)
     # An empty db_schema (the schemaless SQLite test databases) means "default
     # schema"; SQLAlchemy and Alembic express that as None, not "".
     schema = schema or None

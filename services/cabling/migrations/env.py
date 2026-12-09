@@ -5,10 +5,14 @@ from alembic import context
 from app.config import settings
 from app.database import Base
 from app.models import topology  # noqa: F401
-from herd_common.schema_init import alembic_config_value
+from herd_common.schema_init import alembic_config_value, export_db_schema
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
+
+# The revisions read DB_SCHEMA when they load; unset, it is this service's schema
+# (issue #1830). A set value is kept.
+export_db_schema(settings.db_schema)
 
 config = context.config
 # Escaped (issue #1349): Alembic's Config is a ConfigParser, which refuses a bare

@@ -5,7 +5,9 @@ current directory is a service's directory (`services/<svc>`), for the reason
 `_migration_parity_child.py` gives: every service names its package `app` and its
 migrations read `DB_SCHEMA` when they load. The environment is
 `_migration_parity.child_environment`'s, with `DATABASE_URL` naming the test's own
-database. Two modes, each writing a JSON result to the file its first argument names:
+database and no `DB_SCHEMA`: the service's own `env.py` and `create_all_and_stamp` set
+it from `Settings.db_schema` (issue #1830), as a hand-run outside compose meets it. Two
+modes, each writing a JSON result to the file its first argument names:
 
 - `prepare <revision>`: `alembic upgrade <revision>` through the service's own
   `migrations/env.py`, the release before this one;
@@ -42,9 +44,7 @@ class _Messages(logging.Handler):
 def _prepare(result: dict, revision: str) -> None:
     from alembic import command
     from alembic.config import Config
-    from app.config import settings
 
-    os.environ["DB_SCHEMA"] = settings.db_schema
     config = Config()
     config.set_main_option("script_location", str(Path("migrations").resolve()))
     command.upgrade(config, revision)
@@ -52,10 +52,8 @@ def _prepare(result: dict, revision: str) -> None:
 
 
 def _start(result: dict) -> None:
-    from app.config import settings
-
-    os.environ["DB_SCHEMA"] = settings.db_schema
     import app.main  # noqa: F401  (registers every model the booted service declares)
+    from app.config import settings
     from app.database import Base, engine
     from herd_common.schema_init import SchemaStartRefused, create_all_and_stamp
 

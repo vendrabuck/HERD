@@ -17,8 +17,9 @@ The parent creates two empty databases for the service, runs
 - `MIGRATION_PARITY_FRESH_URL`: the FRESH database;
 - the few settings each service refuses to start without, as throwaway values, a
   `HERD_CONFIG_FILE` that does not exist, and no `DB_SCHEMA`: the schema is the
-  service's own `Settings.db_schema` default, set into the environment here before
-  the chain's modules load;
+  service's own `Settings.db_schema` default, which the service's own `env.py` and
+  `create_all_and_stamp` put into the environment before the chain's modules load
+  (issue #1830), so nothing here sets it;
 - `MIGRATION_PARITY_REPLAY_REVISION`, for a service that has one (step 7).
 
 It then, recording each step's outcome in the JSON file named by its one argument:
@@ -447,7 +448,6 @@ def _run(result: dict) -> None:
     result["schema"] = schema
     if not schema:
         raise RuntimeError("the service's Settings.db_schema default is empty")
-    os.environ["DB_SCHEMA"] = schema
     chain_url = settings.database_url
     fresh_url = os.environ[FRESH_URL_VARIABLE]
 
