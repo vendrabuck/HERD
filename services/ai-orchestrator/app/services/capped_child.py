@@ -26,6 +26,9 @@ the child, whatever the child does:
   refusal the child names (``refused <name>``) is accepted only when the caller lists
   the name.
 
+At service shutdown, ``drain`` waits a bounded time for child starts still in progress
+and for background reaps, then kills every child left (issue #1741).
+
 Concurrency is capped by named pools (``acquire``, ``acquire_slot``): a fixed number of
 slots, a bounded wait, a bounded number of waiters, and optionally one slot per owner,
 so the number of children, and so their combined memory ceiling, is fixed. The
@@ -36,13 +39,18 @@ process.
 import asyncio
 import contextlib
 import enum
+import errno
+import logging
 import os
 import re
 import signal
 import sys
+import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # What the parent keeps of a child's stderr: the status line is short; an honest child
 # writes nothing else there (it switches logging and warnings off), so a child that
@@ -156,17 +164,79 @@ async def _read_bounded(stream: asyncio.StreamReader, cap: int, on_over) -> tupl
         kept += len(chunk)
 
 
+def _watch_exit(pid: int, loop: asyncio.AbstractEventLoop, done: asyncio.Future) -> None:
+    """Thread body of ``_exited_on_thread``: block until `pid` has exited, without
+    reaping it, then settle `done` on the event loop.
+
+    ``os.waitid`` with WNOWAIT returns when the child exits and leaves it a zombie, so
+    its pid, and with it its group id, stays reserved until asyncio reaps it (the
+    execution service's driver sandbox watches its child the same way,
+    ``driver_sandbox._watch_exit``). A child already reaped (ChildProcessError) has
+    exited too. Any other OSError is handed to `done`, so the caller fails closed.
+    """
+    error: OSError | None = None
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    except ChildProcessError:
+        pass
+    except OSError as exc:
+        error = exc
+    # A closed loop has nobody left waiting on `done`.
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(_settle, done, error)
+
+
+def _settle(done: asyncio.Future, error: OSError | None) -> None:
+    if done.done():
+        # The awaiting task was cancelled (the deadline, a cancelled request).
+        return
+    if error is None:
+        done.set_result(None)
+    else:
+        done.set_exception(error)
+
+
+async def _exited_on_thread(pid: int) -> None:
+    """``_exited`` for an interpreter without ``os.pidfd_open``: the wait runs on a
+    thread of its own (``_watch_exit``). A thread that cannot start raises OSError
+    (EAGAIN), which the caller reads as a child that could not start."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+    watcher = threading.Thread(
+        target=_watch_exit, args=(pid, loop, done), name="capped-child-exit", daemon=True
+    )
+    try:
+        watcher.start()
+    except RuntimeError as exc:
+        raise OSError(errno.EAGAIN, "the thread that watches the child did not start") from exc
+    await done
+
+
+def _pidfd_open() -> Callable[[int], int] | None:
+    """``os.pidfd_open``, or None on an interpreter built without it. The one place
+    ``_exited`` looks it up, so a test can take it away from this module alone: asyncio's
+    own child watcher uses ``os.pidfd_open`` too, on an interpreter that has it."""
+    return getattr(os, "pidfd_open", None)
+
+
 async def _exited(pid: int) -> None:
     """Return once the process `pid` has exited, whether or not it is reaped yet.
 
     ``Process.wait()`` is not enough: asyncio wakes it only after the child has exited
     AND every pipe has closed, so a grandchild that holds a pipe open would keep it
     waiting until the deadline. A pidfd becomes readable when the process exits, pipes
-    or not (Linux 5.3 and later, Python 3.9 and later). A platform without it raises
-    OSError here, which the caller reads as a child that could not start: fail closed.
+    or not (Linux 5.3 and later). An interpreter built without ``os.pidfd_open`` (the
+    python-build-standalone builds uv installs: 3.12.12 and 3.14.0 were checked, issue
+    #1807) waits on a thread instead (``_exited_on_thread``). A pidfd that cannot be
+    opened, a thread that cannot start, or a wait that fails raises OSError here,
+    which the caller reads as a child that could not start: fail closed.
     """
+    pidfd_open = _pidfd_open()
+    if pidfd_open is None:
+        await _exited_on_thread(pid)
+        return
     try:
-        pidfd = os.pidfd_open(pid)
+        pidfd = pidfd_open(pid)
     except ProcessLookupError:
         return
     loop = asyncio.get_running_loop()
@@ -224,12 +294,39 @@ def classify(
 # Cleanup tasks of children whose start was cancelled, kept referenced until done.
 _BACKGROUND: set[asyncio.Task] = set()
 
+# Child starts not finished yet, kept so `drain` can wait for them (issue #1741).
+_STARTS: set[asyncio.Future] = set()
+
+# Every child started and not yet reaped, with the event loop it was started under
+# (issue #1741): `drain` sends SIGKILL to the group of each one of the running loop's.
+_CHILDREN: dict[asyncio.subprocess.Process, asyncio.AbstractEventLoop] = {}
+
+# How long the service's shutdown waits for starts and reaps (issue #1741): under the
+# 10 s compose gives a container to stop before the runtime's SIGKILL.
+SHUTDOWN_DRAIN_SECONDS = 5.0
+
+DRAIN_WARNING = "capped child drain: %d start(s) and %d reap(s) still pending after %g s"
+
+
+def _track_start(spawn: asyncio.Future) -> None:
+    """Keep `spawn` in ``_STARTS`` until it ends, and the child it starts in
+    ``_CHILDREN`` until it is reaped (``_kill_and_reap``, ``run_capped_child``)."""
+    _STARTS.add(spawn)
+
+    def started(done: asyncio.Future) -> None:
+        _STARTS.discard(done)
+        if not done.cancelled() and done.exception() is None:
+            _CHILDREN[done.result()] = done.get_loop()
+
+    spawn.add_done_callback(started)
+
 
 async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
     _killpg(proc.pid)
     if proc.stdin is not None:
         proc.stdin.close()
     await proc.wait()
+    _CHILDREN.pop(proc, None)
 
 
 def _reap_after_cancelled_start(spawn: asyncio.Future) -> None:
@@ -285,6 +382,7 @@ async def run_capped_child(
             start_new_session=True,
         )
     )
+    _track_start(spawn)
     try:
         proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
@@ -310,6 +408,7 @@ async def run_capped_child(
         if proc.returncode is None:
             # SIGKILL cannot be caught, so this wait is short.
             await proc.wait()
+        _CHILDREN.pop(proc, None)
         await asyncio.gather(*tasks, return_exceptions=True)
 
     try:
@@ -335,7 +434,8 @@ async def run_capped_child(
         except TimeoutError:
             return ChildResult(Outcome.DEADLINE)
         except OSError:
-            # pidfd_open is missing or refused; the cleanup kills and reaps the child.
+            # The exit could not be watched (a pidfd refused, a watcher thread not
+            # started, a failed wait); the cleanup kills and reaps the child.
             return ChildResult(Outcome.START_FAILED)
         if over_cap:
             return ChildResult(Outcome.MALFORMED)
@@ -350,6 +450,57 @@ async def run_capped_child(
         # cleanup runs to its end even if the caller is cancelled again meanwhile, so
         # the child is reaped and every pipe task finished before this returns.
         await _uncancellable(asyncio.ensure_future(cleanup()))
+
+
+async def drain(timeout: float) -> None:
+    """Wait at most `timeout` seconds for every child start still in progress and
+    every background reap (``_reap_after_cancelled_start``) of the running event loop,
+    then send SIGKILL to the process group of every child of that loop that started
+    and whose reap asyncio has not recorded (``returncode`` is None), and return (issue
+    #1741). A start that ends during the wait and whose request was cancelled gets its
+    reap, which is waited for too. A start that ended in the loop step in which drain
+    makes its last check (the bound passed in that step, or drain was called in it)
+    has not run its done-callback, so its child is not recorded yet: it counts as a
+    start still pending, and its child is killed with the others. If a start or a reap
+    is still pending at the end, one WARNING (``DRAIN_WARNING``) gives their counts.
+
+    The lifespan calls it at shutdown with ``SHUTDOWN_DRAIN_SECONDS``. On CPython 3.12
+    a start still pending when the event loop closes never finishes: the loop's
+    shutdown cancels the transport's pipe connection, and the transport's ``_wait()``
+    then waits for pipes that never connected (3.13 added a check for this case), so
+    ``asyncio.run`` never returns. A start still pending after the bound can still hang
+    the loop's close that way; the container runtime's kill is the last bound then.
+    Futures and children of another event loop (a test's earlier loop) are left alone.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+
+    def pending(futures) -> list[asyncio.Future]:
+        return [f for f in futures if f.get_loop() is loop and not f.done()]
+
+    while True:
+        waiting = pending(_STARTS) + pending(_BACKGROUND)
+        remaining = deadline - loop.time()
+        if not waiting or remaining <= 0:
+            break
+        await asyncio.wait(waiting, timeout=remaining)
+    # A start that ended in this loop step has not run its done-callback
+    # (``_track_start``'s ``started``) yet, so its child is in neither
+    # ``pending(_STARTS)`` nor ``_CHILDREN``: count it as a start still pending, and
+    # kill its child as a child of this loop.
+    unrecorded = [
+        f.result()
+        for f in _STARTS
+        if f.get_loop() is loop and f.done() and not f.cancelled() and f.exception() is None
+    ]
+    starts = len(pending(_STARTS)) + len(unrecorded)
+    reaps = len(pending(_BACKGROUND))
+    children = [proc for proc, owner in _CHILDREN.items() if owner is loop]
+    for proc in children + unrecorded:
+        if proc.returncode is None:
+            _killpg(proc.pid)
+    if starts or reaps:
+        logger.warning(DRAIN_WARNING, starts, reaps, timeout)
 
 
 # --- Concurrency caps ---

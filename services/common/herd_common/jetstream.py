@@ -415,7 +415,7 @@ def nak_delay(num_delivered: int | None, schedule: Sequence[float]) -> float:
     return schedule[index]
 
 
-def parse_nak_backoff_schedule(value: str) -> list[int]:
+def parse_nak_backoff_schedule(value: object) -> list[int]:
     """Parse a NATS NAK-delay schedule (issue #895) from a comma-separated
     string (an env var's raw form, e.g. "1,5,15,60,120").
 
@@ -428,7 +428,17 @@ def parse_nak_backoff_schedule(value: str) -> list[int]:
     the `list[int]` `nak_delay` needs. One shared function so all three
     consumers (execution, notifications, integration) validate and parse
     identically instead of carrying three copies.
+
+    A value that is not a str (a number, list, object, boolean, None, or bytes)
+    raises ValueError naming its type, not the value (issue #1872), so a caller
+    that hands the parser raw input from a pydantic validator still gets a
+    ValidationError located at its field instead of an AttributeError.
     """
+    if not isinstance(value, str):
+        raise ValueError(
+            "NATS NAK backoff schedule must be text, a comma-separated list of "
+            f"non-negative integers such as '1,5,15,60,120', not {type(value).__name__}"
+        )
     parts = [p.strip() for p in value.split(",")]
     if not parts or any(p == "" for p in parts):
         raise ValueError(

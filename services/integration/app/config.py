@@ -35,9 +35,12 @@ class Settings(HerdBaseSettings):
     # re-validates via herd_common.jetstream.parse_nak_backoff_schedule).
     nats_nak_backoff_seconds: str = "1,5,15,60,120"
 
-    @field_validator("nats_nak_backoff_seconds", mode="before")
+    # An after-validator (issue #1872): pydantic refuses a value that is not text
+    # (a hand-edited config.json number, list, object, or boolean) first, with a
+    # ValidationError located at this field, so the parser sees only a str.
+    @field_validator("nats_nak_backoff_seconds")
     @classmethod
-    def _validate_nak_backoff_schedule(cls, v: object) -> str:
+    def _validate_nak_backoff_schedule(cls, v: str) -> str:
         return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
 
     # Durable consumers' ack_wait in seconds (issue #944), shared env name
