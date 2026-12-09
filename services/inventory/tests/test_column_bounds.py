@@ -24,6 +24,7 @@ each bound is not looser than its real column is the Postgres-live suite
 `test_bulk_import_reasons_live_pg.py`.
 """
 
+import csv
 import io
 import json
 import types
@@ -493,8 +494,10 @@ def _reason(item: dict) -> str:
 
 
 _FD = {"n": 1}
-# A NUL's row reason, as a client reads it (INV-BULK-28): written out rather than built
-# from the shared constants, so a change to the wording a client sees fails here.
+# A NUL's import row reason, as a client reads it (INV-BULK-28): written out rather than
+# built from the shared constants, so a change to the wording of the import reason fails
+# the importer tests below. The route and schema tests build their item from the shared
+# constants (`_nul`), so they follow a change to that wording.
 _NUL_REASON = "Value holds a NUL character, which no database column takes"
 
 
@@ -527,12 +530,14 @@ async def test_the_device_importers_name_the_field_a_row_breaks(client):
     csv_body = (
         "name,template_name,topology_type,field_data,poll_interval_seconds\n"
         f'{long_name},Firewall,PHYSICAL,"{{""n"": 1}}",\n'
+        f'nul\x00,Firewall,PHYSICAL,"{{""n"": 1}}",\n'
         f'poll,Firewall,PHYSICAL,"{{""n"": 1}}",{INT32_MAX + 1}\n'
         f'existing,Firewall,PHYSICAL,"{{""n"": NaN, ""m"": ""{_SENTINEL}""}}",\n'
         f'at-bound,Firewall,PHYSICAL,"{{""n"": 1}}",{INT32_MAX}\n'
     ).encode()
     assert await _import(client, "devices", "csv", csv_body) == [
         (long_name, "reject", _reason(_too_long("name", 255))),
+        ("nul\x00", "reject", f"name: {_NUL_REASON}"),
         ("poll", "reject", _reason(_over_int32("poll_interval_seconds"))),
         ("existing", "reject", _reason(_non_finite("field_data"))),
         ("at-bound", "update", None),
@@ -572,15 +577,64 @@ async def test_the_template_importers_name_the_field_a_row_breaks(client):
         ("existing", "reject", _reason(_non_finite(*default_loc))),
         ("at-bound", "create", None),
     ]
+    # The NUL rows carry a valid sections cell, so the NUL is the only fault they hold.
+    sections_cell = '"' + json.dumps([_SECTION]).replace('"', '""') + '"'
     csv_body = (
-        "name,template_type,vendor,model,sections,poll_interval_seconds\n"
-        f"model,port,V,{'M' * 256},,\n"
-        f"poll,port,V,M,,{INT32_MAX + 1}\n"
-        'nan2,port,V,M,"[{""name"": ""S"", ""fields"": [{""key"": ""n"", ""label"": ""N"",'
+        "name,template_type,vendor,model,description,sections,poll_interval_seconds\n"
+        f"model,port,V,{'M' * 256},,,\n"
+        f"vendor,port,{_SENTINEL}\x00,M,,{sections_cell},\n"
+        f"desc,port,V,M,{_SENTINEL}\x00,{sections_cell},\n"
+        f"poll,port,V,M,,,{INT32_MAX + 1}\n"
+        'nan2,port,V,M,,"[{""name"": ""S"", ""fields"": [{""key"": ""n"", ""label"": ""N"",'
         ' ""type"": ""number"", ""default"": Infinity}]}]",\n'
     ).encode()
     assert await _import(client, "templates", "csv", csv_body) == [
         ("model", "reject", _reason(_too_long("model", 255))),
+        ("vendor", "reject", f"vendor: {_NUL_REASON}"),
+        ("desc", "reject", f"description: {_NUL_REASON}"),
         ("poll", "reject", _reason(_over_int32("poll_interval_seconds"))),
         ("nan2", "reject", _reason(_non_finite(*default_loc))),
+    ]
+
+
+# An import row's name is checked for a NUL before its length (INV-BULK-28): the
+# importer's own name check (`bulk_service._RowName`) runs before the create schema's
+# bound, so a name past 255 holding a NUL answers the NUL reason, and one past 255
+# without a NUL the length reason. (name, expected reason; None is a created row)
+_ROW_NAME_CASES = [
+    ("\x00" + "L" * 255, f"name: {_NUL_REASON}"),
+    ("L" * 255 + "\x00", f"name: {_NUL_REASON}"),
+    ("L" * 300 + "\x00" + "L" * 300, f"name: {_NUL_REASON}"),
+    ("nul\x00", f"name: {_NUL_REASON}"),
+    ("L" * 256, _reason(_too_long("name", 255))),
+    ("N" * 255, None),
+]
+
+
+def _import_body(fmt: str, rows: list[dict]) -> bytes:
+    if fmt == "json":
+        return json.dumps(rows).encode()
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(
+            {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in row.items()}
+        )
+    return out.getvalue().encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("resource", ["devices", "templates"])
+async def test_an_import_row_name_is_checked_for_a_nul_before_its_length(client, resource, fmt):
+    if resource == "devices":
+        await _template(client)
+        base = {"template_name": "Firewall", "topology_type": "PHYSICAL", "field_data": _FD}
+    else:
+        base = {"template_type": "port", "vendor": "V", "model": "M", "sections": [_SECTION]}
+    rows = [{"name": name, **base} for name, _ in _ROW_NAME_CASES]
+    assert await _import(client, resource, fmt, _import_body(fmt, rows)) == [
+        (name, "reject", reason) if reason else (name, "create", None)
+        for name, reason in _ROW_NAME_CASES
     ]
