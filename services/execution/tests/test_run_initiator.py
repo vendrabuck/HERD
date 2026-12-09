@@ -28,7 +28,9 @@ can be added without choosing one.
   read from a container is not seen, nor a nil user held in a variable; it reads only
   `services/execution/app`, so the migrations, the tests, `scripts/`, other services,
   and SQL text that writes `execution_runs` are not scanned; and the model module
-  (`app/models/execution_run.py`) is not read for references at all.
+  (`app/models/execution_run.py`) is not read for references at all. It looks at who
+  creates a run, not at later changes: an `update(...)` of the column or an assignment
+  to a fetched row's `initiator` is not reported.
 - The keyword is required: both functions take `initiator` keyword-only with no
   default, so a call without it is a TypeError before anything is written; a value
   outside the set, and `unknown`, raise ValueError before anything is written;
