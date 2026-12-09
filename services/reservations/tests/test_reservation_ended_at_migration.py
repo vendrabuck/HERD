@@ -1,6 +1,6 @@
-"""Migration 0022 (issue #1938): reservations.ended_at and its fill for ended rows.
+"""Migration 0023 (issue #1938): reservations.ended_at and its fill for ended rows.
 
-0022 adds the column nullable with no default, then sets it to
+0023 adds the column nullable with no default, then sets it to
 `purpose_classify_requested_at` on every COMPLETED, CANCELLED, or FAILED row that holds
 that stamp and has no `ended_at` yet; a terminal row without the stamp and every live
 row stay NULL. The downgrade drops the column. The upgrade runs for real through
@@ -26,7 +26,7 @@ from alembic.script import ScriptDirectory
 from app.models.reservation import Reservation, ReservationStatus
 
 _RES_DIR = Path(__file__).resolve().parent.parent
-_MIGRATION_PATH = _RES_DIR / "migrations" / "versions" / "0022_reservation_ended_at.py"
+_MIGRATION_PATH = _RES_DIR / "migrations" / "versions" / "0023_reservation_ended_at.py"
 _spec = importlib.util.spec_from_file_location("reservation_ended_at", _MIGRATION_PATH)
 _migration = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_migration)
@@ -203,7 +203,7 @@ def test_the_migration_adds_the_column_the_model_declares():
     assert all(_COLUMN not in index.columns for index in Reservation.__table__.indexes)
 
 
-def test_reservations_chain_is_linear_and_0022_is_the_head_revising_0021():
+def test_reservations_chain_is_linear_and_0023_is_the_head_revising_0022():
     cfg = Config(str(_RES_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(_RES_DIR / "migrations"))
     # An unset path_separator is a DeprecationWarning, which
@@ -211,7 +211,7 @@ def test_reservations_chain_is_linear_and_0022_is_the_head_revising_0021():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
 
-    assert script.get_heads() == ["0022"]
-    assert script.get_revision("0022").down_revision == "0021"
+    assert script.get_heads() == ["0023"]
+    assert script.get_revision("0023").down_revision == "0022"
     on_disk = {p.stem.split("_", 1)[0] for p in (_RES_DIR / "migrations" / "versions").glob("*.py")}
     assert {r.revision for r in script.walk_revisions()} == on_disk

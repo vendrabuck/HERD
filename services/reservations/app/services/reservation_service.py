@@ -30,7 +30,19 @@ from herd_common.upstream_body import (
     UpstreamBodyUnusable,
     read_json_body,
 )
-from sqlalchemy import String, and_, cast, exists, false, func, null, or_, select, update
+from sqlalchemy import (
+    String,
+    and_,
+    cast,
+    exists,
+    false,
+    func,
+    literal,
+    null,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -3446,6 +3458,158 @@ async def set_purpose_category(
     await db.commit()
     await db.refresh(reservation)
     return reservation, False
+
+
+# The statuses in which the holder may declare or clear a long-running test
+# (RES-LONGRUN-2), the same two a PATCH may edit: before the row is provisioning and
+# while it is live, never once it has ended.
+LONG_RUNNING_STATUSES = frozenset({ReservationStatus.PENDING, ReservationStatus.ACTIVE})
+LONG_RUNNING_STATUS_REFUSAL = "Only a pending or active reservation can declare a long-running test"
+# How many times one request runs its conditional UPDATE when the read after a miss
+# finds the caller's row in one of LONG_RUNNING_STATUSES again (it was passing
+# through PENDING_PROVISION while the UPDATE ran).
+_LONG_RUNNING_WRITE_ATTEMPTS = 3
+
+
+class LongRunningStatusRefused(LookupError):
+    """The caller's reservation is not in one of LONG_RUNNING_STATUSES when the write
+    runs (RES-LONGRUN-2); nothing was written. A LookupError, so the router answers
+    409 like every other "the state moved under you" refusal."""
+
+    def __init__(self) -> None:
+        super().__init__(LONG_RUNNING_STATUS_REFUSAL)
+
+
+def stored_long_running_note(note: str | None) -> str | None:
+    """The note as stored (RES-LONGRUN-3): None for no note, an empty one, or one
+    holding only whitespace (`str.strip` leaves nothing), else the note exactly as
+    given, never trimmed."""
+    if note is None or not note.strip():
+        return None
+    return note
+
+
+async def _write_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, values: dict
+) -> bool:
+    """Write the long-running columns of the caller's reservation (RES-LONGRUN-4).
+
+    ONE conditional UPDATE keyed by the id, the owner, and the status, never a read
+    followed by an ORM set: it writes the two declaration columns and nothing else
+    (`updated_at` is assigned to itself to keep the model's `onupdate` from moving
+    it, so a clear of an undeclared row changes nothing), and so it cannot put back
+    a status a concurrent compare-and-swap moved or undo a concurrent PATCH's
+    columns. On
+    Postgres a status writer that holds the row makes it wait, and it then judges
+    the row that writer committed: a release, cancel, or auto-complete that commits
+    first leaves it matching nothing. Returns True when it wrote the row, False when
+    no row of that id belongs to the caller (the router's 404), and raises
+    LongRunningStatusRefused when the caller's row is in no status of
+    LONG_RUNNING_STATUSES. The miss is decided by one read after it; a read that
+    finds the row back in one of those statuses (the sweep's activation moves a
+    PENDING row through PENDING_PROVISION) runs the UPDATE again, up to
+    _LONG_RUNNING_WRITE_ATTEMPTS times in all, and then refuses.
+    """
+    for _ in range(_LONG_RUNNING_WRITE_ATTEMPTS):
+        result = await db.execute(
+            update(Reservation)
+            .where(
+                Reservation.id == reservation_id,
+                Reservation.user_id == user_id,
+                Reservation.status.in_(LONG_RUNNING_STATUSES),
+            )
+            .values(**values, updated_at=Reservation.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            return True
+        row = (
+            await db.execute(
+                select(Reservation.user_id, Reservation.status).where(
+                    Reservation.id == reservation_id
+                )
+            )
+        ).one_or_none()
+        if row is None or row.user_id != user_id:
+            return False
+        if row.status not in LONG_RUNNING_STATUSES:
+            raise LongRunningStatusRefused()
+    raise LongRunningStatusRefused()
+
+
+async def _commit_long_running(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    values: dict,
+    action: str,
+) -> Reservation | None:
+    """Run `_write_long_running` and commit, answering the row as written, or None
+    for the 404. The row is read inside the write's transaction, while the UPDATE
+    still holds it, so the answer is the row this write produced. Logs `action`
+    with the ids only, never the note."""
+    try:
+        wrote = await _write_long_running(db, reservation_id, user_id, values)
+    except LongRunningStatusRefused:
+        await db.rollback()
+        raise
+    if not wrote:
+        await db.rollback()
+        return None
+    reservation = (
+        await db.execute(
+            select(Reservation)
+            .where(Reservation.id == reservation_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    await db.commit()
+    logger.info(
+        "Reservation long-running test %s: %s",
+        "declared" if action == "reservation_long_running_declared" else "cleared",
+        reservation_id,
+        extra={
+            "action": action,
+            "reservation_id": str(reservation_id),
+            "user_id": str(user_id),
+        },
+    )
+    return reservation
+
+
+async def declare_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, note: str | None
+) -> Reservation | None:
+    """The holder declares, or re-declares, a long-running test (RES-LONGRUN-3):
+    `long_running_declared_at` becomes this request's clock when it was null and
+    keeps its time when it was set, and the note is replaced (None, an empty note,
+    or a whitespace-only one clear it)."""
+    now = datetime.now(timezone.utc)
+    declared_at = Reservation.long_running_declared_at
+    return await _commit_long_running(
+        db,
+        reservation_id,
+        user_id,
+        {
+            "long_running_declared_at": func.coalesce(declared_at, literal(now, declared_at.type)),
+            "long_running_note": stored_long_running_note(note),
+        },
+        "reservation_long_running_declared",
+    )
+
+
+async def clear_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID
+) -> Reservation | None:
+    """The holder clears the declaration (RES-LONGRUN-5): both columns become null,
+    also when nothing was declared."""
+    return await _commit_long_running(
+        db,
+        reservation_id,
+        user_id,
+        {"long_running_declared_at": None, "long_running_note": None},
+        "reservation_long_running_cleared",
+    )
 
 
 async def cancel_reservation(

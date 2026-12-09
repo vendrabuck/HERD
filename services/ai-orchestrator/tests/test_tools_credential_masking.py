@@ -18,6 +18,8 @@ import httpx
 import pytest
 from app.config import settings
 from app.services import tools
+from app.services.conversation_repo import _mask_replayed_tool_results
+from app.services.llm_provider import Message, TextBlock, ToolResultBlock, ToolUseBlock
 from app.services.tools import (
     CONFIG_WITHHELD_NOTE,
     ITEMS_WITHHELD_NOTE,
@@ -637,6 +639,100 @@ def test_a_replayed_documentation_result_is_resent_as_stored():
     stored = json.dumps({"text": f"Set the password {CANARY} in the UI."})
     assert tools.mask_replayed_tool_result("read_doc", stored) == stored
     assert tools.mask_replayed_tool_result("search_docs", stored) == stored
+
+
+REPLAYED_CONFIG = json.dumps({"config": f"hostname r1\npassword {CANARY}\n"})
+MASKED_CONFIG = json.dumps({"config": f"hostname r1\npassword {REDACTED_VALUE}\n"})
+# Manual text the line rule would cut, so a masked copy differs from the stored one.
+REPLAYED_MANUAL = json.dumps({"source": "herd-manual", "text": "Set the password in the UI."})
+
+
+def _turn(call_id: str, tool_name: str, content: str) -> list[Message]:
+    return [
+        Message(role="assistant", content=[ToolUseBlock(id=call_id, name=tool_name, input={})]),
+        Message(role="user", content=[ToolResultBlock(tool_use_id=call_id, content=content)]),
+        Message(role="assistant", content=[TextBlock(text="Done.")]),
+        Message(role="user", content=[TextBlock(text="next")]),
+    ]
+
+
+def _replayed_results(history: list[Message]) -> list[str]:
+    return [
+        block.content
+        for message in _mask_replayed_tool_results(history)
+        for block in message.content
+        if isinstance(block, ToolResultBlock)
+    ]
+
+
+@pytest.mark.parametrize("config_first", [True, False], ids=["config-first", "manual-first"])
+def test_a_reused_call_id_matches_each_result_to_the_call_right_before_it(config_first):
+    """A provider can reuse a call id in a later reply: each result is matched to the
+    call it answers, in the message right before it, so the configuration replays
+    masked and the manual as stored, whichever came first."""
+    config_turn = _turn("call_0", "get_device_current_config", REPLAYED_CONFIG)
+    manual_turn = _turn("call_0", "read_doc", REPLAYED_MANUAL)
+    history = config_turn + manual_turn if config_first else manual_turn + config_turn
+    assert tools.mask_replayed_tool_result("get_device_current_config", REPLAYED_MANUAL) != (
+        REPLAYED_MANUAL
+    )
+
+    expected = [MASKED_CONFIG, REPLAYED_MANUAL]
+    assert _replayed_results(history) == (expected if config_first else expected[::-1])
+
+
+def test_a_history_without_reused_ids_replays_as_each_result_is_masked_alone():
+    history = [
+        Message(
+            role="assistant",
+            content=[
+                ToolUseBlock(id="toolu_cfg", name="get_device_current_config", input={}),
+                ToolUseBlock(id="toolu_doc", name="read_doc", input={}),
+            ],
+        ),
+        Message(
+            role="user",
+            content=[
+                ToolResultBlock(tool_use_id="toolu_cfg", content=REPLAYED_CONFIG),
+                ToolResultBlock(tool_use_id="toolu_doc", content=REPLAYED_MANUAL),
+                ToolResultBlock(tool_use_id="toolu_unknown", content=REPLAYED_MANUAL),
+            ],
+        ),
+        Message(role="assistant", content=[TextBlock(text=f"It quotes {CANARY}.")]),
+    ]
+
+    replayed = _mask_replayed_tool_results(history)
+
+    assert _replayed_results(history) == [
+        MASKED_CONFIG,
+        REPLAYED_MANUAL,
+        tools.mask_replayed_tool_result(None, REPLAYED_MANUAL),
+    ]
+    assert replayed[0] == history[0]
+    assert replayed[2] == history[2]
+    assert history[1].content[0].content == REPLAYED_CONFIG
+
+
+DOC_CALL = ToolUseBlock(id="call_0", name="read_doc", input={})
+DOC_RESULT = ToolResultBlock(tool_use_id="call_0", content=REPLAYED_MANUAL)
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [
+            Message(role="assistant", content=[DOC_CALL]),
+            Message(role="user", content=[TextBlock(text="hm?")]),
+            Message(role="user", content=[DOC_RESULT]),
+        ],
+        [Message(role="user", content=[DOC_CALL]), Message(role="user", content=[DOC_RESULT])],
+    ],
+    ids=["two-messages-back", "in-a-user-message"],
+)
+def test_a_call_that_is_not_right_before_its_result_does_not_match_it(history):
+    """Only an assistant message right before the result's message holds the call it
+    answers; any other result is unmatched and masked."""
+    assert _replayed_results(history) == [tools.mask_replayed_tool_result(None, REPLAYED_MANUAL)]
 
 
 @pytest.mark.parametrize("content", [{"password": CANARY}, None, 7], ids=["dict", "none", "int"])

@@ -399,6 +399,338 @@ async def test_auto_complete_versus_release_stages_exactly_one_terminal_event(
     assert await sc.foreign_snapshot() == foreign_before
 
 
+# --- The long-running declaration against the status writers (issue #1943) -------
+#
+# RES-LONGRUN-4: the declaration is one conditional UPDATE keyed by id, owner, and
+# status, so a release that commits first leaves it matching nothing (409, nothing
+# written), and neither a release nor a PATCH undoes it or is undone by it. Each
+# overlap is staged, never left to timing (TESTING.md, issue #1473): the writer that
+# goes first is stopped inside its transaction, holding the row, and the other is
+# started and seen waiting on a lock in pg_stat_activity (by its own
+# application_name) before the first is let go. Every connection carries a 5 s
+# lock_timeout, so a regression fails instead of hanging.
+
+_WAIT_SECONDS = 5.0
+
+
+def _tagged_factory(tag: str):
+    engine = create_async_engine(
+        PG_DSN,
+        connect_args={
+            "server_settings": {
+                "search_path": "reservations",
+                "application_name": tag,
+                "lock_timeout": "5000",
+            }
+        },
+    )
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def _wait_until_waiting_on_a_lock(session_factory, tag: str) -> None:
+    deadline = asyncio.get_running_loop().time() + _WAIT_SECONDS
+    while True:
+        async with session_factory() as s:
+            waiting = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE application_name = :tag AND wait_event_type = 'Lock'"
+                    ),
+                    {"tag": tag},
+                )
+            ).scalar_one()
+        if waiting:
+            return
+        if asyncio.get_running_loop().time() > deadline:
+            pytest.fail(f"{tag} never waited on the row lock within {_WAIT_SECONDS} s")
+        await asyncio.sleep(0.02)
+
+
+async def _insert_active(session_factory, user_id) -> uuid.UUID:
+    rid = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    async with session_factory() as s:
+        s.add(
+            Reservation(
+                id=rid,
+                user_id=user_id,
+                device_ids=[str(uuid.uuid4())],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="live pg long-running",
+                start_time=now - timedelta(hours=1),
+                end_time=now + timedelta(hours=1),
+                status=ACTIVE,
+            )
+        )
+        await s.commit()
+    return rid
+
+
+async def _declaration(session_factory, rid):
+    async with session_factory() as s:
+        row = (
+            await s.execute(
+                select(
+                    Reservation.status,
+                    Reservation.purpose,
+                    Reservation.long_running_declared_at,
+                    Reservation.long_running_note,
+                ).where(Reservation.id == rid)
+            )
+        ).one()
+    return row.status, row.purpose, row.long_running_declared_at, row.long_running_note
+
+
+async def _foreign_declarations(session_factory, user_id):
+    async with session_factory() as s:
+        rows = await s.execute(
+            select(
+                Reservation.id,
+                Reservation.long_running_declared_at,
+                Reservation.long_running_note,
+            ).where(Reservation.user_id != user_id)
+        )
+        return {r.id: (r.long_running_declared_at, r.long_running_note) for r in rows}
+
+
+def _gated_enqueue(subject: str):
+    """An enqueue_event that, for `subject`, signals `inside` (the caller's status
+    UPDATE has run and holds the row) and waits for `go` before staging the event."""
+    from herd_common.outbox import enqueue_event as real_enqueue
+
+    inside = asyncio.Event()
+    go = asyncio.Event()
+    passed = []
+
+    async def gated(db, model, event_subject, payload, *args, **kwargs):
+        if event_subject == subject:
+            inside.set()
+            await asyncio.wait_for(go.wait(), _WAIT_SECONDS)
+            passed.append(event_subject)
+        return await real_enqueue(db, model, event_subject, payload, *args, **kwargs)
+
+    return gated, inside, go, passed
+
+
+async def test_a_declaration_waiting_on_a_release_answers_409_and_writes_nothing(
+    session_factory, scope
+):
+    from app.services.reservation_service import LongRunningStatusRefused, declare_long_running
+
+    sc, foreign_before = scope
+    foreign_declared = await _foreign_declarations(session_factory, sc.user_id)
+    rid = await _insert_active(session_factory, sc.user_id)
+    gated, inside, go, passed = _gated_enqueue("herd.reservations.completed")
+    tag = f"lr-declare-{uuid.uuid4().hex[:8]}"
+    declare_engine, declare_factory = _tagged_factory(tag)
+    inv = Inventory(flip_seconds=0)
+    p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
+
+    async def release():
+        async with session_factory() as db:
+            return await release_reservation(db, rid, sc.user_id, "tok")
+
+    async def declare():
+        async with declare_factory() as db:
+            return await declare_long_running(db, rid, sc.user_id, "lost the race")
+
+    try:
+        with p1, p2, p3, p4, p5, patch(f"{SVC}.enqueue_event", new=gated):
+            releasing = asyncio.create_task(release())
+            await asyncio.wait_for(inside.wait(), _WAIT_SECONDS)
+            declaring = asyncio.create_task(declare())
+            await _wait_until_waiting_on_a_lock(session_factory, tag)
+            assert not releasing.done()
+            go.set()
+            released = await asyncio.wait_for(releasing, _WAIT_SECONDS)
+            with pytest.raises(LongRunningStatusRefused):
+                await asyncio.wait_for(declaring, _WAIT_SECONDS)
+    finally:
+        go.set()
+        await declare_engine.dispose()
+
+    assert passed == ["herd.reservations.completed"]
+    assert released.status == COMPLETED
+    status, _purpose, declared_at, note = await _declaration(session_factory, rid)
+    assert (status, declared_at, note) == (COMPLETED, None, None)
+    assert len(await sc.events("herd.reservations.completed")) == 1
+    assert await sc.foreign_snapshot() == foreign_before
+    assert await _foreign_declarations(session_factory, sc.user_id) == foreign_declared
+
+
+async def test_a_release_waiting_on_a_declaration_keeps_it(session_factory, scope):
+    from app.services.reservation_service import _write_long_running
+
+    sc, foreign_before = scope
+    rid = await _insert_active(session_factory, sc.user_id)
+    tag = f"lr-release-{uuid.uuid4().hex[:8]}"
+    release_engine, release_factory = _tagged_factory(tag)
+    inv = Inventory(flip_seconds=0)
+    p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
+    when = datetime.now(timezone.utc)
+
+    async def release():
+        async with release_factory() as db:
+            return await release_reservation(db, rid, sc.user_id, "tok")
+
+    try:
+        with p1, p2, p3, p4, p5:
+            async with session_factory() as holder:
+                wrote = await _write_long_running(
+                    holder,
+                    rid,
+                    sc.user_id,
+                    {"long_running_declared_at": when, "long_running_note": "declared first"},
+                )
+                assert wrote is True
+                releasing = asyncio.create_task(release())
+                await _wait_until_waiting_on_a_lock(session_factory, tag)
+                await holder.commit()
+            released = await asyncio.wait_for(releasing, _WAIT_SECONDS)
+    finally:
+        await release_engine.dispose()
+
+    assert released.status == COMPLETED
+    status, _purpose, declared_at, note = await _declaration(session_factory, rid)
+    assert (status, declared_at, note) == (COMPLETED, when, "declared first")
+    assert len(await sc.events("herd.reservations.completed")) == 1
+    assert await sc.foreign_snapshot() == foreign_before
+
+
+async def test_a_declaration_and_a_patch_in_either_order_keep_both(session_factory, scope):
+    from app.schemas.reservation import ReservationUpdate
+    from app.services.reservation_service import (
+        _write_long_running,
+        declare_long_running,
+        update_reservation,
+    )
+
+    sc, foreign_before = scope
+
+    # The PATCH holds the row (its status guard ran, its event waits at the gate)
+    # while the declaration waits.
+    first = await _insert_active(session_factory, sc.user_id)
+    gated, inside, go, _passed = _gated_enqueue("herd.reservations.updated")
+    tag = f"lr-after-patch-{uuid.uuid4().hex[:8]}"
+    declare_engine, declare_factory = _tagged_factory(tag)
+
+    async def patch_purpose(rid, factory):
+        async with factory() as db:
+            return await update_reservation(
+                db, rid, sc.user_id, ReservationUpdate(purpose="patched"), token="tok"
+            )
+
+    async def declare():
+        async with declare_factory() as db:
+            return await declare_long_running(db, first, sc.user_id, "after the patch")
+
+    try:
+        with patch(f"{SVC}.enqueue_event", new=gated):
+            patching = asyncio.create_task(patch_purpose(first, session_factory))
+            await asyncio.wait_for(inside.wait(), _WAIT_SECONDS)
+            declaring = asyncio.create_task(declare())
+            await _wait_until_waiting_on_a_lock(session_factory, tag)
+            go.set()
+            await asyncio.wait_for(patching, _WAIT_SECONDS)
+            declared = await asyncio.wait_for(declaring, _WAIT_SECONDS)
+    finally:
+        go.set()
+        await declare_engine.dispose()
+    assert declared.long_running_note == "after the patch"
+    status, purpose, declared_at, note = await _declaration(session_factory, first)
+    assert (status, purpose, note) == (ACTIVE, "patched", "after the patch")
+    assert declared_at is not None
+
+    # The declaration holds the row while the PATCH waits.
+    second = await _insert_active(session_factory, sc.user_id)
+    tag = f"lr-patch-after-{uuid.uuid4().hex[:8]}"
+    patch_engine, patch_factory = _tagged_factory(tag)
+    when = datetime.now(timezone.utc)
+    try:
+        async with session_factory() as holder:
+            assert await _write_long_running(
+                holder,
+                second,
+                sc.user_id,
+                {"long_running_declared_at": when, "long_running_note": "before the patch"},
+            )
+            patching = asyncio.create_task(patch_purpose(second, patch_factory))
+            await _wait_until_waiting_on_a_lock(session_factory, tag)
+            await holder.commit()
+        patched = await asyncio.wait_for(patching, _WAIT_SECONDS)
+    finally:
+        await patch_engine.dispose()
+    assert patched.purpose == "patched"
+    assert await _declaration(session_factory, second) == (
+        ACTIVE,
+        "patched",
+        when,
+        "before the patch",
+    )
+    assert await sc.foreign_snapshot() == foreign_before
+
+
+async def test_a_release_and_a_declaration_released_together_never_leave_a_late_declaration(
+    session_factory, scope
+):
+    """Both wait behind a third session's row lock and are let go together; whichever
+    the database lets in first, a declaration that answered 409 wrote nothing, and
+    one that answered 200 is on the row the release completed."""
+    from app.services.reservation_service import LongRunningStatusRefused, declare_long_running
+
+    sc, foreign_before = scope
+    inv = Inventory(flip_seconds=0)
+    p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
+    outcomes = set()
+    for trial in range(6):
+        rid = await _insert_active(session_factory, sc.user_id)
+        release_tag = f"lr-r{trial}-{uuid.uuid4().hex[:8]}"
+        declare_tag = f"lr-d{trial}-{uuid.uuid4().hex[:8]}"
+        release_engine, release_factory = _tagged_factory(release_tag)
+        declare_engine, declare_factory = _tagged_factory(declare_tag)
+
+        async def release():
+            async with release_factory() as db:
+                return await release_reservation(db, rid, sc.user_id, "tok")
+
+        async def declare():
+            async with declare_factory() as db:
+                try:
+                    return await declare_long_running(db, rid, sc.user_id, "together")
+                except LongRunningStatusRefused:
+                    return None
+
+        try:
+            with p1, p2, p3, p4, p5:
+                async with session_factory() as holder:
+                    await holder.execute(
+                        select(Reservation.id).where(Reservation.id == rid).with_for_update()
+                    )
+                    tasks = [asyncio.create_task(release()), asyncio.create_task(declare())]
+                    if trial % 2:
+                        tasks.reverse()
+                    await _wait_until_waiting_on_a_lock(session_factory, release_tag)
+                    await _wait_until_waiting_on_a_lock(session_factory, declare_tag)
+                    await holder.commit()
+                results = await asyncio.wait_for(asyncio.gather(*tasks), _WAIT_SECONDS)
+        finally:
+            await release_engine.dispose()
+            await declare_engine.dispose()
+        released = next(r for r in results if r is not None and r.status == COMPLETED)
+        declared = [r for r in results if r is not released]
+        status, _purpose, declared_at, note = await _declaration(session_factory, rid)
+        assert status == COMPLETED and released.status == COMPLETED
+        if declared[0] is None:
+            assert (declared_at, note) == (None, None)
+            outcomes.add("refused")
+        else:
+            assert note == "together" and declared_at is not None
+            outcomes.add("declared")
+    assert await sc.foreign_snapshot() == foreign_before
+    assert outcomes
+
+
 # --- The real end is the winner's clock (issue #1938, RES-STATUS-4) ---------------------
 
 # Each party's clock: release and cancel read `datetime.now` in reservation_service, so
@@ -454,7 +786,7 @@ def _party_engine(app_name: str):
     )
 
 
-async def _insert_active(session_factory, sc) -> uuid.UUID:
+async def _insert_active_with_devices(session_factory, sc) -> uuid.UUID:
     rid = uuid.uuid4()
     async with session_factory() as s:
         s.add(
@@ -526,7 +858,7 @@ async def _ended_at_of(session_factory, rid):
 @pytest.mark.parametrize("first", ["release", "sweep"])
 async def test_release_racing_the_sweep_stores_the_winners_end(session_factory, scope, first):
     sc, foreign_before = scope
-    rid = await _insert_active(session_factory, sc)
+    rid = await _insert_active_with_devices(session_factory, sc)
     release_clock = datetime.now(timezone.utc).replace(microsecond=111111)
     sweep_clock = release_clock + timedelta(seconds=17, microseconds=111111)
 
@@ -565,7 +897,7 @@ async def test_release_racing_the_sweep_stores_the_winners_end(session_factory, 
 @pytest.mark.parametrize("first", ["cancel", "release"])
 async def test_cancel_racing_release_stores_the_winners_end(session_factory, scope, first):
     sc, foreign_before = scope
-    rid = await _insert_active(session_factory, sc)
+    rid = await _insert_active_with_devices(session_factory, sc)
     cancel_clock = datetime.now(timezone.utc).replace(microsecond=222222)
     release_clock = cancel_clock + timedelta(seconds=29, microseconds=111111)
 

@@ -19,6 +19,8 @@ from app.services.llm_provider import (
     Message,
     ProviderResponse,
     TextBlock,
+    ToolChoiceAuto,
+    ToolChoiceNone,
     ToolResultBlock,
     ToolUseBlock,
     Usage,
@@ -291,12 +293,13 @@ async def test_stop_reason_normalization_routes_into_loop():
 
 
 @pytest.mark.asyncio
-async def test_loop_drops_tools_in_iteration_cap_followup_call():
-    """When the iteration cap is hit, the final call must be sent with no tools.
-    This is the safety hatch that prevents an infinite loop, and breakage shows
-    up only as a higher-than-expected token bill or runaway behavior."""
+async def test_loop_refuses_tool_use_in_iteration_cap_followup_call():
+    """When the iteration cap is hit, the final call is sent with the tools the loop
+    offered and a tool choice of none (AI-LOOP-3): its history holds the turn's tool
+    call and result, so it names the tool they use, and the choice forbids another
+    tool round."""
     # max_iterations=1: exactly one looped call (which keeps asking for tools),
-    # then the final tools=None followup.
+    # then the final followup with tool use refused.
     tool_use_resp = ProviderResponse(
         content=[ToolUseBlock(id="toolu_x", name="get_device", input={"device_id": "d-1"})],
         stop_reason="tool_use",
@@ -325,5 +328,8 @@ async def test_loop_drops_tools_in_iteration_cap_followup_call():
     assert result.answer == "ran out of turns"
     assert result.stop_reason == "end_turn"
     assert result.iteration == 1
-    # The second call (post-cap) must have tools=None.
-    assert provider.calls[1].tools is None
+    # The second call (post-cap) sends the loop's tools with a tool choice of none.
+    assert provider.calls[1].tools == provider.calls[0].tools
+    assert "get_device" in {t.name for t in provider.calls[1].tools}
+    assert provider.calls[0].tool_choice == ToolChoiceAuto()
+    assert provider.calls[1].tool_choice == ToolChoiceNone()

@@ -86,10 +86,13 @@ def test_tool_choice_specific_tool():
     }
 
 
-def test_tool_choice_none_in_translation_raises():
-    """ToolChoiceNone should be filtered by the caller; the helper rejects it."""
-    with pytest.raises(AIError):
-        _tool_choice_to_openai(ToolChoiceNone())
+def test_tool_choice_none():
+    assert _tool_choice_to_openai(ToolChoiceNone()) == "none"
+
+
+def test_an_unknown_tool_choice_raises():
+    with pytest.raises(AIError, match="unsupported tool_choice: object"):
+        _tool_choice_to_openai(object())
 
 
 @pytest.mark.asyncio
@@ -147,14 +150,48 @@ async def test_call_maps_raw_httpx_transport_error_to_unavailable():
         )
 
 
+_TOOL = ToolSchema(name="x", description="x", input_schema={"type": "object"})
+
+
 @pytest.mark.asyncio
-async def test_call_drops_tools_and_tool_choice_when_none():
+@pytest.mark.parametrize(
+    ("choice", "wire"),
+    [
+        (ToolChoiceAuto(), "auto"),
+        (ToolChoiceRequired(), "required"),
+        (ToolChoiceTool(name="x"), {"type": "function", "function": {"name": "x"}}),
+        (ToolChoiceNone(), "none"),
+    ],
+)
+async def test_every_tool_choice_is_sent_with_the_tools(choice, wire):
+    """AI-LOOP-3: a tool choice of none still sends the tools (a history holding
+    tool_calls is sent with the tools they name) plus "none", which forbids a
+    call; every other choice sends the tools and its own form."""
     provider, create_mock = _provider_with_response(_sdk_completion(content="ok"))
     await provider.call(
         system="sys",
         messages=[Message(role="user", content=[TextBlock(text="hi")])],
-        tools=[ToolSchema(name="x", description="x", input_schema={"type": "object"})],
-        tool_choice=ToolChoiceNone(),
+        tools=[_TOOL],
+        tool_choice=choice,
+        max_tokens=100,
+        timeout_s=None,
+    )
+    kwargs = create_mock.call_args.kwargs
+    assert kwargs["tools"] == [_tool_to_openai(_TOOL)]
+    assert kwargs["tool_choice"] == wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "choice", [ToolChoiceAuto(), ToolChoiceRequired(), ToolChoiceTool(name="x"), ToolChoiceNone()]
+)
+async def test_without_tools_no_tool_field_is_sent(choice):
+    provider, create_mock = _provider_with_response(_sdk_completion(content="ok"))
+    await provider.call(
+        system="sys",
+        messages=[Message(role="user", content=[TextBlock(text="hi")])],
+        tools=None,
+        tool_choice=choice,
         max_tokens=100,
         timeout_s=None,
     )

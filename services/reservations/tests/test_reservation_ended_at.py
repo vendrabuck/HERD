@@ -752,7 +752,7 @@ class _EndedAtScan(ast.NodeVisitor):
     target held in a name bound outside the function or in a parameter (read as
     live), and `ended_at=` given a name that holds None; assignment targets of `for`,
     `with ... as`, and comprehensions; a write placed inside a helper's own body. Only
-    `services/reservations/app/` is scanned: not its migrations (0022's fill writes
+    `services/reservations/app/` is scanned: not its migrations (0023's fill writes
     the column by design), its tests, the repository's scripts, or other services,
     which never write the reservations schema. The helper's own run-time check
     (RES-STATUS-4) refuses a terminal claim with no time and a live claim with one

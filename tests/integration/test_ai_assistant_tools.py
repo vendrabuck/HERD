@@ -34,6 +34,7 @@ answer prove that every result made the round trip. No gate runs the `ai_model`
 tests any more; they are the opt-in `make test-integration-ai`.
 """
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -556,6 +557,81 @@ async def test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock(
     assert follow_up["conversation_id"] == body["conversation_id"]
     assert [(c["name"], c["error"]) for c in follow_up["tool_calls"]] == [("get_device", None)]
     assert follow_up["answer"] == f"herd-ai-mock answer: the device is named {device['name']}"
+
+
+async def _turn_on_the_mock(base_url, admin_token, reservation_id, path, body) -> dict:
+    """One assistant turn through the gateway, buffered (`assistant`) or streamed
+    (`assistant/stream`, the body of its closing `done` frame), asserted 200."""
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/reservations/{reservation_id}/{path}",
+            json=body,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    if path == "assistant":
+        return resp.json()
+    event, data = resp.text.strip().split("\n\n")[-1].splitlines()
+    assert event == "event: done", resp.text
+    return json.loads(data.removeprefix("data: "))
+
+
+@pytest.mark.parametrize("path", ["assistant", "assistant/stream"])
+async def test_a_reply_ending_the_turn_with_a_call_replays_on_the_mock(
+    base_url, admin_token, admin_reservation, path
+):
+    """Issue #1929 (AI-LOOP-9): the end-with-call script answers with text and a
+    get_device call under the stop reason that ends a turn. The loop dispatches no
+    call, stores the reply without it, and the next turn of the same conversation
+    replays that history to the mock, which refuses a history holding a call without
+    its result (the provider's 400), so a stored call would fail that turn with 502
+    `Assistant call failed`. The next turn reads the device, so a tool round on top of
+    the replayed history pairs too."""
+    require_ai_mock()
+    mock = ai_mock_module()
+    reservation, device = admin_reservation
+
+    first = await _turn_on_the_mock(
+        base_url,
+        admin_token,
+        reservation["id"],
+        path,
+        {"question": f"herd-ai-mock:end-with-call {device['id']}"},
+    )
+
+    assert first["answer"] == mock.END_WITH_CALL_ANSWER, first
+    assert first["tool_calls"] == []
+    assert first["tool_iterations"] == 1
+    assert first["stop_reason"] == "end_turn"
+    assert first["model"] == ai_mock_settings()["AI_MODEL"]
+    assert first["conversation_id"]
+
+    follow_up = await _ask_on_the_mock_in(
+        base_url,
+        admin_token,
+        reservation["id"],
+        f"herd-ai-mock:read {device['id']}",
+        first["conversation_id"],
+    )
+
+    assert follow_up["conversation_id"] == first["conversation_id"]
+    assert [(c["name"], c["error"]) for c in follow_up["tool_calls"]] == [("get_device", None)]
+    assert follow_up["tool_iterations"] == 2
+    assert follow_up["answer"] == f"herd-ai-mock answer: the device is named {device['name']}"
+
+
+async def _ask_on_the_mock_in(base_url, admin_token, reservation_id, question, conversation_id):
+    """`_ask_on_the_mock` for a later turn of an existing conversation."""
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/reservations/{reservation_id}/assistant",
+            json={"question": question, "conversation_id": conversation_id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
+    body = resp.json()
+    assert body["stop_reason"] == "end_turn"
+    return body
 
 
 async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(

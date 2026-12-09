@@ -1,4 +1,4 @@
-"""Postgres-live proof of migration 0022 (issue #1938) on a used database.
+"""Postgres-live proof of migration 0023 (issue #1938) on a used database.
 
 The SQLite suite (`test_reservation_ended_at_migration.py`) pins the rule; this one runs
 the revision where the stack runs it: the native `reservationstatus` enum (the fill's
@@ -58,7 +58,7 @@ _MIGRATION_PATH = (
     Path(__file__).resolve().parent.parent
     / "migrations"
     / "versions"
-    / "0022_reservation_ended_at.py"
+    / "0023_reservation_ended_at.py"
 )
 _spec = importlib.util.spec_from_file_location("reservation_ended_at", _MIGRATION_PATH)
 _migration = importlib.util.module_from_spec(_spec)
@@ -90,7 +90,7 @@ async def pg_engine():
 
 
 def _expected(status: str, stamp: datetime | None) -> datetime | None:
-    """0022's rule, restated so the test does not take its expectation from the
+    """0023's rule, restated so the test does not take its expectation from the
     migration under test."""
     return stamp if status in _TERMINAL and stamp is not None else None
 
@@ -127,7 +127,7 @@ def _run(step):
     return _sync
 
 
-async def test_migration_0022_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database(
+async def test_migration_0023_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database(
     pg_engine, monkeypatch
 ):
     # Qualified the way the stack runs it (DB_SCHEMA=reservations).

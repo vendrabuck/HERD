@@ -23,6 +23,10 @@ from app.database import Base
 _schema = settings.db_schema or None
 _fk_prefix = f"{settings.db_schema}." if settings.db_schema else ""
 
+# The most characters a reservation's long-running note holds (issue #1943): the
+# column's width and the request's bound (column_text) are this one value.
+LONG_RUNNING_NOTE_MAX_LENGTH = 200
+
 
 def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
     """Coerce a device id to UUID so the proxy tolerates str or UUID inputs.
@@ -133,7 +137,7 @@ class Reservation(Base):
     # transition, with the clock its caller read before the claim; a non-terminal
     # claim never writes it and a lost claim writes nothing, so a live row reads
     # NULL and a terminal row keeps the value its one winning transition wrote.
-    # Migration 0022 filled it for rows already terminal from
+    # Migration 0023 filled it for rows already terminal from
     # purpose_classify_requested_at (never earlier than the real end) and left the
     # rest NULL. The utilization report counts a reservation to the earlier of
     # end_time and this.
@@ -178,6 +182,18 @@ class Reservation(Base):
     # left from an earlier marker only sorts that row earlier among the stamped ones.
     pending_fork_prune_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # The holder's declaration that the reservation is running a long unattended test
+    # (issue #1943, migration 0022). Both NULL means not declared. Written only by
+    # _write_long_running (the holder's PUT and DELETE /{id}/long-running), one
+    # conditional UPDATE each; declared_at keeps the first declaration's time until a
+    # clear, and the note is the holder's text, stored as given (an empty or
+    # whitespace-only note is NULL).
+    long_running_declared_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    long_running_note: Mapped[str | None] = mapped_column(
+        String(LONG_RUNNING_NOTE_MAX_LENGTH), nullable=True
     )
 
     # Devices live in the `reservation_devices` join table (single source of truth).

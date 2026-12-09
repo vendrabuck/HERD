@@ -107,6 +107,18 @@ export interface Reservation {
   purpose_suggestion_withheld?: boolean;
   purpose_suggested_at?: string | null;
   purpose_suggestion_dismissed_at?: string | null;
+  // The holder's long-running test declaration (issue #1943, RES-LONGRUN-6): when
+  // it was first declared and the holder's note, both null when not declared.
+  // Always present in backend responses; optional so fixtures and cached
+  // responses from before the feature stay valid.
+  long_running_declared_at?: string | null;
+  long_running_note?: string | null;
+}
+
+// Body of PUT /reservations/{id}/long-running (issue #1943). A null note clears
+// the note and keeps the declaration.
+export interface LongRunningDeclaration {
+  note: string | null;
 }
 
 export interface ReservationCreate {

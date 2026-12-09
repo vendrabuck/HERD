@@ -194,7 +194,17 @@ function ReservationRow({
         {reservation.owner_name || reservation.user_id.slice(0, 8)}
       </td>
       <td className="px-2.5 py-3 text-sm">
-        <StatusBadge status={reservation.status} />
+        {/* The holder's long-running test declaration (issue #1943,
+            RES-LONGRUN-7): a reservation busy on purpose is marked beside its
+            status, never left to read as idle. */}
+        <div className="flex flex-wrap items-center gap-1">
+          <StatusBadge status={reservation.status} />
+          {reservation.long_running_declared_at && (
+            <span className="text-xs px-1.5 py-0.5 rounded border border-gray-300 text-gray-700 font-medium whitespace-nowrap">
+              Long-running test
+            </span>
+          )}
+        </div>
       </td>
       <td className="px-2.5 py-3 text-sm font-mono text-gray-500 tabular-nums">
         {reservation.topology_id ? reservation.topology_id.slice(0, 8) : "-"}

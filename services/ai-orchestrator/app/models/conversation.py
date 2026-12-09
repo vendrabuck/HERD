@@ -5,8 +5,11 @@ rendered once at conversation creation and persisted as the first user
 message; subsequent turns append messages. Eviction (turn cap + token
 budget) and TTL sweeping happen at the repository layer; the models here
 are intentionally schemaless on content (Anthropic-style content blocks
-are persisted as JSON so the route can replay them verbatim into the
-provider call).
+are persisted as JSON so the route can replay them into the provider call
+as stored, save two changes `conversation_repo.load_messages` makes to
+what it resends, never to the rows: a tool call that the next message does
+not answer is left out (AI-LOOP-9), and every tool result but a
+documentation tool's is masked again (AI-TOOL-13); AI-CONV-7).
 """
 
 from __future__ import annotations

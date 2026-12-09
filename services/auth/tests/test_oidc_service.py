@@ -44,11 +44,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import gzip
 import hashlib
 import hmac
 import json
 import logging
+import platform
 import ssl
 import string
 import threading
@@ -1956,6 +1958,14 @@ async def test_misses_arriving_during_an_in_flight_fetch_older_than_the_floor_re
 # parsing that very document in the case's thread, never by a flag in the table. The
 # product call runs deeper in its thread's stack than the search ran in its fresh one,
 # so it refuses at that depth too (it refuses no later than the search does).
+#
+# The thread's stack must really be `_STACK_BYTES` (issue #1895). glibc hands a new
+# thread a freed stack from its cache when one is at least the size asked for and at
+# most four times it, so after another test's threads end with the default 8 MiB, a
+# thread asked for 4 MiB can get 8 MiB; 3.14 sizes its check from the stack the thread
+# really has, and the search found 43,470 levels on 3.14.0 where a 4 MiB stack gives
+# 21,625. `_in_a_thread_with_a_fixed_stack` reads the stack each thread got and runs
+# the check only in one that has `_STACK_BYTES`.
 
 # 4 MiB, not the 8 MiB of the herd_common tests: a deep object at the depth an 8 MiB
 # thread reaches on 3.14.3 (about 52,000 levels, 310 KB) is past the JWKS ceiling of
@@ -2039,18 +2049,72 @@ def _search_depth(kind: str) -> int:
     return too_deep
 
 
-def _in_a_thread_with_a_fixed_stack(check):
-    """Run `check()` in a thread with a `_STACK_BYTES` stack and return its result;
-    re-raise what it raised (the `services/common/tests/test_validation_errors.py`
-    pattern, so `ulimit -s` cannot move a depth either)."""
-    results: list = []
-    raised: list[BaseException] = []
+# The most threads `_in_a_thread_with_a_fixed_stack` starts for one check. Each one
+# whose stack is larger than asked is held until the check ends, so the C library
+# cannot hand that stack out again; glibc's cache of freed stacks holds 40 MiB by
+# default, at most ten stacks it would hand to a 4 MiB request.
+_MAX_STACK_TRIES = 32
+
+
+def _thread_stack_bytes() -> int | None:
+    """The calling thread's stack size as the C library reports it
+    (`pthread_getattr_np`, the call CPython 3.14 sizes its stack check from), or None
+    where the C library is not glibc or has no such call: the stack cache this check
+    exists for is glibc's, and only glibc reports exactly the size asked, so elsewhere
+    the check runs as before and no ctypes call is made."""
+    if platform.libc_ver()[0] != "glibc":
+        return None
+    libc = ctypes.CDLL(None)
+    getattr_np = getattr(libc, "pthread_getattr_np", None)
+    if getattr_np is None:
+        return None
+    libc.pthread_self.restype = ctypes.c_ulong
+    getattr_np.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+    attr = ctypes.create_string_buffer(256)  # pthread_attr_t is 56 or 64 bytes
+    assert getattr_np(libc.pthread_self(), attr) == 0
+    try:
+        size = ctypes.c_size_t()
+        assert libc.pthread_attr_getstacksize(attr, ctypes.byref(size)) == 0
+        return size.value
+    finally:
+        libc.pthread_attr_destroy(attr)
+
+
+@dataclass
+class _StackTry:
+    """One thread `_in_a_thread_with_a_fixed_stack` started: whether its stack is
+    `_STACK_BYTES` (`fits`, set before `decided`), and what its check returned or
+    raised; an error reading the stack size is raised too, set before `decided`."""
+
+    decided: threading.Event = field(default_factory=threading.Event)
+    fits: bool = False
+    results: list = field(default_factory=list)
+    raised: list = field(default_factory=list)
+
+
+def _start_with_a_fixed_stack(
+    check, release: threading.Event
+) -> tuple[threading.Thread, _StackTry]:
+    """Start a thread asked for a `_STACK_BYTES` stack. If it got that stack it runs
+    `check()`; if not, it waits for `release` without running anything."""
+    attempt = _StackTry()
 
     def run() -> None:
         try:
-            results.append(check())
+            size = _thread_stack_bytes()
+            attempt.fits = size is None or size == _STACK_BYTES
         except BaseException as exc:  # handed back to the test's own thread
-            raised.append(exc)
+            attempt.raised.append(exc)
+        attempt.decided.set()
+        if attempt.raised:
+            return
+        if not attempt.fits:
+            release.wait()
+            return
+        try:
+            attempt.results.append(check())
+        except BaseException as exc:  # handed back to the test's own thread
+            attempt.raised.append(exc)
 
     previous = threading.stack_size(_STACK_BYTES)
     try:
@@ -2058,10 +2122,33 @@ def _in_a_thread_with_a_fixed_stack(check):
         thread.start()
     finally:
         threading.stack_size(previous)
-    thread.join()
-    if raised:
-        raise raised[0]
-    return results[0]
+    attempt.decided.wait()
+    return thread, attempt
+
+
+def _in_a_thread_with_a_fixed_stack(check):
+    """Run `check()` in a thread whose stack is `_STACK_BYTES` and return its result;
+    re-raise what it raised (the `services/common/tests/test_validation_errors.py`
+    pattern, so `ulimit -s` cannot move a depth either). A thread the C library gave
+    a larger stack (a cached one, see the depth notes above) runs nothing and is held
+    until the check ends, and another is started (issue #1895)."""
+    release = threading.Event()
+    held: list[threading.Thread] = []
+    try:
+        for _ in range(_MAX_STACK_TRIES):
+            thread, attempt = _start_with_a_fixed_stack(check, release)
+            if not attempt.fits and not attempt.raised:
+                held.append(thread)
+                continue
+            thread.join()
+            if attempt.raised:
+                raise attempt.raised[0]
+            return attempt.results[0]
+        raise AssertionError(f"no thread got a {_STACK_BYTES}-byte stack in {_MAX_STACK_TRIES}")
+    finally:
+        release.set()
+        for thread in held:
+            thread.join()
 
 
 def _deep(kind: str) -> bytes:
