@@ -1679,6 +1679,8 @@ async def test_build_report_skips_malformed_device_id_defensively():
     fake.topology_type = TopologyType.PHYSICAL
     fake.start_time = NOW + timedelta(hours=1)
     fake.end_time = NOW + timedelta(hours=2)
+    # No real end recorded (issue #1938): counts to end_time.
+    fake.ended_at = None
     fake.device_ids = ["not-a-uuid", str(DEVICE_A)]
     fake.purpose_category = None
 

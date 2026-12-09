@@ -274,13 +274,13 @@ def _racing_claim(rid, winner_status):
     real = svc._claim_status_transition
     fired = {"n": 0}
 
-    async def wrapper(db, reservation_id, expected, new_status):
+    async def wrapper(db, reservation_id, expected, new_status, *, ended_at=None):
         if fired["n"] == 0:
             fired["n"] += 1
             await _set_status_on_second_session(rid, winner_status)
             wrapper.after_winner = await _columns(rid)
         expected = tuple(expected)
-        won = await real(db, reservation_id, expected, new_status)
+        won = await real(db, reservation_id, expected, new_status, ended_at=ended_at)
         wrapper.attempts.append((expected, new_status, won))
         return won
 
@@ -404,10 +404,16 @@ async def test_release_win_completes_stages_one_event_and_releases(seams):
 
 async def test_claim_status_transition_matches_only_expected_statuses():
     rid = await _insert(ACTIVE)
+    # A terminal claim carries its real end (RES-STATUS-4).
+    end = datetime.now(timezone.utc)
     async with TestSessionLocal() as db:
-        assert not await svc._claim_status_transition(db, rid, (PENDING, PROVISION), CANCELLED)
-        assert await svc._claim_status_transition(db, rid, (PENDING, ACTIVE), CANCELLED)
-        assert not await svc._claim_status_transition(db, rid, (ACTIVE,), COMPLETED)
+        assert not await svc._claim_status_transition(
+            db, rid, (PENDING, PROVISION), CANCELLED, ended_at=end
+        )
+        assert await svc._claim_status_transition(
+            db, rid, (PENDING, ACTIVE), CANCELLED, ended_at=end
+        )
+        assert not await svc._claim_status_transition(db, rid, (ACTIVE,), COMPLETED, ended_at=end)
         await db.commit()
     assert (await _row(rid)).status == CANCELLED
 
@@ -417,7 +423,9 @@ async def test_claim_provision_transition_is_the_pending_provision_wrapper():
     b = await _insert(ACTIVE)
     async with TestSessionLocal() as db:
         assert await svc._claim_provision_transition(db, a, ACTIVE)
-        assert not await svc._claim_provision_transition(db, b, CANCELLED)
+        assert not await svc._claim_provision_transition(
+            db, b, CANCELLED, ended_at=datetime.now(timezone.utc)
+        )
         await db.commit()
     assert (await _row(b)).status == ACTIVE
 

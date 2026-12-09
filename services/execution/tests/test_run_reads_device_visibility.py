@@ -89,6 +89,7 @@ async def _seed_run(device_id: uuid.UUID, *, with_command: bool = False) -> uuid
             user_id=uuid.uuid4(),
             input_params={"HERD_device_name": "switch"},
             reservation_id=RESERVATION_ID,
+            initiator="user",
         )
         if with_command:
             await insert_command_log(session, run.id, [{"command": "show run", "response": "x"}])

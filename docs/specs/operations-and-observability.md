@@ -1667,7 +1667,8 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_warn_if_concurrency_exceeds_pool`) \
   Pinned by: `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_bounds_concurrency_to_k`, `test_run_tick_default_concurrency_is_sequential`, `test_concurrency_over_thread_pool_warns`, `test_concurrency_at_pool_size_does_not_warn`)
 - **OPS-POLL-7.** A poll reads the device and its template, then runs the driver's
-  `login`, `status`, and `logout` as the nil user: a read failure (a device inventory
+  `login`, `status`, and `logout` as the nil user, each run's initiator `health_poll`
+  (CFG-RUN-10): a read failure (a device inventory
   answered with `field_data_withheld` true included, which runs no driver,
   CFG-EXEC-17) or a failed `login` is `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
   raising `logout` changes nothing. Success is judged by the driver result, not only the
@@ -2463,13 +2464,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` or `end` answers 5xx (issue #1523). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
-- **OPS-REPORT-2.** A reservation counts for the hours it overlaps the window, clipped to
-  the window; one with no overlap is skipped. The report query loads only reservations
-  that end after the window's start and start before its end, in a status the user,
-  device, or fleet section counts; a zero-length reservation inside the window is loaded
-  and skipped. \
+- **OPS-REPORT-2.** A reservation counts for the hours from its `start_time` to its real
+  end, clipped to the window: the real end is the earlier of `end_time` and `ended_at`
+  (`reservations.md` RES-STATUS-4), or `end_time` when `ended_at` is null (issue #1938).
+  So a reservation released or cancelled early counts only up to that instant, and one
+  the sweep completed after its `end_time` counts no more than its booking. One with no
+  hours in the window, including one that ended at or before its own start or before
+  the window opens, is skipped: it adds nothing to any section, its reservation count
+  included, and never a negative number. Every section takes these hours: user, device
+  (reserved and transit), topology type, day, group, purpose, and fleet. The report query
+  loads only reservations whose booked window ends after the window's start and starts
+  before its end, in a status the user, device, or fleet section counts; a zero-length
+  reservation inside the window, and one whose real end makes it zero, is loaded and
+  skipped. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`); `services/reservations/tests/test_report_real_end.py` (`test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end`, `test_every_section_counts_an_early_release_to_its_real_end`, `test_the_report_route_counts_an_early_release_to_its_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_the_report_counts_an_ended_at_written_at_an_offset_as_its_instant`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 - **OPS-REPORT-3.** Without `status`, the user, device, topology type, day, group, and
   purpose sections count only `COMPLETED` reservations and the fleet section counts
   `ACTIVE` and `COMPLETED`; a given `status` list applies to every section. \
@@ -2480,7 +2489,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` and `end` may carry any UTC offset, and a value without one is UTC (never the
   host's zone): both routes convert the bounds to UTC before anything reads them, and
   the split converts on its own, so its slices are positive, contiguous, and sum to the
-  overlap, the day hours sum to `total_hours` within the four-decimal rounding of each
+  hours OPS-REPORT-2 counts, the day hours sum to `total_hours` within the four-decimal rounding of each
   value (each day bucket and the total are rounded on their own), and the report echoes
   the window in UTC (issue #1523). The split also holds on the first and the last
   representable UTC day: a slice on 9999-12-31 runs to the window's end, and a day
@@ -2550,11 +2559,23 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   lenient (OPS-REPORT-10) (issue #1577). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`) \
   Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`)
-- **OPS-REPORT-12.** `execution_run_count` is the number of driver runs started in the
-  window, read from execution with the caller's token, and null when execution cannot
-  answer, a 200 whose body does not parse or is not an object included (issue #1577). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`)
+- **OPS-REPORT-12.** `execution_run_count` is the number of execution runs created in
+  the window (`created_at` at or after `start` and before `end`) whose initiator
+  (CFG-RUN-10) is neither `health_poll` nor `device_check`: execution's `total` for
+  `GET /runs` with `exclude_initiator=health_poll&exclude_initiator=device_check`. It
+  counts the runs a person, an API token, a scheduled apply, a retry, the wiring
+  consumer, or a dynamic instance started, and runs written before issue #1937 whose
+  initiator is `unknown`. `health_poll_run_count` is the number of runs the health poll
+  created in the window, the `total` for `initiator=health_poll`; device check runs are
+  in neither count. Both are read from execution with the caller's token, 5 seconds
+  each, asked at once, and each is null on its own when its read cannot be answered: no
+  token, a transport error, a non-200, a 200 whose body does not parse or is not an
+  object (issue #1577), or a `total` that is not an integer (a JSON number with a
+  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  `execution_run_count` as its "Execution runs" card and does not show the poll count
+  (issue #1937). \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`; anything else is
   422) as `text/csv` with an attachment name dated with the UTC dates of `start` and
@@ -3571,7 +3592,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (reservations, report) | cabling | `POST /internal/forks/devices/batch` (internal token, 10 s, chunks of 500) | transit devices | Fail closed, a 200 of the wrong shape included: 503 (OPS-REPORT-8); a wrongly typed entry is skipped and logged (OPS-REPORT-7) |
 | Out (reservations, report) | inventory | `GET /devices` with the caller's token (10 s, paged by 500) | fleet section | Fail open: `fleet` null, or 503 for the fleet CSV (OPS-REPORT-11, OPS-REPORT-14) |
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
-| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s) | run count | Fail open: null (OPS-REPORT-12) |
+| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s), twice at once: `exclude_initiator=health_poll&exclude_initiator=device_check`, and `initiator=health_poll` | run count, health-poll run count | Fail open: each null on its own (OPS-REPORT-12) |
 | Out (config) | restarter | `POST /restart` on `herd-ctl` (720 s) | Save and Restart | Reported as one `errors` entry with a fixed sentence; the restarter's body is passed through only in the expected shape (OPS-CONFIG-24) |
 | Out (traefik) | socket-proxy, then Docker | `GET /_ping`, the version, the container list, an inspect of each container, and the event stream, over `herd-sock` | route discovery | A refused or failed read leaves the routes Traefik last built; its provider retries with backoff (OPS-GUARD-14) |
 | Out (restarter) | Docker | the container list (10 s) and one restart per container (60 s each) over the host socket | Save and Restart | Reported in `errors` by exception class; nothing restarted when the project is unset (OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-28) |

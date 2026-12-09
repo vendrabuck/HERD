@@ -137,12 +137,14 @@ async def test_poll_runs_are_audited_as_the_nil_user(monkeypatch, recorder_kwarg
         raised_error=RUN_RAISED_ERROR,
     )
     for run in runs:
-        assert (run.device_id, run.driver_id, run.user_id, run.reservation_id) == (
-            DEVICE_ID,
-            DRIVER_ID,
-            NIL_USER,
-            None,
-        )
+        assert (
+            run.device_id,
+            run.driver_id,
+            run.user_id,
+            run.reservation_id,
+            run.initiator,
+            run.retried_by,
+        ) == (DEVICE_ID, DRIVER_ID, NIL_USER, None, "health_poll", None)
         assert run.input_params == run_input_params(POLL_CONTEXT)
     for call in recorder.calls:
         assert_sandbox_call(

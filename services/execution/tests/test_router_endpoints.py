@@ -289,6 +289,7 @@ async def test_run_driver_action_success(monkeypatch):
             _fake_template_data(),
             "status",
             uuid.UUID(USER_ID),
+            initiator="user",
         )
     assert isinstance(run, ExecutionRun)
     assert run.status == "SUCCESS"
@@ -309,6 +310,7 @@ async def test_run_driver_action_driver_load_failure(monkeypatch):
             _fake_template_data(),
             "status",
             uuid.UUID(USER_ID),
+            initiator="user",
         )
     assert run.status == "FAILED"
     # Fixed, HERD-authored class-name string (issue #840, extended to
@@ -338,6 +340,7 @@ async def test_run_driver_action_execution_timeout(monkeypatch):
             _fake_template_data(),
             "status",
             uuid.UUID(USER_ID),
+            initiator="user",
         )
     assert run.status == "TIMEOUT"
 
@@ -358,6 +361,7 @@ async def test_run_driver_action_execution_failure(monkeypatch):
             _fake_template_data(),
             "status",
             uuid.UUID(USER_ID),
+            initiator="user",
         )
     assert run.status == "FAILED"
     assert run.error == "boom"
@@ -546,6 +550,7 @@ async def test_retry_rejects_successful_run(admin_client, monkeypatch):
             user_id=uuid.UUID(USER_ID),
             status="SUCCESS",
             input_params={},
+            initiator="user",
         )
         session.add(run)
         await session.commit()
@@ -567,6 +572,7 @@ async def test_retry_failed_run_rebuilds_and_runs(admin_client, monkeypatch):
             user_id=uuid.UUID(USER_ID),
             status="FAILED",
             input_params={"method_kwargs": {"foo": "bar"}, "dry_run": False},
+            initiator="user",
         )
         session.add(run)
         await session.commit()
@@ -596,6 +602,7 @@ async def _seed_failed_run(input_params: dict, action: str = "configure") -> uui
             user_id=uuid.UUID(USER_ID),
             status="FAILED",
             input_params=input_params,
+            initiator="user",
         )
         session.add(run)
         await session.commit()
