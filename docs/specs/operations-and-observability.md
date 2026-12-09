@@ -1073,8 +1073,12 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   decision). Every service but
   config reads each key of the file into the settings field of its lower-cased name
   (OPS-CONFIG-35, OPS-SET-5), so a key placed there by hand whose name is a field the page
-  does not offer, such as `DB_POOL_SIZE`, `db_schema`, or `SECRETS_SERVICE_URL`, sets that
-  field in every service that has it, and the page neither shows nor judges it: before
+  does not offer, such as `DB_POOL_SIZE`, `db_schema`, or `SECRETS_SERVICE_URL`, with a
+  value that is neither null nor blank (an empty or all-space string, which the loader
+  skips), sets that field in every service that has it: in place of the environment's
+  value once a save has made the file outrank the environment (OPS-SET-1), and, while
+  the bootstrap marker exists, only where the environment leaves the field unset
+  (OPS-SET-2). The page neither shows nor judges such a key: before
   issue #1801 `GET /settings` hid it and every save carried it over, so a value the field
   refuses stopped the service at its next start with an error naming a setting the page
   does not show, and any other value ran unseen. A key outside the schema whose
@@ -1090,7 +1094,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   joined by `; ` as its `detail`, and a save answers 422
   `{"errors": [...]}` with them, alone, and writes nothing, the bootstrap marker
   included; the page shows either as OPS-CONFIG-35 describes. A body that names such a
-  key is OPS-CONFIG-12's `Unknown settings` 422, checked first. A key that names no field
+  key is OPS-CONFIG-12's `Unknown settings` 422, checked first. `POST /apply` writes no
+  file and does not check the file's keys; the page's Save and Restart saves first and
+  stops on the refusal (OPS-CONFIG-19, OPS-CONFIG-35). A key that names no field
   (`POSTGRES_USER`, `old_database_url`, `DB_POOL_SIZES`, `db_pool_size` with a space) is
   carried over by a save as before (OPS-CONFIG-12); no settings field is read from it
   (the three `POSTGRES_*` keys still derive a `DATABASE_URL` where the environment has

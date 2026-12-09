@@ -58,7 +58,13 @@ NO_FIELD_KEYS = [
     "old_db_pool_size",
     "db_pool_size\x00",
     # Full-width letters: str.lower keeps them full width, so no field matches.
-    "ＤＢ_POOL_SIZE",
+    "\uff24\uff22_POOL_SIZE",
+    # Keys that str.casefold, but not str.lower, turns into a field name: the long s
+    # casefolds to `s` and the sharp s to `ss`. The loader lower-cases with str.lower,
+    # so no service reads them (the reader subprocesses show it) and none is refused.
+    "\u017fmtp_host",
+    "\u017fECRETS_SERVICE_URL",
+    "ACCE\u00df_TOKEN_EXPIRE_MINUTES",
     "",
     "\ud800",
 ]
@@ -131,6 +137,15 @@ def _run_reader(service: str) -> dict:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+@pytest.fixture(autouse=True)
+def _cheap_password_hashes(monkeypatch):
+    """Every route test here logs in, which stores the config password's hash at
+    config_store.BCRYPT_ROUNDS and checks the password against it: cost 4 in this
+    module only. test_config_passwords.py pins the product's cost of 12, so this is
+    not in conftest."""
+    monkeypatch.setattr(config_store, "BCRYPT_ROUNDS", 4)
+
+
 @pytest.fixture(scope="module")
 def readers() -> dict[str, dict]:
     with ThreadPoolExecutor(max_workers=len(READERS)) as pool:
@@ -144,8 +159,13 @@ def test_the_table_is_every_readers_settings_fields(readers):
     """A service that adds, renames, or removes a Settings field fails here until the
     table in app/service_settings.py is updated."""
     union = {name for report in readers.values() for name in report["fields"]}
-    assert sorted(union - SERVICE_SETTING_FIELDS) == [], "fields missing from the table"
-    assert sorted(SERVICE_SETTING_FIELDS - union) == [], "names no service has"
+    missing = sorted(union - SERVICE_SETTING_FIELDS)
+    extra = sorted(SERVICE_SETTING_FIELDS - union)
+    assert (missing, extra) == ([], []), (
+        "Edit SERVICE_SETTING_FIELDS in services/config/app/service_settings.py: "
+        f"add {missing or 'nothing'} (Settings fields of a reading service the table lacks), "
+        f"remove {extra or 'nothing'} (names no reading service's Settings has)"
+    )
 
 
 def test_every_field_is_read_by_its_lower_cased_name(readers):
@@ -204,7 +224,7 @@ def _spellings(name: str) -> set[str]:
     spellings = {name, name.upper(), name.title(), name[0].upper() + name[1:]}
     if "k" in name:
         # The Kelvin sign, which str.lower turns into `k`.
-        spellings.add(name.upper().replace("K", "K"))
+        spellings.add(name.upper().replace("K", "\u212a"))
     return spellings
 
 
