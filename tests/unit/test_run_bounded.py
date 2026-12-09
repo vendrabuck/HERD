@@ -187,7 +187,8 @@ def test_a_suite_that_ignores_sigterm_past_its_bound_is_killed_after_the_grace(p
         "run_bounded: coverage-stub still running 0.5 s on; sending SIGKILL to its group"
     ]
     assert run.signals() == []
-    assert _gone(pid) and _gone(grandchild)
+    # The grandchild ends by the group SIGKILL, sent with no wait for it to land (#1874).
+    wait_until(lambda: _gone(pid) and _gone(grandchild), f"{pid} and {grandchild} to end")
 
 
 def test_a_suite_within_its_bound_is_never_signalled(processes):
@@ -332,7 +333,9 @@ def test_what_the_suite_left_in_its_group_ends_with_it_on_a_green_run(processes)
     run.wait_started()
     grandchild = int(run.read("grandchild"))
     assert run.run.wait() == 0
-    assert _gone(grandchild)
+    # The script sends SIGKILL to the group just before it returns; a grandchild the
+    # scheduler has not run since still reads as running for a moment (#1874).
+    wait_until(lambda: _gone(grandchild), f"grandchild {grandchild} to end")
 
 
 @pytest.mark.parametrize(
