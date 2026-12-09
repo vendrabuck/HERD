@@ -14,7 +14,9 @@ the whole module shares: every stack suite signs in from one source address
 and shares one login allowance (IAM-LOGIN-7), so a sign-in per page would
 spend it. Each test opens a fresh page in that context at 1280x720 and runs
 `smoke_checks.check_page` on one route of `smoke_routes.ROUTES`; the module
-docstring of `tests/e2e/smoke_checks.py` lists what fails a page. A
+docstring of `tests/e2e/smoke_checks.py` lists what fails a page. Every page,
+/login included, must be served with the gateway's Content-Security-Policy
+(`smoke_checks.gateway_policy()`) and log no violation of it (issue #1332). A
 `signed_out` route (/register, which GuestGuard sends a signed-in visitor
 away from) opens in a second context of the module that never signs in.
 
@@ -36,13 +38,17 @@ from __future__ import annotations
 import pytest
 
 from .conftest import HOST_BASE_URL, driver_tarball, pw_login, pw_token, pw_tracked_page
-from .smoke_checks import check_page, report
+from .smoke_checks import check_page, gateway_policy, report
 from .smoke_objects import SmokeObjects
 from .smoke_routes import ROUTES, Landmark, SmokeRoute
 
 pytestmark = [pytest.mark.smoke, pytest.mark.timeout(120)]
 
 VIEWPORT = {"width": 1280, "height": 720}
+
+# Every page is served through the gateway's frontend router, so every page must
+# carry its Content-Security-Policy and log no violation of it (issue #1332).
+POLICY = gateway_policy()
 
 
 class SmokeSession:
@@ -133,7 +139,11 @@ def test_admin_signs_in_through_the_login_page(pw_page, smoke_session, request):
     serves every page test.
     """
     problems = check_page(
-        pw_page, f"{HOST_BASE_URL}/login", Landmark("heading", "HERD"), in_layout=False
+        pw_page,
+        f"{HOST_BASE_URL}/login",
+        Landmark("heading", "HERD"),
+        in_layout=False,
+        policy=POLICY,
     )
     smoke_session.sign_in(pw_page, request.node.nodeid)
     assert not problems, report("/login", pw_page, problems)
@@ -157,5 +167,6 @@ def test_page_loads_renders_and_scrolls(
         scroll_exempt=route.scroll_exempt,
         allowed=route.allowed_responses,
         also=also,
+        policy=POLICY,
     )
     assert not problems, report(route.route, pw_page, problems)
