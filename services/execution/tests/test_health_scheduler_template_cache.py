@@ -182,4 +182,5 @@ def _make_success_run():
         status="SUCCESS",
         user_id=health_scheduler.SYSTEM_POLL_USER_ID,
         input_params={},
+        initiator="user",
     )

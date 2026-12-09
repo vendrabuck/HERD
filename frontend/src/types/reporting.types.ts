@@ -94,7 +94,11 @@ export interface UtilizationReport {
   by_topology_type: TopologyTypeBucket[];
   by_day: DayBucket[];
   by_group: GroupBucket[];
+  // Runs created in the window that HERD's own health polls and device checks did
+  // not start, and the health polls' own runs (OPS-REPORT-12); null when the
+  // execution service could not answer. The page shows only the first.
   execution_run_count: number | null;
+  health_poll_run_count: number | null;
   // null when the inventory service was unreachable server-side.
   fleet: FleetSection | null;
   // Optional: absent on a backend build that predates purpose classification.

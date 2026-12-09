@@ -78,6 +78,7 @@ NOT_SINKS = {
     "execution_runs.port_a": _PORT,
     "execution_runs.port_b": _PORT,
     "execution_runs.dedupe_key": "the NATS event's dedupe key",
+    "execution_runs.initiator": "what started the run, a RunInitiator value the writer names",
     "execution_runs.duration_ms": "the run's duration, which the service measures",
     "l1_connection_assignments.port_a": _PORT,
     "l1_connection_assignments.port_b": _PORT,

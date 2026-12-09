@@ -88,7 +88,9 @@ async def test_run_driver_action_download_failure_stores_class_name_only(db, cap
         ),
         caplog.at_level("ERROR"),
     ):
-        run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+        )
 
     assert run.status == "FAILED"
     assert SENTINEL not in (run.error or "")
@@ -119,7 +121,12 @@ async def test_run_driver_action_extraction_failure_stores_class_name_only(db, c
             mock_settings.inventory_service_url = "http://test"
             mock_settings.internal_api_token = "token"
             run = await run_driver_action(
-                db, _device_data(_sha(b"not a zip")), _template_data(), "status", USER_ID
+                db,
+                _device_data(_sha(b"not a zip")),
+                _template_data(),
+                "status",
+                USER_ID,
+                initiator="user",
             )
 
     assert run.status == "FAILED"
@@ -156,7 +163,12 @@ async def test_run_driver_action_validate_parse_failure_stores_class_name_only(d
             mock_settings.inventory_service_url = "http://test"
             mock_settings.internal_api_token = "token"
             run = await run_driver_action(
-                db, _device_data(_sha(zip_bytes)), _template_data(), "status", USER_ID
+                db,
+                _device_data(_sha(zip_bytes)),
+                _template_data(),
+                "status",
+                USER_ID,
+                initiator="user",
             )
 
     assert run.status == "FAILED"
@@ -195,7 +207,12 @@ async def test_run_driver_action_parser_crash_stores_the_permanent_load_text(db,
         ):
             mock_settings.driver_cache_path = cache_root
             run = await run_driver_action(
-                db, _device_data(_sha(package)), _template_data(), "status", USER_ID
+                db,
+                _device_data(_sha(package)),
+                _template_data(),
+                "status",
+                USER_ID,
+                initiator="user",
             )
 
     assert run.status == "FAILED"
@@ -230,7 +247,7 @@ async def test_run_driver_action_records_a_download_that_does_not_hash_to_the_de
     ):
         mock_settings.driver_cache_path = str(cache_root)
         run = await run_driver_action(
-            db, _device_data(_sha(package_a)), _template_data(), "status", USER_ID
+            db, _device_data(_sha(package_a)), _template_data(), "status", USER_ID, initiator="user"
         )
 
     assert run.status == "FAILED"
@@ -250,7 +267,9 @@ async def test_run_driver_action_for_a_device_record_without_a_sha256_never_load
     del device["driver_sha256"]
     download = AsyncMock()
     with patch("app.services.driver_loader.download_driver_package", new=download):
-        run = await run_driver_action(db, device, _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, device, _template_data(), "status", USER_ID, initiator="user"
+        )
 
     assert run.status == "FAILED"
     assert run.error == "driver load failed: DriverDigestInvalidError"

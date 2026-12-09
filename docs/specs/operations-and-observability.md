@@ -1667,7 +1667,8 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_warn_if_concurrency_exceeds_pool`) \
   Pinned by: `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_bounds_concurrency_to_k`, `test_run_tick_default_concurrency_is_sequential`, `test_concurrency_over_thread_pool_warns`, `test_concurrency_at_pool_size_does_not_warn`)
 - **OPS-POLL-7.** A poll reads the device and its template, then runs the driver's
-  `login`, `status`, and `logout` as the nil user: a read failure (a device inventory
+  `login`, `status`, and `logout` as the nil user, each run's initiator `health_poll`
+  (CFG-RUN-10): a read failure (a device inventory
   answered with `field_data_withheld` true included, which runs no driver,
   CFG-EXEC-17) or a failed `login` is `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
   raising `logout` changes nothing. Success is judged by the driver result, not only the
@@ -2550,11 +2551,23 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   lenient (OPS-REPORT-10) (issue #1577). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`) \
   Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`)
-- **OPS-REPORT-12.** `execution_run_count` is the number of driver runs started in the
-  window, read from execution with the caller's token, and null when execution cannot
-  answer, a 200 whose body does not parse or is not an object included (issue #1577). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`)
+- **OPS-REPORT-12.** `execution_run_count` is the number of execution runs created in
+  the window (`created_at` at or after `start` and before `end`) whose initiator
+  (CFG-RUN-10) is neither `health_poll` nor `device_check`: execution's `total` for
+  `GET /runs` with `exclude_initiator=health_poll&exclude_initiator=device_check`. It
+  counts the runs a person, an API token, a scheduled apply, a retry, the wiring
+  consumer, or a dynamic instance started, and runs written before issue #1937 whose
+  initiator is `unknown`. `health_poll_run_count` is the number of runs the health poll
+  created in the window, the `total` for `initiator=health_poll`; device check runs are
+  in neither count. Both are read from execution with the caller's token, 5 seconds
+  each, asked at once, and each is null on its own when its read cannot be answered: no
+  token, a transport error, a non-200, a 200 whose body does not parse or is not an
+  object (issue #1577), or a `total` that is not an integer (a JSON number with a
+  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  `execution_run_count` as its "Execution runs" card and does not show the poll count
+  (issue #1937). \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`; anything else is
   422) as `text/csv` with an attachment name dated with the UTC dates of `start` and
@@ -3571,7 +3584,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (reservations, report) | cabling | `POST /internal/forks/devices/batch` (internal token, 10 s, chunks of 500) | transit devices | Fail closed, a 200 of the wrong shape included: 503 (OPS-REPORT-8); a wrongly typed entry is skipped and logged (OPS-REPORT-7) |
 | Out (reservations, report) | inventory | `GET /devices` with the caller's token (10 s, paged by 500) | fleet section | Fail open: `fleet` null, or 503 for the fleet CSV (OPS-REPORT-11, OPS-REPORT-14) |
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
-| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s) | run count | Fail open: null (OPS-REPORT-12) |
+| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s), twice at once: `exclude_initiator=health_poll&exclude_initiator=device_check`, and `initiator=health_poll` | run count, health-poll run count | Fail open: each null on its own (OPS-REPORT-12) |
 | Out (config) | restarter | `POST /restart` on `herd-ctl` (720 s) | Save and Restart | Reported as one `errors` entry with a fixed sentence; the restarter's body is passed through only in the expected shape (OPS-CONFIG-24) |
 | Out (traefik) | socket-proxy, then Docker | `GET /_ping`, the version, the container list, an inspect of each container, and the event stream, over `herd-sock` | route discovery | A refused or failed read leaves the routes Traefik last built; its provider retries with backoff (OPS-GUARD-14) |
 | Out (restarter) | Docker | the container list (10 s) and one restart per container (60 s each) over the host socket | Save and Restart | Reported in `errors` by exception class; nothing restarted when the project is unset (OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-28) |

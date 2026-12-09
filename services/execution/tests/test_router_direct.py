@@ -78,6 +78,7 @@ def _make_run(status: str = "SUCCESS", **kw) -> ExecutionRun:
         output=kw.get("output"),
         error=kw.get("error"),
         reservation_id=kw.get("reservation_id"),
+        initiator="user",
     )
 
 
@@ -370,12 +371,14 @@ async def test_retry_run_failed_rebuilds(db, monkeypatch):
     new_run = _make_run(status="SUCCESS")
     monkeypatch.setattr(ex_router, "run_driver_action", AsyncMock(return_value=new_run))
 
-    result = await ex_router.retry_run(original.id, {"role": "admin"}, db)
+    admin_id = uuid.uuid4()
+    result = await ex_router.retry_run(original.id, {"role": "admin", "sub": str(admin_id)}, db)
     assert result.status == "SUCCESS"
     # method_kwargs recovered from the original run's input_params.
     _, kwargs = ex_router.run_driver_action.call_args
     assert kwargs["method_kwargs"] == {"foo": "bar"}
     assert kwargs["dry_run"] is False
+    assert (kwargs["initiator"], kwargs["retried_by"]) == ("retry", admin_id)
 
 
 # --- list_runs return path (line 164) ---
@@ -392,6 +395,8 @@ async def test_list_runs_returns_paginated(db):
         status_filter=None,
         created_after=None,
         created_before=None,
+        initiator=None,
+        exclude_initiator=None,
         skip=0,
         limit=50,
         visible_device_ids=None,

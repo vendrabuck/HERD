@@ -239,6 +239,7 @@ async def _run_row() -> uuid.UUID:
             status="RUNNING",
             user_id=uuid.uuid4(),
             input_params={},
+            initiator="user",
         )
         session.add(run)
         await session.commit()

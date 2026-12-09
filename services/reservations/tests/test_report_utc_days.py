@@ -392,18 +392,23 @@ async def test_report_route_by_day_is_split_at_utc_midnight_for_any_offset(
 
 
 async def test_report_route_hands_utc_bounds_downstream(admin_client):
-    """The run-count query and the echoed window see UTC, not the caller's offset."""
+    """The two run-count queries and the echoed window see UTC, not the caller's offset."""
     await _seed(datetime(2026, 3, 30, tzinfo=UTC), datetime(2026, 4, 3, tzinfo=UTC))
     run_count = AsyncMock(return_value=0)
-    with patch("app.routers.reservations.fetch_execution_run_count", new=run_count):
+    poll_count = AsyncMock(return_value=0)
+    with (
+        patch("app.routers.reservations.fetch_execution_run_count", new=run_count),
+        patch("app.routers.reservations.fetch_health_poll_run_count", new=poll_count),
+    ):
         resp = await admin_client.get("/reports/utilization", params=REPRO)
     assert resp.status_code == 200, resp.text
     data = resp.json()
     assert data["window_start"] == "2026-04-01T04:00:00Z"
     assert data["window_end"] == "2026-04-01T12:00:00Z"
-    sent_start, sent_end, _auth = run_count.await_args.args
-    assert sent_start.isoformat() == "2026-04-01T04:00:00+00:00"
-    assert sent_end.isoformat() == "2026-04-01T12:00:00+00:00"
+    for fetch in (run_count, poll_count):
+        sent_start, sent_end, _auth = fetch.await_args.args
+        assert sent_start.isoformat() == "2026-04-01T04:00:00+00:00"
+        assert sent_end.isoformat() == "2026-04-01T12:00:00+00:00"
 
 
 async def test_csv_route_reproduction_matches_json_and_names_utc_dates(admin_client):

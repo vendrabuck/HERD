@@ -590,6 +590,7 @@
         "by_user_purpose": "array",
         "execution_run_count": "anyOf",
         "fleet": "anyOf",
+        "health_poll_run_count": "anyOf",
         "total_hours": "number",
         "total_reservations": "integer",
         "transit_included": "boolean",

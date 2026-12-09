@@ -181,6 +181,7 @@ class _Ledger:
                     input_params={},
                     output='{"reachable": true}',
                     completed_at=datetime.now(timezone.utc),
+                    initiator="user",
                 )
             )
             await session.flush()
@@ -568,6 +569,7 @@ async def test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one
                 status="FAILED",
                 user_id=uuid.uuid4(),
                 input_params=params,
+                initiator="user",
             )
             for params in (stored, {"dry_run": True})
         ]
