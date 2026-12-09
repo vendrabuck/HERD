@@ -399,6 +399,8 @@ async def test_delete_returns_204(session_factory):
         wid = created.json()["id"]
         deleted = await c.delete(f"/webhooks/{wid}", headers=_auth(_token()))
         assert deleted.status_code == 204
+        # An empty answer names no media type (INTEG-HOOK-7).
+        assert (deleted.content, deleted.headers.get("content-type")) == (b"", None)
         again = await c.get(f"/webhooks/{wid}", headers=_auth(_token()))
         assert again.status_code == 404
 
