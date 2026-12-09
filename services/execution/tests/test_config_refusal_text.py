@@ -260,6 +260,7 @@ async def test_a_refusal_text_that_holds_a_credential_line_is_masked_before_it_i
             "configure",
             uuid.UUID(USER_ID),
             method_kwargs={"commands": ["anything"]},
+            initiator="user",
         )
     assert exc.value.status_code == 422
     assert exc.value.__cause__ is None
@@ -370,6 +371,7 @@ async def _seed_runs(errors: list[str | None]) -> list[str]:
                 user_id=uuid.UUID(USER_ID),
                 input_params={},
                 error=error,
+                initiator="user",
             )
             session.add(run)
             await session.flush()

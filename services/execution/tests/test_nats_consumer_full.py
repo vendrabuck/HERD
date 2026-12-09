@@ -489,6 +489,7 @@ async def _seed_success_run(action, port_a=None, port_b=None, *, dedupe_key, dev
                 port_a=port_a,
                 port_b=port_b,
                 dedupe_key=dedupe_key,
+                initiator="user",
             )
         )
         await session.commit()
@@ -536,6 +537,7 @@ async def test_action_already_succeeded_ignores_failed_run():
                 port_a="0/0/1",
                 port_b="0/0/2",
                 dedupe_key=key,
+                initiator="user",
             )
         )
         await session.commit()

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ from app.schemas.reservation import (
     DeviceAvailability,
     DeviceAvailabilityWithHolders,
     HeldDevicesResponse,
+    LongRunningDeclaration,
     OwnsActiveResponse,
     PaginatedReservationResponse,
     ProvisionResultRequest,
@@ -53,6 +55,7 @@ from app.services.reporting_service import (
     build_utilization_report,
     fetch_execution_run_count,
     fetch_fleet_devices,
+    fetch_health_poll_run_count,
     fetch_user_groups_map,
     report_to_csv,
     rollup_by_group,
@@ -60,6 +63,7 @@ from app.services.reporting_service import (
 from app.services.reservation_service import (
     _FORK_SAVE_TIMEOUT_SECONDS,
     PURPOSE_CATEGORY_NONE,
+    LongRunningStatusRefused,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -69,7 +73,9 @@ from app.services.reservation_service import (
     _lazy_create_reservation_fork,
     apply_provision_result,
     cancel_reservation,
+    clear_long_running,
     create_reservation,
+    declare_long_running,
     device_holds,
     exclusive_device_ids_or_all,
     get_reservation,
@@ -512,7 +518,11 @@ async def get_utilization_report(
         raise HTTPException(status_code=422, detail=str(exc))
     except TransitGearUnavailable:
         raise HTTPException(status_code=503, detail={"error": "transit_gear_unavailable"})
-    report.execution_run_count = await fetch_execution_run_count(start, end, auth_header)
+    # The two run counts are asked of execution at once (OPS-REPORT-12, issue #1937).
+    report.execution_run_count, report.health_poll_run_count = await asyncio.gather(
+        fetch_execution_run_count(start, end, auth_header),
+        fetch_health_poll_run_count(start, end, auth_header),
+    )
     user_ids = [b.user_id for b in report.by_user]
     user_groups = await fetch_user_groups_map(user_ids, auth_header)
     report.by_group = rollup_by_group(report.by_user, user_groups)
@@ -990,6 +1000,46 @@ async def set_reservation_purpose_category(
             status_code=403,
             detail="Only the reservation owner or an admin may set its purpose category",
         )
+    return reservation
+
+
+@router.put("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def declare_reservation_long_running(
+    reservation_id: uuid.UUID,
+    body: LongRunningDeclaration,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Declare, or re-declare, that the reservation runs a long unattended test
+    (issue #1943, RES-LONGRUN-1 to RES-LONGRUN-4). Owner only, every role: anyone
+    else, an admin included, gets the 404 an unknown id gets. PENDING or ACTIVE only
+    (409 otherwise)."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await declare_long_running(db, reservation_id, user_id, body.note)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    return reservation
+
+
+@router.delete("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def clear_reservation_long_running(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Clear the long-running declaration (issue #1943, RES-LONGRUN-5): the same
+    owner and status rules as the declaration; clearing an undeclared reservation
+    answers 200 and changes nothing."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await clear_long_running(db, reservation_id, user_id)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
     return reservation
 
 

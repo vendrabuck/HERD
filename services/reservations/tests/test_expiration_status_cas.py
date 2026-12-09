@@ -146,9 +146,9 @@ async def test_auto_complete_loses_to_a_concurrent_release_is_a_noop(fork):
     )
     real = svc._claim_status_transition
 
-    async def racing(db, reservation_id, expected, new_status):
+    async def racing(db, reservation_id, expected, new_status, *, ended_at=None):
         await _set_status(rid, ReservationStatus.CANCELLED)
-        return await real(db, reservation_id, expected, new_status)
+        return await real(db, reservation_id, expected, new_status, ended_at=ended_at)
 
     inv = Inventory()
     with (

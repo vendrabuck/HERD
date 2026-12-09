@@ -1494,8 +1494,11 @@ Authorization: Bearer <token>
 ```
 
 Supports query params: `device_id`, `reservation_id`, `status`, `created_after`,
-`created_before` (ISO 8601 timestamps bounding the run's creation time), `skip`, and
-`limit` (default 50, at most 500).
+`created_before` (ISO 8601 timestamps bounding the run's creation time), `initiator`
+and `exclude_initiator` (each repeatable; what started the run, one of `user`,
+`api_token`, `scheduled_apply`, `retry`, `health_poll`, `device_check`, `wiring`,
+`dynamic_instance`, `unknown`; any other value is 422), `skip`, and `limit` (default
+50, at most 500).
 
 Auth: admin or superadmin can list with any combination of filters (including
 the unscoped form with no `reservation_id`). Non-admin callers must supply a
@@ -2014,6 +2017,8 @@ Authorization: Bearer <admin-token>
 | `/api/reservations/{id}` | PATCH | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}` | DELETE | yes (owner only) | any reservation | any reservation |
 | `/api/reservations/{id}/release` | PUT | yes (owner only) | yes (owner only) | yes (owner only) |
+| `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
+| `/api/reservations/{id}/long-running` | DELETE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/fork` | GET | owner only | owner or admin | owner or admin |
 | `/api/reservations/{id}/fork/canvas` | PUT | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
 | `/api/reservations/{id}/fork/save` | POST | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
@@ -2125,6 +2130,13 @@ same `reservation.cancelled` event as an owner self-cancel.
 `PUT /api/reservations/{id}/release` is owner-only for every role: it passes only the
 caller's id, so an admin who does not own the reservation gets 404 (issue #843 mirrors
 this in the UI through `canReleaseAs`).
+`PUT` and `DELETE /api/reservations/{id}/long-running` (issue #1943) are owner-only for
+every role too: the holder declares and clears a long-running test, and anyone else, an
+admin or superadmin included, gets the 404 an unknown id gets. Both answer 409 on a
+reservation that is not `PENDING` or `ACTIVE`. Anyone who can read the reservation
+(its owner by id, and everyone a list or the calendar shows it to) reads the declaration;
+the purpose review LIST does not carry it, and only the review's accept and dismiss
+answers do.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

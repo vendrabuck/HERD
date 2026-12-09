@@ -98,7 +98,9 @@ def _use_driver(monkeypatch, driver_dir: str) -> None:
 async def _run(monkeypatch, driver_code: str, action: str) -> ExecutionRun:
     _use_driver(monkeypatch, _make_driver_dir(driver_code))
     async with TestSessionLocal() as db:
-        return await run_driver_action(db, _device(), {"sections": []}, action, uuid.uuid4())
+        return await run_driver_action(
+            db, _device(), {"sections": []}, action, uuid.uuid4(), initiator="user"
+        )
 
 
 # --- the run-level rule (driver_result_failed, through run_driver_action) ---

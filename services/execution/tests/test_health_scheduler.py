@@ -204,6 +204,7 @@ def _make_run(status: str = "SUCCESS") -> ExecutionRun:
         status=status,
         user_id=SYSTEM_POLL_USER_ID,
         input_params={},
+        initiator="user",
     )
 
 
@@ -334,7 +335,8 @@ async def test_fire_poll_logout_failure_does_not_mask_outcome(monkeypatch):
         health_scheduler, "fetch_template", AsyncMock(return_value=_template_data())
     )
 
-    async def _action(_db, _d, _t, action, _u):
+    async def _action(_db, _d, _t, action, _u, *, initiator):
+        assert initiator == "health_poll"
         if action == "logout":
             raise RuntimeError("logout broke")
         return _make_run()

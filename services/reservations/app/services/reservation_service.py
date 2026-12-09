@@ -30,7 +30,19 @@ from herd_common.upstream_body import (
     UpstreamBodyUnusable,
     read_json_body,
 )
-from sqlalchemy import String, and_, cast, exists, false, func, null, or_, select, update
+from sqlalchemy import (
+    String,
+    and_,
+    cast,
+    exists,
+    false,
+    func,
+    literal,
+    null,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -2668,7 +2680,9 @@ async def create_reservation(
             # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip
             # window is seconds long, and a cancel committed inside it owns the
             # row. Losing means stage nothing and return the row as it now is.
-            if not await _claim_provision_transition(db, reservation.id, ReservationStatus.FAILED):
+            if not await _claim_provision_transition(
+                db, reservation.id, ReservationStatus.FAILED, ended_at=datetime.now(timezone.utc)
+            ):
                 return await _lost_activation_race(db, reservation, tried)
             await db.refresh(reservation)
             # A terminal-transition site (ADR 0013 point 8): mark the row eligible
@@ -2766,11 +2780,17 @@ async def create_reservation(
     return reservation
 
 
+CLAIM_TERMINAL_NEEDS_ENDED_AT = "a transition into a terminal status needs ended_at"
+CLAIM_LIVE_TAKES_NO_ENDED_AT = "only a transition into a terminal status takes ended_at"
+
+
 async def _claim_status_transition(
     db: AsyncSession,
     reservation_id: uuid.UUID,
     expected: Iterable[ReservationStatus],
     new_status: ReservationStatus,
+    *,
+    ended_at: datetime | None = None,
 ) -> bool:
     """Compare-and-swap a reservation's status (issues #276, #897, #898, #899).
 
@@ -2794,14 +2814,29 @@ async def _claim_status_transition(
     status. A conditional UPDATE is enforceable on both Postgres and the
     in-memory SQLite used by unit tests, where SELECT ... FOR UPDATE is a silent
     no-op.
+
+    The real end (issue #1938, RES-STATUS-4): a claim into COMPLETED, CANCELLED, or
+    FAILED must pass `ended_at`, the clock its caller read before the claim, and
+    the same UPDATE writes it beside the status; a claim into any other status
+    must not pass it and writes none. Either mistake raises ValueError before any
+    statement is sent. This is the one writer of `ended_at`, so a lost claim
+    writes nothing and a terminal row, which no claim matches again, keeps the
+    value its winning transition wrote.
     """
+    values: dict[str, object] = {"status": new_status}
+    if new_status in _TERMINAL_STATUSES:
+        if ended_at is None:
+            raise ValueError(CLAIM_TERMINAL_NEEDS_ENDED_AT)
+        values["ended_at"] = ended_at
+    elif ended_at is not None:
+        raise ValueError(CLAIM_LIVE_TAKES_NO_ENDED_AT)
     result = await db.execute(
         update(Reservation)
         .where(
             Reservation.id == reservation_id,
             Reservation.status.in_(list(expected)),
         )
-        .values(status=new_status)
+        .values(**values)
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
@@ -2811,6 +2846,8 @@ async def _claim_provision_transition(
     db: AsyncSession,
     reservation_id: uuid.UUID,
     new_status: ReservationStatus,
+    *,
+    ended_at: datetime | None = None,
 ) -> bool:
     """Atomically move a reservation out of PENDING_PROVISION (issue #276).
 
@@ -2818,10 +2855,11 @@ async def _claim_provision_transition(
     {PENDING_PROVISION}: of the writers that can leave this state (the
     provision-result callback, the expiration task's timeout backstops, and the
     create and scheduled activation paths), exactly one finds the row still
-    PENDING_PROVISION and performs the transition.
+    PENDING_PROVISION and performs the transition. `ended_at` is passed through
+    unchanged: required for FAILED, refused for any other target.
     """
     return await _claim_status_transition(
-        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status
+        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status, ended_at=ended_at
     )
 
 
@@ -2875,8 +2913,14 @@ async def apply_provision_result(
     # concurrent callback) committed a terminal status between the db.get above
     # and here, this claim matches zero rows and we lose: reload the winner's
     # status and no-op with applied=False, emitting no event and touching no
-    # devices, so we never resurrect or double-transition the row.
-    if not await _claim_provision_transition(db, reservation_id, target):
+    # devices, so we never resurrect or double-transition the row. A failure is
+    # terminal and records the callback's clock as the real end (RES-STATUS-4).
+    if not await _claim_provision_transition(
+        db,
+        reservation_id,
+        target,
+        ended_at=None if succeeded else datetime.now(timezone.utc),
+    ):
         await db.refresh(reservation)
         return reservation, False
 
@@ -3698,6 +3742,158 @@ async def set_purpose_category(
     return reservation, False
 
 
+# The statuses in which the holder may declare or clear a long-running test
+# (RES-LONGRUN-2), the same two a PATCH may edit: before the row is provisioning and
+# while it is live, never once it has ended.
+LONG_RUNNING_STATUSES = frozenset({ReservationStatus.PENDING, ReservationStatus.ACTIVE})
+LONG_RUNNING_STATUS_REFUSAL = "Only a pending or active reservation can declare a long-running test"
+# How many times one request runs its conditional UPDATE when the read after a miss
+# finds the caller's row in one of LONG_RUNNING_STATUSES again (it was passing
+# through PENDING_PROVISION while the UPDATE ran).
+_LONG_RUNNING_WRITE_ATTEMPTS = 3
+
+
+class LongRunningStatusRefused(LookupError):
+    """The caller's reservation is not in one of LONG_RUNNING_STATUSES when the write
+    runs (RES-LONGRUN-2); nothing was written. A LookupError, so the router answers
+    409 like every other "the state moved under you" refusal."""
+
+    def __init__(self) -> None:
+        super().__init__(LONG_RUNNING_STATUS_REFUSAL)
+
+
+def stored_long_running_note(note: str | None) -> str | None:
+    """The note as stored (RES-LONGRUN-3): None for no note, an empty one, or one
+    holding only whitespace (`str.strip` leaves nothing), else the note exactly as
+    given, never trimmed."""
+    if note is None or not note.strip():
+        return None
+    return note
+
+
+async def _write_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, values: dict
+) -> bool:
+    """Write the long-running columns of the caller's reservation (RES-LONGRUN-4).
+
+    ONE conditional UPDATE keyed by the id, the owner, and the status, never a read
+    followed by an ORM set: it writes the two declaration columns and nothing else
+    (`updated_at` is assigned to itself to keep the model's `onupdate` from moving
+    it, so a clear of an undeclared row changes nothing), and so it cannot put back
+    a status a concurrent compare-and-swap moved or undo a concurrent PATCH's
+    columns. On
+    Postgres a status writer that holds the row makes it wait, and it then judges
+    the row that writer committed: a release, cancel, or auto-complete that commits
+    first leaves it matching nothing. Returns True when it wrote the row, False when
+    no row of that id belongs to the caller (the router's 404), and raises
+    LongRunningStatusRefused when the caller's row is in no status of
+    LONG_RUNNING_STATUSES. The miss is decided by one read after it; a read that
+    finds the row back in one of those statuses (the sweep's activation moves a
+    PENDING row through PENDING_PROVISION) runs the UPDATE again, up to
+    _LONG_RUNNING_WRITE_ATTEMPTS times in all, and then refuses.
+    """
+    for _ in range(_LONG_RUNNING_WRITE_ATTEMPTS):
+        result = await db.execute(
+            update(Reservation)
+            .where(
+                Reservation.id == reservation_id,
+                Reservation.user_id == user_id,
+                Reservation.status.in_(LONG_RUNNING_STATUSES),
+            )
+            .values(**values, updated_at=Reservation.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount == 1:
+            return True
+        row = (
+            await db.execute(
+                select(Reservation.user_id, Reservation.status).where(
+                    Reservation.id == reservation_id
+                )
+            )
+        ).one_or_none()
+        if row is None or row.user_id != user_id:
+            return False
+        if row.status not in LONG_RUNNING_STATUSES:
+            raise LongRunningStatusRefused()
+    raise LongRunningStatusRefused()
+
+
+async def _commit_long_running(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    values: dict,
+    action: str,
+) -> Reservation | None:
+    """Run `_write_long_running` and commit, answering the row as written, or None
+    for the 404. The row is read inside the write's transaction, while the UPDATE
+    still holds it, so the answer is the row this write produced. Logs `action`
+    with the ids only, never the note."""
+    try:
+        wrote = await _write_long_running(db, reservation_id, user_id, values)
+    except LongRunningStatusRefused:
+        await db.rollback()
+        raise
+    if not wrote:
+        await db.rollback()
+        return None
+    reservation = (
+        await db.execute(
+            select(Reservation)
+            .where(Reservation.id == reservation_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    await db.commit()
+    logger.info(
+        "Reservation long-running test %s: %s",
+        "declared" if action == "reservation_long_running_declared" else "cleared",
+        reservation_id,
+        extra={
+            "action": action,
+            "reservation_id": str(reservation_id),
+            "user_id": str(user_id),
+        },
+    )
+    return reservation
+
+
+async def declare_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, note: str | None
+) -> Reservation | None:
+    """The holder declares, or re-declares, a long-running test (RES-LONGRUN-3):
+    `long_running_declared_at` becomes this request's clock when it was null and
+    keeps its time when it was set, and the note is replaced (None, an empty note,
+    or a whitespace-only one clear it)."""
+    now = datetime.now(timezone.utc)
+    declared_at = Reservation.long_running_declared_at
+    return await _commit_long_running(
+        db,
+        reservation_id,
+        user_id,
+        {
+            "long_running_declared_at": func.coalesce(declared_at, literal(now, declared_at.type)),
+            "long_running_note": stored_long_running_note(note),
+        },
+        "reservation_long_running_declared",
+    )
+
+
+async def clear_long_running(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID
+) -> Reservation | None:
+    """The holder clears the declaration (RES-LONGRUN-5): both columns become null,
+    also when nothing was declared."""
+    return await _commit_long_running(
+        db,
+        reservation_id,
+        user_id,
+        {"long_running_declared_at": None, "long_running_note": None},
+        "reservation_long_running_cleared",
+    )
+
+
 async def cancel_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -3739,10 +3935,13 @@ async def cancel_reservation(
     # try again, and if it went terminal a concurrent writer already ended it: a
     # clean no-op with no event and no release, like the early return above.
     held_devices = False
+    # The real end (RES-STATUS-4): the request's clock, read once before the first
+    # claim, so it is never later than the transition whichever attempt wins.
+    cancelled_at = datetime.now(timezone.utc)
     for _ in range(3):
         leaving = reservation.status
         if await _claim_status_transition(
-            db, reservation.id, (leaving,), ReservationStatus.CANCELLED
+            db, reservation.id, (leaving,), ReservationStatus.CANCELLED, ended_at=cancelled_at
         ):
             held_devices = leaving in _DEVICE_HOLDING_STATUSES
             break
@@ -3841,9 +4040,14 @@ async def release_reservation(
         return reservation
     # Compare-and-swap out of ACTIVE (issue #899): the auto-complete sweep or a
     # cancel may have ended the row since it was loaded; the loser stages no
-    # event and releases nothing.
+    # event and releases nothing. The request's clock is the real end
+    # (RES-STATUS-4).
     if not await _claim_status_transition(
-        db, reservation.id, (ReservationStatus.ACTIVE,), ReservationStatus.COMPLETED
+        db,
+        reservation.id,
+        (ReservationStatus.ACTIVE,),
+        ReservationStatus.COMPLETED,
+        ended_at=datetime.now(timezone.utc),
     ):
         await db.refresh(reservation)
         return reservation

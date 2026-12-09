@@ -69,6 +69,10 @@ export interface Reservation {
   start_time: string;
   end_time: string;
   status: ReservationStatus;
+  // When the reservation entered COMPLETED, CANCELLED, or FAILED (#1938); null
+  // while it is live, and on some rows that ended before it was recorded.
+  // Optional here so fixtures and older responses stay valid.
+  ended_at?: string | null;
   created_at: string;
   // The row's latest write. Always present in backend responses; optional here
   // so fixtures stay valid. Status polling dates a PENDING_PROVISION row's
@@ -103,6 +107,18 @@ export interface Reservation {
   purpose_suggestion_withheld?: boolean;
   purpose_suggested_at?: string | null;
   purpose_suggestion_dismissed_at?: string | null;
+  // The holder's long-running test declaration (issue #1943, RES-LONGRUN-6): when
+  // it was first declared and the holder's note, both null when not declared.
+  // Always present in backend responses; optional so fixtures and cached
+  // responses from before the feature stay valid.
+  long_running_declared_at?: string | null;
+  long_running_note?: string | null;
+}
+
+// Body of PUT /reservations/{id}/long-running (issue #1943). A null note clears
+// the note and keeps the declaration.
+export interface LongRunningDeclaration {
+  note: string | null;
 }
 
 export interface ReservationCreate {

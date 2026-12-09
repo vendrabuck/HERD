@@ -81,3 +81,22 @@ export function canReleaseAs(
 ): boolean {
   return !!user && user.id === reservation.user_id && canRelease(reservation.status);
 }
+
+/**
+ * Who may declare or clear a reservation's long-running test (issue #1943,
+ * RES-LONGRUN-1, RES-LONGRUN-2), matching the backend exactly:
+ * `declare_reservation_long_running` and `clear_reservation_long_running`
+ * (services/reservations/app/routers/reservations.py) write only the caller's
+ * own row (anyone else, an admin included, gets a 404), and only while it is
+ * PENDING or ACTIVE (`LONG_RUNNING_STATUSES`; any other status is a 409).
+ */
+export function canDeclareLongRunningAs(
+  reservation: Pick<Reservation, "status" | "user_id">,
+  user: Caller,
+): boolean {
+  return (
+    !!user &&
+    user.id === reservation.user_id &&
+    (reservation.status === "PENDING" || reservation.status === "ACTIVE")
+  );
+}

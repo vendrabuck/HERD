@@ -411,7 +411,9 @@ async def test_the_run_stores_the_fixed_text_and_no_driver_text(monkeypatch, cap
 
     with caplog.at_level(logging.ERROR, logger="app.services.execution_service"):
         async with TestSessionLocal() as db:
-            run = await run_driver_action(db, device, {"sections": []}, "status", uuid.uuid4())
+            run = await run_driver_action(
+                db, device, {"sections": []}, "status", uuid.uuid4(), initiator="user"
+            )
 
     assert (run.status, run.error, run.output) == ("FAILED", LIMIT_REFUSED_ERROR, None)
     await assert_text_stored_nowhere(TestSessionLocal, text=_TEXT_MARK)
@@ -588,7 +590,9 @@ async def test_a_run_the_service_could_not_start_stores_the_service_text(monkeyp
         "name": "refused-device",
     }
     async with TestSessionLocal() as db:
-        run = await run_driver_action(db, device, {"sections": []}, "status", uuid.uuid4())
+        run = await run_driver_action(
+            db, device, {"sections": []}, "status", uuid.uuid4(), initiator="user"
+        )
     assert (run.status, run.error, run.output) == (
         "FAILED",
         driver_sandbox.SERVICE_LIMIT_REFUSED_ERROR,

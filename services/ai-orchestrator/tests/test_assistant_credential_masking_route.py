@@ -298,3 +298,82 @@ async def test_a_conversation_stored_before_masking_is_masked_when_it_is_resent(
             )
         ).scalar_one()
     assert row.content_blocks == stored_tool_row
+
+
+async def test_a_reused_call_id_does_not_resend_an_earlier_config_unmasked():
+    """AI-TOOL-13: a provider can reuse a call id in a later reply. A configuration
+    result answered `call_0`, and a later turn's `read_doc` call reused `call_0`: on
+    the next turn the configuration is resent masked and the manual as stored."""
+    user_id = uuid.uuid4()
+    unmasked_config = json.dumps({"has_config": True, "config": {"commands": COMMANDS}})
+    manual_text = json.dumps({"source": "herd-manual", "text": "Set the password in the UI."})
+    rows = [
+        (MessageRole.USER, [TextBlock(text="<reservation/> what is on r1?")]),
+        (
+            MessageRole.ASSISTANT,
+            [ToolUseBlock(id="call_0", name="get_device_current_config", input={})],
+        ),
+        (MessageRole.TOOL, [ToolResultBlock(tool_use_id="call_0", content=unmasked_config)]),
+        (MessageRole.ASSISTANT, [TextBlock(text="It peers with 192.0.2.1.")]),
+        (MessageRole.USER, [TextBlock(text="and the manual?")]),
+        (MessageRole.ASSISTANT, [ToolUseBlock(id="call_0", name="read_doc", input={})]),
+        (MessageRole.TOOL, [ToolResultBlock(tool_use_id="call_0", content=manual_text)]),
+        (MessageRole.ASSISTANT, [TextBlock(text="Set it in the UI.")]),
+    ]
+    async with _Session() as db:
+        conv = AssistantConversation(
+            user_id=user_id, reservation_id=RESERVATION_ID, seed_block="<reservation/>"
+        )
+        db.add(conv)
+        await db.flush()
+        for position, (role, blocks) in enumerate(rows):
+            db.add(
+                AssistantMessage(
+                    conversation_id=conv.id,
+                    role=role,
+                    content_blocks=_blocks_to_json(blocks),
+                    position=position,
+                )
+            )
+        await db.commit()
+        conversation_id = conv.id
+
+    class _AnswerOnly:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def call(self, **kwargs):
+            self.calls.append(kwargs)
+            return ProviderResponse(
+                content=[TextBlock(text="It is masked.")],
+                stop_reason="end_turn",
+                usage=Usage(input_tokens=5, output_tokens=5),
+                raw_model="scripted",
+            )
+
+    provider = _AnswerOnly()
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/reservations/{RESERVATION_ID}/assistant",
+            json={"question": "and now?", "conversation_id": str(conversation_id)},
+            headers={"Authorization": f"Bearer {_token(user_id)}"},
+        )
+    assert resp.status_code == 200, resp.text
+
+    sent = provider.calls[0]
+    assert CANARY not in repr(sent)
+    resent = [
+        block.content
+        for message in sent["messages"]
+        for block in message.content
+        if isinstance(block, ToolResultBlock)
+    ]
+    assert len(resent) == 2
+    assert json.loads(resent[0])["config"]["commands"] == [
+        "router bgp 65000",
+        " neighbor 192.0.2.1 password [redacted]",
+        " exit",
+    ]
+    assert resent[1] == manual_text

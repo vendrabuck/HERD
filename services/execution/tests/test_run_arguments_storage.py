@@ -247,6 +247,7 @@ async def test_create_execution_run_masks_any_action_arguments():
             user_id=uuid.uuid4(),
             input_params={},
             method_kwargs={"name": "vm1", "admin_password": "Pw1"},
+            initiator="user",
         )
     assert run.input_params["method_kwargs"] == {"name": "vm1", "admin_password": "[redacted]"}
     assert run.input_params["method_kwargs_redacted"] is True
@@ -265,6 +266,7 @@ async def _seed_failed_configure_run(input_params: dict) -> uuid.UUID:
             user_id=uuid.UUID(USER_ID),
             status="FAILED",
             input_params=input_params,
+            initiator="user",
         )
         session.add(run)
         await session.commit()

@@ -1,4 +1,9 @@
-import { canCancel, canClassifyPurpose, canRelease } from "@/lib/reservationStatus";
+import {
+  canCancel,
+  canClassifyPurpose,
+  canDeclareLongRunningAs,
+  canRelease,
+} from "@/lib/reservationStatus";
 import type { PurposeClassification, ReservationStatus } from "@/types/reservation.types";
 
 // Table-driven against every ReservationStatus value (issue #841): the UI
@@ -62,4 +67,35 @@ describe("canClassifyPurpose", () => {
       );
     });
   });
+});
+
+// Issue #1943: mirrors declare_reservation_long_running and
+// clear_reservation_long_running (services/reservations/app/routers/
+// reservations.py): the owner alone (an admin who does not own it gets a 404),
+// and only while PENDING or ACTIVE (LONG_RUNNING_STATUSES).
+describe("canDeclareLongRunningAs", () => {
+  const LONG_RUNNING: Record<ReservationStatus, boolean> = {
+    PENDING: true,
+    PENDING_PROVISION: false,
+    ACTIVE: true,
+    COMPLETED: false,
+    CANCELLED: false,
+    FAILED: false,
+  };
+
+  it("classifies every status the cancel table lists", () => {
+    expect(Object.keys(LONG_RUNNING).sort()).toEqual(CASES.map((c) => c.status).sort());
+  });
+
+  it.each(Object.entries(LONG_RUNNING) as [ReservationStatus, boolean][])(
+    "%s: the owner may %s, nobody else may",
+    (status, allowed) => {
+      const reservation = { status, user_id: "owner-1" };
+      expect(canDeclareLongRunningAs(reservation, { id: "owner-1", role: "user" })).toBe(allowed);
+      for (const role of ["user", "admin", "superadmin"]) {
+        expect(canDeclareLongRunningAs(reservation, { id: "other", role })).toBe(false);
+      }
+      expect(canDeclareLongRunningAs(reservation, null)).toBe(false);
+    },
+  );
 });

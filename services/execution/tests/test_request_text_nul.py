@@ -97,6 +97,10 @@ COLUMN_EXEMPTIONS = {
     ),
     "execution_runs.dedupe_key": "the NATS event's dedupe key (event_dedupe_key)",
     "execution_runs.driver_sha256": "the driver archive's SHA-256, 64 hex digits",
+    "execution_runs.initiator": (
+        "a RunInitiator value the service's own writer names; the list's initiator "
+        "filters only read it"
+    ),
     "execution_runs.status": _STATUS,
     "l1_connection_assignments.intended": _STATUS,
     "l1_connection_assignments.status": _STATUS,
