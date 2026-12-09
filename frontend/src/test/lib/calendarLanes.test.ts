@@ -180,6 +180,38 @@ describe("assignLanes", () => {
     expect(assignLanes([ab[1], ab[0]])).toEqual({ lanes: [1, 0], laneCount: 2 });
   });
 
+  it("two blocks with one start take two lanes, the earlier end on top, whatever the input order", () => {
+    // The ids would put "a" first; the end tiebreak, which comes before the id,
+    // puts the shorter block "b" in lane 0.
+    const s = RANGE_START + DAY;
+    const ab = itemsFor([
+      ["a", s, s + 10 * HOUR],
+      ["b", s, s + 5 * HOUR],
+    ]);
+    expect(assignLanes(ab)).toEqual({ lanes: [1, 0], laneCount: 2 });
+    expect(assignLanes([ab[1], ab[0]])).toEqual({ lanes: [0, 1], laneCount: 2 });
+  });
+
+  it("a block whose time does not parse stays in lane 0 and holds no lane", () => {
+    const s = RANGE_START + DAY;
+    const good = itemsFor([
+      ["a", s, s + 4 * HOUR],
+      ["b", s + HOUR, s + 3 * HOUR],
+    ]);
+    const badStart = calendarBlockExtent("not a time", iso(s + 2 * HOUR), RANGE_START, VIEWS.week);
+    const badEnd = calendarBlockExtent(iso(s), "not a time", RANGE_START, VIEWS.week);
+    expect(Number.isFinite(badStart.startMs)).toBe(false);
+    expect(Number.isFinite(badEnd.endMs)).toBe(false);
+    for (const bad of [badStart, badEnd]) {
+      const item = { id: "0", startMs: bad.startMs, endMs: bad.endMs };
+      // Alone, and first in the order (its id sorts first), it adds no lane.
+      expect(assignLanes([item])).toEqual({ lanes: [0], laneCount: 1 });
+      expect(assignLanes([item, good[0]])).toEqual({ lanes: [0, 0], laneCount: 1 });
+      // Among overlapping blocks, they lay out as they would without it.
+      expect(assignLanes([good[1], item, good[0]])).toEqual({ lanes: [1, 0, 0], laneCount: 2 });
+    }
+  });
+
   it("a partial overlap takes two lanes, the earlier start on top", () => {
     const s = RANGE_START + DAY;
     const items = itemsFor([

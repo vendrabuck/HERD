@@ -106,12 +106,19 @@ export interface LaneLayout {
  * fewest any layout can use (greedy colouring of an interval graph in start
  * order is optimal).
  *
+ * A block whose `startMs` or `endMs` is not finite takes lane 0 and is left
+ * out of the rule above: it holds no lane and adds none to the count.
+ *
  * Cost: O(n log n) for n blocks: one sort, and each block is pushed to and
  * popped from two binary heaps (lanes in use, by end; free lanes, by index)
  * at most once each.
  */
 export function assignLanes(items: readonly LaneItem[]): LaneLayout {
-  const order = items.map((_, i) => i);
+  // A block whose start or end is not a finite instant (a time that does not
+  // parse) stays in lane 0 and holds no lane, so it cannot spread its row.
+  const order = items
+    .map((_, i) => i)
+    .filter((i) => Number.isFinite(items[i].startMs) && Number.isFinite(items[i].endMs));
   order.sort((a, b) => {
     const x = items[a];
     const y = items[b];

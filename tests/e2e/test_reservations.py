@@ -1,5 +1,7 @@
 """E2E tests for the reservations page."""
 
+import math
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -12,6 +14,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 from .conftest import api_request
 
 WAIT = 15
+
+# docker-compose.yml's default for RESERVATION_START_GRACE_SECONDS, the setting
+# that decides whether a new booking starts now or is scheduled.
+START_GRACE_COMPOSE_DEFAULT = "300"
 
 
 def test_reservations_page_loads(logged_in_browser, base_url):
@@ -152,10 +158,16 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
     the old layout the second was drawn over the first, which could then be
     neither seen nor clicked. Now each block is in its own lane: each is the
     element under its own centre, a click there opens its own reservation, and
-    the two sit at different heights in the same row. Both reservations are
-    cancelled again in the finally (a second cancel of a cancelled one changes
-    nothing); the test makes no topology or device, so there is nothing else
-    to tear down.
+    the two sit at different heights in the same row.
+
+    The window starts an hour past the stack's start grace, so both bookings
+    are scheduled, not started (RES-CREATE-11): each is created PENDING, with
+    no device status check, no inventory write, and nothing provisioned, and
+    holds only its window. The calendar opens on the browser's current week,
+    so the test goes forward a week at a time until the block shows, as often
+    as the window's distance needs. Both reservations are cancelled again in the
+    finally (a second cancel of a cancelled one changes nothing); the test
+    makes no topology or device, so there is nothing else to tear down.
     """
     driver = logged_in_browser
     devices = api_request(
@@ -171,12 +183,19 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
 
     tag = uuid.uuid4().hex[:8]
     purposes = [f"e2e 1903 first {tag}", f"e2e 1903 second {tag}"]
-    # A start five minutes out keeps both reservations PENDING while the test runs.
-    start = datetime.now(timezone.utc) + timedelta(minutes=5)
+    # A booking is scheduled (created PENDING, provisioned later) only when its
+    # start is more than the grace ahead of the service's clock; the grace has
+    # no upper bound, so it is read the way compose resolves it (the
+    # environment, with the repo-root .env the conftest loads, else the
+    # default) and the window starts an hour past it.
+    grace = int(os.getenv("RESERVATION_START_GRACE_SECONDS") or START_GRACE_COMPOSE_DEFAULT)
+    ahead = timedelta(seconds=grace) + timedelta(hours=1)
+    start = datetime.now(timezone.utc) + ahead
     end = start + timedelta(hours=1)
     created = []
     try:
         device_id = None
+        resp = None
         for device in candidates[:10]:
             resp = _book(driver, device["id"], purposes[0], start, end)
             if resp.status_code == 201:
@@ -184,7 +203,10 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
                 device_id = device["id"]
                 break
         if device_id is None:
-            pytest.skip("no available device is free for the next hour")
+            pytest.skip(
+                f"no available device is free from {start.isoformat()} for an hour: "
+                f"the last booking answered {resp.status_code} {resp.text}"
+            )
 
         api_request(driver, "DELETE", f"/reservations/{created[0]}")
         second = _book(driver, device_id, purposes[1], start, end)
@@ -195,12 +217,17 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
         WebDriverWait(driver, WAIT).until(
             EC.presence_of_element_located((By.XPATH, "//button[normalize-space()='Today']"))
         )
-        try:
-            _calendar_block(driver, purposes[1])
-        except TimeoutException:
-            # The window began after the end of the browser's current week.
-            driver.find_element(By.XPATH, "//button[normalize-space()='Next']").click()
-            _calendar_block(driver, purposes[1])
+        # The window begins in the browser's current week or in one of the next
+        # ceil(ahead / 7 days) weeks.
+        weeks_ahead = math.ceil(ahead / timedelta(days=7))
+        for week in range(weeks_ahead + 1):
+            try:
+                _calendar_block(driver, purposes[1])
+                break
+            except TimeoutException:
+                if week == weeks_ahead:
+                    raise
+                driver.find_element(By.XPATH, "//button[normalize-space()='Next']").click()
 
         blocks = [_calendar_block(driver, p) for p in purposes]
         rows = [b.find_element(By.XPATH, "./..") for b in blocks]
