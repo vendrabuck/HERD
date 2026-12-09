@@ -46,6 +46,8 @@ request with `nul_text_refusal(*loc)`.
 
 from __future__ import annotations
 
+import collections
+import collections.abc
 import datetime
 import decimal
 import enum
@@ -53,7 +55,7 @@ import ipaddress
 import types
 import typing
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, Container, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -94,8 +96,9 @@ def nul_text_refusal(*loc: str | int) -> dict[str, Any]:
 
 def _holds_nul(value: Any) -> bool:
     """True when `value`, or any string nested in it (a dict key included), holds a
-    NUL. Walks with its own stack, so a deeply nested value cannot exhaust the
-    interpreter's recursion limit."""
+    NUL. It looks inside a mapping, a list, a tuple, a set, a frozenset, and a `deque`,
+    and in nothing else. Walks with its own stack, so a deeply nested value cannot
+    exhaust the interpreter's recursion limit."""
     stack = [value]
     while stack:
         item = stack.pop()
@@ -105,7 +108,7 @@ def _holds_nul(value: Any) -> bool:
         elif isinstance(item, Mapping):
             stack.extend(item.keys())
             stack.extend(item.values())
-        elif isinstance(item, (list, tuple, set, frozenset)):
+        elif isinstance(item, (list, tuple, set, frozenset, collections.deque)):
             stack.extend(item)
     return False
 
@@ -142,14 +145,17 @@ class TextField:
     `key` names a model field by the model that declares it
     (`WebhookCreate.description`), and any other parameter by its route, where it
     comes from, and its name (`GET /devices query search`, `POST /drivers body name`),
-    with `[]` for a list, set, or tuple element, `{key}` and `{value}` for a dict's keys
-    and values. `kind` is `str` for a string, `any` for a value that may hold a string
-    at any depth (`Any`, `object`, a bare `dict` or `list`), and `other` for a type the
-    walk does not know (an `UploadFile`, an `EmailStr`). `refused` is True when a
-    refusal guards the leaf (on the leaf itself or on a container above it). `routes`
-    lists each route (`METHOD /path`) that reaches it. `max_length` is the most
-    characters a `str` leaf takes, as pydantic enforces it (see `request_text_fields`),
-    and None when nothing bounds it or the leaf is no `str`.
+    with `[]` for an element of a list, set, tuple, or other iterable, `{key}` and
+    `{value}` for a dict's keys and values. `kind` is `str` for a string, `any` for a
+    value that may hold a string at any depth (`Any`, `object`, a bare `dict` or
+    `list`), and `other` for a type the walk does not know (an `UploadFile`, an
+    `EmailStr`). `refused` is True when a refusal guards the leaf (on the leaf itself
+    or on a container above it), the leaf is no `other`, and every collection on its
+    path is one the walk's allowlist names (see `request_text_fields`). `routes` lists
+    each route (`METHOD /path`) that reaches it. `max_length` is the most characters a
+    `str` leaf takes, as pydantic enforces it (see `request_text_fields`), and None when
+    nothing bounds it, the leaf is no `str`, or a collection outside the allowlist lies
+    on its path.
     """
 
     key: str
@@ -183,12 +189,7 @@ _PARSED_TYPES = (
 )
 
 
-# The string refusers a walk counts: `refuse_nul` and a service's own copies of it.
-# `refuse_nul_deep` is the one deep refuser.
-_Refusers = frozenset[Callable[..., Any]]
-
-
-def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refusers) -> bool:
+def _metadata_refuses(metadata: Iterable[Any], annotated: Any) -> bool:
     """True when an item of `metadata`, the `Annotated` metadata on `annotated`, is a
     validator that refuses a NUL in every value of that type.
 
@@ -207,7 +208,7 @@ def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refuse
     for item in metadata:
         if not isinstance(item, AfterValidator):
             continue
-        if item.func is refuse_nul_deep or (on_str and item.func in refusers):
+        if item.func is refuse_nul_deep or (on_str and item.func is refuse_nul):
             return True
     return False
 
@@ -233,27 +234,76 @@ def _metadata_max_length(metadata: Iterable[Any]) -> int | None:
 # What the walk records of a leaf: (kind, refused, max_length).
 _Leaf = tuple[str, bool, int | None]
 
+# The collections pydantic validates element by element while it builds the value
+# (#1817), so a refusal or a bound on an element, or `refuse_nul_deep` on the
+# container, answers the 422 before the route runs. The ONLY collections a refusal or
+# a bound reaches through: each is matched exactly (every collection is a subclass of
+# `Iterable`), and every other iterable or container class (`Iterable`, `Iterator`,
+# `Generator`, `Collection`, `Reversible`, `Container`, the async iterables, a mapping
+# not listed here) leaves the leaves below it unguarded and unbounded.
+_EAGER_COLLECTIONS: tuple[type, ...] = (
+    list,
+    tuple,
+    set,
+    frozenset,
+    collections.deque,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+    collections.abc.Set,
+    collections.abc.MutableSet,
+)
+_EAGER_MAPPINGS: tuple[type, ...] = (
+    dict,
+    collections.abc.Mapping,
+    collections.abc.MutableMapping,
+    collections.OrderedDict,
+    collections.defaultdict,
+    collections.Counter,
+)
+
+
+def _collection_class(annotation: Any, origin: Any) -> Any:
+    """The class a collection annotation is built on: the origin of a generic (`list`
+    for `list[str]`, `collections.abc.Iterable` for `typing.Iterable[str]`), or, with
+    no origin, a class of `collections` or `collections.abc` written bare
+    (`collections.abc.Iterable`, `collections.deque`), which pydantic reads as holding
+    `Any`. None for anything else: a bare `dict` or `list` is a leaf of kind `any`, and
+    a class of another module (a `NamedTuple`, a `TypedDict`) is no collection here."""
+    if origin is not None:
+        return origin
+    if isinstance(annotation, type) and annotation.__module__ in (
+        "collections",
+        "collections.abc",
+    ):
+        return annotation
+    return None
+
 
 def _walk(
     annotation: Any,
     key: str,
     refused: bool,
-    refusers: _Refusers,
     found: dict[str, _Leaf],
-    seen_models: set[type],
+    seen_models: set[tuple[type, bool]],
     bound: int | None = None,
+    lazy: bool = False,
 ) -> None:
     # `bound` is the length bound an `Annotated` above this annotation sets, carried
     # through unions and type aliases only: pydantic applies a bound on `str | None` to
     # the `str`, and a bound on a container to its own length, never to its elements.
+    # `lazy` is True below an iterable or container class outside `_EAGER_COLLECTIONS`
+    # and `_EAGER_MAPPINGS`: no refusal and no bound found there guards a leaf, so
+    # every leaf below it is recorded unguarded and unbounded (#1817).
+    if lazy:
+        refused, bound = False, None
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
-        meta_refuses = _metadata_refuses(annotation.__metadata__, args[0], refusers)
+        meta_refuses = _metadata_refuses(annotation.__metadata__, args[0])
         # The bound of an outer `Annotated` is applied after the inner one's, so it wins.
         if bound is None:
             bound = _metadata_max_length(annotation.__metadata__)
-        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models, bound)
+        _walk(args[0], key, refused or meta_refuses, found, seen_models, bound, lazy)
         return
     if annotation is Any or annotation is object:
         _record(found, key, "any", refused, None)
@@ -264,10 +314,10 @@ def _walk(
         return
     if origin in (typing.Union, types.UnionType):
         for arg in args:
-            _walk(arg, key, refused, refusers, found, seen_models, bound)
+            _walk(arg, key, refused, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        _walk_model(annotation, refusers, found, seen_models)
+        _walk_model(annotation, found, seen_models, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _SCALARS_WITHOUT_TEXT):
         # An enum's members are a fixed set, a `str` enum's included.
@@ -275,33 +325,46 @@ def _walk(
     if isinstance(annotation, type) and issubclass(annotation, str):
         _record(found, key, "str", refused, bound)
         return
-    if isinstance(origin, type) and issubclass(origin, Mapping):
+    container = _collection_class(annotation, origin)
+    if isinstance(container, type) and issubclass(container, Mapping):
+        # A mapping outside `_EAGER_MAPPINGS` is walked as a lazily validated one.
+        inner_lazy = lazy or container not in _EAGER_MAPPINGS
         key_type, value_type = (args + (Any, Any))[:2]
-        _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models)
-        _walk(value_type, f"{key}{{value}}", refused, refusers, found, seen_models)
+        _walk(key_type, f"{key}{{key}}", refused, found, seen_models, None, inner_lazy)
+        _walk(value_type, f"{key}{{value}}", refused, found, seen_models, None, inner_lazy)
         return
-    if isinstance(origin, type) and issubclass(origin, Iterable):
-        # A list, set, tuple, or any other iterable: its elements are its leaves. In a
-        # list, tuple, set, or frozenset an Ellipsis only says the element type repeats
-        # (`tuple[str, ...]`), so it is no leaf; in any other iterable it is walked like
-        # any argument and reads as a leaf of another kind, which no refusal guards.
-        plain = issubclass(origin, (list, tuple, set, frozenset))
+    if container in _EAGER_COLLECTIONS:
+        # Its elements are its leaves. In a list, tuple, set, or frozenset an Ellipsis
+        # only says the element type repeats (`tuple[str, ...]`), so it is no leaf; in
+        # the others it is walked like any argument and reads as a leaf of another kind,
+        # which no refusal guards.
+        plain = container in (list, tuple, set, frozenset)
         for arg in args or (Any,):
             if arg is not Ellipsis or not plain:
-                _walk(arg, f"{key}[]", refused, refusers, found, seen_models)
+                _walk(arg, f"{key}[]", refused, found, seen_models, None, lazy)
+        return
+    if isinstance(container, type) and issubclass(container, (Iterable, AsyncIterable, Container)):
+        # Any other iterable or container: pydantic checks its elements only as the
+        # route iterates it, or builds no model with it unless arbitrary types are
+        # allowed and then checks only the instance. Only the first argument is the
+        # element type: a `Generator`'s send and return types are no request data.
+        element = args[0] if args else Any
+        _walk(element, f"{key}[]", False, found, seen_models, None, lazy=True)
         return
     if annotation in (dict, list, tuple, set, frozenset):
         _record(found, key, "any", refused, None)
         return
     alias_value = getattr(annotation, "__value__", None)
     if isinstance(annotation, typing.TypeAliasType) and alias_value is not None:
-        _walk(alias_value, key, refused, refusers, found, seen_models, bound)
+        _walk(alias_value, key, refused, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _PARSED_TYPES):
         return
     # A type this walk does not know may hold text: it is a leaf of its own kind, so
-    # a test that classifies every leaf must name it.
-    _record(found, key, "other", refused, None)
+    # a test that classifies every leaf must name it. No refusal above it counts: the
+    # walk cannot tell what `refuse_nul_deep` sees of it (a dataclass, a `SecretStr`,
+    # an alias it does not resolve), so it is recorded unguarded (#1817).
+    _record(found, key, "other", False, None)
 
 
 def _record(
@@ -330,21 +393,26 @@ def _field_annotation(field: FieldInfo) -> Any:
 
 def _walk_model(
     model: type[BaseModel],
-    refusers: _Refusers,
     found: dict[str, _Leaf],
-    seen_models: set[type],
+    seen_models: set[tuple[type, bool]],
+    lazy: bool = False,
 ) -> None:
-    if model in seen_models:
+    # A model is walked at most once per parameter outside a lazily validated iterable
+    # and at most once inside one, so its fields are recorded unguarded when a lazy path
+    # reaches them, whichever path the walk takes first, and a model that holds itself
+    # ends the walk.
+    if (model, lazy) in seen_models:
         return
-    seen_models.add(model)
+    seen_models.add((model, lazy))
     for name, field in model.model_fields.items():
         _walk(
             _field_annotation(field),
             f"{model.__name__}.{name}",
             False,
-            refusers,
             found,
             seen_models,
+            None,
+            lazy,
         )
 
 
@@ -359,7 +427,7 @@ def _dependants(dependant: Any) -> list[Any]:
     return found
 
 
-def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, _Leaf]:
+def _route_leaves(route: Any, label: str) -> dict[str, _Leaf]:
     found: dict[str, _Leaf] = {}
     for dependant in _dependants(route.dependant):
         for where, params in (
@@ -370,23 +438,45 @@ def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, _Lea
             for param in params:
                 annotation = _field_annotation(param.field_info)
                 key = f"{label} {where} {param.alias}"
-                _walk(annotation, key, False, refusers, found, set())
+                _walk(annotation, key, False, found, set())
     return found
 
 
-def request_text_fields(
-    app: Any, *, refusers: Iterable[Callable[..., Any]] = ()
-) -> dict[str, TextField]:
+def request_text_fields(app: Any) -> dict[str, TextField]:
     """Every string leaf of `app`'s request bodies (form fields included), query
     parameters, and path parameters, by key (see `TextField`), over every route the
     OpenAPI document lists.
 
     A leaf counts as refused when an `AfterValidator` in the `Annotated` metadata of
-    the leaf, or of a container above it, has as its `func` either `refuse_nul` (or
-    one of the extra `refusers`, a service's own copy of that string rule) on a `str`
-    annotation, or `refuse_nul_deep` on an annotation of any type. A string refuser
-    on a container, a refuser in any other validator class or in a serializer, and a
-    validator written as a `field_validator` or a `model_validator` do not count.
+    the leaf, or of a container above it, has as its `func` either `refuse_nul` on a
+    `str` annotation, or `refuse_nul_deep` on an annotation of any type. A string
+    refuser on a container, a refuser in any other validator class or in a serializer,
+    and a validator written as a `field_validator` or a `model_validator` do not
+    count, and only the function object itself counts (a copy, a wrapper, or a
+    `functools.partial` of it does not): a field no such refusal guards is reported
+    unguarded.
+    A leaf of kind `other` is never refused: the walk cannot tell what
+    `refuse_nul_deep` sees of it.
+
+    A refusal or a bound reaches a leaf only through the collections pydantic
+    validates element by element as it builds the model, the walk's allowlist (#1817),
+    each matched exactly (not a subclass), in any spelling (`list` or `typing.List`,
+    `collections.abc.Sequence` or `typing.Sequence`): `list`,
+    `tuple`, `set`, `frozenset`, `deque`, `Sequence`, `MutableSequence`, `Set`
+    (`AbstractSet`), `MutableSet`, and the mappings `dict`, `Mapping`,
+    `MutableMapping`, `OrderedDict`, `defaultdict`, `Counter`. A leaf below any other
+    iterable or container class (`Iterable`, `Iterator`, `Generator`, `Collection`,
+    `Reversible`, `Container`, `AsyncIterable`, `AsyncIterator`, `AsyncGenerator`, a
+    `ChainMap`, a user class) is unguarded and has no `max_length`, whatever refusal
+    or bound sits on its element type or on the container: pydantic checks the
+    elements of an `Iterable` or a `Generator` only as the route iterates it (a
+    `ColumnText` element there answers 500, not the 422, and `refuse_nul_deep` on the
+    container sees the iterator and passes a NUL), and builds no model with the others
+    unless arbitrary types are allowed, when it checks only that the value is an
+    instance. A class of `collections` or `collections.abc` written bare
+    (`collections.abc.Iterable`, `collections.deque`) is read as holding `Any`, as
+    pydantic reads it.
+
     A `str` leaf's `max_length` is the bound the `Annotated` metadata on it, or on a
     union holding it, sets (see `_metadata_max_length`); a bound on a container bounds
     the container, not its elements, and a length checked in a `field_validator`, a
@@ -418,7 +508,6 @@ def request_text_fields(
     """
     from fastapi.routing import APIRoute, iter_route_contexts
 
-    all_refusers = frozenset({refuse_nul, *refusers})
     leaves: dict[str, _Leaf] = {}
     routes: dict[str, set[str]] = {}
     # The same walk the OpenAPI generator takes: a route of an included router
@@ -428,7 +517,7 @@ def request_text_fields(
         if not isinstance(route, APIRoute):
             continue
         label = f"{','.join(sorted(context.methods or ()))} {context.path}"
-        for key, (kind, refused, bound) in _route_leaves(route, label, all_refusers).items():
+        for key, (kind, refused, bound) in _route_leaves(route, label).items():
             _record(leaves, key, kind, refused, bound)
             routes.setdefault(key, set()).add(label)
     return {

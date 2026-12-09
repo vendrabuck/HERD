@@ -169,6 +169,7 @@
         "error": "anyOf",
         "id": "string",
         "input_params": "object",
+        "input_params_withheld": "boolean",
         "output": "anyOf",
         "port_a": "anyOf",
         "port_b": "anyOf",

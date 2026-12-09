@@ -273,11 +273,11 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-16, CFG-GATE-4 |
-| GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3 |
-| GET | `/runs/{id}` | admin | 200 | CFG-RUN-4 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9 |
+| GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9 |
+| GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `skip` (default 0), and `limit` (1 to 500, default 50) and answers
@@ -300,8 +300,8 @@ None. Inventory has no NATS connection, and the driver-action routes publish not
 |---|---|---|---|---|---|
 | GET | `/devices/{id}/config-versions/latest/internal` (inventory) | `X-Internal-Token` | execution's wiring consumer, cabling's routing-intent validation | the highest-numbered version, `config` included | CFG-VER-14 |
 | GET | `/devices/{id}/apply-jobs/internal` (inventory) | `X-Internal-Token` | ai-orchestrator (purpose classification) | `{count, names}` | CFG-JOB-14 |
-| GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10 |
-| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-GATE-4 |
+| GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10, CFG-SCHEMA-14 |
+| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9 |
 | POST | `/internal/validate-package` (execution) | `X-Internal-Token` | ai-orchestrator (recipe drafting) | the validation report | CFG-VAL-1 to CFG-VAL-9 |
 
 Execution's `POST /device-check` (an on-demand login, status, and logout of one device)
@@ -562,10 +562,47 @@ both services.
 - **CFG-SCHEMA-5.** A published schema is used only after cleaning: it must be a JSON
   object, any `$ref` that is not a local `#` pointer rejects it whole, every `$id`,
   `$anchor`, `$dynamicAnchor`, `$dynamicRef`, and `$schema` key is removed, and the
-  result must be a valid draft 2020-12 schema. A rejected schema raises
-  `PublishedSchemaError`, and every caller then validates against the registry instead. \
-  Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_is_local_ref`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`)
+  result must be a valid draft 2020-12 schema. A schema that cannot be read at all is
+  unusable for every config: one nested too deeply to clean (`RecursionError`), and one
+  whose validity check raises anything but the library's own refusal, such as a
+  `pattern` or a `patternProperties` key whose repetition count is past the regex
+  engine's limit (`a{4294967296}` raises `OverflowError`, which the check's regex test,
+  catching only `re.error`, lets through). A schema the schema library cannot judge a
+  config with is unusable for that config: one whose `$ref`s recurse without end (a
+  `$ref` to `#` at the top or under `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`,
+  `else`, or `dependentSchemas`, a `$defs` cycle) or through a chain long enough to
+  pass the interpreter's recursion limit, one whose `$ref` the library cannot follow (a
+  missing target, an anchor, which cleaning removed, a malformed pointer) or lands on a
+  list, a string, a number, or null, and one whose `multipleOf` the library cannot
+  divide a config's number by. Each raises `PublishedSchemaError`, and every caller
+  then validates against the registry instead. This fallback is decided PER CONFIG:
+  the library runs only the parts of the schema a config reaches, so one published
+  schema can judge one config and be unusable for another (a `$ref` to a missing
+  target under a property is never followed for a config without that property), and a
+  config that reaches a broken part is judged by the registry, the schema that judges
+  every config of a driver publishing none (ADR 0002). That is the accepted behavior.
+  So the validator either judges the config or raises `PublishedSchemaError`, with one
+  exception: for a config nested deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the
+  bound of CFG-VER-3 and CFG-EXEC-18; only a retry of a run stored before that bound
+  can bring one, since a retry is not bounded there), a `RecursionError` while judging
+  it is re-raised unchanged, whatever caused it, a cyclic schema included. Within the
+  bound a `RecursionError` is read as the schema's: a self-referencing schema judges as
+  it always did (`properties` holding a `$ref` to `#` judges a config 63 levels deep),
+  while a schema with a long `$ref` chain at every level of the config can pass the
+  limit on a config within the bound, which then falls back. The error's text is fixed:
+  `published schema is not a JSON object`,
+  `published schema uses a non-local $ref; remote references are forbidden`,
+  `published schema is not a valid JSON Schema (draft 2020-12)`,
+  `published schema could not be read (<ClassName>)`, or
+  `published schema could not judge the config (<ClassName>)`, each class the one
+  that was raised; it holds nothing the driver wrote and has no cause or context, and
+  both callers log it in one WARNING. No schema causes a fetch. Before issue #1923 a
+  cyclic `$ref` made inventory's create and restore answer 500 and every `configure` on
+  the driver end `FAILED` with `execution failed: RecursionError` (an uncompilable
+  pattern the same with `OverflowError`), and the error's text
+  quoted the refused `$ref` or the library's message about the schema. \
+  Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_clean_published_schema`, `_is_local_ref`, `_published_best_match`, `validate_device_config_with_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
+  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_the_check_cannot_compile_is_unusable`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`); `tests/integration/test_unjudgeable_published_schema.py` (`test_a_cyclic_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-6.** A usable published schema replaces the registry entirely: it can
   accept a config the registry refuses and refuse one the registry accepts. \
   Enforced in: `services/common/herd_common/device_config.py` (`validate_device_config_with_schema`) \
@@ -592,13 +629,15 @@ both services.
   hit for a known SHA256) and answers the cached schema with `has_schema` true and
   `source` `driver`, or `has_schema` false, `schema` null, `source` `none`; a load that
   fails with `DriverPackageError`, `ValueError`, or `RuntimeError` answers the same
-  `has_schema` false with 200. \
+  `has_schema` false with 200, and so does a stored schema nested deeper than 64 levels
+  (CFG-SCHEMA-14). \
   Enforced in: `services/execution/app/routers/executions.py` (`get_driver_config_schema_endpoint`) \
   Pinned by: `services/execution/tests/test_config_schema_endpoint.py` (`test_config_schema_requires_internal_token`, `test_config_schema_returns_published_schema`, `test_config_schema_no_published_schema`, `test_config_schema_fail_open_on_load_error`)
 - **CFG-SCHEMA-11.** At load, execution reads `Driver.config_schema()` in the sandbox
   through the `__config_schema__` action, on the class without instantiating it and
-  under the status timeout; no such method, a raise, a timeout, or a non-object answer
-  stores no schema, and the load still succeeds. The extraction (and the optional
+  under the status timeout; no such method, a raise, a timeout, a non-object answer, or
+  an object nested deeper than 64 levels (CFG-SCHEMA-14) stores no schema, and the load
+  still succeeds. The extraction (and the optional
   `pip install` before it) runs on a worker thread, never on the event loop (issue
   #1498). A load cancelled while the worker runs leaves the attempt's directory to the
   worker, which removes it when it finishes; a load cancelled before the worker starts,
@@ -638,6 +677,25 @@ both services.
   clean refusal unchanged, and no device name changes it. \
   Enforced in: `services/common/herd_common/device_config.py` (`ConfigValidationError`, `schema_error_text`, `_rule_text`, `_schema_names_text`, `_is_schema_name`, `_path_text`, `_name_text`); `services/common/herd_common/config_redaction.py` (`is_keyword_token`) \
   Pinned by: `services/common/tests/test_device_config_refusal_text.py` (`test_refusal_names_path_and_rule_never_the_value`, `test_a_keyword_path_part_is_quoted_wherever_it_sits`, `test_published_schema_free_text_is_not_quoted`, `test_schema_values_are_shown_when_the_caller_allows_them`, `test_a_long_or_structured_schema_value_is_never_quoted`, `test_format_rule_names_the_format_only`, `test_plain_key_is_written_bare_and_other_keys_are_quoted`, `test_a_key_that_reads_like_a_credential_line_is_masked`, `test_a_long_key_is_cut`, `test_a_key_with_a_control_character_or_lone_surrogate_is_escaped`, `test_a_path_deeper_than_the_cap_is_cut`, `test_refusal_words_survive_the_stored_error_mask_unchanged`, `test_published_schema_names_are_shown_only_when_plain`, `test_registry_path_shows_every_required_name`, `test_the_prefix_holds_the_device_name_and_the_reason_the_rest`, `test_the_non_schema_refusals_split_the_same_way`); `services/common/tests/test_config_redaction.py` (`test_is_keyword_token_is_the_line_rules_token`)
+- **CFG-SCHEMA-14.** A published schema nests at most 64 levels
+  (`CONFIG_SCHEMA_MAX_DEPTH`, the schema itself level 1), the bound the package
+  validation report shows a published schema to (`REPORT_MAX_DEPTH`, CFG-VAL-9), so a
+  schema that report shows as present is the one a load captures. At load, a deeper
+  schema is treated as one that is not an object: no schema is stored, the load
+  succeeds, and one WARNING `Driver <id> published a config schema nested deeper than
+  64 levels; stored no schema` is logged with `action` `driver_config_schema_too_deep`
+  and `driver_id`. A cache row captured before the bound can hold a deeper schema, and a
+  row can hold one too deep for the JSON reader itself (which raises `RecursionError`): the one
+  reader, `get_driver_config_schema`, reads either as no schema with one WARNING
+  `Driver <id> has a stored config schema nested deeper than 64 levels; read as no
+  schema` (`action` `stored_driver_config_schema_too_deep`, `driver_id`) and leaves the
+  row as it is, so the internal config-schema route answers `has_schema` false
+  (CFG-SCHEMA-10) and a configure validates against the registry (CFG-SCHEMA-12).
+  Neither record carries the schema. The deepest schema HERD ships nests 7 levels (the
+  `Layer 3 Switch` registry entry). Before issue #1905 the route answered 500 for a
+  stored schema nested 255 levels or more, which the serializer of its answer refuses. \
+  Enforced in: `services/execution/app/services/driver_loader.py` (`CONFIG_SCHEMA_MAX_DEPTH`, `extract_config_schema_json`, `get_driver_config_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
+  Pinned by: `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to`, `test_a_schema_at_the_bound_is_captured_whole`, `test_a_schema_past_the_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bound_whole`, `test_the_reader_answers_a_stored_schema_past_the_bound_as_none_with_one_warning`, `test_the_route_answers_a_stored_schema_at_the_bound`, `test_the_route_answers_a_stored_schema_past_the_bound_as_no_schema`, `test_a_load_through_the_real_sandbox_captures_a_schema_only_within_the_bound`, `test_a_configure_on_a_driver_whose_stored_schema_is_too_deep_is_judged_by_the_registry`); `tests/integration/test_deep_values.py` (`test_a_driver_publishing_a_schema_past_the_bound_is_answered_the_registry`)
 
 **Out of scope.** The assistant's schema tool (`ai-features.md`, AI-TOOL-7) and the AI
 commit's own config check (AI-COMMIT-3), both built on the registry here. What the
@@ -1219,6 +1277,25 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   `device_field_data_withheld`, which the wiring applies use too (WIRE-DRIVER-9). \
   Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `device_field_data_withheld`, `FIELD_DATA_WITHHELD_KEY`, `DEVICE_FIELD_DATA_WITHHELD_MESSAGE`) \
   Pinned by: `services/execution/tests/test_device_field_data_withheld.py` (`test_the_one_check_reads_a_missing_key_and_false_as_not_withheld`, `test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`, `test_the_health_poll_records_a_withheld_device_unreachable_and_drives_nothing`, `test_the_health_poll_drives_the_same_device_when_nothing_is_withheld`)
+- **CFG-EXEC-18.** `POST /execute` and `POST /execute/internal` whose `method_kwargs`
+  nests deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the object itself level 1)
+  answer 422 with one item `{"type": "json_too_deep", "loc": ["body",
+  "method_kwargs"], "msg": "Value is nested deeper than 63 levels"}` before any device
+  read, run row, or driver call; arguments of 63 levels are taken and handed to the
+  driver whole. It is the bound every stored JSON object takes (`refuse_too_deep`) and
+  the bound inventory holds a configuration version's `config` to (INV-COL-7), which
+  its apply paths forward as `method_kwargs`, so every configuration inventory forwards
+  is taken. A commit device's `config` (AI-TEXT-1) is judged against the registry before anything
+  is booked (AI-COMMIT-3), which refuses any config nested that deep. The NUL refusal of
+  CFG-EXEC-14 comes first: arguments both too deep and holding a NUL answer its item
+  alone. The sandbox writes the arguments to a JSON file for the driver child, and that
+  `json.dump` raises `RecursionError` past about 990 levels; before issue #1915
+  arguments nested 300 levels answered 201, and past that limit the run ended `FAILED`
+  with `execution failed: RecursionError`. A retry is not a request for arguments: it
+  hands the driver the arguments it recovers (CFG-RUN-7) and is not bounded here
+  (CFG-RUN-9). \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `nested_deeper_than`) \
+  Pinned by: `services/execution/tests/test_method_kwargs_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_arguments_at_the_bound_are_taken_and_reach_the_driver_whole`, `test_arguments_past_the_bound_are_the_one_422_before_any_device_read_or_run`, `test_a_nul_in_arguments_past_the_bound_is_still_the_nul_refusal`); `tests/integration/test_deep_values.py` (`test_an_execute_with_arguments_past_the_bound_is_refused_and_writes_no_run`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1305,6 +1382,34 @@ reservation can list the runs tagged with it.
   any other `error` is answered as stored. The row itself is not changed. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/common/herd_common/device_config.py` (`withhold_legacy_refusal_text`, `LEGACY_REFUSAL_WITHHELD`) \
   Pinned by: `services/execution/tests/test_config_refusal_text.py` (`test_a_refusal_stored_before_the_fix_is_withheld_by_every_run_read`); `services/common/tests/test_device_config_refusal_text.py` (`test_an_old_refusal_keeps_its_prefix_and_loses_its_message`, `test_any_other_text_is_returned_unchanged`, `test_every_refusal_the_builder_writes_is_left_alone_on_read`)
+- **CFG-RUN-9.** Every run execution answers (the list, the detail, an execute, an
+  internal execute, a retry) whose stored `input_params` is nested deeper than 63
+  levels (`JSON_OBJECT_MAX_DEPTH`) is answered by inventory's INV-DEV-19 rule, through
+  the same helper: `input_params` without the top-level keys whose values make it too
+  deep, every other key as stored and in the stored order, and `input_params_withheld`
+  true; every other run answers it false. Each answer of such a run logs one WARNING,
+  `Run <id> has a stored input_params nested deeper than 63 levels; answered without
+  the keys that nest past it`, with `action` `run_input_params_withheld` and `run_id`,
+  naming no key and no content. The list's `total` and paging, and every other run in
+  it, are unaffected, and the row is not changed. A run written today cannot be one:
+  its `method_kwargs` are stored masked, which cuts them at 32 levels (CFG-EXEC-8), and
+  its context copies a device's `field_data`, bounded at 63 (INV-COL-7); only a run
+  stored before those can, and past 255 levels the list and the detail answered 500
+  for it (issue #1861). No route writes a run's `input_params` from an answer: a retry
+  of a run answered withheld hands the driver the arguments the row stores (CFG-RUN-7),
+  up to what the sandbox can write to its arguments file. Its `json.dump` of the
+  arguments raises `RecursionError` past about 990 levels (the interpreter's recursion
+  limit), before any child starts, so a retry of a row stored deeper than that answers
+  its new run FAILED with `execution failed: RecursionError` (CFG-RUNSTATE-5), never
+  a 500. Only a row stored before issue #1915 can hand a retry arguments that deep: an
+  execute whose `method_kwargs` nests deeper than 63 levels is refused at the request
+  since then (CFG-EXEC-18), and a retry is not, so no stored run is stranded. The
+  rule's model validator runs once per answer, when the answer is built from the row;
+  validating an answer, or a dump of one, once more keeps the flag and
+  logs nothing. It sits beside CFG-RUN-8's in the one response model every run answer
+  goes through. \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`) \
+  Pinned by: `services/execution/tests/test_run_input_params_depth.py` (`test_the_detail_answers_a_run_stored_past_the_bound_with_input_params_withheld`, `test_the_list_answers_a_run_stored_past_the_bound_beside_a_shallow_one`, `test_a_run_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_an_execute_answers_its_new_run_whole_with_the_flag_false`, `test_a_retry_of_a_run_answered_withheld_pushes_the_stored_arguments`, `test_a_retry_of_arguments_past_the_json_writers_limit_fails_the_new_run`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `services/common/tests/test_json_depth.py` (`test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning`, `test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).
@@ -1434,9 +1539,14 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   `detail` (a 403, a 422, the fail-closed 503) shows as given and a 422 validation list
   as `field: message` per entry (#1314); anything else shows `Apply request failed`,
   `Schedule failed`, or `Restore failed`. A New version refusal shows a string `detail`
-  as given and a validation list as that text, never as an object. \
-  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`) \
-  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`shows at most three ids, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
+  as given and a validation list as that text, never as an object. A Restore whose
+  failure is not a refusal (no answer, an unreadable one, a 500, a gateway 502 or 504;
+  the route answers its 4xx and its fail-closed 503 before it writes) may have appended
+  the version, so a toast that stays until dismissed reads `No usable answer came back,
+  so the version may have been restored. Check the version list before trying again.`;
+  after any failed Restore the version list is read again (issue #1813). \
+  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `CONFIG_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/deviceConfig.ts` (`useRestoreDeviceConfigVersion`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`) \
+  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`shows at most three ids, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
 - **CFG-UI-5.** The scheduled-applies panel reads one page of 50 jobs, the latest
   scheduled first, and refreshes it every 10 seconds, one request per poll and never a
   walk of every page; when the server's `total` is larger it says `Showing <rows> of
@@ -1757,10 +1867,21 @@ the child entry point `services/execution/app/services/_runner.py`;
 
 - **CFG-SBX-1.** Each call starts `python -I -B _runner.py <driver dir> <action> <context file>`
   plus, when there are keyword arguments, the path of a second temporary JSON file that
-  holds them; no argument text is on the child's command line. Both files are written
-  with owner-only permissions and deleted when the call ends. \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`); `services/execution/app/services/_runner.py` (`main`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_login`, `test_execute_context_passed`, `test_execute_connect_ports_via_method_kwargs`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_runner.py` (`test_runner_login_action`, `test_runner_connect_ports_with_args`, `test_runner_invalid_context_file`); `services/execution/tests/test_run_arguments_storage.py` (`test_driver_arguments_never_on_the_child_command_line`, `test_driver_call_without_arguments_passes_no_arguments_file`); `services/execution/tests/test_sandbox_isolation.py` (`test_child_command_is_isolated_and_env_carries_no_pythonpath`)
+  holds them; no argument text is on the child's command line. Both files, and the
+  transcript file the child appends to (`HERD_TRANSCRIPT_PATH`), are made with
+  owner-only permissions and removed when the call ends, however it ends: each is
+  recorded for removal as soon as it exists, before anything is written to it, so a
+  context or argument value JSON cannot write (nested past the recursion limit, a type
+  it has no form for, a value that contains itself), a later file that cannot be made,
+  a raise before or while the child runs (an exception or any other `BaseException`,
+  such as a cancellation), and every end of the child leave none of them. The removal
+  runs when the call ends, by return, error, timeout or cancellation; a process stopped
+  before the call ends does not run it. A file already gone is skipped, and one that
+  cannot be removed (any `OSError` but `FileNotFoundError`) does not keep the others:
+  every removal is tried, and the error for the first file whose removal was refused is
+  raised after the last removal. \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_remove_call_files`); `services/execution/app/services/_runner.py` (`main`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_login`, `test_execute_context_passed`, `test_execute_connect_ports_via_method_kwargs`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_temp_files.py` (`test_a_value_json_cannot_write_leaves_no_file_of_the_call`, `test_a_raise_before_the_child_ends_leaves_no_file_of_the_call`, `test_every_ending_of_a_real_child_leaves_no_file_of_the_call`, `test_a_file_that_cannot_be_made_leaves_none_of_the_ones_before_it`, `test_a_cancelled_awaiting_coroutine_leaves_no_file_once_the_call_ends`, `test_a_file_that_cannot_be_removed_does_not_keep_the_others`, `test_of_two_refused_removals_the_first_is_raised_after_the_last_removal`, `test_a_call_file_replaced_by_a_directory_raises_and_leaves_only_that_directory`, `test_a_retry_of_stored_arguments_that_cannot_be_written_leaves_no_file`); `services/execution/tests/test_runner.py` (`test_runner_login_action`, `test_runner_connect_ports_with_args`, `test_runner_invalid_context_file`); `services/execution/tests/test_run_arguments_storage.py` (`test_driver_arguments_never_on_the_child_command_line`, `test_driver_call_without_arguments_passes_no_arguments_file`); `services/execution/tests/test_sandbox_isolation.py` (`test_child_command_is_isolated_and_env_carries_no_pythonpath`)
 - **CFG-SBX-2.** The keyword arguments are `method_kwargs` plus `port_a` and `port_b`
   when given and not already present. \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`) \
@@ -2286,6 +2407,7 @@ status.
 | 422 | `this driver does not advertise dry-run support; refuse to fire a dry-run that would hit the wire` | a dry-run schedule for a driver without dry-run support | CFG-JOB-6 |
 | 422 | `internal execute is restricted to action='configure'` | `POST /execute/internal` of another action | CFG-EXEC-6 |
 | 422 | validation list, one item of type `string_too_long` | a `POST /execute` or `POST /execute/internal` whose `action` is past 50 characters or whose `port_a` or `port_b` is past 255 | CFG-EXEC-16 |
+| 422 | validation list, one item of type `json_too_deep` | a `POST /execute` or `POST /execute/internal` whose `method_kwargs` nests deeper than 63 levels | CFG-EXEC-18 |
 | 422 | `Only the Hypervisor connection type is supported for package validation`; `package_b64 is not valid base64`; `package exceeds the <N> byte validation limit`; `package is empty` | a validation request the route refuses | CFG-VAL-1, CFG-VAL-2 |
 | 500 | `Internal API token not configured` | an execution internal route when execution has no token | CFG-EXEC-6, CFG-VAL-1 |
 | 503 | `Could not verify the reservation; nothing was scheduled. Retry the request.` | a schedule whose reservation cannot be checked | CFG-JOB-4 |
@@ -2345,8 +2467,8 @@ See [ENV_VARS.md](../ENV_VARS.md) for the rest.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/common/tests/test_device_config.py`, `services/common/tests/test_acl.py`, `services/common/tests/test_bounded_tar.py`, `services/common/tests/test_bounded_tar_walk.py`; `services/inventory/tests/test_published_schema.py`, `test_apply_scheduler.py`; `services/execution/tests/test_driver_loader*.py`, `test_driver_archive_ceilings.py`, `test_driver_sandbox*.py`, `test_driver_structure.py`, `test_driver_load_sanitize_run.py`, `test_driver_load_off_loop.py`, `test_upstream_total_deadlines.py`, `test_runner.py`, `test_sandbox_isolation.py`, `test_dry_run.py`, `test_driver_transcript.py`, `test_config_schema_extraction.py`, `test_configure_capability_parity.py`, `test_package_validator.py`; `tests/unit/test_checked_in_drivers_structure.py`; frontend `frontend/src/test/components/DeviceConfigSection.test.tsx`, `ApplyJobsPanel.test.tsx`, `AIApplyConfirmModal.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/api/deviceConfig.test.tsx`, `deviceConfigJobs.test.tsx` | SQLite in memory; the sandbox suites start real child processes |
-| Functional (through the service API) | `services/inventory/tests/test_device_configs.py`, `test_device_configs_rbac.py`, `test_apply_jobs_reservation_owner.py`, `test_apply_jobs_reservation_scope.py`, `test_device_config_write_rules.py`, `test_dry_run_gate.py`, `test_confirm_dry_run.py`, `test_configure_capability_gate.py`, `test_device_config_restore_reservation_guard.py`, `test_device_read_visibility_gate.py`, `test_apply_jobs_internal_summary.py`, `test_router_edge_cases.py`; `services/execution/tests/test_router_endpoints.py`, `test_router_direct.py`, `test_api_endpoints.py`, `test_command_log*.py`, `test_config_schema_endpoint.py`, `test_configure_capability_gate.py`, `test_execution_service_edges.py`, `test_manual_execute_reservation_scope.py` | acl, reservations, and execution are patched |
-| Integration (running stack) | `tests/integration/test_config_apply_flow.py` (a config version validated through the schema proxy, a scheduled dry run fired by the scheduler on `drivers/frr_mgmt`, its transcript, the confirm, and the schedule's reservation check), `test_execution_configure_gate.py`, `test_execution_result_gating.py`, `test_execution_device_scope.py`, `test_package_validation.py`; the NOS lab tiers under `tests/nos_lab/` (`test_frr_mgmt_driver_live.py` drives the Management driver's `configure`) | The immediate apply and a real (not dry-run) scheduled push are not driven by this suite; the browser tests below drive both, to a device with no host; the dev and gate stacks run the scheduler every 2 seconds (`docker-compose.override.yml`) |
+| Functional (through the service API) | `services/inventory/tests/test_device_configs.py`, `test_device_configs_rbac.py`, `test_apply_jobs_reservation_owner.py`, `test_apply_jobs_reservation_scope.py`, `test_device_config_write_rules.py`, `test_dry_run_gate.py`, `test_confirm_dry_run.py`, `test_configure_capability_gate.py`, `test_device_config_restore_reservation_guard.py`, `test_device_read_visibility_gate.py`, `test_apply_jobs_internal_summary.py`, `test_router_edge_cases.py`; `services/execution/tests/test_router_endpoints.py`, `test_router_direct.py`, `test_api_endpoints.py`, `test_command_log*.py`, `test_config_schema_endpoint.py`, `test_config_schema_depth.py`, `test_configure_capability_gate.py`, `test_execution_service_edges.py`, `test_manual_execute_reservation_scope.py`, `test_method_kwargs_depth.py` | acl, reservations, and execution are patched |
+| Integration (running stack) | `tests/integration/test_config_apply_flow.py` (a config version validated through the schema proxy, a scheduled dry run fired by the scheduler on `drivers/frr_mgmt`, its transcript, the confirm, and the schedule's reservation check), `test_execution_configure_gate.py`, `test_execution_result_gating.py`, `test_execution_device_scope.py`, `test_package_validation.py`, `test_deep_values.py` (the execute depth refusal through the gateway, and a driver publishing a schema past the bound answered the registry by inventory's proxy); the NOS lab tiers under `tests/nos_lab/` (`test_frr_mgmt_driver_live.py` drives the Management driver's `configure`) | The immediate apply and a real (not dry-run) scheduled push are not driven by this suite; the browser tests below drive both, to a device with no host; the dev and gate stacks run the scheduler every 2 seconds (`docker-compose.override.yml`) |
 | Stress and load | `tests/load/locustfile.py` (`DeviceConfigUser`: version list, create, detail, and diff, the driver config-schema proxy, and the apply-job list, on one device of its own) | No load task applies, schedules, cancels, or confirms: a push would reach execution and a driver |
 | Browser end-to-end | `tests/e2e/test_flows_effects_playwright.py` (`test_device_config_version_cycle`: create, view, diff, restore), `tests/e2e/test_device_config_apply.py` (the section and panel render), `tests/e2e/test_device_config_apply_playwright.py` (Apply now, Schedule watched until the scheduler fires it, Cancel from the panel, and the dry-run review's Confirm, each read back through the API) | Both pushes from the device page are real applies to a device with no `HERD_ip`, refused by netmiko before any socket opens; the dry-run review is reached through the reservation assistant with its two calls answered in the page; nightly and the gates only |
 

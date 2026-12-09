@@ -1,6 +1,6 @@
-import json
 import logging
 import uuid
+from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
@@ -39,10 +39,58 @@ def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     return HTTPException(status_code=409, detail=DEVICE_CONSTRAINT_DETAIL)
 
 
-def _same_json(a: Any, b: Any) -> bool:
-    """True when two JSON values are the same value of the same JSON type (so
-    `true` is not `1`, and `1` is not `1.0`)."""
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+def _same_number(stored: int | float, sent: int | float) -> bool:
+    """True when `sent` is one of the forms of `stored` a client's JSON round trip gives
+    back, and no other number: (i) `stored` itself, by exact value (`8` is `8.0`);
+    (ii) the IEEE double nearest it, exactly; (iii) an integer equal to the text a
+    browser writes for that double. A browser reads every JSON number as a double and
+    `JSON.stringify` writes a whole one below 1e21 as the SHORTEST digits that read back
+    as that double, padded with zeros, which Python's `repr` of the double also gives:
+    2**63 - 1 comes back as 9223372036854776000, neither the integer nor its nearest
+    double. So a stored 2**53 + 1 takes 2**53 (its nearest double) and a stored 2**53
+    is not 2**53 + 1: that double's shortest digits are 9007199254740992, so (iii) adds
+    nothing for it. A client that sends a DIFFERENT number is refused, even one a double
+    cannot tell apart from the stored one, since (ii) and (iii) compare `sent` exactly.
+    An integer past the double range (about 1.8e308) has no double and is taken only
+    exactly."""
+    if sent == stored:
+        return True
+    try:
+        nearest = float(stored)
+    except OverflowError:
+        return False
+    if sent == nearest:
+        return True
+    return (
+        isinstance(sent, int)
+        and nearest.is_integer()
+        and abs(nearest) < 1e21
+        and sent == int(Decimal(repr(nearest)))
+    )
+
+
+def _same_json(stored: Any, sent: Any) -> bool:
+    """True when `sent` is the JSON value `stored` as a client sends it back after a
+    JSON round trip (INV-FIELD-9): the same JSON type, object keys, and list order, with
+    strings, booleans, and null equal, and numbers judged by `_same_number`, so `8` is
+    `8.0` while `true` is never `1` (Python's `True == 1` is not used). The walk goes
+    only as deep as both values nest, so a deep stored value costs no more than the
+    request's own bounded one."""
+    if isinstance(stored, bool) or isinstance(sent, bool):
+        return isinstance(stored, bool) and isinstance(sent, bool) and stored == sent
+    if isinstance(stored, (int, float)) and isinstance(sent, (int, float)):
+        return _same_number(stored, sent)
+    if isinstance(stored, dict) and isinstance(sent, dict):
+        return stored.keys() == sent.keys() and all(
+            _same_json(stored[key], sent[key]) for key in stored
+        )
+    if isinstance(stored, list) and isinstance(sent, list):
+        return len(stored) == len(sent) and all(
+            _same_json(item, other) for item, other in zip(stored, sent, strict=True)
+        )
+    if isinstance(stored, str) and isinstance(sent, str):
+        return stored == sent
+    return stored is None and sent is None
 
 
 def validate_field_data(
@@ -58,9 +106,10 @@ def validate_field_data(
     address, instance ref, etc.) that are not template fields, so unknown keys
     must be tolerated there. Every other caller rejects unknown keys, except
     that an update (which passes the row's `stored` field_data) may carry a key
-    the template does not define with the very value the row already stores
-    under it: the template changed after the value was written, and the update
-    keeps it unchanged. An update that leaves such a key out removes it.
+    the template does not define with the value the row already stores under it,
+    as a client sends it back (`_same_json`): the template changed after the value
+    was written, and the update keeps it, writing the stored value, not the sent
+    spelling, into `field_data`. An update that leaves such a key out removes it.
     """
     all_fields: dict[str, dict] = {}
     for section in template.sections:
@@ -70,9 +119,10 @@ def validate_field_data(
     # Check for unknown keys
     if not allow_unknown:
         kept = stored or {}
+        undefined = set(field_data.keys()) - set(all_fields.keys())
         unknown = {
             key
-            for key in set(field_data.keys()) - set(all_fields.keys())
+            for key in undefined
             if key not in kept or not _same_json(kept[key], field_data[key])
         }
         if unknown:
@@ -80,6 +130,10 @@ def validate_field_data(
                 status_code=422,
                 detail=f"Unknown fields: {', '.join(sorted(unknown))}",
             )
+        # A key sent back as a client's JSON round trip gives it (`8` for a stored
+        # `8.0`) keeps the stored value, so a save never changes its stored form.
+        for key in undefined:
+            field_data[key] = kept[key]
 
     # Apply defaults for missing/empty fields
     for key, defn in all_fields.items():

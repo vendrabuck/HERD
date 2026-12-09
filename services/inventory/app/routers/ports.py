@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from herd_common.json_depth import answer_stored_object
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -25,10 +26,20 @@ router = APIRouter(tags=["ports"])
 
 
 def _port_to_response(port: Port, *, redact_passwords: bool = False) -> PortResponse:
+    # A stored field_data nested deeper than JSON_OBJECT_MAX_DEPTH levels is answered
+    # without the top-level keys that make it so, with field_data_withheld true and
+    # one warning naming the port, as a device's is (INV-PORT-12, INV-DEV-19, issue
+    # #1861): only a row stored before the bound can be deeper, and past 255 levels
+    # every answer of the port was a 500. The stored value is not changed.
+    field_data, withheld = answer_stored_object(
+        port.field_data,
+        logger=logger,
+        row=f"Port {port.id} has a stored field_data",
+        extra={"action": "port_field_data_withheld", "port_id": str(port.id)},
+    )
     # A port's field_data can hold password-typed fields (its template is a
     # DeviceTemplate), so non-admin reads mask those values, reusing the shared
     # field_redaction module so ports and devices stay consistent (issue #310).
-    field_data = port.field_data
     if redact_passwords:
         field_data = redact_row_field_data(port.template, field_data)
     return PortResponse(
@@ -40,6 +51,7 @@ def _port_to_response(port: Port, *, redact_passwords: bool = False) -> PortResp
         template_icon=port.template.icon if port.template else None,
         exclusive=port.template.exclusive if port.template else True,
         field_data=field_data,
+        field_data_withheld=withheld,
         created_at=port.created_at,
         updated_at=port.updated_at,
     )

@@ -33,7 +33,9 @@ routes, with the request session on Postgres:
   `field_data_withheld` true and one warning per read (INV-COL-7, INV-DEV-19); a row
   stored 2000 levels deep is left out of the export, JSON and CSV, with one warning
   naming it, and a config version that deep makes the diff the fixed 409 (INV-BULK-29,
-  CFG-VER-3);
+  CFG-VER-3); a port stored 2000 levels deep is answered on its detail and its
+  device's port list without its deep key, with `field_data_withheld` true and one
+  warning per read, beside a shallow port answered as stored (INV-PORT-12);
 - a device create the database refuses answers `Device with name '<name>' already
   exists` only for a real unique violation, and `Device violates a database
   constraint` for any other class 23 refusal, a trigger's or a real foreign key's,
@@ -1156,6 +1158,62 @@ async def test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_
     async with session_factory() as s:
         assert (await s.get(Device, lab["device_id"])).field_data == {"pw": "own"}
         assert (await s.get(Device, uuid.UUID(device_id))).field_data == deeper
+
+
+async def test_a_port_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one(
+    client, session_factory, lab, tag, sentinel, caplog
+):
+    """Issue #1861 on the real json column: a port given a field_data 2000 levels deep
+    in the database, as one stored before the bound was, is answered on its detail and
+    on its device's port list without the deep key, with field_data_withheld true and
+    one warning naming it, never a 500; the shallow port beside it answers as stored
+    with the flag false; neither stored value is changed (INV-PORT-12)."""
+    caplog.set_level(logging.INFO)
+    deeper = _deep_field_data(2000, sentinel)
+    async with session_factory() as s:
+        deep_port = Port(
+            name=f"pg-live-port-deep-{tag}",
+            device_id=lab["device_id"],
+            template_id=lab["port_template_id"],
+            field_data=deeper,
+        )
+        other_port = Port(
+            name=f"pg-live-port-other-{tag}",
+            device_id=lab["device_id"],
+            template_id=lab["port_template_id"],
+            field_data={"pw": "port"},
+        )
+        s.add_all([deep_port, other_port])
+        await s.commit()
+    deep_id, other_id = str(deep_port.id), str(other_port.id)
+
+    single = await client.get(f"/ports/{deep_id}")
+    assert single.status_code == 200, single.text
+    assert (single.json()["field_data"], single.json()["field_data_withheld"]) == (
+        {"pw": "x"},
+        True,
+    )
+    listed = await client.get(f"/devices/{lab['device_id']}/ports")
+    assert listed.status_code == 200, listed.text
+    by_id = {item["id"]: item for item in listed.json()}
+    assert (by_id[deep_id]["field_data"], by_id[deep_id]["field_data_withheld"]) == (
+        {"pw": "x"},
+        True,
+    )
+    assert (by_id[other_id]["field_data"], by_id[other_id]["field_data_withheld"]) == (
+        {"pw": "port"},
+        False,
+    )
+    _assert_clean(single.text + listed.text, sentinel)
+    warnings = [
+        r for r in caplog.records if getattr(r, "action", None) == "port_field_data_withheld"
+    ]
+    assert [(r.levelno, r.port_id) for r in warnings] == [(logging.WARNING, deep_id)] * 2
+    for record in caplog.records:
+        _assert_clean(repr(vars(record)), sentinel)
+    async with session_factory() as s:
+        assert (await s.get(Port, uuid.UUID(deep_id))).field_data == deeper
+        assert (await s.get(Port, uuid.UUID(other_id))).field_data == {"pw": "port"}
 
 
 async def test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff(

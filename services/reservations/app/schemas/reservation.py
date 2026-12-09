@@ -1,14 +1,35 @@
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from herd_common.column_text import ColumnText
+from herd_common.json_depth import answer_stored_object
 from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.config import settings
 from app.models.reservation import ReservationStatus, TopologyType
+
+logger = logging.getLogger(__name__)
+
+
+def answer_stored_suggestion(suggestion: Any, reservation_id: uuid.UUID) -> tuple[Any, bool]:
+    """What an answer of a reservation holds for its stored `purpose_suggestion`, and
+    whether it left keys out (RES-PURPOSE-17, issue #1904): `answer_stored_object`,
+    which answers a suggestion nested deeper than JSON_OBJECT_MAX_DEPTH levels without
+    the top-level keys that make it so and logs one warning naming the reservation by
+    id. No route stores such a suggestion (RES-PURPOSE-7 bounds it at 32 levels, below
+    the read bound, and migration 0019 reset the deeper ones), so only a row written
+    outside both can be one; past 255 levels no response could serialize it. The
+    stored value is not changed."""
+    return answer_stored_object(
+        suggestion,
+        logger=logger,
+        row=f"Reservation {reservation_id} has a stored purpose_suggestion",
+        extra={"action": "purpose_suggestion_withheld", "reservation_id": str(reservation_id)},
+    )
 
 
 def _naive_as_utc(dt: datetime) -> datetime:
@@ -243,8 +264,9 @@ class PurposeReviewItem(BaseModel):
     """One row of GET /admin/purpose-review (issue #646 phase 2, ADR 0013 point 10).
 
     purpose_suggestion is the orchestrator's classify-purpose response stored
-    verbatim. device_count is len(device_ids), not the ids themselves: the
-    review page groups by category and shows scale, not device identity.
+    verbatim, answered by RES-PURPOSE-17's depth rule. device_count is
+    len(device_ids), not the ids themselves: the review page groups by category and
+    shows scale, not device identity.
     Built by hand in the router (not model_validate), since reservation_id
     and device_count do not map onto Reservation attribute names.
     """
@@ -257,8 +279,24 @@ class PurposeReviewItem(BaseModel):
     status: ReservationStatus
     purpose_category: str | None
     purpose_suggestion: dict[str, Any]
+    # True when the stored suggestion nests deeper than JSON_OBJECT_MAX_DEPTH levels
+    # and `purpose_suggestion` leaves out the top-level keys that make it so
+    # (RES-PURPOSE-17): the answer is then not the whole stored value.
+    purpose_suggestion_withheld: bool = False
     purpose_suggested_at: datetime | None
     device_count: int
+
+    @model_validator(mode="after")
+    def withhold_too_deep_suggestion(self) -> "PurposeReviewItem":
+        """Read the stored suggestion through `answer_stored_suggestion`
+        (RES-PURPOSE-17), once per answer, when the router builds the item from the
+        row. Validating the item, or a dump of it, once more sees the answered value,
+        so it keeps a flag already true and logs nothing."""
+        answered, withheld = answer_stored_suggestion(self.purpose_suggestion, self.reservation_id)
+        if withheld:
+            self.purpose_suggestion = answered
+            self.purpose_suggestion_withheld = True
+        return self
 
 
 class PurposeReviewListResponse(BaseModel):
@@ -344,10 +382,29 @@ class ReservationResponse(BaseModel):
     # review state, not exposed on the v1 facade: it is not confirmed until an
     # admin accepts it into purpose_category above.
     purpose_suggestion: dict[str, Any] | None = None
+    # True when the stored suggestion nests deeper than JSON_OBJECT_MAX_DEPTH levels
+    # and `purpose_suggestion` leaves out the top-level keys that make it so
+    # (RES-PURPOSE-17). False for every other reservation.
+    purpose_suggestion_withheld: bool = False
     purpose_suggested_at: datetime | None = None
     purpose_suggestion_dismissed_at: datetime | None = None
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def withhold_too_deep_suggestion(self) -> "ReservationResponse":
+        """Every reservation this service answers (the detail, both lists, the
+        calendar, a create, a PATCH, a release, the category PATCH, and an accept or
+        dismiss) reads its stored suggestion through `answer_stored_suggestion`
+        (RES-PURPOSE-17), once per answer, when the model is built from the row: by
+        FastAPI from the row a route returns, or by `PaginatedReservationResponse`
+        from the rows of a page. Validating an answer, or a dump of one, once more
+        sees the answered value, so it keeps a flag already true and logs nothing."""
+        answered, withheld = answer_stored_suggestion(self.purpose_suggestion, self.id)
+        if withheld:
+            self.purpose_suggestion = answered
+            self.purpose_suggestion_withheld = True
+        return self
 
     @field_validator("device_ids", mode="before")
     @classmethod

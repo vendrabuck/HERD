@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import os
 import traceback
 
 import pytest
@@ -29,7 +30,7 @@ from herd_common.schema_init import (
     decide_start_step,
     schema_upgrade_lock_key,
 )
-from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, event, inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 URL_VARIABLE = "HERD_SCHEMA_UPGRADE_TEST_URL"
@@ -548,3 +549,151 @@ async def test_a_stamp_with_no_model_table_is_reported_not_upgraded(
         "the stamp, so it does not recreate the tables of the stamp's own revision or "
         "those before it." in warnings[0]
     )
+
+
+# -- Where the revisions find their schema (issue #1830) ---------------------------
+
+SCHEMA_FILES_VARIABLE = "HERD_SCHEMA_UPGRADE_TEST_DIR"
+ATTACHED = ("svc", "other")
+
+# A service env.py WITHOUT the export step, so only create_all_and_stamp's own step can
+# set DB_SCHEMA: every connection attaches the schemas `svc` and `other` (SQLite's
+# schemas are attached files), and the version table lives in `svc`, the schema the
+# caller passes, as a service's env.py puts it in `settings.db_schema`.
+_ATTACHING_ENV_PY = f"""
+import os
+from alembic import context
+from sqlalchemy import create_engine, event, pool
+
+engine = create_engine(os.environ["{URL_VARIABLE}"], poolclass=pool.NullPool)
+
+@event.listens_for(engine, "connect")
+def _attach(dbapi_connection, record):
+    for name in {ATTACHED!r}:
+        path = os.path.join(os.environ["{SCHEMA_FILES_VARIABLE}"], name + ".sqlite")
+        dbapi_connection.execute(f"ATTACH DATABASE '{{path}}' AS {{name}}")
+
+with engine.connect() as connection:
+    context.configure(connection=connection, version_table_schema="svc")
+    with context.begin_transaction():
+        context.run_migrations()
+engine.dispose()
+"""
+
+# Revisions that read their schema at import, as every service revision does.
+_SCHEMA_FIRST_FILE = _FIRST_FILE.replace(
+    "import sqlalchemy as sa",
+    'import os\nimport sqlalchemy as sa\n_schema = os.environ.get("DB_SCHEMA") or None',
+).replace('sa.Column("name", sa.String))', 'sa.Column("name", sa.String), schema=_schema)')
+_SCHEMA_SECOND_FILE = _SECOND_FILE.replace(
+    "import sqlalchemy as sa",
+    'import os\nimport sqlalchemy as sa\n_schema = os.environ.get("DB_SCHEMA") or None',
+).replace('sa.Column("label", sa.String))', 'sa.Column("label", sa.String), schema=_schema)')
+
+
+def _attach_on_connect(engine, directory):
+    @event.listens_for(engine.sync_engine, "connect")
+    def _attach(dbapi_connection, record):
+        cursor = dbapi_connection.cursor()
+        for name in ATTACHED:
+            cursor.execute(f"ATTACH DATABASE '{directory / (name + '.sqlite')}' AS {name}")
+        cursor.close()
+
+
+def _svc_models():
+    metadata = MetaData()
+    for name, column in (("widget", "name"), ("gadget", "label")):
+        Table(
+            name,
+            metadata,
+            Column("id", Integer, primary_key=True),
+            Column(column, String),
+            schema="svc",
+        )
+    return metadata
+
+
+async def _tables_by_schema(engine):
+    def read(connection):
+        inspector = inspect(connection)
+        return {
+            schema or "main": set(inspector.get_table_names(schema=schema))
+            for schema in (None, *ATTACHED)
+        }
+
+    async with engine.connect() as conn:
+        return await conn.run_sync(read)
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_schema"),
+    [
+        # Unset: the revisions run in the schema the caller passed.
+        (None, "svc"),
+        # Set: the set value is used as it is, never replaced.
+        ("svc", "svc"),
+        ("other", "other"),
+        # Set and empty: the database's default schema, as the revisions read "".
+        ("", "main"),
+    ],
+)
+async def test_the_upgrade_at_start_runs_the_revisions_in_db_schema_or_else_the_callers_schema(
+    chain, database, tmp_path, monkeypatch, preset, expected_schema
+):
+    monkeypatch.setenv(SCHEMA_FILES_VARIABLE, str(tmp_path))
+    chain.env(_ATTACHING_ENV_PY)
+    (chain.path / "versions" / f"{FIRST}.py").write_text(_SCHEMA_FIRST_FILE)
+    _attach_on_connect(database, tmp_path)
+    # The previous release, run with DB_SCHEMA=svc: widget and the stamp are in svc.
+    monkeypatch.setenv("DB_SCHEMA", "svc")
+    config = Config()
+    config.set_main_option("script_location", str(chain.path))
+    await asyncio.to_thread(command.upgrade, config, FIRST)
+    chain.add(_SCHEMA_SECOND_FILE)
+    if preset is None:
+        monkeypatch.delenv("DB_SCHEMA")
+    else:
+        monkeypatch.setenv("DB_SCHEMA", preset)
+
+    outcome = await create_all_and_stamp(
+        database,
+        _svc_models(),
+        schema="svc",
+        script_location=chain.path,
+        service="widgets",
+        migrate=True,
+    )
+
+    assert outcome.upgraded_from == FIRST
+    tables = await _tables_by_schema(database)
+    assert {schema for schema, names in tables.items() if "gadget" in names} == {expected_schema}
+    assert tables["svc"] >= {"widget", "alembic_version"}
+    assert os.environ.get("DB_SCHEMA") == ("svc" if preset is None else preset)
+
+
+@pytest.mark.parametrize(
+    ("preset", "db_schema", "expected"),
+    [
+        (None, "execution", "execution"),
+        ("execution", "execution", "execution"),
+        ("elsewhere", "execution", "elsewhere"),
+        ("", "execution", ""),
+        (None, "", None),
+        (None, None, None),
+        ("elsewhere", "", "elsewhere"),
+        ("elsewhere", None, "elsewhere"),
+    ],
+)
+def test_export_db_schema_sets_only_an_unset_variable_and_only_to_a_schema(
+    monkeypatch, preset, db_schema, expected
+):
+    monkeypatch.setenv(schema_init.DB_SCHEMA_VARIABLE, "placeholder")
+    if preset is None:
+        monkeypatch.delenv(schema_init.DB_SCHEMA_VARIABLE)
+    else:
+        monkeypatch.setenv(schema_init.DB_SCHEMA_VARIABLE, preset)
+
+    schema_init.export_db_schema(db_schema)
+
+    assert os.environ.get("DB_SCHEMA") == expected
+    assert schema_init.DB_SCHEMA_VARIABLE == "DB_SCHEMA"

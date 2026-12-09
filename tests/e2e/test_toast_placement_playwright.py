@@ -43,7 +43,13 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
+from .conftest import (
+    HOST_BASE_URL,
+    log_cleanup_failure,
+    pw_api,
+    pw_login,
+    pw_refuse_preference_writes,
+)
 
 WAIT_MS = 15_000
 VIEWPORTS = ((1280, 720), (1920, 1080))
@@ -195,21 +201,15 @@ def test_editor_toasts_cover_no_control_and_save_stays_clickable(pw_page, empty_
         _drain_toasts(pw_page)
 
 
-def _refuse_preference_writes(route):
-    if route.request.method == "GET":
-        route.continue_()
-    else:
-        route.abort()
-
-
 def test_inventory_list_toasts_cover_no_control_at_the_bottom(pw_page):
     pw_login(pw_page)
     before = pw_api(pw_page, "GET", "/inventory/devices", params={"limit": 1}).json()
     if before["total"] == 0:
         pytest.skip("inventory has no devices to list (unseeded stack)")
 
-    # Nothing this test does may persist a saved filter or page size.
-    pw_page.route("**/api/user-profile/preferences**", _refuse_preference_writes)
+    # Nothing this test does may persist a saved filter or page size; refused
+    # until the context closes.
+    pw_refuse_preference_writes(pw_page)
 
     # Duplicate ids that existed before the test, per copy name, so cleanup
     # can only ever remove a copy this test made.

@@ -42,7 +42,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import nats_consumer
-from app.services.nats_consumer import TransientUpstreamError
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import (
     RESERVATION_UPSTREAM_FAILED_ACTION,
     SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION,

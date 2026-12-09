@@ -23,8 +23,8 @@ from app.config_store import (
     is_password_changed,
     load_config,
     load_env_values,
+    refused_file_keys,
     save_config,
-    spelling_conflicts,
     verify_password,
 )
 from app.docker_ctl import IN_PROGRESS_ERROR, restart_services
@@ -214,11 +214,12 @@ async def get_settings(_session: dict = Depends(require_config_session)):
     # Only schema keys are shown, so the editor never sends back a key the save
     # refuses (issue #1109); a key placed in the file by hand stays there.
     #
-    # A hand-placed second spelling of a schema key (OPS-CONFIG-35) is answered as a
-    # 409 naming it, not hidden: the services may run with it in place of the value
-    # the editor would show, and every save is refused until the key is removed.
+    # A hand-placed key refused_file_keys names (a second spelling of a schema key,
+    # OPS-CONFIG-35; `database_url`, OPS-CONFIG-37; the name of any other settings
+    # field, OPS-CONFIG-38) is answered as a 409 naming it, not hidden: the services
+    # may run with it, and every save is refused until the key is removed.
     saved = load_config()
-    conflicts = spelling_conflicts(saved)
+    conflicts = refused_file_keys(saved)
     if conflicts:
         raise HTTPException(status.HTTP_409_CONFLICT, "; ".join(conflicts))
     merged = {
@@ -275,7 +276,9 @@ async def update_settings(
             else:
                 merged.pop(key, None)
     # A key already in the file outside the schema (placed there by hand) is
-    # carried over unchanged: the save can neither set nor change it.
+    # carried over unchanged: the save can neither set nor change it. save_config
+    # refuses the whole save while one of them is a key refused_file_keys names, so
+    # only keys that name no settings field are carried.
     for key, value in existing.items():
         if key not in SCHEMA_KEYS:
             merged[key] = value

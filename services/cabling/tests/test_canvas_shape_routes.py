@@ -63,6 +63,12 @@ TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
 UNREADABLE_409 = {"detail": STORED_CANVAS_UNREADABLE_DETAIL}
 
 
+def _unreadable_topology_409(revision: int) -> dict:
+    """The topology GET's and canvas-less PUT's 409 (TOPO-SHAPE-6): the shared body
+    plus the row's revision, which a repairing save names (TOPO-EDIT-7)."""
+    return {**UNREADABLE_409, "current_revision": revision}
+
+
 def _nested(levels: int) -> dict:
     value: dict = {}
     for _ in range(levels - 1):
@@ -566,9 +572,8 @@ async def test_every_reader_of_a_bad_topology_answers_409(client, kind):
     (version_id,) = await _version_ids(topology_id)
     for user in (USER_B, ADMIN):
         _as(user)
-        assert (await client.get(f"/topologies/{topology_id}")).json() == UNREADABLE_409
         resp = await client.get(f"/topologies/{topology_id}")
-        assert resp.status_code == 409
+        assert (resp.status_code, resp.json()) == (409, _unreadable_topology_409(0))
         resp = await client.post(f"/topologies/{topology_id}/clone", json={"name": "copy"})
         assert (resp.status_code, resp.json()) == (409, UNREADABLE_409)
         resp = await client.post(
@@ -628,7 +633,7 @@ async def test_a_stored_canvas_past_the_inline_budget_is_judged_on_a_worker_thre
     async with asyncio.timeout(_WAIT):
         assert (await client.get(f"/topologies/{good_id}")).status_code == 200
         resp = await client.get(f"/topologies/{bad_id}")
-        assert (resp.status_code, resp.json()) == (409, UNREADABLE_409)
+        assert (resp.status_code, resp.json()) == (409, _unreadable_topology_409(0))
         assert len(seen) == 2 and loop_thread not in seen
         assert (await client.get(f"/topologies/{small_id}")).status_code == 200
         assert len(seen) == 2
@@ -642,7 +647,11 @@ async def test_a_stored_canvas_past_the_inline_budget_is_judged_on_a_worker_thre
 @pytest.mark.parametrize("kind", ["node_not_an_object", "deep", "lone_surrogate"])
 async def test_a_diff_or_restore_of_a_bad_version_answers_409(client, kind, bad_side):
     topology_id = await _seed_topology("lab", USER_A, BAD_STORED[kind])
-    resp = await client.put(f"/topologies/{topology_id}", json={"canvas_data": _good_canvas()})
+    revision = (await client.get(f"/topologies/{topology_id}")).json()["current_revision"]
+    resp = await client.put(
+        f"/topologies/{topology_id}",
+        json={"canvas_data": _good_canvas(), "expected_revision": revision},
+    )
     assert resp.status_code == 200, resp.text
     bad_version, good_version = await _version_ids(topology_id)
     sides = {"a": bad_version, "b": good_version}
@@ -664,7 +673,7 @@ async def test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it(client,
     topology_id = await _seed_topology("bad", USER_A, BAD_STORED[kind])
     # A name-only update would answer the stored canvas: refused, nothing written.
     resp = await client.put(f"/topologies/{topology_id}", json={"name": "renamed"})
-    assert (resp.status_code, resp.json()) == (409, UNREADABLE_409)
+    assert (resp.status_code, resp.json()) == (409, _unreadable_topology_409(0))
     async with TestSessionLocal() as db:
         assert (await db.get(Topology, topology_id)).name == "bad"
     # Another user still cannot touch it: the 403 comes first.
@@ -672,8 +681,11 @@ async def test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it(client,
     resp = await client.put(f"/topologies/{topology_id}", json={"canvas_data": _good_canvas()})
     assert resp.status_code == 403
     _as(USER_A)
+    # The single read answers the 409, with the revision the repair names.
+    revision = (await client.get(f"/topologies/{topology_id}")).json()["current_revision"]
     resp = await client.put(
-        f"/topologies/{topology_id}", json={"name": "fixed", "canvas_data": _good_canvas()}
+        f"/topologies/{topology_id}",
+        json={"name": "fixed", "canvas_data": _good_canvas(), "expected_revision": revision},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["canvas_data"] == _good_canvas()
@@ -687,6 +699,42 @@ async def test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it(client,
     assert resp.status_code == 204
     async with TestSessionLocal() as db:
         assert await db.get(Topology, other_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", list(BAD_STORED))
+async def test_the_unreadable_409_names_the_revision_a_repairing_save_must_name(client, kind):
+    """The topology GET answers 409 for an unreadable canvas, so that 409 carries the
+    row's revision (TOPO-SHAPE-6): a repairing save naming it is written, and one
+    naming any other revision gets the precondition's 409 (TOPO-EDIT-7), not the 428."""
+    topology_id = await _seed_topology("bad", USER_A, BAD_STORED[kind])
+    async with TestSessionLocal() as db:
+        (await db.get(Topology, topology_id)).revision = 3
+        await db.commit()
+    _as(USER_A)
+    resp = await client.get(f"/topologies/{topology_id}")
+    assert (resp.status_code, resp.json()) == (409, _unreadable_topology_409(3))
+    resp = await client.put(f"/topologies/{topology_id}", json={"name": "renamed"})
+    assert (resp.status_code, resp.json()) == (409, _unreadable_topology_409(3))
+    for stale in (2, 4):
+        resp = await client.put(
+            f"/topologies/{topology_id}",
+            json={"canvas_data": _good_canvas(), "expected_revision": stale},
+        )
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["error"] == "topology_changed"
+        assert resp.json()["detail"]["current_revision"] == 3
+    async with TestSessionLocal() as db:
+        row = await db.get(Topology, topology_id)
+        # Nothing written (a NaN canvas never equals itself, so the row is judged
+        # by its revision and by not holding the repair).
+        assert (row.revision, row.canvas_data != _good_canvas()) == (3, True)
+    resp = await client.put(
+        f"/topologies/{topology_id}",
+        json={"canvas_data": _good_canvas(), "expected_revision": 3},
+    )
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["canvas_data"], resp.json()["revision"]) == (_good_canvas(), 4)
 
 
 # Read side: templates ------------------------------------------------------------------------
@@ -1051,6 +1099,7 @@ async def test_a_stored_long_edge_id_is_read_and_refused_only_where_it_is_writte
     resp = await client.get(f"/topologies/{topology_id}")
     assert resp.status_code == 200, resp.text
     assert resp.json()["canvas_data"]["edges"][0]["id"] == "e" * 300
+    revision = resp.json()["revision"]
     resp = await client.get(f"/templates/{template_id}")
     assert resp.status_code == 200, resp.text
     resp = await client.get("/topologies/export", params={"format": "json"})
@@ -1077,8 +1126,11 @@ async def test_a_stored_long_edge_id_is_read_and_refused_only_where_it_is_writte
     async with TestSessionLocal() as db:
         assert (await db.execute(select(ReservationFork))).scalars().all() == []
         assert (await db.execute(select(ForkConnection))).scalars().all() == []
-    # The owner repairs it with a canvas whose edge id fits.
-    resp = await client.put(f"/topologies/{topology_id}", json={"canvas_data": _good_canvas()})
+    # The owner repairs it with a canvas whose edge id fits, naming the revision read.
+    resp = await client.put(
+        f"/topologies/{topology_id}",
+        json={"canvas_data": _good_canvas(), "expected_revision": revision},
+    )
     assert resp.status_code == 200, resp.text
 
 

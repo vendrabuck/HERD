@@ -36,7 +36,11 @@ The scripts, chosen from the request:
   carries. `write <device uuid> <hostname>` calls get_device_config_schema, then,
   when `hostname` is an allowed key, propose_config_change, then, when that
   validated, schedule_config_apply, then answers. `docs <query>` calls search_docs,
-  then read_doc of the first hit, then answers with its title. A script answers in
+  then read_doc of the first hit, then answers with its title. `deep <levels> <device
+  uuid>` (issue #1914) calls get_device with an input nested `levels` deep (2 to
+  DEEP_MAX_LEVELS, the input itself level 1, the chain of objects under `nest`), then
+  answers with the `message` of the error result it got back, or says the call ran.
+  A script answers in
   text, never calls a tool, as soon as a step it needs failed or a tool it needs is
   not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
   unknown script name is unscripted.
@@ -69,6 +73,9 @@ LISTEN_PORT = 8000
 MODEL = "herd-ai-mock"
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_TOOL_CALLS_PER_TURN = 6
+# The deepest tool input the `deep` script sends: the provider SDKs' JSON parsers
+# take it, well inside the interpreter's own limit.
+DEEP_MAX_LEVELS = 5000
 # The pause after each streamed text delta: a streamed answer of n words takes n
 # tenths of a second, so a browser test can watch it grow (a whole answer arriving in
 # one network read renders only as the final bubble). Buffered answers do not wait.
@@ -361,10 +368,37 @@ def docs_script(conversation: Conversation, arguments: str) -> Reply:
     return _answer(f"according to the manual page {last.get('title')}")
 
 
+def nested_input(levels: int, device_id: str) -> dict[str, Any]:
+    """The get_device input of the `deep` script: nested exactly `levels` deep, the
+    input itself level 1, with a chain of objects under `nest`."""
+    chain: dict[str, Any] = {}
+    for _ in range(levels - 2):
+        chain = {"k": chain}
+    return {"device_id": device_id, "nest": chain}
+
+
+def deep_script(conversation: Conversation, arguments: str) -> Reply:
+    found = re.match(r"([0-9]+)\s", arguments)
+    device = UUID.search(arguments)
+    if found is None or device is None or not 2 <= int(found.group(1)) <= DEEP_MAX_LEVELS:
+        return _answer(f"deep needs a level count of 2 to {DEEP_MAX_LEVELS} and a device id")
+    if not conversation.exchanges:
+        return _call(conversation, "get_device", nested_input(int(found.group(1)), device.group(0)))
+    result = conversation.exchanges[-1].result
+    if result is None or not result.is_error:
+        return _answer("get_device ran the nested call")
+    try:
+        message = json.loads(result.content).get("message")
+    except (ValueError, AttributeError):
+        message = None
+    return _answer(f"get_device refused the call: {message}")
+
+
 ASSISTANT_SCRIPTS = {
     "read": read_script,
     "write": write_script,
     "docs": docs_script,
+    "deep": deep_script,
 }
 
 

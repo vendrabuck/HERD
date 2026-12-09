@@ -123,6 +123,9 @@ export interface TopologyListItem {
   created_at: string;
   updated_at: string;
   modified_by: string | null;
+  // The count of writes to the topology (issue #1813): a canvas save names the
+  // one its canvas was read at (TopologyUpdate's expected_revision).
+  revision: number;
 }
 
 // cabling's TopologyDetail: what every single-topology route answers (GET,
@@ -142,11 +145,21 @@ export interface TopologyCreate {
   name: string;
 }
 
+// cabling's TopologyUpdate. A canvas save names the revision its canvas was read
+// at (TOPO-EDIT-7): cabling writes it only while the stored topology still holds
+// that revision (409 topology_changed otherwise), and refuses a canvas naming
+// none over a stored one (428).
 export interface TopologyUpdate {
   name?: string;
-  canvas_data?: CanvasData | null;
+  canvas_data?: CanvasData;
   description?: string;
+  expected_revision?: number;
 }
+
+// What the frontend sends: a TopologyUpdate in which a canvas always comes with
+// the revision it was read at, so no caller can save a canvas without one.
+export type TopologySave = TopologyUpdate &
+  ({ canvas_data: CanvasData; expected_revision: number } | { canvas_data?: undefined });
 
 export interface TopologyVersion {
   id: string;

@@ -456,6 +456,23 @@ def test_safe_json_loads_type_error_has_no_error_position(caplog):
     assert record.error_position is None
 
 
+def test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty(caplog):
+    """Issue #1914: arguments nested about 20000 levels deep, past what json.loads can
+    read (about 10000), raise RecursionError there; they decode as no arguments, with
+    the same shape-only warning, never an exception out of the provider."""
+    raw = '{"k":' * 20000 + "{}" + "}" * 20000
+    with caplog.at_level("WARNING"):
+        result = _safe_json_loads(raw, tool_name="get_device")
+
+    assert result == {}
+    [record] = caplog.records
+    assert record.getMessage() == "openai_tool_arguments_malformed"
+    assert record.error_kind == "RecursionError"
+    assert record.raw_length == len(raw)
+    assert record.error_position is None
+    assert record.tool_name == "get_device"
+
+
 @pytest.mark.asyncio
 async def test_malformed_tool_arguments_surface_as_empty_input():
     """The dispatcher's argument validator catches the empty-args case."""

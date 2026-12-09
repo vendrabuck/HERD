@@ -108,6 +108,53 @@ describe("topologies api hooks", () => {
     );
   });
 
+  // Issue #1887 (TOPO-UI-37): a taken Save's answer goes into the topology's
+  // cached entry before the Save settles, unless the caller no longer adopts
+  // it; the topologies are read again either way, and adoptsAnswer is not sent.
+  it.each([
+    ["absent", undefined, true],
+    ["answering true", () => true, true],
+    ["answering false", () => false, false],
+  ])(
+    "useUpdateTopology with adoptsAnswer %s writes the answer into the cache only when adopted",
+    async (_name, adoptsAnswer, written) => {
+      const CACHED = { ...TOPO, revision: 7, name: "restored" };
+      const ANSWER = { ...TOPO, revision: 5, name: "saved" };
+      let body: Record<string, unknown> | null = null;
+      server.use(
+        http.put("/api/cabling/topologies/t1", async ({ request }) => {
+          body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(ANSWER);
+        }),
+      );
+      const client = createQueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      client.setQueryData(["topologies", "t1"], CACHED);
+      client.setQueryData(["topologies", "paginated", 0, 50, null], { items: [], total: 0 });
+      const { result } = renderHook(() => useUpdateTopology(), {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      let settledWith: unknown = null;
+      await act(async () => {
+        const saved = result.current.mutateAsync({
+          id: "t1",
+          canvas_data: { nodes: [], edges: [] },
+          expected_revision: 3,
+          ...(adoptsAnswer ? { adoptsAnswer } : {}),
+        });
+        settledWith = await saved;
+        // Read when the Save settles, before any read again could land.
+        expect(client.getQueryData(["topologies", "t1"])).toEqual(written ? ANSWER : CACHED);
+      });
+      expect(settledWith).toEqual(ANSWER);
+      expect(body).toEqual({ canvas_data: { nodes: [], edges: [] }, expected_revision: 3 });
+      expect(client.getQueryState(["topologies", "paginated", 0, 50, null])?.isInvalidated).toBe(true);
+    },
+  );
+
   it("useDeleteTopology DELETEs by id", async () => {
     let capturedUrl = "";
     server.use(

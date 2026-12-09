@@ -229,6 +229,64 @@ describe("DevicePage values with no template field (INV-DEV-17)", () => {
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toEqual({ field_data: { ...STORED, host: "10.0.0.2" } });
   });
+
+  // INV-FIELD-9 (issue #1859): inventory answers a stored whole-number float as `8.0`;
+  // the browser reads it as the number 8 and writes `8` on Save. Inventory takes that
+  // as the stored value, so the page needs nothing else; this pins what it sends. In
+  // the withheld case the row also stores `deep`, nested past the bound, which
+  // inventory leaves out of its answer (INV-DEV-19), so the Save sends no `deep`.
+  it.each([
+    ["a typed field changed", false],
+    ["a rename while the answer withholds keys", true],
+  ])(
+    "a Save from a device whose untyped values hold whole-number floats sends them back in integer form (%s)",
+    async (_case, withheld) => {
+      const shown = '"host":"10.0.0.1","cores":8.0,"shape":{"ratio":2.0,"sizes":[1.0,2.5]}';
+      const deep = `,"deep":${'{"d":'.repeat(64)}1${"}".repeat(64)}`;
+      const storedFieldData = withheld ? `{${shown}${deep}}` : `{${shown}}`;
+      const answeredFieldData = storedFieldData.replace(deep, "");
+      expect(answeredFieldData).toBe(`{${shown}}`);
+      expect(storedFieldData.includes('"deep"')).toBe(withheld);
+      const text = JSON.stringify({ ...device({}), field_data_withheld: withheld }).replace(
+        '"field_data":{}',
+        `"field_data":${answeredFieldData}`,
+      );
+      expect(text).toContain('"cores":8.0');
+      const bodies: string[] = [];
+      server.use(
+        http.get(
+          `/api/inventory/devices/${DEVICE_ID}`,
+          () => new HttpResponse(text, { headers: { "Content-Type": "application/json" } }),
+        ),
+        http.get("/api/inventory/templates/tmpl-untyped", () =>
+          HttpResponse.json(template("device")),
+        ),
+        http.put(`/api/inventory/devices/${DEVICE_ID}`, async ({ request }) => {
+          const body = await request.text();
+          bodies.push(body);
+          return new HttpResponse(text, { headers: { "Content-Type": "application/json" } });
+        }),
+      );
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      const host = await screen.findByDisplayValue("10.0.0.1");
+      if (withheld) {
+        fireEvent.change(screen.getByLabelText("Name"), { target: { value: "edge-03" } });
+      } else {
+        fireEvent.change(host, { target: { value: "10.0.0.2" } });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      const hostSent = withheld ? "10.0.0.1" : "10.0.0.2";
+      expect(bodies[0]).toContain(
+        `"field_data":{"host":"${hostSent}","cores":8,"shape":{"ratio":2,"sizes":[1,2.5]}}`,
+      );
+      const sentBody = JSON.parse(bodies[0]);
+      expect(Object.keys(sentBody.field_data)).toEqual(["host", "cores", "shape"]);
+      expect(sentBody.name).toBe(withheld ? "edge-03" : undefined);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("untypedFieldKeys and withoutFieldKey", () => {

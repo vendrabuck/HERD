@@ -20,13 +20,17 @@ every key the template does not define is masked, and a key the template defines
 a field of another type is returned exactly as stored. Admin and internal reads stay
 in clear (INV-RED-3).
 
-The same file pins how an update treats such a key (INV-FIELD-1): it may carry it
-with the value the row already stores, keeping it; leaving it out removes it; any
-other value is refused as an unknown field.
+The same file pins how an update treats such a key (INV-FIELD-1, INV-FIELD-9): it may
+carry it with the value the row already stores, as a client's JSON round trip sends it
+back, keeping the stored value; leaving it out removes it; any other value is refused
+as an unknown field.
 """
 
+import json
+import math
 import re
 import uuid
+from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -42,6 +46,7 @@ from app.services import field_redaction
 from fastapi.routing import iter_route_contexts
 from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -491,16 +496,16 @@ async def test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_
         ("listed", ["v-list", "x"]),
         ("blank", None),
         ("flag", 1),
-        ("counted", 1.0),
+        ("counted", 1.5),
         ("counted", True),
         ("new_key", "v"),
         ("PASSWORD", "v-renamed"),
     ],
 )
 async def test_an_update_that_changes_or_adds_an_untyped_key_is_refused(row, key, value):
-    """An untyped key may only come back with the very JSON value the row stores
-    under it (a list is not its one string, an empty string is not null, a stored
-    `true` is not `1`, a stored `1` is neither `1.0` nor `true`, a key in another case
+    """An untyped key may only come back with the value the row stores under it
+    (INV-FIELD-9: a list is not its one string, an empty string is not null, a stored
+    `true` is not `1`, a stored `1` is neither `1.5` nor `true`, a key in another case
     is another key); otherwise the update is the unknown-field 422 and nothing is
     written."""
     ids = await _seed()
@@ -517,21 +522,364 @@ async def test_an_update_that_changes_or_adds_an_untyped_key_is_refused(row, key
     assert reread.json()["field_data"] == stored
 
 
-@pytest.mark.parametrize(
-    ("kept", "sent", "same"),
-    [
-        (True, 1, False),
-        (1, 1.0, False),
-        ("1", 1, False),
-        ({"a": 1, "b": 2}, {"b": 2, "a": 1}, True),
-        (["a"], ["a"], True),
-        (None, None, True),
-    ],
-)
-def test_a_kept_value_is_compared_as_json(kept, sent, same):
+# --- "the value the row stores", as a client sends it back (INV-FIELD-9, issue #1859) ---
+
+
+def _as_a_browser_sends(value):
+    """`value` answered as JSON, read by a browser's `JSON.parse`, written again by
+    `JSON.stringify`, and read by the server. Every number becomes an IEEE double: an
+    integer past 2**53 rounds to the nearest one, and one past the double range reads
+    as Infinity, which `JSON.stringify` writes as null. A double with no fractional
+    part below 1e21 is written in integer form (`8.0` comes back as `8`), a larger one
+    in exponent form, which the server reads as a float. Strings, booleans, null, and
+    the shape of objects and lists come back as they were.
+
+    `JSON.stringify` writes a whole double below 1e21 as the SHORTEST digits that read
+    back as that double, padded with zeros, not the double's exact value: 2**63 - 1
+    reads as 2**63 and comes back as 9223372036854776000. Python's `repr` of a float is
+    that same shortest round-trip form, so the integer written is
+    `int(Decimal(repr(number)))`. `test_the_browser_emulation_matches_node` pins this
+    against what Node 22 wrote."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if not math.isfinite(number):
+            return None
+        if number.is_integer() and abs(number) < 1e21:
+            return int(Decimal(repr(number)))
+        return number
+    if isinstance(value, dict):
+        return {key: _as_a_browser_sends(item) for key, item in value.items()}
+    return [_as_a_browser_sends(item) for item in value]
+
+
+# Every kind of JSON value a row can store, the numbers in each form a browser changes.
+ROUND_TRIP_VALUES = {
+    "whole float": 8.0,
+    "negative whole float": -3.0,
+    "zero float": 0.0,
+    "negative zero float": -0.0,
+    "float written with an exponent": 1e2,
+    "whole float at 1e21, written with an exponent by a browser": 1e21,
+    "fraction": 2.5,
+    "fraction a browser writes with an exponent": 1e-7,
+    "fraction with every digit a double holds": 0.1 + 0.2,
+    "integer": 7,
+    "integer past 2**53, no double holds it": 2**53 + 1,
+    "negative integer past 2**53": -(2**53 + 3),
+    "int64 maximum, sent back in a double's shortest digits": 2**63 - 1,
+    "int64 minimum, sent back in a double's shortest digits": -(2**63),
+    "integer a double holds, sent back in shorter digits": 2**60,
+    "whole float past 2**53, sent back in shorter digits": float(2**60),
+    "true": True,
+    "false": False,
+    "null": None,
+    "string spelling a float": "8.0",
+    "empty string": "",
+    "empty object": {},
+    "empty list": [],
+    "list of mixed scalars": [8.0, 1, True, None, "a", 2.5],
+    "nested": {"cpu": {"cores": 8.0, "ratio": 2.0}, "sizes": [1.0, 2.5, {"x": 3.0}]},
+}
+
+
+# (JSON text inventory answers, the text `JSON.stringify(JSON.parse(text))` gives back),
+# as Node 22 wrote them. A browser's engine follows the same ECMAScript algorithm.
+NODE_ROUND_TRIPS = [
+    ("9223372036854775807", "9223372036854776000"),
+    ("-9223372036854775808", "-9223372036854776000"),
+    ("1152921504606846976", "1152921504606847000"),
+    ("1152921504606846976.0", "1152921504606847000"),
+    ("9007199254740992", "9007199254740992"),
+    ("9007199254740993", "9007199254740992"),
+    ("999999999999999999999", "1e+21"),
+    ("100000000000000000000", "100000000000000000000"),
+    ("1e21", "1e+21"),
+    ("1e22", "1e+22"),
+    ("123456789012345678901234567890", "1.2345678901234568e+29"),
+    ("-0", "0"),
+    ("-0.0", "0"),
+    ("8.0", "8"),
+    ("1e2", "100"),
+    ("1e-7", "1e-7"),
+    ("0.1", "0.1"),
+    ("0.30000000000000004", "0.30000000000000004"),
+    ("1e400", "null"),
+    ("1" + "0" * 400, "null"),
+]
+
+
+@pytest.mark.parametrize(("answered", "node_sent"), NODE_ROUND_TRIPS)
+def test_the_browser_emulation_matches_node(answered, node_sent):
+    """The emulation gives, for each answered text, the value inventory reads from what
+    Node sent back: the same Python type and the same value (`-0.0` and `0.0` told apart
+    by `repr`). Python reads `1e400` as Infinity and the 401-digit text as an integer
+    no double holds; a browser reads both as Infinity and sends null."""
+    emulated = _as_a_browser_sends(json.loads(answered))
+    expected = json.loads(node_sent)
+    assert (type(emulated), repr(emulated)) == (type(expected), repr(expected))
+
+
+def test_the_browser_emulation_changes_what_a_browser_changes():
+    """The table's emulation is right about the cases the comparison must absorb."""
+    assert json.dumps(_as_a_browser_sends({"a": 8.0, "b": [2.0, {"c": 1e2}]})) == (
+        '{"a": 8, "b": [2, {"c": 100}]}'
+    )
+    assert _as_a_browser_sends(2**53 + 1) == 2**53
+    assert _as_a_browser_sends(10**400) is None
+    assert type(_as_a_browser_sends(1e21)) is float
+    assert _as_a_browser_sends(True) is True
+
+
+@pytest.mark.parametrize("name", list(ROUND_TRIP_VALUES))
+def test_a_kept_value_is_the_same_as_each_form_a_client_sends_back(name):
+    """A stored value is the same as itself, as Python's JSON round trip gives it, and
+    as a browser's gives it, whatever the nesting."""
     from app.services.inventory_service import _same_json
 
-    assert _same_json(kept, sent) is same
+    stored = ROUND_TRIP_VALUES[name]
+    for sent in (stored, json.loads(json.dumps(stored)), _as_a_browser_sends(stored)):
+        assert _same_json(stored, sent) is True, (stored, sent)
+        assert _same_json({"k": [stored]}, {"k": [sent]}) is True, (stored, sent)
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        (8, 8.0),
+        (100, 1e2),
+        (2.0, 2),
+        (2**53 + 1, 2**53 + 1),
+        (2**53 + 1, float(2**53)),
+        (2**53 + 1, 2**53),
+        # The integer a browser writes for the nearest double, in its shortest digits.
+        (2**63 - 1, 9223372036854776000),
+        (-(2**63), -9223372036854776000),
+        (2**60, 1152921504606847000),
+        (float(2**60), 1152921504606847000),
+        # The nearest double, as a float or as the integer of its exact value.
+        (2**63 - 1, float(2**63)),
+        (2**63 - 1, 2**63),
+        (10**400, 10**400),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+    ],
+)
+def test_numbers_compare_by_value(stored, sent):
+    """An integer and a float of equal value are the same number, in either place; a
+    stored number is also the double nearest it, as a float or as the integer of its
+    exact value, and the integer a browser writes for that double in its shortest
+    digits; key order is not part of an object."""
+    from app.services.inventory_service import _same_json
+
+    assert _same_json(stored, sent) is True
+
+
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        (8.0, 8.5),
+        (8.0, 9),
+        (8, -8),
+        (0.1 + 0.2, 0.3),
+        (1, True),
+        (True, 1),
+        (1.0, True),
+        (0, False),
+        (False, 0),
+        (False, None),
+        (True, False),
+        (8, "8"),
+        ("8.0", 8.0),
+        (None, 0),
+        (0, None),
+        ("", None),
+        (None, ""),
+        ("a", "A"),
+        (["a"], "a"),
+        ("a", ["a"]),
+        ({}, []),
+        ([], {}),
+        ([1.0, 2.0], [2, 1]),
+        ([1], [1, 1]),
+        ([1, 1], [1]),
+        ({"a": 1.0}, {"a": 1, "b": 1}),
+        ({"a": 1, "b": 1}, {"a": 1.0}),
+        ({"a": 1}, {"A": 1}),
+        ({"a": {"b": 2.0}}, {"a": {"b": 3}}),
+        ({"a": 1, "b": 2.0}, {"a": 1, "b": 3}),
+        ({"a": {"b": True}}, {"a": {"b": 1}}),
+        ({"a": [{"b": 2.0}]}, {"a": [{"b": 2, "c": None}]}),
+        # A different integer past 2**53 than the stored one, and not its nearest
+        # double: another number.
+        (2**53, 2**53 + 1),
+        (2**53 + 1, 2**53 + 2),
+        # Neighbours of a stored value's own round trips are other numbers, even where a
+        # double cannot tell them apart: one off the browser's digits either way, and
+        # the shortest digits of the next double up or down (a different double).
+        (2**63 - 1, 9223372036854775999),
+        (2**63 - 1, 9223372036854776001),
+        (2**63 - 1, 9223372036854778000),
+        (2**63 - 1, 9223372036854775000),
+        (2**60, 1152921504606847200),
+        (float(2**60), 1152921504606847001),
+        (float(2**60), 1152921504606846999),
+        # Branch (iii) is for a whole double below 1e21 only: a fraction's digits cut to
+        # an integer are another number, and past 1e21 a browser writes an exponent
+        # form (a float), never these integer digits.
+        (0.1, 0),
+        (2.5, 2),
+        (123456789012345678901234567890, 123456789012345680000000000000),
+        # No double holds 10**400: a browser sends null for it, which is not the
+        # stored number, and nor is any other number.
+        (10**400, _as_a_browser_sends(10**400)),
+        (10**400, 10**400 + 1),
+        (10**400, 1e308),
+    ],
+)
+def test_any_other_value_is_not_the_same(stored, sent):
+    """Another number (a neighbour of a big integer's round trips included), a boolean
+    against a number either way, a number against its string, another type, another
+    list order or length, and an object with a key missing, added, or changed at any
+    depth or in any position are all another value."""
+    from app.services.inventory_service import _same_json
+
+    assert _same_json(stored, sent) is False
+
+
+def test_a_kept_key_keeps_the_stored_value_not_the_sent_spelling():
+    """The value written for a kept key is the stored one, so a save never changes its
+    stored form (`8.0` stays `8.0` when `8` comes back)."""
+    from app.services.inventory_service import validate_field_data
+
+    template = DeviceTemplate(template_type="device", sections=NOW_SECTIONS)
+    stored = {"host": "h", "cores": 8.0, "shape": {"ratio": 2.0}}
+    sent = {"host": "h2", "cores": 8, "shape": {"ratio": 2}}
+    validate_field_data(template, sent, stored=stored)
+    assert json.dumps(sent, sort_keys=True) == (
+        '{"cores": 8.0, "host": "h2", "shape": {"ratio": 2.0}}'
+    )
+
+
+async def _store_untyped(ids: dict, row: str, field_data: dict) -> None:
+    """Write `field_data` straight into the seeded device or port row."""
+    async with Session() as s:
+        model, key = (Device, "dev") if row == "device" else (Port, "port")
+        stored = await s.get(model, ids[key])
+        stored.field_data = field_data
+        await s.commit()
+
+
+def _typed(value):
+    """`value` with each number paired with its type and `repr`, so a plain parse tells
+    `8` from `8.0` whatever spacing the column's JSON text uses."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (type(value).__name__, repr(value))
+    if isinstance(value, dict):
+        return {key: _typed(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_typed(item) for item in value]
+    return value
+
+
+async def _stored_text(row: str) -> str:
+    """The seeded row's field_data column as the database holds it."""
+    table, name = ("devices", "dev") if row == "device" else ("ports", "eth0")
+    async with Session() as s:
+        result = await s.execute(
+            text(f"SELECT field_data FROM {table} WHERE name = :name"), {"name": name}
+        )
+        return result.scalar_one()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["device", "port"])
+async def test_a_save_that_sends_whole_floats_back_as_integers_keeps_them_stored(row):
+    """Issue #1859: a row holding an untyped key with `8.0`, and `2.0` nested inside
+    another, saved with the values a browser sends back (`8`, `2`) and one typed value
+    changed, is accepted, and the column still holds `8.0` and `2.0`."""
+    ids = await _seed()
+    url = f"/devices/{ids['dev']}" if row == "device" else f"/ports/{ids['port']}"
+    stored = {"host": "v-host", "cores": 8.0, "shape": {"ratio": 2.0, "sizes": [1.0, 2.5]}}
+    await _store_untyped(ids, row, stored)
+    sent = {**_as_a_browser_sends(stored), "host": "v-host-2"}
+    assert json.dumps(sent) == (
+        '{"host": "v-host-2", "cores": 8, "shape": {"ratio": 2, "sizes": [1, 2.5]}}'
+    )
+    try:
+        async with await _client(_admin) as ac:
+            resp = await ac.put(url, json={"field_data": sent})
+    finally:
+        app.dependency_overrides.clear()
+    assert resp.status_code == 200, resp.text
+    after = _typed(json.loads(await _stored_text(row)))
+    assert after == _typed({**stored, "host": "v-host-2"})
+    assert after["cores"] == ("float", "8.0")
+    assert after["shape"]["ratio"] == ("float", "2.0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["device", "port"])
+async def test_every_stored_value_sent_back_by_a_browser_is_kept_as_stored(row):
+    """Every value of the round-trip table under its own untyped key, sent back as a
+    browser sends it: the save is accepted and the stored text is unchanged."""
+    ids = await _seed()
+    url = f"/devices/{ids['dev']}" if row == "device" else f"/ports/{ids['port']}"
+    stored = {"host": "v-host", **{f"k{i}": v for i, v in enumerate(ROUND_TRIP_VALUES.values())}}
+    await _store_untyped(ids, row, stored)
+    before = await _stored_text(row)
+    try:
+        async with await _client(_admin) as ac:
+            resp = await ac.put(url, json={"field_data": _as_a_browser_sends(stored)})
+    finally:
+        app.dependency_overrides.clear()
+    assert resp.status_code == 200, resp.text
+    after = _typed(json.loads(await _stored_text(row)))
+    assert after == _typed(json.loads(before)) == _typed(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["device", "port"])
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        (8.0, 9),
+        (8.0, 8.5),
+        ({"ratio": 2.0}, {"ratio": 3}),
+        ({"ratio": 2.0}, {"ratio": 2, "extra": 1}),
+        ({"ratio": 2.0, "extra": 1}, {"ratio": 2}),
+        (1, True),
+        (True, 1),
+        (8.0, "8"),
+        ([1.0, 2.0], [2, 1]),
+        (2**53, 2**53 + 1),
+        (2**63 - 1, 9223372036854775999),
+        (2**63 - 1, 9223372036854778000),
+        ({"ratio": 2.0, "n": 1}, {"ratio": 2, "n": 2}),
+        (10**400, None),
+    ],
+)
+async def test_a_save_that_changes_a_stored_untyped_value_is_still_refused(row, stored, sent):
+    """Through the route, a value that is not the stored one (another number, a
+    boolean against a number, a string, a changed nested value, the second of two
+    values changed, a key added or left out inside it, another order, a neighbour of a
+    big integer's browser form, or null for an integer no double holds) is the
+    unknown-field 422 with its exact body, and the column is unchanged."""
+    ids = await _seed()
+    url = f"/devices/{ids['dev']}" if row == "device" else f"/ports/{ids['port']}"
+    await _store_untyped(ids, row, {"host": "v-host", "cores": stored})
+    before = await _stored_text(row)
+    try:
+        async with await _client(_admin) as ac:
+            resp = await ac.put(url, json={"field_data": {"host": "v-host", "cores": sent}})
+    finally:
+        app.dependency_overrides.clear()
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {"detail": "Unknown fields: cores"}
+    assert await _stored_text(row) == before
 
 
 # --- one comparison for "in another case", and field types that count as password ---

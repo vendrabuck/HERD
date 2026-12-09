@@ -1,5 +1,9 @@
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
-import type { PurposeClassification, PurposeClassifyOutcome } from "@/types/reservation.types";
+import type {
+  PurposeClassification,
+  PurposeClassifyOutcome,
+  PurposeDistributionEntry,
+} from "@/types/reservation.types";
 
 // User-facing wording for the admin "Classify now" action (issue #822), kept
 // in one place so the modal and its tests read the same sentences.
@@ -30,4 +34,39 @@ export function purposeClassifySuccessMessage(suggestion: PurposeClassification 
   return suggestion
     ? `Suggested category: ${purposeCategoryLabel(suggestion.top_category)}.`
     : "Classification finished.";
+}
+
+// A suggestion answered with `purpose_suggestion_withheld` true (RES-PURPOSE-17)
+// leaves out the keys stored too deeply to answer, so any of its fields can be
+// missing: these read one field, or nothing, without assuming the rest.
+export function suggestionDistribution(
+  suggestion: PurposeClassification | null | undefined,
+): PurposeDistributionEntry[] {
+  const distribution = suggestion?.distribution;
+  return Array.isArray(distribution) ? distribution : [];
+}
+
+export function suggestionTopCategory(
+  suggestion: PurposeClassification | null | undefined,
+): string | null {
+  const top = suggestion?.top_category;
+  return typeof top === "string" ? top : null;
+}
+
+// The share of the top category the suggestion shows: the probability of the
+// distribution entry whose category is that top category, never simply the
+// first entry's. Null when no top category is shown, when no entry names it,
+// or when that entry carries no numeric probability; an entry that is not an
+// object is passed over.
+export function suggestionTopShare(
+  suggestion: PurposeClassification | null | undefined,
+): number | null {
+  const top = suggestionTopCategory(suggestion);
+  if (top === null) return null;
+  const entry: unknown = suggestionDistribution(suggestion).find(
+    (e: unknown) =>
+      typeof e === "object" && e !== null && (e as { category?: unknown }).category === top,
+  );
+  const probability = (entry as { probability?: unknown } | undefined)?.probability;
+  return typeof probability === "number" ? probability : null;
 }

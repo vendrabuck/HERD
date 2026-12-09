@@ -378,7 +378,7 @@ async def test_two_versions_racing_after_the_upgrade_leave_one_versions_row(tmp_
             await x_is_done.wait()
         return row
 
-    def _schema(driver_dir):
+    def _schema(driver_dir, *, driver_id):
         if "VERSION = 'x'" in (Path(driver_dir) / "driver.py").read_text():
             return '{"fields": {"x": {"type": "string"}}}'
         return None

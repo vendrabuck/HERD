@@ -265,15 +265,15 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1 |
-| GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9 |
-| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4 |
+| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
+| GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-PURPOSE-17 |
+| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-PURPOSE-17 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
-| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2 |
-| PATCH | `/{id}` | owner only, every role | 200 | RES-PATCH-1 to RES-PATCH-13 |
+| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-PURPOSE-17 |
+| PATCH | `/{id}` | owner only, every role | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
 | DELETE | `/{id}` | owner, or any admin | 204 | RES-CANCEL-1 to RES-CANCEL-5 |
-| PUT | `/{id}/release` | owner only, every role | 200 | RES-RELEASE-1 to RES-RELEASE-4 |
-| PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3 |
+| PUT | `/{id}/release` | owner only, every role | 200 | RES-RELEASE-1 to RES-RELEASE-4, RES-PURPOSE-17 |
+| PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3, RES-PURPOSE-17 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
 | PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
 | POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10 |
@@ -281,9 +281,9 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
 | POST | `/{id}/wiring/retry` | owner, or any admin; not `PENDING` or `PENDING_PROVISION` | 200 | RES-FORK-4, RES-FORK-18 |
-| GET | `/admin/purpose-review` | admin | 200 | RES-PURPOSE-9, RES-PURPOSE-14, RES-PURPOSE-15 |
-| POST | `/admin/purpose-review/{id}/accept` | admin | 200 | RES-PURPOSE-10, RES-PURPOSE-14 |
-| POST | `/admin/purpose-review/{id}/dismiss` | admin | 200 | RES-PURPOSE-11, RES-PURPOSE-14 |
+| GET | `/admin/purpose-review` | admin | 200 | RES-PURPOSE-9, RES-PURPOSE-14, RES-PURPOSE-15, RES-PURPOSE-17 |
+| POST | `/admin/purpose-review/{id}/accept` | admin | 200 | RES-PURPOSE-10, RES-PURPOSE-14, RES-PURPOSE-17 |
+| POST | `/admin/purpose-review/{id}/dismiss` | admin | 200 | RES-PURPOSE-11, RES-PURPOSE-14, RES-PURPOSE-17 |
 | POST | `/admin/purpose-review/{id}/classify` | admin | 200 | RES-PURPOSE-13, RES-PURPOSE-14 |
 | POST | `/admin/purpose/backfill` | admin | 200 | RES-PURPOSE-12, RES-PURPOSE-14 |
 | GET | `/reports/utilization`, `/reports/utilization.csv` | admin | 200 | none here; belongs to `operations-and-observability.md` |
@@ -734,7 +734,7 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts), so no character of it reorders
   the sentence around it (issue #1854). \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/lib/rowNavigation.ts` (`shortPurpose`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`names the reservation in the row's cancel confirm, by short id and purpose`, `the cancel confirm holds a purpose with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`); `frontend/src/test/lib/rowNavigation.test.tsx` (`is empty when there is no purpose`, `collapses whitespace`, `cuts a long purpose as the row's control name does`); `tests/e2e/test_reservation_cancel_ui.py` (`test_cancel_dialog_keep_leaves_reservation_active`)
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`names the reservation in the row's cancel confirm, by short id and purpose`, `the cancel confirm holds a purpose with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`, `a row names its purpose once by title and the click on it opens the detail, $kind`); `frontend/src/test/lib/rowNavigation.test.tsx` (`is empty when there is no purpose`, `collapses whitespace`, `cuts a long purpose as the row's control name does`); `tests/e2e/test_reservation_cancel_ui.py` (`test_cancel_dialog_keep_leaves_reservation_active`)
 - **RES-CANCEL-9.** A Cancel or Release from a list row or the detail modal shows its
   outcome and then what is stored (issue #1782). Both routes answer their 401, 404, and
   422 before the status compare-and-swap, have no 503 of their own, and run the device
@@ -1137,6 +1137,36 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   once converted to UTC`, never a 500. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_as_utc`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
   Pinned by: `services/reservations/tests/test_reservation_create_utc.py` (`test_the_calendar_window_is_judged_by_the_instant_in_every_form`, `test_the_calendar_answers_422_for_a_bound_with_no_utc_equivalent`)
+- **RES-CAL-5.** On the calendar page, blocks of one device row that would cover each
+  other on screen are drawn in sub-lanes (issue #1903). A block is drawn from its start
+  clamped to the window, for its clamped duration but never narrower than 0.5% of the
+  row's time track; a block that the minimum width would carry past the window's end
+  (one that starts less than 0.5% of the window before its end, or at or after its end)
+  is moved left to end at the track's right edge, so every block whose times parse lies
+  inside the track, its left at least 0% and its left plus its width at most 100%
+  (issue #1919). The button carries no padding of its own (the label inside it does),
+  so it is drawn exactly that wide. Two blocks intersect when those drawn extents do,
+  the move to the right edge included, judged as instants rather than percents; an
+  extent is half-open, so two blocks whose times only touch do not intersect, while two short blocks apart in time
+  can, through the minimum width. Taken in order of start, end, and id, each block gets
+  the lowest lane not held by a block it intersects, so no two blocks in one lane
+  intersect, in the day, week, and month views and at any track width, and a row has
+  as many lanes as the most blocks intersecting at one instant; a block whose start or
+  end does not parse takes lane 0 and holds no lane. A row with one lane keeps its
+  geometry: a 40 px minimum track, each block inset 4 px from its top and bottom, at
+  the same left and width. Two things change in it: the button's classes (it no longer
+  carries `px-1 truncate`, it carries `overflow-hidden`, and its label is an inner span
+  with `block truncate px-1`), and a block whose width comes to less than 8 px, which
+  the button's padding used to floor at 8 px, is now drawn at its own width (a
+  minimum-width block in the week view of a 1,280 px wide window: 6.08 px, was 8 px). A
+  row with N lanes has a minimum track of 40N + 4 px, its blocks 36 px tall and 4 px
+  apart, and the device label cell stretches with it. Every status is laid out
+  alike. A row's blocks stay in the answer's start-time order in the document, so the
+  tab order follows time, not lanes; their labels, colours, titles, and click (the
+  detail modal) are unchanged. The lanes are computed once per answer and window, in
+  O(n log n) for a row of n blocks. \
+  Enforced in: `frontend/src/lib/calendarLanes.ts` (`calendarBlockExtent`, `assignLanes`, `laneRowMinHeightPx`, `laneBlockPosition`); `frontend/src/pages/ReservationCalendarPage.tsx` (`buildRowLayouts`, `ReservationCalendarPage`) \
+  Pinned by: `frontend/src/test/lib/calendarLanes.test.ts` (`draws a very short block at the minimum width, and its extent says so`, `the extent in ms is the drawn percent scaled by the range, in every view`, `two equal ranges take two lanes, the lower id on top, whatever the input order`, `two blocks with one start take two lanes, the earlier end on top, whatever the input order`, `a block whose time does not parse stays in lane 0 and holds no lane`, `a partial overlap takes two lanes, the earlier start on top`, `three blocks over one instant take three lanes`, `a chain (A meets B, B meets C, A misses C) takes two lanes, not three`, `blocks whose times only touch share a lane, in every view`, `touching blocks at arbitrary instants never cross by a rounding error`, `two short blocks that miss in time but meet at the minimum width take two lanes`, `a freed lane is reused lowest first, not the one freed first`, `a block starting in the last 0.25% of the week is drawn ending at the track's right edge`, `a block the minimum width would carry past the end is drawn ending at it, in every view`, `a short block one millisecond clear of the last floor width keeps its own start`, `every block lies inside the track and its instants are its percents, over a grid of starts and lengths in every view`, `two short blocks both in the last 0.5% are drawn at one place and take two lanes, in every view`, `a block near the end meets what it is drawn over, not what its own times cover`, `rows crowded into the last two floor widths keep the invariant as drawn, in every view`, `random rows: no two blocks in one lane intersect, lanes are lowest-free, and the count is optimal`, `a row of 3000 blocks keeps the invariant and the optimal count`, `a row grows by one 36 px block and a 4 px gap per lane`, `lanes never overlap vertically and the last ends one inset above the row's bottom`); `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`two equal ranges: two buttons at the same horizontal place in different lanes, each opening its own reservation`, `a partial overlap takes two lanes and keeps each block's own horizontal place`, `three blocks over one instant take three lanes and the row grows to hold them`, `rows with no overlap are drawn exactly as before: 40 px track, class-based position, the same left and width`, `a reservation on two devices takes a lane in each row by that row's overlaps alone`, `every status goes through the same lanes, cancelled and finished ones included`, `the blocks of a row stay in time order in the document (tab order), whatever their lanes`, `lanes are laid out once per row for an answer, not again when the page re-renders`, `a block's inset is on its label, so the button draws no wider than its width`, `a block in the last 0.25% of the week is drawn inside the track, and the lanes judge it where it is drawn (issue #1919)`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`); `tests/e2e/test_reservation_calendar_edge_playwright.py` (`test_a_block_in_the_last_minutes_of_the_week_is_drawn_inside_its_track`)
 
 **Out of scope.** Utilization reports (`GET /reports/utilization` and its CSV) live in
 this service but belong to `operations-and-observability.md`.
@@ -1213,9 +1243,12 @@ routes in section 5; background work `purpose_classify_loop` every
   or `bad_text`), and the parsed top-level type's name as `body_type`, never body or
   exception text. The shared read of issue #1577 refuses a number that is not finite
   and an unpaired surrogate before the shape check, so those two are logged `not_json`
-  with `body_type` null; `bad_text` is a NUL. \
-  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `_bump_purpose_classify_attempts`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`)
+  with `body_type` null, however deep the body; `bad_text` is a NUL. An object with a
+  string `top_category` is judged for depth first, with the one depth walk
+  (`nested_deeper_than`, issue #1906), so one nested past 32 levels that also holds a
+  NUL is logged `too_deep`, never `bad_text`. \
+  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `_bump_purpose_classify_attempts`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`)
 - **RES-PURPOSE-8.** A 200 whose body is a usable suggestion (RES-PURPOSE-7) stores it
   verbatim as the suggestion; it never writes `purpose_category`. Migration 0019 resets
   every stored suggestion that RES-PURPOSE-7's rule would refuse today, as a copy of
@@ -1273,6 +1306,42 @@ routes in section 5; background work `purpose_classify_loop` every
   purpose bars, confirmed and `(suggested)`, never as built-in text (issue #1772). \
   Enforced in: `frontend/src/lib/purposeCategories.ts` (`purposeCategoryLabel`, `humanizePurposeCategory`); `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/lib/purposeClassify.ts` (`purposeClassifySuccessMessage`) \
   Pinned by: `frontend/src/test/lib/ownValue.test.tsx` (`purposeCategoryLabel and PurposeCategoryTag with a category named like an inherited member`, `ownValue`); `frontend/src/test/components/inheritedMemberFallbacks.test.tsx` (`lookup tables give their fallback for a key named like an inherited member`); `frontend/src/test/pages/ReportingPagePurpose.test.tsx` (`ReportingPage Purpose section, categories named like inherited members`)
+
+- **RES-PURPOSE-17.** A reservation whose stored `purpose_suggestion` is nested deeper
+  than 63 levels (`JSON_OBJECT_MAX_DEPTH`, the suggestion itself being level 1) is
+  answered by inventory's INV-DEV-19 rule, through the same helper
+  (`answer_stored_object`): the suggestion without the top-level keys whose values make
+  it too deep, every other key as stored and in the stored order, and
+  `purpose_suggestion_withheld` true; every other reservation answers it false. Every
+  route that answers a reservation reads it so: the review list, accept, dismiss, the
+  detail, both lists, the calendar, the category PATCH, a create, a PATCH, and a
+  release. Each answer of such a reservation logs one WARNING, `Reservation <id> has a
+  stored purpose_suggestion nested deeper than 63 levels; answered without the keys
+  that nest past it`, with `action` `purpose_suggestion_withheld` and `reservation_id`,
+  naming no key and no content. The review list's `total` and paging, and every other
+  reservation in a list, are unaffected, and a read never changes the row. No route
+  stores such a suggestion (RES-PURPOSE-7 bounds it at 32 levels, below this read
+  bound, so a suggestion stored today is always answered whole) and migration 0019
+  reset every deeper one (RES-PURPOSE-8): only a row written outside both, by an
+  instance older than issue #1543 running beside a migrated one or by hand, can be
+  one, and past 255 levels every answer of it was a 500, the review list's for its
+  whole page (issue #1904). No route writes a suggestion from a request: accept with a
+  null body takes the stored `top_category` (RES-PURPOSE-10), never the answered copy,
+  so one nested past the bound, which the answer leaves out, is refused with the 422
+  of RES-PURPOSE-1 and nothing is written; dismiss sets only its time and Classify now
+  answers 409 `already_suggested`. The review page marks such a row `Values withheld`
+  with the marker of INV-DEV-20 and disables its Accept when the answer holds no string
+  `top_category` (Accept as and Dismiss stay), saying why in the row as the text `The
+  suggested category is not shown`, which the button names as its description; it
+  groups a row with no string `top_category` under `Suggestion not shown` when the
+  flag is true and under `No suggestion` otherwise, each apart from any category's
+  group. The reservation detail marks it the same way and shows the top category only
+  when the answer holds a string one, and a share only beside a shown top category:
+  the probability of the distribution entry that names it, never the first entry's,
+  and none when no entry does. A flag that is false or missing shows no marker. No browser end-to-end test covers this: no route stores
+  such a suggestion, so no test can seed one through the stack. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`answer_stored_suggestion`, `PurposeReviewItem`, `ReservationResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`); `services/reservations/app/services/purpose_service.py` (`accept_purpose_suggestion`); `frontend/src/pages/admin/PurposeReviewPage.tsx` (`PurposeReviewRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/purposeClassify.ts` (`suggestionDistribution`, `suggestionTopCategory`, `suggestionTopShare`) \
+  Pinned by: `services/reservations/tests/test_purpose_suggestion_depth.py` (`test_the_review_list_answers_a_suggestion_stored_past_the_bound_beside_a_shallow_one`, `test_every_reservation_answer_reads_a_suggestion_stored_past_the_bound_withheld`, `test_a_suggestion_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_a_reservation_with_no_suggestion_answers_the_flag_false`, `test_a_suggestion_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_accept_null_on_a_withheld_suggestion_takes_the_stored_top_category`, `test_accept_null_refuses_a_top_category_left_out_of_the_answer_and_writes_nothing`, `test_classify_now_on_a_withheld_suggestion_is_409_and_writes_nothing`); `services/reservations/tests/test_purpose_suggestion_reset_live_pg.py` (`test_a_suggestion_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `frontend/src/test/pages/PurposeReviewPage.test.tsx` (`an item answered with purpose_suggestion_withheld (RES-PURPOSE-17, #1904)`); `frontend/src/test/components/ReservationDetailModalPurposeCategory.test.tsx` (`marks a suggestion answered with keys withheld, showing only what the answer holds (RES-PURPOSE-17)`, `says the category is not shown when the withheld answer has none`, `shows no marker when the flag is false or missing`, `shows the top category's own share when the first entry is another category`, `shows no share when the top category is withheld but the distribution is kept`, `shows no share when the top category is absent from the distribution`, `says the category is not shown when the answer's top category is not a string`); `frontend/src/test/lib/purposeClassify.test.ts` (`suggestionTopCategory`, `suggestionDistribution`, `suggestionTopShare`)
 
 **Out of scope.** The classifier, its prompt, and its feature gate are
 ai-orchestrator's (`ai-features.md`, [AI_PURPOSE_CLASSIFICATION.md](../AI_PURPOSE_CLASSIFICATION.md)).

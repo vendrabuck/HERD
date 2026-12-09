@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 
 from app.config import settings
 from app.services.config_validator import ALLOWED_CONFIG_KEYS
@@ -49,7 +50,12 @@ from app.services.llm_provider import (
 )
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
-from app.services.tools import docs_tools_enabled, get_active_tool_definitions
+from app.services.tools import (
+    docs_tools_enabled,
+    get_active_tool_definitions,
+    withhold_deep_tool_inputs,
+    without_unanswered_tool_calls,
+)
 
 if TYPE_CHECKING:
     from app.services.tools import ToolDispatcher
@@ -611,16 +617,19 @@ class AIClient:
                         "stop_reason": resp.stop_reason,
                     },
                 )
-                return block.input, resp.usage
+                return _bounded_proposal(block.input, resp.usage), resp.usage
 
         # Fall back to parsing any text block as JSON (defensive; should not happen
-        # when tool_choice forces a tool call).
+        # when tool_choice forces a tool call). Text nested past the JSON parser's
+        # own limit raises RecursionError: like text that is not JSON, it is no
+        # candidate (issue #1914, AI-GEN-17).
         for block in resp.content:
             if isinstance(block, TextBlock):
                 try:
-                    return json.loads(block.text), resp.usage
-                except (ValueError, AttributeError):
+                    parsed = json.loads(block.text)
+                except (ValueError, AttributeError, RecursionError):
                     continue
+                return _bounded_proposal(parsed, resp.usage), resp.usage
 
         raise AIError("AI did not return a tool_use block", usage=resp.usage)
 
@@ -850,6 +859,11 @@ class AIClient:
             final_stop_reason = resp.stop_reason
 
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
+            # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
+            # history resent below and the stored segment) holds a placeholder for
+            # an input with an argument nested too deep; the dispatcher gets the
+            # input as sent and refuses it at dispatch, before any handler runs.
+            kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_iteration",
                 extra={
@@ -879,7 +893,12 @@ class AIClient:
                     answer = NO_SUMMARY_FALLBACK_ANSWER
                     segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
                 else:
-                    segments.append(TurnSegment(assistant_blocks=list(resp.content)))
+                    # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
+                    # without its tool calls, which were never dispatched and so
+                    # have no result; kept, they would wedge every later turn.
+                    segments.append(
+                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
+                    )
                 return AssistantTurnResult(
                     answer=answer,
                     usage=aggregated,
@@ -889,7 +908,7 @@ class AIClient:
                 )
 
             dispatched_tool_names.extend(block.name for block in tool_use_blocks)
-            working_messages.append(Message(role="assistant", content=list(resp.content)))
+            working_messages.append(Message(role="assistant", content=kept_content))
             dispatch_coros = [
                 dispatcher.dispatch(block.name, block.input or {}) for block in tool_use_blocks
             ]
@@ -905,7 +924,7 @@ class AIClient:
             working_messages.append(Message(role="user", content=tool_result_blocks))
             segments.append(
                 TurnSegment(
-                    assistant_blocks=list(resp.content),
+                    assistant_blocks=kept_content,
                     tool_result_blocks=tool_result_blocks,
                 )
             )
@@ -946,7 +965,9 @@ class AIClient:
         answer = _extract_text(final.content)
         if not answer:
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
-        segments.append(TurnSegment(assistant_blocks=list(final.content)))
+        # The closing call offers no tools, but a reply may still hold a call; like
+        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         return AssistantTurnResult(
             answer=answer,
             usage=aggregated,
@@ -1047,6 +1068,11 @@ class AIClient:
             aggregated.add(resp.usage)
             final_stop_reason = resp.stop_reason
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
+            # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
+            # history resent below and the stored segment) holds a placeholder for
+            # an input with an argument nested too deep; the dispatcher gets the
+            # input as sent and refuses it at dispatch, before any handler runs.
+            kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_stream_iteration",
                 extra={
@@ -1079,7 +1105,10 @@ class AIClient:
                     # buffered-fallback branch above.
                     yield AssistantToken(text=answer)
                 else:
-                    segments.append(TurnSegment(assistant_blocks=list(resp.content)))
+                    # Same rule as the buffered loop (issue #1929, AI-LOOP-9).
+                    segments.append(
+                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
+                    )
                 yield AssistantDone(
                     result=AssistantTurnResult(
                         answer=answer,
@@ -1100,7 +1129,7 @@ class AIClient:
                 tools=[b.name for b in tool_use_blocks],
                 interim=emitted_tokens,
             )
-            working_messages.append(Message(role="assistant", content=list(resp.content)))
+            working_messages.append(Message(role="assistant", content=kept_content))
             dispatch_coros = [
                 dispatcher.dispatch(block.name, block.input or {}) for block in tool_use_blocks
             ]
@@ -1116,7 +1145,7 @@ class AIClient:
             working_messages.append(Message(role="user", content=tool_result_blocks))
             segments.append(
                 TurnSegment(
-                    assistant_blocks=list(resp.content),
+                    assistant_blocks=kept_content,
                     tool_result_blocks=tool_result_blocks,
                 )
             )
@@ -1156,7 +1185,9 @@ class AIClient:
         for block in final.content:
             if isinstance(block, TextBlock) and block.text:
                 yield AssistantToken(text=block.text)
-        segments.append(TurnSegment(assistant_blocks=list(final.content)))
+        # The closing call offers no tools, but a reply may still hold a call; like
+        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         yield AssistantDone(
             result=AssistantTurnResult(
                 answer=answer,
@@ -1166,6 +1197,18 @@ class AIClient:
                 segments=segments,
             )
         )
+
+
+def _bounded_proposal(proposal: Any, usage: Usage) -> Any:
+    """`proposal`, or AIError (no usable answer, the call's tokens attached) when it
+    nests deeper than `JSON_OBJECT_MAX_DEPTH` levels, the proposal itself level 1
+    (issue #1914, AI-GEN-17): the generate route answers it through a response model,
+    which cannot serialize a value nested past 255 levels."""
+    if nested_deeper_than(proposal, JSON_OBJECT_MAX_DEPTH):
+        raise AIError(
+            f"AI proposal is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels", usage=usage
+        )
+    return proposal
 
 
 def _extract_text(content: list[ContentBlock]) -> str:

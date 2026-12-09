@@ -17,6 +17,8 @@ Who uses it:
 
 - inventory's `JsonObject` (a device's or port's `field_data`) and a device
   configuration version's `config` (INV-COL-7);
+- execution's `ManualExecuteRequest.method_kwargs`, the arguments an execute hands a
+  driver, which inventory's apply paths fill with that `config` (CFG-EXEC-18);
 - user-profile's `JsonbObject` (`saved_filters`, `page_sizes`, `extras`, OPS-PREF-9);
 - execution's recipe rule for a create's `field_data` (`FIELD_DATA_MAX_DEPTH`,
   DYN-RESULT-5), which equals this bound so the consumer refuses exactly what
@@ -25,16 +27,25 @@ Who uses it:
   `field_data` fits the report. The report's own checks measure depth with
   `nested_deeper_than`; `field_data_problem` keeps a walk of its own, by decision,
   since it names the first problem of three kinds (depth, a surrogate, a number that
-  is not finite) in document order by key path, which a yes-or-no walk cannot.
+  is not finite) in document order by key path, which a yes-or-no walk cannot;
+- execution's driver config schema capture and its one read, at the report's bound
+  (`driver_loader.CONFIG_SCHEMA_MAX_DEPTH`, CFG-SCHEMA-14), measured with
+  `nested_deeper_than`: a deeper schema is stored, and a stored one read, as none;
+- ai-orchestrator, for model output rather than a caller's: an assistant tool call
+  with an argument nested deeper is refused at dispatch, before any handler runs, and
+  kept with a placeholder input (AI-TOOL-14), and a deeper topology proposal is no
+  usable answer (AI-GEN-17).
 
-A row stored before the bound existed may be deeper. Inventory's device answers and
+A row stored before the bound existed may be deeper. Inventory's device and port
+answers, execution's run answers, reservations' answers of a purpose suggestion, and
 user-profile's preferences answers read a stored object through `answerable_object`,
 which leaves out only the top-level keys whose values make it too deep (INV-DEV-19,
-OPS-PREF-10). Inventory's device export leaves such a device out of the file whole,
-never with keys left out (INV-BULK-29). Inventory's configuration version reads, diff,
-and restore refuse a stored `config` deeper than the bound with a fixed 409 instead
-(CFG-VER-3), and its port answers apply no read rule (no route can store such a port
-`field_data`). Cabling's
+INV-PORT-12, CFG-RUN-9, RES-PURPOSE-17, OPS-PREF-10); the first four through
+`answer_stored_object`, which also logs the one warning naming the row.
+Inventory's device export leaves such a device out of the file whole, never with keys
+left out (INV-BULK-29). Inventory's configuration version reads, diff, and restore
+refuse a stored `config` deeper than the bound with a fixed 409 instead (CFG-VER-3).
+Cabling's
 canvas keeps its own bound of 64 levels (`MAX_CANVAS_DEPTH`), judged in the same walk
 as the canvas's other shape rules.
 """
@@ -42,6 +53,7 @@ as the canvas's other shape rules.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import types
 import typing
 from collections.abc import Mapping
@@ -101,6 +113,31 @@ def answerable_object(value: Any) -> tuple[Any, int]:
         if not nested_deeper_than({key: item}, JSON_OBJECT_MAX_DEPTH)
     }
     return kept, len(value) - len(kept)
+
+
+def answer_stored_object(
+    value: Any, *, logger: logging.Logger, row: str, extra: dict[str, str]
+) -> tuple[Any, bool]:
+    """What a route answers for a row's stored JSON object, and whether it left keys
+    out: `answerable_object(value)`, plus, when it left any out, one WARNING
+    `<row> nested deeper than 63 levels; answered without the keys that nest past it`
+    on `logger` with `extra` (an `action` and the row's ids). `row` names the row and
+    the object (`Device <id> has a stored field_data`) and `extra` holds ids only, so
+    nothing of the value reaches the log. Inventory's device and port answers,
+    execution's run answers, and reservations' answers of a purpose suggestion read a
+    stored object through it (INV-DEV-19, INV-PORT-12, CFG-RUN-9, RES-PURPOSE-17), and
+    a new read that answers a stored object with keys left out uses it;
+    user-profile's preferences answers call `answerable_object` and log their own
+    warning (OPS-PREF-10)."""
+    answered, left_out = answerable_object(value)
+    if left_out:
+        logger.warning(
+            "%s nested deeper than %d levels; answered without the keys that nest past it",
+            row,
+            JSON_OBJECT_MAX_DEPTH,
+            extra=extra,
+        )
+    return answered, left_out > 0
 
 
 def refuse_too_deep(value: Any) -> Any:

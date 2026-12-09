@@ -49,11 +49,17 @@ from app.services.recipe_result import (
 )
 
 # The upstream reads moved to app.services.wiring.upstream (issue #1341 step 1). This
-# module re-exports the moved names for one release, so an old import path keeps
-# working; the names written `X as X` are the ones this module does not use itself.
-# Since step 1b every read here goes through the UpstreamReader a layer is given, so
-# a test hands its stub reader to the function it calls instead of patching a fetcher
-# (tests/_upstream_stub.py, tests/unit/test_patch_targets_are_live.py).
+# module re-exports the moved names until the release after 0.8.0, so an old import
+# path keeps working; that release removes the names written `X as X`, the ones this
+# module does not use itself, and a later step of #1341 owns the removal.
+# No module in this service, product or test, reads a moved name through this module
+# any more: each imports it from app.services.wiring.upstream, and
+# tests/unit/test_patch_targets_are_live.py refuses a new read through here and a
+# patch here of a name this module's own code does not load, so dropping these
+# re-exports breaks nothing in the repository. Since step 1b every read
+# here goes through the UpstreamReader a layer is given, so a test hands its stub
+# reader to the function it calls instead of patching a fetcher
+# (tests/_upstream_stub.py).
 from app.services.wiring.upstream import (
     _TOKEN_REFUSED_STATUSES as _TOKEN_REFUSED_STATUSES,
 )
@@ -65,12 +71,12 @@ from app.services.wiring.upstream import (
 )
 from app.services.wiring.upstream import (
     PermanentEventError,
+    ReleasePassReads,
     StoredConfigRefused,
     TransientUpstreamError,
     UpstreamReader,
-    _get_internal,
-    _internal_record_found,
-    _ReleasePassReads,
+    get_internal,
+    internal_record_found,
     open_reader,
 )
 from app.services.wiring.upstream import (
@@ -464,8 +470,8 @@ async def _verify_reservation_event(
     means it does not (a 200 whose status does not corroborate the event, or a
     404, "reservation not found") and the caller must ack without running the
     handler. Raises TransientUpstreamError on a 5xx or transport error (via
-    `_get_internal`) and, since issue #1215, on every other non-200 that is not
-    a 404 (via `_internal_record_found`): a 401 or 403 during an
+    `get_internal`) and, since issue #1215, on every other non-200 that is not
+    a 404 (via `internal_record_found`): a 401 or 403 during an
     INTERNAL_API_TOKEN rotation, or a 422 for a malformed id, is no answer
     about the reservation, so the message NAKs and retries (and is
     dead-lettered after the backoff schedule if the answer persists) instead
@@ -483,14 +489,14 @@ async def _verify_reservation_event(
         # duplicating it here with nothing to verify against.
         return None
     url = f"{settings.reservations_service_url}/internal/{reservation_id}"
-    resp = await _get_internal(
+    resp = await get_internal(
         client,
         url,
         what="verify reservation event",
         headers={"X-Internal-Token": settings.internal_api_token},
         timeout=10.0,
     )
-    if not _internal_record_found(resp, what="verify reservation event"):
+    if not internal_record_found(resp, what="verify reservation event"):
         return ReservationEventVerification(False, None, "reservation not found")
     reported_status = resp.json().get("status")
     if reported_status is not None and rule(reported_status, event_data):
@@ -1975,6 +1981,8 @@ async def _run_driver_with_retry(
     context: dict,
     password_keys: set,
     method_kwargs: dict | None = None,
+    *,
+    device_id: uuid.UUID,
 ) -> tuple[bool, int, str | None, dict | None]:
     """Run one driver action in the sandbox with bounded in-line retry/backoff.
 
@@ -1996,10 +2004,22 @@ async def _run_driver_with_retry(
 
     An attempt whose sandbox call raises leaves the error `driver raised <ClassName>`
     (`driver_sandbox.driver_raised_text`), the form a driver that raised in its child
-    has; the exception's message goes to the log only, with its traceback.
+    has; the exception's message goes to the log only, with its traceback, in the
+    `wiring_driver_call_raised` WARNING.
+
+    An attempt that returns failure without raising (a sandbox failure such as a
+    timeout, or a driver result that reports failure, `driver_result_failed`) logs one
+    `wiring_driver_call_failed` WARNING with the action, the device id, and the
+    attempt number, and nothing of the result (issue #1791).
+
+    `device_id` is the id of the switch the action runs on, which every caller holds
+    as a UUID; both WARNINGs carry it as `str(device_id)` in their `device_id` field.
+    It is a required keyword, so a call site cannot leave it out, and nothing in
+    `context` is read for it.
     """
     from app.services.driver_sandbox import driver_raised_text
 
+    device = str(device_id)
     await _prepare_driver_dependencies(driver_path)
     delay = WIRING_DRIVER_INITIAL_DELAY
     last_error: str | None = None
@@ -2029,6 +2049,7 @@ async def _run_driver_with_retry(
                 extra={
                     "action": "wiring_driver_call_raised",
                     "driver_action": action,
+                    "device_id": device,
                     "attempt": attempt,
                     "error_class": type(exc).__name__,
                 },
@@ -2044,6 +2065,23 @@ async def _run_driver_with_retry(
             if not op_failed:
                 return True, attempt, None, result
             last_error = op_error
+            # The run row keeps only the last attempt, so this line is the one trace of
+            # an earlier attempt that failed and may still have changed the switch
+            # (issue #1791). It carries the action, the device id, and the attempt
+            # number only: never the result, its error, or any other driver text.
+            logger.warning(
+                "Wiring driver call %s on device %s returned failure on attempt %d of %d",
+                action,
+                device,
+                attempt,
+                WIRING_DRIVER_ATTEMPTS,
+                extra={
+                    "action": "wiring_driver_call_failed",
+                    "driver_action": action,
+                    "device_id": device,
+                    "attempt": attempt,
+                },
+            )
         if attempt < WIRING_DRIVER_ATTEMPTS:
             await asyncio.sleep(min(delay, WIRING_DRIVER_MAX_DELAY))
             delay *= WIRING_DRIVER_BACKOFF_FACTOR
@@ -2256,7 +2294,7 @@ async def _apply_wiring_pairs(
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
-                driver_path, "login", context, password_keys
+                driver_path, "login", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,
@@ -2373,7 +2411,7 @@ async def _apply_wiring_pairs(
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
-                driver_path, "logout", context, password_keys
+                driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,
@@ -2465,7 +2503,12 @@ async def _apply_one_port_action(
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
-        driver_path, action, context, password_keys, method_kwargs=port_kwargs
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=port_kwargs,
+        device_id=switch_uuid,
     )
     if ok:
         await update_execution_run(
@@ -2597,13 +2640,13 @@ async def _run_vlan_definition_op(
     action: str,
     vlan_id: int,
     res_uuid: uuid.UUID,
-    ctx: UpstreamReader | _ReleasePassReads,
+    ctx: UpstreamReader | ReleasePassReads,
     get_db_session,
 ) -> tuple[bool, int, str | None, bool]:
     """Drive one create_vlan/delete_vlan definition op on a switch (issue #442).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
-    _ReleasePassReads view for a delete (issue #1358); only get_device and
+    ReleasePassReads view for a delete (issue #1358); only get_device and
     get_template are used.
 
     A self-contained driver session (login, action, best-effort logout) with one
@@ -2673,7 +2716,7 @@ async def _run_vlan_definition_op(
         )
         started = datetime.now(timezone.utc)
         login_ok, login_attempts, login_err, _lr = await _run_driver_with_retry(
-            driver_path, "login", context, password_keys
+            driver_path, "login", context, password_keys, device_id=switch_uuid
         )
         if not login_ok:
             err = f"driver login failed: {login_err}"
@@ -2687,7 +2730,12 @@ async def _run_vlan_definition_op(
             )
             return False, login_attempts, err, False
         ok, attempts, err, result = await _run_driver_with_retry(
-            driver_path, action, context, password_keys, method_kwargs=method_kwargs
+            driver_path,
+            action,
+            context,
+            password_keys,
+            method_kwargs=method_kwargs,
+            device_id=switch_uuid,
         )
         await update_execution_run(
             db,
@@ -2699,7 +2747,9 @@ async def _run_vlan_definition_op(
             completed_at=datetime.now(timezone.utc),
         )
         # Logout is best-effort: the definition outcome is already decided and recorded.
-        await _run_driver_with_retry(driver_path, "logout", context, password_keys)
+        await _run_driver_with_retry(
+            driver_path, "logout", context, password_keys, device_id=switch_uuid
+        )
     created = ok and action == "create_vlan" and vlan_create_reported_created(result)
     return ok, attempts, err, created
 
@@ -3098,7 +3148,7 @@ async def _release_orphaned_allocations(
         next allocation. The error is not re-raised for the same reasons as the
         unjudged case; nothing re-drives these deletes (a limit by decision, like the
         unjudged skip). The failed read is remembered for the rest of THIS pass only
-        (issue #1358, a _ReleasePassReads view built per call), so a later allocation
+        (issue #1358, a ReleasePassReads view built per call), so a later allocation
         defined on the same switch (or one sharing its template) is stopped at once
         with its own line and no second inventory request: an outage costs one read
         timeout per switch per pass, not one per allocation. A failure seen before the
@@ -3121,7 +3171,7 @@ async def _release_orphaned_allocations(
 
     resolver = FabricResolver()
     # Issue #1358: this pass's own memory of failed inventory reads, empty on every call.
-    reads = _ReleasePassReads(ctx)
+    reads = ReleasePassReads(ctx)
     for va_id in vlan_assignment_ids:
         async with get_db_session() as db:
             if await count_active_memberships_for_vlan(db, va_id) > 0:
@@ -3568,7 +3618,7 @@ async def _apply_l2_memberships(
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
-                driver_path, "login", context, password_keys
+                driver_path, "login", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,
@@ -3671,7 +3721,7 @@ async def _apply_l2_memberships(
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
-                driver_path, "logout", context, password_keys
+                driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,
@@ -3764,7 +3814,12 @@ async def _undo_lost_join(
     )
     started = datetime.now(timezone.utc)
     ok, _attempts, err, result = await _run_driver_with_retry(
-        driver_path, action, context, password_keys, method_kwargs=method_kwargs
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=method_kwargs,
+        device_id=switch_uuid,
     )
     await update_execution_run(
         db,
@@ -3875,7 +3930,12 @@ async def _apply_one_vlan_action(
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
-        driver_path, action, context, password_keys, method_kwargs=method_kwargs
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=method_kwargs,
+        device_id=switch_uuid,
     )
     if ok:
         await update_execution_run(
@@ -4594,7 +4654,12 @@ async def _drive_l3_route(
     )
     op_started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
-        driver_path, method, context, password_keys, method_kwargs=route_kwargs
+        driver_path,
+        method,
+        context,
+        password_keys,
+        method_kwargs=route_kwargs,
+        device_id=switch_uuid,
     )
     await update_execution_run(
         db,
@@ -4988,7 +5053,7 @@ async def _apply_l3_adjacency(
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
-                driver_path, "login", context, password_keys
+                driver_path, "login", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,
@@ -5068,7 +5133,7 @@ async def _apply_l3_adjacency(
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
-                driver_path, "logout", context, password_keys
+                driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
             await update_execution_run(
                 db,

@@ -55,7 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services.nats_consumer import PermanentEventError, TransientUpstreamError
+from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from app.services.wiring_due import reservation_frozen
 
 logger = logging.getLogger(__name__)
