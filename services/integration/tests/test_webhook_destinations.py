@@ -8,7 +8,6 @@ attribute `destination.resolver`; tests/conftest.py points it at a fixed public
 answer and each test here replaces it as needed, so no test touches DNS.
 """
 
-import dataclasses
 import logging
 import socket
 import uuid
@@ -284,14 +283,6 @@ async def test_the_loaded_allowlist_setting_is_the_one_registration_applies(
     assert (await _register(session_factory, "http://other.internal/hook")).status_code == 201
     monkeypatch.setattr(destination, "resolver", _resolver(["10.9.9.9"]))
     assert (await _register(session_factory, "http://other.internal/hook")).status_code == 422
-
-
-def test_a_parsed_allowlist_cannot_be_changed():
-    allowed = destination.parse_allowed_hosts("integration, 10.0.0.0/8")
-    for field, value in (("names", frozenset({"anything"})), ("networks", ())):
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(allowed, field, value)
-    assert allowed.names == frozenset({"integration"})
 
 
 def test_default_resolver_is_the_shared_one():

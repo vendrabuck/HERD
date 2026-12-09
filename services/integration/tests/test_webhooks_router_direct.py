@@ -21,8 +21,11 @@ from app.database import Base
 from app.models.webhook import WebhookDelivery, WebhookSubscription
 from app.routers import webhooks as webhooks_mod
 from fastapi import HTTPException
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
+
+from tests._fresh_process import run_fresh
 
 
 @pytest.fixture
@@ -172,6 +175,61 @@ async def test_update_webhook_direct_toggles_is_active(session_factory):
 
     async with session_factory() as db2:
         assert (await db2.get(WebhookSubscription, sub.id)).is_active is True
+
+
+@pytest.fixture
+async def file_session_factory(tmp_path):
+    """A file-backed SQLite database with a connection per session, so a second
+    session's commit is a separate transaction, as another request's is."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/t.db", poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("meanwhile", ["a delete began", "nothing"])
+async def test_a_pause_answers_the_row_as_stored_after_its_commit(file_session_factory, meanwhile):
+    """INTEG-HOOK-6: the PATCH answer is the subscription as stored once the PATCH
+    committed. A delete that marks the row (`delete_started_at`) after the PATCH
+    loaded it and before the PATCH commits shows in the answer as `delete_pending`
+    true; with nothing in between it is false."""
+    from app.schemas.webhook import WebhookUpdate
+
+    async with file_session_factory() as s:
+        sub = WebhookSubscription(
+            target_url="https://x.example/h",
+            event_types=["reservation.created"],
+            signing_key_id=uuid.uuid4(),
+        )
+        s.add(sub)
+        await s.commit()
+        sid = sub.id
+
+    async with file_session_factory() as db:
+        real_commit = db.commit
+
+        async def _commit_after_another_request():
+            if meanwhile == "a delete began":
+                async with file_session_factory() as other:
+                    await other.execute(
+                        update(WebhookSubscription)
+                        .where(WebhookSubscription.id == sid)
+                        .values(delete_started_at=datetime.now(timezone.utc))
+                    )
+                    await other.commit()
+            await real_commit()
+
+        db.commit = _commit_after_another_request
+        answer = await webhooks_mod.update_webhook(
+            sid, WebhookUpdate(is_active=False), _payload(), db
+        )
+
+    marked = meanwhile == "a delete began"
+    assert (answer.id, answer.is_active, answer.delete_pending) == (sid, False, marked)
+    async with file_session_factory() as s:
+        stored = await s.get(WebhookSubscription, sid)
+    assert (stored.is_active, stored.delete_started_at is not None) == (False, marked)
 
 
 async def test_update_webhook_direct_404_raises_http_exception(session_factory):
@@ -550,29 +608,14 @@ asyncio.run(main())
 @pytest.mark.parametrize(
     "enabled,status", [(None, 405), ("false", 405), ("true", 200)], ids=["unset", "false", "true"]
 )
-def test_the_sink_is_served_only_when_the_setting_enables_it(enabled, status):
+def test_the_sink_is_served_only_when_the_setting_enables_it(tmp_path, enabled, status):
     """INTEG-SINK-1, through the real app as a process starts it: with
     WEBHOOK_TEST_SINK_ENABLED unset or false no sink route exists (the path is only
     the subscription route's `/{webhook_id}`, which takes no POST); with it true the
-    sink answers."""
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    env = {k: v for k, v in os.environ.items() if k != "WEBHOOK_TEST_SINK_ENABLED"}
-    if enabled is not None:
-        env["WEBHOOK_TEST_SINK_ENABLED"] = enabled
-    result = subprocess.run(
-        [sys.executable, "-c", _SINK_PROBE],
-        cwd=Path(__file__).resolve().parents[1],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr[-2000:]
-    assert result.stdout.strip().splitlines()[-1] == str(status)
+    sink answers. The process's environment holds nothing else the developer
+    exported (tests/_fresh_process.py)."""
+    setting = {} if enabled is None else {"WEBHOOK_TEST_SINK_ENABLED": enabled}
+    assert run_fresh(_SINK_PROBE, tmp_path, **setting)[-1] == str(status)
 
 
 # --- test sink gate (issue #1107) ---------------------------------------------

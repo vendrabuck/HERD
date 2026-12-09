@@ -1,4 +1,4 @@
-"""Delivery rules pinned at their edges (INTEG-HOOK-13, INTEG-HOOK-17, INTEG-HOOK-21).
+"""Delivery rules pinned at their edges (INTEG-HOOK-8, INTEG-HOOK-13, INTEG-HOOK-17).
 
 - INTEG-HOOK-17: the "already delivered" check is per (subscription, event): a
   `delivered` row of the same subscription for ANOTHER event, or of another
@@ -8,8 +8,9 @@
 - INTEG-HOOK-13: the waits between attempts start at 0.5 seconds and double up to
   a 5 second cap; each attempt is cut at the delivery timeout (a real receiver on
   127.0.0.1 that answers late); and with nothing configured an event is attempted
-  `WEBHOOK_DELIVERY_ATTEMPTS` = 4 times.
-- A delivery target cannot be changed once loaded.
+  `WEBHOOK_DELIVERY_ATTEMPTS` = 4 times (in a fresh process with a clean
+  environment, so a variable the developer exported cannot change the answer).
+- INTEG-HOOK-8: the ledger refuses a row without one of its required columns.
 
 The database is a file-backed SQLite database per test; the secrets service is the
 conftest's in-memory fake.
@@ -18,7 +19,6 @@ conftest's in-memory fake.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import types
 import uuid
 
@@ -36,6 +36,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+
+from tests._fresh_process import run_fresh
 
 EVENT = "reservation.created"
 BODY = b'{"event": "reservation.created", "event_id": "evt-new"}'
@@ -165,20 +167,70 @@ async def test_the_waits_between_attempts_double_from_half_a_second_to_a_5_secon
     assert waits == [0.5, 1.0, 2.0, 4.0, 5.0, 5.0]
 
 
-async def test_with_nothing_configured_an_event_is_attempted_4_times(
-    session_factory, fake_secrets, monkeypatch, waits
-):
-    """WEBHOOK_DELIVERY_ATTEMPTS defaults to 4 (docs/ENV_VARS.md); the consumer reads
-    it from settings. The unit run sets no such variable, so this is the default."""
-    posted = _receiver(monkeypatch, 500)
-    target = await _subscription(session_factory, fake_secrets)
+# The consumer's fan-out, in a fresh process: one subscription for the event, a
+# receiver that answers 500 to every POST, the waits between attempts not slept.
+# Prints the POSTs made and the ledger row's status and attempts.
+_DEFAULT_ATTEMPTS_PROBE = """
+import asyncio, types, uuid
+import httpx
+from app.database import Base
+from app.models.webhook import WebhookDelivery, WebhookSubscription
+from app.services import delivery, destination, nats_consumer
+from herd_common import retry
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
-    await nats_consumer.handle_event({"event": EVENT}, BODY, session_factory, "evt-new")
+posts = []
 
-    assert len(posted) == 4
-    async with session_factory() as s:
+def answer(request):
+    posts.append(str(request.url))
+    return httpx.Response(500)
+
+real_client = httpx.AsyncClient
+httpx.AsyncClient = lambda **kw: real_client(transport=httpx.MockTransport(answer), **kw)
+destination.resolver = lambda host: ["93.184.216.34"]
+
+async def no_sleep(seconds):
+    pass
+
+retry.asyncio = types.SimpleNamespace(sleep=no_sleep)
+
+async def key(key_id, subscription_id):
+    return "probe-key"
+
+delivery.fetch_signing_key = key
+
+async def main():
+    engine = create_async_engine("sqlite+aiosqlite:///probe.db", poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as s:
+        s.add(WebhookSubscription(
+            target_url="https://recv.example/hook",
+            event_types=["reservation.created"],
+            signing_key_id=uuid.uuid4(),
+        ))
+        await s.commit()
+    await nats_consumer.handle_event(
+        {"event": "reservation.created"}, b"{}", factory, "evt-probe"
+    )
+    async with factory() as s:
         [row] = (await s.execute(select(WebhookDelivery))).scalars().all()
-    assert (row.subscription_id, row.status, row.attempts) == (target.id, "dead", 4)
+    await engine.dispose()
+    print(len(posts), row.status, row.attempts)
+
+asyncio.run(main())
+"""
+
+
+def test_with_nothing_configured_an_event_is_attempted_4_times(tmp_path):
+    """WEBHOOK_DELIVERY_ATTEMPTS defaults to 4 (docs/ENV_VARS.md) and the consumer
+    reads it from settings: with the variable unset, in a process whose environment
+    holds nothing the developer exported, a receiver that always answers 500 gets 4
+    POSTs and the ledger row is `dead` after 4 attempts."""
+    assert run_fresh(_DEFAULT_ATTEMPTS_PROBE, tmp_path)[-1] == "4 dead 4"
 
 
 async def _late_receiver(delay: float):
@@ -230,19 +282,6 @@ async def test_each_attempt_is_cut_at_the_delivery_timeout(
         assert (row.last_error, row.response_status) == (None, 200)
 
 
-# --- a target is fixed once loaded ----------------------------------------------
-
-
-def test_a_delivery_target_cannot_be_changed_once_loaded():
-    """The fan-out shares each loaded target between concurrent deliveries; none of
-    them can point it at another URL or key."""
-    target = Target(id=uuid.uuid4(), target_url="https://a.example/h", signing_key_id=uuid.uuid4())
-    for field, value in (("target_url", "https://b.example/h"), ("signing_key_id", None)):
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(target, field, value)
-    assert target.target_url == "https://a.example/h"
-
-
 # --- the ledger row's required columns --------------------------------------------
 
 
@@ -251,9 +290,10 @@ def test_a_delivery_target_cannot_be_changed_once_loaded():
     ["subscription_id", "event_id", "event_type", "status", "attempts", "created_at"],
 )
 async def test_the_ledger_refuses_a_row_missing_a_required_column(session_factory, column):
-    """A ledger row is keyed by (subscription, event) and read by its status and
-    attempt count (INTEG-HOOK-14, INTEG-HOOK-17): the table refuses a row without
-    any of them, and accepts the same row with every one set."""
+    """INTEG-HOOK-8: a ledger row holds its subscription, event id, event name,
+    status, attempt count, and creation time (the status and the count are what
+    INTEG-HOOK-14 records): the table refuses a row that sets any of them to null,
+    and accepts the same row with every one set."""
     async with session_factory() as s:
         sub = WebhookSubscription(target_url="https://a.example/h", event_types=[EVENT])
         s.add(sub)

@@ -195,9 +195,12 @@ the web interface's API does.
 
 - **INTEG-FACADE-1.** Every facade route needs a bearer access token verified locally
   (IAM-CLAIM-1 in `identity-and-access.md`); no header answers 401 `Not authenticated`
-  with `WWW-Authenticate: Bearer`, an invalid token 401. The facade checks no role. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`get_current_user_payload`, `bearer_scheme`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_missing_jwt_is_rejected`, `test_invalid_jwt_is_401`, `test_wiring_status_requires_jwt`); `tests/integration/test_v1_facade.py` (`test_v1_requires_authentication`)
+  with `WWW-Authenticate: Bearer`, an invalid token 401. The facade checks no role. The
+  token is verified with the algorithm the `ALGORITHM` setting names (HS256 when it is
+  unset), on the facade and the webhook routes alike: a token signed with another
+  algorithm under the same key is 401 `Could not validate credentials`. \
+  Enforced in: `services/integration/app/routers/reservations.py` (`get_current_user_payload`, `bearer_scheme`); `services/integration/app/routers/webhooks.py` (`_get_current_user_payload`); `services/integration/app/config.py` (`algorithm`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_missing_jwt_is_rejected`, `test_invalid_jwt_is_401`, `test_wiring_status_requires_jwt`, `test_the_configured_algorithm_is_the_one_accepted`); `tests/integration/test_v1_facade.py` (`test_v1_requires_authentication`)
 - **INTEG-FACADE-2.** The facade forwards the caller's own bearer token to reservations,
   never an internal token, so ownership, visibility, and every reservation rule are
   decided there as for an interactive user; an exchanged API token works the same way. \
@@ -243,9 +246,9 @@ the web interface's API does.
   Enforced in: `services/integration/app/routers/reservations.py` (`list_reservations`); `services/integration/app/schemas/reservation.py` (`V1ReservationList`) \
   Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_list_does_not_pass_through_internal_filters`, `test_the_list_falls_back_to_zero_and_the_callers_paging_when_upstream_omits_them`)
 - **INTEG-FACADE-8.** A cancel forwards to reservations' `DELETE /{id}` and answers 204
-  with no body. \
+  with no body and no `content-type` header. \
   Enforced in: `services/integration/app/routers/reservations.py` (`cancel_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_cancel_returns_204`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_cancel_returns_204`, `test_a_cancel_answers_204_with_no_body_and_no_content_type`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
 - **INTEG-FACADE-9.** A release forwards to reservations' `PUT /{id}/release` and answers
   the v1 view of the released reservation. \
   Enforced in: `services/integration/app/routers/reservations.py` (`release_reservation`) \
@@ -315,14 +318,23 @@ contract.
   a parameter change does not. `GET /health` is part of the contract. \
   Enforced in: `tests/contract/test_openapi_schema.py` (`_signature`, `_schema_signature`) \
   Pinned by: `tests/contract/test_openapi_schema.py` (`test_openapi_signature_matches_snapshot`)
-- **INTEG-VERSION-4.** The published contract is maintained by hand, and a unit test
-  compares it with the service's generated document: every operation (its operation id,
-  tags, parameters, request body, each response with its status and schema, and its
-  security) and every component schema must be equal. Only prose may differ: each
-  operation's `description` (the published ones are shorter) and `info.title` and
-  `info.description`. \
-  Enforced in: `docs/api/v1-openapi.json` (`HERD External API`) \
-  Pinned by: `services/integration/tests/test_published_contract.py` (`test_both_documents_hold_the_same_operations`, `test_every_operation_is_published_exactly_as_the_service_serves_it`, `test_each_operation_promises_its_success_status_and_shape`, `test_every_component_schema_is_published`)
+- **INTEG-VERSION-4.** The published contract is a checked-in file, and a unit test
+  compares it with the service's generated document. The two must be equal except for
+  three pieces of prose: each operation's `description` (the published ones are
+  shorter), `info.title`, and `info.description`. Everything else is compared: the
+  `openapi` release, `info.version`, every operation (operation id, summary, tags,
+  parameters, request body, each response with its status, description, and schema, and
+  security), and every component, field descriptions and FastAPI's validation error
+  schemas included. The file is in the form a refresh writes (two-space indent, sorted
+  keys, a final newline). A refresh, `cd services/integration &&
+  HERD_UPDATE_OPENAPI_SNAPSHOTS=1 uv run pytest tests/test_published_contract.py`,
+  rewrites the file from the generated document, keeping the published operation
+  descriptions, `info.title`, and `info.description` (an operation the file does not
+  hold yet takes its generated description), and then runs the comparison; any run of
+  the integration unit suite with that variable set refreshes it the same way. Each
+  failed comparison names the command. \
+  Enforced in: `docs/api/v1-openapi.json` (`HERD External API`); `services/integration/tests/test_published_contract.py` (`refreshed`, `serialized`) \
+  Pinned by: `services/integration/tests/test_published_contract.py` (`test_the_published_document_differs_from_the_generated_one_only_in_its_prose`, `test_the_published_document_names_the_served_openapi_release_and_contract_version`, `test_both_documents_hold_the_same_operations`, `test_every_operation_is_published_exactly_as_the_service_serves_it`, `test_every_component_schema_is_published`, `test_the_published_file_is_in_the_form_a_refresh_writes`, `test_a_refresh_keeps_the_published_prose_and_takes_everything_else_from_the_service`, `test_each_operation_promises_its_success_status_and_shape`)
 
 **Out of scope.** The deprecation policy for a future `/api/v2` is prose in
 [EXTERNAL_API.md](../EXTERNAL_API.md) (Versioning and deprecation policy); no code
@@ -357,7 +369,7 @@ and read each one's delivery history.
   public address` and nothing is stored. The check and the later connection resolve DNS
   separately (the limit AI-DOCS-11 shares). \
   Enforced in: `services/integration/app/schemas/webhook.py` (`WebhookCreate`, `_validate_url`); `services/integration/app/routers/webhooks.py` (`create_webhook`); `services/integration/app/services/destination.py` (`destination_allowed`, `destination_allowed_sync`, `parse_allowed_hosts`, `TARGET_NOT_PUBLIC_DETAIL`); `services/common/herd_common/public_address.py` (`is_public_address`, `default_resolver`); `services/integration/app/config.py` (`_validate_allowed_hosts`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_rejects_non_http_url`); `services/integration/tests/test_webhook_destinations.py` (`test_webhook_target_must_be_public`, `test_webhook_target_public_address_is_accepted`, `test_webhook_target_refused_when_any_answer_is_not_public`, `test_webhook_target_refused_when_host_does_not_resolve`, `test_webhook_target_ip_literal_is_judged_without_resolving`, `test_allowed_hosts_admits_a_named_host_without_resolving`, `test_allowed_hosts_name_match_is_exact`, `test_allowed_hosts_admits_addresses_inside_a_cidr`, `test_allowed_hosts_cidr_does_not_admit_other_private_addresses`, `test_malformed_cidr_refuses_to_boot`, `test_a_cidr_entry_with_host_bits_set_admits_its_whole_network`, `test_the_loaded_allowlist_setting_is_the_one_registration_applies`, `test_a_parsed_allowlist_cannot_be_changed`); `services/common/tests/test_public_address.py` (`test_refused_address_classes`); `tests/integration/test_webhooks_flow.py` (`test_webhook_target_must_be_public`); `services/integration/tests/test_webhook_registration_rules.py` (`test_a_registration_past_a_bound_is_the_exact_item_and_stores_nothing`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_create_rejects_non_http_url`); `services/integration/tests/test_webhook_destinations.py` (`test_webhook_target_must_be_public`, `test_webhook_target_public_address_is_accepted`, `test_webhook_target_refused_when_any_answer_is_not_public`, `test_webhook_target_refused_when_host_does_not_resolve`, `test_webhook_target_ip_literal_is_judged_without_resolving`, `test_allowed_hosts_admits_a_named_host_without_resolving`, `test_allowed_hosts_name_match_is_exact`, `test_allowed_hosts_admits_addresses_inside_a_cidr`, `test_allowed_hosts_cidr_does_not_admit_other_private_addresses`, `test_malformed_cidr_refuses_to_boot`, `test_a_cidr_entry_with_host_bits_set_admits_its_whole_network`, `test_the_loaded_allowlist_setting_is_the_one_registration_applies`); `services/common/tests/test_public_address.py` (`test_refused_address_classes`); `tests/integration/test_webhooks_flow.py` (`test_webhook_target_must_be_public`); `services/integration/tests/test_webhook_registration_rules.py` (`test_a_registration_past_a_bound_is_the_exact_item_and_stores_nothing`)
 - **INTEG-HOOK-3.** `event_types` is a non-empty list whose every entry is one of the
   seven names in `KNOWN_EVENT_TYPES` (the six reservation names `created`, `updated`,
   `cancelled`, `completed`, `failed`, `expiring_soon` under `reservation.`, and
@@ -377,16 +389,22 @@ and read each one's delivery history.
 - **INTEG-HOOK-6.** The list (newest first) and the single read never carry the secret;
   an unknown id is 404 `Webhook not found`. Every subscription answer (the list, the
   single read, the PATCH answer, and the registration's 201) carries `delete_pending`,
-  true exactly when `delete_started_at` is set (INTEG-HOOK-25). \
+  true exactly when `delete_started_at` is set (INTEG-HOOK-25). The PATCH answer is the
+  row as stored after the PATCH committed, so a delete mark another request committed
+  between the PATCH's read and its commit shows as `delete_pending` true. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`list_webhooks`, `get_webhook`); `services/integration/app/schemas/webhook.py` (`WebhookResponse`); `services/integration/app/models/webhook.py` (`delete_pending`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
-- **INTEG-HOOK-7.** A delete answers 204; an unknown id is 404 `Webhook not found`. \
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_list_omits_secret_and_get_404`); `services/integration/tests/test_webhooks_router_direct.py` (`test_list_webhooks_direct_orders_newest_first`, `test_a_pause_answers_the_row_as_stored_after_its_commit`); `services/integration/tests/test_webhook_signing_keys.py` (`test_an_unfinished_delete_leaves_the_row_marked_and_unsent_and_a_second_one_finishes`, `test_a_marked_row_can_be_paused_and_its_resume_is_refused_and_logged`); `tests/integration/test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`, `test_a_delete_that_did_not_finish_receives_nothing_and_a_second_delete_finishes`)
+- **INTEG-HOOK-7.** A delete answers 204 with no body and no `content-type` header; an
+  unknown id is 404 `Webhook not found`. \
   Enforced in: `services/integration/app/routers/webhooks.py` (`delete_webhook`) \
   Pinned by: `services/integration/tests/test_webhooks.py` (`test_delete_returns_204`); `services/integration/tests/test_webhooks_router_direct.py` (`test_delete_webhook_direct_404_raises_http_exception`)
-- **INTEG-HOOK-8.** Deleting a subscription deletes its delivery ledger rows through the
-  `ON DELETE CASCADE` foreign key. \
+- **INTEG-HOOK-8.** Every delivery ledger row holds its subscription, its event id, its
+  event name, its status, its attempt count, and its creation time: the table refuses a
+  row that sets any of them to null (a row that leaves the creation time out gets the
+  time of the insert). Deleting a subscription deletes its delivery ledger rows through
+  the `ON DELETE CASCADE` foreign key. \
   Enforced in: `services/integration/migrations/versions/0002_webhooks.py` (`CASCADE`); `services/integration/app/models/webhook.py` (`WebhookDelivery`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_subscription_delete_cascades_to_ledger_rows_when_fks_are_enforced`); `tests/integration/test_webhooks_flow.py` (`test_deleting_a_subscription_deletes_its_ledger_rows`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_subscription_delete_cascades_to_ledger_rows_when_fks_are_enforced`); `tests/integration/test_webhooks_flow.py` (`test_deleting_a_subscription_deletes_its_ledger_rows`); `services/integration/tests/test_delivery_rules.py` (`test_the_ledger_refuses_a_row_missing_a_required_column`)
 - **INTEG-HOOK-9.** A subscription is created with `is_active` true. `PATCH
   /webhooks/{webhook_id}` with the body `{"is_active": <boolean>}` pauses (false) or
   resumes (true) it and answers the subscription without its secret (#1078). Any other
@@ -430,7 +448,8 @@ and read each one's delivery history.
   `webhook_signing_key_store_failed`. When the commit of the row raises after the key
   was stored, or the request is cancelled while the commit runs, a cleanup runs to its
   end, shielded from cancellation, before the error or the cancellation propagates: it
-  rolls the session back and reads the row again by id. When no row is found the key is
+  rolls the session back and reads the row again by id. When the cleanup itself raises,
+  the cleanup's error propagates instead, with the commit's error as its context. When no row is found the key is
   deleted through the internal delete of INTEG-HOOK-25, and a delete that fails is logged with action
   `webhook_signing_key_orphaned`. When the row is found (the commit
   reached the database before the error) the key is kept and the log action is
@@ -571,7 +590,7 @@ and then recorded as dead without holding up anyone else.
 - **INTEG-HOOK-17.** A redelivered or republished event whose row for a subscription is
   `delivered` is not POSTed again and gains no second row. \
   Enforced in: `services/integration/app/services/delivery.py` (`deliver_one`); `services/integration/app/models/webhook.py` (`uq_webhook_delivery_subscription_event`) \
-  Pinned by: `services/integration/tests/test_webhooks.py` (`test_redelivered_event_with_delivered_row_is_skipped`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`); `services/integration/tests/test_delivery_rules.py` (`test_a_delivered_row_of_another_event_or_subscription_never_skips_a_delivery`, `test_the_ledger_refuses_a_row_missing_a_required_column`)
+  Pinned by: `services/integration/tests/test_webhooks.py` (`test_redelivered_event_with_delivered_row_is_skipped`); `tests/integration/test_webhooks_flow.py` (`test_webhook_delivered_exactly_once`); `services/integration/tests/test_delivery_rules.py` (`test_a_delivered_row_of_another_event_or_subscription_never_skips_a_delivery`)
 - **INTEG-HOOK-18.** The ledger key is the payload's `event_id`, else the message's
   `<stream>:<sequence>`. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`process_message`); `services/common/herd_common/outbox.py` (`event_dedupe_key`) \
@@ -591,7 +610,7 @@ and then recorded as dead without holding up anyone else.
 - **INTEG-HOOK-21.** The deliveries for one event run concurrently, each in its own
   database session, with the timeout and attempt count read from settings. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \
-  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`); `services/integration/tests/test_delivery_rules.py` (`test_a_delivery_target_cannot_be_changed_once_loaded`)
+  Pinned by: `services/integration/tests/test_nats_consumer.py` (`test_handle_event_calls_deliver_one_with_expected_args`); `services/integration/tests/test_delivery_rules.py` (`test_with_nothing_configured_an_event_is_attempted_4_times`)
 - **INTEG-HOOK-22.** When a message has neither an `event_id` nor JetStream metadata, the
   ledger key is the text `None`, shared by every such message. \
   Enforced in: `services/integration/app/services/nats_consumer.py` (`handle_event`) \

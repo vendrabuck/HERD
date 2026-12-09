@@ -23,6 +23,8 @@ from herd_common.internal_client import internal_client_lifespan
 from herd_common.validation_errors import STRING_UNICODE_MSG
 from httpx import ASGITransport, AsyncClient
 
+from tests._fresh_process import run_fresh
+
 SECRET = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 
 # Captured by the fake client for forwarding assertions.
@@ -421,6 +423,23 @@ async def test_cancel_returns_204(monkeypatch):
     assert resp.content == b""
 
 
+async def test_a_cancel_answers_204_with_no_body_and_no_content_type(monkeypatch):
+    """INTEG-FACADE-8: the 204 is an empty answer, so it names no media type; a
+    `content-type: application/json` on a body-less 204 tells a client to parse
+    a JSON document that is not there."""
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(204)
+
+    _install_handler(monkeypatch, handler)
+    async with _client() as c:
+        resp = await c.delete(f"/reservations/{uuid.uuid4()}", headers=_auth(_token()))
+
+    assert resp.status_code == 204
+    assert resp.content == b""
+    assert "content-type" not in resp.headers
+
+
 async def test_release_maps(monkeypatch):
     internal = _sample_internal()
     internal["status"] = "COMPLETED"
@@ -540,6 +559,71 @@ async def test_invalid_jwt_is_401(monkeypatch):
     async with _client() as c:
         resp = await c.get("/reservations", headers=_auth("not-a-real-token"))
     assert resp.status_code == 401
+
+
+# The service's app, in a fresh process with the environment given: a facade list
+# (reservations stubbed to answer an empty page) and a webhook list (an empty SQLite
+# database), each with an admin token signed with each algorithm named on the command
+# line. Prints one `<route> <algorithm> <status> <body>` line per request.
+_ALGORITHM_PROBE = """
+import asyncio, json, os, sys, uuid
+import httpx, jwt
+from app.database import Base, get_db
+from app.main import app
+from herd_common.internal_client import internal_client_lifespan
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+def upstream(request):
+    return httpx.Response(200, json={"items": [], "total": 0, "skip": 0, "limit": 50})
+
+async def main():
+    engine = create_async_engine("sqlite+aiosqlite:///probe.db", poolclass=NullPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def db():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = db
+    claims = {"sub": str(uuid.uuid4()), "role": "admin"}
+    async with internal_client_lifespan(transport=httpx.MockTransport(upstream)):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as c:
+            for route in ("/reservations", "/webhooks"):
+                for algorithm in sys.argv[1:]:
+                    token = jwt.encode(claims, os.environ["SECRET_KEY"], algorithm=algorithm)
+                    resp = await c.get(route, headers={"Authorization": f"Bearer {token}"})
+                    print(route, algorithm, resp.status_code, json.dumps(resp.json()))
+    await engine.dispose()
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize(
+    "configured,accepted,refused",
+    [(None, "HS256", "HS384"), ("HS384", "HS384", "HS256")],
+    ids=["default", "HS384"],
+)
+def test_the_configured_algorithm_is_the_one_accepted(tmp_path, configured, accepted, refused):
+    """INTEG-FACADE-1: the facade and the webhook routes verify a
+    token with the algorithm the `ALGORITHM` setting names (HS256 when unset): a
+    token signed with it is answered, one signed with another algorithm under the
+    same key is 401. Run in a fresh process, since the setting is read when the
+    service starts."""
+    setting = {} if configured is None else {"ALGORITHM": configured}
+    page = json.dumps({"items": [], "total": 0, "skip": 0, "limit": 50})
+    refusal = json.dumps({"detail": "Could not validate credentials"})
+    assert run_fresh(_ALGORITHM_PROBE, tmp_path, accepted, refused, **setting)[-4:] == [
+        f"/reservations {accepted} 200 {page}",
+        f"/reservations {refused} 401 {refusal}",
+        f"/webhooks {accepted} 200 []",
+        f"/webhooks {refused} 401 {refusal}",
+    ]
 
 
 @pytest.mark.parametrize("upstream_status", [403, 404, 409, 422])
@@ -723,7 +807,8 @@ async def test_every_route_answers_an_upstream_error_with_its_status_and_detail(
     async with _client() as c:
         resp = await c.request(method, path, headers=_auth(_token()), **kwargs)
 
-    assert (resp.status_code, resp.json()) == (status, {"detail": detail})
+    assert resp.status_code == status, resp.text
+    assert resp.json() == {"detail": detail}
 
 
 # --- topology_id in both directions (INTEG-FACADE-3, -5) ----------------------
