@@ -38,6 +38,7 @@ from app.routes.recipes import router as recipes_router
 from app.routes.reservation_assistant import router as reservation_assistant_router
 from app.routes.template_identity import router as template_identity_router
 from app.routes.usage import router as usage_router
+from app.services import capped_child
 from app.services.ai_client import ai_is_configured, get_provider_construction_status
 from app.services.docs_sources import log_source_summary
 from app.tasks.conversation_sweeper import conversation_sweeper_loop
@@ -85,6 +86,9 @@ async def lifespan(app: FastAPI):
             await sweeper_task
         except asyncio.CancelledError:
             pass
+        # Every capped-child start and reap ends, or the bound passes, before the loop
+        # closes: a start pending at the close hangs it on CPython 3.12 (issue #1741).
+        await capped_child.drain(capped_child.SHUTDOWN_DRAIN_SECONDS)
 
 
 app = FastAPI(

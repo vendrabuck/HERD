@@ -81,6 +81,7 @@ import {
   KEEP_EDITING_LABEL,
   OVERWRITE_LABEL,
   RELOAD_LABEL,
+  SAVE_REFUSED_AFTER_LANDING_TEXT,
   TOPOLOGY_CHANGED_TEXT,
   TOPOLOGY_CHANGED_TITLE,
   restoreAnswerLostText,
@@ -1198,6 +1199,16 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     return dialog;
   }
 
+  // The not-stored toast is an error toast that stays until dismissed (issue
+  // #1887, CONVENTIONS, Toasts): every error toast's text and options.
+  async function expectNotTakenToastUntilDismissed() {
+    await waitFor(() =>
+      expect(toastError.mock.calls.map(([m, o]) => [toastText(m), o])).toEqual([
+        [restoreNotTakenText(1), { duration: Infinity }],
+      ]),
+    );
+  }
+
   async function saveAndReadExpectedRevision(puts: Array<Record<string, unknown>>) {
     const before = puts.length;
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -1264,7 +1275,7 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
 
       const dialog = await confirmRestoreOfV1();
 
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+      await expectNotTakenToastUntilDismissed();
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
       expect(toastSuccess).not.toHaveBeenCalled();
       // The dialog stays, as after a refusal, and offers Restore again.
@@ -1304,7 +1315,7 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     expect(busy).toBeDisabled();
     fireEvent.click(busy);
     releaseRead();
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+    await expectNotTakenToastUntilDismissed();
     expect(restores).toBe(1);
     expect(within(dialog).getByRole("button", { name: "Restore" })).toBeEnabled();
   });
@@ -1398,7 +1409,7 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     await confirmRestoreOfV1();
     expect(versionListReads).toBe(1);
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+    await expectNotTakenToastUntilDismissed();
     await waitFor(() => expect(versionListReads).toBe(2));
   });
 
@@ -1435,7 +1446,7 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
         expect(screen.queryByText("Restore version v1")).not.toBeInTheDocument();
         expect(toastError).not.toHaveBeenCalled();
       } else {
-        await waitFor(() => expect(toastError).toHaveBeenCalledWith(restoreNotTakenText(1)));
+        await expectNotTakenToastUntilDismissed();
         expect(toastPlain).not.toHaveBeenCalled();
       }
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
@@ -1756,4 +1767,436 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
       await waitFor(() => expect(conflictDialog()).not.toBeInTheDocument());
     },
   );
+});
+
+// Issue #1887 (TOPO-UI-37): an answer to a Save, taken or refused, changes the
+// editor and the cached topology only when no landing (a Restore, a Reload) put
+// another canvas on screen between the Save's send and its answer. Each landing
+// kind against each answer kind: the cached topology and what the page compares
+// with stay the landing's, no dialog opens, and the next Save names the
+// landing's revision. The editor's rule holds whatever order cabling handled the
+// two in, so every answer kind is driven after every landing kind.
+describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)", () => {
+  const V1_CANVAS = {
+    nodes: [deviceNode("v1-node", "d-v1")],
+    edges: [],
+    selectedEdgeLayer: "L2",
+  };
+  // What every landing puts on screen and in the cache.
+  const LANDED = { ...PARENT_TOPOLOGY, revision: 7, canvas_data: V1_CANVAS };
+  const LOCK_TEXT =
+    "Topology is in use by an active reservation owned by another user; editing its wiring is blocked";
+
+  function changedAt(current: number) {
+    return HttpResponse.json(
+      {
+        detail: {
+          error: "topology_changed",
+          message: "The topology was changed after this canvas was read",
+          current_revision: current,
+        },
+      },
+      { status: 409 },
+    );
+  }
+
+  type LateAnswer = {
+    respond: (body: Record<string, unknown>) => Response;
+    // The toasts the answer shows, and nothing else.
+    errors: string[];
+    successes: string[];
+  };
+  const ANSWERS: Array<[string, LateAnswer]> = [
+    [
+      "200 (cabling took the Save before the landing's write)",
+      {
+        respond: (body) =>
+          HttpResponse.json({ ...PARENT_TOPOLOGY, revision: 5, canvas_data: body.canvas_data }),
+        errors: [],
+        successes: ["Topology saved"],
+      },
+    ],
+    [
+      "409 topology_changed",
+      { respond: () => changedAt(7), errors: [SAVE_REFUSED_AFTER_LANDING_TEXT], successes: [] },
+    ],
+    [
+      "409 edit lock",
+      {
+        respond: () =>
+          HttpResponse.json(
+            { detail: { message: LOCK_TEXT, reservations: [{ id: "r1", status: "ACTIVE", end_time: null }] } },
+            { status: 409 },
+          ),
+        // A structured detail is not shown as text: the failed Save's fallback.
+        errors: ["Failed to save topology"],
+        successes: [],
+      },
+    ],
+    [
+      "500",
+      {
+        respond: () => HttpResponse.json({ detail: "Database unavailable" }, { status: 500 }),
+        errors: ["Database unavailable"],
+        successes: [],
+      },
+    ],
+    [
+      "no answer (a dropped connection)",
+      { respond: () => HttpResponse.error(), errors: ["Failed to save topology"], successes: [] },
+    ],
+  ];
+
+  // `heldPut` is the PUT whose answer is held (1-based); PUTs before it are
+  // refused 409 topology_changed (the Reload's dialog), PUTs after it are taken.
+  // Topology reads answer what is stored, and wait while `holdReads` is set, so
+  // the read a taken Save starts cannot repair the cache before it is checked.
+  function harness(heldPut: number, late: LateAnswer, restoreAnswer: "200" | "lost") {
+    let releaseSave: () => void = () => {};
+    const saveHeld = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let releaseReads: () => void = () => {};
+    const readsHeld = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const state = { stored: PARENT_TOPOLOGY as Record<string, unknown>, holdReads: false };
+    const puts: Array<Record<string, unknown>> = [];
+    const validates: number[] = [];
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, async () => {
+        if (state.holdReads) await readsHeld;
+        return HttpResponse.json(state.stored);
+      }),
+      http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
+        HttpResponse.json({ ...VERSION_1, canvas_data: V1_CANVAS }),
+      ),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () => {
+        state.stored = LANDED;
+        return restoreAnswer === "200" ? HttpResponse.json(LANDED) : HttpResponse.error();
+      }),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () => {
+        validates.push(puts.length);
+        return HttpResponse.json({ valid: true, invalid_edges: [], device_ids: [], invalid_routes: [] });
+      }),
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const n = puts.push(body);
+        if (n < heldPut) {
+          state.stored = LANDED;
+          return changedAt(7);
+        }
+        if (n === heldPut) {
+          await saveHeld;
+          return late.respond(body);
+        }
+        return HttpResponse.json({ ...PARENT_TOPOLOGY, revision: 8, canvas_data: body.canvas_data });
+      }),
+      ...baseHandlers(),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+          <Routes>
+            <Route path="/topology/:id" element={<TopologyEditorPage />} />
+          </Routes>
+        </MemoryDataRouter>
+      </QueryClientProvider>,
+    );
+    return { client, puts, validates, state, releaseSave, releaseReads };
+  }
+
+  type Harness = ReturnType<typeof harness>;
+  const nodeIds = () => useTopologyStore.getState().nodes.map((n) => n.id);
+  const conflictDialog = () => screen.queryByRole("dialog", { name: TOPOLOGY_CHANGED_TITLE });
+  const saveButton = () => screen.getByRole("button", { name: "Save" });
+
+  function beforeUnloadPrevented(): boolean {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  async function restoreV1() {
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByText("v1");
+    const v1Row = screen.getByText("v1").closest("div.px-4") as HTMLElement;
+    fireEvent.click(within(v1Row).getByRole("button", { name: "Restore" }));
+    const title = await screen.findByText("Restore version v1");
+    const dialog = title.closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+  }
+
+  // Each landing kind: send the Save that is then held, and land a canvas
+  // while it is out. Returns the held PUT's number.
+  type Landing = { heldPut: number; restoreAnswer: "200" | "lost"; land: (h: Harness) => Promise<void> };
+  const LANDINGS: Array<[string, Landing]> = [
+    [
+      "a Restore answered 200",
+      {
+        heldPut: 1,
+        restoreAnswer: "200",
+        land: async (h) => {
+          fireEvent.click(saveButton());
+          await waitFor(() => expect(h.puts.length).toBe(1));
+          await restoreV1();
+        },
+      },
+    ],
+    [
+      "a Restore whose lost answer was read again as stored",
+      {
+        heldPut: 1,
+        restoreAnswer: "lost",
+        land: async (h) => {
+          fireEvent.click(saveButton());
+          await waitFor(() => expect(h.puts.length).toBe(1));
+          await restoreV1();
+        },
+      },
+    ],
+    [
+      "the Topology changed dialog's Reload",
+      {
+        heldPut: 2,
+        restoreAnswer: "200",
+        land: async (h) => {
+          // A first Save is refused and opens the dialog; a second one is sent
+          // and held (the dialog is not modal under jsdom), then Reload lands.
+          fireEvent.click(saveButton());
+          const dialog = await screen.findByRole("dialog", { name: TOPOLOGY_CHANGED_TITLE });
+          fireEvent.click(saveButton());
+          await waitFor(() => expect(h.puts.length).toBe(2));
+          fireEvent.click(within(dialog).getByRole("button", { name: RELOAD_LABEL }));
+          await waitFor(() => expect(conflictDialog()).not.toBeInTheDocument());
+        },
+      },
+    ],
+  ];
+
+  const CASES = LANDINGS.flatMap(([landingName, landing]) =>
+    ANSWERS.map(([answerName, answer]) => [landingName, answerName, landing, answer] as const),
+  );
+
+  // The unsaved-changes guard counts only for a signed-in user (TOPO-UI-28).
+  beforeEach(() => {
+    useAuthStore.setState({ isAuthenticated: true } as never);
+  });
+  afterEach(() => {
+    useAuthStore.setState({ isAuthenticated: false } as never);
+  });
+
+  it.each(CASES)(
+    "after %s, a Save answered %s leaves the cache, the page's clean reading, and the next Save's revision to the landing, and opens no dialog",
+    async (_landingName, _answerName, landing, answer) => {
+      const h = harness(landing.heldPut, answer, landing.restoreAnswer);
+      try {
+        await waitForCanvasReady();
+        act(() => {
+          useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
+        });
+        expect(beforeUnloadPrevented()).toBe(true);
+
+        await landing.land(h);
+        expect(h.puts[landing.heldPut - 1].expected_revision).toBe(3);
+        await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
+        expect(h.client.getQueryData(["topologies", TOPO_ID])).toEqual(LANDED);
+        expect(beforeUnloadPrevented()).toBe(false);
+
+        const errorsBefore = toastError.mock.calls.length;
+        const successesBefore = toastSuccess.mock.calls.length;
+        h.state.holdReads = true;
+        h.releaseSave();
+        await waitFor(() => expect(saveButton()).toBeEnabled());
+        await waitFor(() =>
+          expect(toastError.mock.calls.slice(errorsBefore).map(([m]) => toastText(m))).toEqual(answer.errors),
+        );
+        expect(toastSuccess.mock.calls.slice(successesBefore).map(([m]) => m)).toEqual(answer.successes);
+
+        expect(conflictDialog()).not.toBeInTheDocument();
+        expect(nodeIds()).toEqual(["v1-node"]);
+        expect(h.client.getQueryData(["topologies", TOPO_ID])).toEqual(LANDED);
+        expect(beforeUnloadPrevented()).toBe(false);
+
+        fireEvent.click(saveButton());
+        await waitFor(() => expect(h.puts.length).toBe(landing.heldPut + 1));
+        expect(h.puts[landing.heldPut].expected_revision).toBe(7);
+
+        // That Save was sent after the landing and answered with no landing
+        // since, so its answer (revision 8) is the editor's and the cache's,
+        // with the reads still held.
+        await waitFor(() =>
+          expect((h.client.getQueryData(["topologies", TOPO_ID]) as { revision: number }).revision).toBe(8),
+        );
+        expect(h.client.getQueryData(["topologies", TOPO_ID])).toEqual({
+          ...PARENT_TOPOLOGY,
+          revision: 8,
+          canvas_data: h.puts[landing.heldPut].canvas_data,
+        });
+        expect(beforeUnloadPrevented()).toBe(false);
+        await waitFor(() => expect(saveButton()).toBeEnabled());
+        fireEvent.click(saveButton());
+        await waitFor(() => expect(h.puts.length).toBe(landing.heldPut + 2));
+        expect(h.puts[landing.heldPut + 1].expected_revision).toBe(8);
+      } finally {
+        h.releaseReads();
+        h.releaseSave();
+        await waitFor(() => expect(h.client.isFetching()).toBe(0));
+      }
+    },
+  );
+
+  // The description field stays editable while a Save is out, so the Save's
+  // answer clears it only while it still holds the text that Save sent.
+  const DESCRIPTION_TIMINGS: Array<[string, boolean]> = [
+    ["on time", false],
+    ["after a Restore landed", true],
+  ];
+
+  async function saveWithDescription(h: Harness, restoreFirst: boolean, typedWhileOut: string | null) {
+    await waitForCanvasReady();
+    act(() => {
+      useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
+    });
+    const input = screen.getByLabelText("Version description");
+    fireEvent.change(input, { target: { value: "first save" } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(h.puts.length).toBe(1));
+    expect(h.puts[0].description).toBe("first save");
+    if (restoreFirst) {
+      await restoreV1();
+      await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
+    }
+    if (typedWhileOut !== null) fireEvent.change(input, { target: { value: typedWhileOut } });
+    const successesBefore = toastSuccess.mock.calls.length;
+    h.releaseSave();
+    await waitFor(() =>
+      expect(toastSuccess.mock.calls.slice(successesBefore).map(([m]) => m)).toEqual(["Topology saved"]),
+    );
+    await waitFor(() => expect(saveButton()).toBeEnabled());
+    // The field is set before the toast but renders after it.
+    await act(async () => {
+      await new Promise((resolve) => realSetTimeout(resolve, 20));
+    });
+    return input;
+  }
+
+  it.each(DESCRIPTION_TIMINGS)(
+    "a Save answered 200 %s clears the description field that still holds the text it sent",
+    async (_timing, restoreFirst) => {
+      const [, taken] = ANSWERS[0];
+      const h = harness(1, taken, "200");
+      try {
+        const input = await saveWithDescription(h, restoreFirst, null);
+        expect(input).toHaveValue("");
+      } finally {
+        h.releaseReads();
+        h.releaseSave();
+        await waitFor(() => expect(h.client.isFetching()).toBe(0));
+      }
+    },
+  );
+
+  it.each(DESCRIPTION_TIMINGS)(
+    "a Save answered 200 %s keeps the text typed into the description field while it was out",
+    async (_timing, restoreFirst) => {
+      const [, taken] = ANSWERS[0];
+      const h = harness(1, taken, "200");
+      try {
+        const typed = restoreFirst ? "typed after the restore" : "typed while the Save was out";
+        const input = await saveWithDescription(h, restoreFirst, typed);
+        expect(input).toHaveValue(typed);
+      } finally {
+        h.releaseReads();
+        h.releaseSave();
+        await waitFor(() => expect(h.client.isFetching()).toBe(0));
+      }
+    },
+  );
+
+  it("a Save answered 200 after a Restore landed, with a second Restore out, leaves what the page compares with to the landing", async () => {
+    const [, taken] = ANSWERS[0];
+    const h = harness(1, taken, "200");
+    let releaseSecond: () => void = () => {};
+    const secondHeld = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    server.use(
+      http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-2/restore`, async () => {
+        await secondHeld;
+        return HttpResponse.json({ detail: "Restore refused" }, { status: 422 });
+      }),
+    );
+    try {
+      await waitForCanvasReady();
+      act(() => {
+        useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
+      });
+      fireEvent.click(saveButton());
+      await waitFor(() => expect(h.puts.length).toBe(1));
+      await restoreV1();
+      await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
+
+      // A second Restore is out: until it ends the page compares the canvas on
+      // screen with the stored canvas from before it, the landed one.
+      const v2Row = screen.getByText("v2").closest("div.px-4") as HTMLElement;
+      fireEvent.click(within(v2Row).getByRole("button", { name: "Restore" }));
+      const title = await screen.findByText("Restore version v2");
+      const dialog = title.closest("dialog") as HTMLElement;
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await within(dialog).findByRole("button", { name: "Restoring..." });
+      expect(beforeUnloadPrevented()).toBe(false);
+
+      h.state.holdReads = true;
+      h.releaseSave();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+      expect(beforeUnloadPrevented()).toBe(false);
+    } finally {
+      releaseSecond();
+      h.releaseReads();
+      h.releaseSave();
+      await waitFor(() => expect(h.client.isFetching()).toBe(0));
+    }
+  });
+
+  it("a Save answered 200 after a Restore landed does not validate the routing of the canvas it sent", async () => {
+    const l3 = deviceNode("n-l3", "d-l3");
+    l3.data = {
+      ...l3.data,
+      l3: { routes: [{ destination: "10.0.0.0/24", next_hop: null, interface: "eth0", virtual_router: null }] },
+    } as CanvasNodeData;
+    const [, taken] = ANSWERS[0];
+    const h = harness(1, taken, "200");
+    try {
+      await waitForCanvasReady();
+      act(() => {
+        useTopologyStore.setState({ nodes: [l3], edges: [], selectedEdgeLayer: "L2" });
+      });
+      fireEvent.click(saveButton());
+      await waitFor(() => expect(h.puts.length).toBe(1));
+      await restoreV1();
+      // The restored canvas carries routing intent too, so a Save of it validates.
+      act(() => {
+        useTopologyStore.setState({ nodes: [l3], edges: [], selectedEdgeLayer: "L2" });
+      });
+
+      h.releaseSave();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+      // The next Save is current, so it validates: the only validate is its own.
+      await waitFor(() => expect(saveButton()).toBeEnabled());
+      fireEvent.click(saveButton());
+      await waitFor(() => expect(h.validates.length).toBeGreaterThan(0));
+      await act(async () => {
+        await new Promise((resolve) => realSetTimeout(resolve, 50));
+      });
+      expect(h.validates).toEqual([2]);
+    } finally {
+      h.releaseReads();
+      await waitFor(() => expect(h.client.isFetching()).toBe(0));
+    }
+  });
 });

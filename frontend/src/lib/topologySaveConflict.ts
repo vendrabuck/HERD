@@ -13,6 +13,15 @@ export const RELOAD_LABEL = "Reload";
 export const OVERWRITE_LABEL = "Overwrite";
 export const KEEP_EDITING_LABEL = "Keep editing";
 
+/**
+ * A Save refused with 409 `topology_changed` whose answer came back after a
+ * landing (a Restore, a Reload) replaced the canvas on screen while it was out
+ * (TOPO-UI-37, issue #1887). The dialog would offer Overwrite with a canvas
+ * the Save never sent, so the editor shows this toast instead.
+ */
+export const SAVE_REFUSED_AFTER_LANDING_TEXT =
+  "That Save stored nothing; the canvas on screen was replaced before its answer came back.";
+
 /** A Reload whose read of the topology failed; the dialog stays open. */
 export const RELOAD_FAILED_FALLBACK = "Could not read the topology again";
 
