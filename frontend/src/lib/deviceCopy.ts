@@ -164,20 +164,27 @@ export function portFailuresText(failures: readonly PortCopyFailure[]): string {
   return cut(firstOf(named, COPY_ENTRIES_SHOWN, "; "), COPY_LIST_MAX_LENGTH);
 }
 
+/** The page's own sentence for a source answered with `field_data_withheld` true (INV-LIST-20, INV-DEV-20). */
+export const COPY_WITHHELD_TEXT = "Values nested too deeply to show were not copied.";
+
 /**
  * The toast text after the copy created the device (INV-LIST-16, INV-LIST-20).
- * With nothing left out and every port copied it is the plain count
- * (`Device duplicated`, `Device duplicated with N port(s)`); otherwise one
- * sentence for the ports refused, naming each with the server's reason, and
- * one for the keys left out, naming each device or port with its keys.
+ * With nothing left out, every port copied, and a source not answered with
+ * `field_data_withheld` true, it is the plain count (`Device duplicated`,
+ * `Device duplicated with N port(s)`); otherwise one sentence for the ports
+ * refused, naming each with the server's reason, one for the keys left out,
+ * naming each device or port with its keys, and, when `sourceWithheld` is
+ * true, `COPY_WITHHELD_TEXT`: the copy sends the answered `field_data`, which
+ * lacks the keys inventory withheld (INV-DEV-19).
  */
 export function copyOutcomeText(outcome: {
   portCount: number;
   failures: readonly PortCopyFailure[];
   dropped: readonly DroppedKeys[];
+  sourceWithheld: boolean;
 }): string {
-  const { portCount, failures, dropped } = outcome;
-  if (failures.length === 0 && dropped.length === 0) {
+  const { portCount, failures, dropped, sourceWithheld } = outcome;
+  if (failures.length === 0 && dropped.length === 0 && !sourceWithheld) {
     return portCount > 0 ? `Device duplicated with ${portCount} port(s)` : "Device duplicated";
   }
   const sentences = [
@@ -190,5 +197,6 @@ export function copyOutcomeText(outcome: {
   if (dropped.length > 0) {
     sentences.push(`Values with no template field were left out: ${droppedKeysText(dropped)}.`);
   }
+  if (sourceWithheld) sentences.push(COPY_WITHHELD_TEXT);
   return sentences.join(" ");
 }

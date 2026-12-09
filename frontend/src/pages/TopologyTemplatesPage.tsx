@@ -19,6 +19,7 @@ import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import {
   BACK_TO_TOPOLOGIES_LABEL,
   NO_TOPOLOGY_TEMPLATES_LEAD,
@@ -219,10 +220,13 @@ function InstantiateTemplateDialog({
   const [name, setName] = useState("");
   const [assignments, setAssignments] = useState<Record<string, string>>({});
 
+  // A stored canvas is JSON a caller wrote, so a role that is not text (a
+  // number, `true`) is left out rather than reaching `isolated`; cabling,
+  // which keys roles by text, then refuses the instantiate itself.
   const roles =
     template?.canvas_data?.nodes
       .map((n) => n.data?.device?.role)
-      .filter((r): r is string => Boolean(r)) ?? [];
+      .filter((r): r is string => typeof r === "string" && r !== "") ?? [];
   const uniqueRoles = Array.from(new Set(roles));
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -230,7 +234,8 @@ function InstantiateTemplateDialog({
     if (!name.trim()) return;
     for (const role of uniqueRoles) {
       if (!ownValue(assignments, role)) {
-        toast.error(`Pick a device for role ${role}`);
+        // A role's name is operator text inside the toast's sentence (issue #1854).
+        toast.error(`Pick a device for role ${isolated(role)}`, { className: BREAK_ANYWHERE_CLASS });
         return;
       }
     }
@@ -247,7 +252,19 @@ function InstantiateTemplateDialog({
   };
 
   return (
-    <Modal open onClose={onClose} title={template ? `Instantiate "${template.name}"` : "Instantiate"}>
+    <Modal
+      open
+      onClose={onClose}
+      title={
+        template ? (
+          <>
+            Instantiate &quot;<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(template.name)}</bdi>&quot;
+          </>
+        ) : (
+          "Instantiate"
+        )
+      }
+    >
       {templateState === "loading" && <p className="text-xs text-gray-400">Loading template...</p>}
       {templateState === "error" && (
         <LoadError
@@ -296,8 +313,11 @@ function InstantiateTemplateDialog({
                 >
                   <option value="">Select a device...</option>
                   {(devices ?? []).map((d) => (
+                    // An option's label takes text only: the device's and its
+                    // template's names go through `isolated`, the value stays
+                    // the id (issue #1854).
                     <option key={d.id} value={d.id}>
-                      {d.name} ({d.template_name ?? "?"})
+                      {isolated(d.name)} ({d.template_name ? isolated(d.template_name) : "?"})
                     </option>
                   ))}
                 </select>

@@ -228,6 +228,21 @@ describe("PortsSection", () => {
     await waitFor(() => expect(mockDeletePort).toHaveBeenCalledWith("port-1"));
     expect(mockToastSuccess).toHaveBeenCalledWith("Port deleted");
   });
+  it("the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePorts.mockReturnValue({ data: [makePort({ name: "Gi\u2069\u202E0/1\u2029\u2067x" })], isLoading: false });
+    renderWithProviders(<PortsSection deviceId={DEVICE_ID} isAdmin />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirmDialog = screen.getByText("Delete Port").closest("dialog") as HTMLDialogElement;
+    const text = document.getElementById(confirmDialog.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("Gi\u202E0/1 \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe('Delete port "Gi\u202E0/1 \u2067x\u2069"? This cannot be undone.');
+  });
+
   it("toasts the cabled wording, never the raw object, when the delete is refused (#1023)", async () => {
     mockDeletePort.mockRejectedValue({
       response: {

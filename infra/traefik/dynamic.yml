@@ -15,3 +15,27 @@ tls:
       defaultCertificate:
         certFile: /etc/traefik/certs/server-chain.crt
         keyFile: /etc/traefik/certs/server.key
+
+# Browser security headers (issue #1332). `security-headers` is attached to the
+# websecure entry point by docker-compose.yml's Traefik command
+# (`--entryPoints.websecure.http.middlewares`), so every router on it sends
+# `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+# `Referrer-Policy: same-origin`, a router added later included. `frontend-csp`
+# is attached to the frontend router alone, by its label: the API routers carry
+# no Content-Security-Policy because every service's Swagger page
+# (`/api/<service>/docs`) loads its script from a CDN with an inline bootstrap,
+# which `script-src 'self'` would block. There is no Strict-Transport-Security:
+# the gateway's certificate is self-signed (issue #1239). The policy, directive
+# by directive, with the evidence for each source, is in docs/OPERATIONS.md
+# ("Browser security headers"); tests/unit/test_gateway_security_headers.py
+# pins every value here and the wiring that attaches them.
+http:
+  middlewares:
+    security-headers:
+      headers:
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: same-origin
+    frontend-csp:
+      headers:
+        contentSecurityPolicy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
