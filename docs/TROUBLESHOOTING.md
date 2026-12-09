@@ -76,26 +76,32 @@ shows only schema keys), so this comes from a script or a hand-built request. Se
 outside the schema, such as `SECRETS_KEK` or a `*_SERVICE_URL`, belong in `.env` or the
 compose environment. See [ENV_VARS.md](ENV_VARS.md#config-service).
 
-### The config page says a setting is also in config.json under another name
+### The config page refuses a key in config.json
 
-The page shows `Could not load the saved configuration.` followed by `<SETTING> is also in
-config.json as <key>, a second spelling the config service refuses; remove <key> from
-/data/herd-config/config.json by hand`, and no form; a save refused for the same reason
-shows the same sentence above the Save buttons. It means `config.json` holds, beside a
-setting the page edits, a key placed there by hand that is a second spelling of it: the
-same name in another case (`auth_method` beside `AUTH_METHOD`), or, in any case, the name
-the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The services
-read a key into the setting of its lower-cased name and the last key of a name wins, so
-such a key can be what a service runs with in place of the value the page would show.
-The config service refuses a second spelling by name, whatever its value, including the
-few no service reads (a case variant of `AUTH_SECRET_KEY` and the other three renamed
-settings), so the file keeps one spelling of each setting (OPS-CONFIG-35 in
-[specs/operations-and-observability.md](specs/operations-and-observability.md)). A
-`database_url` key, in any case, is refused the same way, with `DATABASE_URL is in
-config.json as <key>, which the config service refuses: the database connection is set in
-.env only; remove <key> from /data/herd-config/config.json by hand`: the services would
-read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37). Remove
-it with the command below.
+The page shows `Could not load the saved configuration.` followed by one or more reasons,
+joined by `; `, and no form; a save refused for the same reason shows the same reasons
+above the Save buttons. Each reason names a key placed in `config.json` by hand that the
+config service refuses by name, whatever its value, and ends with `remove <key> from
+/data/herd-config/config.json by hand`. The services read each key of the file into the
+setting of its lower-cased name, so such a key can decide what they run with while the
+page neither shows nor checks it. Each reason is one of these, word for word apart from
+the key and the setting:
+
+- `<SETTING> is also in config.json as <key>, a second spelling the config service refuses; remove <key> from /data/herd-config/config.json by hand`: a second spelling of a setting the page edits, the same name in another case (`auth_method` beside `AUTH_METHOD`) or, in any case, the name the services rename the setting to (`SECRET_KEY` for `AUTH_SECRET_KEY`). The last key of a name wins, so it can be what a service runs with in place of the value the page would show. The few second spellings no service reads (a case variant of `AUTH_SECRET_KEY` and of the other three renamed settings) are refused too, so the file keeps one spelling of each setting (OPS-CONFIG-35 in [specs/operations-and-observability.md](specs/operations-and-observability.md)).
+- `DATABASE_URL is in config.json as <key>, which the config service refuses: the database connection is set in .env only; remove <key> from /data/herd-config/config.json by hand`: a `database_url` key in any case. The services would read it in place of the `DATABASE_URL` compose builds from `.env` (OPS-CONFIG-37).
+- `<key> is in config.json, which the config service refuses: the services read it as their <setting> setting, which the config page does not offer; remove <key> from /data/herd-config/config.json by hand`: any other key whose lower-cased name is a setting a service reads, such as `DB_POOL_SIZE`, `SECRETS_KEK`, or `SECRETS_SERVICE_URL` (OPS-CONFIG-38). A key that names no setting, such as `POSTGRES_USER`, is not refused.
+
+Before you remove a key that names a setting, decide where that setting's value comes
+from next. The services may be running with the file's value; once the key is gone and
+they restart, they run with their environment's value, or the setting's default where the
+environment has none. If you rely on the file's value (for example `SECRETS_KEK`, or a
+tuned `DB_POOL_SIZE`), put it in the environment first. `.env` reaches a service only
+where `docker-compose.yml` passes the variable to it through a `${NAME}` line
+([ENV_VARS.md](ENV_VARS.md) lists each setting). `DB_SCHEMA` and every `*_SERVICE_URL`
+have no such line: `docker-compose.yml` sets some of them as fixed text and leaves the
+rest at their defaults, so `.env` cannot change them, and removing such a key hands the
+setting back to compose's value or the default. Then remove the key with the command
+below.
 
 The file is on the `herd-config` volume: `/data/herd-config/config.json` in the config
 container, the path the message names, and read-only at `/etc/herd/config.json` in the
@@ -111,14 +117,18 @@ Put the key the message names in place of `auth_method`, exactly as written: cas
 matters. The command prints `removed <key>`, or `not present: <key>` when the file has
 no such key, in which case the keys stay as they were. Then click **Retry** on the page:
 the config service reads `config.json` on every request, so the page loads without a
-restart once no second spelling is left. The page shows at most the first 1000
-characters of the reason, so when the file holds many second spellings it names only
-the first several: remove those, click **Retry**, and repeat until the form loads.
+restart once no refused key is left. The page shows at most the first 1000 characters
+of the reasons, so when the file holds many refused keys it names only the first
+several. This lists every one, a line each, or prints `none`:
+
+```bash
+docker compose exec config python -c 'from app.config_store import load_config, refused_file_keys; print("\n".join(refused_file_keys(load_config())) or "none")'
+```
 
 The other services read `config.json` only when they start. If they started while the
-file held the other key, they still run with what they read then: **Save and Restart**
-on the page, or `docker compose restart` of those services, has them read the file as
-it is now.
+file held the key, they still run with what they read then: **Save and Restart** on the
+page, or `docker compose restart` of those services, has them read the file as it is
+now.
 
 ### Services crash-loop on startup
 

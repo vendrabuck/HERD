@@ -126,8 +126,8 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | POST | `/login` (config) | anyone with the config password, within the attempt limits | 200 | OPS-CONFIG-6, OPS-CONFIG-7, OPS-CONFIG-22 |
 | POST | `/change-password` (config) | config session | 200 | OPS-CONFIG-8 |
 | GET | `/schema` (config) | anyone | 200 | OPS-CONFIG-10 |
-| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
-| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
+| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37, OPS-CONFIG-38 |
+| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37, OPS-CONFIG-38 |
 | POST | `/apply` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-13 to OPS-CONFIG-16, OPS-CONFIG-24, OPS-CONFIG-32 |
 | GET | `/apply/last` (config) | config session | 200 | OPS-CONFIG-32 |
 | POST | `/secrets` (secrets) | admin | 201 | OPS-SECRET-1, OPS-SECRET-2 |
@@ -630,7 +630,9 @@ socket (the other is the socket proxy, OPS-GUARD-14;
   is logged at WARNING and read as empty: the editor shows the environment's values and
   a save writes a new file (the non-UTF-8, too-deep, and over-long-integer cases were a
   500 on `GET /settings` and `PUT /settings` before the issue #1427 review). A file that
-  holds a second spelling of a schema key answers 409 instead (OPS-CONFIG-35). \
+  holds a second spelling of a schema key (OPS-CONFIG-35), a `database_url` key
+  (OPS-CONFIG-37), or another key the services read as a setting (OPS-CONFIG-38)
+  answers 409 instead. \
   Enforced in: `services/config/app/main.py` (`get_schema`, `get_settings`, `SCHEMA_KEYS`); `services/config/app/config_store.py` (`load_config`) \
   Pinned by: `services/config/tests/test_config.py` (`test_schema`, `test_get_settings_includes_env_values_when_no_file`, `test_get_settings_file_overrides_env`, `test_get_settings_redacts_env_secrets`, `test_settings_unauthenticated`, `test_get_settings_answers_schema_keys_only`, `test_get_settings_with_corrupt_config_file`, `test_load_config_ignores_it`, `test_the_settings_routes_treat_an_unreadable_config_file_as_corrupt`)
 - **OPS-CONFIG-11.** A secret field sent back as `********` keeps the file's value, else
@@ -644,10 +646,11 @@ socket (the other is the socket proxy, OPS-GUARD-14;
   it blank, is 422 `{"errors": ["<KEY> is required", ...]}` and writes nothing, except
   `AUTH_SECRET_KEY`, which reports OPS-CONFIG-23's message after those entries. Otherwise
   the body's values are written, and a key already in the file outside the schema (placed
-  there by hand) is carried over unchanged. A file that is not a JSON object reads as
-  empty. \
+  there by hand) is carried over unchanged when it names no settings field the services
+  read; while the file holds one that does, the save is refused (OPS-CONFIG-35,
+  OPS-CONFIG-37, OPS-CONFIG-38). A file that is not a JSON object reads as empty. \
   Enforced in: `services/config/app/main.py` (`update_settings`, `SCHEMA_KEYS`); `services/config/app/config_schema.py` (`SCHEMA_KEYS`); `services/config/app/config_store.py` (`save_config`, `load_config`) \
-  Pinned by: `services/config/tests/test_config.py` (`test_save_settings_refuses_keys_outside_the_schema`, `test_save_settings_with_unknown_key_leaves_existing_file_unchanged`, `test_unknown_key_is_refused_before_the_required_check`, `test_save_settings_with_schema_keys_only_saves`, `test_save_settings_keeps_keys_already_in_the_file_outside_the_schema`, `test_load_config_non_object_returns_empty`, `test_save_settings_missing_required`, `test_save_config_blank_required`, `test_save_and_get_settings`)
+  Pinned by: `services/config/tests/test_config.py` (`test_save_settings_refuses_keys_outside_the_schema`, `test_save_settings_with_unknown_key_leaves_existing_file_unchanged`, `test_unknown_key_is_refused_before_the_required_check`, `test_save_settings_with_schema_keys_only_saves`, `test_save_settings_keeps_keys_already_in_the_file_outside_the_schema`, `test_load_config_non_object_returns_empty`, `test_save_settings_missing_required`, `test_save_config_blank_required`, `test_save_and_get_settings`); `services/config/tests/test_service_setting_fields.py` (`test_keys_that_name_no_field_are_carried_over_by_a_save`)
 - **OPS-CONFIG-13.** `POST /apply` makes one call, a `POST /restart` with no query and
   an empty body to the restarter at `restarter:8000` on the internal `herd-ctl`
   network; nothing from the apply request (query, body, headers, session) is passed
@@ -1065,6 +1068,51 @@ socket (the other is the socket proxy, OPS-GUARD-14;
   carried over by every save and outranked compose's `DATABASE_URL`. \
   Enforced in: `services/config/app/config_schema.py` (`CONFIG_SCHEMA`, `REQUIRED_KEYS`); `services/config/app/config_store.py` (`spelling_conflicts`); `docker-compose.yml` (`config`) \
   Pinned by: `services/config/tests/test_database_settings.py` (`test_the_schema_offers_no_database_setting`, `test_a_save_naming_a_database_setting_is_refused_and_writes_nothing`, `test_a_file_from_before_keeps_its_database_values_unshown_and_unchanged`, `test_the_bootstrap_needs_and_copies_no_database_setting`, `test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save`, `test_a_key_that_only_contains_database_url_is_carried_over`, `test_removing_the_database_url_lets_the_save_through`, `test_the_refusal_never_holds_the_url`, `test_every_database_service_is_found`, `test_under_compose_every_service_connects_with_the_url_built_from_dot_env`, `test_outside_compose_a_service_derives_the_url_from_the_files_database_values`, `test_no_compose_file_hands_the_config_service_a_database_credential`); `tests/unit/test_compose_settings_wiring.py` (`test_every_database_service_connects_with_the_url_compose_builds_from_dot_env`)
+
+- **OPS-CONFIG-38.** A `config.json` key the services read into the settings field of
+  its own name is refused by the config page unless it is a schema key (issue #1801, by
+  decision). Every service but
+  config reads each key of the file into the settings field of its lower-cased name
+  (OPS-CONFIG-35, OPS-SET-5), so a key placed there by hand whose name is a field the page
+  does not offer, such as `DB_POOL_SIZE`, `db_schema`, or `SECRETS_SERVICE_URL`, with a
+  value that is neither null nor blank (an empty or all-space string, which the loader
+  skips), sets that field in every service that has it: in place of the environment's
+  value once a save has made the file outrank the environment (OPS-SET-1), and, while
+  the bootstrap marker exists, only where the environment leaves the field unset
+  (OPS-SET-2). The page neither shows nor judges such a key: before
+  issue #1801 `GET /settings` hid it and every save carried it over, so a value the field
+  refuses stopped the service at its next start with an error naming a setting the page
+  does not show, and any other value ran unseen. A key outside the schema whose
+  lower-cased name (Python's `str.lower`) is the name of a field of any reading service's
+  `Settings` is refused by name, whatever its value, a blank or null one included: a
+  second spelling of a schema key and a `database_url` key keep their own messages
+  (OPS-CONFIG-35, OPS-CONFIG-37); every other such key is named as `<key> is in
+  config.json, which the config service refuses: the services read it as their <field>
+  setting, which the config page does not offer; remove <key> from <path> by hand`,
+  where `<field>` is the lower-cased name and `<path>` the config service's own path of
+  the file. While the file holds one, `GET /settings` answers 409 with one entry for
+  each key this rule, OPS-CONFIG-35, or OPS-CONFIG-37 refuses, in the file's order,
+  joined by `; ` as its `detail`, and a save answers 422
+  `{"errors": [...]}` with them, alone, and writes nothing, the bootstrap marker
+  included; the page shows either as OPS-CONFIG-35 describes. A body that names such a
+  key is OPS-CONFIG-12's `Unknown settings` 422, checked first. `POST /apply` writes no
+  file and does not check the file's keys; the page's Save and Restart saves first and
+  stops on the refusal (OPS-CONFIG-19, OPS-CONFIG-35). A key that names no field
+  (`POSTGRES_USER`, `old_database_url`, `DB_POOL_SIZES`, `db_pool_size` with a space) is
+  carried over by a save as before (OPS-CONFIG-12); no settings field is read from it
+  (the three `POSTGRES_*` keys still derive a `DATABASE_URL` where the environment has
+  none, OPS-SET-5).
+  The config service imports neither `herd_common` nor the services, so the field names
+  are a copy, `SERVICE_SETTING_FIELDS`, held equal to the union of every reading
+  service's `Settings` field names by loading each in a subprocess; the same test
+  shows, for every field of every reading service, that a file holding its name in
+  upper case, with no bootstrap marker beside it, stops that service naming the field
+  or sets the field to the file's value, and that a file holding the tested keys that
+  name no field loads the same settings as one without them, with compose's
+  `DATABASE_URL` in the environment. `docs/TROUBLESHOOTING.md` says how to remove such a
+  key. \
+  Enforced in: `services/config/app/service_settings.py` (`SERVICE_SETTING_FIELDS`); `services/config/app/config_store.py` (`refused_file_keys`, `save_config`); `services/config/app/main.py` (`get_settings`) \
+  Pinned by: `services/config/tests/test_service_setting_fields.py` (`test_the_table_is_every_readers_settings_fields`, `test_every_field_is_read_by_its_lower_cased_name`, `test_a_hand_placed_field_name_is_read_by_every_service_that_has_the_field`, `test_keys_that_name_no_field_change_no_service`, `test_every_field_name_in_any_case_is_refused_with_its_own_message`, `test_a_key_that_names_no_field_is_not_refused`, `test_every_schema_key_as_written_is_not_refused`, `test_the_refusal_is_by_name_whatever_the_value`, `test_no_message_holds_the_value`, `test_every_refused_key_is_named_in_the_files_order_across_the_classes`, `test_save_config_writes_nothing_while_the_file_holds_a_field_name`, `test_the_read_and_the_save_refuse_a_file_holding_any_field_name`, `test_every_refused_key_is_named_on_the_read_and_the_save`, `test_a_body_naming_a_field_is_refused_as_unknown_first`, `test_removing_the_key_lets_the_read_and_the_save_through`, `test_keys_that_name_no_field_are_carried_over_by_a_save`)
 
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).
@@ -3298,6 +3346,8 @@ config service's own CORS rule (OPS-CONFIG-21).
 | 422 | `{"errors": ["LOG_LEVEL must be a logging level name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL"]}` | a config save with a `LOG_LEVEL` whose upper-case form is not a level name in Python's `logging` module | OPS-CONFIG-36 |
 | 422 | `{"errors": ["DATABASE_URL is in config.json as <key>, which the config service refuses: the database connection is set in .env only; remove <key> from <path> by hand", ...]}`, `<path>` the config service's path of the file | a config save while `config.json` holds a key outside the schema whose lower-cased name is `database_url` | OPS-CONFIG-37 |
 | 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-37 |
+| 422 | `{"errors": ["<key> is in config.json, which the config service refuses: the services read it as their <field> setting, which the config page does not offer; remove <key> from <path> by hand", ...]}`, `<field>` the key lower-cased, `<path>` the config service's path of the file | a config save while `config.json` holds a key outside the schema, neither a second spelling nor `database_url`, whose lower-cased name is a settings field of a service that reads the file | OPS-CONFIG-38 |
+| 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-38 |
 | 400 | `No configuration to apply` | config apply with no `config.json` | OPS-CONFIG-15 |
 | 200 | `{"restarted": [...], "errors": [...]}` | config apply; failures are entries in `errors` | OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-24 |
 | 503 | `The config data directory is not writable; the config service log names the one-time fix` | a config write (login's first auth file, change-password, save) the data directory refuses | OPS-CONFIG-29 |

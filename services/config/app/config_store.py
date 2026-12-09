@@ -10,6 +10,7 @@ import bcrypt
 from app.auth_rules import auth_setting_errors
 from app.config_schema import CONFIG_SCHEMA, REQUIRED_KEYS, SCHEMA_KEYS, is_unset
 from app.oidc_rules import oidc_setting_errors
+from app.service_settings import SERVICE_SETTING_FIELDS
 from app.setting_rules import value_errors
 
 logger = logging.getLogger(__name__)
@@ -449,25 +450,68 @@ def spelling_conflicts(values: dict) -> list[str]:
     A key that only contains that name, such as `old_database_url` or
     `DATABASE_URLS`, names no settings field and is carried over.
     """
+    return [message for key in values if (message := _spelling_conflict(key)) is not None]
+
+
+def _spelling_conflict(key: str) -> str | None:
+    """spelling_conflicts' message for one key, or None."""
+    if key in SCHEMA_KEYS:
+        return None
+    if key.lower() == "database_url":
+        return (
+            f"DATABASE_URL is in config.json as {key}, which the config service "
+            f"refuses: the database connection is set in .env only; remove {key} "
+            f"from {CONFIG_FILE} by hand"
+        )
+    for name in sorted(_setting_names(key)):
+        schema_key = _SCHEMA_KEY_BY_NAME.get(name)
+        if schema_key is not None:
+            return (
+                f"{schema_key} is also in config.json as {key}, a second spelling the "
+                f"config service refuses; remove {key} from {CONFIG_FILE} by hand"
+            )
+    return None
+
+
+def _service_field(key: str) -> str | None:
+    """The services' settings field a key outside the schema sets, or None.
+
+    The field is the one herd_common's config loader reads the key into: the key
+    renamed through SERVICE_KEY_RENAMES, then lower-cased with str.lower, when that
+    name is in SERVICE_SETTING_FIELDS.
+    """
+    if key in SCHEMA_KEYS:
+        return None
+    name = SERVICE_KEY_RENAMES.get(key, key).lower()
+    return name if name in SERVICE_SETTING_FIELDS else None
+
+
+def refused_file_keys(values: dict) -> list[str]:
+    """One message for each key of `values` the config service refuses to find in
+    config.json, in the file's order; empty when there is none (OPS-CONFIG-38).
+
+    A key is refused by name, whatever its value, a blank or null one included, when
+    it is outside the schema and either spelling_conflicts names it (a second spelling
+    of a schema key, OPS-CONFIG-35, or `database_url` in any case, OPS-CONFIG-37), with
+    that message, or its lower-cased name is a settings field some service reads
+    (SERVICE_SETTING_FIELDS), with `<key> is in config.json, which the config service
+    refuses: the services read it as their <field> setting, which the config page does
+    not offer; remove <key> from <path> by hand`. The services would run with such a
+    key's value, and the page neither shows nor judges it. Every other key outside the
+    schema (`POSTGRES_USER`, `old_database_url`, `db_pool_size ` with a space) names
+    no field and is carried over by a save. No message holds a value.
+    """
     messages = []
     for key in values:
-        if key in SCHEMA_KEYS:
-            continue
-        if key.lower() == "database_url":
-            messages.append(
-                f"DATABASE_URL is in config.json as {key}, which the config service "
-                f"refuses: the database connection is set in .env only; remove {key} "
-                f"from {CONFIG_FILE} by hand"
+        message = _spelling_conflict(key)
+        if message is None and (field := _service_field(key)) is not None:
+            message = (
+                f"{key} is in config.json, which the config service refuses: the services "
+                f"read it as their {field} setting, which the config page does not offer; "
+                f"remove {key} from {CONFIG_FILE} by hand"
             )
-            continue
-        for name in sorted(_setting_names(key)):
-            schema_key = _SCHEMA_KEY_BY_NAME.get(name)
-            if schema_key is not None:
-                messages.append(
-                    f"{schema_key} is also in config.json as {key}, a second spelling the "
-                    f"config service refuses; remove {key} from {CONFIG_FILE} by hand"
-                )
-                break
+        if message is not None:
+            messages.append(message)
     return messages
 
 
@@ -497,11 +541,12 @@ def save_config(values: dict) -> list[str]:
     on the values auth would run with once this file outranks the environment;
     every other schema setting by app.setting_rules (OPS-CONFIG-36).
 
-    A key outside the schema that is a second spelling of a schema key
-    (spelling_conflicts) is reported alone: every other check judges the schema
-    key's value, which such a key may replace.
+    A key outside the schema that refused_file_keys names (a second spelling of a
+    schema key, `database_url`, or the name of another settings field the services
+    read) is reported alone: every other check judges the schema keys' values, and
+    such a key may replace one or set a setting the page does not offer.
     """
-    conflicts = spelling_conflicts(values)
+    conflicts = refused_file_keys(values)
     if conflicts:
         return conflicts
     errors = setting_problems(values, os.environ)
