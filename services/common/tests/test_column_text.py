@@ -4,12 +4,18 @@ each service's test runs over that walk (issue #1764)."""
 
 from __future__ import annotations
 
+import collections
+import collections.abc
+import dataclasses
 import enum
+import types
+import typing
 import uuid
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Generator, Iterable, Sequence
 from typing import Annotated, Any, Literal, Optional, Union
 
+import pydantic
 import pytest
 from fastapi import Body, Depends, FastAPI, Form, Path, Query, UploadFile
 from fastapi.testclient import TestClient
@@ -41,14 +47,18 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     PlainSerializer,
     PlainValidator,
+    SecretStr,
     StringConstraints,
     ValidationError,
     WrapValidator,
+    create_model,
     field_validator,
 )
+from pydantic.errors import PydanticSchemaGenerationError
 from sqlalchemy import Enum, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -100,8 +110,20 @@ def test_the_refusal_body_is_one_item_of_exactly_type_loc_and_msg():
         {"a\x00": 1},
         [1, {"k": ["x", "\x00"]}],
         {"outer": {"inner": ("t", {"x\x00": None})}},
+        deque(["ok", "a\x00"]),
+        {"k": deque(["x", "\x00"])},
+        [deque([("t", "\x00")])],
     ],
-    ids=["string", "value", "key", "nested-list", "nested-key"],
+    ids=[
+        "string",
+        "value",
+        "key",
+        "nested-list",
+        "nested-key",
+        "deque",
+        "dict-deque",
+        "list-deque",
+    ],
 )
 def test_the_deep_refusal_finds_a_nul_at_any_depth_keys_included(value):
     with pytest.raises(Exception) as exc:
@@ -1132,3 +1154,583 @@ class _Lengthened(BaseModel):
 def test_the_walk_reads_the_bound_before_an_after_validator_that_lengthens_the_value():
     assert _walked(_Lengthened)["_Lengthened.padded"].max_length == 5
     assert len(_Lengthened(padded="x" * 5).padded) == 9
+
+
+# Lazily validated iterables and the collections that carry a refusal (#1817) ---------------
+
+# Pydantic validates the elements of these only as the route iterates them.
+_LAZY_TYPES = {
+    "abc-iterable": lambda e: collections.abc.Iterable[e],
+    "typing-iterable": lambda e: typing.Iterable[e],  # noqa: UP006
+    "abc-generator": lambda e: collections.abc.Generator[e, None, None],
+    "typing-generator": lambda e: typing.Generator[e, None, None],  # noqa: UP006
+}
+# Pydantic builds no model with these unless arbitrary types are allowed, and then it
+# checks only that the value is an instance.
+_UNBUILT_LAZY_TYPES = {
+    "abc-iterator": lambda e: collections.abc.Iterator[e],
+    "typing-iterator": lambda e: typing.Iterator[e],  # noqa: UP006
+    "abc-async-iterable": lambda e: collections.abc.AsyncIterable[e],
+    "typing-async-iterable": lambda e: typing.AsyncIterable[e],  # noqa: UP006
+    "abc-async-iterator": lambda e: collections.abc.AsyncIterator[e],
+    "typing-async-iterator": lambda e: typing.AsyncIterator[e],  # noqa: UP006
+    "abc-async-generator": lambda e: collections.abc.AsyncGenerator[e, None],
+    "typing-async-generator": lambda e: typing.AsyncGenerator[e, None],  # noqa: UP006
+}
+# Containers outside the walk's allowlist: pydantic builds no model with them unless
+# arbitrary types are allowed, and then checks only that the value is an instance (a
+# JSON list is one), so a refusal on the element type never runs.
+_UNLISTED_TYPES = {
+    "abc-collection": lambda e: collections.abc.Collection[e],
+    "typing-collection": lambda e: typing.Collection[e],  # noqa: UP006
+    "abc-reversible": lambda e: collections.abc.Reversible[e],
+    "typing-reversible": lambda e: typing.Reversible[e],  # noqa: UP006
+    "abc-container": lambda e: collections.abc.Container[e],
+    "typing-container": lambda e: typing.Container[e],  # noqa: UP006
+}
+# Pydantic validates the elements of these as it builds the model: the walk's
+# allowlist of collections, each spelled both ways where typing has a spelling.
+_EAGER_TYPES = {
+    "list": lambda e: list[e],
+    "tuple": lambda e: tuple[e, ...],
+    "set": lambda e: set[e],
+    "frozenset": lambda e: frozenset[e],
+    "deque": lambda e: deque[e],
+    "typing-deque": lambda e: typing.Deque[e],  # noqa: UP006
+    "sequence": lambda e: collections.abc.Sequence[e],
+    "typing-sequence": lambda e: typing.Sequence[e],  # noqa: UP006
+    "mutable-sequence": lambda e: collections.abc.MutableSequence[e],
+    "abstract-set": lambda e: collections.abc.Set[e],
+    "typing-abstract-set": lambda e: typing.AbstractSet[e],  # noqa: UP006
+    "mutable-set": lambda e: collections.abc.MutableSet[e],
+}
+# Where the refusal (and the bound, where there is one) sits: (the field type built
+# around an iterable `of`, the bound the walk reads on an eagerly validated one).
+_PLACEMENTS = {
+    "element-columntext": (lambda of: of(ColumnText), None),
+    "element-column-text": (lambda of: of(column_text(5)), 5),
+    "container-deep": (lambda of: Annotated[of(str), AfterValidator(refuse_nul_deep)], None),
+    "both": (lambda of: Annotated[of(column_text(5)), AfterValidator(refuse_nul_deep)], 5),
+}
+
+
+def _cases(table: dict) -> list:
+    return [
+        pytest.param(of, placement, id=f"{name}-{placement}")
+        for name, of in table.items()
+        for placement in _PLACEMENTS
+    ]
+
+
+def _names_model(of: Any, placement: str, **config: Any) -> type[BaseModel]:
+    return _model_of(_PLACEMENTS[placement][0](of), **config)
+
+
+def _model_of(annotation: Any, **config: Any) -> type[BaseModel]:
+    return create_model("_Names", names=(annotation, ...), __config__=ConfigDict(**config))
+
+
+def _verdicts(fields: dict[str, TextField]) -> dict[str, tuple]:
+    return {k: (f.kind, f.refused, f.max_length) for k, f in fields.items()}
+
+
+@pytest.mark.parametrize(("of", "placement"), _cases(_LAZY_TYPES))
+def test_a_leaf_reached_through_a_lazily_validated_iterable_is_unguarded_and_unbounded(
+    of, placement
+):
+    assert _verdicts(_walked(_names_model(of, placement))) == {
+        "_Names.names[]": ("str", False, None)
+    }
+
+
+_UNBUILT = {**_UNBUILT_LAZY_TYPES, **_UNLISTED_TYPES}
+
+
+@pytest.mark.parametrize("of", _UNBUILT.values(), ids=list(_UNBUILT))
+def test_an_iterator_an_async_iterable_or_an_unlisted_container_builds_no_model_by_default(of):
+    with pytest.raises(PydanticSchemaGenerationError):
+        _names_model(of, "element-columntext")
+
+
+@pytest.mark.parametrize(("of", "placement"), _cases(_UNBUILT))
+def test_with_arbitrary_types_an_iterator_or_unlisted_container_leaf_is_unguarded_and_unbounded(
+    of, placement
+):
+    assert _verdicts(_walked(_names_model(of, placement, arbitrary_types_allowed=True))) == {
+        "_Names.names[]": ("str", False, None)
+    }
+
+
+@pytest.mark.parametrize(("of", "placement"), _cases(_EAGER_TYPES))
+def test_an_eagerly_validated_container_keeps_the_refusal_and_bound_of_its_elements(of, placement):
+    assert _verdicts(_walked(_names_model(of, placement))) == {
+        "_Names.names[]": ("str", True, _PLACEMENTS[placement][1])
+    }
+
+
+def _listed(value: Any) -> list:
+    if isinstance(value, collections.abc.Mapping):
+        return list(value.items())
+    if isinstance(value, (str, SecretStr)) or dataclasses.is_dataclass(value):
+        return [value]
+    return list(value)
+
+
+def _texts(value: Any) -> list[str]:
+    """Every string the route can read in `value`, a secret's included."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, SecretStr):
+        return [value.get_secret_value()]
+    if dataclasses.is_dataclass(value):
+        return [t for f in dataclasses.fields(value) for t in _texts(getattr(value, f.name))]
+    if isinstance(value, collections.abc.Mapping):
+        return [t for k, v in value.items() for t in _texts(k) + _texts(v)]
+    if isinstance(value, collections.abc.Iterable):
+        return [t for v in value for t in _texts(v)]
+    return []
+
+
+def _names_app(model: type[BaseModel]) -> FastAPI:
+    def names(body):  # noqa: ANN001, ANN202
+        items = _listed(body.names)
+        shown = repr(items)
+        return {"names": shown, "nul": any("\x00" in t for t in _texts(items))}
+
+    names.__annotations__ = {"body": model}
+    app = FastAPI()
+    app.post("/names")(names)
+    return app
+
+
+def _items_of(resp: Any, kind: str) -> list:
+    """The 422 items of type `kind` in `resp`, none for any other answer."""
+    if resp.status_code != 422:
+        return []
+    return [e for e in resp.json()["detail"] if e["type"] == kind]
+
+
+def _post(app: FastAPI, payload: Any) -> Any:
+    return TestClient(app, raise_server_exceptions=False).post("/names", json={"names": payload})
+
+
+_LAZY_ROUTE_CASES = _cases(_LAZY_TYPES)
+
+
+@pytest.mark.parametrize(("of", "placement"), _LAZY_ROUTE_CASES + _cases(_EAGER_TYPES))
+def test_a_route_refuses_a_nul_with_the_422_exactly_where_the_walk_says_refused(of, placement):
+    """Through a route that iterates the field: an eagerly validated container answers
+    the 422 at the element or at the field, and a lazily validated one never answers a
+    `text_holds_nul` item, so the walk reads it unguarded."""
+    app = _names_app(_names_model(of, placement))
+    refused = request_text_fields(app)["_Names.names[]"].refused
+    resp = _post(app, ["ok", "a\x00"])
+    if refused:
+        assert resp.status_code == 422, resp.text
+        # A refusal on the container locates at the field, one on the element at it.
+        loc = ["body", "names"] if placement == "container-deep" else ["body", "names", 1]
+        assert [(e["type"], e["loc"]) for e in resp.json()["detail"]] == [(NUL_TEXT_TYPE, loc)]
+    else:
+        assert _items_of(resp, NUL_TEXT_TYPE) == [], resp.text
+
+
+def test_today_a_column_text_element_of_an_iterable_answers_500_as_the_route_iterates_it():
+    """Documents pydantic's current behaviour, not a promise: the refusal raises inside
+    the route, outside the validation handler. A pydantic that validated the elements
+    before the route ran would answer the 422, an improvement this test would flag."""
+    app = _names_app(_model_of(Iterable[ColumnText]))
+    assert _post(app, ["ok", "a\x00"]).status_code == 500
+
+
+def test_today_the_deep_refusal_on_an_iterable_passes_a_nul_to_the_route():
+    """Documents pydantic's current behaviour, not a promise: `refuse_nul_deep` sees the
+    validating iterator, not its elements. A stricter pydantic would be an improvement
+    this test would flag."""
+    app = _names_app(_model_of(Annotated[Iterable[str], AfterValidator(refuse_nul_deep)]))
+    resp = _post(app, ["ok", "a\x00"])
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"names": repr(["ok", "a\x00"]), "nul": True}
+
+
+@pytest.mark.parametrize(
+    ("of", "placement"),
+    [
+        c
+        for c in _LAZY_ROUTE_CASES + _cases(_EAGER_TYPES)
+        if c.values[1] in ("element-column-text", "both")
+    ],
+)
+def test_a_route_refuses_an_over_long_element_with_the_422_exactly_where_the_walk_reads_a_bound(
+    of, placement
+):
+    app = _names_app(_names_model(of, placement))
+    bound = request_text_fields(app)["_Names.names[]"].max_length
+    assert _post(app, ["x" * 5]).status_code == 200
+    resp = _post(app, ["x" * 6])
+    if bound is None:
+        assert _items_of(resp, "string_too_long") == [], resp.text
+    else:
+        assert bound == 5
+        assert resp.status_code == 422, resp.text
+        assert [e["type"] for e in resp.json()["detail"]] == ["string_too_long"]
+
+
+def test_today_an_over_long_element_of_an_iterable_answers_500_as_the_route_iterates_it():
+    """Documents pydantic's current behaviour, not a promise (see the NUL case above)."""
+    app = _names_app(_model_of(Iterable[column_text(5)]))
+    assert _post(app, ["x" * 6]).status_code == 500
+
+
+@pytest.mark.parametrize(
+    "of", _UNLISTED_TYPES.values(), ids=[f"{n}-element-columntext" for n in _UNLISTED_TYPES]
+)
+def test_an_unlisted_container_passes_a_nul_in_a_column_text_element_to_the_route(of):
+    """Pydantic checks only that the JSON list is an instance, so the element's refusal
+    never runs and the NUL reaches the route: the walk reads the leaf unguarded."""
+    app = _names_app(_names_model(of, "element-columntext", arbitrary_types_allowed=True))
+    assert not request_text_fields(app)["_Names.names[]"].refused
+    resp = _post(app, ["ok", "a\x00"])
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"names": repr(["ok", "a\x00"]), "nul": True}
+
+
+# The mappings of the allowlist, through a route: (the mapping built on a key type and
+# a value type, or on a key type alone for a Counter).
+_EAGER_MAPPING_TYPES = {
+    "dict": lambda k, v: dict[k, v],
+    "typing-dict": lambda k, v: typing.Dict[k, v],  # noqa: UP006
+    "mapping": lambda k, v: collections.abc.Mapping[k, v],
+    "typing-mapping": lambda k, v: typing.Mapping[k, v],  # noqa: UP006
+    "mutable-mapping": lambda k, v: collections.abc.MutableMapping[k, v],
+    "ordered-dict": lambda k, v: collections.OrderedDict[k, v],
+    "typing-ordered-dict": lambda k, v: typing.OrderedDict[k, v],  # noqa: UP006
+    "defaultdict": lambda k, v: collections.defaultdict[k, v],
+    "typing-default-dict": lambda k, v: typing.DefaultDict[k, v],  # noqa: UP006
+    "counter": lambda k, v: collections.Counter[k],
+    "typing-counter": lambda k, v: typing.Counter[k],  # noqa: UP006
+}
+_NUL = "a\x00"
+# (the field type around a mapping `of`, the leaf, its verdict, the payload, the loc of
+# the 422 item). A value of `list[ColumnText]`: pydantic builds no `defaultdict` whose
+# value type is an `Annotated` string, since it cannot pick the default factory.
+_MAPPING_PLACEMENTS = {
+    "key-columntext": (
+        lambda of: of(ColumnText, int),
+        "{key}",
+        ("str", True, None),
+        {_NUL: 1},
+        ["body", "names", _NUL, "[key]"],
+    ),
+    "key-column-text": (
+        lambda of: of(column_text(5), int),
+        "{key}",
+        ("str", True, 5),
+        {"x" * 6: 1},
+        ["body", "names", "x" * 6, "[key]"],
+    ),
+    "value-element": (
+        lambda of: of(str, list[ColumnText]),
+        "{value}[]",
+        ("str", True, None),
+        {"k": [_NUL]},
+        ["body", "names", "k", 0],
+    ),
+    "container-deep": (
+        lambda of: Annotated[of(str, int), AfterValidator(refuse_nul_deep)],
+        "{key}",
+        ("str", True, None),
+        {_NUL: 1},
+        ["body", "names"],
+    ),
+}
+
+
+def _mapping_cases() -> list:
+    return [
+        pytest.param(of, placement, id=f"{name}-{placement}")
+        for name, of in _EAGER_MAPPING_TYPES.items()
+        for placement in _MAPPING_PLACEMENTS
+        if not (name.endswith("counter") and placement == "value-element")
+    ]
+
+
+@pytest.mark.parametrize(("of", "placement"), _mapping_cases())
+def test_an_eagerly_validated_mapping_keeps_its_refusal_and_bound_and_a_route_answers_the_422(
+    of, placement
+):
+    build, leaf, verdict, payload, loc = _MAPPING_PLACEMENTS[placement]
+    app = _names_app(_model_of(build(of)))
+    assert _verdicts(request_text_fields(app))[f"_Names.names{leaf}"] == verdict
+    resp = _post(app, payload)
+    assert resp.status_code == 422, resp.text
+    kind = NUL_TEXT_TYPE if verdict[2] is None else "string_too_long"
+    assert [(e["type"], e["loc"]) for e in resp.json()["detail"]] == [(kind, loc)]
+
+
+_UNLISTED_MAPPING_TYPES = {
+    "chain-map": lambda k, v: collections.ChainMap[k, v],
+    "user-dict": lambda k, v: collections.UserDict[k, v],
+    "mapping-proxy": lambda k, v: types.MappingProxyType[k, v],
+}
+
+
+@pytest.mark.parametrize("of", _UNLISTED_MAPPING_TYPES.values(), ids=list(_UNLISTED_MAPPING_TYPES))
+def test_a_mapping_outside_the_allowlist_leaves_its_keys_and_values_unguarded_and_unbounded(of):
+    """Pydantic builds no model with these unless arbitrary types are allowed, and then
+    checks only that the value is an instance: a refusal on the key or value type never
+    runs, and the deep refusal sees only what the instance holds."""
+    with pytest.raises(PydanticSchemaGenerationError):
+        _model_of(of(ColumnText, ColumnText))
+    model = _model_of(of(column_text(5), column_text(5)), arbitrary_types_allowed=True)
+    assert _verdicts(_walked(model)) == {
+        "_Names.names{key}": ("str", False, None),
+        "_Names.names{value}": ("str", False, None),
+    }
+
+
+_DEEP = AfterValidator(refuse_nul_deep)
+# Each class written bare under `refuse_nul_deep` (the walk reads it as holding `Any`):
+# (the class, whether pydantic builds a model with it only under arbitrary types, the
+# walk's verdict by leaf, the payload with a NUL).
+_BARE_FORMS = {
+    "abc-iterable": (collections.abc.Iterable, False, {"[]": ("any", False, None)}, [_NUL]),
+    "typing-iterable": (typing.Iterable, False, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-generator": (collections.abc.Generator, False, {"[]": ("any", False, None)}, [_NUL]),
+    "typing-generator": (typing.Generator, False, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-iterator": (collections.abc.Iterator, True, {"[]": ("any", False, None)}, [_NUL]),
+    "typing-iterator": (typing.Iterator, True, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-async-iterable": (
+        collections.abc.AsyncIterable,
+        True,
+        {"[]": ("any", False, None)},
+        [_NUL],
+    ),
+    "typing-async-iterable": (typing.AsyncIterable, True, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-async-iterator": (
+        collections.abc.AsyncIterator,
+        True,
+        {"[]": ("any", False, None)},
+        [_NUL],
+    ),
+    "typing-async-iterator": (typing.AsyncIterator, True, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-async-generator": (
+        collections.abc.AsyncGenerator,
+        True,
+        {"[]": ("any", False, None)},
+        [_NUL],
+    ),
+    "typing-async-generator": (typing.AsyncGenerator, True, {"[]": ("any", False, None)}, [_NUL]),  # noqa: UP006
+    "abc-collection": (collections.abc.Collection, True, {"[]": ("any", False, None)}, [_NUL]),
+    "abc-reversible": (collections.abc.Reversible, True, {"[]": ("any", False, None)}, [_NUL]),
+    "abc-container": (collections.abc.Container, True, {"[]": ("any", False, None)}, [_NUL]),
+    "deque": (deque, False, {"[]": ("any", True, None)}, [_NUL]),
+    "abc-sequence": (collections.abc.Sequence, False, {"[]": ("any", True, None)}, [_NUL]),
+    "abc-mutable-sequence": (
+        collections.abc.MutableSequence,
+        False,
+        {"[]": ("any", True, None)},
+        [_NUL],
+    ),
+    "abc-set": (collections.abc.Set, False, {"[]": ("any", True, None)}, [_NUL]),
+    "abc-mutable-set": (collections.abc.MutableSet, False, {"[]": ("any", True, None)}, [_NUL]),
+    "abc-mapping": (
+        collections.abc.Mapping,
+        False,
+        {"{key}": ("any", True, None), "{value}": ("any", True, None)},
+        {_NUL: _NUL},
+    ),
+    "abc-mutable-mapping": (
+        collections.abc.MutableMapping,
+        False,
+        {"{key}": ("any", True, None), "{value}": ("any", True, None)},
+        {_NUL: _NUL},
+    ),
+    "ordered-dict": (
+        collections.OrderedDict,
+        False,
+        {"{key}": ("any", True, None), "{value}": ("any", True, None)},
+        {_NUL: _NUL},
+    ),
+    "counter": (
+        collections.Counter,
+        False,
+        {"{key}": ("any", True, None), "{value}": ("any", True, None)},
+        {_NUL: 1},
+    ),
+}
+
+
+@pytest.mark.parametrize("form", _BARE_FORMS.values(), ids=list(_BARE_FORMS))
+def test_a_bare_collection_class_reads_as_holding_any_and_a_route_agrees(form):
+    """A class written with no arguments has no origin: the walk tests the class itself,
+    as pydantic reads it as holding `Any`. A lazily validated or unlisted one leaves its
+    leaves unguarded under `refuse_nul_deep`, and the route never answers its refusal;
+    an allowlisted one keeps the refusal, and the route answers the 422 at the field."""
+    cls, arbitrary, verdict, payload = form
+    if arbitrary:
+        with pytest.raises(PydanticSchemaGenerationError):
+            _model_of(Annotated[cls, _DEEP])
+    app = _names_app(_model_of(Annotated[cls, _DEEP], arbitrary_types_allowed=arbitrary))
+    assert _verdicts(request_text_fields(app)) == {
+        f"_Names.names{leaf}": leaf_verdict for leaf, leaf_verdict in verdict.items()
+    }
+    resp = _post(app, payload)
+    if any(refused for _, refused, _ in verdict.values()):
+        assert [(e["type"], e["loc"]) for e in resp.json()["detail"]] == [
+            (NUL_TEXT_TYPE, ["body", "names"])
+        ]
+    elif not arbitrary:
+        # Iterable and Generator: the deep refusal sees the iterator and passes the NUL.
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"names": repr([_NUL]), "nul": True}
+
+
+@dataclasses.dataclass
+class _PlainData:
+    s: str
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticData:
+    s: str
+
+
+class _LazyDict(typing.TypedDict):
+    b: Iterable[str]
+
+
+type _GenericIterable[X] = Iterable[X]
+# A leaf of a kind the walk does not know is never refused, whatever refusal sits above
+# it: (the field type, the payload with a NUL, the leaf's key). In each, the NUL passes
+# `refuse_nul_deep` and reaches the route.
+_OTHER_UNDER_DEEP = {
+    "dataclass": (Annotated[_PlainData, _DEEP], {"s": _NUL}, "_Names.names"),
+    "pydantic-dataclass": (Annotated[_PydanticData, _DEEP], {"s": _NUL}, "_Names.names"),
+    "list-of-dataclass": (Annotated[list[_PlainData], _DEEP], [{"s": _NUL}], "_Names.names[]"),
+    "secret-str": (Annotated[SecretStr, _DEEP], _NUL, "_Names.names"),
+    "list-of-secret-str": (Annotated[list[SecretStr], _DEEP], [_NUL], "_Names.names[]"),
+    "generic-alias": (Annotated[_GenericIterable[str], _DEEP], [_NUL], "_Names.names"),
+    "typed-dict-holding-an-iterable": (Annotated[_LazyDict, _DEEP], {"b": [_NUL]}, "_Names.names"),
+}
+
+
+@pytest.mark.parametrize("case", _OTHER_UNDER_DEEP.values(), ids=list(_OTHER_UNDER_DEEP))
+def test_a_leaf_of_another_kind_is_never_refused_and_a_route_passes_its_nul(case):
+    annotation, payload, key = case
+    app = _names_app(_model_of(annotation))
+    assert _verdicts(request_text_fields(app)) == {key: ("other", False, None)}
+    resp = _post(app, payload)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["nul"] is True
+
+
+@pytest.mark.parametrize(
+    ("annotation", "payload"),
+    [
+        (Annotated[deque[str], _DEEP], ["ok", _NUL]),
+        (Annotated[list[deque[str]], _DEEP], [["ok"], [_NUL]]),
+        (Annotated[dict[str, deque[str]], _DEEP], {"k": ["ok", _NUL]}),
+    ],
+    ids=["deque", "list-of-deque", "dict-of-deque"],
+)
+def test_the_deep_refusal_finds_a_nul_inside_a_deque_through_a_route(annotation, payload):
+    app = _names_app(_model_of(annotation))
+    assert all(f.refused for f in request_text_fields(app).values())
+    resp = _post(app, payload)
+    assert resp.status_code == 422, resp.text
+    assert [(e["type"], e["loc"]) for e in resp.json()["detail"]] == [
+        (NUL_TEXT_TYPE, ["body", "names"])
+    ]
+
+
+type _CTAlias = ColumnText
+
+
+class _LazyNesting(BaseModel):
+    optional: Optional[Iterable[ColumnText]] = None  # noqa: UP045
+    in_list: list[Iterable[ColumnText]] = []
+    holds_list: Iterable[list[column_text(5)]] = ()
+    by_key: dict[ColumnText, Iterable[ColumnText]] = {}
+    # A generator's send and return types are no request data: no leaf of theirs.
+    sent: Generator[ColumnText, dict, Any] = ()
+    # Below a lazily validated iterable a mapping, a union, and a type alias keep the
+    # leaf unguarded and unbounded.
+    holds_dict: Iterable[dict[column_text(5), column_text(5)]] = ()
+    holds_optional: Iterable[Optional[column_text(5)]] = ()  # noqa: UP045
+    holds_alias: Iterable[_CTAlias] = ()
+
+
+def test_a_lazily_validated_iterable_anywhere_on_the_path_leaves_its_leaves_unguarded():
+    assert _verdicts(_walked(_LazyNesting)) == {
+        "_LazyNesting.optional[]": ("str", False, None),
+        "_LazyNesting.in_list[][]": ("str", False, None),
+        "_LazyNesting.holds_list[][]": ("str", False, None),
+        "_LazyNesting.by_key{key}": ("str", True, None),
+        "_LazyNesting.by_key{value}[]": ("str", False, None),
+        "_LazyNesting.sent[]": ("str", False, None),
+        "_LazyNesting.holds_dict[]{key}": ("str", False, None),
+        "_LazyNesting.holds_dict[]{value}": ("str", False, None),
+        "_LazyNesting.holds_optional[]": ("str", False, None),
+        "_LazyNesting.holds_alias[]": ("str", False, None),
+    }
+
+
+class _EagerNesting(BaseModel):
+    """The same shapes below an allowlisted collection keep their refusal and bound,
+    so the shapes above read unguarded for the lazy iterable alone."""
+
+    holds_dict: list[dict[column_text(5), column_text(5)]] = []
+    holds_optional: list[Optional[column_text(5)]] = []  # noqa: UP045
+    holds_alias: list[_CTAlias] = []
+
+
+def test_the_same_shapes_below_an_eagerly_validated_list_keep_their_refusal_and_bound():
+    assert _verdicts(_walked(_EagerNesting)) == {
+        "_EagerNesting.holds_dict[]{key}": ("str", True, 5),
+        "_EagerNesting.holds_dict[]{value}": ("str", True, 5),
+        "_EagerNesting.holds_optional[]": ("str", True, 5),
+        "_EagerNesting.holds_alias[]": ("str", True, None),
+    }
+
+
+class _Reached(BaseModel):
+    label: column_text(5)
+
+
+class _LazyFirst(BaseModel):
+    lazily: Iterable[_Reached] = ()
+    eagerly: list[_Reached] = []
+
+
+class _EagerFirst(BaseModel):
+    eagerly: list[_Reached] = []
+    lazily: Iterable[_Reached] = ()
+
+
+class _EagerOnly(BaseModel):
+    eagerly: list[_Reached] = []
+    also: _Reached | None = None
+
+
+@pytest.mark.parametrize(
+    ("model", "leaf"),
+    [
+        (_LazyFirst, ("str", False, None)),
+        (_EagerFirst, ("str", False, None)),
+        (_EagerOnly, ("str", True, 5)),
+    ],
+    ids=["lazy-first", "eager-first", "eager-only"],
+)
+def test_a_model_reached_through_a_lazy_iterable_is_unguarded_whichever_path_comes_first(
+    model, leaf
+):
+    assert _verdicts(_walked(model)) == {"_Reached.label": leaf}
+
+
+class _Tree(BaseModel):
+    name: ColumnText
+    children: Iterable[_Tree] = ()
+
+
+def test_a_model_that_holds_itself_through_a_lazily_validated_iterable_ends_the_walk():
+    assert {k: f.refused for k, f in _walked(_Tree).items()} == {"_Tree.name": False}
