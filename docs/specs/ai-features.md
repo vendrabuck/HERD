@@ -457,7 +457,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   that would end past the ceiling answers 400 `The tgz archive extends past 104857600
   bytes uncompressed; nothing was extracted` before the stream moves, so the bytes past
   the ceiling are never read by the tar reader (the gzip layer decompresses ahead of the
-  position into its own read buffer, 8 KiB measured); the request fails as a whole and no
+  position into its own read buffer of `io.DEFAULT_BUFFER_SIZE`, 8 KiB on the Python 3.12 the
+  images run and 128 KiB on 3.14, measured); the request fails as a whole and no
   text is kept.
   The bound is exact to the byte on the position and so to the 512-byte block on an
   archive: one whose first end-of-archive block ends at the ceiling extracts, one block
