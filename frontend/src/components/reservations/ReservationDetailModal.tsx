@@ -23,8 +23,11 @@ import {
   PURPOSE_CLASSIFY_NOT_ELIGIBLE_MESSAGE,
   PURPOSE_CLASSIFY_OUTCOME_MESSAGES,
   purposeClassifySuccessMessage,
+  suggestionDistribution,
+  suggestionTopCategory,
 } from "@/lib/purposeClassify";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import { ReservationInventoryTab } from "./ReservationInventoryTab";
@@ -164,6 +167,14 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
       toast.error(errorDetail(err, "Failed to update purpose category"));
     }
   };
+  // A suggestion answered with keys withheld (RES-PURPOSE-17) can miss its top
+  // category or its distribution; each is shown only when the answer holds it.
+  const suggestedTop = suggestionTopCategory(reservation.purpose_suggestion);
+  const suggestedFirst = suggestionDistribution(reservation.purpose_suggestion)[0];
+  const suggestedShare =
+    typeof suggestedFirst?.probability === "number"
+      ? Math.round(suggestedFirst.probability * 100)
+      : null;
   const canClassifyAct =
     isAdminRole(user?.role) &&
     canClassifyPurpose(reservation) &&
@@ -339,10 +350,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                   className="text-xs text-gray-400"
                   title={reservation.purpose_suggestion.rationale}
                 >
-                  AI suggested: {purposeCategoryLabel(reservation.purpose_suggestion.top_category)}{" "}
-                  {Math.round((reservation.purpose_suggestion.distribution[0]?.probability ?? 0) * 100)}%
+                  AI suggested:{" "}
+                  {suggestedTop !== null ? purposeCategoryLabel(suggestedTop) : "category not shown"}
+                  {suggestedShare !== null ? ` ${suggestedShare}%` : ""}
                   {reservation.purpose_suggestion_dismissed_at ? " (dismissed)" : ""}
                 </span>
+                {reservation.purpose_suggestion_withheld === true && <ValuesWithheldBadge />}
               </div>
             )}
             {canClassifyAct && (

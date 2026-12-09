@@ -14,7 +14,9 @@ import { SkeletonRows } from "@/components/ui/Skeleton";
 import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { PurposeCategoryTag } from "@/components/reservations/PurposeCategoryTag";
+import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import { suggestionDistribution, suggestionTopCategory } from "@/lib/purposeClassify";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState } from "@/lib/loadState";
@@ -54,7 +56,7 @@ export function PurposeReviewPage() {
   const groups = useMemo(() => {
     const byCategory = new Map<string, PurposeReviewItem[]>();
     for (const item of items) {
-      const key = item.purpose_suggestion?.top_category ?? "unknown";
+      const key = suggestionTopCategory(item.purpose_suggestion) ?? "unknown";
       const list = byCategory.get(key);
       if (list) list.push(item);
       else byCategory.set(key, [item]);
@@ -213,8 +215,13 @@ function PurposeReviewRow({
   onAccept: (category: string | null) => void;
   onDismiss: () => void;
 }) {
-  const distribution = item.purpose_suggestion?.distribution.slice(0, 3) ?? [];
+  const distribution = suggestionDistribution(item.purpose_suggestion).slice(0, 3);
   const rationale = item.purpose_suggestion?.rationale;
+  // Accept takes the suggestion's own top category, read on the server from the
+  // stored row (RES-PURPOSE-10). An answer with keys withheld (RES-PURPOSE-17)
+  // that holds no top category has nothing the admin saw to accept, so only an
+  // explicit category (Accept as...) or Dismiss is offered.
+  const acceptable = suggestionTopCategory(item.purpose_suggestion) !== null;
   const start = new Date(item.start_time).toLocaleDateString();
   const end = new Date(item.end_time).toLocaleDateString();
 
@@ -231,6 +238,7 @@ function PurposeReviewRow({
         <div className="flex items-center gap-1.5 shrink-0">
           <StatusBadge status={item.status} />
           {item.purpose_category && <PurposeCategoryTag category={item.purpose_category} />}
+          {item.purpose_suggestion_withheld === true && <ValuesWithheldBadge />}
         </div>
       </div>
       {distribution.length > 0 && (
@@ -251,7 +259,9 @@ function PurposeReviewRow({
         <button
           type="button"
           onClick={() => onAccept(null)}
-          className="text-xs px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
+          disabled={!acceptable}
+          title={acceptable ? undefined : "The suggested category is not shown"}
+          className="text-xs px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:hover:bg-blue-600"
         >
           Accept
         </button>

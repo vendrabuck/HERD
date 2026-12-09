@@ -1,5 +1,9 @@
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
-import type { PurposeClassification, PurposeClassifyOutcome } from "@/types/reservation.types";
+import type {
+  PurposeClassification,
+  PurposeClassifyOutcome,
+  PurposeDistributionEntry,
+} from "@/types/reservation.types";
 
 // User-facing wording for the admin "Classify now" action (issue #822), kept
 // in one place so the modal and its tests read the same sentences.
@@ -30,4 +34,21 @@ export function purposeClassifySuccessMessage(suggestion: PurposeClassification 
   return suggestion
     ? `Suggested category: ${purposeCategoryLabel(suggestion.top_category)}.`
     : "Classification finished.";
+}
+
+// A suggestion answered with `purpose_suggestion_withheld` true (RES-PURPOSE-17)
+// leaves out the keys stored too deeply to answer, so any of its fields can be
+// missing: these read one field, or nothing, without assuming the rest.
+export function suggestionDistribution(
+  suggestion: PurposeClassification | null | undefined,
+): PurposeDistributionEntry[] {
+  const distribution = suggestion?.distribution;
+  return Array.isArray(distribution) ? distribution : [];
+}
+
+export function suggestionTopCategory(
+  suggestion: PurposeClassification | null | undefined,
+): string | null {
+  const top = suggestion?.top_category;
+  return typeof top === "string" ? top : null;
 }

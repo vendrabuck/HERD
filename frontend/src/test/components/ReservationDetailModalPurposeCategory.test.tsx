@@ -273,6 +273,36 @@ describe("ReservationDetailModal AI purpose suggestion", () => {
     expect(screen.getByText(/AI suggested: Training 65% \(dismissed\)/)).toBeInTheDocument();
   });
 
+  it("marks a suggestion answered with keys withheld, showing only what the answer holds (RES-PURPOSE-17)", () => {
+    const { distribution: _dropped, ...withoutDistribution } = SUGGESTION;
+    renderModal({
+      ...BASE,
+      purpose_suggestion: withoutDistribution as typeof SUGGESTION,
+      purpose_suggestion_withheld: true,
+    });
+    const line = screen.getByText(/AI suggested:/);
+    expect(line).toHaveTextContent(/^AI suggested: Training$/);
+    expect(screen.getByText("Values withheld")).toBeInTheDocument();
+  });
+
+  it("says the category is not shown when the withheld answer has none", () => {
+    const { distribution: _d, top_category: _t, ...rest } = SUGGESTION;
+    renderModal({
+      ...BASE,
+      purpose_suggestion: rest as typeof SUGGESTION,
+      purpose_suggestion_withheld: true,
+    });
+    expect(screen.getByText(/AI suggested:/)).toHaveTextContent(
+      /^AI suggested: category not shown$/,
+    );
+  });
+
+  it("shows no marker when the flag is false or missing", () => {
+    renderModal({ ...BASE, purpose_suggestion: SUGGESTION, purpose_suggestion_withheld: false });
+    expect(screen.getByText(/AI suggested: Training 65%/)).toBeInTheDocument();
+    expect(screen.queryByText("Values withheld")).not.toBeInTheDocument();
+  });
+
   it("shows the suggestion for a third user too (read-only, same as the tag)", () => {
     currentUserId = "someone-else";
     renderModal({ ...BASE, purpose_suggestion: SUGGESTION });

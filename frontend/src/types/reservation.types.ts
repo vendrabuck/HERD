@@ -96,6 +96,11 @@ export interface Reservation {
   // is excluded from the review queue. Optional so fixtures and cached
   // responses that predate the feature stay valid.
   purpose_suggestion?: PurposeClassification | null;
+  // True when the stored suggestion nests too deeply to answer and
+  // `purpose_suggestion` leaves out the top-level keys that do (RES-PURPOSE-17):
+  // any of its fields can then be missing. Optional so fixtures and cached
+  // responses from before issue #1904 stay valid.
+  purpose_suggestion_withheld?: boolean;
   purpose_suggested_at?: string | null;
   purpose_suggestion_dismissed_at?: string | null;
 }
@@ -152,6 +157,10 @@ export interface PurposeReviewItem {
   status: ReservationStatus;
   purpose_category: string | null;
   purpose_suggestion: PurposeClassification | null;
+  // RES-PURPOSE-17: true when `purpose_suggestion` leaves out the top-level keys
+  // that nest too deeply to answer, so any of its fields can be missing.
+  // Optional so fixtures from before issue #1904 stay valid.
+  purpose_suggestion_withheld?: boolean;
   purpose_suggested_at: string | null;
   device_count: number;
 }

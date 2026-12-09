@@ -28,10 +28,11 @@ Who uses it:
   is not finite) in document order by key path, which a yes-or-no walk cannot.
 
 A row stored before the bound existed may be deeper. Inventory's device and port
-answers, execution's run answers, and user-profile's preferences answers read a stored
-object through `answerable_object`, which leaves out only the top-level keys whose
-values make it too deep (INV-DEV-19, INV-PORT-12, CFG-RUN-9, OPS-PREF-10); the first
-three through `answer_stored_object`, which also logs the one warning naming the row.
+answers, execution's run answers, reservations' answers of a purpose suggestion, and
+user-profile's preferences answers read a stored object through `answerable_object`,
+which leaves out only the top-level keys whose values make it too deep (INV-DEV-19,
+INV-PORT-12, CFG-RUN-9, RES-PURPOSE-17, OPS-PREF-10); the first four through
+`answer_stored_object`, which also logs the one warning naming the row.
 Inventory's device export leaves such a device out of the file whole, never with keys
 left out (INV-BULK-29). Inventory's configuration version reads, diff, and restore
 refuse a stored `config` deeper than the bound with a fixed 409 instead (CFG-VER-3).
@@ -113,9 +114,10 @@ def answer_stored_object(
     `<row> nested deeper than 63 levels; answered without the keys that nest past it`
     on `logger` with `extra` (an `action` and the row's ids). `row` names the row and
     the object (`Device <id> has a stored field_data`) and `extra` holds ids only, so
-    nothing of the value reaches the log. Inventory's device and port answers and
-    execution's run answers read a stored object through it (INV-DEV-19, INV-PORT-12,
-    CFG-RUN-9), and a new read that answers a stored object with keys left out uses it;
+    nothing of the value reaches the log. Inventory's device and port answers,
+    execution's run answers, and reservations' answers of a purpose suggestion read a
+    stored object through it (INV-DEV-19, INV-PORT-12, CFG-RUN-9, RES-PURPOSE-17), and
+    a new read that answers a stored object with keys left out uses it;
     user-profile's preferences answers call `answerable_object` and log their own
     warning (OPS-PREF-10)."""
     answered, left_out = answerable_object(value)

@@ -372,6 +372,87 @@ describe("PurposeReviewPage", () => {
     );
   });
 
+  describe("an item answered with purpose_suggestion_withheld (RES-PURPOSE-17, #1904)", () => {
+    // The server left out the suggestion's keys stored too deeply to answer: here its
+    // distribution, and in the second case its top category too.
+    const { distribution: _dropped, ...withoutDistribution } = SUGGESTION_QA;
+    const WITHHELD = {
+      ...ITEM_1,
+      reservation_id: "r-3",
+      purpose: "withheld suite",
+      purpose_suggestion: withoutDistribution,
+      purpose_suggestion_withheld: true,
+    };
+    const { top_category: _top, ...withoutTop } = withoutDistribution;
+    const WITHHELD_NO_TOP = {
+      ...WITHHELD,
+      reservation_id: "r-4",
+      purpose: "withheld top",
+      purpose_suggestion: withoutTop,
+    };
+
+    it("marks only the withheld row Values withheld, and renders it without its distribution", async () => {
+      mockReview([ITEM_1, WITHHELD]);
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("withheld suite")).closest("li") as HTMLElement;
+      expect(within(row).getByText("Values withheld")).toBeInTheDocument();
+      expect(within(row).queryByText(/%$/)).not.toBeInTheDocument();
+      const other = screen.getByText("regression suite").closest("li") as HTMLElement;
+      expect(within(other).queryByText("Values withheld")).not.toBeInTheDocument();
+      expect(screen.getAllByText("Values withheld")).toHaveLength(1);
+    });
+
+    it("a flag that is false or missing shows no marker", async () => {
+      mockReview([{ ...ITEM_1, purpose_suggestion_withheld: false }, ITEM_2]);
+      renderWithProviders(<PurposeReviewPage />);
+      await screen.findByText("regression suite");
+      expect(screen.queryByText("Values withheld")).not.toBeInTheDocument();
+    });
+
+    it("still accepts the top category it shows, posting purpose_category null", async () => {
+      mockReview([WITHHELD]);
+      let acceptedBody: unknown = null;
+      server.use(
+        http.post("/api/reservations/admin/purpose-review/:id/accept", async ({ request }) => {
+          acceptedBody = await request.json();
+          return HttpResponse.json({ ...WITHHELD, purpose_category: "qa_regression" });
+        }),
+      );
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("withheld suite")).closest("li") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: "Accept" }));
+      await waitFor(() => expect(acceptedBody).toEqual({ purpose_category: null }));
+    });
+
+    it("with no top category to show, disables Accept and still offers Accept as and Dismiss", async () => {
+      mockReview([WITHHELD_NO_TOP]);
+      let accepted = false;
+      let acceptedBody: unknown = null;
+      server.use(
+        http.post("/api/reservations/admin/purpose-review/:id/accept", async ({ request }) => {
+          accepted = true;
+          acceptedBody = await request.json();
+          return HttpResponse.json({ ...WITHHELD_NO_TOP, purpose_category: "training" });
+        }),
+      );
+      renderWithProviders(<PurposeReviewPage />);
+      const row = (await screen.findByText("withheld top")).closest("li") as HTMLElement;
+      expect(within(row).getByText("Values withheld")).toBeInTheDocument();
+      const accept = within(row).getByRole("button", { name: "Accept" });
+      expect(accept).toBeDisabled();
+      expect(accept).toHaveAttribute("title", "The suggested category is not shown");
+      fireEvent.click(accept);
+      expect(screen.getByText("withheld top")).toBeInTheDocument();
+      expect(accepted).toBe(false);
+      expect(within(row).getByRole("button", { name: "Dismiss" })).toBeEnabled();
+
+      fireEvent.change(within(row).getByLabelText("Accept a different category"), {
+        target: { value: "training" },
+      });
+      await waitFor(() => expect(acceptedBody).toEqual({ purpose_category: "training" }));
+    });
+  });
+
   it("renders pagination controls once total exceeds the page size", async () => {
     mockReview([ITEM_1, ITEM_2], 45);
     renderWithProviders(<PurposeReviewPage />);
