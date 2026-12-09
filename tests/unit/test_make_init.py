@@ -26,10 +26,18 @@ The rules are the script's module docstring. What is pinned here:
   completes; started with it blocked, it stays blocked, the run completes, and the
   script ends with the mask it started with. Every pair of the four, and all four,
   sent while the script holds them stop the run once, with the lowest-numbered
-  signal's status and no traceback. Each test sets the dispositions its script starts
-  with (`tests/unit/_signals.py`), so the result does not depend on what the pytest
-  process inherited, and asserts the markers its hook writes (above the hooks), so a
-  hook never reached fails and a signal held where it should act at once fails too;
+  signal's status and no traceback. A second stop signal landing while `_stop`
+  switches the handlers ends the run with its own status; one after the run but before
+  `main`'s final switch ends it with its status and keeps the whole `.env`. A file the
+  system refuses to remove (the directory made read-only) on a signal, on the normal
+  path, and on an error is named on standard error, with no traceback and the status
+  the run would have had (128 plus the signal's number, 0, 1); a file another process
+  puts at the temporary name after the replace is left alone, and a SIGKILL once the
+  new `.env` is whole leaves only that `.env`. Each test sets the dispositions its
+  script starts with (`tests/unit/_signals.py`), so the result does not depend on
+  what the pytest process inherited, and asserts the markers its hook writes (above
+  the hooks), or an outcome only its hook can cause, so a hook never reached fails
+  and a signal held where it should act at once fails too;
 - output: each key it set is named, no generated value is printed but the superadmin
   password, printed once;
 - the generated values: drawn from the `secrets` module, in an alphabet that needs no
@@ -1050,6 +1058,71 @@ def _no_links(source, target):
 os.link = _no_links
 """
 
+# The `.env`'s directory made read-only (0555) just before the signals are sent, so the
+# system refuses to remove a file in it. It redefines `_send`, which every hook above
+# looks up by name when it fires.
+_READ_ONLY_FIRST = """
+import sys
+_send_now = _send
+def _send():
+    env_file = sys.argv[sys.argv.index("--env-file") + 1]
+    os.chmod(os.path.dirname(os.path.abspath(env_file)), 0o555)
+    _send_now()
+"""
+
+# As `main` calls `_disarm` once the run is over (a profile hook on the call), before
+# it has switched any stop signal to `_nothing`.
+_AT_FINAL_SWITCH = """
+import sys
+def _profile(frame, event, arg):
+    if (
+        event == "call"
+        and frame.f_code.co_name == "_disarm"
+        and frame.f_back.f_code.co_name == "main"
+    ):
+        sys.setprofile(None)
+        _send()
+sys.setprofile(_profile)
+"""
+
+# As `_stop` switches the first stop signal to `_nothing`, another stop signal, whose
+# handler is still `_stop`, is sent.
+_WHILE_SWITCHING = """
+_real_signal = signal.signal
+def _switching(signum, handler):
+    old = _real_signal(signum, handler)
+    if getattr(handler, "__name__", "") == "_nothing":
+        signal.signal = _real_signal
+        os.kill(os.getpid(), signal.{name})
+    return old
+signal.signal = _switching
+"""
+
+# Another process puts a file at the temporary file's name right after `os.replace`
+# has made the temporary file the `.env`.
+_FOREIGN_AT_TEMPORARY_NAME = """
+_real_replace = os.replace
+def _replace_then_foreign(source, target):
+    _real_replace(source, target)
+    os.replace = _real_replace
+    with open(source, "w") as f:
+        f.write("SOMEONE ELSE\\n")
+os.replace = _replace_then_foreign
+"""
+
+# The script asks git whether it ignores the file it wrote: the run's files are
+# settled by then.
+_AT_GIT = """
+import subprocess
+_real_run = subprocess.run
+def _run(args, *more, **kwargs):
+    if args and args[0] == "git":
+        subprocess.run = _real_run
+        _send()
+    return _real_run(args, *more, **kwargs)
+subprocess.run = _run
+"""
+
 _HOOKS = {
     "temporary-file-created": _AFTER_OPEN.format(test="startswith('.env.init-')"),
     "temporary-file-write": _IN_WRITE,
@@ -1063,6 +1136,15 @@ _HOOKS = {
     "handlers-installing": _INSTALLING,
     "handlers-restoring": _RESTORING,
     "error-removing-temporary-file": _APPEARS + _AT_UNLINK,
+    "read-only-temporary-file-returned": _AT_RETURN + _READ_ONLY_FIRST,
+    "run-over-final-switch": _AT_FINAL_SWITCH,
+    "foreign-file-then-git": _FOREIGN_AT_TEMPORARY_NAME + _AT_GIT,
+    **{
+        f"temporary-file-fsync-then-{name}-while-switching": (
+            _IN_FSYNC.format(nth=1) + _WHILE_SWITCHING.format(name=name)
+        )
+        for name in ("SIGTERM", "SIGHUP", "SIGQUIT")
+    },
 }
 _TEMPORARY_POINTS = [
     "temporary-file-created",
@@ -1352,6 +1434,271 @@ def test_a_signal_during_the_removal_an_error_started_removes_every_file(tmp_pat
     assert mask == "[]"
     assert sorted(p.name for p in created.iterdir()) == [".env"]
     assert env_file.read_text() == "THEIRS=1\n"
+
+
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_signal_after_the_run_but_before_the_final_switch_ends_it_and_keeps_the_env(
+    tmp_path, name
+):
+    # The run is over and the `.env` whole, and `main` is about to switch the stop
+    # signals to `_nothing`: a signal there still runs `_stop`, which finds nothing to
+    # remove, so the run ends with the signal's status after its normal output, and the
+    # whole `.env` stays.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = "run-over-final-switch"
+    result, mask = _signalled(tmp_path, created / ".env", [name], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, name), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert f"make init: created {created / '.env'} from {EXAMPLE}, mode 0600\n" in result.stdout
+    assert mask == "[]"
+    assert sorted(p.name for p in created.iterdir()) == [".env"]
+    assert _is_whole_new_file(created / ".env")
+
+
+@pytest.mark.parametrize("second", ["SIGTERM", "SIGHUP", "SIGQUIT"])
+def test_a_second_signal_while_the_handlers_are_switched_ends_the_run_with_its_status(
+    tmp_path, second
+):
+    # SIGINT is acted on during the temporary file's write; as `_stop` switches SIGINT
+    # to `_nothing`, another stop signal arrives whose handler is still `_stop`. It runs
+    # `_stop` in the first one's place: the run ends with ITS status, removes every
+    # file, and prints one `interrupted` line.
+    created = tmp_path / "new"
+    created.mkdir()
+    point = f"temporary-file-fsync-then-{second}-while-switching"
+    result, mask = _signalled(tmp_path, created / ".env", ["SIGINT"], point, signal.SIG_DFL, "new")
+    assert result.returncode == 128 + getattr(signal, second), result.stderr
+    assert result.stderr == "make init: interrupted\n"
+    assert mask == "[]"
+    assert list(created.iterdir()) == []
+
+
+def _cannot_remove(path: Path) -> str:
+    return f"make init: could not remove {path}: Permission denied; delete it, it holds credentials"
+
+
+def _new_content_of(path: Path) -> dict:
+    filled = values(path)
+    return {key: bool(filled.get(key)) for key in sorted(ALWAYS | NEW_FILE | SEED)}
+
+
+_ALL_FILLED = {key: True for key in sorted(ALWAYS | NEW_FILE | SEED)}
+
+
+@not_root
+@pytest.mark.parametrize("name", _STOP_SIGNALS)
+def test_a_file_the_system_refuses_to_remove_on_a_signal_is_named_and_stays(tmp_path, name):
+    # The directory turns read-only just before a stop signal lands while the run owns
+    # its temporary file: the handler cannot remove it, the run still ends with the
+    # signal's status and no traceback, and the file is named on standard error.
+    for kind in ("existing", "new"):
+        directory = tmp_path / kind
+        directory.mkdir()
+        env_file = directory / ".env"
+        if kind == "existing":
+            write(env_file, "POSTGRES_USER=herd\n")
+            os.chmod(env_file, 0o644)
+        point = "read-only-temporary-file-returned"
+        try:
+            result, mask = _signalled(tmp_path, env_file, [name], point, signal.SIG_DFL, kind)
+        finally:
+            directory.chmod(0o700)
+        left = leftovers(directory)
+        assert len(left) == 1, (left, result.stderr)
+        temp = directory.resolve() / left[0]
+        assert result.returncode == 128 + getattr(signal, name), result.stderr
+        assert result.stderr == f"make init: interrupted\n{_cannot_remove(temp)}\n"
+        assert mask == "[]"
+        if kind == "existing":
+            assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+            assert env_file.read_text() == "POSTGRES_USER=herd\n"
+            assert values(temp)["POSTGRES_USER"] == "herd"
+            assert all(values(temp)[key] for key in ALWAYS)
+        else:
+            assert sorted(p.name for p in directory.iterdir()) == [left[0]]
+            assert _new_content_of(temp) == _ALL_FILLED
+            assert mode(temp) == 0o600
+
+
+# The directory turns read-only as the script removes its temporary file once the new
+# `.env` is whole (the os.unlink of a `.env.init-` name), so the removal is refused.
+_READ_ONLY_AT_UNLINK = """
+import os
+_real_unlink = os.unlink
+def _unlink(path, *args, **kwargs):
+    if os.path.basename(os.fspath(path)).startswith(".env.init-"):
+        os.unlink = _real_unlink
+        os.chmod(os.path.dirname(os.fspath(path)), 0o555)
+        open({mark!r}, "w").close()
+    return _real_unlink(path, *args, **kwargs)
+os.unlink = _unlink
+"""
+
+
+@not_root
+@pytest.mark.parametrize("links", ["links", "no-links"])
+def test_a_file_the_system_refuses_to_remove_on_the_normal_path_is_named_and_the_run_succeeds(
+    tmp_path, links
+):
+    # The new `.env` is whole when the directory turns read-only, so the run ends
+    # normally with status 0, and the one sign of the temporary file it could not
+    # remove is the line naming it.
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    mark = tmp_path / "read-only"
+    prelude = _READ_ONLY_AT_UNLINK.format(mark=str(mark))
+    if links == "no-links":
+        prelude = "import os\n" + _NO_LINKS + prelude
+    try:
+        result = init(env_file, prelude=prelude, preexec_fn=_default_signals)
+    finally:
+        directory.chmod(0o700)
+    assert mark.exists(), (result.returncode, result.stderr)
+    left = leftovers(directory)
+    assert len(left) == 1, (left, result.stderr)
+    temp = directory.resolve() / left[0]
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == f"{_cannot_remove(temp)}\n"
+    assert f"make init: created {env_file} from {EXAMPLE}, mode 0600\n" in result.stdout
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert _is_whole_new_file(env_file)
+    assert temp.read_bytes() == env_file.read_bytes()
+
+
+# Two errors whose files the run must remove, each after the directory has turned
+# read-only: another process creates the `.env` before the script links its own (the
+# temporary file is left), and, with no hard links, the exclusively created `.env`'s
+# sync fails (the temporary file and that `.env` are left).
+_READ_ONLY_ON_ERROR = {
+    "appeared": """
+import os
+def _appears(source, target):
+    with open(target, "w") as f:
+        f.write("THEIRS=1\\n")
+    os.chmod(os.path.dirname(target), 0o555)
+    raise FileExistsError(17, "File exists")
+os.link = _appears
+""",
+    "exclusive-sync-failed": "import os\n"
+    + _NO_LINKS
+    + """
+_real_fsync = os.fsync
+_fsyncs = []
+def _fsync(fd):
+    _fsyncs.append(fd)
+    if len(_fsyncs) == 2:
+        import sys
+        env_file = sys.argv[sys.argv.index("--env-file") + 1]
+        os.chmod(os.path.dirname(os.path.abspath(env_file)), 0o555)
+        raise OSError(28, "No space left on device")
+    return _real_fsync(fd)
+os.fsync = _fsync
+""",
+}
+
+
+@not_root
+@pytest.mark.parametrize("error", sorted(_READ_ONLY_ON_ERROR))
+def test_a_file_the_system_refuses_to_remove_on_an_error_is_named_and_the_status_is_1(
+    tmp_path, error
+):
+    # The run ends on an error and removes its files, but the directory has turned
+    # read-only: status 1 after the error's message, no traceback, and one line naming
+    # each file it could not remove (in no fixed order).
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    try:
+        result = init(env_file, prelude=_READ_ONLY_ON_ERROR[error], preexec_fn=_default_signals)
+    finally:
+        directory.chmod(0o700)
+    left = leftovers(directory)
+    assert len(left) == 1, (left, result.stderr)
+    temp = directory.resolve() / left[0]
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    lines = result.stderr.splitlines()
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert _new_content_of(temp) == _ALL_FILLED
+    if error == "appeared":
+        assert lines == [
+            f"make init: {env_file} appeared while make init ran; nothing was written, run "
+            "it again",
+            _cannot_remove(temp),
+        ]
+        assert env_file.read_text() == "THEIRS=1\n"
+    else:
+        assert lines[0] == f"make init: cannot write {env_file}: No space left on device"
+        assert sorted(lines[1:]) == sorted(
+            [_cannot_remove(temp), _cannot_remove(directory.resolve() / ".env")]
+        )
+        assert env_file.read_bytes() == temp.read_bytes()
+    assert result.stderr.endswith("\n")
+
+
+@pytest.mark.parametrize("kind", ["normal", "signal"])
+def test_a_file_at_the_temporary_name_after_the_replace_is_not_the_run_s_to_remove(tmp_path, kind):
+    # Once `os.replace` has made the temporary file the `.env`, a file another process
+    # puts at the temporary name is not the run's: a normal run, and a stop signal as
+    # the run asks git about the file it wrote, both leave it.
+    directory = tmp_path / kind
+    directory.mkdir()
+    env_file = write(directory / ".env", "POSTGRES_USER=herd\n")
+    os.chmod(env_file, 0o644)
+    if kind == "normal":
+        result = init(
+            env_file,
+            prelude="import os\n" + _FOREIGN_AT_TEMPORARY_NAME,
+            preexec_fn=_default_signals,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+    else:
+        point = "foreign-file-then-git"
+        result, mask = _signalled(tmp_path, env_file, ["SIGTERM"], point, signal.SIG_DFL, kind)
+        assert result.returncode == 128 + signal.SIGTERM, result.stderr
+        assert result.stderr == "make init: interrupted\n"
+        assert mask == "[]"
+    left = leftovers(directory)
+    assert len(left) == 1, (kind, left, result.stderr)
+    assert (directory / left[0]).read_text() == "SOMEONE ELSE\n"
+    assert sorted(p.name for p in directory.iterdir()) == [".env", left[0]]
+    assert values(env_file)["POSTGRES_USER"] == "herd"
+    assert all(values(env_file)[key] for key in ALWAYS)
+    assert mode(env_file) == 0o644
+
+
+# SIGKILL as the script asks git about the file it wrote, the run's files settled.
+_KILLED_AT_GIT = """
+import os, signal, subprocess
+def _killed(args, *more, **kwargs):
+    if args and args[0] == "git":
+        open({mark!r}, "w").close()
+        os.kill(os.getpid(), signal.SIGKILL)
+    raise AssertionError("only git is run")
+subprocess.run = _killed
+"""
+
+
+@pytest.mark.parametrize("links", ["links", "no-links"])
+def test_a_sigkill_once_the_new_env_is_whole_leaves_only_the_env(tmp_path, links):
+    # The temporary file is removed as soon as the new `.env` is whole, not at the end
+    # of the run, so a SIGKILL (which no cleanup survives) after that point leaves the
+    # `.env` alone, with or without hard links.
+    directory = tmp_path / "new"
+    directory.mkdir()
+    env_file = directory / ".env"
+    mark = tmp_path / "git-called"
+    prelude = _KILLED_AT_GIT.format(mark=str(mark))
+    if links == "no-links":
+        prelude = "import os\n" + _NO_LINKS + prelude
+    result = init(env_file, prelude=prelude, preexec_fn=_default_signals)
+    assert mark.exists(), (result.returncode, result.stderr)
+    assert result.returncode == -signal.SIGKILL, result.stderr
+    assert sorted(p.name for p in directory.iterdir()) == [".env"]
+    assert _is_whole_new_file(env_file)
 
 
 @pytest.mark.parametrize("appears", ["file", "link"])

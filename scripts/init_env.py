@@ -84,10 +84,15 @@ ignore it, a WARNING line says so (git missing or no repository: no line); the
 script never creates or edits an ignore file. Errors go to standard error and name
 only paths and the system's reason, never file data. No value is ever passed on a
 command line. The exit status is 0 when the run ended normally (whether or not it
-changed the file), 1 on an error (nothing is written then), 2 on a usage error, and
-128 plus the signal number when SIGINT, SIGTERM, SIGHUP, or SIGQUIT stopped it (a
-SIGQUIT ends the run like the other three, with status 131 and no core dump, which
-this script has no use for; see Signals, below).
+changed the file), 1 on an error (an existing `.env` is unchanged then, and every file
+the run created is removed but one the system refuses to remove, which it names), 2
+on a usage error, and 128 plus the signal number when SIGINT, SIGTERM, SIGHUP, or
+SIGQUIT stopped it (a SIGQUIT ends the run like the other three, with status 131 and
+no core dump, which this script has no use for; see Signals, below). A file the run
+could not remove, on any path, is named on standard error once the run is over, one
+line each: `make init: could not remove <path>: <reason>; delete it, it holds
+credentials`; it does not change the status, so a run that ended normally with such a
+line exits 0, and the line is the only sign.
 
 The file is replaced, not rewritten in place, so a failure part way (a full disk)
 leaves the old file whole; the replacement keeps the old file's mode, all of its
@@ -115,31 +120,39 @@ blocked: the script ends with the signal mask it started with. The design:
   stays, whatever stop signal arrives after that.
 - One handler, `_stop`, for every stop signal the script handles. Its first statement
   switches every stop signal whose handler is `_stop` to `_nothing`, a Python function
-  that does nothing, so a second stop signal, already pending or new, cannot
-  interrupt it; it then unlinks every path in the set and raises `Interrupted`, which
-  ends the run with 128 plus that signal's number. The status is that of the first
-  stop signal acted on: when several are pending at once (sent while they are held),
-  CPython runs their handlers in signal-number order, so the lowest-numbered one is
-  acted on (SIGHUP 129, SIGINT 130, SIGQUIT 131, SIGTERM 143) and the others run
-  `_nothing`. Such a run prints `make init: interrupted` on standard error, never a
-  traceback, and never exits with 1. Before `main` installs `_stop` (while it reads
-  its arguments) a stop signal acts as the script found it; no file exists then.
-  `main` holds the stop signals while it installs `_stop`, so it knows every handler
-  it replaced before `_stop` can run.
+  that does nothing; it then unlinks every path in the set and raises `Interrupted`,
+  which ends the run with 128 plus that signal's number. A second stop signal,
+  already pending or new, therefore cannot interrupt the removal. One that lands while
+  the handlers are still being switched, before its own is, runs `_stop` in place of
+  the first, and the run ends with that signal's status. Otherwise the status is that
+  of the first stop signal acted on: when several are pending at once (sent while
+  they are held), CPython runs their handlers in signal-number order, so the
+  lowest-numbered one is acted on (SIGHUP 129, SIGINT 130, SIGQUIT 131, SIGTERM 143)
+  and the others run `_nothing`. Such a run prints `make init: interrupted` on
+  standard error, once, never a traceback, and never exits with 1. Before `main`
+  installs `_stop` (while it reads its arguments) a stop signal acts as the script
+  found it; no file exists then. `main` holds the stop signals while it installs
+  `_stop`, so it knows every handler it replaced before `_stop` can run.
 - An error removes every path in the set before the script exits with 1; a stop
   signal that lands during that removal removes the rest and ends the run with its
   own status, after the error's message. Once the run has ended, normally or on an
-  error, and the set is empty, a stop signal does nothing; last, the script puts back
-  every handler it found.
+  error, `main` switches the stop signals to `_nothing`, and from then on a stop
+  signal does nothing. One that lands before that switch, after the run's files are
+  settled, ends the run with its status and `make init: interrupted`, after any
+  output of the run, and removes nothing, so a `.env` the run completed stays whole.
+  Last, the script names any file it could not remove and puts back every handler it
+  found.
 
-What can still leave the temporary file behind, or, where the file system has no hard
-links, an empty or partly written `.env`, is exactly: SIGKILL, a crash of the machine
-or of the interpreter, and a signal the script neither handles nor ignores whose
-default action ends the process (SIGUSR1 and SIGALRM are two). A temporary file left
-behind holds a complete or partial copy of the new file, credentials included, and is
-safe to delete. Python has `signal.pthread_sigmask` on every Unix and not on Windows;
-without it there is no hold, and a stop signal that arrives between a file's creation
-and its entry in the set leaves that file.
+Where Python has signal masks (every Unix), what can still leave the temporary file
+behind, or, where the file system has no hard links, an empty or partly written
+`.env`, is exactly: SIGKILL, a crash of the machine or of the interpreter, a signal
+the script neither handles nor ignores whose default action ends the process (SIGUSR1
+and SIGALRM are two), and a file the system refuses to remove, which the script names
+on standard error. A temporary file left behind holds a complete or partial copy of
+the new file, credentials included, and is safe to delete. Python has
+`signal.pthread_sigmask` on every Unix and not on Windows; without it there is no
+hold, and a stop signal that arrives between a file's creation and its entry in the
+set leaves that file.
 
 CONFIG_ADMIN_PASSWORD, the only other value the dev override supplies a default for,
 is deliberately not filled (NOT_FILLED). tests/unit/test_make_init.py reads
@@ -458,13 +471,24 @@ def _release(previous: Optional[set]) -> None:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
+# The files `_remove_owned` could not remove, each with the system's reason, which
+# `main` names on standard error once the run is over. Keyed by path, so a file the
+# signal handler tries again after an interrupted removal is named once.
+_UNREMOVED: Dict[str, str] = {}
+
+
 def _remove_owned() -> None:
-    """Remove every file in `_OWNED` and empty it."""
+    """Remove every file in `_OWNED` and empty it. A file already gone is passed over;
+    one the system refuses to remove is recorded in `_UNREMOVED` and the rest are still
+    removed. It prints nothing: it can run inside `_stop`, and a handler that writes to
+    standard error while the code it interrupted is writing there raises an error."""
     for path in list(_OWNED):
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            _UNREMOVED[path] = exc.strerror or type(exc).__name__
     _OWNED.clear()
 
 
@@ -669,7 +693,9 @@ def _disarm() -> None:
 
 
 def _stop(signum, frame) -> None:
-    # First, so a second stop signal, pending or new, cannot interrupt what follows.
+    # First, so a second stop signal, pending or new, cannot interrupt the removal that
+    # follows (one landing during this switch, before its own handler is switched, runs
+    # `_stop` in this one's place).
     _disarm()
     _remove_owned()
     raise Interrupted(signum)
@@ -709,11 +735,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 status = 1
             finally:
                 _remove_owned()
-            # The run's files are settled: a stop signal from here on does nothing.
+            # The run's files are settled. A stop signal before the switch below ends
+            # the run with its status, removing nothing; from the switch on, it does
+            # nothing.
             _disarm()
         except Interrupted as stop:
             print(f"{PREFIX} interrupted", file=sys.stderr)
             status = 128 + stop.signum
+        # Every stop signal the script handles runs `_nothing` by now, so these lines
+        # cannot be cut short by one.
+        for path, reason in _UNREMOVED.items():
+            print(
+                f"{PREFIX} could not remove {path}: {reason}; delete it, it holds credentials",
+                file=sys.stderr,
+            )
+        _UNREMOVED.clear()
     finally:
         for signum, handler in found.items():
             signal.signal(signum, handler)
