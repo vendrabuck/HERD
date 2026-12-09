@@ -44,6 +44,8 @@ function renderDialog(onProposal = vi.fn(), onClose = vi.fn()) {
   };
 }
 
+const BREAK_ANYWHERE = { className: "[overflow-wrap:anywhere]" };
+
 beforeEach(() => {
   toastError.mockClear();
   toastSuccess.mockClear();
@@ -165,7 +167,8 @@ describe("AIDialog", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     const message = toastError.mock.calls[0][0] as string;
     expect(message).toContain("The lab has no cabled path for 1 proposed connection.");
-    expect(message).toContain("fw-a to client");
+    expect(message).toContain("\u2068fw-a\u2069 to \u2068client\u2069");
+    expect(toastError.mock.calls[0][1]).toEqual({ style: { whiteSpace: "pre-line" }, className: "[overflow-wrap:anywhere]" });
     // Not the generic fallback: the proposal failed for a specific reason.
     expect(message).not.toBe("Failed to generate topology");
   });
@@ -184,8 +187,9 @@ describe("AIDialog", () => {
     });
     // An unaccepted extension and an oversize file are dropped with a toast;
     // the second a.txt (same name and size) is skipped silently.
-    expect(toastError).toHaveBeenCalledWith("Unsupported file type: tool.exe");
-    expect(toastError).toHaveBeenCalledWith("big.txt exceeds 5 MB limit");
+    // The file's name sits between U+2068 and U+2069 (issue #1854).
+    expect(toastError).toHaveBeenCalledWith("Unsupported file type: \u2068tool.exe\u2069", BREAK_ANYWHERE);
+    expect(toastError).toHaveBeenCalledWith("\u2068big.txt\u2069 exceeds 5 MB limit", BREAK_ANYWHERE);
     expect(toastError).toHaveBeenCalledTimes(2);
     expect(screen.getAllByRole("button", { name: "Remove" })).toHaveLength(1);
 
@@ -240,8 +244,42 @@ describe("AIDialog", () => {
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     const message = toastError.mock.calls[0][0] as string;
     expect(message).toBe(
-      "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: CloudVM\nPHYSICAL: EX3400",
+      "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: \u2068CloudVM\u2069\nPHYSICAL: \u2068EX3400\u2069",
     );
+    // The template names are isolated, so the toast breaks a long one anywhere (AI-UI-19).
+    expect(toastError.mock.calls[0][1]).toEqual({ style: { whiteSpace: "pre-line" }, className: "[overflow-wrap:anywhere]" });
+  });
+
+  it.each([
+    ["a stray U+2069", "a\u2069\u202E.exe", "a\u202E.exe"],
+    ["an open U+2067", "\u05D0\u2067x.exe", "\u05D0\u2067x.exe\u2069"],
+    ["a U+000A", "a\n\u202E.exe", "a \u202E.exe"],
+  ])("a refused file whose name holds %s is named inside its isolate, the sentence around it exact (issue #1854)", (_case, name, shown) => {
+    // The stray U+2069 is dropped, a separator is a space, an open isolate is closed.
+    renderDialog();
+    const big = new File(["x"], name.replace(".exe", ".txt"), { type: "text/plain" });
+    Object.defineProperty(big, "size", { value: 5 * 1024 * 1024 + 1 });
+    fireEvent.change(screen.getByLabelText("Reference files (optional)"), {
+      target: { files: [new File(["x"], name), big] },
+    });
+    expect(toastError.mock.calls).toEqual([
+      [`Unsupported file type: \u2068${shown}\u2069`, BREAK_ANYWHERE],
+      [`\u2068${shown.replace(".exe", ".txt")}\u2069 exceeds 5 MB limit`, BREAK_ANYWHERE],
+    ]);
+  });
+
+  it("a picked file whose name holds a stray U+2069, an open isolate, and a separator is listed with the name contained in its <bdi> (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+000A is a space, the open U+2067 is closed.
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Reference files (optional)"), {
+      target: { files: [new File(["x".repeat(2048)], "a\u2069\u202E\n\u2067x.txt")] },
+    });
+    const item = screen.getByRole("button", { name: "Remove" }).closest("li")?.querySelector("span") as HTMLElement;
+    const bdis = item.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("a\u202E \u2067x.txt\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(item.textContent).toBe("a\u202E \u2067x.txt\u2069 (2 KB)");
   });
 
   it("keeps the plain-string fallback for a 422 that is not structured", async () => {

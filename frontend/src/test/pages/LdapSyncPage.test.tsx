@@ -397,6 +397,28 @@ describe("LdapSyncPage", () => {
     await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Mapping deleted"));
   });
 
+  it("the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUsePaginatedMappings.mockReturnValue({
+      data: { items: [{ ...SAMPLE_MAPPING, group_dn: "cn=eng\u2069\u202E,dc=x\u2029\u2067y" }], total: 1 },
+      isLoading: false,
+    });
+    mockUseGroups.mockReturnValue({
+      data: [{ ...SAMPLE_GROUPS[0], name: "Eng\u2069\u202E-1\u2067" }],
+    });
+    render(<LdapSyncPage />);
+    fireEvent.click(screen.getAllByText("Delete")[0]);
+
+    const confirmDialog = screen.getByText("Delete mapping").closest("dialog") as HTMLDialogElement;
+    const text = document.getElementById(confirmDialog.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = Array.from(text.querySelectorAll("bdi"));
+    expect(bdis.map((b) => b.textContent)).toEqual(["cn=eng\u202E,dc=x \u2067y\u2069", "Eng\u202E-1\u2067\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    expect(text.textContent).toBe(
+      'Delete the mapping for "cn=eng\u202E,dc=x \u2067y\u2069"? The HERD group "Eng\u202E-1\u2067\u2069" keeps its current members; it simply stops syncing from the directory.',
+    );
+  });
+
   // --- Item 3: pagination clamp ---
 
   it("clamps mappings skip to the last valid page after a delete empties the current page", async () => {

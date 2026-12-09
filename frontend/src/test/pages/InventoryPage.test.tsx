@@ -1613,7 +1613,12 @@ describe("InventoryPage", () => {
     async function ready() {
       renderWithProviders(<InventoryPage />);
       await waitFor(() => expect(screen.getByText("dev-a")).toBeInTheDocument());
-      await waitFor(() => expect(screen.getByRole("option", { name: "Switch-A (Acme S1)" })).toBeInTheDocument());
+      // The Template filter fills once the template list answers.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("option", { name: (_name, element) => (element as HTMLOptionElement).value === tmplA }),
+        ).toBeInTheDocument(),
+      );
     }
 
     const pick = (label: string, value: string) =>
@@ -1640,7 +1645,11 @@ describe("InventoryPage", () => {
       expect(p.has("template_id")).toBe(false);
       expect(p.has("topology_type")).toBe(false);
       expect(p.has("search")).toBe(false);
-      expect(screen.getByRole("option", { name: "Router-B" })).toBeInTheDocument();
+      // Each name, vendor, and model is isolated (issue #1854); an empty vendor
+      // and model add no parenthesis.
+      const template = within(screen.getByRole("combobox", { name: "Template" }));
+      expect(template.getByRole("option", { name: "\u2068Switch-A\u2069 (\u2068Acme\u2069 \u2068S1\u2069)" })).toHaveValue(tmplA);
+      expect(template.getByRole("option", { name: "\u2068Router-B\u2069" })).toHaveValue(tmplB);
       expect(screen.queryByText("Clear filters")).not.toBeInTheDocument();
     });
 

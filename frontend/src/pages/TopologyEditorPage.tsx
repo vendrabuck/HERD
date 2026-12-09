@@ -150,6 +150,7 @@ import { V12_FIT_VIEW_OPTIONS } from "@/lib/reactFlowDefaults";
 import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { Device, TopologyType } from "@/types/device.types";
 import type { AIGenerateResponse } from "@/types/ai.types";
 import type {
@@ -251,6 +252,20 @@ function toastRestoreLanding(landing: RestoreLanding, versionNumber: number): vo
   } else {
     toast(`Restored v${versionNumber}, which has no canvas; the canvas on screen was not changed`);
   }
+}
+
+/**
+ * The reservation's purpose after a header chip's words, as " (<purpose>)",
+ * the purpose operator text in its own <bdi> (issue #1854). A reservation
+ * with no purpose (null or empty) adds nothing, not an empty "()".
+ */
+function ChipPurpose({ purpose }: { purpose: string | null | undefined }) {
+  if (typeof purpose !== "string" || purpose === "") return null;
+  return (
+    <>
+      {" "}(<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(purpose)}</bdi>)
+    </>
+  );
 }
 
 function TopologyEditorInner() {
@@ -1560,8 +1575,10 @@ function TopologyEditorInner() {
         const blocking = result.invalid_routes.filter(isBlockingRouteProblem);
         if (blocking.length > 0) {
           const names = blocking.slice(0, 3).map((r) => routeProblemLabel(r, persistableCanvas.nodes));
+          // Each label holds its device name isolated (routeProblemLabel, issue #1854).
           toast.error(
             `Routing intent has ${blocking.length} problem${blocking.length === 1 ? "" : "s"}: ${names.join(", ")}`,
+            { className: BREAK_ANYWHERE_CLASS },
           );
         }
       } catch (err) {
@@ -2128,12 +2145,14 @@ function TopologyEditorInner() {
           </span>
           {isLiveEdit && !isArchivedFork && (
             <span className="text-xs font-medium px-2 py-0.5 rounded bg-blue-100 text-blue-700">
-              Editing reservation{liveReservation ? ` (${liveReservation.purpose})` : ""}
+              Editing reservation
+              <ChipPurpose purpose={liveReservation?.purpose} />
             </span>
           )}
           {isArchivedFork && (
             <span className="text-xs font-medium px-2 py-0.5 rounded bg-gray-200 text-gray-700">
-              As-built (read-only){liveReservation ? ` (${liveReservation.purpose})` : ""}
+              As-built (read-only)
+              <ChipPurpose purpose={liveReservation?.purpose} />
             </span>
           )}
           <div className="w-px h-5 bg-gray-300" />
@@ -2599,6 +2618,7 @@ function TopologyEditorInner() {
                 // carries a link, so it stays longer than a plain success toast.
                 toast.success(<TemplateSavedToast name={savedName} />, {
                   duration: TEMPLATE_SAVED_TOAST_MS,
+                  className: BREAK_ANYWHERE_CLASS,
                 });
               } catch (err: unknown) {
                 setTemplateError(errorDetail(err, "Failed to save template"));
