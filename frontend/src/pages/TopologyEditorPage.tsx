@@ -2414,6 +2414,42 @@ function TopologyEditorInner() {
               }}
             />
           </ReactFlow>
+
+          {/* Both History panels sit inside the canvas area, the positioned box
+              below the toolbar, so their `absolute right-0 top-0 h-full` takes
+              the canvas area's box and covers no toolbar control and none of
+              the app header (TOPO-UI-38). In live-edit mode History lists the
+              FORK's versions (ADR 0006), not the parent topology's, so an
+              owner's edits never appear in the master's history.
+              Preview/diff/restore (issue #622, ADR 0006 addendum): Restore
+              renders ACTIVE-only, mirroring the Retry button's rule. */}
+          {showHistory && isLiveEdit && (
+            <ForkHistoryPanel
+              versions={fork?.versions ?? []}
+              isActiveReservation={liveReservation?.status === "ACTIVE"}
+              draftRestoredFromId={fork?.draft_restored_from_id ?? null}
+              preview={forkPreview}
+              onClose={() => {
+                // Closing the panel is the only other way out besides the
+                // banner's own Exit button; without also exiting here, a
+                // preview/diff left active keeps the canvas locked with the
+                // panel gone and no visible way back in.
+                forkPreview.exit();
+                setShowHistory(false);
+              }}
+            />
+          )}
+
+          {showHistory && !isLiveEdit && id && (
+            <HistoryPanel
+              topologyId={id}
+              onClose={() => setShowHistory(false)}
+              onPreview={handlePreviewVersion}
+              onRestore={openRestoreDialog}
+              onCompare={(a, b) => setDiffPair({ a, b })}
+              previewVersionId={previewVersion?.id ?? null}
+            />
+          )}
         </div>
 
         <UnsavedChangesDialog blocker={unsavedGuard.blocker} description={UNSAVED_TOPOLOGY_TEXT} />
@@ -2524,38 +2560,6 @@ function TopologyEditorInner() {
             existingWiredPortIds={existingWiredElementDevicePortIds}
             onConfirm={handleElementAttachConfirm}
             onCancel={handleElementAttachCancel}
-          />
-        )}
-
-        {/* In live-edit mode History lists the FORK's versions (ADR 0006), not the
-            parent topology's, so an owner's edits never appear in the master's
-            history. Preview/diff/restore (issue #622, ADR 0006 addendum): Restore
-            renders ACTIVE-only, mirroring the Retry button's rule. */}
-        {showHistory && isLiveEdit && (
-          <ForkHistoryPanel
-            versions={fork?.versions ?? []}
-            isActiveReservation={liveReservation?.status === "ACTIVE"}
-            draftRestoredFromId={fork?.draft_restored_from_id ?? null}
-            preview={forkPreview}
-            onClose={() => {
-              // Closing the panel is the only other way out besides the
-              // banner's own Exit button; without also exiting here, a
-              // preview/diff left active keeps the canvas locked with the
-              // panel gone and no visible way back in.
-              forkPreview.exit();
-              setShowHistory(false);
-            }}
-          />
-        )}
-
-        {showHistory && !isLiveEdit && id && (
-          <HistoryPanel
-            topologyId={id}
-            onClose={() => setShowHistory(false)}
-            onPreview={handlePreviewVersion}
-            onRestore={openRestoreDialog}
-            onCompare={(a, b) => setDiffPair({ a, b })}
-            previewVersionId={previewVersion?.id ?? null}
           />
         )}
 

@@ -2192,6 +2192,15 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   load failed, no empty message shows. \
   Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`) \
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`)
+- **TOPO-UI-38.** The History panel, a plain topology's and a live edit's fork panel alike,
+  opens inside the canvas area, the positioned box below the toolbar: it spans that box's
+  height at its right edge and covers part of the canvas, but no toolbar control and none
+  of the app header, so Save, History, Save as Template, and Clear canvas stay clickable
+  while it is open, at any window width. Before this rule the page gave the panel no
+  positioned ancestor, so it covered the right side of the whole window; in a 1280 by 720
+  window that included Save. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`canvasAreaRef`); `frontend/src/components/topology-editor/HistoryPanel.tsx` (`HistoryPanel`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryPanelPlacement.test.tsx` (`a plain topology's History panel is laid out against the canvas area, which holds no toolbar control`, `a live edit's fork History panel is laid out against the canvas area, which holds no toolbar control`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
