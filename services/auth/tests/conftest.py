@@ -33,7 +33,7 @@ from app.models.user import User
 from app.services import ldap_sync_service, login_limits, passwords
 from httpx import ASGITransport, AsyncClient
 
-from tests._harness import engine, override_get_db
+from tests._harness import SYNC_SQLITE_ENGINES, engine, override_get_db
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +73,15 @@ def use_reap_session_factory(monkeypatch):
         monkeypatch.setattr(ldap_sync_service, "_reap_session_factory", session_factory)
 
     return _use
+
+
+@pytest.fixture(autouse=True)
+def dispose_sync_sqlite_engines():
+    """Dispose every engine the test built through `tests._harness.sync_sqlite_engine`,
+    so no SQLite connection is left for the garbage collector (issue #1807)."""
+    yield
+    while SYNC_SQLITE_ENGINES:
+        SYNC_SQLITE_ENGINES.pop().dispose()
 
 
 @pytest.fixture(autouse=True)

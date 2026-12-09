@@ -817,13 +817,13 @@ dynamic-instance create.
 
 - **INV-FIELD-1.** A key the template does not define is refused with 422
   `Unknown fields: <keys>`, except on the internal dynamic-instance create (INV-DYN-3).
-  A device or port update may carry such a key only with the very JSON value the row
-  already stores under it (the template changed after the value was written), which
-  keeps it; an update that leaves the key out removes it, and any other value (another
-  value, another JSON type, the key in another case, a key the row does not hold) is
-  the same 422 and writes nothing. \
+  A device or port update may carry such a key only with the value the row already
+  stores under it, judged by INV-FIELD-9 (the template changed after the value was
+  written), which keeps it; an update that leaves the key out removes it, and any other
+  value (another value, another JSON type, the key in another case, a key the row does
+  not hold) is the same 422 and writes nothing. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `_same_json`, `update_device`); `services/inventory/app/services/port_service.py` (`update_port`) \
-  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_left_out`, `test_an_update_that_changes_or_adds_an_untyped_key_is_refused`, `test_a_kept_value_is_compared_as_json`)
+  Pinned by: `services/inventory/tests/test_inventory_service_unit.py` (`test_validate_field_data_unknown_field`); `services/inventory/tests/test_devices.py` (`test_create_device_unknown_field`); `services/inventory/tests/test_field_data_untyped_keys.py` (`test_an_update_keeps_an_untyped_key_sent_back_unchanged_and_drops_one_left_out`, `test_an_update_that_changes_or_adds_an_untyped_key_is_refused`)
 - **INV-FIELD-2.** A field that is missing, null, or the empty string takes its default
   when it has one. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`) \
@@ -860,6 +860,27 @@ dynamic-instance create.
   page's next Save that changes any field value sends it back (issue #1778). \
   Enforced in: `frontend/src/lib/ownValue.ts` (`ownValue`); `frontend/src/components/devices/DynamicFieldRenderer.tsx` (`DynamicFieldRenderer`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`); `frontend/src/lib/createQueryClient.ts` (`shareUnchangedOwnEntries`, `createQueryClient`) \
   Pinned by: `frontend/src/test/components/DynamicFieldRenderer.test.tsx` (`DynamicFieldRenderer fields keyed like inherited members`); `frontend/src/test/pages/DevicePageInheritedFieldKeys.test.tsx` (`DevicePage fields keyed like inherited members (issue #1772)`, `DevicePage values under keys named like inherited members, across refetches (issue #1778)`); `frontend/src/test/lib/ownValue.test.tsx` (`ownValue`); `frontend/src/test/lib/createQueryClient.test.ts` (`shareUnchangedOwnEntries keeps entries keyed like inherited members`, `no QueryClient escapes createQueryClient`); `frontend/src/test/api/userKeyedQueryResults.test.tsx` (`query results keep user-keyed entries through a refetch (issue #1778)`)
+- **INV-FIELD-9.** A value an update sends under a key the template does not define is
+  the value the row stores under it (INV-FIELD-1) exactly when it is that value as a
+  client sends it back after a JSON round trip (issue #1859): the same JSON type at
+  every depth, the same object keys in any order, lists of the same length in the same
+  order, equal strings, booleans, and nulls, while `true` is never `1` and `false`
+  never `0`. A sent number is the stored number exactly when it is (i) equal to it in
+  value, so `8` is `8.0` and `100` is `1e2`; (ii) equal to the IEEE double nearest it;
+  or (iii) an integer equal to the text a browser writes for that double. A browser
+  reads every JSON number as a double, and `JSON.stringify` writes a whole double below
+  1e21 as the shortest digits that read back as that double, padded with zeros: the
+  device page sends a stored `8.0` back as `8`, a stored 2**63 - 1 as
+  9223372036854776000, and a stored `1152921504606846976.0` as 1152921504606847000.
+  Every other number is refused, even one a double cannot tell apart from the stored
+  one (9223372036854775999 for a stored 2**63 - 1): a stored 2**53 is its own nearest
+  double, which a browser writes 9007199254740992, so 2**53 + 1 is not it. An integer
+  no double holds (past about 1.8e308) is only itself, so a browser, which sends null
+  for it, cannot keep it. NaN and Infinity cannot be stored through any route
+  (INV-COL-3). For each key kept this way the update writes the stored value, not the
+  sent spelling, so a save never changes its stored form (`8.0` stays `8.0`). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `_same_json`, `_same_number`) \
+  Pinned by: `services/inventory/tests/test_field_data_untyped_keys.py` (`test_the_browser_emulation_matches_node`, `test_the_browser_emulation_changes_what_a_browser_changes`, `test_a_kept_value_is_the_same_as_each_form_a_client_sends_back`, `test_numbers_compare_by_value`, `test_any_other_value_is_not_the_same`, `test_a_kept_key_keeps_the_stored_value_not_the_sent_spelling`, `test_a_save_that_sends_whole_floats_back_as_integers_keeps_them_stored`, `test_every_stored_value_sent_back_by_a_browser_is_kept_as_stored`, `test_a_save_that_changes_a_stored_untyped_value_is_still_refused`); `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`a Save from a device whose untyped values hold whole-number floats sends them back in integer form (%s)`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_save_keeps_a_whole_float_left_under_a_removed_number_field`)
 
 **Out of scope.** Device configuration payloads are validated by
 `device-configuration.md`'s rules, not by template fields.
