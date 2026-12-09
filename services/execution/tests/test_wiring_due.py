@@ -40,8 +40,8 @@ from app.services.nats_consumer import (
     NON_RETRYABLE_REASON_PREFIXES,
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_UNRESOLVABLE_REASON,
-    TransientUpstreamError,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import is_retryable_failure, run_wiring_retry_tick
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql

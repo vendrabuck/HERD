@@ -39,10 +39,10 @@ MALFORMED_ANSWER_ERROR = "execution returned malformed JSON"
 NON_SUCCESS_ERROR = "execution returned non-success status"
 
 # A stored config nested deeper than the request bound (INV-COL-7) is refused by every
-# route that answers, copies, or applies the config body, and by the scheduled apply
-# (CFG-VER-3, issue #1842). A config is one object a driver is given whole, so an
-# answer or an apply leaving keys out would be a misread; past 255 levels no answer
-# could serialize it at all.
+# route that answers, compares, copies, or applies the config body, and by the
+# scheduled apply (CFG-VER-3, issues #1842 and #1857). A config is one object a driver
+# is given whole, so an answer or an apply leaving keys out would be a misread; past
+# 255 levels no answer could serialize it at all.
 STORED_CONFIG_TOO_DEEP_DETAIL = (
     f"Stored configuration is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels and "
     "cannot be read or restored; create a new version to replace it"

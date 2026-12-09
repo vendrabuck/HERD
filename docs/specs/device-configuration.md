@@ -257,7 +257,7 @@ Inventory routes:
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/devices/{id}/config-versions` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-6 |
-| GET | `/devices/{id}/config-versions/diff?from&to` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-8 |
+| GET | `/devices/{id}/config-versions/diff?from&to` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-3, CFG-VER-8 |
 | GET | `/devices/{id}/config-versions/{vid}` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-7 |
 | POST | `/devices/{id}/config-versions` | admin, or a user with `manage` or an active reservation of the device | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-1 to CFG-VER-5, CFG-GATE-3 |
 | POST | `/devices/{id}/config-versions/{vid}/restore` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-4, CFG-VER-9 to CFG-VER-13 |
@@ -411,9 +411,11 @@ internal route of section 7.
   stored config and is not judged by the NUL rule. A stored config nested deeper than
   63 levels, which only a version stored before issue #1842 can hold, is refused with
   409 `Stored configuration is nested deeper than 63 levels and cannot be read or
-  restored; create a new version to replace it` by every route that answers, copies,
-  or applies the config body: the detail read
-  `GET /devices/{id}/config-versions/{version_id}`, the internal latest read
+  restored; create a new version to replace it` by every route that answers,
+  compares, copies, or applies the config body: the detail read
+  `GET /devices/{id}/config-versions/{version_id}`, the diff
+  `GET /devices/{id}/config-versions/diff`, which refuses after both of its 404s and
+  judges `from` before `to` (issue #1857), the internal latest read
   `GET /devices/{id}/config-versions/latest/internal`, the restore, which refuses after
   its 403 and 404 and before the reservations check (CFG-VER-12) and any write, and the
   immediate apply, which refuses after its 404s and 403 and before the driver gate
@@ -422,18 +424,20 @@ internal route of section 7.
   calls execution zero times (CFG-SCHED-7). A config is one object a driver is given
   whole, so it is never answered or applied with keys left out (as INV-DEV-19 does
   for a device's `field_data`); past 255 levels no answer could serialize it, and the
-  restore committed its new version and then answered 500. Each refusal, the
-  scheduler's included, logs one WARNING with `action` `config_version_too_deep`,
-  `version_id`, and `device_id`, never the content. The version list and the device
-  reads do not carry the config and are not affected; the diff answers text built from
-  the two configs, not a config object, and is unchanged by this rule. Execution's
-  retry reads this 409 as a version it cannot read back (CFG-RUN-7); its L3 drive
-  reads the internal latest read's 409 as an outcome of its own, never as no config:
+  restore committed its new version and then answered 500; past the interpreter's
+  recursion limit (about 1,000 levels on Python 3.12) the diff's render raised and
+  answered 500, and below it the diff answered text holding the whole config. Each
+  refusal, the scheduler's included, logs one WARNING with `action`
+  `config_version_too_deep`, `version_id`, and `device_id`, never the content; a diff
+  with both sides too deep logs only `from`'s. The version list and the device reads
+  do not carry the config and are not affected. Execution's retry reads this 409 as a
+  version it cannot read back (CFG-RUN-7); its L3 drive reads the internal latest
+  read's 409 as an outcome of its own, never as no config:
   the switch is refused `l3_switch_unconfigured` with no driver loaded, recorded FAILED
   rather than skipped or released as having no routes, and nothing already applied is
   removed (WIRE-ORDER-14). \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`, `_refuse_too_deep_config`, `STORED_CONFIG_TOO_DEEP_DETAIL`, `get_config_version`, `get_latest_config_version_internal`, `restore_config_version`, `apply_config_version`); `services/inventory/app/services/apply_outcome.py` (`stored_config_too_deep`, `STORED_CONFIG_TOO_DEEP_DETAIL`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`); `services/inventory/tests/test_field_data_depth.py` (`test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_409`, `test_a_config_version_stored_at_the_bound_is_read_and_restored`, `test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`); `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution`)
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`, `_refuse_too_deep_config`, `STORED_CONFIG_TOO_DEEP_DETAIL`, `get_config_version`, `diff_config_versions`, `get_latest_config_version_internal`, `restore_config_version`, `apply_config_version`); `services/inventory/app/services/apply_outcome.py` (`stored_config_too_deep`, `STORED_CONFIG_TOO_DEEP_DETAIL`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_create_config_version_validates`, `test_create_config_version_unsupported_connection_type`, `test_layer2_switch_vlan_assignments_validated`, `test_create_refusal_never_quotes_the_config`, `test_restore_refusal_never_quotes_the_stored_config`); `services/inventory/tests/test_field_data_depth.py` (`test_a_config_version_stored_past_the_bound_is_refused_with_a_fixed_409`, `test_a_config_version_stored_at_the_bound_is_read_and_restored`, `test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`, `test_a_diff_with_a_version_stored_past_the_bound_is_the_fixed_409`, `test_a_diff_with_a_version_stored_at_the_bound_is_answered`); `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff`)
 - **CFG-VER-4.** Creating or restoring a version never moves the device's current
   config pointer; only a successful apply does (CFG-APPLY-4, CFG-SCHED-10). \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`create_config_version`, `restore_config_version`) \
@@ -468,7 +472,8 @@ internal route of section 7.
 - **CFG-VER-8.** The diff needs both `from` and `to`, each a version of this device
   (404 otherwise), and answers `{version_a, version_b, diff}`, a unified diff of the two
   configs written as JSON with sorted keys and two-space indent, labelled `v<N>`; two
-  identical configs give an empty string. \
+  identical configs give an empty string. A version stored past the depth bound is
+  CFG-VER-3's 409 instead. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`diff_config_versions`, `_load_version`); `services/inventory/app/services/config_diff.py` (`render_unified_diff`, `_canonicalize`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_diff_config_versions`, `test_diff_with_same_versions`, `test_a_version_of_another_device_answers_as_an_unknown_version`); `services/inventory/tests/test_config_diff.py` (`test_the_diff_is_the_unified_diff_of_sorted_two_space_json`, `test_the_labels_head_the_diff_in_order`, `test_configs_that_differ_only_in_key_order_have_an_empty_diff`, `test_no_line_of_the_diff_carries_its_own_line_ending`, `test_the_route_labels_each_side_with_its_version_number`, `test_the_route_answers_an_empty_diff_for_versions_that_differ_in_key_order`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **CFG-VER-9.** A restore writes a new version that copies the source's `config` and
@@ -1429,9 +1434,14 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   `detail` (a 403, a 422, the fail-closed 503) shows as given and a 422 validation list
   as `field: message` per entry (#1314); anything else shows `Apply request failed`,
   `Schedule failed`, or `Restore failed`. A New version refusal shows a string `detail`
-  as given and a validation list as that text, never as an object. \
-  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`) \
-  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`shows at most three ids, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
+  as given and a validation list as that text, never as an object. A Restore whose
+  failure is not a refusal (no answer, an unreadable one, a 500, a gateway 502 or 504;
+  the route answers its 4xx and its fail-closed 503 before it writes) may have appended
+  the version, so a toast that stays until dismissed reads `No usable answer came back,
+  so the version may have been restored. Check the version list before trying again.`;
+  after any failed Restore the version list is read again (issue #1813). \
+  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `CONFIG_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/deviceConfig.ts` (`useRestoreDeviceConfigVersion`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`) \
+  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`shows at most three ids, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
 - **CFG-UI-5.** The scheduled-applies panel reads one page of 50 jobs, the latest
   scheduled first, and refreshes it every 10 seconds, one request per poll and never a
   walk of every page; when the server's `total` is larger it says `Showing <rows> of
@@ -2265,7 +2275,7 @@ status.
 | 409 | `{"error": "driver_cannot_configure", "connection_type", "driver", "message"}` | a push to a device whose driver cannot configure | CFG-GATE-2, CFG-GATE-4 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | any execution action on a device with no driver | CFG-GATE-4 |
 | 409 | `{"message": "Device has active reservations; restore blocked", "reservations": [...]}` | a restore while another user's reservation holds the device | CFG-VER-12 |
-| 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
+| 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, a diff, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
 | 409 | `{"error": "device_field_data_withheld", "message"}` | any execution action on a device inventory answered with `field_data_withheld` true, and the device check | CFG-EXEC-17 |
 | 409 | `Job is '<status>', not cancellable` | a cancel of a job that is not `pending`, or one the scheduler claimed first | CFG-JOB-10, CFG-STATE-4 |
 | 409 | `Could not allocate a config version number under concurrent writes; retry the request` | a create or restore that collided five times | CFG-VER-5 |

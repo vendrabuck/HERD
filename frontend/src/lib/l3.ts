@@ -3,6 +3,7 @@ import type { Device } from "@/types/device.types";
 import type { CanvasNodeData, DeviceNodeData, InvalidRoute, L3RouteIntent } from "@/types/topology.types";
 import { canvasNodeLabel, isDeviceNode, l3RoutesOf } from "@/lib/canvasNodes";
 import { ownValue } from "@/lib/ownValue";
+import { isolated } from "@/lib/operatorText";
 
 // ADR 0014 phase 2 (issue #34) review fix F11: the one place that decides
 // whether a device is a Layer 3 Switch, replacing a bare string-literal
@@ -19,12 +20,13 @@ export function isLayer3Switch(device: Device): boolean {
 // "null". Uses the shared `canvasNodeLabel` (review fix F11); falls back to
 // the raw node_id if the node is no longer on the canvas (should not happen
 // within one render, but a stale result from a prior canvas must not crash
-// the toast).
+// the toast). The device name is operator text inside the toast's sentence,
+// so it goes through `isolated` (issue #1854).
 export function routeProblemLabel(route: InvalidRoute, nodes: Node<CanvasNodeData>[]): string {
   const node = nodes.find((n) => n.id === route.node_id);
   const deviceName = canvasNodeLabel(node, route.node_id);
   const index = route.index === null ? "-" : String(route.index);
-  return `${deviceName}[${index}] ${route.reason}`;
+  return `${isolated(deviceName)}[${index}] ${route.reason}`;
 }
 
 // ADR 0014 phase 2 (issue #34), E3: the Routing panel's gating rule, factored

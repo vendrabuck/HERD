@@ -25,7 +25,7 @@ import {
   type DroppedKeys,
   type PortCopyFailure,
 } from "@/lib/deviceCopy";
-import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { errorDetail, loadFailureDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 import { isAdminRole } from "@/lib/roles";
@@ -235,6 +235,12 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
         <Link to={`/inventory/${device.id}`} className={ROW_PRIMARY_CONTROL_CLASS}>
           {device.name}
         </Link>
+        {device.field_data_withheld === true && (
+          // INV-DEV-20: the device page says what this means and how Save repairs it.
+          <span className="ml-2 text-xs font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+            Values withheld
+          </span>
+        )}
       </td>
       <td className="px-4 py-2 text-sm text-gray-600">
         <span className="inline-flex items-center gap-1.5">
@@ -291,9 +297,15 @@ async function readTemplateSections(
   );
 }
 
+// An option's label takes text only, so the template's name, vendor, and
+// model, operator text each, go through `isolated`; the option's value stays
+// the id (issue #1854).
 function templateOptionLabel(t: { name: string; vendor?: string | null; model?: string | null }) {
-  const detail = [t.vendor, t.model].filter(Boolean).join(" ");
-  return detail ? `${t.name} (${detail})` : t.name;
+  const detail = [t.vendor, t.model]
+    .filter((part): part is string => typeof part === "string" && part !== "")
+    .map(isolated)
+    .join(" ");
+  return detail ? `${isolated(t.name)} (${detail})` : isolated(t.name);
 }
 
 export function InventoryPage() {
@@ -595,11 +607,15 @@ export function InventoryPage() {
     }
 
     // Port names, keys, and the server's reasons, which may hold keys, are
-    // isolated in the text (CONVENTIONS, Toasts).
-    const text = copyOutcomeText({ portCount: ports.length, failures, dropped });
+    // isolated in the text (CONVENTIONS, Toasts). A source answered with
+    // field_data_withheld true was copied from the answered field_data, which
+    // lacks the withheld keys (INV-DEV-19), and the toast says so.
+    const sourceWithheld = device.field_data_withheld === true;
+    const text = copyOutcomeText({ portCount: ports.length, failures, dropped, sourceWithheld });
     if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
-    else if (dropped.length > 0) toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
-    else toast.success(text);
+    else if (dropped.length > 0 || sourceWithheld) {
+      toastSuccessUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
+    } else toast.success(text);
   };
 
   return (

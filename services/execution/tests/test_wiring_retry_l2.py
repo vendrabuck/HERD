@@ -7,6 +7,7 @@ guard, the last-release allocation free, per-layer labeling in a mixed L1+L2 bat
 non-retryable pinned-reason classification (no driver call, issue #564).
 """
 
+import logging
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -27,6 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._driver_audit import FirstAttemptFails, failed_attempt_lines, no_retry_backoff
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -452,7 +454,7 @@ async def test_nil_allocation_build_retry_fabric_outage_fails_closed():
     On the manual channel the error propagates (the route maps it to 503). The tick
     catches it for this reservation alone (issue #1204): the row reads back
     still_failed, counted in skipped_upstream, and stays FAILED with its attempts."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=2)
     execute_fn, calls = _vlan_recorder()
@@ -548,7 +550,7 @@ async def test_l2_fetch_failure_blocks_builds_but_releases_still_run():
     """An intended-set fetch failure fails closed for the build direction only: the
     build row is left untouched and reports still_failed, while the same reservation's
     release-direction row is still driven (issue #460 philosophy)."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     va = await _seed_alloc()
     build_id = await _seed_l2_failed("0/0/1", "ACTIVE", va)
@@ -705,6 +707,51 @@ async def test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loa
             JOIN_LOST_ALLOCATION_RELEASED,
         )
         assert row.vlan_assignment_id == va
+
+
+async def test_each_failed_attempt_line_of_a_lost_join_and_its_undo_names_the_switch(caplog):
+    """WIRE-DRIVER-10 through the undo of a lost join (issue #1413), on the real retry
+    entry: the retried join loses its allocation at record time and the port is removed
+    again, every driver call failing once and succeeding on its retry. Each failed
+    attempt, the undo's remove_from_vlan included, logs one `wiring_driver_call_failed`
+    line whose device id is SW_L2's."""
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+    from app.services.wiring_claim import WiringRowClaims
+    from app.services.wiring_retry_service import _reattempt_l2_rows
+
+    va = await _seed_alloc(defined=[SW_L2])
+    rid = await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=2)
+    async with TestSessionLocal() as s:
+        rows = [await s.get(L2PortAssignment, rid)]
+    inner, calls = _vlan_recorder()
+    sandbox = FirstAttemptFails(inner)
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+        _patches(sandbox) as up,
+        _release_at_record_time(va),
+    ):
+        await _reattempt_l2_rows(
+            rows, _db_session_factory(), claims=WiringRowClaims(), ctx=up.reader.fresh()
+        )
+
+    assert _membership_ops(calls) == [
+        ("add_to_vlan", "0/0/1", 100),
+        ("remove_from_vlan", "0/0/1", 100),
+    ]
+    assert sandbox.failed == [
+        (action, SW_L2) for action in ("login", "add_to_vlan", "remove_from_vlan", "logout")
+    ]
+    assert failed_attempt_lines(caplog.records) == [
+        (action, SW_L2, 1) for action, _switch in sandbox.failed
+    ]
+    (row,) = await _own_rows()
+    assert (row.id, row.status, row.intended, row.last_error) == (
+        rid,
+        "FAILED",
+        "ACTIVE",
+        JOIN_LOST_ALLOCATION_RELEASED,
+    )
 
 
 # --- a failed join on an allocation read as released is re-resolved (issue #1413) ---

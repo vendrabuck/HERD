@@ -10,24 +10,28 @@ The React (Vite) frontend calls Traefik, which terminates TLS and routes each
 `/api/<service>` prefix to one FastAPI service. The services share two backing stores:
 PostgreSQL 16 (a schema per service, no cross-schema joins) and NATS JetStream for events.
 
-| Service | Responsibility |
-|---|---|
-| config | Standalone configuration UI, no DB |
-| auth | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group mgmt |
-| inventory | Templates, devices, ports, drivers, device groups, hypervisor registry |
-| reservations | Time-window reservations, conflict detection, auto-expire |
-| cabling | Connections, topology persistence, pathfinding |
-| acl | Resource-level grants (topology, reservation) |
-| execution | Driver execution subprocess, NATS consumer and outbox producer (DLQ) |
-| ai-orchestrator | LLM topology generation, reservation assistant, recipe drafting (feature-gated) |
-| user-profile | Per-user preferences (saved filters, page sizes, extras) |
-| notifications | NATS consumer + in-app notifications + prefs proxy |
-| integration | Versioned `/api/v1` reservation facade + outbound webhooks (NATS consumer) |
-| secrets | Encrypted-at-rest credential store (envelope encryption, ACL-gated) |
+| Service | Gateway prefix | Responsibility |
+|---|---|---|
+| config | `/api/config` | Standalone configuration UI, no DB |
+| auth | `/api/auth` | JWT auth (local, LDAP/AD, or OpenID Connect single sign-on), RBAC, user/group mgmt |
+| inventory | `/api/inventory` | Templates, devices, ports, drivers, device groups, hypervisor registry |
+| reservations | `/api/reservations` | Time-window reservations, conflict detection, auto-expire |
+| cabling | `/api/cabling` | Connections, topology persistence, pathfinding |
+| acl | `/api/acl` | Resource-level grants (device, topology, reservation, secret) |
+| execution | `/api/execution` | Driver execution subprocess, NATS consumer and outbox producer (DLQ) |
+| ai-orchestrator | `/api/ai` | LLM topology generation, reservation assistant, recipe drafting (feature-gated; Anthropic or OpenAI-compatible provider) |
+| user-profile | `/api/user-profile` | Per-user preferences (saved filters, page sizes, extras) |
+| notifications | `/api/notifications` | NATS consumer + in-app notifications + prefs proxy |
+| integration | `/api/v1` | Versioned `/api/v1` reservation facade + outbound webhooks (NATS consumer) |
+| secrets | `/api/secrets` | Encrypted-at-rest credential store (envelope encryption under the env-supplied `SECRETS_KEK`, ACL-gated) |
+
+The gateway prefixes are the Traefik `PathPrefix` rules in `docker-compose.yml`; every other path goes to the frontend.
 
 Each service has its own Docker container, its own Alembic migration chain, and its own `app/config.py` settings.
 
 One more container is not a service: the `restarter` (`infra/restarter/`), a standard-library HTTP server that holds the Docker socket so the gateway-routed config service does not. Its only caller is the config service's Save and Restart, over `herd-ctl`, an internal network only the two of them join; it restarts the services that read `config.json` in its own compose project ([ADR 0017](design/0017-config-restart-without-the-docker-socket.md)).
+
+A second one is the `socket-proxy` (`wollomatic/socket-proxy`, issue #1424): Traefik discovers its routes from container labels through it rather than through a mounted Docker socket. It holds the socket and forwards only GET requests for ping, the daemon version, the container list, one container's inspect, and the event stream, refusing every other request, so the gateway, which parses every outside request, can read container labels but cannot create, start, stop, or exec into a container or read a container's files. Only Traefik and the proxy join its network, `herd-sock`, which is internal ([ADR 0017](design/0017-config-restart-without-the-docker-socket.md), addendum).
 
 ## Cross-cutting technology
 
@@ -35,8 +39,24 @@ One more container is not a service: the `restarter` (`infra/restarter/`), a sta
 - **TypeScript + React 19** for the frontend; React Flow for the topology canvas; Zustand + TanStack Query for state.
 - **uv workspace** manages Python deps; `herd-common` is the shared package with auth factory, logging, retry, and config-loader utilities, plus single copies of shared rules: `public_address` (the public-address predicate behind webhook destinations and the assistant's web documentation fetch), `config_redaction` (masking a driver call's stored keyword arguments, and the stored configurations and run rows the assistant relays to the model provider), and `rehearsal` (the rolled-back session every bulk import dry run runs on).
 - **Alembic** for migrations. Unit tests use `Base.metadata.create_all` and don't run migrations; integration/prod do.
-- **Traefik v3** for TLS termination and path-prefix routing. File provider dynamic config.
+- **Traefik v3** for TLS termination and path-prefix routing. File provider dynamic config; the Docker provider reads container labels through the GET-only socket proxy.
 - **Docker Compose** is the target; each service has a Dockerfile.
+
+The stack at a glance:
+
+| Layer | Technology |
+|---|---|
+| Backend services | Python 3.12, FastAPI, SQLAlchemy 2.x (async), Alembic |
+| Package manager | `uv` with workspace support |
+| Database | PostgreSQL 16 (schema-per-service) |
+| Async events | NATS JetStream |
+| Gateway and TLS | Traefik v3; a self-signed certificate `make certs` generates per checkout, or one the operator supplies ([FRESH_SETUP.md](../FRESH_SETUP.md), step 3) |
+| Object storage | Local filesystem (default) or MinIO (S3-compatible, optional) for driver packages |
+| Frontend | React 19, TypeScript, Vite |
+| Topology editor | React Flow (`@xyflow/react`) |
+| State management | Zustand, TanStack Query |
+| UI | Tailwind CSS 4, with the project's own components under `frontend/src/components/ui/` |
+| Auth | The auth service's own JWTs (bcrypt, PyJWT) |
 
 ## Auth and RBAC
 
@@ -455,6 +475,8 @@ The **notifications** service consumes two NATS streams with distinct durable co
 ## Deployment
 
 Docker Compose for local dev and small prod deployments. Traefik is the only TLS-terminating component; backend services speak plain HTTP on the Docker network. PostgreSQL and NATS are single-node in the default compose; cluster them manually for HA. NATS carries no broker authentication, so its host port bindings (4222, 8222) and Postgres's (`POSTGRES_PORT`, default 5433) are loopback-only in `docker-compose.yml`, matching the Traefik dashboard's loopback bind (issue #708); reach either from a remote host through an SSH port-forward or `docker compose exec`, never by widening the compose binding.
+
+Browser security headers are the gateway's job too (issue #1332): a Traefik headers middleware attached to the HTTPS entry point sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: same-origin` on every router, and the frontend router alone adds an enforcing `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`). The API routers carry no policy because each service's Swagger page loads its script from a CDN; there is no HSTS while the certificate is self-signed. Both middlewares are in `infra/traefik/dynamic.yml`; the policy's sources and their reasons are in [OPERATIONS.md](OPERATIONS.md#browser-security-headers).
 
 Container health: `docker compose ps` shows per-service `(healthy)` state. Each backend has `GET /health` returning 200 when the DB is reachable and essential startup tasks completed.
 

@@ -420,7 +420,9 @@ GET /api/acl/grants
 Authorization: Bearer <admin-token>
 ```
 
-Supports query filters: `group_id`, `resource_type`, `resource_id`.
+Supports query filters: `group_id`, `resource_type`, `resource_id`. A `resource_type`
+outside the values a grant takes answers 422, as the check does, never an empty list;
+leaving the filter out lists every type.
 
 ### Create a grant
 
@@ -517,7 +519,9 @@ GET /api/acl/resources?user_id=<uuid>&resource_type=device&permission=view
 Authorization: Bearer <any-authenticated-token>
 ```
 
-Returns resource IDs the user can access with the given permission level.
+Returns resource IDs the user can access with the given permission level. A
+`resource_type` or `permission` outside the values a grant takes answers 422, as
+the check does, never an empty list.
 
 ### Check a permission (internal)
 
@@ -1223,11 +1227,32 @@ PUT /api/cabling/topologies/{topology_id}
 Authorization: Bearer <token>   # creator or admin
 Content-Type: application/json
 
-{ "name": "Updated Topology", "canvas_data": { "nodes": [...], "edges": [...] }, "description": "..." }
+{ "name": "Updated Topology", "canvas_data": { "nodes": [...], "edges": [...] }, "description": "...", "expected_revision": 4 }
 ```
 
 Every field is optional. The canvas field is `canvas_data`; an unknown field such as
 `data` is ignored.
+
+Issue #1813: every topology answer carries `revision`, the count of writes to the
+topology. `expected_revision` names the revision the caller read, and the update is
+written only while the stored topology still holds it; otherwise it is refused with
+HTTP 409 `{"error": "topology_changed", "message": "...", "current_revision": N}` and
+nothing is written. Read the topology again, or send the update again naming
+`current_revision` to replace what is stored. A `canvas_data` sent without
+`expected_revision` is accepted only while the topology has no stored canvas (a new
+topology's first canvas); otherwise it is refused with HTTP 428
+`{"error": "revision_required", "message": "..."}`. A rename sent without
+`expected_revision` has no precondition. The check runs after the 404 and the 403.
+
+A stored canvas that cannot be read makes `GET /api/cabling/topologies/{topology_id}`
+answer HTTP 409 `{"detail": "Stored canvas cannot be read; save a new canvas to replace
+it, or delete it", "current_revision": N}` instead of the topology, and a PUT that sends
+no canvas answers the same. The owner repairs the topology with a PUT that sends a
+canvas and names that `current_revision` as `expected_revision`, or deletes it. This
+route answers three 409s, told apart by `detail`: the precondition's is an object with
+`"error": "topology_changed"`, the canvas edit lock's (another user's live reservation
+holds the topology) is an object with `message` and `reservations` and no `error`, and
+the unreadable canvas's is a string.
 
 ### Delete a topology
 

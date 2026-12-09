@@ -471,7 +471,7 @@ async def test_a_load_derived_only_save_skips_the_lock_under_another_users_reser
     ) as lookup:
         resp = await user_client.put(
             f"/topologies/{topology_id}",
-            json={"canvas_data": reserved},
+            json={"canvas_data": reserved, "expected_revision": first.json()["revision"]},
             headers={"Authorization": "Bearer faketoken"},
         )
         assert resp.status_code == 200, resp.text
@@ -480,7 +480,10 @@ async def test_a_load_derived_only_save_skips_the_lock_under_another_users_reser
 
         moved = await user_client.put(
             f"/topologies/{topology_id}",
-            json={"canvas_data": _reserved_device_canvas("RESERVED", x=40)},
+            json={
+                "canvas_data": _reserved_device_canvas("RESERVED", x=40),
+                "expected_revision": resp.json()["revision"],
+            },
             headers={"Authorization": "Bearer faketoken"},
         )
         assert moved.status_code == 409
@@ -547,7 +550,7 @@ async def test_a_save_of_an_instantiated_topology_skips_version_and_lock(user_cl
     ) as lookup:
         resp = await user_client.put(
             f"/topologies/{topology_id}",
-            json={"canvas_data": sent},
+            json={"canvas_data": sent, "expected_revision": made.json()["revision"]},
             headers={"Authorization": "Bearer faketoken"},
         )
         assert resp.status_code == 200, resp.text
@@ -556,7 +559,7 @@ async def test_a_save_of_an_instantiated_topology_skips_version_and_lock(user_cl
         moved["nodes"][1]["position"] = {"x": 300, "y": 60}
         refused = await user_client.put(
             f"/topologies/{topology_id}",
-            json={"canvas_data": moved},
+            json={"canvas_data": moved, "expected_revision": resp.json()["revision"]},
             headers={"Authorization": "Bearer faketoken"},
         )
         assert refused.status_code == 409

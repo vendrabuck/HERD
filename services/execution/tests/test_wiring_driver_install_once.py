@@ -17,6 +17,7 @@ front of every action, are in `test_wiring_claim.py`.
 import os
 import subprocess
 import tempfile
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,8 @@ from app.services import driver_sandbox
 from app.services.nats_consumer import WIRING_DRIVER_ATTEMPTS, _run_driver_with_retry
 
 pytestmark = pytest.mark.timeout(60)
+
+SWITCH_ID = uuid.UUID("7d7d7d7d-1111-4222-8333-444444444444")
 
 PIP = ["python", "-I", "-B", "-m", "pip", "install"]
 
@@ -121,7 +124,7 @@ async def test_a_failed_install_is_tried_once_per_action_not_once_per_attempt(
     order = _spy(monkeypatch, pip_behaviour)
 
     ok, attempts, err, _result = await _run_driver_with_retry(
-        _package(FAILING_DRIVER), "login", {}, set()
+        _package(FAILING_DRIVER), "login", {}, set(), device_id=SWITCH_ID
     )
 
     assert (ok, attempts, err) == (False, WIRING_DRIVER_ATTEMPTS, "driver raised RuntimeError")
@@ -136,8 +139,8 @@ async def test_each_action_tries_the_install_once_again():
         mp.setattr(driver_sandbox.settings, "allow_driver_pip_install", True)
         order = _spy(mp, _times_out)
         package = _package(FAILING_DRIVER)
-        await _run_driver_with_retry(package, "login", {}, set())
-        await _run_driver_with_retry(package, "login", {}, set())
+        await _run_driver_with_retry(package, "login", {}, set(), device_id=SWITCH_ID)
+        await _run_driver_with_retry(package, "login", {}, set(), device_id=SWITCH_ID)
     assert order == (["pip"] + ["child"] * WIRING_DRIVER_ATTEMPTS) * 2
 
 
@@ -147,8 +150,8 @@ async def test_an_install_that_succeeds_is_not_repeated_by_the_next_action(monke
     order = _spy(monkeypatch, _installs)
     package = _package(PASSING_DRIVER)
 
-    first = await _run_driver_with_retry(package, "login", {}, set())
-    second = await _run_driver_with_retry(package, "login", {}, set())
+    first = await _run_driver_with_retry(package, "login", {}, set(), device_id=SWITCH_ID)
+    second = await _run_driver_with_retry(package, "login", {}, set(), device_id=SWITCH_ID)
 
     assert first[:3] == (True, 1, None)
     assert second[:3] == (True, 1, None)
@@ -163,7 +166,7 @@ async def test_no_install_runs_when_none_is_due_or_enabled(monkeypatch, flag, re
     order = _spy(monkeypatch, lambda cmd: pytest.fail("pip must not run"))
 
     ok, attempts, _err, _result = await _run_driver_with_retry(
-        _package(FAILING_DRIVER, requirements=requirements), "login", {}, set()
+        _package(FAILING_DRIVER, requirements=requirements), "login", {}, set(), device_id=SWITCH_ID
     )
 
     assert (ok, attempts) == (False, WIRING_DRIVER_ATTEMPTS)
@@ -187,7 +190,9 @@ async def test_every_attempt_is_run_without_the_sandbox_install():
         patch("app.services.nats_consumer._prepare_driver_dependencies", _prepare),
         patch("app.services.nats_consumer._run_sandbox", _sandbox),
     ):
-        ok, attempts, err, _result = await _run_driver_with_retry("/pkg", "login", {}, set())
+        ok, attempts, err, _result = await _run_driver_with_retry(
+            "/pkg", "login", {}, set(), device_id=SWITCH_ID
+        )
 
     assert (ok, attempts, err) == (False, WIRING_DRIVER_ATTEMPTS, "boom")
     assert calls == [("prepare", "/pkg")] + [("attempt", False)] * WIRING_DRIVER_ATTEMPTS

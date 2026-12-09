@@ -65,13 +65,13 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import nats_consumer
 from app.services.nats_consumer import (
-    TransientUpstreamError,
     _teardown_from_ledgers,
     handle_reservation_event,
     handle_wiring_changed,
     process_reservation_message,
 )
 from app.services.vlan_service import _derive_vlan_id
+from app.services.wiring.upstream import TransientUpstreamError
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine

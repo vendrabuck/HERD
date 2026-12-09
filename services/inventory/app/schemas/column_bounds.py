@@ -9,7 +9,9 @@ A value that passes an inventory request schema is one its column accepts
 - an integer field written to an `Integer` column is within Postgres's `integer`
   range (`INT32_MAX`);
 - a string field written to a text or varchar column holds no NUL character,
-  which neither type can store (`ColumnText`, `column_string`);
+  which neither type can store (`ColumnText`, `column_string`), refused by the ONE
+  shared refusal, `herd_common.column_text.refuse_nul`: one 422 item of type
+  `text_holds_nul` (INV-COL-2, the same item as INV-COL-6);
 - a value written to a `json` column holds no number that is not finite (NaN,
   Infinity, or -Infinity), which the column's input refuses (`JsonObject`,
   `refuse_non_finite`), and nests at most `JSON_OBJECT_MAX_DEPTH` levels deep, so the
@@ -23,20 +25,18 @@ Each refusal is the ordinary 422 item naming the field, with fixed wording.
 import math
 from typing import Annotated, Any
 
+# `ColumnText`, a string written to a `Text` column with no length bound of its own, is
+# herd_common's type, re-exported (the redundant alias marks it so) so inventory's
+# schemas take every column type from this one module.
+from herd_common.column_text import ColumnText as ColumnText
+from herd_common.column_text import refuse_nul
 from herd_common.json_depth import refuse_too_deep
 from pydantic import AfterValidator, Field
 
 # Postgres `integer` is a signed 32-bit integer.
 INT32_MAX = 2**31 - 1
 
-NUL_CHARACTER_MESSAGE = "must not contain a NUL character"
 NON_FINITE_NUMBER_MESSAGE = "must not hold a number that is not finite (NaN or Infinity)"
-
-
-def _refuse_nul(value: str) -> str:
-    if "\x00" in value:
-        raise ValueError(NUL_CHARACTER_MESSAGE)
-    return value
 
 
 def _holds_non_finite(value: Any) -> bool:
@@ -63,9 +63,6 @@ def refuse_non_finite(value: Any) -> Any:
     return value
 
 
-# A string written to a `Text` column: no length bound of its own.
-ColumnText = Annotated[str, AfterValidator(_refuse_nul)]
-
 # A JSON object written to a `json` column (`field_data`): holding no number that is
 # not finite, and nested at most JSON_OBJECT_MAX_DEPTH levels deep (judged second, so
 # a value the first rule refuses keeps its refusal).
@@ -75,7 +72,9 @@ JsonObject = Annotated[
 
 
 def column_string(length: int, *, min_length: int | None = None) -> Any:
-    """A string written to a `String(length)` column."""
+    """A string written to a `String(length)` column: the bound sits before the NUL
+    refusal, as in `herd_common.column_text.column_text`, so a value too long is
+    `string_too_long` whether or not it holds a NUL."""
     return Annotated[
-        str, Field(min_length=min_length, max_length=length), AfterValidator(_refuse_nul)
+        str, Field(min_length=min_length, max_length=length), AfterValidator(refuse_nul)
     ]

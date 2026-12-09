@@ -189,6 +189,24 @@ describe("TemplateEditorPage (create flow)", () => {
     expect(options.some((o) => o?.includes("Proxmox Lab"))).toBe(true);
   });
 
+  it("each driver and hypervisor option names it through its isolate, the value its id (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    mockUseDrivers.mockReturnValue({
+      data: [
+        { ...DEVICE_DRIVER, name: "Ju\u2069\u202Enos" },
+        { ...HYPERVISOR_DRIVER, name: "Pr\u2029\u2067ox" },
+      ],
+    });
+    mockUseHypervisors.mockReturnValue({ data: [{ ...HYPERVISOR, name: "Lab\u202E-1" }] });
+    renderEditor();
+    const label = (select: HTMLElement, value: string) =>
+      Array.from(select.querySelectorAll("option")).find((o) => o.value === value)?.textContent;
+    expect(label(screen.getByLabelText("Driver"), "d1")).toBe("\u2068Ju\u202Enos\u2069 (Management)");
+    fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });
+    expect(label(screen.getByLabelText("Recipe Driver"), "d2")).toBe("\u2068Pr \u2067ox\u2069\u2069 (Hypervisor)");
+    expect(label(screen.getByLabelText("Hypervisor"), "h1")).toBe("\u2068Lab\u202E-1\u2069 (proxmox)");
+  });
+
   it("dynamic type: does not require vendor/model (identity)", () => {
     renderEditor();
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "dynamic" } });

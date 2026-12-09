@@ -2,6 +2,7 @@ import { isAxiosError } from "axios";
 import type { AICommitTopologyUnwireableDetail } from "@/types/ai.types";
 import { isUnreadableAnswer } from "@/api/answerGuard";
 import { ownValue } from "@/lib/ownValue";
+import { isolated } from "@/lib/operatorText";
 
 /**
  * The raw `detail` of an axios error's response body, typed `unknown` on
@@ -352,11 +353,12 @@ export function topologyMixedTypesDetail(err: unknown): TopologyMixedTypesDetail
 
 /**
  * Render the mixed-types detail as one toast: the server's sentence, then one
- * "TYPE: template, template" line per type.
+ * "TYPE: template, template" line per type. Each template name goes through
+ * `isolated` (issue #1854), so none breaks its line or reorders the list.
  */
 export function formatMixedTypesDetail(detail: TopologyMixedTypesDetail): string {
   const lines = detail.groups.map(
-    (group) => `${group.topology_type}: ${group.templates.join(", ")}`,
+    (group) => `${group.topology_type}: ${group.templates.map(isolated).join(", ")}`,
   );
   const message = detail.message || "The proposal mixes physical and cloud devices.";
   return lines.length > 0 ? `${message}\n${lines.join("\n")}` : message;
@@ -364,10 +366,11 @@ export function formatMixedTypesDetail(detail: TopologyMixedTypesDetail): string
 
 /**
  * Render the detail as the text of one error toast: the server's sentence,
- * then one "source role to target role" line per unwireable pair.
+ * then one "source role to target role" line per unwireable pair. Each role
+ * name goes through `isolated` (issue #1854).
  */
 export function formatUnconnectableDetail(detail: TopologyUnconnectableDetail): string {
-  const lines = detail.pairs.map((pair) => `${pair.source_role} to ${pair.target_role}`);
+  const lines = detail.pairs.map((pair) => `${isolated(pair.source_role)} to ${isolated(pair.target_role)}`);
   const message = detail.message || "The proposed topology cannot be wired in this lab.";
   return lines.length > 0 ? `${message}\n${lines.join("\n")}` : message;
 }
@@ -416,6 +419,31 @@ export function topologyInUseDetail(err: unknown): TopologyInUseDetail | null {
       d.error === "topology_in_use" &&
       Array.isArray(d.reservation_ids) &&
       d.reservation_ids.every((id) => typeof id === "string"),
+  );
+}
+
+/**
+ * cabling's refusal of a topology save whose precondition no longer holds
+ * (issue #1813, TOPO-EDIT-7): the topology was written after the canvas was
+ * read. `current_revision` is the stored revision a save over it must name.
+ * The edit lock's 409 (TOPO-EDIT-4) carries no `error`, so it never matches.
+ */
+export interface TopologyChangedDetail {
+  error: "topology_changed";
+  message: string;
+  current_revision: number;
+}
+
+/** Narrows a topology save error to the precondition's 409; null for any other shape. */
+export function topologyChangedDetail(err: unknown): TopologyChangedDetail | null {
+  return structuredDetail<TopologyChangedDetail>(
+    err,
+    409,
+    (d) =>
+      d.error === "topology_changed" &&
+      typeof d.current_revision === "number" &&
+      Number.isInteger(d.current_revision) &&
+      d.current_revision >= 0,
   );
 }
 

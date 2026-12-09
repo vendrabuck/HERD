@@ -32,6 +32,24 @@ FROM frrouting/frr@sha256:990e83490108b686fd6df3b1cafa6bdbb2714acb00eedb9a896939
 # To bump: rebuild without the pin first to see what version
 # `apk add --no-cache openssh` resolves to on the then-current base image,
 # then pin that exact string.
+#
+# Daemon log files (issue #1837): zebra and staticd each write their own log to
+# a file under /var/log/frr, so the reason a daemon exits is on record. A
+# nightly run lost zebra one second after boot and nothing said why. The files
+# are named on each daemon's command line (`--log file:<path>`, appended to
+# zebra_options and staticd_options in /etc/frr/daemons, which frrcommon.sh
+# passes to every start and every watchfrr restart), NOT through an frr.conf:
+# - frrcommon.sh starts every daemon with `-d`, and a daemon in that mode points
+#   its stdout and stderr at /dev/null, so `log stdout` would record nothing;
+# - an /etc/frr/frr.conf would switch every `write memory` to the integrated
+#   config and change what a save prints, which the frr_mgmt driver and its
+#   live tests read.
+# A daemon opens its command-line log file at startup while it still runs as
+# root, before it drops to the frr user, and appends to it across restarts.
+# The base image has no /var/log/frr, so it is created here and given to frr,
+# as the image does for /var/run/frr. The two grep checks fail the build if a
+# new base image renames either options line and the sed calls match nothing.
+# make _collect-nos-lab-diagnostics collects both files.
 RUN apk add --no-cache openssh=9.0_p1-r6 \
  && ssh-keygen -A \
  && adduser -D -s /usr/bin/vtysh netadmin \
@@ -42,7 +60,13 @@ RUN apk add --no-cache openssh=9.0_p1-r6 \
  && chown frr:frr /etc/frr/vtysh.conf \
  && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
  && sed -i 's/^staticd=.*/staticd=yes/' /etc/frr/daemons \
- && sed -i 's/^zebra=.*/zebra=yes/' /etc/frr/daemons
+ && sed -i 's/^zebra=.*/zebra=yes/' /etc/frr/daemons \
+ && mkdir -p /var/log/frr \
+ && chown frr:frr /var/log/frr \
+ && sed -i 's|^zebra_options="\(.*\)"$|zebra_options="\1 --log file:/var/log/frr/zebra.log"|' /etc/frr/daemons \
+ && sed -i 's|^staticd_options="\(.*\)"$|staticd_options="\1 --log file:/var/log/frr/staticd.log"|' /etc/frr/daemons \
+ && grep -qx 'zebra_options=".* --log file:/var/log/frr/zebra.log"' /etc/frr/daemons \
+ && grep -qx 'staticd_options=".* --log file:/var/log/frr/staticd.log"' /etc/frr/daemons
 
 COPY start.sh /usr/local/bin/start.sh
 RUN chmod +x /usr/local/bin/start.sh

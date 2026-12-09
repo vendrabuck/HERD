@@ -19,6 +19,7 @@ import type {
   SectionDefinition,
 } from "@/types/template.types";
 import { errorDetail } from "@/lib/errors";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
@@ -154,8 +155,12 @@ export function TemplateEditorPage() {
       if (suggestion.part_number) {
         setPartNumber(suggestion.part_number);
       }
+      // The vendor and model come from an AI answer the typed template name
+      // steers, so each goes through `isolated` and the toast breaks a long
+      // one (issue #1854).
       toast.success(
-        `Suggested: ${suggestion.vendor}, ${suggestion.model} (confidence: ${suggestion.confidence})`,
+        `Suggested: ${isolated(suggestion.vendor)}, ${isolated(suggestion.model)} (confidence: ${suggestion.confidence})`,
+        { className: BREAK_ANYWHERE_CLASS },
       );
     } catch (err: unknown) {
       const msg = errorDetail(err, "Failed to suggest identity");
@@ -559,8 +564,10 @@ export function TemplateEditorPage() {
                           : d.connection_type !== "Hypervisor",
                       )
                       .map((d) => (
+                        // An option's label takes text only: the driver's name
+                        // goes through `isolated`, the value stays the id (issue #1854).
                         <option key={d.id} value={d.id}>
-                          {d.name} ({d.connection_type})
+                          {isolated(d.name)} ({d.connection_type})
                         </option>
                       ))}
                   </select>
@@ -601,7 +608,7 @@ export function TemplateEditorPage() {
                     <option value="">Select a hypervisor</option>
                     {hypervisors?.map((h) => (
                       <option key={h.id} value={h.id}>
-                        {h.name} ({h.hypervisor_type})
+                        {isolated(h.name)} ({h.hypervisor_type})
                       </option>
                     ))}
                   </select>
@@ -820,9 +827,15 @@ export function TemplateEditorPage() {
                     {existing?.template_type === "dynamic" ? "Recipe Driver" : "Driver"}
                   </p>
                   <p className="text-sm text-gray-600">
-                    {existing?.driver_name
-                      ? `${existing.driver_name} (${existing.connection_type})`
-                      : "-"}
+                    {existing?.driver_name ? (
+                      // The driver's name is operator text, in its own <bdi> (issue #1854).
+                      <>
+                        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(existing.driver_name)}</bdi>
+                        {` (${existing.connection_type})`}
+                      </>
+                    ) : (
+                      "-"
+                    )}
                   </p>
                 </div>
                 {existing?.template_type === "dynamic" && (
