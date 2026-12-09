@@ -12,6 +12,7 @@ import type {
   ForkSaveResult,
   ForkVersionDetail,
   ForkVersionRestoreResult,
+  LongRunningDeclaration,
   PurposeBackfillResponse,
   PurposeCategoriesResponse,
   PurposeClassifyResponse,
@@ -271,6 +272,67 @@ export function useUpdateReservation() {
     // read again without waiting (issue #1799).
     onSuccess: (updated) => {
       queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
+  });
+}
+
+// --- The holder's long-running test declaration (issue #1943) ---------------
+// Owner only, PENDING or ACTIVE only (RES-LONGRUN-1, RES-LONGRUN-2). Each answer
+// is the stored reservation, written into the reservation's own cache entry
+// before the mutation settles, so the detail modal shows it (and the Clear it
+// offers is gone after a clear) while the lists are read again without waiting.
+
+async function declareLongRunning({
+  id,
+  note,
+}: {
+  id: string;
+  note: string | null;
+}): Promise<Reservation> {
+  const body: LongRunningDeclaration = { note };
+  const resp = await apiClient.put<Reservation>(`/reservations/${id}/long-running`, body);
+  return resp.data;
+}
+
+async function clearLongRunning(id: string): Promise<Reservation> {
+  const resp = await apiClient.delete<Reservation>(`/reservations/${id}/long-running`);
+  return resp.data;
+}
+
+export const LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the long-running test may have been cleared. Check the list before trying again.";
+
+export function useDeclareLongRunning() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: declareLongRunning,
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+      toast.success("Long-running test saved");
+    },
+    onError: (err) => {
+      toast.error(errorDetail(err, "Failed to save the long-running test"));
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
+  });
+}
+
+export function useClearLongRunning() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: clearLongRunning,
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+      toast.success("Long-running test cleared");
+    },
+    // The route answers its 401 and 422 before its one UPDATE, a 409 or 404 after
+    // it only when the UPDATE changed nothing, and has no 503 of its own, so the
+    // shared removal rule holds (issue #1782).
+    onError: (err) => {
+      toastRemovalFailure(err, LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT, "Failed to clear the long-running test");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });

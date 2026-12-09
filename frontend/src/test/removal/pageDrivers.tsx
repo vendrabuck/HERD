@@ -698,6 +698,41 @@ export const PAGE_DRIVERS: Record<string, PageDriver> = {
     fallback: "Failed to release reservation",
     lost: lostText("the reservation", "released"),
   },
+  "components/reservations/LongRunningSection.tsx#useClearLongRunning": {
+    element: () => <ReservationsPage />,
+    path: "/reservations",
+    entry: "/reservations",
+    read: {
+      path: "/api/reservations/",
+      answer: () => page([DECLARED_RESERVATION]),
+      after: () => page([RESERVATION]),
+    },
+    others: longRunningModalReads,
+    removal: {
+      method: "delete",
+      path: "/api/reservations/:id/long-running",
+      ok: () => {
+        longRunningCleared = true;
+        return HttpResponse.json(RESERVATION);
+      },
+    },
+    start: async (repeat) => {
+      const modal = await openReservationModal(repeat);
+      if (!modal) return;
+      const clear = repeat
+        ? modal.queryByRole("button", { name: "Clear long-running test" })
+        : await modal.findByRole("button", { name: "Clear long-running test" });
+      if (clear && !(clear as HTMLButtonElement).disabled) fireEvent.click(clear);
+    },
+    done: { toast: "Long-running test cleared" },
+    shown: () => {
+      const open = screen.queryByRole("button", { name: "res-0001, open reservation: lab work" });
+      const row = open?.closest("tr");
+      return !!row && within(row as HTMLElement).queryByText("Long-running test") === null;
+    },
+    fallback: "Failed to clear the long-running test",
+    lost: lostText("the long-running test", "cleared"),
+  },
   "pages/admin/ApiTokensPage.tsx#useRevokeApiToken": {
     element: () => <ApiTokensPage />,
     path: "/admin/api-tokens",
@@ -942,6 +977,28 @@ function modalReads(): HttpHandler[] {
   return [
     http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
     http.get("/api/reservations/:id", () => HttpResponse.json(RESERVATION)),
+  ];
+}
+
+const DECLARED_RESERVATION = {
+  ...RESERVATION,
+  long_running_declared_at: NOW,
+  long_running_note: "week-long soak",
+};
+
+// Whether the server took the long-running clear: the reservation read by id
+// answers the declared row until it did, and the cleared row after. Reset each
+// time the driver's reads are set up.
+let longRunningCleared = false;
+
+/** The detail modal's reads for the long-running clear, the reservation by id as stored. */
+function longRunningModalReads(): HttpHandler[] {
+  longRunningCleared = false;
+  return [
+    http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
+    http.get("/api/reservations/:id", () =>
+      HttpResponse.json(longRunningCleared ? RESERVATION : DECLARED_RESERVATION),
+    ),
   ];
 }
 

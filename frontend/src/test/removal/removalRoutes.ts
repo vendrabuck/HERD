@@ -22,7 +22,8 @@
  *
  * - `moved`: moved to the removal outcome helpers by issue #1782 (the two
  *   apply job cancels by issue #1812, the two version restores by issue
- *   #1813);
+ *   #1813), or written with them from the start (the long-running clear,
+ *   issue #1943);
  * - `already`: used them before issue #1782 (its own tests pin it);
  * - `left`: not moved, for the reason `left` gives.
  */
@@ -301,6 +302,17 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     rule: "4xx-or-503",
     why: "as on the Reservations page; the hook shows the outcome",
     repeatGuard: `the modal closes on a success; ${RESERVATION_ROW_GUARD}`,
+    status: "moved",
+  },
+  {
+    caller: "components/reservations/LongRunningSection.tsx",
+    hook: "useClearLongRunning",
+    request: "DELETE /api/reservations/{id}/long-running",
+    route: "services/reservations/app/routers/reservations.py clear_reservation_long_running",
+    rule: "4xx-or-503",
+    why: "401 and 422 before its one conditional UPDATE and commit, and a 404 (not the caller's) or 409 (not PENDING or ACTIVE) after it only when the UPDATE changed nothing; no 503 of its own; a clear of an undeclared reservation answers 200 and changes nothing",
+    repeatGuard:
+      "Save and Clear are disabled while a declare or clear is out; the answer is written into the reservation's own cache entry before the clear settles, so the detail modal shows it undeclared and offers no Clear",
     status: "moved",
   },
   {

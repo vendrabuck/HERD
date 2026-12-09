@@ -16,7 +16,12 @@ import { useAIStatus } from "@/api/ai";
 import { useAuthStore } from "@/stores/authStore";
 import { errorDetail, purposeClassifyRefusal } from "@/lib/errors";
 import { isAdminRole } from "@/lib/roles";
-import { canCancelAs, canClassifyPurpose, canReleaseAs } from "@/lib/reservationStatus";
+import {
+  canCancelAs,
+  canClassifyPurpose,
+  canDeclareLongRunningAs,
+  canReleaseAs,
+} from "@/lib/reservationStatus";
 import {
   PURPOSE_CLASSIFY_ALREADY_SUGGESTED_MESSAGE,
   PURPOSE_CLASSIFY_DISABLED_MESSAGE,
@@ -37,6 +42,7 @@ import { ReservationWiringTab } from "./ReservationWiringTab";
 import { AIApplyConfirmModal } from "./AIApplyConfirmModal";
 import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
+import { LongRunningSection } from "./LongRunningSection";
 import { PurposeCategoryTag } from "./PurposeCategoryTag";
 import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
@@ -368,6 +374,10 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 </button>
               </div>
             )}
+            <LongRunningSection
+              reservation={reservation}
+              canEdit={canDeclareLongRunningAs(reservation, user)}
+            />
             <div className="flex justify-between">
               <span className="text-gray-500">Topology</span>
               <span className="text-xs px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
