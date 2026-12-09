@@ -286,21 +286,16 @@ async def _run(client: AIClient, dispatcher, *, streaming: bool, max_iterations:
 
 
 @pytest.mark.parametrize("provider_class", [_Replies, _StreamedReplies])
-async def test_a_final_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder(
-    provider_class,
-):
-    """A reply that ends the loop (not stop_reason tool_use) is kept as it came, so a
-    tool call in it is kept too: with the placeholder when its input is too deep."""
+async def test_a_final_reply_holding_a_deep_tool_call_keeps_no_call(provider_class):
+    """A reply that ends the loop (not stop_reason tool_use) is kept without its tool
+    calls (AI-LOOP-9), so a deep input in one is kept neither whole nor withheld."""
     deep = ToolUseBlock(id="toolu_9", name="get_device", input=_input(500, "list"))
     provider = provider_class([_reply([TextBlock(text="Done."), deep])])
     client = AIClient(provider=provider, max_tokens=64)
 
     result = await _run(client, _NoDispatch(), streaming=provider_class is _StreamedReplies)
 
-    assert result.segments[-1].assistant_blocks == [
-        TextBlock(text="Done."),
-        ToolUseBlock(id="toolu_9", name="get_device", input=PLACEHOLDER),
-    ]
+    assert result.segments[-1].assistant_blocks == [TextBlock(text="Done.")]
 
 
 class _Results:
@@ -313,11 +308,9 @@ class _Results:
 
 
 @pytest.mark.parametrize("provider_class", [_Replies, _StreamedReplies])
-async def test_the_forced_closing_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder(
-    provider_class,
-):
+async def test_the_forced_closing_reply_holding_a_deep_tool_call_keeps_no_call(provider_class):
     """After the iteration cap the closing call offers no tools; a tool call in its
-    reply is still kept with the placeholder."""
+    reply is not kept (AI-LOOP-9), whatever its depth."""
     shallow = ToolUseBlock(id="toolu_1", name="get_device", input={"device_id": DEVICE})
     deep = ToolUseBlock(id="toolu_9", name="get_device", input=_input(64, "dict"))
     provider = provider_class(
@@ -334,10 +327,8 @@ async def test_the_forced_closing_reply_holding_a_deep_tool_call_is_kept_with_th
     )
 
     assert dispatcher.dispatched == ["get_device"]
-    assert result.segments[-1].assistant_blocks == [
-        TextBlock(text="Out of budget."),
-        ToolUseBlock(id="toolu_9", name="get_device", input=PLACEHOLDER),
-    ]
+    assert result.segments[0].assistant_blocks == [shallow]
+    assert result.segments[-1].assistant_blocks == [TextBlock(text="Out of budget.")]
 
 
 # --- The proposal of the generate route (AI-GEN-17) ----------------------------------

@@ -47,7 +47,11 @@ from app.services.llm_provider import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from app.services.tools import mask_replayed_tool_result, withhold_deep_tool_inputs
+from app.services.tools import (
+    mask_replayed_tool_result,
+    withhold_deep_tool_inputs,
+    without_unanswered_tool_calls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +204,31 @@ async def load_messages(db: AsyncSession, *, conversation_id: uuid.UUID) -> list
     for row in rows:
         role = "assistant" if row.role == MessageRole.ASSISTANT else "user"
         messages.append(Message(role=role, content=_blocks_from_json(row.content_blocks)))
-    return _mask_replayed_tool_results(messages)
+    return _mask_replayed_tool_results(_drop_unanswered_replayed_calls(messages))
+
+
+def _drop_unanswered_replayed_calls(messages: list[Message]) -> list[Message]:
+    """`messages` with every tool_use block that the message right after it does not
+    answer with a tool_result of the same id left out (issue #1929, AI-LOOP-9): a turn
+    stored before the loop dropped the calls of a reply that ended it holds such a
+    call, and either provider refuses the whole history while it is resent. A paired
+    call, the only kind the loop stores now, is kept as stored, and so is every other
+    block. Returns new Message objects; rows are not changed."""
+    repaired: list[Message] = []
+    for index, message in enumerate(messages):
+        if message.role == "assistant":
+            following = messages[index + 1] if index + 1 < len(messages) else None
+            answered = (
+                {b.tool_use_id for b in following.content if isinstance(b, ToolResultBlock)}
+                if following is not None and following.role == "user"
+                else set()
+            )
+            message = Message(
+                role=message.role,
+                content=without_unanswered_tool_calls(message.content, answered),
+            )
+        repaired.append(message)
+    return repaired
 
 
 def _mask_replayed_tool_results(messages: list[Message]) -> list[Message]:
