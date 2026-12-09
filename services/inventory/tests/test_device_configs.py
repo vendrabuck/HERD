@@ -1844,3 +1844,158 @@ async def test_a_version_of_another_device_answers_as_an_unknown_version(
 
         answered = await call(sibling, foreign, foreign)
     assert answered.status_code == own_status, answered.text
+
+
+# --- A published schema the library cannot judge with (CFG-SCHEMA-5, issue #1923) ---
+#
+# Execution's config-schema answer is served through the real
+# `published_schema_for_device` (its httpx client routed through a MockTransport,
+# the idiom of test_published_schema.py), so the whole create path runs: the fetch,
+# the validator, the fallback. The client answers a raised error as the 500 a real
+# server would, which is what a cyclic `$ref` answered before the fix.
+
+_UNJUDGEABLE_MARKER = "drv-marker-71aa"
+
+_UNJUDGEABLE_SCHEMAS = {
+    "ref-to-root": {"title": _UNJUDGEABLE_MARKER, "$ref": "#"},
+    "allof-ref-to-root": {"title": _UNJUDGEABLE_MARKER, "allOf": [{"$ref": "#"}]},
+    "defs-a-to-b-to-a": {
+        "title": _UNJUDGEABLE_MARKER,
+        "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+        "$ref": "#/$defs/a",
+    },
+    "ref-to-a-missing-target": {"title": _UNJUDGEABLE_MARKER, "$ref": "#/$defs/missing"},
+    "ref-to-a-list": {"title": _UNJUDGEABLE_MARKER, "required": ["x"], "$ref": "#/required"},
+}
+_UNJUDGEABLE_CLASS = {
+    "ref-to-root": "RecursionError",
+    "allof-ref-to-root": "RecursionError",
+    "defs-a-to-b-to-a": "RecursionError",
+    "ref-to-a-missing-target": "_WrappedReferencingError",
+    "ref-to-a-list": "AttributeError",
+}
+
+
+@pytest.fixture
+async def answering_client():
+    """The admin client, but a raised error is answered as a 500, as a server would."""
+    from app.services import published_schema
+
+    published_schema._invalidate_memo()
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user_payload] = override_admin
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
+    published_schema._invalidate_memo()
+
+
+def _execution_publishes(monkeypatch, schema: dict) -> list[str]:
+    """Execution's internal config-schema route answers `schema` for every driver."""
+    import httpx
+
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json={"has_schema": True, "schema": schema})
+
+    real_client = httpx.AsyncClient
+
+    class Routed(real_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr("app.services.published_schema.httpx.AsyncClient", Routed)
+    return asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(_UNJUDGEABLE_SCHEMAS))
+async def test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog, shape
+):
+    """The write answers what the registry answers: 201 for a config the registry
+    takes, its 422 for one it refuses, never a 500. One WARNING names the failure's
+    class only; nothing the driver wrote reaches an answer or a log line."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    asked = _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS[shape])
+
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"bogus": 1}}
+        )
+
+    assert asked, "the published schema was never read"
+    assert taken.status_code == 201, taken.text
+    assert taken.json()["config"] == {"vlan": 10}
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": f"device '{name}': config failed schema validation at the top level: "
+            "does not allow the field 'bogus'"
+        },
+    )
+    fallbacks = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Driver-published")
+    ]
+    assert fallbacks == 2 * [
+        f"Driver-published schema for device {name} is unusable "
+        f"(published schema could not judge the config ({_UNJUDGEABLE_CLASS[shape]})); "
+        "falling back to the registry"
+    ]
+    assert _UNJUDGEABLE_MARKER not in taken.text + refused.text
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
+    versions = await client.get(f"/devices/{device_id}/config-versions")
+    assert versions.json()["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry(
+    answering_client, monkeypatch
+):
+    """The restore re-validates through the same helper, so it falls back the same way."""
+    client = answering_client
+    device_id = await _create_device(client)
+    _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS["ref-to-root"])
+    created = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+    )
+    assert created.status_code == 201, created.text
+    restored = await client.post(
+        f"/devices/{device_id}/config-versions/{created.json()['id']}/restore", json={}
+    )
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["config"] == {"vlan": 10}
+
+
+@pytest.mark.asyncio
+async def test_a_self_referencing_published_schema_judges_a_config_at_the_bound(
+    answering_client, monkeypatch
+):
+    """A healthy recursive schema still judges, through the route, a config as deep as
+    the route takes (63 levels), and it is the published schema that judged: the
+    registry refuses the field `a`."""
+    client = answering_client
+    device_id = await _create_device(client)
+    _execution_publishes(
+        monkeypatch,
+        {"type": "object", "properties": {"a": {"$ref": "#"}}, "additionalProperties": False},
+    )
+    config: dict = {}
+    for _ in range(62):
+        config = {"a": config}
+    taken = await client.post(f"/devices/{device_id}/config-versions", json={"config": config})
+    assert taken.status_code == 201, taken.text
+    refused = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"a": {"b": 1}}}
+    )
+    assert refused.status_code == 422
+    assert refused.json()["detail"].endswith("at a: does not allow the field 'b'")

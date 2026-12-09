@@ -1,0 +1,215 @@
+"""A configure on a driver whose published schema the schema library cannot judge with
+is judged by the registry (CFG-SCHEMA-5, CFG-SCHEMA-12, issue #1923).
+
+Before issue #1923 a cyclic `$ref` in the stored schema made the validator raise
+`RecursionError`, which no caller anticipated: the run-wide guard ended every
+`configure` on that driver `FAILED` with `execution failed: RecursionError`, whatever
+the arguments. A `$ref` the library cannot follow ended it the same way with the
+library's own class. The validator now raises `PublishedSchemaError` for each, so the
+configure falls back to the registry: arguments the registry takes reach the driver,
+arguments it refuses answer its 422.
+
+Functional, through `POST /execute/internal` with the real `get_driver_config_schema`
+reading a seeded driver cache row; the device reads, the driver load, and the sandbox
+are patched.
+"""
+
+import json
+import logging
+import uuid
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from app.database import Base, get_db
+from app.main import app
+from app.models.driver_cache import DriverCache
+from app.models.execution_run import ExecutionRun
+from app.routers import executions as ex_router
+from app.routers.executions import _require_internal_token
+from app.services import execution_service as ex_service
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+
+# Written into every stored schema: no answer, row, or log record may carry it.
+MARKER = "drv-marker-9e42"
+
+SCHEMAS = {
+    "ref-to-root": {"title": MARKER, "$ref": "#"},
+    "allof-ref-to-root": {"title": MARKER, "allOf": [{"$ref": "#"}]},
+    "defs-a-to-b-to-a": {
+        "title": MARKER,
+        "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+        "$ref": "#/$defs/a",
+    },
+    "ref-to-a-missing-target": {"title": MARKER, "$ref": "#/$defs/missing"},
+    "ref-to-a-number": {"title": MARKER, "minimum": 1, "$ref": "#/minimum"},
+}
+FAILURE_CLASS = {
+    "ref-to-root": "RecursionError",
+    "allof-ref-to-root": "RecursionError",
+    "defs-a-to-b-to-a": "RecursionError",
+    "ref-to-a-missing-target": "_WrappedReferencingError",
+    "ref-to-a-number": "TypeError",
+}
+
+
+@pytest.fixture(autouse=True)
+async def setup_db():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+async def _override_get_db():
+    async with TestSessionLocal() as session:
+        yield session
+
+
+@pytest.fixture
+async def client():
+    app.dependency_overrides[_require_internal_token] = lambda: None
+    app.dependency_overrides[get_db] = _override_get_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
+
+
+async def _seed(schema: dict) -> uuid.UUID:
+    """A driver cache row holding the schema a load captured."""
+    driver_id = uuid.uuid4()
+    async with TestSessionLocal() as session:
+        session.add(
+            DriverCache(
+                driver_id=driver_id,
+                sha256="abc",
+                local_path="/tmp/driver",
+                config_schema_json=json.dumps(schema),
+            )
+        )
+        await session.commit()
+    return driver_id
+
+
+def _wire(monkeypatch, driver_id: uuid.UUID) -> MagicMock:
+    device = {
+        "id": str(uuid.uuid4()),
+        "name": "r1",
+        "driver_id": str(driver_id),
+        "driver_sha256": "abc",
+        "driver_filename": "driver.zip",
+        "connection_type": "Management",
+        "template_id": str(uuid.uuid4()),
+    }
+    monkeypatch.setattr(ex_router, "fetch_device", AsyncMock(return_value=device))
+    monkeypatch.setattr(ex_router, "fetch_template", AsyncMock(return_value={"sections": []}))
+    monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
+    sandbox = MagicMock(return_value={"success": True, "output": None, "duration_ms": 1})
+    monkeypatch.setattr(ex_service, "execute_driver_method", sandbox)
+    return sandbox
+
+
+async def _configure(client, device_id: str, method_kwargs: dict):
+    return await client.post(
+        "/execute/internal",
+        json={
+            "device_id": device_id,
+            "user_id": str(uuid.uuid4()),
+            "action": "configure",
+            "method_kwargs": method_kwargs,
+        },
+    )
+
+
+async def _runs() -> list[ExecutionRun]:
+    async with TestSessionLocal() as session:
+        return list((await session.execute(select(ExecutionRun))).scalars().all())
+
+
+def _log_text(caplog) -> str:
+    return "\n".join(f"{r.getMessage()} {vars(r)!r}" for r in caplog.records)
+
+
+@pytest.mark.parametrize("shape", list(SCHEMAS))
+async def test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry(
+    client, monkeypatch, caplog, shape
+):
+    driver_id = await _seed(SCHEMAS[shape])
+    sandbox = _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    caplog.set_level(logging.INFO)
+
+    taken = await _configure(client, device_id, {"hostname": "mgmt"})
+    refused = await _configure(client, device_id, {"bogus": 1})
+
+    assert taken.status_code == 201, taken.text
+    assert (taken.json()["status"], taken.json()["error"]) == ("SUCCESS", None)
+    assert sandbox.call_count == 1
+    assert sandbox.call_args.kwargs["method_kwargs"] == {"hostname": "mgmt"}
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": "device 'r1': config failed schema validation at the top level: "
+            "does not allow the field 'bogus'"
+        },
+    )
+    assert sorted((r.status, r.error or "") for r in await _runs()) == [
+        (
+            "FAILED",
+            "device 'r1': config failed schema validation at the top level: "
+            "does not allow the field 'bogus'",
+        ),
+        ("SUCCESS", ""),
+    ]
+    fallbacks = [
+        (r.levelno, r.getMessage(), r.error_class, r.driver_id)
+        for r in caplog.records
+        if r.getMessage().startswith("Driver-published schema unusable")
+    ]
+    assert fallbacks == 2 * [
+        (
+            logging.WARNING,
+            "Driver-published schema unusable (PublishedSchemaError); falling back to "
+            f"registry: published schema could not judge the config ({FAILURE_CLASS[shape]})",
+            "PublishedSchemaError",
+            str(driver_id),
+        )
+    ]
+    assert "execution failed" not in _log_text(caplog)
+    assert MARKER not in taken.text + refused.text
+    assert MARKER not in _log_text(caplog)
+
+
+async def test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it(
+    client, monkeypatch
+):
+    """A healthy recursive schema judges, through the route, arguments as deep as the
+    route takes (63 levels); it is the published schema that judged, since the
+    registry refuses the field `a`."""
+    driver_id = await _seed(
+        {"type": "object", "properties": {"a": {"$ref": "#"}}, "additionalProperties": False}
+    )
+    sandbox = _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    kwargs: dict = {}
+    for _ in range(62):
+        kwargs = {"a": kwargs}
+
+    taken = await _configure(client, device_id, kwargs)
+    refused = await _configure(client, device_id, {"a": {"b": 1}})
+
+    assert taken.status_code == 201, taken.text
+    assert taken.json()["status"] == "SUCCESS"
+    assert sandbox.call_count == 1
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": "device 'r1': config failed schema validation at a: "
+            "does not allow the field 'b'"
+        },
+    )

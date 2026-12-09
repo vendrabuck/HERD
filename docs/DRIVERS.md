@@ -1574,7 +1574,9 @@ connection type's allowlist is a one-file change there. Drivers can also publish
 their own config schema: a `config_schema()` classmethod on the `Driver` class
 returning a JSON Schema dict is extracted (without instantiating the driver) via
 the execution service and used to validate device configs, falling back to this
-registry when a driver omits it or ships an unusable schema (issue #23). This
+registry when a driver omits it or ships an unusable schema (issue #23): one that is
+not a valid draft 2020-12 schema, uses a non-local `$ref`, or that the schema library
+cannot judge a config with, such as a `$ref` that points back at itself (issue #1923). This
 preference is not limited to the AI commit path: the execution service's
 `configure` action validates the call's kwargs against the driver-published
 schema first and only falls back to the registry on a `PublishedSchemaError`, so

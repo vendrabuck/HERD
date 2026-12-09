@@ -87,8 +87,9 @@ async def _validate_config_for_device(
 
     published_schema_for_device already fails open to None when execution is
     unreachable, so an outage degrades to the registry rather than 503-ing the
-    write. A published schema that is itself unsafe or invalid raises
-    PublishedSchemaError from the validator; we log it and fall back to the
+    write. A published schema that is itself unsafe or invalid, or one the schema
+    library cannot judge the config with (a cyclic $ref, issue #1923), raises
+    PublishedSchemaError from the validator; we log its fixed text and fall back to the
     registry too, never breaking the write. Raises ConfigValidationError (mapped
     to 422 by the caller) on a genuine validation failure.
     """
