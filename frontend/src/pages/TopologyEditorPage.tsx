@@ -1514,9 +1514,13 @@ function TopologyEditorInner() {
     // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
     // changes the editor and the cached topology only when no landing (a
     // Restore, a Reload) replaced the canvas on screen while the Save was out.
-    // canvasLandingRef is the one record of landings.
+    // canvasLandingRef is the one record of landings. The guard keeps its first
+    // answer: useUpdateTopology asks it before its cache write and this page
+    // asks it again once mutateAsync resolves, and a landing can run between
+    // the two, so both read the one remembered answer and always agree.
     const landingAtSend = canvasLandingRef.current;
-    const adoptsAnswer = () => canvasLandingRef.current === landingAtSend;
+    let adoptedAnswer: boolean | undefined;
+    const adoptsAnswer = () => (adoptedAnswer ??= canvasLandingRef.current === landingAtSend);
     let adopted: boolean;
     try {
       const saved = await updateTopology.mutateAsync({
@@ -1559,9 +1563,11 @@ function TopologyEditorInner() {
       // dialog stays open after a failed Overwrite, offering it again.
       return;
     }
-    // The Save was stored with this description either way, so the field is
-    // cleared and the Save is reported.
-    setDescription("");
+    // The Save was stored with this description either way, so it is reported,
+    // and the field is cleared only while it still holds the text this Save
+    // sent: it stays editable while the Save is out, and text typed since then
+    // was not stored.
+    setDescription((d) => (d.trim() === trimmed ? "" : d));
     if (dynamicPrefill.length > 0) {
       // Owner's call on #472: placeholders are ephemeral, but a save must not
       // silently drop planning work on the next reload.

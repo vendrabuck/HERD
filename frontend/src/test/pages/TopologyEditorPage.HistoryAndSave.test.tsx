@@ -2025,6 +2025,23 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
         fireEvent.click(saveButton());
         await waitFor(() => expect(h.puts.length).toBe(landing.heldPut + 1));
         expect(h.puts[landing.heldPut].expected_revision).toBe(7);
+
+        // That Save was sent after the landing and answered with no landing
+        // since, so its answer (revision 8) is the editor's and the cache's,
+        // with the reads still held.
+        await waitFor(() =>
+          expect((h.client.getQueryData(["topologies", TOPO_ID]) as { revision: number }).revision).toBe(8),
+        );
+        expect(h.client.getQueryData(["topologies", TOPO_ID])).toEqual({
+          ...PARENT_TOPOLOGY,
+          revision: 8,
+          canvas_data: h.puts[landing.heldPut].canvas_data,
+        });
+        expect(beforeUnloadPrevented()).toBe(false);
+        await waitFor(() => expect(saveButton()).toBeEnabled());
+        fireEvent.click(saveButton());
+        await waitFor(() => expect(h.puts.length).toBe(landing.heldPut + 2));
+        expect(h.puts[landing.heldPut + 1].expected_revision).toBe(8);
       } finally {
         h.releaseReads();
         h.releaseSave();
@@ -2032,6 +2049,107 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
       }
     },
   );
+
+  // The description field stays editable while a Save is out, so the Save's
+  // answer clears it only while it still holds the text that Save sent.
+  const DESCRIPTION_TIMINGS: Array<[string, boolean]> = [
+    ["on time", false],
+    ["after a Restore landed", true],
+  ];
+
+  async function saveWithDescription(h: Harness, restoreFirst: boolean, typedWhileOut: string | null) {
+    await waitForCanvasReady();
+    act(() => {
+      useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
+    });
+    const input = screen.getByLabelText("Version description");
+    fireEvent.change(input, { target: { value: "first save" } });
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(h.puts.length).toBe(1));
+    expect(h.puts[0].description).toBe("first save");
+    if (restoreFirst) {
+      await restoreV1();
+      await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
+    }
+    if (typedWhileOut !== null) fireEvent.change(input, { target: { value: typedWhileOut } });
+    const successesBefore = toastSuccess.mock.calls.length;
+    h.releaseSave();
+    await waitFor(() =>
+      expect(toastSuccess.mock.calls.slice(successesBefore).map(([m]) => m)).toEqual(["Topology saved"]),
+    );
+    await waitFor(() => expect(saveButton()).toBeEnabled());
+    // The field is set before the toast but renders after it.
+    await act(async () => {
+      await new Promise((resolve) => realSetTimeout(resolve, 20));
+    });
+    return input;
+  }
+
+  it.each(DESCRIPTION_TIMINGS)(
+    "a Save answered 200 %s clears the description field that still holds the text it sent",
+    async (_timing, restoreFirst) => {
+      const [, taken] = ANSWERS[0];
+      const h = harness(1, taken, "200");
+      try {
+        const input = await saveWithDescription(h, restoreFirst, null);
+        expect(input).toHaveValue("");
+      } finally {
+        h.releaseReads();
+        h.releaseSave();
+        await waitFor(() => expect(h.client.isFetching()).toBe(0));
+      }
+    },
+  );
+
+  it.each(DESCRIPTION_TIMINGS)(
+    "a Save answered 200 %s keeps the text typed into the description field while it was out",
+    async (_timing, restoreFirst) => {
+      const [, taken] = ANSWERS[0];
+      const h = harness(1, taken, "200");
+      try {
+        const typed = restoreFirst ? "typed after the restore" : "typed while the Save was out";
+        const input = await saveWithDescription(h, restoreFirst, typed);
+        expect(input).toHaveValue(typed);
+      } finally {
+        h.releaseReads();
+        h.releaseSave();
+        await waitFor(() => expect(h.client.isFetching()).toBe(0));
+      }
+    },
+  );
+
+  it("the guard a Save hands useUpdateTopology keeps its first answer after a later landing, so the hook and the page read one answer", async () => {
+    const [, taken] = ANSWERS[0];
+    const h = harness(1, taken, "200");
+    try {
+      await waitForCanvasReady();
+      act(() => {
+        useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
+      });
+      fireEvent.click(saveButton());
+      await waitFor(() => expect(h.puts.length).toBe(1));
+      h.releaseSave();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+      const guards = h.client
+        .getMutationCache()
+        .getAll()
+        .map((m) => (m.state.variables as { adoptsAnswer?: unknown } | undefined)?.adoptsAnswer)
+        .filter((g): g is () => boolean => typeof g === "function");
+      expect(guards).toHaveLength(1);
+      const [guard] = guards;
+      // Answered with no landing while it was out: adopted.
+      expect(guard()).toBe(true);
+
+      // A landing after the answer does not change what the guard answers.
+      await restoreV1();
+      await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
+      expect(guard()).toBe(true);
+    } finally {
+      h.releaseReads();
+      h.releaseSave();
+      await waitFor(() => expect(h.client.isFetching()).toBe(0));
+    }
+  });
 
   it("a Save answered 200 after a Restore landed, with a second Restore out, leaves what the page compares with to the landing", async () => {
     const [, taken] = ANSWERS[0];
