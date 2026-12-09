@@ -819,7 +819,9 @@ async def _fetch_run_total(
 
     Returns None without a token, when execution is unreachable or answers a
     non-200, or when it answers a 200 whose body does not parse or is not an object
-    (issue #1577), or whose `total` is not an integer. `label` names the count in the
+    (issue #1577), or whose `total` is not an integer: a JSON number with a fraction or
+    an exponent (`7.0`) and `true` or `false` are not, though Python counts a bool as
+    an int. `label` names the count in the
     log lines (`run-count`, `health-poll run-count`), and `unusable_action` is the
     `action` of the line logged for a body that cannot be read.
     """
@@ -858,7 +860,7 @@ async def _fetch_run_total(
         )
         return None
     total = data.get("total")
-    return int(total) if isinstance(total, int) else None
+    return total if isinstance(total, int) and not isinstance(total, bool) else None
 
 
 async def fetch_execution_run_count(

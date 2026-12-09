@@ -103,7 +103,7 @@
 
     <ol class="legend">
       <li><b>Window picker.</b> 7 days, 30 days, or Custom (two date pickers, UTC-anchored so the numbers match the backend regardless of your timezone).</li>
-      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out.</li>
+      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted.</li>
       <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days correctly.</li>
       <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, and Purpose tables.</li>
       <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>

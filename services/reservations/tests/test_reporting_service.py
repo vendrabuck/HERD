@@ -706,6 +706,12 @@ async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, 
     answers = [
         httpx.Response(200, json=[1]),
         httpx.Response(200, json={"total": "7"}),
+        httpx.Response(200, json={"total": 7.0}),
+        httpx.Response(200, json={"total": 7.5}),
+        httpx.Response(200, json={"total": True}),
+        httpx.Response(200, json={"total": False}),
+        httpx.Response(200, json={"total": None}),
+        httpx.Response(200, json={}),
         httpx.Response(500, text="down"),
     ]
     for answer in answers:

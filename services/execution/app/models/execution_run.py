@@ -105,7 +105,9 @@ class ExecutionRun(Base):
     # NATS "<stream>:<sequence>" of the source reservation event, stable across
     # redeliveries. Written on the login, create_instance, and logout runs of a
     # dynamic-instance create (`_provision_one_instance`); null for every other run
-    # and when JetStream metadata is unavailable. It was added for a redelivery guard
+    # and when JetStream metadata is unavailable. Rows written from #190 to #447
+    # (release v0.1.0 among them) carry it on the consumer's L1, L2, and L3
+    # provisioning runs too (migration 0027). It was added for a redelivery guard
     # keyed on it (`action_already_succeeded`, issue #133) that no product code calls.
     dedupe_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

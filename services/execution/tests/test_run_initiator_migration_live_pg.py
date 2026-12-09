@@ -2,15 +2,24 @@
 (issue #1937, CFG-RUN-10).
 
 In a scratch schema of its own, created and committed for the test and dropped after,
-whose `execution_runs` table is built from the model and cut back to the 0026 shape
-(no `initiator`, no `retried_by`, no `ck_execution_runs_initiator`), filled with rows
-of every shape the backfill tells apart and every shape it cannot:
+whose `execution_runs` and `dynamic_instances` tables are built from the models and
+`execution_runs` cut back to the 0026 shape (no `initiator`, no `retried_by`, no
+`ck_execution_runs_initiator`), filled with one ledger row (a DESTROYED dynamic
+instance on one hypervisor) and a run of every historical shape the migration's
+docstring names:
 
-- the upgrade gives each row the initiator its shape proves: the nil user with no
-  reservation `health_poll`, the nil user with a reservation `wiring`, a dedupe key
-  `dynamic_instance`, and every other row `unknown` (a manual execute with and
-  without a reservation, a scheduled apply, a retry, a device check, a dynamic-instance
-  teardown step); `retried_by` is NULL on every row and no other column changes;
+- the upgrade gives each row the initiator execution's tables prove and `unknown`
+  where they do not: the nil user with no reservation `health_poll` (an old admin
+  retry of a poll included), the nil user with a reservation `wiring` (an old retry of
+  such a run included), a run on the hypervisor of a ledger row of its own
+  reservation `dynamic_instance` (the create's steps with their dedupe key, the
+  teardown's and the orphan destroy's without one), a run of the v0.1.0 consumer with
+  a dedupe key and an action no recipe step runs `wiring`, and `unknown` for that
+  consumer's `login` and `logout`, a recipe step whose ledger row is gone, a run on a
+  ledger row's reservation but another device, a run on the ledger's hypervisor but
+  another reservation, the consumer's runs before the dedupe key, a manual execute
+  with and without a reservation, a scheduled apply, a device check, and a retry of a
+  user's run; `retried_by` is NULL on every row and no other column changes;
 - after it the column is NOT NULL with no default and holds only the nine values: an
   INSERT that names none, and one that names another value, are refused with the
   not-null and check violations (SQLSTATE 23502, 23514), and each of the nine is taken;
@@ -35,6 +44,7 @@ import asyncpg
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from app.models.dynamic_instance import DynamicInstance
 from app.models.execution_run import ExecutionRun
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import text
@@ -60,22 +70,73 @@ _spec.loader.exec_module(_migration)
 
 NIL = uuid.UUID(int=0)
 OWNER = uuid.uuid4()
+# RES has a dynamic instance on HYPERVISOR in the ledger; RES_V010 is a reservation of
+# the dedupe-key era with none; RES_GONE had a dynamic instance whose ledger row is gone.
 RES = uuid.uuid4()
+RES_V010 = uuid.uuid4()
+RES_GONE = uuid.uuid4()
 HYPERVISOR = uuid.uuid4()
+SWITCH = uuid.uuid4()
+DEVICE = uuid.uuid4()
+KEY = "reservations:41"
 
-# (label, user_id, reservation_id, dedupe_key, action, the initiator the backfill gives)
+# The writer each row stands for, and the run's (user_id, reservation_id, dedupe_key,
+# action, device_id), then the initiator the backfill gives. Every historical shape
+# the migration docstring names is here.
 SEEDED = [
-    ("health poll login", NIL, None, None, "login", "health_poll"),
-    ("health poll status", NIL, None, None, "status", "health_poll"),
-    ("wiring connect", NIL, RES, None, "connect_ports", "wiring"),
-    ("wiring vlan", NIL, RES, None, "create_vlan", "wiring"),
-    ("dynamic create", OWNER, RES, "stream:41", "create_instance", "dynamic_instance"),
-    ("dynamic create login", OWNER, RES, "stream:41", "login", "dynamic_instance"),
-    ("dynamic teardown", OWNER, RES, None, "destroy_instance", "unknown"),
-    ("manual execute", OWNER, None, None, "status", "unknown"),
-    ("manual execute on a reservation", OWNER, RES, None, "configure", "unknown"),
-    ("scheduled apply", OWNER, RES, None, "configure", "unknown"),
-    ("device check", uuid.uuid4(), None, None, "status", "unknown"),
+    # The health poll, since the first public commit.
+    ("health poll login", NIL, None, None, "login", DEVICE, "health_poll"),
+    ("health poll status", NIL, None, None, "status", DEVICE, "health_poll"),
+    # An admin's retry of a failed poll kept the nil user and no reservation: read as
+    # its original (the lead's decision, recorded in the migration docstring).
+    ("retry of a failed poll", NIL, None, None, "status", DEVICE, "health_poll"),
+    # The wiring consumer under the nil user, since #368.
+    ("wiring connect", NIL, RES_V010, None, "connect_ports", SWITCH, "wiring"),
+    ("wiring vlan", NIL, RES, None, "create_vlan", SWITCH, "wiring"),
+    ("retry of a failed wiring run", NIL, RES, None, "add_to_vlan", SWITCH, "wiring"),
+    # A dynamic-instance create (dedupe key), teardown, and orphan destroy (none), each
+    # on the hypervisor of RES's ledger row.
+    ("dynamic create login", OWNER, RES, KEY, "login", HYPERVISOR, "dynamic_instance"),
+    ("dynamic create", OWNER, RES, KEY, "create_instance", HYPERVISOR, "dynamic_instance"),
+    ("dynamic create logout", OWNER, RES, KEY, "logout", HYPERVISOR, "dynamic_instance"),
+    ("dynamic teardown login", OWNER, RES, None, "login", HYPERVISOR, "dynamic_instance"),
+    (
+        "dynamic teardown destroy",
+        OWNER,
+        RES,
+        None,
+        "destroy_instance",
+        HYPERVISOR,
+        "dynamic_instance",
+    ),
+    ("orphan destroy logout", OWNER, RES, None, "logout", HYPERVISOR, "dynamic_instance"),
+    # The consumer's provisioning runs from #190 to #447 (v0.1.0): the owner, the
+    # reservation, the event's dedupe key, on a switch.
+    ("v0.1.0 L1 connect", OWNER, RES_V010, KEY, "connect_ports", SWITCH, "wiring"),
+    ("v0.1.0 L1 disconnect", OWNER, RES_V010, KEY, "disconnect_ports", SWITCH, "wiring"),
+    ("v0.1.0 L2 create vlan", OWNER, RES_V010, KEY, "create_vlan", SWITCH, "wiring"),
+    ("v0.1.0 L2 add to vlan", OWNER, RES_V010, KEY, "add_to_vlan", SWITCH, "wiring"),
+    ("v0.1.0 L2 remove", OWNER, RES_V010, KEY, "remove_from_vlan", SWITCH, "wiring"),
+    ("v0.1.0 L2 delete vlan", OWNER, RES_V010, KEY, "delete_vlan", SWITCH, "wiring"),
+    ("v0.1.0 L3 route", OWNER, RES_V010, KEY, "configure_route", SWITCH, "wiring"),
+    ("v0.1.0 L3 route removal", OWNER, RES_V010, KEY, "remove_route", SWITCH, "wiring"),
+    # Its sessions' login and logout look like a recipe step whose ledger row is gone.
+    ("v0.1.0 L3 login", OWNER, RES_V010, KEY, "login", SWITCH, "unknown"),
+    ("v0.1.0 L2 logout", OWNER, RES_V010, KEY, "logout", SWITCH, "unknown"),
+    # A recipe step whose ledger row is gone (deleted by hand).
+    ("create login, row gone", OWNER, RES_GONE, KEY, "login", HYPERVISOR, "unknown"),
+    ("create, row gone", OWNER, RES_GONE, KEY, "create_instance", HYPERVISOR, "unknown"),
+    ("teardown, row gone", OWNER, RES_GONE, None, "destroy_instance", HYPERVISOR, "unknown"),
+    # The same reservation as a ledger row on another device, and the same hypervisor
+    # on another reservation, match no row.
+    ("manual execute on RES", OWNER, RES, None, "configure", SWITCH, "unknown"),
+    ("scheduled apply on RES", OWNER, RES, None, "configure", DEVICE, "unknown"),
+    # The consumer's runs before #190: no dedupe key.
+    ("pre-#190 L1 connect", OWNER, RES_V010, None, "connect_ports", SWITCH, "unknown"),
+    ("manual execute", OWNER, None, None, "status", DEVICE, "unknown"),
+    ("manual execute on a reservation", OWNER, RES_V010, None, "configure", DEVICE, "unknown"),
+    ("device check", uuid.uuid4(), None, None, "status", DEVICE, "unknown"),
+    ("retry of a user run", OWNER, None, None, "status", DEVICE, "unknown"),
 ]
 
 _OTHER_COLUMNS = (
@@ -115,6 +176,17 @@ async def _initiators(engine) -> dict[uuid.UUID, tuple]:
     async with engine.connect() as conn:
         result = await conn.execute(text("SELECT id, initiator, retried_by FROM execution_runs"))
         return {r[0]: (r[1], r[2]) for r in result.all()}
+
+
+def _wanted(expected: dict[uuid.UUID, tuple[str, str]]) -> dict[str, tuple]:
+    return {label: (initiator, None) for label, initiator in expected.values()}
+
+
+async def _labelled(engine, expected: dict[uuid.UUID, tuple[str, str]]) -> dict[str, tuple]:
+    """Each seeded row's (initiator, retried_by), keyed by its label."""
+    stored = await _initiators(engine)
+    assert set(stored) == set(expected)
+    return {expected[run_id][0]: value for run_id, value in stored.items()}
 
 
 async def _columns(engine, schema: str) -> dict[str, tuple]:
@@ -169,7 +241,9 @@ async def test_migration_0027_backfills_every_shape_and_round_trips():
         await assert_connected_schema(engine, scratch)
         async with engine.begin() as conn:
             await conn.run_sync(
-                lambda c: ExecutionRun.metadata.create_all(c, tables=[ExecutionRun.__table__])
+                lambda c: ExecutionRun.metadata.create_all(
+                    c, tables=[ExecutionRun.__table__, DynamicInstance.__table__]
+                )
             )
             # Back to the 0026 shape.
             await conn.execute(
@@ -178,11 +252,28 @@ async def test_migration_0027_backfills_every_shape_and_round_trips():
             await conn.execute(text("ALTER TABLE execution_runs DROP COLUMN initiator"))
             await conn.execute(text("ALTER TABLE execution_runs DROP COLUMN retried_by"))
 
-        expected: dict[uuid.UUID, str] = {}
+        # RES's dynamic instance, retired as every finished one is (rows are kept).
         async with engine.begin() as conn:
-            for i, (_label, user, res, dedupe, action, initiator) in enumerate(SEEDED):
+            await conn.execute(
+                text(
+                    "INSERT INTO dynamic_instances (id, request_id, reservation_id, "
+                    "template_id, hypervisor_id, status) VALUES (:id, :req, :res, :tpl, :hyp, "
+                    "'DESTROYED')"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "req": uuid.uuid4(),
+                    "res": RES,
+                    "tpl": uuid.uuid4(),
+                    "hyp": HYPERVISOR,
+                },
+            )
+
+        expected: dict[uuid.UUID, tuple[str, str]] = {}
+        async with engine.begin() as conn:
+            for i, (label, user, res, dedupe, action, device, initiator) in enumerate(SEEDED):
                 run_id = uuid.uuid4()
-                expected[run_id] = initiator
+                expected[run_id] = (label, initiator)
                 await conn.execute(
                     text(
                         "INSERT INTO execution_runs (id, device_id, driver_id, driver_sha256, "
@@ -192,9 +283,7 @@ async def test_migration_0027_backfills_every_shape_and_round_trips():
                     ),
                     {
                         "id": run_id,
-                        "dev": HYPERVISOR
-                        if dedupe or action == "destroy_instance"
-                        else uuid.uuid4(),
+                        "dev": device,
                         "drv": uuid.uuid4(),
                         "action": action,
                         "status": "FAILED" if i % 2 else "SUCCESS",
@@ -215,7 +304,7 @@ async def test_migration_0027_backfills_every_shape_and_round_trips():
         assert _migration._schema is None
         async with engine.begin() as conn:
             await conn.run_sync(_run, _migration.upgrade)
-        assert await _initiators(engine) == {k: (v, None) for k, v in expected.items()}
+        assert await _labelled(engine, expected) == _wanted(expected)
         assert await _other_columns(engine) == before
         columns = await _columns(engine, scratch)
         assert columns["initiator"] == ("NO", None)
@@ -247,7 +336,7 @@ async def test_migration_0027_backfills_every_shape_and_round_trips():
 
         async with engine.begin() as conn:
             await conn.run_sync(_run, _migration.upgrade)
-        assert await _initiators(engine) == {k: (v, None) for k, v in expected.items()}
+        assert await _labelled(engine, expected) == _wanted(expected)
         assert await _other_columns(engine) == before
     finally:
         await engine.dispose()

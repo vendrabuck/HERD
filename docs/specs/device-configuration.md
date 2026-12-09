@@ -1397,7 +1397,7 @@ reservation can list the runs tagged with it.
   | `POST /device-check`'s three runs | `device_check` | the body's `user_id` |
   | every wiring consumer run (WIRE-DRIVER-5), whether a reservation event, the retry loop, a person's retry, or the admin re-drive started the pass | `wiring` | the nil UUID |
   | every dynamic-instance recipe step: provision, teardown, and orphan destroy | `dynamic_instance` | the event's user, the reservation owner |
-  | a run written before this record existed whose writer its row cannot show | `unknown` | as stored |
+  | a run written before this record existed whose writer execution's tables cannot show | `unknown` | as stored |
 
   The column is NOT NULL with no default and a CHECK constraint over the nine values
   (`ck_execution_runs_initiator`), so a row that names none or another is refused.
@@ -1407,13 +1407,33 @@ reservation can list the runs tagged with it.
   nine and for `unknown`, which no code writes. `retried_by` is given exactly with
   `retry` (CFG-RUN-5); otherwise it raises ValueError. Every run answer (the list, the
   detail, an execute, an internal execute, a retry) carries `initiator` and
-  `retried_by`. Migration 0027 gives each earlier row the value its shape proves, the
+  `retried_by`. Migration 0027 gives an earlier row a specific value only where
+  execution's own tables show which writer wrote it, and `unknown` everywhere else, the
   first case that matches winning: the nil user with no reservation `health_poll`, the
-  nil user with a reservation `wiring`, a `dedupe_key` (a dynamic-instance create)
-  `dynamic_instance`, and every other row `unknown`; `retried_by` stays null on all of
-  them. \
+  nil user with a reservation `wiring`, a run on the hypervisor of a
+  `dynamic_instances` row of its own reservation `dynamic_instance` (create, teardown,
+  and orphan destroy steps; no product code deletes a ledger row), a `dedupe_key` with an
+  action that is none of the recipe's `login`, `logout`, `create_instance`,
+  `destroy_instance` `wiring` (the consumer's provisioning runs from #190 to #447),
+  and every other row `unknown`. One exception the tables cannot show: a run an admin
+  retried before the upgrade, whose original was a health poll or a wiring run written
+  under the nil user, kept the original's user and reservation, so it is recorded as
+  its original (`health_poll` or `wiring`), not `retry`; the nil-user cases also take
+  a device check whose caller named the nil UUID as its user (no product code calls
+  the device check). `retried_by` stays null on
+  every earlier row. The migration's docstring holds the history each case rests on.
+  `services/execution/tests/test_run_initiator.py` scans every file under
+  `services/execution/app`: it lists every call of the two writers, by name or as
+  `module.name`, with its `initiator` text against a table, and fails on any other
+  reference to them (an import under another name, the name assigned, passed, or
+  wrapped, a call outside a function) and on any reference to `ExecutionRun` outside
+  its model module but an import under its own name, an annotation, a column read, or
+  the first argument of `select`, `update`, or a session's `get`; the one
+  `ExecutionRun(...)` call it allows is in `create_execution_run`. It sees names only,
+  so a call through `getattr` or a string is not seen, and it reads nothing outside
+  `services/execution/app` (the migrations, tests, `scripts/`, and SQL text). \
   Enforced in: `services/execution/app/models/execution_run.py` (`RunInitiator`, `ExecutionRun`); `services/execution/app/services/execution_service.py` (`create_execution_run`, `run_driver_action`); `services/execution/app/routers/executions.py` (`execute_initiator`, `device_check`, `manual_execute`, `internal_execute`, `retry_run`); `services/execution/app/services/health_scheduler.py` (`fire_poll`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`, `WIRING_SYSTEM_USER`); `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/execution/migrations/versions/0027_execution_run_initiator.py` (`upgrade`, `downgrade`) \
-  Pinned by: `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`, `test_the_scan_sees_a_writer_without_an_initiator`, `test_the_enum_holds_exactly_the_nine_values`, `test_the_migration_writes_the_values_of_the_model`, `test_initiator_is_a_required_keyword_with_no_default`, `test_a_run_written_without_an_initiator_is_refused`, `test_an_initiator_outside_the_set_or_unknown_is_refused_before_any_write`, `test_retried_by_goes_with_the_retry_initiator_only`, `test_every_value_a_writer_names_is_stored_and_answered`, `test_the_column_takes_each_of_the_nine_values`, `test_the_column_refuses_a_row_without_a_value_of_the_set`, `test_the_device_check_records_device_check`, `test_an_execute_records_a_user_or_an_api_token`, `test_the_internal_execute_records_a_scheduled_apply`, `test_a_retry_keeps_the_user_and_records_the_admin`, `test_every_run_answer_carries_the_initiator`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator_migration_live_pg.py` (`test_migration_0027_backfills_every_shape_and_round_trips`); `services/execution/tests/test_router_direct.py` (`test_retry_run_failed_rebuilds`)
+  Pinned by: `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`, `test_the_scan_sees_a_writer_without_an_initiator`, `test_the_scan_takes_every_form_the_app_uses`, `test_the_scan_fails_on_each_way_around_it`, `test_the_enum_holds_exactly_the_nine_values`, `test_the_migration_writes_the_values_of_the_model`, `test_initiator_is_a_required_keyword_with_no_default`, `test_a_run_written_without_an_initiator_is_refused`, `test_an_initiator_outside_the_set_or_unknown_is_refused_before_any_write`, `test_retried_by_goes_with_the_retry_initiator_only`, `test_run_driver_action_passes_retried_by_through`, `test_every_value_a_writer_names_is_stored_and_answered`, `test_the_column_takes_each_of_the_nine_values`, `test_the_column_refuses_a_row_without_a_value_of_the_set`, `test_the_device_check_records_device_check`, `test_an_execute_records_a_user_or_an_api_token`, `test_the_internal_execute_records_a_scheduled_apply`, `test_a_retry_keeps_the_user_and_records_the_admin`, `test_every_run_answer_carries_the_initiator`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator_migration_live_pg.py` (`test_migration_0027_backfills_every_shape_and_round_trips`); `services/execution/tests/test_router_direct.py` (`test_retry_run_failed_rebuilds`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).

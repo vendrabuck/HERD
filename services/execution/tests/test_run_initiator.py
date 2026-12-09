@@ -5,13 +5,30 @@ The invariant: every row of `execution_runs` names its initiator, one `RunInitia
 value, written by `create_execution_run` in the same INSERT as the row, and no writer
 can be added without choosing one.
 
-- The writers, enumerated: an AST scan of `services/execution/app` lists every call of
-  `create_execution_run` and `run_driver_action` with the function it is in and the
-  `initiator` it passes, and compares the list with `WRITERS` written out here, so a
-  new call site, a moved one, or a changed value fails until the table names it. The
-  scan also requires that nothing but `create_execution_run` builds an `ExecutionRun`,
-  that every call under the nil system users passes the system initiator, and that the
-  recipe step, which hard-codes `dynamic_instance`, takes no initiator of its own.
+- The writers, enumerated: an AST scan of every `.py` file under
+  `services/execution/app` lists every call of `create_execution_run` and
+  `run_driver_action`, by its own name (`f(...)`) or as an attribute
+  (`module.f(...)`), with the function it is in and the source text of the
+  `initiator` keyword it passes (`<missing>` for none, so a value passed through
+  `**kwargs` shows as missing), and compares the list with `WRITERS` written out here,
+  so a new call site, a moved one, or a changed value fails until the table names it.
+  It fails on every other reference to either function: an import under another name
+  (`import ... as`), the name used without being called (assigned, passed as an
+  argument, wrapped in `functools.partial`), and a call outside any function. It
+  lists every call of `ExecutionRun`, by name or as an attribute, and requires the
+  only one to be in `create_execution_run`; and it fails on every reference to
+  `ExecutionRun` outside its model module but those forms: an import under its own
+  name, a type annotation, a column read (`ExecutionRun.<column>`), and the first
+  argument of `select`, `update`, or a `get` (a session's), so a Core insert
+  (`insert(ExecutionRun)`, `ExecutionRun.__table__.insert()`), an alias, or the class
+  passed anywhere else fails. It also requires that every call naming one of the nil
+  system users directly passes that user's initiator, and that the recipe step, which
+  hard-codes `dynamic_instance`, takes no initiator of its own. Its limits: it sees
+  names, not values, so a call reached through `getattr`, a string, or a callable
+  read from a container is not seen, nor a nil user held in a variable; it reads only
+  `services/execution/app`, so the migrations, the tests, `scripts/`, other services,
+  and SQL text that writes `execution_runs` are not scanned; and the model module
+  (`app/models/execution_run.py`) is not read for references at all.
 - The keyword is required: both functions take `initiator` keyword-only with no
   default, so a call without it is a TypeError before anything is written; a value
   outside the set, and `unknown`, raise ValueError before anything is written;
@@ -45,6 +62,7 @@ import itertools
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import jwt
@@ -119,35 +137,149 @@ SYSTEM_USERS = {
 }
 
 
+WRITER_FUNCTIONS = ("create_execution_run", "run_driver_action")
+MODEL_MODULE = "models/execution_run.py"
+THE_BUILDER = "services/execution_service.py:create_execution_run"
+# The calls that may take the model class itself as their first argument: a query
+# (`select`, `update`) and a session's `get`; none of them builds a row.
+MODEL_ARGUMENT_CALLS = {"select", "update", "get"}
+COLUMNS = frozenset(ExecutionRun.__table__.columns.keys())
+FIX_HINT = (
+    "call it by its own name (or as `module.name`) inside a function, with "
+    "initiator= at the call, so the scan lists the call"
+)
+
+
+class Scan(NamedTuple):
+    writers: dict[tuple[str, str], list[str]]
+    recipe_callers: dict[str, int]
+    builders: list[str]
+    system_user_problems: list[str]
+    reference_problems: list[str]
+
+
 def _functions(tree: ast.AST):
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield node
 
 
+def _called_name(call: ast.Call) -> str | None:
+    """The name a call calls: `f(...)` and `anything.f(...)` both call `f`."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
 def _calls_in(fn: ast.AST, name: str):
     for node in ast.walk(fn):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == name
-            and node is not fn
-        ):
+        if isinstance(node, ast.Call) and _called_name(node) == name and node is not fn:
             yield node
 
 
-def _scan(app_dir: Path = APP_DIR) -> tuple[dict, dict, list[str], list[str]]:
+def _referenced_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _annotation_nodes(tree: ast.AST) -> set[int]:
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            roots += [a.annotation for a in every if a is not None and a.annotation]
+            if node.returns is not None:
+                roots.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            roots.append(node.annotation)
+    return {id(n) for root in roots for n in ast.walk(root)}
+
+
+def _references(tree: ast.AST, rel: str) -> tuple[list[str], list[str]]:
+    """Every reference to the two writer functions and to `ExecutionRun` in a module.
+
+    Returns the `ExecutionRun` builders (`<file>:<function>`) and the problems: any
+    reference that is not one of the forms listed in the module docstring.
+    """
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    annotations = _annotation_nodes(tree)
+    builders: list[str] = []
+    problems: list[str] = []
+
+    def enclosing_function(node: ast.AST) -> ast.AST | None:
+        while (node := parents.get(id(node))) is not None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                watched = (*WRITER_FUNCTIONS, "ExecutionRun")
+                if alias.name in watched and alias.asname not in (None, alias.name):
+                    problems.append(
+                        f"{rel}:{node.lineno} imports {alias.name} as {alias.asname}: "
+                        "import it under its own name"
+                    )
+            continue
+        name = _referenced_name(node)
+        if name is None or not isinstance(node, (ast.Name, ast.Attribute)):
+            continue
+        parent = parents.get(id(node))
+        is_called = isinstance(parent, ast.Call) and parent.func is node
+        if name in WRITER_FUNCTIONS:
+            if not is_called:
+                problems.append(
+                    f"{rel}:{node.lineno} refers to {name} without calling it: {FIX_HINT}"
+                )
+            elif enclosing_function(node) is None:
+                problems.append(f"{rel}:{node.lineno} calls {name} outside a function: {FIX_HINT}")
+        elif name == "ExecutionRun" and rel != MODEL_MODULE:
+            if is_called:
+                fn = enclosing_function(node)
+                builders.append(f"{rel}:{fn.name if fn is not None else '<module>'}")
+            elif id(node) in annotations:
+                continue
+            elif (
+                isinstance(parent, ast.Attribute)
+                and parent.value is node
+                and parent.attr in COLUMNS
+            ):
+                continue
+            elif (
+                isinstance(parent, ast.Call)
+                and parent.args[:1] == [node]
+                and _called_name(parent) in MODEL_ARGUMENT_CALLS
+            ):
+                continue
+            else:
+                problems.append(
+                    f"{rel}:{node.lineno} refers to ExecutionRun in a form the scan does not "
+                    "know: a run row is built only by create_execution_run; read the model "
+                    "through a column, an annotation, select(), update(), or a session's get()"
+                )
+    return builders, problems
+
+
+def _scan(app_dir: Path = APP_DIR) -> Scan:
     writers: dict[tuple[str, str], list[str]] = {}
     recipe_callers: dict[str, int] = {}
     builders: list[str] = []
     system_user_problems: list[str] = []
+    reference_problems: list[str] = []
     for path in sorted(app_dir.rglob("*.py")):
         rel = path.relative_to(app_dir).as_posix()
         tree = ast.parse(path.read_text())
         for fn in _functions(tree):
             # Only calls directly inside this function, not in a nested one.
             nested = {id(n) for inner in _functions(fn) if inner is not fn for n in ast.walk(inner)}
-            for name in ("create_execution_run", "run_driver_action"):
+            for name in WRITER_FUNCTIONS:
                 for call in _calls_in(fn, name):
                     if id(call) in nested:
                         continue
@@ -161,40 +293,209 @@ def _scan(app_dir: Path = APP_DIR) -> tuple[dict, dict, list[str], list[str]]:
             for call in _calls_in(fn, "_run_recipe_step"):
                 if id(call) not in nested:
                     recipe_callers[fn.name] = recipe_callers.get(fn.name, 0) + 1
-            for call in _calls_in(fn, "ExecutionRun"):
-                if id(call) not in nested:
-                    builders.append(f"{rel}:{fn.name}")
+        found_builders, problems = _references(tree, rel)
+        builders += found_builders
+        reference_problems += problems
     ordered = {key: [text for _line, text in sorted(calls)] for key, calls in writers.items()}
-    return ordered, recipe_callers, builders, system_user_problems
+    return Scan(ordered, recipe_callers, builders, system_user_problems, reference_problems)
 
 
 def test_every_run_writer_names_its_initiator():
-    writers, recipe_callers, builders, system_user_problems = _scan()
-    assert writers == WRITERS
-    assert recipe_callers == RECIPE_CALLERS
-    assert builders == ["services/execution_service.py:create_execution_run"]
-    assert system_user_problems == []
+    scan = _scan()
+    assert scan.reference_problems == []
+    assert scan.writers == WRITERS
+    assert scan.recipe_callers == RECIPE_CALLERS
+    assert scan.builders == [THE_BUILDER]
+    assert scan.system_user_problems == []
     assert "initiator" not in inspect.signature(_run_recipe_step).parameters
+
+
+def _scan_of(tmp_path: Path, files: dict[str, str]) -> Scan:
+    for rel, source in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    return _scan(tmp_path)
 
 
 def test_the_scan_sees_a_writer_without_an_initiator(tmp_path):
     """The scan's own check in both directions: a call that names no initiator is
     reported as `<missing>`, and a wiring call naming another initiator is a problem."""
-    pkg = tmp_path / "services"
-    pkg.mkdir()
-    (pkg / "x.py").write_text(
-        "async def f():\n"
-        "    await create_execution_run(db, initiator=RunInitiator.WIRING)\n"
-        "    await run_driver_action(db)\n"
-        "async def g():\n"
-        "    await create_execution_run(db, WIRING_SYSTEM_USER, initiator=RunInitiator.USER)\n"
+    scan = _scan_of(
+        tmp_path,
+        {
+            "services/x.py": (
+                "async def f():\n"
+                "    await create_execution_run(db, initiator=RunInitiator.WIRING)\n"
+                "    await run_driver_action(db)\n"
+                "async def g():\n"
+                "    await create_execution_run(\n"
+                "        db, WIRING_SYSTEM_USER, initiator=RunInitiator.USER\n"
+                "    )\n"
+            )
+        },
     )
-    writers, _recipe, _builders, problems = _scan(tmp_path)
-    assert writers == {
+    assert scan.writers == {
         ("services/x.py", "f"): ["RunInitiator.WIRING", "<missing>"],
         ("services/x.py", "g"): ["RunInitiator.USER"],
     }
-    assert problems == ["services/x.py:5 WIRING_SYSTEM_USER with RunInitiator.USER"]
+    assert scan.system_user_problems == [
+        "services/x.py:5 WIRING_SYSTEM_USER with RunInitiator.USER"
+    ]
+    assert scan.reference_problems == []
+
+
+# Every form the app uses today, each in the shape it has there; the scan lists the
+# calls and the one builder and reports no problem.
+HONEST = {
+    "models/execution_run.py": (
+        "class ExecutionRun(Base):\n    __tablename__ = 'execution_runs'\nX = ExecutionRun\n"
+    ),
+    "models/__init__.py": (
+        "from app.models.execution_run import ExecutionRun\n__all__ = ['ExecutionRun']\n"
+    ),
+    "services/execution_service.py": (
+        "from app.models.execution_run import ExecutionRun, RunInitiator\n"
+        "async def create_execution_run(db, *, initiator) -> ExecutionRun:\n"
+        "    run = ExecutionRun(initiator=initiator.value)\n"
+        "    return run\n"
+        "async def get_execution_run(db, run_id) -> ExecutionRun | None:\n"
+        "    return await db.get(ExecutionRun, run_id)\n"
+        "async def list_runs(db) -> tuple[list[ExecutionRun], int]:\n"
+        "    query = select(ExecutionRun).where(ExecutionRun.device_id.in_(ids))\n"
+        "    query = query.where(ExecutionRun.port_a.is_(None))\n"
+        "    query = query.order_by(ExecutionRun.created_at.desc(), ExecutionRun.id)\n"
+        "    found = select(ExecutionRun.id).where(ExecutionRun.status == 'SUCCESS')\n"
+        "    await db.execute(update(ExecutionRun).where(ExecutionRun.id == run_id))\n"
+        "    await db.get(ExecutionRun, run_id, populate_existing=True)\n"
+        "    return storable_driver_value(error, ExecutionRun.error)\n"
+        "async def run_driver_action(db, *, initiator, retried_by=None):\n"
+        "    run: ExecutionRun = await create_execution_run(db, initiator=initiator)\n"
+        "    return run\n"
+    ),
+    "routers/executions.py": (
+        "from app.models.execution_run import ExecutionRun, RunInitiator\n"
+        "from app.services.execution_service import (\n"
+        "    fetch_device,\n"
+        "    run_driver_action,\n"
+        ")\n"
+        "async def recover(run: ExecutionRun) -> dict:\n"
+        "    return {}\n"
+        "async def manual_execute():\n"
+        "    return await run_driver_action(db, initiator=RunInitiator.USER)\n"
+    ),
+    "services/nats_consumer.py": (
+        "async def _run_recipe_step(db):\n"
+        "    from app.services.execution_service import (\n"
+        "        create_execution_run,\n"
+        "        update_execution_run,\n"
+        "    )\n"
+        "    return await create_execution_run(db, initiator=RunInitiator.DYNAMIC_INSTANCE)\n"
+        "async def via_module():\n"
+        "    from app.services import execution_service\n"
+        "    return await execution_service.run_driver_action(db, initiator=RunInitiator.WIRING)\n"
+    ),
+}
+
+
+def test_the_scan_takes_every_form_the_app_uses(tmp_path):
+    scan = _scan_of(tmp_path, HONEST)
+    assert scan.reference_problems == []
+    assert scan.builders == [THE_BUILDER]
+    assert scan.writers == {
+        ("services/execution_service.py", "run_driver_action"): ["initiator"],
+        ("routers/executions.py", "manual_execute"): ["RunInitiator.USER"],
+        ("services/nats_consumer.py", "_run_recipe_step"): ["RunInitiator.DYNAMIC_INSTANCE"],
+        ("services/nats_consumer.py", "via_module"): ["RunInitiator.WIRING"],
+    }
+
+
+BYPASSES = {
+    "attribute-call": (
+        "from app.services import execution_service\n"
+        "async def poll():\n"
+        "    await execution_service.run_driver_action(db, WIRING_SYSTEM_USER, "
+        "initiator=RunInitiator.USER)\n",
+        "writers",
+    ),
+    "alias": (
+        "from app.services.execution_service import run_driver_action as rda\n"
+        "async def poll():\n"
+        "    await rda(db, SYSTEM_POLL_USER_ID, initiator=RunInitiator.USER)\n",
+        "services/probe.py:1 imports run_driver_action as rda: import it under its own name",
+    ),
+    "partial": (
+        "import functools\n"
+        "async def poll():\n"
+        "    w = functools.partial(run_driver_action, initiator=RunInitiator.USER)\n"
+        "    await w(db, WIRING_SYSTEM_USER)\n",
+        f"services/probe.py:3 refers to run_driver_action without calling it: {FIX_HINT}",
+    ),
+    "assigned": (
+        "async def poll():\n"
+        "    writer = create_execution_run\n"
+        "    await writer(db, initiator=RunInitiator.USER)\n",
+        f"services/probe.py:2 refers to create_execution_run without calling it: {FIX_HINT}",
+    ),
+    "module-level-call": (
+        "RUN = create_execution_run(db, initiator=RunInitiator.USER)\n",
+        f"services/probe.py:1 calls create_execution_run outside a function: {FIX_HINT}",
+    ),
+    "builder-through-attribute": (
+        "from app.models import execution_run\n"
+        "async def poll():\n"
+        "    db.add(execution_run.ExecutionRun(initiator='user'))\n",
+        "builders",
+    ),
+    "builder-alias": (
+        "from app.models.execution_run import ExecutionRun as Run\n"
+        "async def poll():\n"
+        "    db.add(Run(initiator='user'))\n",
+        "services/probe.py:1 imports ExecutionRun as Run: import it under its own name",
+    ),
+    "builder-passed": (
+        "import functools\n"
+        "async def poll():\n"
+        "    db.add(functools.partial(ExecutionRun, initiator='user')())\n",
+        "services/probe.py:3 refers to ExecutionRun in a form the scan does not know: a run "
+        "row is built only by create_execution_run; read the model through a column, an "
+        "annotation, select(), update(), or a session's get()",
+    ),
+    "builder-core-insert": (
+        "async def poll():\n    await db.execute(insert(ExecutionRun).values(initiator='user'))\n",
+        "services/probe.py:2 refers to ExecutionRun in a form the scan does not know: a run "
+        "row is built only by create_execution_run; read the model through a column, an "
+        "annotation, select(), update(), or a session's get()",
+    ),
+    "table-insert": (
+        "async def poll():\n"
+        "    await db.execute(ExecutionRun.__table__.insert().values(initiator='user'))\n",
+        "services/probe.py:2 refers to ExecutionRun in a form the scan does not know: a run "
+        "row is built only by create_execution_run; read the model through a column, an "
+        "annotation, select(), update(), or a session's get()",
+    ),
+}
+
+
+@pytest.mark.parametrize("bypass", BYPASSES, ids=list(BYPASSES))
+def test_the_scan_fails_on_each_way_around_it(tmp_path, bypass):
+    """Each form that once passed the scan unseen, or would write a row around
+    `create_execution_run`, now fails it: an attribute call is listed (so the table
+    no longer matches), a builder through an attribute is a second builder, and every
+    other form is a reference problem whose message says what to do."""
+    source, outcome = BYPASSES[bypass]
+    scan = _scan_of(tmp_path, {**HONEST, "services/probe.py": source})
+    if outcome == "writers":
+        assert scan.writers[("services/probe.py", "poll")] == ["RunInitiator.USER"]
+        assert scan.system_user_problems == [
+            "services/probe.py:3 WIRING_SYSTEM_USER with RunInitiator.USER"
+        ]
+        assert scan.reference_problems == []
+    elif outcome == "builders":
+        assert scan.builders == [THE_BUILDER, "services/probe.py:poll"]
+        assert scan.reference_problems == []
+    else:
+        assert scan.reference_problems == [outcome]
 
 
 def test_the_enum_holds_exactly_the_nine_values():
@@ -279,6 +580,40 @@ async def test_retried_by_goes_with_the_retry_initiator_only():
             session, **_write_kwargs(), initiator=RunInitiator.RETRY, retried_by=admin
         )
     assert (run.initiator, run.retried_by) == ("retry", admin)
+
+
+@pytest.mark.parametrize(
+    ("initiator", "retried_by"),
+    [(RunInitiator.RETRY, None), (RunInitiator.USER, uuid.uuid4())],
+    ids=["retry-without-admin", "admin-without-retry"],
+)
+async def test_run_driver_action_passes_retried_by_through(monkeypatch, initiator, retried_by):
+    """`run_driver_action` hands `retried_by` to `create_execution_run` as given, so a
+    pair the rule refuses is refused through it too, before any row or driver call."""
+    sandbox = MagicMock()
+    monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
+    monkeypatch.setattr(ex_service, "execute_driver_method", sandbox)
+    device = {
+        "id": str(uuid.uuid4()),
+        "driver_id": str(uuid.uuid4()),
+        "driver_sha256": "sha",
+        "connection_type": "Management",
+        "field_data": {},
+        "name": "dev",
+    }
+    async with TestSessionLocal() as session:
+        with pytest.raises(ValueError, match="retried_by"):
+            await run_driver_action(
+                session,
+                device,
+                {},
+                "status",
+                uuid.uuid4(),
+                initiator=initiator,
+                retried_by=retried_by,
+            )
+    assert await _run_count() == 0
+    sandbox.assert_not_called()
 
 
 @pytest.mark.parametrize("value", WRITTEN_VALUES)
