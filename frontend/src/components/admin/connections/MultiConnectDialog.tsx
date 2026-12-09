@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
@@ -22,6 +22,7 @@ import {
 } from "./bulkStaging";
 import { errorDetail } from "@/lib/errors";
 import { genId } from "@/lib/id";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type {
   BulkConnectionResult,
   Connection,
@@ -152,7 +153,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   const [filter, setFilterState] = useState<Record<Side, string>>({ source: "", target: "" });
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // A message naming a port holds the name in its own <bdi> (issue #1854).
+  const [errorMessage, setErrorMessage] = useState<ReactNode>(null);
   const [summary, setSummary] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [connectionType, setConnectionType] = useState("ethernet");
@@ -294,7 +296,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       if (interactionDisabled) return;
       const visual = visuals[side].get(port.id);
       if (visual?.status === "session-wired") {
-        setErrorMessage(`${port.name} already has a line in this session`);
+        setErrorMessage(<><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> already has a line in this session</>);
         return;
       }
       if (!pendingSource) {
@@ -313,7 +315,11 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       const armedVisual = visuals[pendingSource.side].get(pendingSource.port.id);
       if (armedVisual?.status !== "free") {
         setPendingSource(null);
-        setErrorMessage(`${pendingSource.port.name} is no longer available; pick a source port again`);
+        setErrorMessage(
+          <>
+            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> is no longer available; pick a source port again
+          </>,
+        );
         return;
       }
       completeConnection(pendingSource, { side, port });
@@ -579,7 +585,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     : dragFrom
       ? "Release on a highlighted port"
       : pendingSource
-        ? `${pendingSource.port.name} selected. Click a port on the other side to connect`
+        ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> selected. Click a port on the other side to connect</>
         : "Drag from one port to another, or click one then the other";
 
   const confirmLabel = submitting
@@ -715,7 +721,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                     {isSelected ? (
                       <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-2 py-1">
                         <span className="font-mono text-[11px] text-gray-700">
-                          {line.sourcePortName} to {line.targetPortName}
+                          <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.sourcePortName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.targetPortName)}</bdi>
                         </span>
                         <button
                           type="button"

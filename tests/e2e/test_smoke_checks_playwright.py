@@ -19,7 +19,9 @@ nothing to any stack.
 
 from __future__ import annotations
 
+import http.server
 import re
+import threading
 
 import pytest
 
@@ -659,6 +661,290 @@ def test_a_known_console_error_is_excused_by_its_exact_text_only(pw_page, monkey
     monkeypatch.setitem(smoke_checks.KNOWN_CONSOLE_ERRORS, "boom", "test")
     _serve(pw_page, _with_script("console.error('boom'); console.error('boom!')"))
     assert _check(pw_page) == [f"console error: boom! (at {ORIGIN}/settings)"]
+
+
+# Content-Security-Policy (issue #1332). POLICY is the gateway's own, read from
+# infra/traefik/dynamic.yml, so these tests prove what the frontend router's real
+# policy admits and refuses in Chromium, not a copy of it.
+POLICY = smoke_checks.gateway_policy()
+FOREIGN = "https://cdn.smoke-checks.invalid"
+PIXEL = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+    "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+LOGO = (
+    "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>"
+    "<rect width='8' height='8'/></svg>"
+)
+
+
+def _serve_files(page, html: str, files: dict[str, tuple[str, str]] | None = None, *, csp=None):
+    """Answer `files` paths with their (content type, body), `/api/thing` with 200
+    `{}`, and anything else with `html`; every answer carries `csp` as its
+    Content-Security-Policy when one is given."""
+    files = files or {}
+    headers = {"Content-Security-Policy": csp} if csp is not None else {}
+
+    def handle(route):
+        path = route.request.url[len(ORIGIN) :].split("?", 1)[0]
+        if path == "/api/thing":
+            route.fulfill(status=200, body="{}", content_type="application/json", headers=headers)
+        elif path in files:
+            content_type, body = files[path]
+            route.fulfill(status=200, body=body, content_type=content_type, headers=headers)
+        else:
+            route.fulfill(status=200, body=html, content_type="text/html", headers=headers)
+
+    page.route(f"{ORIGIN}/**", handle)
+
+
+def _module(script: str, tail: str = "") -> tuple[str, dict[str, tuple[str, str]]]:
+    """A settings page that loads `script` as a same-origin module, as the web
+    app's index.html loads its entry chunk."""
+    page_html = _settings(
+        SCROLLS, tail=f"<button>Save</button>{tail}<script type='module' src='/app.js'></script>"
+    )
+    return page_html, {"/app.js": ("text/javascript", script)}
+
+
+# What the built web app does under the policy (docs/OPERATIONS.md, "Browser
+# security headers"): its entry and lazy chunks are same-origin module scripts
+# loaded by a script element, modulepreload links, and import(); its CSS is
+# same-origin stylesheets; react-hot-toast's goober writes its rules into a
+# <style id="_goober"> it creates at run time; markup carries style attributes;
+# template icons are data: URLs and the logo a same-origin image; the API is
+# same-origin fetch.
+_APP_JS = """
+const sheet = Object.assign(document.createElement('style'), { innerHTML: ' ', id: '_goober' });
+document.head.appendChild(sheet);
+sheet.firstChild.data = '#probe { color: rgb(1, 2, 3); }';
+document.getElementById('probe').setAttribute('style', 'text-decoration-line: underline');
+const preload = document.createElement('link');
+preload.rel = 'modulepreload';
+preload.href = '/lazy.js';
+document.head.appendChild(preload);
+const lazy = await import('/lazy.js');
+const answer = await fetch('/api/thing');
+window.__app = { lazy: lazy.value, status: answer.status };
+"""
+_APP_TAIL = (
+    f"<p id='probe'>probe</p><img alt='icon' src='{PIXEL}'><img alt='logo' src='/logo.svg'>"
+    "<link rel='stylesheet' href='/app.css'>"
+)
+
+
+def test_the_gateway_policy_admits_what_the_web_app_loads(pw_page):
+    page_html, files = _module(_APP_JS, _APP_TAIL)
+    files.update(
+        {
+            "/lazy.js": ("text/javascript", "export const value = 'lazy';"),
+            "/app.css": ("text/css", "#probe { font-weight: 700; }"),
+            "/logo.svg": ("image/svg+xml", LOGO),
+        }
+    )
+    _serve_files(pw_page, page_html, files, csp=POLICY)
+    assert _check(pw_page, policy=POLICY) == []
+    pw_page.wait_for_function("() => window.__app !== undefined", timeout=5_000)
+    seen = pw_page.evaluate(
+        "() => { const p = getComputedStyle(document.getElementById('probe'));"
+        " return { app: window.__app, color: p.color, weight: p.fontWeight,"
+        " line: p.textDecorationLine,"
+        " images: [...document.images].map((i) => i.complete && i.naturalWidth > 0) }; }"
+    )
+    assert seen == {
+        "app": {"lazy": "lazy", "status": 200},
+        "color": "rgb(1, 2, 3)",
+        "weight": "700",
+        "line": "underline",
+        "images": [True, True],
+    }, seen
+
+
+# Each case: (page tail, module script or None, the problem the check reports).
+# Each line is the violation event's effectiveDirective and blockedURI, which
+# Chromium gives whatever its console says (a refused eval logs no console line
+# at all); the console line of each refusal holds the event's blocked URI and is
+# not reported a second time. A page framed by itself is the exception: the
+# refusal fires no event in the framing page, so only its console line reports
+# it (FRAMED below).
+REFUSED = {
+    "inline-script": (
+        "<script>window.__ran = 1</script>",
+        None,
+        "CSP violation: script-src-elem inline",
+    ),
+    "eval": ("", "try { eval('1'); } catch (e) {}", "CSP violation: script-src eval"),
+    "foreign-script": (
+        f"<script src='{FOREIGN}/x.js'></script>",
+        None,
+        f"CSP violation: script-src-elem {FOREIGN}/x.js",
+    ),
+    "foreign-stylesheet": (
+        f"<link rel='stylesheet' href='{FOREIGN}/x.css'>",
+        None,
+        f"CSP violation: style-src-elem {FOREIGN}/x.css",
+    ),
+    "foreign-image": (
+        f"<img alt='x' src='{FOREIGN}/x.png'>",
+        None,
+        f"CSP violation: img-src {FOREIGN}/x.png",
+    ),
+    "blob-image": (
+        "",
+        "const url = URL.createObjectURL(new Blob(['<svg xmlns=\"http://www.w3.org/2000/svg\"/>'],"
+        " { type: 'image/svg+xml' })); document.body.appendChild("
+        "Object.assign(document.createElement('img'), { alt: 'b', src: url }));",
+        "CSP violation: img-src blob",
+    ),
+    "foreign-connect": (
+        "",
+        f"fetch('{FOREIGN}/api').catch(() => {{}});",
+        f"CSP violation: connect-src {FOREIGN}/api",
+    ),
+    "plugin-object": (
+        "<object data='/logo.svg' type='image/svg+xml'></object>",
+        None,
+        f"CSP violation: object-src {ORIGIN}/logo.svg",
+    ),
+    "foreign-base": (
+        f"<base href='{FOREIGN}/'>",
+        None,
+        f"CSP violation: base-uri {FOREIGN}/",
+    ),
+}
+FRAMED = "<iframe title='framed' src='/framed'></iframe>"
+FRAME_BLOCKED = "request failed: GET /framed: net::ERR_BLOCKED_BY_RESPONSE"
+
+
+def _refusing_page(page, tail: str, script: str | None) -> None:
+    if script is None:
+        page_html = _settings(SCROLLS, tail=f"<button>Save</button>{tail}")
+        files: dict[str, tuple[str, str]] = {}
+    else:
+        page_html, files = _module(script, tail)
+    files["/logo.svg"] = ("image/svg+xml", LOGO)
+    _serve_files(page, page_html, files, csp=POLICY)
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED))
+def test_the_gateway_policy_refuses_and_the_check_reports_it(pw_page, case):
+    tail, script, expected = REFUSED[case]
+    _refusing_page(pw_page, tail, script)
+    assert _check(pw_page, policy=POLICY) == [expected]
+
+
+def test_framing_is_refused_and_reported_from_the_console(pw_page):
+    # The framed document's answer is blocked, so its request fails too.
+    _refusing_page(pw_page, FRAMED, None)
+    problems = _check(pw_page, policy=POLICY)
+    assert len(problems) == 2, problems
+    assert problems[0] == FRAME_BLOCKED, problems
+    assert problems[1].startswith("CSP violation: "), problems
+    assert "\"frame-ancestors 'none'\"" in problems[1], problems
+
+
+def test_two_refusals_are_two_problems(pw_page):
+    # An eval refusal (an event, no console line) beside a framing refusal (a
+    # console line, no event): neither hides the other.
+    page_html, files = _module("try { eval('1'); } catch (e) {}", FRAMED)
+    _serve_files(pw_page, page_html, files, csp=POLICY)
+    problems = _check(pw_page, policy=POLICY)
+    assert len(problems) == 3, problems
+    assert problems[:2] == [FRAME_BLOCKED, "CSP violation: script-src eval"], problems
+    assert problems[2].startswith("CSP violation: "), problems
+    assert "frame-ancestors" in problems[2], problems
+
+
+def test_a_csp_violation_fails_the_page_and_no_known_text_excuses_it(pw_page, monkeypatch):
+    console: list[str] = []
+    pw_page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
+    _serve_files(pw_page, _with_script("window.__ran = 1"), csp="script-src 'none'")
+    problems = _check(pw_page)
+    assert problems == ["CSP violation: script-src-elem inline"], problems
+    assert len(console) == 1 and smoke_checks.CSP_MARKER in console[0], console
+    # Excusing the refusal's console line, or the problem's own text, by its
+    # exact text changes nothing.
+    for text in (console[0], problems[0], problems[0][len("CSP violation: ") :]):
+        monkeypatch.setitem(smoke_checks.KNOWN_CONSOLE_ERRORS, text, "test")
+    assert _check(pw_page) == problems
+    # The same page with no policy logs nothing.
+    _serve(pw_page, _with_script("window.__ran = 1"))
+    assert _check(pw_page) == []
+
+
+def test_a_report_only_violation_is_reported_too(pw_page):
+    def handle(route):
+        route.fulfill(
+            status=200,
+            body=_with_script("window.__ran = 1"),
+            content_type="text/html",
+            headers={"Content-Security-Policy-Report-Only": "script-src 'none'"},
+        )
+
+    pw_page.route(f"{ORIGIN}/**", handle)
+    assert _check(pw_page) == ["CSP violation: script-src-elem inline (report only)"]
+
+
+# A policy other than the gateway's that still admits the test page (its
+# inline `style` attributes), so the header comparison is the only problem.
+ADMITTING = "default-src 'self'; style-src 'unsafe-inline'"
+
+
+def _mismatch(served: str | None) -> str:
+    return f"the page was served with Content-Security-Policy {served!r}, not {POLICY!r}"
+
+
+def test_a_page_must_be_served_with_the_policy_it_is_checked_against(pw_page):
+    _serve(pw_page, _settings(SCROLLS))
+    assert _check(pw_page, policy=POLICY) == [_mismatch(None)]
+    for other in (ADMITTING, f"{POLICY}; worker-src 'none'"):
+        _serve_files(pw_page, _settings(SCROLLS), csp=other)
+        assert _check(pw_page, policy=POLICY) == [_mismatch(other)]
+    _serve_files(pw_page, _settings(SCROLLS), csp=POLICY)
+    assert _check(pw_page, policy=POLICY) == []
+    # Without `policy` the header is not asked about.
+    _serve_files(pw_page, _settings(SCROLLS), csp=ADMITTING)
+    assert _check(pw_page) == []
+
+
+@pytest.fixture
+def two_policy_origin():
+    """A loopback server whose every answer is the settings page with two
+    Content-Security-Policy header lines, each the gateway's policy: a
+    Playwright route can send a header name only once."""
+    body = _settings(SCROLLS).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 (the stdlib's name)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", POLICY)
+            self.send_header("Content-Security-Policy", POLICY)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_a_page_served_with_the_policy_twice_is_not_served_with_exactly_it(
+    pw_page, two_policy_origin
+):
+    problems = check_page(
+        pw_page, f"{two_policy_origin}/settings", SETTINGS, in_layout=True, policy=POLICY
+    )
+    assert problems == [_mismatch(f"{POLICY}, {POLICY}")]
 
 
 def test_a_missing_landmark_fails_the_page(pw_page, monkeypatch):

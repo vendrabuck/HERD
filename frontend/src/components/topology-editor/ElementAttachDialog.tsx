@@ -5,6 +5,7 @@ import { usePortAvailability } from "./wiring/usePortAvailability";
 import { PortColumn, type PortRowVisual, type Side } from "./wiring/PortColumn";
 import { filterPorts } from "./wiring/filterPorts";
 import { ElementTypeIcon } from "./ElementTypeIcon";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { TopologyType } from "@/types/device.types";
 import type { Port } from "@/types/port.types";
 
@@ -140,7 +141,11 @@ export function ElementAttachDialog({
     <Modal
       open={open}
       onClose={onCancel}
-      title={`Attach ${deviceName} to ${elementLabel}`}
+      title={
+        <>
+          Attach <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deviceName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(elementLabel)}</bdi>
+        </>
+      }
       className="max-w-[640px]"
       bodyClassName="p-0"
     >

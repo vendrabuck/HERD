@@ -7,9 +7,9 @@ served inside the browser.
 - `JourneyWatch` keeps the smoke pass's load checks on for a whole journey:
   the `LoadProbe` of `tests/e2e/smoke_checks.py` is attached before the first
   navigation and read after the last action, so a console error, an uncaught
-  exception, or a failed or 4xx/5xx same-origin request anywhere in between
-  fails the journey (an `AllowedResponse` excuses one by method, path, and
-  status, with its reason).
+  exception, a Content-Security-Policy violation, or a failed or 4xx/5xx
+  same-origin request anywhere in between fails the journey (an
+  `AllowedResponse` excuses one by method, path, and status, with its reason).
 - `wait_canvas_ready` waits for the editor's ready state (TOPO-UI-13): the
   React Flow canvas visible, the toolbar's History button enabled, and the
   `Loading canvas...` cover gone.
