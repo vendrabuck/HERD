@@ -21,6 +21,7 @@ from typing import Any
 import jsonschema
 
 from herd_common.config_redaction import is_keyword_token, redact_command_text
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 
 # Connection types whose driver CONTRACT includes `configure` (issue #839).
 # Capability comes from the contract, not a declared flag and not code
@@ -171,11 +172,15 @@ class ConfigValidationError(ValueError):
 
 
 class PublishedSchemaError(ValueError):
-    """Raised when a driver-published schema is unsafe or not a valid schema.
+    """Raised when a driver-published schema is unsafe, not a valid schema, or one
+    the schema library cannot judge a config with.
 
     Callers treat this as "no usable published schema" and fall back to the
     registry; a driver must never be able to break validation by shipping a
-    malformed or hostile config_schema().
+    malformed or hostile config_schema(). The text is fixed, HERD-authored words
+    (an exception class name at most), never anything the driver wrote, and the
+    error is raised with no cause or context, so a logged traceback cannot print
+    the library's message, which quotes the schema.
     """
 
 
@@ -201,12 +206,39 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
         PublishedSchemaError; the caller falls back to the registry), and
       - strip every `$id`/`$anchor` so no remote base URI can be established.
     The schema is pinned to JSON Schema draft 2020-12; the cleaned schema is
-    checked with Draft202012Validator.check_schema and rejected if invalid.
+    checked with Draft202012Validator.check_schema and rejected if invalid. Any
+    other error either step raises is the schema's too, since no config is
+    involved yet: a schema nested too deeply for either walk (both recurse,
+    RecursionError) or a `pattern` or `patternProperties` key whose regex the
+    check cannot compile with an error other than `re.error` (a repetition count
+    past the regex engine's limit, OverflowError) raises PublishedSchemaError
+    with the fixed text `published schema could not be read (<ClassName>)`.
 
     Returns a NEW sanitized dict; the input is not mutated.
     """
     if not isinstance(schema, dict):
         raise PublishedSchemaError("published schema is not a JSON object")
+
+    # Each failure is recorded and raised after its `except` block, so the
+    # PublishedSchemaError has no context that could carry the library's text.
+    failure: str | None = None
+    try:
+        cleaned = _clean_published_schema(schema)
+        jsonschema.Draft202012Validator.check_schema(cleaned)
+    except PublishedSchemaError:
+        raise
+    except jsonschema.exceptions.SchemaError:
+        failure = "published schema is not a valid JSON Schema (draft 2020-12)"
+    except Exception as exc:
+        failure = f"published schema could not be read ({type(exc).__name__})"
+    if failure is not None:
+        raise PublishedSchemaError(failure)
+    return cleaned
+
+
+def _clean_published_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """The cleaning walk of `_sanitize_published_schema`: refuse a non-local `$ref`
+    and drop the base-URI-establishing keywords, at every level."""
 
     def _clean(node: Any) -> Any:
         if isinstance(node, dict):
@@ -215,8 +247,8 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
                 if key == "$ref":
                     if not _is_local_ref(value):
                         raise PublishedSchemaError(
-                            f"published schema uses a non-local $ref ({value!r}); "
-                            f"remote references are forbidden"
+                            "published schema uses a non-local $ref; "
+                            "remote references are forbidden"
                         )
                     cleaned[key] = value
                     continue
@@ -230,14 +262,7 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
             return [_clean(item) for item in node]
         return node
 
-    cleaned = _clean(schema)
-    try:
-        jsonschema.Draft202012Validator.check_schema(cleaned)
-    except jsonschema.exceptions.SchemaError as exc:
-        raise PublishedSchemaError(
-            f"published schema is not a valid JSON Schema (draft 2020-12): {exc.message}"
-        ) from exc
-    return cleaned
+    return _clean(schema)
 
 
 # --- Refusal text (issue #1457) -----------------------------------------------
@@ -565,21 +590,67 @@ def _refusal(
     config: dict[str, Any],
     schema: dict[str, Any],
     *,
-    show_schema_values: bool,
+    published: bool,
 ) -> ConfigValidationError | None:
     """The refusal for `config`, or None when it satisfies `schema`.
 
     The error is BUILT, not raised from inside an `except` block, so the
     jsonschema error (whose message quotes the config) is neither the cause nor
     the context of the ConfigValidationError, and no traceback a logger prints
-    can carry it.
+    can carry it. A registry refusal may quote the schema's own free text
+    (HERD wrote it); a published schema's refusal may not (a driver wrote it).
     """
-    validator = jsonschema.Draft202012Validator(schema)
-    error = jsonschema.exceptions.best_match(validator.iter_errors(config))
+    if published:
+        error = _published_best_match(config, schema)
+    else:
+        validator = jsonschema.Draft202012Validator(schema)
+        error = jsonschema.exceptions.best_match(validator.iter_errors(config))
     if error is None:
         return None
-    text = schema_error_text(error, show_schema_values=show_schema_values)
+    text = schema_error_text(error, show_schema_values=not published)
     return ConfigValidationError(prefix, f"config failed schema validation {text}")
+
+
+def _published_best_match(
+    config: dict[str, Any], schema: dict[str, Any]
+) -> jsonschema.ValidationError | None:
+    """The library's best match for `config` against a cleaned published schema,
+    or PublishedSchemaError when the library cannot judge with that schema.
+
+    A published schema is a program a driver wrote, and the library runs it: a
+    cyclic `$ref` (or a long enough `$ref` chain) recurses past the interpreter's
+    limit, a `$ref` it cannot follow raises its own reference error, and a `$ref`
+    that lands on a list, a string, a number, or null, or a `multipleOf` it cannot
+    divide by, raises a builtin error. Each means this schema gives no verdict,
+    so each raises PublishedSchemaError naming only the class, and the caller
+    falls back to the registry.
+
+    The one exception kept: a RecursionError while `config` nests deeper than
+    JSON_OBJECT_MAX_DEPTH is raised as it is, whatever caused it (a cyclic schema
+    included), never a fallback. Every route holds a config to that bound, so a
+    config past it is one only a retry of arguments stored before the bound can
+    bring here, and its own depth can take the library past the limit against a
+    healthy schema. Within the bound, a RecursionError is read as the schema's,
+    whatever took the library past the limit, and this config falls back to the
+    registry (a `properties` self-reference judges a config of the bound's depth;
+    a schema with a long `$ref` chain at every level of the config can pass the
+    limit on a config within the bound, and that config then falls back). Only
+    the library's call is guarded: an error in HERD's own refusal text is not
+    hidden behind a fallback.
+    """
+    failure: str | None = None
+    try:
+        validator = jsonschema.Draft202012Validator(schema)
+        return jsonschema.exceptions.best_match(validator.iter_errors(config))
+    except RecursionError:
+        if nested_deeper_than(config, JSON_OBJECT_MAX_DEPTH):
+            raise
+        failure = "RecursionError"
+    except Exception as exc:
+        failure = type(exc).__name__
+    # Raised here, after the `except` blocks, so the error has no context that
+    # could carry the library's message, which quotes the schema.
+    raise PublishedSchemaError(f"published schema could not judge the config ({failure})")
 
 
 def validate_device_config(
@@ -621,7 +692,7 @@ def validate_device_config(
             "a configure action; remove `config` from this device",
         )
 
-    refusal = _refusal(prefix, config, schema, show_schema_values=True)
+    refusal = _refusal(prefix, config, schema, published=False)
     if refusal is not None:
         raise refusal
 
@@ -645,10 +716,14 @@ def validate_device_config_with_schema(
     role-prefixed error wording as the registry path apply, except that a
     refusal does not quote the driver's own free text (an `enum` or `const`
     value, a `pattern`); numbers, type names, and key names are shown on both
-    paths. If the published
-    schema is unsafe or invalid (PublishedSchemaError), this raises so the
+    paths. If the published schema is unsafe, invalid, or cannot be read
+    (`_sanitize_published_schema`), or the schema library cannot judge the config
+    with it (`_published_best_match`), this raises PublishedSchemaError so the
     CALLER can decide to fall back to the registry; sanitizing here, not at the
     HTTP boundary, keeps the SSRF guard right next to where the schema is used.
+    It either judges the config or raises PublishedSchemaError, with one
+    exception: a RecursionError while judging a config nested deeper than
+    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it.
     """
     if schema is None:
         validate_device_config(connection_type, config, role=role)
@@ -661,6 +736,6 @@ def validate_device_config_with_schema(
     prefix = f"device {role!r}" if role else "device"
     cleaned = _sanitize_published_schema(schema)
 
-    refusal = _refusal(prefix, config, cleaned, show_schema_values=False)
+    refusal = _refusal(prefix, config, cleaned, published=True)
     if refusal is not None:
         raise refusal
