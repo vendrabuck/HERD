@@ -184,6 +184,42 @@ describe("ReservationsPage", () => {
     expect(screen.getByText("fw test", ROW_PURPOSE)).toBeInTheDocument();
   });
 
+  it("marks a declared long-running test beside the status, in that row only (issue #1943)", async () => {
+    const declared = {
+      ...RESERVATION,
+      long_running_declared_at: "2026-06-01T08:30:00Z",
+      long_running_note: "soak",
+    };
+    const plain = {
+      ...RESERVATION,
+      id: "22222222-3333-4444-5555-666666666666",
+      purpose: "plain run",
+      long_running_declared_at: null,
+      long_running_note: null,
+    };
+    const finished = {
+      ...declared,
+      id: "33333333-4444-5555-6666-777777777777",
+      purpose: "finished soak",
+      status: "COMPLETED",
+    };
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [declared, plain, finished], total: 3, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+    const row = async (shortId: string) =>
+      (await screen.findByRole("button", { name: new RegExp(`^${shortId}, open reservation`) })).closest(
+        "tr",
+      ) as HTMLElement;
+    const declaredRow = await row("11111111");
+    expect(within(declaredRow).getByText("Long-running test", { exact: true })).toBeInTheDocument();
+    expect(within(declaredRow).getByText("ACTIVE")).toBeInTheDocument();
+    expect(within(await row("22222222")).queryByText("Long-running test")).toBeNull();
+    expect(within(await row("33333333")).getByText("Long-running test", { exact: true })).toBeInTheDocument();
+  });
+
   it("clicking a row opens the detail modal", async () => {
     server.use(
       http.get("/api/reservations/", () =>
