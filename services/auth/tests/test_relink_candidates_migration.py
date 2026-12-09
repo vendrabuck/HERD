@@ -26,6 +26,7 @@ from app.models.user import User
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from tests._harness import sync_sqlite_engine
 from tests.test_oidc_sso_migration import (
     _USER_ROWS,
     _ddl_shape,
@@ -96,7 +97,7 @@ def test_upgrade_enforces_one_row_per_account_and_pair_and_cascades():
 def test_create_all_and_the_migration_build_the_same_table(table):
     migrated = _engine_with_users()
     _run(migrated, _migration.upgrade)
-    fresh = sa.create_engine("sqlite://")
+    fresh = sync_sqlite_engine()
     Base.metadata.create_all(
         fresh,
         tables=[
