@@ -23,7 +23,7 @@ from app.models.reservation import (
     ReservationStatus,
     TopologyType,
 )
-from app.services.purpose_service import classify_purpose_one
+from app.services.purpose_service import _suggestion_refusal, classify_purpose_one
 from app.tasks.expiration import _run_purpose_classify_reconcile
 from herd_common.internal_client import InternalTokenAuth
 from herd_common.internal_client import call_service as real_call_service
@@ -34,6 +34,7 @@ from tests._purpose_classify_answers import (
     ANSWER_IDS,
     ANSWERS,
     OUTCOME_WORDS,
+    STORE_DEPTH_BOUND,
     SUGGESTION_BODY,
     Answer,
     ProbeUnexpectedError,
@@ -890,3 +891,43 @@ async def test_classify_one_logs_an_unusable_200_with_fixed_fields_only(answer, 
     assert record.body_type == expected_type
     assert record.exc_info is None
     assert record.exc_text is None
+
+
+# --- Issue #1906: the depth is measured first, with the one depth walk ------------------
+
+
+def _past_the_store_bound(inner: object) -> object:
+    """A value nesting one level past the store bound inside the suggestion (the
+    suggestion itself is level 1), with `inner` at its innermost level."""
+    value = inner
+    for _ in range(STORE_DEPTH_BOUND):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param({"r": "a\x00b"}, id="nul-in-a-value"),
+        pytest.param({"a\x00b": 1}, id="nul-in-a-key"),
+        pytest.param({"p": float("nan")}, id="nan"),
+        pytest.param({"p": float("inf")}, id="infinity"),
+    ],
+)
+@pytest.mark.parametrize("where", ["beside", "inside"])
+def test_a_body_too_deep_with_another_problem_is_refused_too_deep(other, where):
+    """RES-PURPOSE-7's reasons are judged in order: a body nested past the store bound
+    is `too_deep` whatever else it holds, a NUL or a number that is not finite at the
+    first level beside the deep key or at the innermost level inside it. A body with
+    only that other problem keeps its own reason, and one at the bound with none is
+    usable."""
+    too_deep = (
+        {"top_category": "t", **other, "x": _past_the_store_bound("y")}
+        if where == "beside"
+        else {"top_category": "t", "x": _past_the_store_bound(other)}
+    )
+    assert _suggestion_refusal(too_deep) == "too_deep"
+    own_reason = "not_json" if "p" in other else "bad_text"
+    assert _suggestion_refusal({"top_category": "t", **other}) == own_reason
+    at_bound = {"top_category": "t", "x": _past_the_store_bound("y")[0]}
+    assert _suggestion_refusal(at_bound) is None

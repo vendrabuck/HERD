@@ -12,6 +12,15 @@ levels, and rows a reader accepts sit together, and the upgrade, schema-qualifie
 the stack runs it, does not abort, resets exactly the unusable ones, leaves every other
 row byte for byte, and is a no-op the second time.
 
+A second test proves RES-PURPOSE-17 (issue #1904) on the same column: a suggestion
+stored 2000 levels deep, which no route and no migrated row can hold but a row written
+outside both can, is answered by the review list, the owner's detail, and an accept
+without the key that nests past the bound, flagged and logged once per answer, beside
+a shallow suggestion answered as stored; the accept writes the stored `top_category`
+and the stored suggestion is unchanged. Its routes run with their session on the
+test's own connection (savepoints inside the one transaction), so it too commits
+nothing and compares every foreign row before and after.
+
 Env contract identical to test_reservation_status_cas_live_pg.py:
     HERD_TEST_PG_DSN        SQLAlchemy asyncpg DSN of the database to use. Unset or
                             empty, the suite is skipped and connects to nothing; a
@@ -36,6 +45,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import math
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -44,9 +54,16 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from app.database import get_db
+from app.dependencies.auth import get_current_user_payload
+from app.main import app
+from app.models.reservation import Reservation, ReservationStatus, TopologyType
+from app.routers.reservations import bearer_scheme
+from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -253,3 +270,136 @@ async def test_migration_0019_resets_exactly_the_unusable_suggestions_on_postgre
 
     async with pg_engine.connect() as conn:
         assert await _states(conn, user_id, own=True) == {}
+
+
+# --- RES-PURPOSE-17 (issue #1904): a suggestion stored past the depth bound is read -----
+
+
+def _deep_value(levels: int, marker: str) -> object:
+    """A value `levels` levels deep, objects and arrays alternating, `marker` innermost."""
+    value: object = marker
+    for level in range(levels, 0, -1):
+        value = {"k": value} if level % 2 else [value]
+    return value
+
+
+async def test_a_suggestion_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one(
+    pg_engine, caplog
+):
+    """RES-PURPOSE-17 on the real `json` column, through the real routes with their
+    session on this test's connection: a suggestion stored 2000 levels deep, past the
+    interpreter's recursion limit, as only a row written outside RES-PURPOSE-7 and
+    migration 0019 can be, is answered by the review list and the owner's detail
+    without the key that nests past the bound, the flag true and one warning per
+    answer, beside a shallow suggestion answered as stored; an accept with a null body
+    writes the stored `top_category` and leaves the suggestion as stored. Both rows are
+    this test's (a random owner), inside one transaction that is rolled back; every
+    other row is compared before and after."""
+    caplog.set_level(logging.INFO)
+    owner, admin = uuid.uuid4(), uuid.uuid4()
+    marker = f"depth-{uuid.uuid4().hex}"
+    shallow_keys = {"top_category": "qa_regression", "rationale": "r", "pass": "end"}
+    deep = {**shallow_keys, "signals_used": _deep_value(1999, marker)}
+    neighbour = {"top_category": "training", "distribution": [], "rationale": "n"}
+    # Newer than any other row's suggestion, so this test's rows head the queue.
+    now = datetime.now(timezone.utc) + timedelta(days=1)
+    who = {"payload": {}}
+
+    async with pg_engine.connect() as conn:
+        await conn.execution_options(isolation_level="REPEATABLE READ")
+        trans = await conn.begin()
+        sessions = async_sessionmaker(
+            bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint"
+        )
+
+        async def _db():
+            async with sessions() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = _db
+        app.dependency_overrides[get_current_user_payload] = lambda: who["payload"]
+        app.dependency_overrides[bearer_scheme] = lambda: HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="t"
+        )
+        try:
+            foreign_before = await _states(conn, owner, own=False)
+            rows = [
+                Reservation(
+                    id=uuid.uuid4(),
+                    user_id=owner,
+                    owner_name="owner",
+                    device_ids=[str(uuid.uuid4())],
+                    topology_type=TopologyType.PHYSICAL,
+                    purpose="live depth",
+                    start_time=now - timedelta(days=2),
+                    end_time=now - timedelta(days=1, hours=23),
+                    status=ReservationStatus.COMPLETED,
+                    purpose_suggestion=suggestion,
+                    purpose_suggested_at=now - timedelta(minutes=index),
+                    purpose_classify_requested_at=now - timedelta(days=1),
+                )
+                for index, suggestion in enumerate((deep, neighbour))
+            ]
+            async with sessions() as session:
+                session.add_all(rows)
+                await session.commit()
+            deep_id, shallow_id = (str(row.id) for row in rows)
+
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                who["payload"] = {"sub": str(admin), "username": "a", "role": "admin"}
+                answers, skip = {}, 0
+                while True:
+                    page = await ac.get(
+                        "/admin/purpose-review", params={"skip": skip, "limit": 200}
+                    )
+                    assert page.status_code == 200, page.text
+                    assert marker not in page.text
+                    for item in page.json()["items"]:
+                        answers[item["reservation_id"]] = (
+                            item["purpose_suggestion"],
+                            item["purpose_suggestion_withheld"],
+                        )
+                    skip += 200
+                    if skip >= page.json()["total"]:
+                        break
+                assert answers[deep_id] == (shallow_keys, True)
+                assert answers[shallow_id] == (neighbour, False)
+
+                who["payload"] = {"sub": str(owner), "username": "o", "role": "user"}
+                detail = await ac.get(f"/{deep_id}")
+                assert detail.status_code == 200, detail.text
+                assert (
+                    detail.json()["purpose_suggestion"],
+                    detail.json()["purpose_suggestion_withheld"],
+                ) == (shallow_keys, True)
+                assert marker not in detail.text
+
+                who["payload"] = {"sub": str(admin), "username": "a", "role": "admin"}
+                accepted = await ac.post(
+                    f"/admin/purpose-review/{deep_id}/accept", json={"purpose_category": None}
+                )
+                assert accepted.status_code == 200, accepted.text
+                assert accepted.json()["purpose_category"] == "qa_regression"
+                assert accepted.json()["purpose_suggestion_withheld"] is True
+
+            warnings = [
+                (r.levelno, r.reservation_id)
+                for r in caplog.records
+                if getattr(r, "action", None) == "purpose_suggestion_withheld"
+                and r.reservation_id in (deep_id, shallow_id)
+            ]
+            assert warnings == [(logging.WARNING, deep_id)] * 3
+            for record in caplog.records:
+                assert marker not in repr(vars(record))
+            stored = await conn.execute(
+                text("SELECT purpose_suggestion::text FROM reservations WHERE id = :i"),
+                {"i": uuid.UUID(deep_id)},
+            )
+            assert json.loads(stored.scalar_one()) == deep
+            assert await _states(conn, owner, own=False) == foreign_before
+        finally:
+            app.dependency_overrides.clear()
+            await trans.rollback()
+
+    async with pg_engine.connect() as conn:
+        assert await _states(conn, owner, own=True) == {}
