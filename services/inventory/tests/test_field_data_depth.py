@@ -559,15 +559,37 @@ async def _seed_deep_device(client, levels: int) -> tuple[str, str, dict]:
     return device_id, other.json()["id"], body
 
 
+_PLAIN_RECORD = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "taskName"}
+
+
+def _extras(record: logging.LogRecord) -> set[str]:
+    """The attributes a record carries beyond a plain record's: what `extra=` gave."""
+    return set(vars(record)) - _PLAIN_RECORD
+
+
 def _withheld_records(caplog) -> list[logging.LogRecord]:
     return [r for r in caplog.records if getattr(r, "action", None) == _WITHHELD]
 
 
 def _assert_one_warning(caplog, device_id: str) -> None:
-    """Exactly one withheld warning, naming the device by id; no record of the answer,
-    its message or any `extra` the formatter writes, carries the stored content."""
+    """Exactly one withheld warning, on the devices router's logger, in the fixed words
+    naming the device by id, with the `action` and `device_id` extras and no other
+    extra; no record of the answer, its message or any `extra` the formatter writes,
+    carries the stored content."""
     records = _withheld_records(caplog)
-    assert [(r.levelno, r.device_id) for r in records] == [(logging.WARNING, device_id)]
+    assert [
+        (r.name, r.levelno, r.getMessage(), r.action, r.device_id, _extras(r)) for r in records
+    ] == [
+        (
+            "app.routers.devices",
+            logging.WARNING,
+            f"Device {device_id} has a stored field_data nested deeper than 63 levels; "
+            "answered without the keys that nest past it",
+            _WITHHELD,
+            device_id,
+            {"action", "device_id"},
+        )
+    ]
     for record in caplog.records:
         assert _MARKER not in record.getMessage()
         assert _MARKER not in repr(vars(record))
@@ -1294,6 +1316,25 @@ async def test_every_port_read_answers_a_row_stored_past_the_bound_with_field_da
     _caller.clear()
     _caller.update(_ADMIN)
     assert await _stored_field_data(Port, port_id) == _stored_deep(levels)
+
+
+async def test_a_port_with_two_keys_past_the_bound_is_answered_with_one_warning(client, caplog):
+    """Two top-level keys nest past the bound: both are left out, the shallow keys kept,
+    and each answer logs one warning for the port, never one per key left out."""
+    device_id, port_id, _ = await _seed_deep_port(client, 300)
+    stored = {**_stored_deep(300), "deeper": _nested(JSON_OBJECT_MAX_DEPTH)}
+    async with TestSessionLocal() as session:
+        (await session.get(Port, uuid.UUID(port_id))).field_data = stored
+        await session.commit()
+    caplog.set_level(logging.INFO)
+
+    detail = await client.get(f"/ports/{port_id}")
+    assert (detail.status_code, _answer(detail.json())) == (200, (_ANSWERED, True))
+    _assert_one_port_warning(caplog, port_id)
+    listed = await client.get(f"/devices/{device_id}/ports")
+    assert _answer(_by_id(listed.json())[port_id]) == (_ANSWERED, True)
+    _assert_one_port_warning(caplog, port_id)
+    assert await _stored_field_data(Port, port_id) == stored
 
 
 async def test_a_port_stored_at_the_bound_is_answered_whole_with_no_warning(client, caplog):

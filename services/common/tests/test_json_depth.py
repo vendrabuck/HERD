@@ -256,9 +256,10 @@ def test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning(capl
 @pytest.mark.parametrize("levels", [JSON_OBJECT_MAX_DEPTH + 1, 300, 2000])
 def test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning(caplog, levels):
     """The answer is `answerable_object`'s, the flag true, and one WARNING in the fixed
-    words naming the row, with the extras given and nothing of the value."""
+    words naming the row, with the extras given and nothing of the value: one for the
+    answer, never one per key left out (two keys nest past the bound here)."""
     caplog.set_level(logging.DEBUG)
-    stored = {"ok": 1, "deep": _mixed(levels - 1)}
+    stored = {"ok": 1, "deep": _mixed(levels - 1), "deeper": _mixed(levels)}
     answer, withheld = answer_stored_object(
         stored, logger=_ANSWER_LOGGER, row="Thing t-1 has a stored v", extra=_ROW_EXTRA
     )

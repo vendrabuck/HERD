@@ -113,8 +113,11 @@ def answer_stored_object(
     `<row> nested deeper than 63 levels; answered without the keys that nest past it`
     on `logger` with `extra` (an `action` and the row's ids). `row` names the row and
     the object (`Device <id> has a stored field_data`) and `extra` holds ids only, so
-    nothing of the value reaches the log. The one way a response answers a stored
-    object past the bound with keys left out (INV-DEV-19, INV-PORT-12, CFG-RUN-9)."""
+    nothing of the value reaches the log. Inventory's device and port answers and
+    execution's run answers read a stored object through it (INV-DEV-19, INV-PORT-12,
+    CFG-RUN-9), and a new read that answers a stored object with keys left out uses it;
+    user-profile's preferences answers call `answerable_object` and log their own
+    warning (OPS-PREF-10)."""
     answered, left_out = answerable_object(value)
     if left_out:
         logger.warning(

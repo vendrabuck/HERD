@@ -1345,25 +1345,30 @@ describe("InventoryPage", () => {
       },
     );
 
-    it("says the withheld values were not copied when a source port was answered withheld (INV-PORT-12)", async () => {
-      const { sent } = serveCopy({
-        deviceFieldData: { host: "h1" },
-        ports: [
-          sourcePort("p1", "eth0", { speed: "10G" }, true),
-          sourcePort("p2", "eth1", { speed: "1G" }),
-        ],
-      });
-      const toast = await duplicate();
-      expect(sent.ports).toEqual([
-        { name: "eth0", template_id: "pt-1", field_data: { speed: "10G" } },
-        { name: "eth1", template_id: "pt-1", field_data: { speed: "1G" } },
-      ]);
-      expect(toast).toEqual({
-        kind: "success",
-        text: "Device duplicated with 2 port(s). Values nested too deeply to show were not copied.",
-        options: UNTIL_DISMISSED,
-      });
-    });
+    // Any one source port answered withheld, wherever it stands among the ports.
+    it.each([
+      ["first", 0],
+      ["middle", 1],
+      ["last", 2],
+    ])(
+      "says the withheld values were not copied when the %s source port was answered withheld (INV-PORT-12)",
+      async (_label, withheldAt) => {
+        const speeds = ["10G", "1G", "100M"];
+        const { sent } = serveCopy({
+          deviceFieldData: { host: "h1" },
+          ports: speeds.map((speed, i) => sourcePort(`p${i}`, `eth${i}`, { speed }, i === withheldAt)),
+        });
+        const toast = await duplicate();
+        expect(sent.ports).toEqual(
+          speeds.map((speed, i) => ({ name: `eth${i}`, template_id: "pt-1", field_data: { speed } })),
+        );
+        expect(toast).toEqual({
+          kind: "success",
+          text: "Device duplicated with 3 port(s). Values nested too deeply to show were not copied.",
+          options: UNTIL_DISMISSED,
+        });
+      },
+    );
 
     it("names the keys left out and then says the withheld values were not copied", async () => {
       serveCopy({ deviceFieldData: { host: "h1", password: "old" }, withheld: true });

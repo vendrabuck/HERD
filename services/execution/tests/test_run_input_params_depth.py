@@ -16,7 +16,9 @@ past the bound (64), at the serializer's edge (255 and 256), at 300, and at 2000
 the interpreter's recursion limit; a row at the bound (63) is answered whole with no
 warning. The answers of an execute, an internal execute, and a retry carry the flag
 false, and a retry of a run answered withheld pushes the arguments the row stores,
-never the answered ones.
+never the answered ones; arguments stored 2000 levels deep, past what the sandbox
+writes, end the retry's new run FAILED, never a 500. Two keys past the bound still log
+one warning per answer, and an answer validated once more keeps its flag.
 
 The Postgres side (the real `json` column) is in
 `test_driver_text_nul_live_pg.py`.
@@ -34,6 +36,8 @@ from app.main import app
 from app.models.execution_run import ExecutionRun
 from app.routers import executions as ex_router
 from app.routers.executions import _require_internal_token, get_current_user_payload, require_admin
+from app.schemas.execution import ExecutionRunResponse
+from app.services import driver_sandbox
 from app.services import execution_service as ex_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -70,7 +74,8 @@ SHALLOW = {"HERD_name": "r1", "dry_run": False, **AT_BOUND_KEY}
 
 
 def _stored(levels: int) -> dict:
-    """An input_params nesting `levels` levels: the shallow keys and a `deep` key."""
+    """An input_params nesting `levels` levels: the shallow keys and a `method_kwargs`
+    key."""
     return {**SHALLOW, "method_kwargs": _nested(levels - 1)}
 
 
@@ -200,6 +205,22 @@ async def test_the_list_answers_a_run_stored_past_the_bound_beside_a_shallow_one
     assert await _stored_params(deep_id) == _stored(levels)
 
 
+async def test_a_run_with_two_keys_past_the_bound_is_answered_with_one_warning(client, caplog):
+    """Two top-level keys nest past the bound: both are left out, the shallow keys kept,
+    and the answer logs one warning for the run, never one per key left out."""
+    stored = {**_stored(300), "context": _nested(BOUND)}
+    run_id = await _seed(stored)
+    caplog.set_level(logging.INFO)
+
+    resp = await client.get(f"/runs/{run_id}")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert (body["input_params"], body["input_params_withheld"]) == (SHALLOW, True)
+    assert _warnings(caplog) == [_expected_warning(run_id)]
+    assert await _stored_params(run_id) == stored
+
+
 async def test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning(client, caplog):
     run_id = await _seed(_stored(BOUND))
     caplog.set_level(logging.INFO)
@@ -212,6 +233,37 @@ async def test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning(clien
             False,
         )
     assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("again", ["dump", "instance"])
+def test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing(caplog, again):
+    """The validator runs when the answer is built from the row: one warning. Validating
+    a dump of that answer, or the answer itself, once more sees the answered value: the
+    flag stays true, the answered keys stay, and nothing more is logged."""
+    run_id = uuid.uuid4()
+    row = {
+        "id": run_id,
+        "device_id": uuid.UUID(DEVICE_ID),
+        "driver_id": uuid.UUID(DRIVER_ID),
+        "driver_sha256": "sha",
+        "action": "configure",
+        "status": "SUCCESS",
+        "user_id": uuid.UUID(USER_ID),
+        "input_params": _stored(300),
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    caplog.set_level(logging.INFO)
+    answer = ExecutionRunResponse.model_validate(row)
+    assert (answer.input_params, answer.input_params_withheld) == (SHALLOW, True)
+    assert _warnings(caplog) == [_expected_warning(str(run_id))]
+    caplog.clear()
+
+    again_answer = ExecutionRunResponse.model_validate(
+        answer.model_dump() if again == "dump" else answer
+    )
+
+    assert (again_answer.input_params, again_answer.input_params_withheld) == (SHALLOW, True)
+    assert caplog.records == []
 
 
 def _mock_pipeline(monkeypatch) -> MagicMock:
@@ -286,4 +338,36 @@ async def test_a_retry_of_a_run_answered_withheld_pushes_the_stored_arguments(
     assert body["input_params_withheld"] is False
     assert body["input_params"] == await _stored_params(body["id"])
     assert _warnings(caplog) == []
+    assert await _stored_params(run_id) == stored
+
+
+async def test_a_retry_of_arguments_past_the_json_writers_limit_fails_the_new_run(
+    client, monkeypatch, caplog
+):
+    """A run stored before masking with arguments 2000 levels deep: past what the
+    sandbox's `json.dump` of the arguments can write (about 990 levels), so the real
+    sandbox entry raises `RecursionError` before it starts any child, and the retry's
+    new run ends FAILED with the class-name-only `execution failed: RecursionError`,
+    answered 200 and whole, never a 500. The original row is not changed."""
+    stored = {"method_kwargs": _nested(2000), "method_kwargs_redacted": False, "dry_run": False}
+    run_id = await _seed(stored, status="FAILED")
+    _mock_pipeline(monkeypatch)
+    spawned = MagicMock(side_effect=AssertionError("no child may start"))
+    monkeypatch.setattr(driver_sandbox, "_run_child", spawned)
+    monkeypatch.setattr(ex_service, "execute_driver_method", driver_sandbox.execute_driver_method)
+    caplog.set_level(logging.INFO)
+
+    resp = await client.post(f"/runs/{run_id}/retry")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert (body["status"], body["error"], body["input_params_withheld"]) == (
+        "FAILED",
+        "execution failed: RecursionError",
+        False,
+    )
+    assert body["input_params"] == await _stored_params(body["id"])
+    assert spawned.call_count == 0
+    assert MARKER not in resp.text
+    _assert_nothing_of_the_value_logged(caplog)
     assert await _stored_params(run_id) == stored

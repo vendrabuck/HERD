@@ -273,11 +273,11 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-16, CFG-GATE-4 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-16, CFG-GATE-4, CFG-RUN-9 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `skip` (default 0), and `limit` (1 to 500, default 50) and answers
@@ -301,7 +301,7 @@ None. Inventory has no NATS connection, and the driver-action routes publish not
 | GET | `/devices/{id}/config-versions/latest/internal` (inventory) | `X-Internal-Token` | execution's wiring consumer, cabling's routing-intent validation | the highest-numbered version, `config` included | CFG-VER-14 |
 | GET | `/devices/{id}/apply-jobs/internal` (inventory) | `X-Internal-Token` | ai-orchestrator (purpose classification) | `{count, names}` | CFG-JOB-14 |
 | GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10 |
-| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-GATE-4 |
+| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-GATE-4, CFG-RUN-9 |
 | POST | `/internal/validate-package` (execution) | `X-Internal-Token` | ai-orchestrator (recipe drafting) | the validation report | CFG-VAL-1 to CFG-VAL-9 |
 
 Execution's `POST /device-check` (an on-demand login, status, and logout of one device)
@@ -1319,11 +1319,17 @@ reservation can list the runs tagged with it.
   its context copies a device's `field_data`, bounded at 63 (INV-COL-7); only a run
   stored before those can, and past 255 levels the list and the detail answered 500
   for it (issue #1861). No route writes a run's `input_params` from an answer: a retry
-  of a run answered withheld hands the driver the arguments the row stores (CFG-RUN-7).
-  The rule sits beside CFG-RUN-8's in the one response model every run answer goes
-  through. \
+  of a run answered withheld hands the driver the arguments the row stores (CFG-RUN-7),
+  up to what the sandbox can write to its arguments file. Its `json.dump` of the
+  arguments raises `RecursionError` past about 990 levels (the interpreter's recursion
+  limit), before any child starts, so a retry of a row stored deeper than that answers
+  its new run FAILED with `execution failed: RecursionError` (CFG-RUNSTATE-5), never
+  a 500. The rule's model validator runs once per answer, when the answer is built
+  from the row; validating an answer, or a dump of one, once more keeps the flag and
+  logs nothing. It sits beside CFG-RUN-8's in the one response model every run answer
+  goes through. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`) \
-  Pinned by: `services/execution/tests/test_run_input_params_depth.py` (`test_the_detail_answers_a_run_stored_past_the_bound_with_input_params_withheld`, `test_the_list_answers_a_run_stored_past_the_bound_beside_a_shallow_one`, `test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_an_execute_answers_its_new_run_whole_with_the_flag_false`, `test_a_retry_of_a_run_answered_withheld_pushes_the_stored_arguments`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `services/common/tests/test_json_depth.py` (`test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning`, `test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning`)
+  Pinned by: `services/execution/tests/test_run_input_params_depth.py` (`test_the_detail_answers_a_run_stored_past_the_bound_with_input_params_withheld`, `test_the_list_answers_a_run_stored_past_the_bound_beside_a_shallow_one`, `test_a_run_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_an_execute_answers_its_new_run_whole_with_the_flag_false`, `test_a_retry_of_a_run_answered_withheld_pushes_the_stored_arguments`, `test_a_retry_of_arguments_past_the_json_writers_limit_fails_the_new_run`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `services/common/tests/test_json_depth.py` (`test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning`, `test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).

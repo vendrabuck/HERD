@@ -59,9 +59,12 @@ class ExecutionRunResponse(BaseModel):
         answer of it was a 500. Every run this service answers reads `input_params`
         through `answer_stored_object` (CFG-RUN-9): one nested deeper than
         JSON_OBJECT_MAX_DEPTH levels is answered without the top-level keys that make
-        it so, `input_params_withheld` true, and one warning naming the run. A flag
-        already true stays true: FastAPI validates a returned model's dump once more,
-        and that pass sees the answered value. The row keeps what it stores."""
+        it so, `input_params_withheld` true, and one warning naming the run. It runs
+        once per answer, when the model is built from the row: by FastAPI from the row
+        a route returns, or by `PaginatedExecutionRunResponse` from the rows of a page,
+        whose instance FastAPI then validates without running this again. Validating a
+        dump of an answer, or the answer itself, once more sees the answered value, so
+        it keeps a flag already true and logs nothing. The row keeps what it stores."""
         answered, withheld = answer_stored_object(
             self.input_params,
             logger=logger,
