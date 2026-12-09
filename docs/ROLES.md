@@ -1389,8 +1389,13 @@ and no rows (issue #1000). Admins are unfiltered and are never refused for this.
 ## Device Availability over a Window
 
 Before booking, any authenticated user can ask whether devices are free over a window
-and, for each busy one, when it is free again (issue #1939). The answer is the one a
-booking of that window would get.
+and, for each busy one, when it is free again (issue #1939). A device answered busy is
+one a booking's time-conflict check would refuse for that window. It is not a
+booking's only check: a start-now booking of a device that is not `AVAILABLE` is
+refused before it, so a free answer does not promise the booking succeeds. A window longer than `RESERVATION_MAX_DURATION_SECONDS` is refused
+with 422, as on create. The read looks that far past each side of the window, so when
+a device's bookings run on to the end of what was read, `free_at_is_lower_bound` is
+true: the device may stay held after `free_at`.
 
 ```
 POST /api/reservations/availability

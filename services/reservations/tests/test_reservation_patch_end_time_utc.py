@@ -563,6 +563,7 @@ async def test_route_refuses_the_overlapping_extension_in_every_form(form):
             {
                 "device_id": str(DEVICE),
                 "free_at": z(held_end),
+                "free_at_is_lower_bound": False,
                 "busy": [{"start_time": z(other), "end_time": z(held_end)}],
             }
         ],

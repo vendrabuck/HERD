@@ -358,6 +358,7 @@ def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
         ConflictingDevice(
             device_id=h.device_id,
             free_at=h.free_at,
+            free_at_is_lower_bound=h.free_at_is_lower_bound,
             busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
         ).model_dump(mode="json")
         for h in exc.conflicts
@@ -382,11 +383,17 @@ async def get_availability(
 ):
     """May these devices be booked over [start_time, end_time)? (issue #1939, RES-AVAIL)
 
-    For each device: `free`, false exactly when a create of the window would be
-    refused for it, since both read `device_holds`; `busy`, the runs that hold it;
-    and `free_at`, when the last run ends. A non-admin must see every named device
-    (403 otherwise, through the strict lookup, 503 when it cannot be answered) and
-    never sees who holds a run; an admin sees each run's reservation ids. Reads only.
+    For each device: `free`, false exactly for the devices a booking's time-conflict
+    check would refuse over the window, since both read `device_holds`; that is not a
+    booking's only check (RES-CREATE-11 refuses a start-now booking of a device that
+    is not AVAILABLE before it), so a free device can still be refused, and a busy one
+    refused first for another reason; `busy`, the runs that hold it; `free_at`, when
+    the last run ends; and `free_at_is_lower_bound`, true when that run reaches the
+    end of the read, so the device may stay held past `free_at`. A window longer than
+    the duration cap is a 422 with create's sentence. A non-admin must see every named
+    device (403 otherwise, through the strict lookup, 503 when it cannot be answered)
+    and never sees who holds a run; an admin sees each run's reservation ids. Reads
+    only.
     """
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
@@ -426,6 +433,7 @@ async def get_availability(
                     exclusive=h.exclusive,
                     free=h.free,
                     free_at=h.free_at,
+                    free_at_is_lower_bound=h.free_at_is_lower_bound,
                     busy=[
                         BusyRunWithHolders(
                             start_time=r.start_time,
@@ -448,6 +456,7 @@ async def get_availability(
                     exclusive=h.exclusive,
                     free=h.free,
                     free_at=h.free_at,
+                    free_at_is_lower_bound=h.free_at_is_lower_bound,
                     busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
                 )
                 for h in holds

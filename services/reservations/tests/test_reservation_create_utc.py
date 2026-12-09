@@ -434,6 +434,7 @@ def _conflict(held_start: datetime, held_end: datetime) -> dict:
             {
                 "device_id": str(DEVICE),
                 "free_at": z(held_end),
+                "free_at_is_lower_bound": False,
                 "busy": [{"start_time": z(held_start), "end_time": z(held_end)}],
             }
         ],

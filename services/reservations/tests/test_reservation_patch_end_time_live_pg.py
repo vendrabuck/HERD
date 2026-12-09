@@ -286,6 +286,7 @@ def _extension_conflict(device, held_start: datetime, held_end: datetime) -> dic
             {
                 "device_id": str(device),
                 "free_at": z(held_end),
+                "free_at_is_lower_bound": False,
                 "busy": [{"start_time": z(held_start), "end_time": z(held_end)}],
             }
         ],

@@ -6,10 +6,14 @@ every window shape against another booking (touching at either end of the half-o
 windows, containing, contained, equal, overlapping either end by one microsecond),
 every reservation status, exclusive and non-exclusive devices, and bookings that carry
 dynamic requests, the endpoint's verdict for a device is `free` exactly when a create
-of that window is not refused, and the 409's `conflicts` list is the endpoint's own
-answer for the busy devices without the holder fields. The same is shown for the two
+of that window is not refused for a time conflict (every stub device is AVAILABLE and
+every window in the future, so no other check refuses here), and the 409's
+`conflicts` list is the endpoint's own answer for the busy devices without the holder
+fields. The same is shown for the two
 PATCH paths, which judge with the edited reservation excluded: an added device and an
-end-time extension.
+end-time extension. The 409's `free_at` is the last run's end when a gap splits the
+window, the flag that says `free_at` is only a lower bound reaches both bodies, and a
+window longer than the duration cap is refused with create's sentence.
 
 The routes run on the private in-memory SQLite harness; inventory's device read and
 the visibility lookup are the only stubs, and each stub answers what inventory would.
@@ -20,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from app.config import settings
 from app.models.reservation import (
     Reservation,
     ReservationDynamicRequest,
@@ -185,6 +190,7 @@ async def test_a_non_admin_answer_carries_no_holder_field(as_user, visible, inve
                 "exclusive": True,
                 "free": False,
                 "free_at": _iso(T + 3 * H),
+                "free_at_is_lower_bound": False,
                 "busy": [{"start_time": _iso(T + H), "end_time": _iso(T + 3 * H)}],
             },
             {
@@ -192,6 +198,7 @@ async def test_a_non_admin_answer_carries_no_holder_field(as_user, visible, inve
                 "exclusive": False,
                 "free": True,
                 "free_at": None,
+                "free_at_is_lower_bound": False,
                 "busy": [],
             },
         ],
@@ -212,6 +219,7 @@ async def test_an_admin_answer_names_the_holding_reservations(as_admin, inventor
         "exclusive": True,
         "free": False,
         "free_at": _iso(T + 4 * H),
+        "free_at_is_lower_bound": False,
         "busy": [
             {
                 "start_time": _iso(T + H),
@@ -230,6 +238,7 @@ async def test_a_free_device_answers_no_holder_field_for_an_admin_either(as_admi
         "exclusive": True,
         "free": True,
         "free_at": None,
+        "free_at_is_lower_bound": False,
         "busy": [],
     }
 
@@ -439,6 +448,91 @@ async def test_a_malformed_request_is_422_before_any_lookup(as_user, change, loc
     lookup.assert_not_awaited()
 
 
+async def test_a_window_longer_than_the_duration_cap_is_422_with_creates_sentence(as_user):
+    """No booking can ask about a window longer than RESERVATION_MAX_DURATION_SECONDS,
+    so the endpoint refuses it before any lookup, with the sentence create gives."""
+    cap = settings.reservation_max_duration_seconds
+    sentence = f"Value error, reservation duration exceeds the maximum of {cap}s"
+    lookup = AsyncMock(side_effect=AssertionError("looked up"))
+    with (
+        patch(f"{ROUTER}._fetch_visible_device_ids_strict", new=lookup),
+        patch(f"{SVC}._fetch_devices", new=lookup),
+    ):
+        resp = await _availability(as_user, [DEVICE], T, T + timedelta(seconds=cap) + US)
+        async with as_user() as client:
+            created = await _create(client, [DEVICE], T, T + timedelta(seconds=cap) + US)
+    assert resp.status_code == 422, resp.text
+    assert [(e["loc"], e["msg"]) for e in resp.json()["detail"]] == [(["body"], sentence)]
+    assert [(e["loc"], e["msg"]) for e in created.json()["detail"]] == [(["body"], sentence)]
+    lookup.assert_not_awaited()
+
+
+async def test_a_window_of_exactly_the_cap_is_answered(as_user, visible, inventory):
+    cap = timedelta(seconds=settings.reservation_max_duration_seconds)
+    await _insert(ReservationStatus.PENDING, [DEVICE], T + cap - H, T + cap)
+    resp = await _availability(as_user, [DEVICE], T, T + cap)
+    assert resp.status_code == 200, resp.text
+    assert _entry(resp.json(), DEVICE)["free_at"] == _iso(T + cap)
+
+
+async def test_with_the_cap_disabled_any_window_is_answered_and_never_flagged(
+    as_user, visible, inventory
+):
+    """A cap of 0 disables it: the window is not bounded, and the read follows a run as
+    far as it goes, so free_at is exact."""
+    year = timedelta(days=400)
+    await _insert(ReservationStatus.PENDING, [DEVICE], T + H, T + year)
+    await _insert(ReservationStatus.PENDING, [DEVICE], T + year, T + 2 * year)
+    with patch.object(settings, "reservation_max_duration_seconds", 0):
+        resp = await _availability(as_user, [DEVICE], T, T + year)
+    assert resp.status_code == 200, resp.text
+    entry = _entry(resp.json(), DEVICE)
+    assert (entry["free_at"], entry["free_at_is_lower_bound"]) == (_iso(T + 2 * year), False)
+
+
+async def test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409(
+    as_admin, as_user, visible, inventory
+):
+    """With a 2-hour cap the read for [T, T+1h) ends at T+3h: a chain that reaches it is
+    answered with free_at at the edge and the flag, and the booking beyond the edge is
+    not read (an admin sees which reservations were)."""
+    first = await _insert(ReservationStatus.PENDING, [DEVICE], T, T + 2 * H)
+    second = await _insert(ReservationStatus.PENDING, [DEVICE], T + 2 * H, T + 3 * H)
+    await _insert(ReservationStatus.PENDING, [DEVICE], T + 3 * H, T + 4 * H)
+    with patch.object(settings, "reservation_max_duration_seconds", 7200):
+        resp = await _availability(as_admin, [DEVICE], T, T + H)
+        mine = await _availability(as_user, [DEVICE], T, T + H)
+        async with as_admin() as client:
+            created = await _create(client, [DEVICE], T, T + H)
+    assert _entry(resp.json(), DEVICE) == {
+        "device_id": DEVICE,
+        "exclusive": True,
+        "free": False,
+        "free_at": _iso(T + 3 * H),
+        "free_at_is_lower_bound": True,
+        "busy": [
+            {
+                "start_time": _iso(T),
+                "end_time": _iso(T + 3 * H),
+                "reservation_ids": [str(first), str(second)],
+            }
+        ],
+    }
+    assert {k: _entry(mine.json(), DEVICE)[k] for k in ("free_at", "free_at_is_lower_bound")} == {
+        "free_at": _iso(T + 3 * H),
+        "free_at_is_lower_bound": True,
+    }
+    assert created.status_code == 409, created.text
+    assert created.json()["conflicts"] == [
+        {
+            "device_id": DEVICE,
+            "free_at": _iso(T + 3 * H),
+            "free_at_is_lower_bound": True,
+            "busy": [{"start_time": _iso(T), "end_time": _iso(T + 3 * H)}],
+        }
+    ]
+
+
 async def test_two_hundred_devices_is_the_bound_and_is_accepted(as_admin, inventory):
     ids = [str(uuid.uuid4()) for _ in range(200)]
     resp = await _availability(as_admin, ids, T, T + H)
@@ -518,6 +612,7 @@ def _conflict_view(entry: dict) -> dict:
     return {
         "device_id": entry["device_id"],
         "free_at": entry["free_at"],
+        "free_at_is_lower_bound": entry["free_at_is_lower_bound"],
         "busy": [{"start_time": r["start_time"], "end_time": r["end_time"]} for r in entry["busy"]],
     }
 
@@ -679,6 +774,57 @@ async def test_the_answer_equals_a_patch_extensions_verdict(
         }
     overlaps = hs < 13 * H and he > 9 * H
     assert entry["free"] is not (overlaps and status in HOLDING)
+
+
+# A gap inside the window: the device is held over [1, 2) and [4, 5) of [0, 6), in hours
+# from T, so the 409 has two runs and free_at is the LAST run's end.
+GAP_RUNS = [(H, 2 * H), (4 * H, 5 * H)]
+
+
+def _gap_conflict() -> dict:
+    return {
+        "device_id": DEVICE,
+        "free_at": _iso(T + 5 * H),
+        "free_at_is_lower_bound": False,
+        "busy": [{"start_time": _iso(T + s), "end_time": _iso(T + e)} for s, e in GAP_RUNS],
+    }
+
+
+async def test_a_creates_409_says_free_at_is_the_last_runs_end_across_a_gap(
+    as_user, visible, inventory
+):
+    for s, e in GAP_RUNS:
+        await _insert(ReservationStatus.PENDING, [DEVICE], T + s, T + e)
+    async with as_user() as client:
+        created = await _create(client, [DEVICE], T, T + 6 * H)
+    assert created.status_code == 409, created.text
+    assert created.json()["conflicts"] == [_gap_conflict()]
+
+
+async def test_a_patch_adds_409_says_free_at_is_the_last_runs_end_across_a_gap(
+    as_user, visible, inventory
+):
+    mine = await _insert(ReservationStatus.PENDING, [SECOND], T, T + 6 * H, user_id=OWNER)
+    for s, e in GAP_RUNS:
+        await _insert(ReservationStatus.PENDING, [DEVICE], T + s, T + e)
+    with patch(f"{SVC}._update_device_statuses", new=AsyncMock()):
+        async with as_user() as client:
+            resp = await client.patch(f"/{mine}", json={"device_ids": [SECOND, DEVICE]})
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["conflicts"] == [_gap_conflict()]
+
+
+async def test_a_patch_extensions_409_says_free_at_is_the_last_runs_end_across_a_gap(
+    as_user, visible, inventory
+):
+    mine = await _insert(ReservationStatus.PENDING, [DEVICE], T, T + H, user_id=OWNER)
+    for s, e in [(2 * H, 3 * H), (4 * H, 5 * H)]:
+        await _insert(ReservationStatus.PENDING, [DEVICE], T + s, T + e)
+    async with as_user() as client:
+        resp = await client.patch(f"/{mine}", json={"end_time": _iso(T + 6 * H)})
+    assert resp.status_code == 409, resp.text
+    [conflict] = resp.json()["conflicts"]
+    assert (conflict["free_at"], len(conflict["busy"])) == (_iso(T + 5 * H), 2)
 
 
 async def test_a_lost_status_guard_still_answers_its_plain_409(as_user):

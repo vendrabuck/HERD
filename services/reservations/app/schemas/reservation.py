@@ -73,8 +73,9 @@ def check_max_duration(start: datetime, end: datetime) -> None:
     """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS (0 disables the cap).
 
     The ONE implementation of the duration cap (issue #995): create's schema
-    validator and the PATCH path in update_reservation both call it, so the two
-    cannot drift. A window of exactly the cap passes; one second more fails.
+    validator, the PATCH path in update_reservation, and POST /availability's body
+    (issue #1939) all call it, so they cannot drift. A window of exactly the cap
+    passes; one second more fails.
     Naive datetimes are treated as UTC (SQLite drops tzinfo on read).
     """
     max_duration = settings.reservation_max_duration_seconds
@@ -276,10 +277,20 @@ class AvailabilityRequest(BaseModel):
             raise ValueError("end_time must be after start_time")
         return v
 
+    @model_validator(mode="after")
+    def window_within_the_duration_cap(self) -> "AvailabilityRequest":
+        """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS with create's
+        sentence: no booking can ask about a longer one, and the read behind the
+        answer reaches that far past each side of the window (issue #1939)."""
+        check_max_duration(self.start_time, self.end_time)
+        return self
+
 
 class BusyRun(BaseModel):
     """One span a device is held: overlapping or back-to-back holding windows joined,
-    unclipped by the requested window."""
+    unclipped by the requested window. Windows are read up to the duration cap past
+    each side of the requested window (RES-CONFLICT-7), so a first run whose
+    start_time is that far or farther before the window may have begun earlier."""
 
     start_time: datetime
     end_time: datetime
@@ -294,15 +305,20 @@ class BusyRunWithHolders(BusyRun):
 class DeviceAvailability(BaseModel):
     """One device of an availability answer (issue #1939).
 
-    free is false exactly when a booking of the window would be refused for this
-    device; free_at is then the end of its last run (it may be after the window's
-    end), else null. A non-exclusive device is always free.
+    free is false exactly when a booking's time-conflict check would refuse this
+    device over the window; that is not a booking's only check (a start-now booking
+    of a device that is not AVAILABLE is refused before it), so free promises nothing
+    about the others; free_at is then
+    the end of its last run (it may be after the window's end), else null, and
+    free_at_is_lower_bound is true when that run reaches the end of what was read, so
+    the device may stay held past free_at. A non-exclusive device is always free.
     """
 
     device_id: uuid.UUID
     exclusive: bool
     free: bool
     free_at: datetime | None
+    free_at_is_lower_bound: bool
     busy: list[BusyRun]
 
 
@@ -327,11 +343,12 @@ class AvailabilityResponseWithHolders(AvailabilityResponse):
 
 class ConflictingDevice(BaseModel):
     """One entry of a window-conflict 409's `conflicts` list (issue #1939): the refused
-    device, when it is free again, and the runs that hold it. No holder identity, for
-    any caller."""
+    device, when it is free again (free_at_is_lower_bound true when it may stay held
+    past that), and the runs that hold it. No holder identity, for any caller."""
 
     device_id: uuid.UUID
     free_at: datetime
+    free_at_is_lower_bound: bool
     busy: list[BusyRun]
 
 

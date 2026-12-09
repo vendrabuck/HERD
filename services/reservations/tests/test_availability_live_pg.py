@@ -2,8 +2,8 @@
 
 test_availability_runs.py and test_availability_routes.py pin the helper and the
 routes on SQLite, which has no advisory locks and stores a datetime as text. This file
-runs the one recursive query `_holding_windows` on the real `timestamptz` columns and
-the real advisory locks:
+runs the one range read `_holding_windows` on the real `timestamptz` columns and the
+real advisory locks:
 
   - a create that has passed its conflict check and holds its device lock, not yet
     committed, and a second create of an overlapping window started after it: the
@@ -14,8 +14,13 @@ the real advisory locks:
   - N creates of one device over pairwise-overlapping windows, started together:
     exactly one wins, and every loser's `conflicts` names the winner's window and the
     winner's end as `free_at`, equal to the availability answer for its window;
-  - runs chain through back-to-back bookings on both sides of the window, through
-    the recursive step on Postgres, skipping excluded and terminal reservations;
+  - runs chain through back-to-back bookings on both sides of the window on
+    Postgres, skipping excluded and terminal reservations;
+  - with a short duration cap, a chain that ends one microsecond before the read's
+    edge, at it, or one microsecond past it is answered exactly, flagged, flagged;
+  - the helper against a brute force over random ledgers written in several zones,
+    under several caps: the verdict is the conflict predicate, and every run is exact
+    inside the read span and bounded at its edges;
   - the route answers on a Postgres session with UTC instants.
 
 Gate-ledger scoping follows test_reservation_patch_race_live_pg.py (issue #819):
@@ -28,11 +33,13 @@ a live sweeper never activates or completes them.
 from __future__ import annotations
 
 import asyncio
+import random
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
@@ -43,6 +50,7 @@ from app.services import reservation_service as svc
 from app.services.reservation_service import (
     WindowConflict,
     _check_conflicts,
+    _holding_windows,
     create_reservation,
     device_holds,
 )
@@ -402,6 +410,7 @@ async def test_the_route_answers_on_a_postgres_session(scope, session_factory):
                 "exclusive": True,
                 "free": False,
                 "free_at": z(b + 2 * H),
+                "free_at_is_lower_bound": False,
                 "busy": [
                     {
                         "start_time": z(b + H),
@@ -412,3 +421,166 @@ async def test_the_route_answers_on_a_postgres_session(scope, session_factory):
             }
         ],
     }
+
+
+# The cap is 2 hours and the window [base, base + 1h), so the read reaches base + 3h.
+EDGE_CASES = {
+    "one-microsecond-before-the-edge": (-timedelta(microseconds=1), False),
+    "at-the-edge": (timedelta(0), True),
+    "one-microsecond-past-the-edge": (timedelta(microseconds=1), True),
+}
+
+
+@pytest.mark.parametrize("case", list(EDGE_CASES))
+async def test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres(
+    scope, session_factory, case
+):
+    b = scope.base
+    device = scope.devices[0]
+    shift, flagged = EDGE_CASES[case]
+    last_end = b + 3 * H + shift
+    await scope.insert(ReservationStatus.PENDING, b, b + 2 * H)
+    await scope.insert(ReservationStatus.ACTIVE, b + 2 * H, last_end)
+    beyond = await scope.insert(ReservationStatus.PENDING, last_end + H, last_end + 2 * H)
+    with patch.object(settings, "reservation_max_duration_seconds", 7200):
+        async with session_factory() as s:
+            [h] = await device_holds(s, [device], b, b + H, exclusive_device_ids=None)
+    assert (h.free, h.free_at, h.free_at_is_lower_bound) == (False, last_end, flagged)
+    assert beyond not in h.busy[0].reservation_ids
+
+
+def _brute_runs(rows, device, start, end):
+    live = sorted((r["start"], r["end"], r["id"]) for r in rows if device in r["devices"])
+    runs: list[list] = []
+    for s, e, rid in live:
+        if runs and s <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], e)
+            runs[-1][2].add(rid)
+        else:
+            runs.append([s, e, {rid}])
+    return [(s, e, frozenset(ids)) for s, e, ids in runs if s < end and e > start]
+
+
+async def test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres(
+    scope, session_factory
+):
+    """Random ledgers of the scope's devices, every status, written through offsets
+    from UTC-12 to UTC+14 on the timestamptz columns; for each, queries under a cap
+    that is disabled, the default, or shorter than the bookings. The verdict is the
+    conflict predicate and `_check_conflicts` agrees; the read returns exactly the live
+    windows that intersect the span; each run is exact inside the span, bounded at its
+    edges, and the flag is set exactly when the last run reaches the span's end."""
+    zones = [timezone(timedelta(hours=h)) for h in (-12, -8, 0, 5.5, 14)]
+    devices = scope.devices
+    for seed in range(25):
+        rng = random.Random(seed)
+        await _wipe(scope, session_factory)
+        unit = rng.choice([timedelta(microseconds=1), timedelta(seconds=1), H])
+        rows = []
+        for _ in range(rng.randint(0, 20)):
+            a = rng.randint(0, 40)
+            status = rng.choice(list(ReservationStatus))
+            start = scope.base + a * unit
+            end = scope.base + (a + rng.randint(1, 6)) * unit
+            picked = rng.sample(devices, rng.randint(1, len(devices)))
+            rid = await scope.insert(
+                status,
+                start.astimezone(rng.choice(zones)),
+                end.astimezone(rng.choice(zones)),
+                owner=rng.randrange(len(scope.owners)),
+                devices=picked,
+            )
+            rows.append(
+                {"id": rid, "devices": picked, "start": start, "end": end, "status": status}
+            )
+        for _ in range(12):
+            a = rng.randint(-3, 44)
+            start = scope.base + a * unit
+            end = scope.base + (a + rng.randint(1, 8)) * unit
+            exclude = rng.choice([None, None] + [r["id"] for r in rows])
+            cap = rng.choice([settings.reservation_max_duration_seconds, 0, 1, 2, 3600, 7200])
+            live = [
+                r
+                for r in rows
+                if r["status"]
+                in (
+                    ReservationStatus.PENDING,
+                    ReservationStatus.PENDING_PROVISION,
+                    ReservationStatus.ACTIVE,
+                )
+                and r["id"] != exclude
+            ]
+            z = rng.choice(zones)
+            # The span the promise is judged against, worked out here, not by the helper.
+            read_from, read_until = (
+                (start - timedelta(seconds=cap), end + timedelta(seconds=cap))
+                if cap
+                else (None, None)
+            )
+            with patch.object(settings, "reservation_max_duration_seconds", cap):
+                async with session_factory() as s:
+                    holds = await device_holds(
+                        s,
+                        devices,
+                        start.astimezone(z),
+                        end.astimezone(z),
+                        exclusive_device_ids=None,
+                        exclude_id=exclude,
+                    )
+                    named = await _check_conflicts(
+                        s, devices, start.astimezone(z), end.astimezone(z), exclude_id=exclude
+                    )
+                    found = await _holding_windows(
+                        s,
+                        devices,
+                        read_from and read_from.astimezone(z),
+                        read_until and read_until.astimezone(z),
+                        exclude_id=exclude,
+                    )
+            assert named == [h.device_id for h in holds if not h.free]
+            # The read returns every live window that intersects the span, no other.
+            assert sorted((w.device_id, w.reservation_id) for w in found) == sorted(
+                (d, r["id"])
+                for r in live
+                for d in r["devices"]
+                if (read_until is None or r["start"] < read_until)
+                and (read_from is None or r["end"] > read_from)
+            )
+            for h in holds:
+                truth = _brute_runs(live, h.device_id, start, end)
+                overlapping = any(
+                    h.device_id in r["devices"] and r["start"] < end and r["end"] > start
+                    for r in live
+                )
+                assert h.free is not overlapping, (seed, start, end)
+                assert len(h.busy) == len(truth), (seed, start, end, cap)
+                for i, (run, (t_start, t_end, t_ids)) in enumerate(zip(h.busy, truth, strict=True)):
+                    assert run.start_time.utcoffset() == timedelta(0)
+                    if read_until is None or run.end_time < read_until:
+                        assert run.end_time == t_end
+                    else:
+                        assert i == len(truth) - 1 and t_end >= run.end_time
+                    if read_from is None or run.start_time > read_from:
+                        assert run.start_time == t_start
+                    else:
+                        assert i == 0 and t_start <= run.start_time
+                    assert set(run.reservation_ids) <= t_ids
+                assert h.free_at_is_lower_bound is (
+                    bool(truth) and read_until is not None and h.free_at >= read_until
+                )
+                if truth and not h.free_at_is_lower_bound:
+                    assert h.free_at == truth[-1][1]
+
+
+async def _wipe(scope, session_factory):
+    """Delete the scope's own rows between ledgers of one test."""
+    mine = list(await scope.my_ids())
+    if not mine:
+        return
+    async with session_factory() as s:
+        await s.execute(
+            text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
+            {"ids": mine},
+        )
+        await s.execute(text("DELETE FROM reservations WHERE id = ANY(:ids)"), {"ids": mine})
+        await s.commit()

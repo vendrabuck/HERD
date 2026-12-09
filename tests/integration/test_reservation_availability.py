@@ -63,9 +63,17 @@ async def test_a_busy_device_is_answered_with_its_free_time_and_the_create_agree
         )
         assert answer.status_code == 200, answer.text
         [entry] = answer.json()["devices"]
-        assert set(entry) == {"device_id", "exclusive", "free", "free_at", "busy"}
+        assert set(entry) == {
+            "device_id",
+            "exclusive",
+            "free",
+            "free_at",
+            "free_at_is_lower_bound",
+            "busy",
+        }
         assert (entry["device_id"], entry["exclusive"], entry["free"]) == (device_id, True, False)
         assert _instant(entry["free_at"]) == held_end
+        assert entry["free_at_is_lower_bound"] is False
         [run] = entry["busy"]
         assert set(run) == {"start_time", "end_time"}
         assert (_instant(run["start_time"]), _instant(run["end_time"])) == (held_start, held_end)
@@ -87,7 +95,12 @@ async def test_a_busy_device_is_answered_with_its_free_time_and_the_create_agree
             f"Time conflict: devices ['{device_id}'] already reserved in the requested window"
         )
         assert body["conflicts"] == [
-            {"device_id": device_id, "free_at": entry["free_at"], "busy": entry["busy"]}
+            {
+                "device_id": device_id,
+                "free_at": entry["free_at"],
+                "free_at_is_lower_bound": entry["free_at_is_lower_bound"],
+                "busy": entry["busy"],
+            }
         ]
         assert held["id"] not in created.text
 

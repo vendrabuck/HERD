@@ -1677,16 +1677,22 @@ class HeldRun:
 class DeviceHolds:
     """What holds one requested device over a window (issue #1939).
 
-    `busy` is every run that meets the window, unclipped, in time order; it is empty
-    for a non-exclusive device (RES-CONFLICT-3). The device is free exactly when it is
-    empty, and `free_at` is then None; otherwise it is the end of the last run, which
-    may be after the window's end, and from it to the window's end no holding window
-    exists.
+    `busy` is every run that meets the window, in time order, joined from the holding
+    windows the one range read returns (`_holding_windows`); it is empty for a
+    non-exclusive device (RES-CONFLICT-3). The device is free exactly when it is empty,
+    and `free_at` is then None; otherwise it is the end of the last run, which may be
+    after the window's end, and from it to the window's end no holding window exists.
+
+    The read reaches `read_until` (None when it is unbounded): a last run that ends
+    before it ends there in truth, so `free_at` is exact; one that ends at or after it
+    may go on past what was read, so `free_at` is then only a lower bound on when the
+    device is free again, and `free_at_is_lower_bound` says so.
     """
 
     device_id: uuid.UUID
     exclusive: bool
     busy: tuple[HeldRun, ...]
+    read_until: datetime | None = None
 
     @property
     def free(self) -> bool:
@@ -1696,6 +1702,10 @@ class DeviceHolds:
     def free_at(self) -> datetime | None:
         return self.busy[-1].end_time if self.busy else None
 
+    @property
+    def free_at_is_lower_bound(self) -> bool:
+        return bool(self.busy) and self.read_until is not None and self.free_at >= self.read_until
+
 
 def held_runs(windows: Iterable[HoldingWindow], start: datetime, end: datetime) -> list[HeldRun]:
     """Join one device's holding windows into runs and keep those that meet
@@ -1703,8 +1713,8 @@ def held_runs(windows: Iterable[HoldingWindow], start: datetime, end: datetime) 
 
     A run meets the window when it overlaps it (run start before `end`, run end after
     `start`), which is exactly when one of its windows does, since a run is the union
-    of its windows with no gap; so a device has a run here exactly when the conflict
-    predicate names it.
+    of its windows with no gap; so, given every holding window that overlaps the
+    window, a device has a run here exactly when the conflict predicate names it.
     """
     runs: list[tuple[datetime, datetime, list[uuid.UUID]]] = []
     for w in sorted(windows, key=lambda w: (w.start_time, w.end_time, str(w.reservation_id))):
@@ -1716,9 +1726,61 @@ def held_runs(windows: Iterable[HoldingWindow], start: datetime, end: datetime) 
     return [HeldRun(s, e, tuple(ids)) for s, e, ids in runs if s < end and e > start]
 
 
-def _holding_rows():
-    """Every (device, reservation, start, end) of a reservation in a holding status."""
-    return (
+def holding_read_range(
+    start_time: datetime, end_time: datetime
+) -> tuple[datetime | None, datetime | None]:
+    """The span `device_holds` reads for the window [start_time, end_time):
+    [start_time - H, end_time + H), H being RESERVATION_MAX_DURATION_SECONDS, the
+    longest window create and PATCH accept (issue #1939).
+
+    A bound is None where the read has none: both when the cap is 0 (disabled, so no
+    horizon is known) or too large for a timedelta, and the one side whose instant
+    would fall outside the datetime range. The span always contains the window, so
+    every holding window that overlaps the window is read whatever H is; H only sets
+    how far a run of back-to-back windows is followed on each side.
+    """
+    try:
+        reach = timedelta(seconds=settings.reservation_max_duration_seconds)
+    except OverflowError:
+        return None, None
+    if not reach:
+        return None, None
+    try:
+        read_from: datetime | None = start_time - reach
+    except OverflowError:
+        read_from = None
+    try:
+        read_until: datetime | None = end_time + reach
+    except OverflowError:
+        read_until = None
+    return read_from, read_until
+
+
+async def _holding_windows(
+    db: AsyncSession,
+    device_ids: Iterable[uuid.UUID],
+    read_from: datetime | None,
+    read_until: datetime | None,
+    *,
+    exclude_id: uuid.UUID | None = None,
+) -> list[HoldingWindow]:
+    """THE window read under the conflict check (RES-CONFLICT-1, RES-CONFLICT-7, issue
+    #1939).
+
+    One statement, not recursive: every window of one of `device_ids` held by a
+    reservation in PENDING, PENDING_PROVISION, or ACTIVE (not `exclude_id`) that
+    intersects the half-open [read_from, read_until) (a None bound is no bound), over
+    the reservation_devices join, the shape of the conflict query before #1939 with
+    the read span in place of the window, so Postgres plans it over the same indexes
+    (device_id on reservation_devices; start_time, end_time, and status on
+    reservations). What it returns is bounded by the devices asked and the span;
+    unlike a recursive read, it never follows a run past the span. Callers pass only
+    the devices to judge (the exclusive ones, RES-CONFLICT-3).
+    """
+    requested = sorted({uuid.UUID(str(d)) for d in device_ids}, key=str)
+    if not requested:
+        return []
+    query = (
         select(
             ReservationDevice.device_id,
             Reservation.id.label("reservation_id"),
@@ -1726,49 +1788,18 @@ def _holding_rows():
             Reservation.end_time,
         )
         .join(Reservation, Reservation.id == ReservationDevice.reservation_id)
-        .where(Reservation.status.in_(_WINDOW_HOLDING_STATUSES))
+        .where(
+            ReservationDevice.device_id.in_(requested),
+            Reservation.status.in_(_WINDOW_HOLDING_STATUSES),
+        )
     )
-
-
-async def _holding_windows(
-    db: AsyncSession,
-    device_ids: Iterable[uuid.UUID],
-    start_time: datetime,
-    end_time: datetime,
-    *,
-    exclude_id: uuid.UUID | None = None,
-) -> list[HoldingWindow]:
-    """THE window-conflict query (RES-CONFLICT-1, RES-CONFLICT-2, issue #1939).
-
-    One recursive query over the indexed reservation_devices join. Its anchor is the
-    conflict predicate: a window of one of `device_ids` held by a reservation in
-    PENDING, PENDING_PROVISION, or ACTIVE (not `exclude_id`) that overlaps the
-    half-open [start_time, end_time). Its recursive step adds the holding windows of
-    the same device that overlap or touch a window already found, so the answer holds
-    every window of each run that meets the requested window, and nothing for a
-    device the predicate does not name. Callers pass only the devices to judge (the
-    exclusive ones, RES-CONFLICT-3).
-    """
-    requested = sorted({uuid.UUID(str(d)) for d in device_ids}, key=str)
-    if not requested:
-        return []
-    anchor = _holding_rows().where(
-        ReservationDevice.device_id.in_(requested),
-        Reservation.start_time < end_time,
-        Reservation.end_time > start_time,
-    )
+    if read_until is not None:
+        query = query.where(Reservation.start_time < read_until)
+    if read_from is not None:
+        query = query.where(Reservation.end_time > read_from)
     if exclude_id is not None:
-        anchor = anchor.where(Reservation.id != exclude_id)
-    found = anchor.cte("holding_runs", recursive=True)
-    step = _holding_rows().where(
-        ReservationDevice.device_id == found.c.device_id,
-        Reservation.start_time <= found.c.end_time,
-        Reservation.end_time >= found.c.start_time,
-    )
-    if exclude_id is not None:
-        step = step.where(Reservation.id != exclude_id)
-    found = found.union(step)
-    rows = (await db.execute(select(found))).all()
+        query = query.where(Reservation.id != exclude_id)
+    rows = (await db.execute(query)).all()
     return [
         HoldingWindow(
             device_id=row.device_id,
@@ -1793,16 +1824,26 @@ async def device_holds(
     distinct device in request order (issue #1939).
 
     The ONE answer the conflict check, the 409's `conflicts` list, and
-    `POST /availability` all read, through the one query `_holding_windows`. Only the
-    devices in `exclusive_device_ids` are judged (every device when it is None); a
-    non-exclusive device is never busy (RES-CONFLICT-3).
+    `POST /availability` all read, through the one range read `_holding_windows` over
+    `holding_read_range`. Only the devices in `exclusive_device_ids` are judged (every
+    device when it is None); a non-exclusive device is never busy (RES-CONFLICT-3).
+
+    The span read contains the window, so the busy or free verdict is exactly the
+    conflict predicate. Within it the runs are exact: a run that meets the window
+    ends where it ends in truth when that is before the span's end (a window that
+    continued it would start at or before that end, inside the span, and be read),
+    and starts where it starts in truth when that is after the span's start (the same
+    argument mirrored). A last run that reaches the span's end is reported with
+    `free_at_is_lower_bound`; a first run that starts at or before the span's start
+    may have begun earlier than its `start_time`.
     """
     ordered = list(dict.fromkeys(uuid.UUID(str(d)) for d in device_ids))
     exclusive = [
         d for d in ordered if exclusive_device_ids is None or str(d) in exclusive_device_ids
     ]
+    read_from, read_until = holding_read_range(start_time, end_time)
     windows: dict[uuid.UUID, list[HoldingWindow]] = {}
-    for w in await _holding_windows(db, exclusive, start_time, end_time, exclude_id=exclude_id):
+    for w in await _holding_windows(db, exclusive, read_from, read_until, exclude_id=exclude_id):
         windows.setdefault(w.device_id, []).append(w)
     judged = set(exclusive)
     return [
@@ -1810,6 +1851,7 @@ async def device_holds(
             device_id=d,
             exclusive=d in judged,
             busy=tuple(held_runs(windows.get(d, ()), start_time, end_time)),
+            read_until=read_until,
         )
         for d in ordered
     ]

@@ -217,14 +217,16 @@
         "device_id": "string",
         "exclusive": "boolean",
         "free": "boolean",
-        "free_at": "anyOf"
+        "free_at": "anyOf",
+        "free_at_is_lower_bound": "boolean"
       },
       "required": [
         "busy",
         "device_id",
         "exclusive",
         "free",
-        "free_at"
+        "free_at",
+        "free_at_is_lower_bound"
       ],
       "type": "object"
     },
@@ -234,14 +236,16 @@
         "device_id": "string",
         "exclusive": "boolean",
         "free": "boolean",
-        "free_at": "anyOf"
+        "free_at": "anyOf",
+        "free_at_is_lower_bound": "boolean"
       },
       "required": [
         "busy",
         "device_id",
         "exclusive",
         "free",
-        "free_at"
+        "free_at",
+        "free_at_is_lower_bound"
       ],
       "type": "object"
     },
