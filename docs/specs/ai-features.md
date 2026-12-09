@@ -733,19 +733,30 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   waits at most `SHUTDOWN_DRAIN_SECONDS` (5, under compose's default stop grace period of
   10 s) for every capped-child start still in progress and every background reap of a
   child whose request was cancelled during its start (AI-UPLOAD-20); a start that ends
-  during the wait gets its reap, which is waited for too. Then it sends SIGKILL to the
-  process group of every child of the service's event loop that started and is not yet
-  reaped, an in-flight read's included, which that read reports as ended by the kernel.
-  If the bound passes with a start or a reap still pending, it logs one WARNING,
-  `capped child drain: <starts> start(s) and <reaps> reap(s) still pending after 5 s`,
-  and returns. Why: on CPython 3.12, the image's Python, a start still pending when the
+  during the wait gets its reap, which is waited for too. The bound is one wall-clock
+  bound from the call, however many waits it takes. Then it sends SIGKILL to the
+  process group of every child of the service's event loop that started and whose reap
+  asyncio has not recorded (`returncode` is None), an in-flight read's included, which
+  that read reports as ended by the kernel. A start that ended in the very loop step of
+  drain's last check has not yet recorded its child; its child is killed too, and it
+  counts as a start still pending. If a start or a reap is still pending then, it logs
+  one WARNING, `capped child drain: <starts> start(s) and <reaps> reap(s) still pending
+  after 5 s`, and returns. Why: on CPython 3.12, the image's Python, a start still pending when the
   event loop closes never finishes (the loop's shutdown cancels the transport's pipe
   connection, and the transport's `_wait()` then waits for pipes that never connected;
   3.13 added a check for this case), so `asyncio.run` never returned and the container
   stopped only at the runtime's SIGKILL. A start still pending after the bound can still
-  hang the loop's close on 3.12; the runtime's kill stays the last bound then. \
+  hang the loop's close on 3.12; the runtime's kill stays the last bound then. What
+  ends the children then: compose gives ai-orchestrator `init: true` and no
+  `stop_grace_period`, so Docker's default of 10 s applies, after which Docker sends
+  SIGKILL to the container's PID 1 (the init); the kernel then tears down the
+  container's PID namespace and kills every process in it, every reader child
+  included, whatever its process group. The 5 s are not all the grace: the image runs
+  uvicorn with no `--timeout-graceful-shutdown`, so on SIGTERM uvicorn first waits,
+  with no bound of its own, for every in-flight request to finish before it runs the
+  lifespan's shutdown, and a long request can use up the 10 s before drain starts. \
   Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`drain`, `SHUTDOWN_DRAIN_SECONDS`, `DRAIN_WARNING`, `_track_start`, `_STARTS`, `_CHILDREN`, `_BACKGROUND`, `_kill_and_reap`, `run_capped_child`); `services/ai-orchestrator/app/main.py` (`lifespan`) \
-  Pinned by: `services/ai-orchestrator/tests/test_capped_child_drain.py` (`test_drain_waits_for_a_pending_start_and_its_reap`, `test_a_start_past_the_bound_is_one_warning_and_a_later_drain_ends_it`, `test_a_reap_past_the_bound_is_one_warning_and_the_child_is_killed`, `test_drain_kills_an_in_flight_read`, `test_drain_with_nothing_pending_returns_at_once_without_a_warning`, `test_drain_kills_only_unreaped_children_of_the_running_loop`, `test_the_lifespan_shutdown_drains_a_pending_start`, `test_the_lifespan_drains_with_the_shutdown_bound_after_the_sweeper_stops`)
+  Pinned by: `services/ai-orchestrator/tests/test_capped_child_drain.py` (`test_drain_waits_for_a_pending_start_and_its_reap`, `test_a_start_past_the_bound_is_one_warning_and_a_later_drain_ends_it`, `test_a_reap_past_the_bound_is_one_warning_and_the_child_is_killed`, `test_drain_kills_an_in_flight_read`, `test_drain_with_nothing_pending_returns_at_once_without_a_warning`, `test_drain_kills_only_unreaped_children_of_the_running_loop`, `test_the_bound_is_one_wall_clock_bound_across_the_waits`, `test_a_start_that_ends_in_the_step_drain_checks_is_killed_and_counted`, `test_a_start_that_ends_without_a_child_in_that_step_is_not_counted`, `test_drain_kills_the_whole_group_of_every_child_of_the_running_loop`, `test_the_lifespan_shutdown_drains_a_pending_start`, `test_the_lifespan_drains_with_the_shutdown_bound_after_the_sweeper_stops`)
 
 **Out of scope.** Choosing ports: the proposal never names a port for a device-to-device
 edge (section 8.3). Saving the canvas as the user's own topology, which the topology editor

@@ -79,6 +79,14 @@ def sync_sqlite_engine() -> sa.Engine:
     is disposed; on Python 3.13 and later the sqlite3 module warns (ResourceWarning) when
     such a connection is collected unclosed, and filterwarnings = ["error"] fails
     whichever test the collection lands in. Disposing closes the connection.
+
+    Seen on uv's CPython 3.14.0 with the dispose taken out of conftest.py: the three
+    migration files run alone (`pytest tests/test_user_profile_migration.py
+    tests/test_oidc_sso_migration.py tests/test_relink_candidates_migration.py`) failed
+    with PytestUnraisableExceptionWarning on `unclosed database in <sqlite3.Connection>`;
+    with the dispose they pass. The whole suite passed there without it once: where the
+    collection lands decides whether a test sees the warning. On 3.12 the module does
+    not warn, so CI cannot see this.
     """
     engine = sa.create_engine("sqlite://")
     SYNC_SQLITE_ENGINES.append(engine)

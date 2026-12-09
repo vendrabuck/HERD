@@ -490,12 +490,18 @@ _GRANDCHILD_HOLDS_THE_PIPES = (
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("way", ["read", "grandchild", "deadline", "cancelled"])
-async def test_without_pidfd_open_the_exit_is_watched_on_a_thread(tmp_path, monkeypatch, way):
+async def test_without_pidfd_open_the_exit_is_watched_on_a_thread(
+    tmp_path, monkeypatch, caplog, way
+):
     """An interpreter built without ``os.pidfd_open`` (uv's python-build-standalone
     3.12.12 and 3.14.0) sees the exit through ``os.waitid`` on a thread: every way out
     ends as it does with a pidfd, a grandchild holding the pipes cannot hold the read to
     the deadline, no child or group member is left, and no watcher thread outlives the
-    read."""
+    read. A watcher that reports after its read was cancelled (the deadline, a cancelled
+    request) finds the wait already ended and settles nothing: setting the result of a
+    cancelled future would raise InvalidStateError in a loop callback, which the loop
+    only logs, as an ERROR on the ``asyncio`` logger."""
+    caplog.set_level(logging.ERROR, logger="asyncio")
     _without_pidfd(monkeypatch)
     children = live_children()
     start = time.monotonic()
@@ -525,6 +531,10 @@ async def test_without_pidfd_open_the_exit_is_watched_on_a_thread(tmp_path, monk
             os.killpg(pid, 0)
     assert live_children() == children
     await _until(lambda: not _exit_watchers(), seconds=5)
+    # The watcher handed its report to the loop before it ended; let the loop run it.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert [r.getMessage() for r in caplog.records if r.name == "asyncio"] == []
 
 
 def test_the_pidfd_lookup_answers_what_the_interpreter_has(monkeypatch):

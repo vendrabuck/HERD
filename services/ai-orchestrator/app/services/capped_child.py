@@ -456,10 +456,13 @@ async def drain(timeout: float) -> None:
     """Wait at most `timeout` seconds for every child start still in progress and
     every background reap (``_reap_after_cancelled_start``) of the running event loop,
     then send SIGKILL to the process group of every child of that loop that started
-    and is not reaped yet, and return (issue #1741). A start that ends during the wait
-    and whose request was cancelled gets its reap, which is waited for too. If the
-    bound passes with a start or a reap still pending, one WARNING (``DRAIN_WARNING``)
-    gives their counts.
+    and whose reap asyncio has not recorded (``returncode`` is None), and return (issue
+    #1741). A start that ends during the wait and whose request was cancelled gets its
+    reap, which is waited for too. A start that ended in the loop step in which drain
+    makes its last check (the bound passed in that step, or drain was called in it)
+    has not run its done-callback, so its child is not recorded yet: it counts as a
+    start still pending, and its child is killed with the others. If a start or a reap
+    is still pending at the end, one WARNING (``DRAIN_WARNING``) gives their counts.
 
     The lifespan calls it at shutdown with ``SHUTDOWN_DRAIN_SECONDS``. On CPython 3.12
     a start still pending when the event loop closes never finishes: the loop's
@@ -481,9 +484,20 @@ async def drain(timeout: float) -> None:
         if not waiting or remaining <= 0:
             break
         await asyncio.wait(waiting, timeout=remaining)
-    starts, reaps = len(pending(_STARTS)), len(pending(_BACKGROUND))
-    for proc, owner in list(_CHILDREN.items()):
-        if owner is loop and proc.returncode is None:
+    # A start that ended in this loop step has not run its done-callback
+    # (``_track_start``'s ``started``) yet, so its child is in neither
+    # ``pending(_STARTS)`` nor ``_CHILDREN``: count it as a start still pending, and
+    # kill its child as a child of this loop.
+    unrecorded = [
+        f.result()
+        for f in _STARTS
+        if f.get_loop() is loop and f.done() and not f.cancelled() and f.exception() is None
+    ]
+    starts = len(pending(_STARTS)) + len(unrecorded)
+    reaps = len(pending(_BACKGROUND))
+    children = [proc for proc, owner in _CHILDREN.items() if owner is loop]
+    for proc in children + unrecorded:
+        if proc.returncode is None:
             _killpg(proc.pid)
     if starts or reaps:
         logger.warning(DRAIN_WARNING, starts, reaps, timeout)
