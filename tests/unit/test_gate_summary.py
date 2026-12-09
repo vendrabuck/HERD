@@ -4000,7 +4000,7 @@ failing = suite in os.environ.get("SUITE_FAIL", "").split()
 result = "1 failed, 2 passed" if failing else "3 passed"
 print("=" * 10 + f" {result} in 0.03s " + "=" * 10, flush=True)
 log("end " + suite)
-sys.exit(1 if failing else 0)
+sys.exit(int(os.environ.get("SUITE_FAIL_STATUS", "1")) if failing else 0)
 """
 
 _BACKEND = "Backend tests with coverage (13 services)"
@@ -4023,7 +4023,8 @@ _PHASE_VARIABLES = {"COV_XML", "COV_HTML", "SUITE_SECONDS", "GATE_SUITE_SECONDS"
 class _GatePhase:
     """Real make running the gate's backend phase over the stub suites, under `shell`,
     with every suite allowed to start at once (GATE_JOBS=16), or running `target` of
-    the real Makefile the same way."""
+    the real Makefile the same way; `repo` is the directory make runs in (`-C`), the
+    repository unless a test gives a copy of the Makefile and the script elsewhere."""
 
     def __init__(
         self,
@@ -4034,6 +4035,7 @@ class _GatePhase:
         fail: str = "",
         target: str | None = None,
         env: dict[str, str] | None = None,
+        repo: Path = _REPO_ROOT,
     ):
         self.processes = processes
         self.dir = processes.tmp_path / f"phase-{len(processes.popens)}"
@@ -4052,12 +4054,12 @@ class _GatePhase:
         environ.update(
             PATH=f"{bin_dir}{os.pathsep}{environ.get('PATH', '')}",
             STEP_DIR=str(self.dir),
-            STEP_REPO=str(_REPO_ROOT),
+            STEP_REPO=str(repo),
             SUITE_HOLD=hold,
             SUITE_FAIL=fail,
         )
         environ.update(env or {})
-        make = ["make", "-C", str(_REPO_ROOT)]
+        make = ["make", "-C", str(repo)]
         make += [target] if target else ["-f", str(outer), "everything"]
         self.run = processes.start(
             [*make, f"SHELL={shell}", "GATE_JOBS=16", *args],
@@ -4390,12 +4392,17 @@ def test_a_failing_suite_ends_the_loop_with_its_status(processes, target, shell)
     # `|| exit $?` keeps its meaning under the script: the loop stops at the failing
     # suite, starts none after it, and make's line names the loop with the suite's own
     # status, as before.
-    run = _GatePhase(processes, shell, target=target, fail="services/acl")
+    # The suite fails with a status of its own, 5 (pytest's "no tests collected"), so a
+    # loop that ended with a fixed `exit 1` instead would be seen.
+    run = _GatePhase(
+        processes, shell, target=target, fail="services/acl", env={"SUITE_FAIL_STATUS": "5"}
+    )
     status, text = run.run.wait(), run.run.text()
     assert status == 2, text
-    assert re.search(rf"^make: \*\*\* \[Makefile:\d+: {target}\] Error 1$", text, re.M), text
+    assert re.search(rf"^make: \*\*\* \[Makefile:\d+: {target}\] Error 5$", text, re.M), text
     started = [s for s in run.suites("start") if s.startswith("services/")]
     assert started == [f"services/{s}" for s in _SERVICES[: _SERVICES.index("acl") + 1]]
+    assert run.suites("end")[-1] == "services/acl", run.steps()
 
 
 @_needs_make
@@ -4413,3 +4420,43 @@ def test_ctrl_c_stops_the_loop_s_suite_and_leaves_nothing(processes, target):
     assert not left, left
     assert run.suites("stopped") == ["services/acl"], run.steps()
     assert run.suites("start")[-1] == "services/acl", run.steps()
+
+
+def _checkout_copy(processes: Processes, name: str) -> Path:
+    """A directory named `name` holding a copy of the Makefile and the script, and the
+    directories the suites run in: enough for make to run every backend suite target
+    over the stub suites."""
+    copy = processes.tmp_path / name
+    (copy / "scripts").mkdir(parents=True)
+    shutil.copy(_MAKEFILE, copy / "Makefile")
+    shutil.copy(_REPO_ROOT / "scripts" / "run_bounded.py", copy / "scripts" / "run_bounded.py")
+    for suite in _SUITES:
+        (copy / suite).mkdir(parents=True, exist_ok=True)
+    return copy
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("target", ["test-acl", "coverage-acl", "test-root", "test", "coverage"])
+def test_a_checkout_path_with_a_space_and_a_quote_runs_every_suite(processes, target, shell):
+    # The script's path is the checkout's own: a space or a single quote in it must
+    # reach python3 as one word, in a suite target's recipe and inside a loop's quoted
+    # script alike, as the suites ran before the script stood in front of them.
+    copy = _checkout_copy(processes, "it's a checkout")
+    run = _GatePhase(processes, shell, target=target, repo=copy)
+    assert run.run.wait() == 0, run.run.text()
+    # `test` runs test-root, test-restarter, and test-ai-mock from the root, and
+    # `coverage` the restarter's and the AI mock's suites in their own directories.
+    services = [f"services/{s}" for s in _SERVICES]
+    expected = {
+        "test-acl": ["services/acl"],
+        "coverage-acl": ["services/acl"],
+        "test-root": ["."],
+        "test": [".", ".", ".", *services],
+        "coverage": sorted(_SUITES),
+    }[target]
+    assert sorted(run.suites("start")) == sorted(expected), run.steps()
+    assert sorted(run.suites("end")) == sorted(expected), run.steps()
+    parents = [s for s in run.steps() if s.startswith("parent ")]
+    script = f"python3 -I {copy}/scripts/run_bounded.py "
+    assert len(parents) == len(expected) and all(script in s for s in parents), parents

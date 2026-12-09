@@ -1078,7 +1078,7 @@ test-ai-mock:  ## Run the AI mock's suite (infra/ai-mock/tests, no stack needed)
 test: test-root test-restarter test-ai-mock  ## Run every backend service's unit suite (plus tests/unit, the restarter, and the AI mock)
 	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		echo ">>> test $$svc"; \
-		(cd services/$$svc && $(call suite_bound,test-$$svc)uv run pytest tests/ -v) || exit $$?; \
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,test-$$svc))uv run pytest tests/ -v) || exit $$?; \
 	done'
 
 # The generated per-service pattern must not emit test-integration: that name
@@ -2096,8 +2096,8 @@ coverage: test-root coverage-restarter coverage-ai-mock  ## Run every backend su
 	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		pkg=app; [ "$$svc" = "common" ] && pkg=herd_common; \
 		echo ">>> coverage $$svc ($$pkg)"; \
-		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(CURDIR)/coverage-$$svc.xml"; \
-		(cd services/$$svc && $(call suite_bound,coverage-$$svc)uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
+		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(subst ','\'',$(CURDIR))/coverage-$$svc.xml"; \
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,coverage-$$svc))uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
 	done'
 
 # Parallel-friendly aggregator: each service is its own make target, so
@@ -2169,20 +2169,34 @@ GATE_SUITE_SECONDS ?= 1800
 # the shell of the recipe it is running and to nothing below it; `exec` puts the script
 # where that shell was, and the script sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it
 # gets on to its suite's process group and ends what the suite left in that group, so
-# a SIGTERM to make alone leaves no pytest running. A loop cannot `exec` (it has more
-# suites to start), so SUITE_LOOP runs the whole loop as a shell of its own under the
-# script, which sends the signal on to that shell and to each suite's own script;
-# `|| exit $$?` still ends the loop with the failing suite's status, which the script
-# passes on, so make's `Error N` line is unchanged. Without SUITE_SECONDS on make's
+# a SIGTERM to make alone leaves no pytest running. Two things it cannot reach, as
+# before: a child the suite's code under test starts in a session of its own (the
+# execution driver sandbox's child, ai-orchestrator's capped child), which can run on
+# until it ends by itself or by a resource limit it runs under, and anything after a
+# SIGKILL to make, which make cannot pass on, so the script and its suite run on. A
+# suite that dies by signal N that the script did not send it (a crash, a kill of the
+# suite alone) makes make print `Error 128+N` (137 for SIGKILL, 143 for SIGTERM): the
+# script reports it as a shell does. A loop cannot `exec` (it has more suites to
+# start), so SUITE_LOOP runs the whole loop as a shell of its own under the script,
+# which sends the signal on to that shell and to each suite's own script; `|| exit
+# $$?` still ends the loop with the failing suite's status, which the script passes
+# on, so make's `Error N` line is unchanged. Without SUITE_SECONDS on make's
 # command line no suite has a bound: SUITE_SECONDS is read only when its origin is
 # `command line` (a parent make passes that on to its sub-makes), so one in the
 # environment, a developer's or CI's, adds nothing; given there, it bounds each suite,
 # never a loop as a whole. Suites run in a session of their own, so Ctrl-C reaches a
 # suite only through the script, once, and Ctrl-Z stops make and the script but not
-# the suite.
-suite_bound = $(if $(1),exec python3 -I $(CURDIR)/scripts/run_bounded.py $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),--seconds $(SUITE_SECONDS) ))--name $(1) -- )
+# the suite. The recipes need `python3` on PATH (FRESH_SETUP.md lists it). The
+# script's path is single-quoted, each `'` in the checkout's path written `'\''`, and a
+# loop's suites quote it once more with `$(subst ...)` for the loop's own single
+# quotes (the `coverage` loop's COV_XML report path too), so a checkout path that holds
+# a space, a quote, a `$`, or a backquote reaches python3 as one word. Only the COV_XML
+# report paths are written as before: unquoted in the suite targets (a space splits
+# one, a quote breaks it), and double-quoted in the `coverage` loop's `xml=` line (a
+# double quote or a backquote breaks the line, and a `$` is expanded).
+suite_bound = $(if $(1),exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),--seconds $(SUITE_SECONDS) ))--name $(1) -- )
 SUITE_BOUND = $(call suite_bound,$@)
-SUITE_LOOP = exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- $(SHELL) $(.SHELLFLAGS)
+SUITE_LOOP = exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' --grace 60 --name $@ -- $(SHELL) $(.SHELLFLAGS)
 _gate-backend-coverage:
 	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
 	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \
