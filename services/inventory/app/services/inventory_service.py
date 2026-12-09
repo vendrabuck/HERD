@@ -1,5 +1,6 @@
 import logging
 import uuid
+from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
@@ -39,18 +40,33 @@ def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
 
 
 def _same_number(stored: int | float, sent: int | float) -> bool:
-    """True when `sent` is the number `stored` is, or the IEEE double nearest it, which
-    is what a client that reads JSON numbers as doubles (every browser) sends back for
-    it. Python compares an integer with a float exactly, so this differs from equal
-    value only for an integer past 2**53 that no double holds exactly, whose nearest
-    double is the one other number taken. An integer past the double range (about
-    1.8e308) is taken only exactly."""
+    """True when `sent` is one of the forms of `stored` a client's JSON round trip gives
+    back, and no other number: (i) `stored` itself, by exact value (`8` is `8.0`);
+    (ii) the IEEE double nearest it, exactly; (iii) an integer equal to the text a
+    browser writes for that double. A browser reads every JSON number as a double and
+    `JSON.stringify` writes a whole one below 1e21 as the SHORTEST digits that read back
+    as that double, padded with zeros, which Python's `repr` of the double also gives:
+    2**63 - 1 comes back as 9223372036854776000, neither the integer nor its nearest
+    double. So a stored 2**53 + 1 takes 2**53 (its nearest double) and a stored 2**53
+    is not 2**53 + 1: that double's shortest digits are 9007199254740992, so (iii) adds
+    nothing for it. A client that sends a DIFFERENT number is refused, even one a double
+    cannot tell apart from the stored one, since (ii) and (iii) compare `sent` exactly.
+    An integer past the double range (about 1.8e308) has no double and is taken only
+    exactly."""
     if sent == stored:
         return True
     try:
-        return sent == float(stored)
+        nearest = float(stored)
     except OverflowError:
         return False
+    if sent == nearest:
+        return True
+    return (
+        isinstance(sent, int)
+        and nearest.is_integer()
+        and abs(nearest) < 1e21
+        and sent == int(Decimal(repr(nearest)))
+    )
 
 
 def _same_json(stored: Any, sent: Any) -> bool:

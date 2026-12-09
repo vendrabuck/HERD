@@ -232,20 +232,24 @@ describe("DevicePage values with no template field (INV-DEV-17)", () => {
 
   // INV-FIELD-9 (issue #1859): inventory answers a stored whole-number float as `8.0`;
   // the browser reads it as the number 8 and writes `8` on Save. Inventory takes that
-  // as the stored value, so the page needs nothing else; this pins what it sends.
+  // as the stored value, so the page needs nothing else; this pins what it sends. In
+  // the withheld case the row also stores `deep`, nested past the bound, which
+  // inventory leaves out of its answer (INV-DEV-19), so the Save sends no `deep`.
   it.each([
     ["a typed field changed", false],
     ["a rename while the answer withholds keys", true],
   ])(
     "a Save from a device whose untyped values hold whole-number floats sends them back in integer form (%s)",
     async (_case, withheld) => {
-      const answered = {
-        ...device({}),
-        field_data_withheld: withheld,
-      };
-      const text = JSON.stringify(answered).replace(
+      const shown = '"host":"10.0.0.1","cores":8.0,"shape":{"ratio":2.0,"sizes":[1.0,2.5]}';
+      const deep = `,"deep":${'{"d":'.repeat(64)}1${"}".repeat(64)}`;
+      const storedFieldData = withheld ? `{${shown}${deep}}` : `{${shown}}`;
+      const answeredFieldData = storedFieldData.replace(deep, "");
+      expect(answeredFieldData).toBe(`{${shown}}`);
+      expect(storedFieldData.includes('"deep"')).toBe(withheld);
+      const text = JSON.stringify({ ...device({}), field_data_withheld: withheld }).replace(
         '"field_data":{}',
-        '"field_data":{"host":"10.0.0.1","cores":8.0,"shape":{"ratio":2.0,"sizes":[1.0,2.5]}}',
+        `"field_data":${answeredFieldData}`,
       );
       expect(text).toContain('"cores":8.0');
       const bodies: string[] = [];
@@ -277,7 +281,9 @@ describe("DevicePage values with no template field (INV-DEV-17)", () => {
       expect(bodies[0]).toContain(
         `"field_data":{"host":"${hostSent}","cores":8,"shape":{"ratio":2,"sizes":[1,2.5]}}`,
       );
-      expect(JSON.parse(bodies[0]).name).toBe(withheld ? "edge-03" : undefined);
+      const sentBody = JSON.parse(bodies[0]);
+      expect(Object.keys(sentBody.field_data)).toEqual(["host", "cores", "shape"]);
+      expect(sentBody.name).toBe(withheld ? "edge-03" : undefined);
       expect(toastError).not.toHaveBeenCalled();
     },
   );

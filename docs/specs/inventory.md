@@ -866,17 +866,23 @@ dynamic-instance create.
   the value the row stores under it (INV-FIELD-1) exactly when it is that value as a
   client sends it back after a JSON round trip (issue #1859): the same JSON type at
   every depth, the same object keys in any order, lists of the same length in the same
-  order, equal strings, booleans, and nulls, and numbers equal in value, so `8` is
-  `8.0` and `100` is `1e2`, while `true` is never `1` and `false` never `0`. A browser
-  reads every JSON number as an IEEE double and writes a whole one in integer form, so
-  the device page sends a stored `8.0` back as `8`. A stored integer past 2**53 is
-  also the double nearest it, which a browser sends for it, and no other number; an
-  integer no double holds (past about 1.8e308) is only itself, so a browser, which
-  sends null for it, cannot keep it. NaN and Infinity cannot be stored through any
-  route (INV-COL-3). For each key kept this way the update writes the stored value,
-  not the sent spelling, so a save never changes its stored form (`8.0` stays `8.0`). \
+  order, equal strings, booleans, and nulls, while `true` is never `1` and `false`
+  never `0`. A sent number is the stored number exactly when it is (i) equal to it in
+  value, so `8` is `8.0` and `100` is `1e2`; (ii) equal to the IEEE double nearest it;
+  or (iii) an integer equal to the text a browser writes for that double. A browser
+  reads every JSON number as a double, and `JSON.stringify` writes a whole double below
+  1e21 as the shortest digits that read back as that double, padded with zeros: the
+  device page sends a stored `8.0` back as `8`, a stored 2**63 - 1 as
+  9223372036854776000, and a stored `1152921504606846976.0` as 1152921504606847000.
+  Every other number is refused, even one a double cannot tell apart from the stored
+  one (9223372036854775999 for a stored 2**63 - 1): a stored 2**53 is its own nearest
+  double, which a browser writes 9007199254740992, so 2**53 + 1 is not it. An integer
+  no double holds (past about 1.8e308) is only itself, so a browser, which sends null
+  for it, cannot keep it. NaN and Infinity cannot be stored through any route
+  (INV-COL-3). For each key kept this way the update writes the stored value, not the
+  sent spelling, so a save never changes its stored form (`8.0` stays `8.0`). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`validate_field_data`, `_same_json`, `_same_number`) \
-  Pinned by: `services/inventory/tests/test_field_data_untyped_keys.py` (`test_the_browser_emulation_changes_what_a_browser_changes`, `test_a_kept_value_is_the_same_as_each_form_a_client_sends_back`, `test_numbers_compare_by_value`, `test_any_other_value_is_not_the_same`, `test_a_kept_key_keeps_the_stored_value_not_the_sent_spelling`, `test_a_save_that_sends_whole_floats_back_as_integers_keeps_them_stored`, `test_every_stored_value_sent_back_by_a_browser_is_kept_as_stored`, `test_a_save_that_changes_a_stored_untyped_value_is_still_refused`); `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`a Save from a device whose untyped values hold whole-number floats sends them back in integer form (%s)`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_save_keeps_a_whole_float_left_under_a_removed_number_field`)
+  Pinned by: `services/inventory/tests/test_field_data_untyped_keys.py` (`test_the_browser_emulation_matches_node`, `test_the_browser_emulation_changes_what_a_browser_changes`, `test_a_kept_value_is_the_same_as_each_form_a_client_sends_back`, `test_numbers_compare_by_value`, `test_any_other_value_is_not_the_same`, `test_a_kept_key_keeps_the_stored_value_not_the_sent_spelling`, `test_a_save_that_sends_whole_floats_back_as_integers_keeps_them_stored`, `test_every_stored_value_sent_back_by_a_browser_is_kept_as_stored`, `test_a_save_that_changes_a_stored_untyped_value_is_still_refused`); `frontend/src/test/pages/DevicePageUntypedFieldKeys.test.tsx` (`a Save from a device whose untyped values hold whole-number floats sends them back in integer form (%s)`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_a_save_keeps_a_whole_float_left_under_a_removed_number_field`)
 
 **Out of scope.** Device configuration payloads are validated by
 `device-configuration.md`'s rules, not by template fields.
