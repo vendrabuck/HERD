@@ -443,7 +443,7 @@ class FakeStack:
         return self._page(list(self.topologies.values()), query)
 
     def _create_topology(self, body, **_):
-        topology = {"id": self._id(), "name": body["name"]}
+        topology = {"id": self._id(), "name": body["name"], "revision": 0}
         self.topologies[topology["id"]] = topology
         return httpx.Response(201, json=topology)
 
@@ -453,8 +453,22 @@ class FakeStack:
         return httpx.Response(200, json=self.topologies[tid])
 
     def _save_topology(self, body, tid, **_):
-        self.topologies[tid].update(body)
-        return httpx.Response(200, json=self.topologies[tid])
+        # The save precondition as cabling judges it (TOPO-EDIT-7, issue #1813): a
+        # named revision must be the stored one; a canvas naming none goes only
+        # onto a topology with no canvas stored.
+        topology = self.topologies[tid]
+        body = dict(body)
+        expected = body.pop("expected_revision", None)
+        stored = topology.get("revision", 0)
+        if expected is not None and expected != stored:
+            return httpx.Response(
+                409, json={"detail": {"error": "topology_changed", "current_revision": stored}}
+            )
+        if expected is None and "canvas_data" in body and topology.get("canvas_data") is not None:
+            return httpx.Response(428, json={"detail": {"error": "revision_required"}})
+        topology.update(body)
+        topology["revision"] = stored + 1
+        return httpx.Response(200, json=topology)
 
     # -- reservations (the FRR demo's) ------------------------------------------------
 
@@ -525,7 +539,12 @@ class FakeStack:
                     )
                     for n, g in self.device_groups.items()
                 },
+                # The revision counts writes, so a run that refreshes a canvas
+                # (the FRR demo's) moves it without changing what is stored.
                 "topologies": sorted(
-                    json.dumps(named(t), sort_keys=True) for t in self.topologies.values()
+                    json.dumps(
+                        named({k: v for k, v in t.items() if k != "revision"}), sort_keys=True
+                    )
+                    for t in self.topologies.values()
                 ),
             }

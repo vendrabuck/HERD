@@ -73,8 +73,9 @@ from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.port import Port
 from app.models.template import DeviceTemplate
-from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE, NUL_CHARACTER_MESSAGE
+from app.schemas.column_bounds import INT32_MAX, NON_FINITE_NUMBER_MESSAGE
 from app.services import bulk_service, hypervisor_service
+from herd_common.column_text import NUL_TEXT_MESSAGE, NUL_TEXT_TYPE
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, json_too_deep_refusal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select, text
@@ -318,7 +319,7 @@ def _over_int32(field: str) -> str:
     return f"{field}: Input should be less than or equal to {INT32_MAX}"
 
 
-_NUL_MSG = f"Value error, {NUL_CHARACTER_MESSAGE}"
+_NUL_MSG = NUL_TEXT_MESSAGE
 _NON_FINITE_MSG = f"Value error, {NON_FINITE_NUMBER_MESSAGE}"
 
 
@@ -457,7 +458,7 @@ async def test_values_past_a_bound_answer_422_on_the_interactive_routes(
             "POST",
             "/devices",
             {**device, "name": f"nul\x00-{tag}"},
-            "value_error",
+            NUL_TEXT_TYPE,
             ["name"],
             _NUL_MSG,
         ),
@@ -489,7 +490,7 @@ async def test_values_past_a_bound_answer_422_on_the_interactive_routes(
             "POST",
             "/templates",
             {**template, "name": f"desc-{tag}", "description": f"{sentinel}\x00"},
-            "value_error",
+            NUL_TEXT_TYPE,
             ["description"],
             _NUL_MSG,
         ),

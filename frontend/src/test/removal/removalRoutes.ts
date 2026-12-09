@@ -21,7 +21,8 @@
  * `status` says what the caller does with that:
  *
  * - `moved`: moved to the removal outcome helpers by issue #1782 (the two
- *   apply job cancels by issue #1812);
+ *   apply job cancels by issue #1812, the two version restores by issue
+ *   #1813);
  * - `already`: used them before issue #1782 (its own tests pin it);
  * - `left`: not moved, for the reason `left` gives.
  */
@@ -369,10 +370,9 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     request: "POST /api/cabling/topologies/{id}/versions/{versionId}/restore",
     route: "services/cabling/app/routes/versions.py restore_version",
     rule: "4xx-or-503",
-    why: "401, 403, 404, 409 (active reservations), 422 before the write; one commit",
+    why: "401, 403, 404, 409 (active reservations), 422 before the write; one commit. After any other failure the editor reads the topology and the version again and says what is stored (issue #1813, TOPO-UI-11)",
     repeatGuard: "the restore dialog's confirm is disabled while the restore is out, and restoreLoadingRef ignores a repeat",
-    status: "left",
-    left: "the editor loads its canvas once, so a restore that may have happened needs a decision about reloading or locking the canvas, not only a text and a list read; it still says Restore failed after a lost answer",
+    status: "moved",
   },
   {
     caller: "components/device-config/DeviceConfigSection.tsx",
@@ -380,10 +380,9 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     request: "POST /api/inventory/devices/{id}/config-versions/{versionId}/restore",
     route: "services/inventory/app/routers/device_configs.py restore_config_version",
     rule: "4xx-or-503",
-    why: "403, 404, 409 (another user's active reservation), 422 (schema) before the new version is written",
+    why: "403, 404, 409 (another user's active reservation), 422 (schema), and the fail-closed 503 before the new version is written (issue #1813, CFG-UI-4)",
     repeatGuard: CONFIRM_WHILE_OUT,
-    status: "left",
-    left: "a restore here appends a new config version and removes nothing; it belongs with the device configuration lane, not the list removals of issue #1782",
+    status: "moved",
   },
   {
     caller: "components/device-config/ApplyJobsPanel.tsx",
