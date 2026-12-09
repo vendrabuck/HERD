@@ -212,6 +212,12 @@ The gateway answers no TLS handshake at all: the browser reports the connection 
 
 Remedy: run `make certs`, then recreate Traefik so it loads the files: `docker compose up -d --no-deps --force-recreate traefik`. If the key exists but does not match the certificate (Traefik logs `private key does not match public key`), run `make certs CERT_FORCE=1` instead, then recreate Traefik and trust the new certificate on your clients (FRESH_SETUP.md step 3). If `make certs` fails with `Permission denied`, Docker created `infra/traefik/certs` as root before the checkout had it: `sudo chown -R "$(id -u):$(id -g)" infra/traefik/certs` and run it again. A page that shows `TRAEFIK DEFAULT CERT` instead means a Traefik still running the `dynamic.yml` from before #1239; recreate it the same way.
 
+### Every path answers 404 after an edit to `infra/traefik/dynamic.yml`
+
+The Traefik command attaches the `security-headers@file` middleware to the HTTPS entry point (issue #1332, OPS-GUARD-15), and that middleware is defined in `infra/traefik/dynamic.yml`. When Traefik starts (or is recreated) with a `dynamic.yml` it cannot load (a YAML error, say), nothing from the file is loaded, `security-headers@file` included, so every router on the entry point names a middleware that does not exist and is left in error: no router serves, and Traefik answers every path, `/` included, with its own 404. The file also holds the certificate settings, so the gateway falls back to its default certificate too.
+
+Remedy: fix the file, check it with `uv run --frozen pytest tests/unit/test_gateway_security_headers.py`, which reads it as YAML and pins every value in it, then recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`): the file is a single-file bind mount, so a fix that replaces it (a git checkout, or an editor that saves by renaming) does not reach the running container. `curl -s http://127.0.0.1:8080/api/http/routers` (the loopback-only dashboard port) lists each router with its status.
+
 ### Login succeeds but every API call returns 401
 
 Either:

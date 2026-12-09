@@ -476,6 +476,8 @@ The **notifications** service consumes two NATS streams with distinct durable co
 
 Docker Compose for local dev and small prod deployments. Traefik is the only TLS-terminating component; backend services speak plain HTTP on the Docker network. PostgreSQL and NATS are single-node in the default compose; cluster them manually for HA. NATS carries no broker authentication, so its host port bindings (4222, 8222) and Postgres's (`POSTGRES_PORT`, default 5433) are loopback-only in `docker-compose.yml`, matching the Traefik dashboard's loopback bind (issue #708); reach either from a remote host through an SSH port-forward or `docker compose exec`, never by widening the compose binding.
 
+Browser security headers are the gateway's job too (issue #1332): a Traefik headers middleware attached to the HTTPS entry point sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: same-origin` on every router, and the frontend router alone adds an enforcing `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`). The API routers carry no policy because each service's Swagger page loads its script from a CDN; there is no HSTS while the certificate is self-signed. Both middlewares are in `infra/traefik/dynamic.yml`; the policy's sources and their reasons are in [OPERATIONS.md](OPERATIONS.md#browser-security-headers).
+
 Container health: `docker compose ps` shows per-service `(healthy)` state. Each backend has `GET /health` returning 200 when the DB is reachable and essential startup tasks completed.
 
 ## Known patterns and gotchas
