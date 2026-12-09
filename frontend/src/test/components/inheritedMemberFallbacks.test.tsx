@@ -166,7 +166,7 @@ describe("lookup tables give their fallback for a key named like an inherited me
     expect(routeProblemField(name)).toBeNull();
     // A device missing from the label map reads as its short id.
     const edge = { source_device_id: name, source_port_name: "p1", target_device_id: UNLISTED, target_port_name: null };
-    expect(skippedEdgeText(edge as never, {})).toBe(`${shortId(name)} p1 to ${shortId(UNLISTED)} any port`);
+    expect(skippedEdgeText(edge as never, {})).toBe(`${shortId(name)} \u2068p1\u2069 to ${shortId(UNLISTED)} any port`);
     // A profile 422 naming a field the form does not label falls back.
     const refusal = (field: string) => ({
       response: { status: 422, data: { detail: [{ type: "value_error", loc: ["body", field], msg: "bad" }] } },

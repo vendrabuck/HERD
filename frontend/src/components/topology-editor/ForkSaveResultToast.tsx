@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { shortId, skippedEdgeText } from "@/lib/forkSaveResult";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { ForkConnectionDelta, ForkSaveResult } from "@/types/reservation.types";
 
 interface ForkSaveResultToastProps {
@@ -17,8 +18,10 @@ function DeltaRow({ delta, tone }: { delta: ForkConnectionDelta; tone: "release"
   return (
     <li className="flex items-center gap-2 py-0.5">
       <span className={`text-[10px] font-semibold px-1 rounded ${badge}`}>{delta.layer}</span>
+      {/* A port's name is operator text, held in its own <bdi> (issue #1854). */}
       <span className="font-mono text-[11px] text-gray-700 break-all">
-        {shortId(delta.device_a_id)}/{delta.port_a} to {shortId(delta.device_b_id)}/{delta.port_b}
+        {shortId(delta.device_a_id)}/<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(delta.port_a)}</bdi> to{" "}
+        {shortId(delta.device_b_id)}/<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(delta.port_b)}</bdi>
       </span>
     </li>
   );
