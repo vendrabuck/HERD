@@ -2,17 +2,17 @@
 
 This guide walks a lab engineer through day-to-day use of HERD. If you are an admin setting the platform up, start with [ADMIN_HANDBOOK.md](ADMIN_HANDBOOK.md) and [ROLES.md](ROLES.md).
 
-![HERD reservations list (design-system mockup)](img/reservations.png)
+![HERD reservations list for a seeded demo user](img/reservations.png)
 
-*Your reservations, with status, topology type, device count, and period. Design-system mockup.*
+*Your reservations, with status, topology type, device count, period, and purpose, and the search, status, category, and period filters. Captured from a running seeded stack.*
 
 ## Getting started
 
 ### Signing in
 
-![HERD sign-in (design-system mockup)](img/login.png)
+![HERD sign-in](img/login.png)
 
-*The sign-in screen. Design-system mockup.*
+*The sign-in screen. Captured from a running stack.*
 
 1. Open `https://<your-host>` (e.g. `https://localhost` for a local install).
 2. The first time the site loads, you may see a banner about the system not being configured; that is for administrators. If you see it and the login form is disabled, ask your admin to finish the [config-service first-run](OPERATIONS.md#config-service-first-run).
@@ -261,6 +261,6 @@ Forgotten passwords: there is no self-serve or admin reset flow today; ask your 
 - Empty device list or error toast: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 - Question about the API: every backend service has live OpenAPI docs at `https://<your-host>/api/<service>/docs` (you must be logged in as an admin to hit most endpoints directly).
 - Help: the **?** icon in the header, beside the notification bell, opens the published [user manual](https://vendrabuck.github.io/HERD/manual/) in a new tab.
-- Feature reference: the [README.md](../README.md) has the full feature list and architecture overview.
+- Feature reference: [FEATURES.md](../FEATURES.md) has the full feature list, and [ARCHITECTURE.md](ARCHITECTURE.md) the architecture overview.
 
 For admins, the next stop is [ADMIN_HANDBOOK.md](ADMIN_HANDBOOK.md).

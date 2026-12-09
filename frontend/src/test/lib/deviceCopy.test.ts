@@ -5,6 +5,7 @@ import {
   COPY_ENTRIES_SHOWN,
   COPY_KEYS_SHOWN,
   COPY_LIST_MAX_LENGTH,
+  COPY_WITHHELD_TEXT,
   copyOutcomeText,
   copySections,
   droppedKeysText,
@@ -98,6 +99,7 @@ describe("Duplicate toast text (issue #1827)", () => {
         portCount: 2,
         failures: [{ name, reason: "r" }],
         dropped: [{ port: null, keys: [key] }],
+        sourceWithheld: false,
       }),
     ).toBe(
       `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso(name)} (${iso("r")}). ` +
@@ -168,6 +170,7 @@ describe("Duplicate toast text (issue #1827)", () => {
       portCount: 2,
       failures: [{ name: "eth0", reason }],
       dropped: [{ port: null, keys: ["x"] }],
+      sourceWithheld: false,
     });
     expect(text).toBe(
       `Device duplicated, but 1 of 2 port(s) failed to copy: ${iso("eth0")} (${iso(held)}). ` +
@@ -185,18 +188,18 @@ describe("Duplicate toast text (issue #1827)", () => {
   });
 
   it.each([
-    [{ portCount: 0, failures: [], dropped: [] }, "Device duplicated"],
-    [{ portCount: 2, failures: [], dropped: [] }, "Device duplicated with 2 port(s)"],
+    [{ portCount: 0, failures: [], dropped: [], sourceWithheld: false }, "Device duplicated"],
+    [{ portCount: 2, failures: [], dropped: [], sourceWithheld: false }, "Device duplicated with 2 port(s)"],
     [
-      { portCount: 0, failures: [], dropped: [{ port: null, keys: ["x"] }] },
+      { portCount: 0, failures: [], dropped: [{ port: null, keys: ["x"] }], sourceWithheld: false },
       `Device duplicated. Values with no template field were left out: the device: ${iso("x")}.`,
     ],
     [
-      { portCount: 2, failures: [], dropped: [{ port: "eth0", keys: ["x", "y"] }] },
+      { portCount: 2, failures: [], dropped: [{ port: "eth0", keys: ["x", "y"] }], sourceWithheld: false },
       `Device duplicated with 2 port(s). Values with no template field were left out: port ${iso("eth0")}: ${iso("x")}, ${iso("y")}.`,
     ],
     [
-      { portCount: 3, failures: [{ name: "eth1", reason: "Required field missing: speed" }], dropped: [] },
+      { portCount: 3, failures: [{ name: "eth1", reason: "Required field missing: speed" }], dropped: [], sourceWithheld: false },
       `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (${FSI}Required field missing: speed${PDI}).`,
     ],
     [
@@ -204,12 +207,61 @@ describe("Duplicate toast text (issue #1827)", () => {
         portCount: 3,
         failures: [{ name: "eth1", reason: "Unknown fields: z" }],
         dropped: [{ port: null, keys: ["x"] }],
+        sourceWithheld: false,
       },
       `Device duplicated, but 1 of 3 port(s) failed to copy: ${iso("eth1")} (${FSI}Unknown fields: z${PDI}). ` +
         `Values with no template field were left out: the device: ${iso("x")}.`,
     ],
   ])("words outcome %# as its toast text", (outcome, text) => {
     expect(copyOutcomeText(outcome)).toBe(text);
+  });
+});
+
+// A source answered with field_data_withheld true (INV-DEV-19) is copied from the
+// answered field_data, which lacks the withheld keys, so the toast ends with the
+// page's own fixed sentence (INV-LIST-20, INV-DEV-20).
+describe("Duplicate toast text for a source with field data withheld (issue #1856)", () => {
+  const WITHHELD = "Values nested too deeply to show were not copied.";
+  // Built here, not in the table: the spec drift guard reads a title after at most
+  // one level of nested parentheses in the table.
+  const REFUSED = `${iso("eth1")} (${iso("r")})`;
+
+  it("is the page's own fixed sentence", () => {
+    expect(COPY_WITHHELD_TEXT).toBe(WITHHELD);
+  });
+
+  it.each([
+    [{ portCount: 0, failures: [], dropped: [] }, `Device duplicated. ${WITHHELD}`],
+    [{ portCount: 2, failures: [], dropped: [] }, `Device duplicated with 2 port(s). ${WITHHELD}`],
+    [
+      { portCount: 2, failures: [], dropped: [{ port: "eth0", keys: ["x"] }] },
+      `Device duplicated with 2 port(s). Values with no template field were left out: port ${iso("eth0")}: ${iso("x")}. ${WITHHELD}`,
+    ],
+    [
+      { portCount: 3, failures: [{ name: "eth1", reason: "r" }], dropped: [] },
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${REFUSED}. ${WITHHELD}`,
+    ],
+    [
+      { portCount: 3, failures: [{ name: "eth1", reason: "r" }], dropped: [{ port: null, keys: ["x"] }] },
+      `Device duplicated, but 1 of 3 port(s) failed to copy: ${REFUSED}. ` +
+        `Values with no template field were left out: the device: ${iso("x")}. ${WITHHELD}`,
+    ],
+  ])("words outcome %# with the sentence last", (outcome, text) => {
+    expect(copyOutcomeText({ ...outcome, sourceWithheld: true })).toBe(text);
+  });
+
+  it("closes every isolate a cut list leaves open before the sentence", () => {
+    const longName = `${RLO}${"n".repeat(400)}`;
+    const failures = [{ name: longName, reason: "r" }];
+    const dropped = [{ port: longName, keys: ["k"] }];
+    const text = copyOutcomeText({ portCount: 2, failures, dropped, sourceWithheld: true });
+    expect(text).toBe(
+      `Device duplicated, but 1 of 2 port(s) failed to copy: ${portFailuresText(failures)}. ` +
+        `Values with no template field were left out: ${droppedKeysText(dropped)}. ${WITHHELD}`,
+    );
+    expect(portFailuresText(failures).endsWith(`n${PDI}...`)).toBe(true);
+    expect(droppedKeysText(dropped).endsWith(`n${PDI}...`)).toBe(true);
+    expect(isolatesClosed(text)).toBe(true);
   });
 });
 

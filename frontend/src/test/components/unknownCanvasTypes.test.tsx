@@ -617,7 +617,7 @@ describe("what each node and line type draws with no data or a null name (issue 
       ]),
     );
     for (const port of ["eth7", "eth8", "eth9", "eth10"]) {
-      expect(within(container).getByText(`${port} to eth1`)).toBeInTheDocument();
+      expect(within(container).getByText((_c, el) => el?.tagName === "SPAN" && el.textContent === `${port} to eth1`)).toBeInTheDocument();
     }
   });
 });

@@ -104,7 +104,7 @@ describe("TopologyTemplatesPage instantiate roles named like inherited members (
     expect(screen.getByText(role, { exact: true })).toBeInTheDocument();
     expect((screen.getByRole("combobox") as HTMLSelectElement).value).toBe("");
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(mockToastError).toHaveBeenCalledWith(`Pick a device for role ${role}`);
+    expect(mockToastError).toHaveBeenCalledWith(`Pick a device for role \u2068${role}\u2069`, { className: "[overflow-wrap:anywhere]" });
     expect(mockInstantiate.mutateAsync).not.toHaveBeenCalled();
   });
 
@@ -125,5 +125,54 @@ describe("TopologyTemplatesPage instantiate roles named like inherited members (
     expect(Object.keys(sent.role_assignments)).toEqual([role]);
     expect(JSON.stringify(sent.role_assignments)).toBe(`{${JSON.stringify(role)}:"dev-1"}`);
     expect(mockToastError).not.toHaveBeenCalled();
+  });
+});
+
+// Issue #1854: a stored role that is not text (a number, `true`) is left out
+// of the dialog, so the role toast never reaches `isolated` with it.
+describe("TopologyTemplatesPage instantiate roles that are not text (issue #1854)", () => {
+  it("lists and demands only the text role, and Create toasts its name instead of throwing", () => {
+    mockUseTopologyTemplate.mockReturnValue({
+      data: {
+        ...TEMPLATE,
+        canvas_data: {
+          nodes: [
+            { id: "n1", data: { device: { role: 5 } } },
+            { id: "n2", data: { device: { role: true } } },
+            { id: "n3", data: { device: { role: "spine\u202E-1" } } },
+          ],
+          edges: [],
+        },
+      } as unknown as TopologyTemplateDetail,
+      isLoading: false,
+    });
+    render(
+      <MemoryRouter initialEntries={["/topology-templates"]}>
+        <TopologyTemplatesPage />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByText("Use"));
+    fireEvent.change(screen.getByLabelText("New topology name"), { target: { value: "Lab 1" } });
+    expect(screen.getAllByRole("combobox")).toHaveLength(1);
+    expect(screen.queryByText("5", { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText("true", { exact: true })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(mockToastError.mock.calls).toEqual([
+      ["Pick a device for role \u2068spine\u202E-1\u2069", { className: "[overflow-wrap:anywhere]" }],
+    ]);
+    expect(mockInstantiate.mutateAsync).not.toHaveBeenCalled();
+  });
+});
+
+// Issue #1854: an option's label takes text only, so the device's and its
+// template's names go through `isolated`; the value stays the device's id.
+describe("TopologyTemplatesPage instantiate device options (issue #1854)", () => {
+  it("names each device and its template through their isolates, the value the device's id", () => {
+    openDialog("spine");
+    const options = Array.from((screen.getByRole("combobox") as HTMLSelectElement).options);
+    expect(options.map((o) => [o.value, o.textContent])).toEqual([
+      ["", "Select a device..."],
+      ["dev-1", "\u2068spine-a\u2069 (\u2068Cisco Spine\u2069)"],
+    ]);
   });
 });
