@@ -1290,6 +1290,24 @@ upgrade in
   Issue #1349. \
   Enforced in: `docker-compose.override.yml` (`--reload-exclude`) \
   Pinned by: `tests/unit/test_schema_upgrade_wiring.py` (`test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_reload_detector_requires_the_absolute_exclude_only_over_a_migrations_mount`, `test_uvicorn_ignores_an_absolute_excluded_directory_and_not_a_relative_one`)
+- **OPS-SCHEMA-16.** A migration run takes its schema from the service's
+  `Settings.db_schema` when `DB_SCHEMA` is unset, and from `DB_SCHEMA` unchanged when
+  it is set. The revision files read `DB_SCHEMA` from the process environment when
+  Alembic loads them, each in one top-level statement,
+  `_schema = os.environ.get("DB_SCHEMA") or None`, except inventory's
+  `0006_add_device_name_unique.py`, which reads `os.getenv("DB_SCHEMA", "inventory")`.
+  Every service's `migrations/env.py` calls `export_db_schema(settings.db_schema)` at
+  its top level before the statement that runs the migrations, and
+  `create_all_and_stamp` calls `export_db_schema(schema)` before it reads the chain, so
+  an `alembic upgrade head` run by hand outside compose builds the tables in the schema
+  the models declare, where it used to build them in the database's default schema or
+  fail. A command that runs no `env.py` (`alembic history` without `-i`, `heads`,
+  `branches`, `show`, and a plain `revision -m`) loads the revision files with the
+  variable as the environment holds it and connects to no database. `export_db_schema`
+  sets the variable only when the environment lacks it and the schema is not empty; a
+  set value, the empty string included, is never replaced. Issue #1830. \
+  Enforced in: `services/common/herd_common/schema_init.py` (`export_db_schema`, `DB_SCHEMA_VARIABLE`, `create_all_and_stamp`); `services/acl/migrations/env.py` (`export_db_schema`); `services/ai-orchestrator/migrations/env.py` (`export_db_schema`); `services/auth/migrations/env.py` (`export_db_schema`); `services/cabling/migrations/env.py` (`export_db_schema`); `services/execution/migrations/env.py` (`export_db_schema`); `services/integration/migrations/env.py` (`export_db_schema`); `services/inventory/migrations/env.py` (`export_db_schema`); `services/notifications/migrations/env.py` (`export_db_schema`); `services/reservations/migrations/env.py` (`export_db_schema`); `services/secrets/migrations/env.py` (`export_db_schema`); `services/user-profile/migrations/env.py` (`export_db_schema`) \
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_export_db_schema_sets_only_an_unset_variable_and_only_to_a_schema`, `test_the_upgrade_at_start_runs_the_revisions_in_db_schema_or_else_the_callers_schema`); `tests/unit/test_migration_env_exports_db_schema.py` (`test_every_migration_chain_has_an_env_py_and_there_are_eleven`, `test_every_env_py_exports_db_schema_from_settings_before_the_revisions_load`, `test_the_detector_accepts_the_real_shape_and_honest_reshapings`, `test_the_detector_reports_each_broken_env_py`, `test_the_detector_names_what_it_found`, `test_the_derivation_sees_a_chain_without_an_env_py`, `test_the_detector_names_each_shape_it_reports`, `test_the_detector_reports_a_second_binding_of_the_helper_or_settings`, `test_every_revision_reads_db_schema_in_the_common_shape`, `test_every_read_exception_is_a_revision_that_still_needs_it`, `test_the_revision_check_accepts_the_common_shape_and_its_layouts`, `test_the_revision_check_names_each_other_read`, `test_a_read_exception_goes_stale_when_its_file_goes_or_conforms`); `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).
@@ -3626,6 +3644,12 @@ OPS-SCHEMA-15's reloader exclusion was run with uvicorn on the host, not in a co
 `tests/integration/test_schema_heads_after_start.py` was written, not run, and no stack
 was started or upgraded in place for them. Load and browser tests do not apply: the
 upgrade runs once per start, before any request is served.
+
+OPS-SCHEMA-16 (issue #1830) was written with its unit tests and its repo-root guard run,
+and the migration parity and upgrade-at-start live-Postgres suites, whose child
+processes no longer set `DB_SCHEMA`, run against a throwaway PostgreSQL 16. No stack was
+started for it. Functional, load, and browser tests do not apply: no route or request
+path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes there.
 
 ## 13. Known limits and gaps
 
