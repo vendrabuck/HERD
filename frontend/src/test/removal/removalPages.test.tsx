@@ -161,11 +161,16 @@ afterEach(() => {
 });
 
 // Rows not driven here, each pinned elsewhere: the fork version restore is
-// driven through its one caller in useForkVersionPreview.test.tsx, and the
-// notification bell's delete in NotificationBell.test.tsx.
+// driven through its one caller in useForkVersionPreview.test.tsx, the
+// notification bell's delete in NotificationBell.test.tsx, the topology version
+// restore in TopologyEditorPage.HistoryAndSave.test.tsx (it reads the topology
+// again rather than a list), and the device config restore in
+// DeviceConfigSection.test.tsx.
 const NOT_DRIVEN_HERE = new Set([
   "hooks/useForkVersionPreview.ts#useRestoreForkVersion",
   "components/NotificationBell.tsx#useDeleteNotification",
+  "pages/TopologyEditorPage.tsx#useRestoreVersion",
+  "components/device-config/DeviceConfigSection.tsx#useRestoreDeviceConfigVersion",
 ]);
 
 // Every row that shows its outcome through the helpers (moved by issue #1782

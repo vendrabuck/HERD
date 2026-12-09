@@ -45,9 +45,9 @@ import type { ReservationFilterState, ReservationPeriod } from "@/lib/reservatio
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import {
   ROW_PRIMARY_CONTROL_CLASS,
-  reservationConfirmName,
   reservationOpenLabel,
   rowClick,
+  shortPurpose,
 } from "@/lib/rowNavigation";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
@@ -59,6 +59,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState } from "@/lib/loadState";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import type {
@@ -154,6 +155,7 @@ function ReservationRow({
   const mayCancel = canCancelAs(reservation, user);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const shortId = reservation.id.slice(0, 8);
+  const confirmPurpose = shortPurpose(reservation.purpose);
 
   const start = new Date(reservation.start_time).toLocaleDateString();
   const end = new Date(reservation.end_time).toLocaleDateString();
@@ -251,7 +253,21 @@ function ReservationRow({
         <ConfirmDialog
           open={confirmCancelOpen}
           title="Cancel Reservation"
-          description={`Cancel reservation ${reservationConfirmName(shortId, reservation.purpose)}? This releases its devices and cannot be undone.`}
+          description={
+            // Names the reservation (issue #1331 review): a refreshing list can
+            // reorder its rows while the confirm is open. The purpose, cut as in
+            // the row's control name, is operator text in its own <bdi> (issue #1854).
+            <>
+              Cancel reservation {shortId}
+              {confirmPurpose && (
+                <>
+                  {" "}
+                  (&quot;<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(confirmPurpose)}</bdi>&quot;)
+                </>
+              )}
+              ? This releases its devices and cannot be undone.
+            </>
+          }
           confirmLabel="Cancel reservation"
           cancelLabel="Keep reservation"
           destructive

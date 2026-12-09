@@ -2,7 +2,7 @@
 
 httpx applies a timeout per phase (connect, each read, write, pool), so a response
 that delivers a byte more often than the per-phase timeout never times out: the
-driver download (30 s per phase) and every ``_get_internal`` read (10 s per phase)
+driver download (30 s per phase) and every ``get_internal`` read (10 s per phase)
 could stall the consumer, which handles one message at a time, without bound. Each
 now runs under a total deadline, ``DRIVER_DOWNLOAD_DEADLINE_SECONDS`` (120) and
 ``INTERNAL_READ_DEADLINE_SECONDS`` (20), and a deadline surfaces as the transient
@@ -48,15 +48,14 @@ from app.services.driver_loader import (
     is_permanent_load_failure,
     load_driver,
 )
-from app.services.nats_consumer import (
+from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS, process_reservation_message
+from app.services.wiring import upstream
+from app.services.wiring.upstream import (
     INTERNAL_READ_DEADLINE_SECONDS,
-    NATS_NAK_BACKOFF_SECONDS,
     TransientUpstreamError,
     _fetch_device,
-    _get_internal,
-    process_reservation_message,
+    get_internal,
 )
-from app.services.wiring import upstream
 from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -254,7 +253,7 @@ async def test_get_internal_drip_is_cut_at_the_total_deadline():
             started = time.monotonic()
             with pytest.raises(TransientUpstreamError) as exc:
                 await asyncio.wait_for(
-                    _get_internal(
+                    get_internal(
                         client, "http://inventory/devices/x/internal", what="probe", timeout=10.0
                     ),
                     HANG_GUARD_SECONDS,
@@ -274,7 +273,7 @@ async def test_get_internal_under_the_deadline_returns_the_response():
 
     async with RealAsyncClient(transport=httpx.MockTransport(handler)) as client:
         resp = await asyncio.wait_for(
-            _get_internal(client, "http://inventory/x", what="probe", timeout=10.0),
+            get_internal(client, "http://inventory/x", what="probe", timeout=10.0),
             HANG_GUARD_SECONDS,
         )
     assert resp.status_code == 404
@@ -327,7 +326,7 @@ async def test_cancelling_an_internal_read_propagates_and_is_not_transient():
     peer = DripPeer()
     async with peer.client() as client:
         task = asyncio.create_task(
-            _get_internal(client, "http://inventory/devices/x/internal", what="probe", timeout=10.0)
+            get_internal(client, "http://inventory/devices/x/internal", what="probe", timeout=10.0)
         )
         await _wait_until_streaming(peer)
         task.cancel()
@@ -342,7 +341,7 @@ async def test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one(
 
     async def read_under_outer_timeout(client):
         async with asyncio.timeout(SHORT_DEADLINE):
-            await _get_internal(
+            await get_internal(
                 client, "http://inventory/devices/x/internal", what="probe", timeout=10.0
             )
 

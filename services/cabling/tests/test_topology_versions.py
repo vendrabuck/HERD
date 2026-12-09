@@ -81,7 +81,10 @@ async def _make_topology(client: AsyncClient, name: str = "My Lab") -> str:
 
 
 async def _save_canvas(client: AsyncClient, topology_id: str, canvas: dict, **extra) -> dict:
-    body = {"canvas_data": canvas, **extra}
+    """Read the topology, then save `canvas` naming the revision read (TOPO-EDIT-7)."""
+    read = await client.get(f"/topologies/{topology_id}")
+    assert read.status_code == 200, read.text
+    body = {"canvas_data": canvas, "expected_revision": read.json()["revision"], **extra}
     resp = await client.put(f"/topologies/{topology_id}", json=body)
     assert resp.status_code == 200, resp.text
     return resp.json()
@@ -425,22 +428,26 @@ async def _insert_competing_version(topology_id: str, version_number: int) -> No
 
 
 def _lose_first_commit_to_a_racer(target: str, topology_id: str, state: dict):
-    """Patch the route's commit_with_new_version so its FIRST commit loses a race.
+    """Patch the route's commit helper so its FIRST commit loses a race.
 
     The real allocation reads max+1 first; only then, at the first commit, a
     concurrent writer commits that very number through an independent session and
     the database aborts our transaction with a unique-constraint IntegrityError
     (the pattern the fork retry tests use). A competitor inserted BEFORE the max
     read would never conflict at all (issue #1139). The rollback expires the
-    topology's pending field changes, so the retry only keeps them through
-    commit_with_new_version's reapply.
+    topology's pending field changes, so the retry only keeps them through the
+    helper's reapply (commit_with_new_version's re-set, commit_topology_save's
+    compare-and-swap run again).
     """
     from app.services import version_service
     from sqlalchemy.exc import IntegrityError
 
-    real_commit_with_new_version = version_service.commit_with_new_version
+    real_helper = getattr(version_service, target.rsplit(".", 1)[1])
 
-    async def racing_commit_with_new_version(db, topology, snapshot):
+    async def racing_helper(db, *args, **kwargs):
+        # commit_with_new_version(db, topology, snapshot) for restore,
+        # commit_topology_save(db, topology_id, values, ..., snapshot=) for the PUT.
+        snapshot = kwargs["snapshot"] if "snapshot" in kwargs else args[-1]
         real_commit = db.commit
 
         async def commit():
@@ -455,9 +462,9 @@ def _lose_first_commit_to_a_racer(target: str, topology_id: str, state: dict):
             return await real_commit()
 
         with patch.object(db, "commit", side_effect=commit):
-            return await real_commit_with_new_version(db, topology, snapshot)
+            return await real_helper(db, *args, **kwargs)
 
-    return patch(target, side_effect=racing_commit_with_new_version)
+    return patch(target, side_effect=racing_helper)
 
 
 async def _stored_topology(topology_id: str):
@@ -484,16 +491,19 @@ async def test_update_topology_retries_on_version_number_conflict(user_client):
     new_canvas = {"nodes": [{"id": "n2"}], "edges": []}
     state = {"commits": 0}
     with _lose_first_commit_to_a_racer(
-        "app.routes.topologies.commit_with_new_version", topology_id, state
+        "app.routes.topologies.commit_topology_save", topology_id, state
     ):
         resp = await user_client.put(
             f"/topologies/{topology_id}",
-            json={"name": "Renamed Lab", "canvas_data": new_canvas},
+            json={"name": "Renamed Lab", "canvas_data": new_canvas, "expected_revision": 1},
         )
 
     assert resp.status_code == 200, resp.text
     # The first attempt read max=1 and lost number 2; the retry committed.
     assert state == {"commits": 2, "first_number": 2}
+    # The rollback undid the first compare-and-swap; the retry ran it again on the
+    # row the racer left untouched, so the revision moved once (issue #1813).
+    assert resp.json()["revision"] == 2
 
     items = (await user_client.get(f"/topologies/{topology_id}/versions")).json()["items"]
     numbers = _version_numbers(items)

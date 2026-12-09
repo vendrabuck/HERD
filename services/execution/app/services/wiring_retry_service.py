@@ -148,7 +148,12 @@ from app.services.route_service import (
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
-from app.services.wiring.upstream import UpstreamReader, open_reader
+from app.services.wiring.upstream import (
+    StoredConfigRefused,
+    TransientUpstreamError,
+    UpstreamReader,
+    open_reader,
+)
 from app.services.wiring_claim import WiringRowClaims, claimable_row_ids, write_guard
 from app.services.wiring_due import count_tick_excluded
 
@@ -457,7 +462,6 @@ async def _reattempt_rows(
     """
     from app.services.nats_consumer import (
         WIRING_STALE_BUILD_REASON,
-        TransientUpstreamError,
         _apply_wiring_pairs,
         _wires_to_switch_pairs,
     )
@@ -702,7 +706,6 @@ async def _reattempt_l2_rows(
     from app.services.l2_membership_service import record_l2_failed, release_l2_membership
     from app.services.nats_consumer import (
         WIRING_STALE_BUILD_REASON,
-        TransientUpstreamError,
         _apply_l2_memberships,
         _derive_l2_memberships,
         _release_orphaned_allocations,
@@ -1086,8 +1089,6 @@ async def _reattempt_l3_rows(
     from app.services.nats_consumer import (
         L3_SWITCH_UNCONFIGURED_REASON,
         WIRING_STALE_BUILD_REASON,
-        StoredConfigRefused,
-        TransientUpstreamError,
         _apply_l3_adjacency,
         _derive_l3_adjacency,
         _gate_l3_drive_routes,

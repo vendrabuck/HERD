@@ -612,6 +612,53 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     ).not.toBeInTheDocument();
   });
 
+  // Issue #1854: the header chip names the reservation's purpose in its own
+  // <bdi>, and a reservation with no purpose adds no parenthesis.
+  describe("the header chip's purpose (issue #1854)", () => {
+    const chip = (text: string) => (_content: string, element: Element | null) =>
+      element?.tagName === "SPAN" && element.textContent === text;
+
+    async function loaded(status: string, purpose: string | null) {
+      server.use(...baseHandlers(makeFork({ status }), { ...RESERVATION, purpose }));
+      renderPage();
+      await waitFor(() =>
+        expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+      );
+      await waitForCanvasReady();
+    }
+
+    it("holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order", async () => {
+      await loaded("ACTIVE", "lab\u2069\u202E-1\u2029\u2067x");
+      const shown = await screen.findByText(chip("Editing reservation (lab\u202E-1 \u2067x\u2069)"));
+      const bdis = Array.from(shown.querySelectorAll("bdi"));
+      expect(bdis.map((b) => b.textContent)).toEqual(["lab\u202E-1 \u2067x\u2069"]);
+      expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    });
+
+    it("reads a plain purpose unchanged, the text the Playwright smoke test matches", async () => {
+      await loaded("ACTIVE", "fork test");
+      expect(await screen.findByText(chip("Editing reservation (fork test)"))).toBeInTheDocument();
+    });
+
+    it("adds no parenthesis for a reservation with no purpose", async () => {
+      await loaded("ACTIVE", null);
+      const shown = await screen.findByText(chip("Editing reservation"));
+      expect(shown.querySelector("bdi")).toBeNull();
+    });
+
+    it("the as-built chip holds the purpose the same way, and adds nothing for no purpose", async () => {
+      await loaded("ARCHIVED", "lab\u202E1");
+      const shown = await screen.findByText(chip("As-built (read-only) (lab\u202E1)"));
+      expect(Array.from(shown.querySelectorAll("bdi")).map((b) => b.textContent)).toEqual(["lab\u202E1"]);
+    });
+
+    it("the as-built chip adds no parenthesis for a reservation with no purpose", async () => {
+      await loaded("ARCHIVED", null);
+      const shown = await screen.findByText(chip("As-built (read-only)"));
+      expect(shown.querySelector("bdi")).toBeNull();
+    });
+  });
+
   // The node help React Flow shows (its keyboardDisabled string while
   // keyboard support is on; the editor sets both to the same text).
   function nodeHelp(): string | undefined {

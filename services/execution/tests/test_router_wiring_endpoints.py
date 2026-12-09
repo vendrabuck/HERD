@@ -21,7 +21,8 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.routers import executions as ex_router
-from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON, TransientUpstreamError
+from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import WiringReservationFrozen
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine

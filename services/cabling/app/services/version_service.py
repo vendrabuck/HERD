@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -125,6 +125,80 @@ async def commit_with_new_version(
         scope_id=topology.id,
         snapshot=snapshot,
         reapply_pending=_reapply,
+        scope_label="topology",
+    )
+
+
+class TopologySaveRefused(Exception):
+    """A topology save's compare-and-swap matched no row (issue #1813, TOPO-EDIT-7).
+
+    The stored row no longer holds the precondition the save named (its revision, or
+    no canvas when the save named none), or the row is gone. Raised before anything
+    is committed; the caller rolls back and reads the row once to say which.
+    """
+
+
+def no_stored_canvas():
+    """The SQL condition "this topology has no stored canvas".
+
+    `canvas_data` is a JSON column without `none_as_null`, so a topology created with
+    no canvas holds the JSON value `null`, not SQL NULL; both read as "no canvas"
+    here, as the ORM reads both as None.
+    """
+    return func.coalesce(cast(Topology.canvas_data, Text), "null") == "null"
+
+
+async def commit_topology_save(
+    db: AsyncSession,
+    topology_id: uuid.UUID,
+    values: dict[str, Any],
+    *,
+    expected_revision: int | None,
+    snapshot: TopologyVersion | None,
+) -> None:
+    """Write a topology save as ONE compare-and-swap UPDATE, then commit (issue #1813).
+
+    The UPDATE sets ``values`` and ``revision = revision + 1`` WHERE the row's id
+    matches AND its precondition holds: ``revision = expected_revision`` when the
+    caller named one; when it named none and ``values`` carries a canvas, the row
+    has no stored canvas (``no_stored_canvas``); a save naming none and sending no
+    canvas (a rename) has no precondition. The comparison and the write are one
+    statement, as the reservation status writes are (``_claim_status_transition``):
+    under READ COMMITTED a concurrent second UPDATE waits on the first one's row
+    lock and then re-evaluates its WHERE against the committed row, so of two saves
+    naming the same revision exactly one matches. A rowcount other than 1 raises
+    ``TopologySaveRefused`` with nothing committed.
+
+    With a ``snapshot`` (the canvas changed, TOPO-TVER-1) the version is numbered and
+    committed through ``_commit_with_new_version``; a version-number collision rolls
+    back the UPDATE too, so the retry runs the compare-and-swap again before it
+    renumbers, and refuses if a writer changed the row in between.
+    """
+    stmt = update(Topology).where(Topology.id == topology_id)
+    if expected_revision is not None:
+        stmt = stmt.where(Topology.revision == expected_revision)
+    elif "canvas_data" in values:
+        stmt = stmt.where(no_stored_canvas())
+    stmt = stmt.values(**values, revision=Topology.revision + 1).execution_options(
+        synchronize_session=False
+    )
+
+    async def _swap() -> None:
+        result = await db.execute(stmt)
+        if result.rowcount != 1:
+            raise TopologySaveRefused()
+
+    await _swap()
+    if snapshot is None:
+        await db.commit()
+        return
+    await _commit_with_new_version(
+        db,
+        version_column=TopologyVersion.version_number,
+        scope_column=TopologyVersion.topology_id,
+        scope_id=topology_id,
+        snapshot=snapshot,
+        reapply_pending=_swap,
         scope_label="topology",
     )
 

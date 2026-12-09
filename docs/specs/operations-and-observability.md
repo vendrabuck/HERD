@@ -126,21 +126,21 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 | POST | `/login` (config) | anyone with the config password, within the attempt limits | 200 | OPS-CONFIG-6, OPS-CONFIG-7, OPS-CONFIG-22 |
 | POST | `/change-password` (config) | config session | 200 | OPS-CONFIG-8 |
 | GET | `/schema` (config) | anyone | 200 | OPS-CONFIG-10 |
-| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
-| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37 |
+| GET | `/settings` (config) | config session | 200, or 409 | OPS-CONFIG-10, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37, OPS-CONFIG-38 |
+| PUT | `/settings` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-11, OPS-CONFIG-12, OPS-CONFIG-23, OPS-CONFIG-31, OPS-CONFIG-35, OPS-CONFIG-36, OPS-CONFIG-37, OPS-CONFIG-38 |
 | POST | `/apply` (config) | config session, password rotated | 200 | OPS-CONFIG-9, OPS-CONFIG-13 to OPS-CONFIG-16, OPS-CONFIG-24, OPS-CONFIG-32 |
 | GET | `/apply/last` (config) | config session | 200 | OPS-CONFIG-32 |
-| POST | `/secrets` (secrets) | admin | 201 | OPS-SECRET-1, OPS-SECRET-2 |
-| GET | `/secrets` (secrets) | any signed-in user | 200 | OPS-SECRET-5, OPS-SECRET-20 |
-| GET | `/secrets/{secret_id}` (secrets) | admin, or a `view` or `manage` grant | 200 | OPS-SECRET-6, OPS-SECRET-20 |
-| GET | `/secrets/{secret_id}/value` (secrets) | admin, or a `manage` grant | 200 | OPS-SECRET-7, OPS-SECRET-8, OPS-SECRET-19, OPS-SECRET-21 |
-| PUT | `/secrets/{secret_id}` (secrets) | admin | 200 | OPS-SECRET-11, OPS-SECRET-21 |
-| DELETE | `/secrets/{secret_id}` (secrets) | admin | 204 | OPS-SECRET-12 to OPS-SECRET-14, OPS-SECRET-21 |
-| POST | `/keys/rotate` (secrets) | admin | 200 | OPS-SECRET-17, OPS-SECRET-18 |
-| GET | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-1, OPS-PREF-10 |
-| PUT | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-2, OPS-PREF-4, OPS-PREF-9, OPS-PREF-10 |
-| PATCH | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-3, OPS-PREF-4, OPS-PREF-5, OPS-PREF-9, OPS-PREF-10 |
-| DELETE | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-6, OPS-PREF-10 |
+| POST | `/secrets` (secrets) | admin | 201 | OPS-SECRET-1, OPS-SECRET-2, OPS-SECRET-32 |
+| GET | `/secrets` (secrets) | any signed-in user | 200 | OPS-SECRET-5, OPS-SECRET-20, OPS-SECRET-32 |
+| GET | `/secrets/{secret_id}` (secrets) | admin, or a `view` or `manage` grant | 200 | OPS-SECRET-6, OPS-SECRET-20, OPS-SECRET-32 |
+| GET | `/secrets/{secret_id}/value` (secrets) | admin, or a `manage` grant | 200 | OPS-SECRET-7, OPS-SECRET-8, OPS-SECRET-19, OPS-SECRET-21, OPS-SECRET-32 |
+| PUT | `/secrets/{secret_id}` (secrets) | admin | 200 | OPS-SECRET-11, OPS-SECRET-21, OPS-SECRET-32 |
+| DELETE | `/secrets/{secret_id}` (secrets) | admin | 204 | OPS-SECRET-12 to OPS-SECRET-14, OPS-SECRET-21, OPS-SECRET-32 |
+| POST | `/keys/rotate` (secrets) | admin | 200 | OPS-SECRET-17, OPS-SECRET-18, OPS-SECRET-32 |
+| GET | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-1, OPS-PREF-10, OPS-PREF-11 |
+| PUT | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-2, OPS-PREF-4, OPS-PREF-9, OPS-PREF-10, OPS-PREF-11 |
+| PATCH | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-3, OPS-PREF-4, OPS-PREF-5, OPS-PREF-9, OPS-PREF-10, OPS-PREF-11 |
+| DELETE | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-6, OPS-PREF-10, OPS-PREF-11 |
 | GET | `/reports/utilization` (reservations) | admin | 200 | OPS-REPORT-1 to OPS-REPORT-12 |
 | GET | `/reports/utilization.csv` (reservations) | admin | 200 | OPS-REPORT-1, OPS-REPORT-13 to OPS-REPORT-15 |
 
@@ -168,10 +168,10 @@ never fails the message (`provisioning-and-wiring.md`, WIRE-GATE-1, WIRE-DISPATC
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| GET | `/internal/secrets/{secret_id}/value` (secrets) | `X-Internal-Token` | execution (hypervisor credentials, `dynamic-resources.md`), inventory (hypervisor registration, `inventory.md`), integration (webhook signing keys, `integration.md`) | `{id, name, data, managed_by}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19, OPS-SECRET-24 |
-| GET | `/internal/secrets/by-name/{name}/value` (secrets) | `X-Internal-Token` | none in the services today | `{id, name, data, managed_by}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19, OPS-SECRET-24 |
-| POST | `/internal/secrets` (secrets) | `X-Internal-Token` | integration (webhook signing keys, `integration.md`) | 201, metadata with `managed_by` | OPS-SECRET-22, OPS-SECRET-24 |
-| DELETE | `/internal/secrets/{secret_id}?managed_by` (secrets) | `X-Internal-Token` | integration (webhook signing keys) | 204 | OPS-SECRET-23, OPS-SECRET-24, OPS-SECRET-13, OPS-SECRET-14 |
+| GET | `/internal/secrets/{secret_id}/value` (secrets) | `X-Internal-Token` | execution (hypervisor credentials, `dynamic-resources.md`), inventory (hypervisor registration, `inventory.md`), integration (webhook signing keys, `integration.md`) | `{id, name, data, managed_by}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19, OPS-SECRET-24, OPS-SECRET-32 |
+| GET | `/internal/secrets/by-name/{name}/value` (secrets) | `X-Internal-Token` | none in the services today | `{id, name, data, managed_by}` | OPS-SECRET-9, OPS-SECRET-10, OPS-SECRET-19, OPS-SECRET-24, OPS-SECRET-32 |
+| POST | `/internal/secrets` (secrets) | `X-Internal-Token` | integration (webhook signing keys, `integration.md`) | 201, metadata with `managed_by` | OPS-SECRET-22, OPS-SECRET-24, OPS-SECRET-32 |
+| DELETE | `/internal/secrets/{secret_id}?managed_by` (secrets) | `X-Internal-Token` | integration (webhook signing keys) | 204 | OPS-SECRET-23, OPS-SECRET-24, OPS-SECRET-13, OPS-SECRET-14, OPS-SECRET-32 |
 | GET | `/preferences/internal?user_id` (user-profile) | `X-Internal-Token` | notifications (channel and event opt-outs) | the user's preferences, created empty if missing | OPS-PREF-7, OPS-PREF-10 |
 | POST | `/device-check` (execution) | `X-Internal-Token` | none in the services today | `{run_id, device_id, status, output, error}` | OPS-HEALTH-6 to OPS-HEALTH-10 |
 | POST | `/restart` (restarter) | none; reachable only on the internal `herd-ctl` network | config (`POST /apply`) | `{restarted, errors}`, or 409 | OPS-CONFIG-13, OPS-CONFIG-25 to OPS-CONFIG-28 |
@@ -344,7 +344,7 @@ name looks like a credential.
 - **OPS-LOG-1.** Each line carries `timestamp`, `level`, `service`, `logger`, and
   `message`, plus `exception` when the record has exception info. \
   Enforced in: `services/common/herd_common/logging.py` (`JSONFormatter`) \
-  Pinned by: `services/common/tests/test_logging.py` (`test_json_formatter_basic_output`, `test_json_formatter_includes_exception`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`)
+  Pinned by: `services/common/tests/test_logging.py` (`test_json_formatter_basic_output`, `test_json_formatter_includes_exception`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/user-profile/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`)
 - **OPS-LOG-2.** Every `extra=` key that is not one of the standard library's own
   record attributes is emitted, and an extra whose value is None is omitted. \
   Enforced in: `services/common/herd_common/logging.py` (`RESERVED_LOG_RECORD_ATTRS`, `JSONFormatter`) \
@@ -373,7 +373,7 @@ name looks like a credential.
 - **OPS-LOG-7.** Every request logs one `herd.access` line with `method`, `path` (no
   query string), `status_code`, and `duration_ms`; no header or body is logged. \
   Enforced in: `services/common/herd_common/logging.py` (`RequestLoggingMiddleware`) \
-  Pinned by: `services/common/tests/test_logging.py` (`test_request_logging_middleware_emits_access_record`); `services/secrets/tests/test_api.py` (`test_plaintext_never_hits_the_logs`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`)
+  Pinned by: `services/common/tests/test_logging.py` (`test_request_logging_middleware_emits_access_record`); `services/secrets/tests/test_api.py` (`test_plaintext_never_hits_the_logs`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/user-profile/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_every_request_logs_one_access_line_through_the_json_handler`)
 - **OPS-LOG-8.** `setup_logging` installs the one JSON handler on the root logger at
   `LOG_LEVEL` (INFO when the name is unknown) and holds `uvicorn.access`,
   `uvicorn.error`, `sqlalchemy.engine`, and the HTTP client loggers `httpx` and `httpx2`
@@ -382,7 +382,7 @@ name looks like a credential.
   DEBUG, are held at INFO, and the Anthropic SDK logger `anthropic`, whose DEBUG lines
   repeat the request, is held at INFO. \
   Enforced in: `services/common/herd_common/logging.py` (`setup_logging`, `QUIET_LOGGERS`, `HTTP_TRANSPORT_LOGGERS`, `SDK_LOGGERS`) \
-  Pinned by: `services/common/tests/test_logging.py` (`test_setup_logging_configures_root_logger`, `test_setup_logging_keeps_httpcore_debug_lines_out_even_at_debug_level`, `test_setup_logging_holds_the_anthropic_sdk_logger_at_info_even_at_debug_level`, `test_an_outbound_request_writes_no_client_line_to_the_service_log`, `test_an_async_outbound_request_writes_no_client_line_to_the_service_log`, `test_the_client_line_is_what_the_quiet_level_holds_back`); `services/ai-orchestrator/tests/test_sdk_client_logging.py` (`test_an_httpx2_request_writes_no_client_line_to_the_service_log`, `test_the_httpx2_client_line_is_what_the_quiet_level_holds_back`, `test_an_anthropic_sdk_call_writes_only_the_services_own_line`, `test_the_anthropic_sdk_line_is_what_the_held_level_holds_back`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_the_root_logger_is_the_json_handler_at_log_level`); `tests/unit/test_schema_placement_and_logging_wiring.py` (`test_the_root_logger_is_the_json_handler_at_log_level`)
+  Pinned by: `services/common/tests/test_logging.py` (`test_setup_logging_configures_root_logger`, `test_setup_logging_keeps_httpcore_debug_lines_out_even_at_debug_level`, `test_setup_logging_holds_the_anthropic_sdk_logger_at_info_even_at_debug_level`, `test_an_outbound_request_writes_no_client_line_to_the_service_log`, `test_an_async_outbound_request_writes_no_client_line_to_the_service_log`, `test_the_client_line_is_what_the_quiet_level_holds_back`); `services/ai-orchestrator/tests/test_sdk_client_logging.py` (`test_an_httpx2_request_writes_no_client_line_to_the_service_log`, `test_the_httpx2_client_line_is_what_the_quiet_level_holds_back`, `test_an_anthropic_sdk_call_writes_only_the_services_own_line`, `test_the_anthropic_sdk_line_is_what_the_held_level_holds_back`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_the_root_logger_is_the_json_handler_at_log_level`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_the_root_logger_is_the_json_handler_at_log_level`); `tests/unit/test_schema_placement_and_logging_wiring.py` (`test_the_root_logger_is_the_json_handler_at_log_level`); `services/user-profile/tests/test_service_wiring_as_deployed.py` (`test_the_root_logger_is_the_json_handler_at_log_level`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_the_root_logger_is_the_json_handler_at_log_level`)
 - **OPS-LOG-9.** The config service does not use this formatter: it logs through the
   standard library with no handler of its own, so its lines are plain text and its INFO
   lines are not emitted. `FEATURES.md` and `docs/ENV_VARS.md` (`LOG_LEVEL`) say so. \
@@ -504,8 +504,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
 
 **Surfaces.** `services/config/app/` (`main.py`, `config_store.py`, `auth.py`,
 `docker_ctl.py`, `restart_record.py`, `config_schema.py`, `auth_rules.py`, `oidc_rules.py`, `setting_rules.py`, `validation_errors.py`); the restarter,
-`infra/restarter/restarter.py`, the one HERD container that holds the Docker socket
-([ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
+`infra/restarter/restarter.py`, one of the two HERD containers that hold the Docker
+socket (the other is the socket proxy, OPS-GUARD-14;
+[ADR 0017](../design/0017-config-restart-without-the-docker-socket.md));
 `frontend/src/pages/ConfigPage.tsx`, `frontend/src/lib/configRestart.ts`, and `frontend/src/stores/configStore.ts`. The login page's use of `GET /status` is
 `identity-and-access.md` (IAM-UI-9).
 
@@ -629,7 +630,9 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   is logged at WARNING and read as empty: the editor shows the environment's values and
   a save writes a new file (the non-UTF-8, too-deep, and over-long-integer cases were a
   500 on `GET /settings` and `PUT /settings` before the issue #1427 review). A file that
-  holds a second spelling of a schema key answers 409 instead (OPS-CONFIG-35). \
+  holds a second spelling of a schema key (OPS-CONFIG-35), a `database_url` key
+  (OPS-CONFIG-37), or another key the services read as a setting (OPS-CONFIG-38)
+  answers 409 instead. \
   Enforced in: `services/config/app/main.py` (`get_schema`, `get_settings`, `SCHEMA_KEYS`); `services/config/app/config_store.py` (`load_config`) \
   Pinned by: `services/config/tests/test_config.py` (`test_schema`, `test_get_settings_includes_env_values_when_no_file`, `test_get_settings_file_overrides_env`, `test_get_settings_redacts_env_secrets`, `test_settings_unauthenticated`, `test_get_settings_answers_schema_keys_only`, `test_get_settings_with_corrupt_config_file`, `test_load_config_ignores_it`, `test_the_settings_routes_treat_an_unreadable_config_file_as_corrupt`)
 - **OPS-CONFIG-11.** A secret field sent back as `********` keeps the file's value, else
@@ -643,10 +646,11 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   it blank, is 422 `{"errors": ["<KEY> is required", ...]}` and writes nothing, except
   `AUTH_SECRET_KEY`, which reports OPS-CONFIG-23's message after those entries. Otherwise
   the body's values are written, and a key already in the file outside the schema (placed
-  there by hand) is carried over unchanged. A file that is not a JSON object reads as
-  empty. \
+  there by hand) is carried over unchanged when it names no settings field the services
+  read; while the file holds one that does, the save is refused (OPS-CONFIG-35,
+  OPS-CONFIG-37, OPS-CONFIG-38). A file that is not a JSON object reads as empty. \
   Enforced in: `services/config/app/main.py` (`update_settings`, `SCHEMA_KEYS`); `services/config/app/config_schema.py` (`SCHEMA_KEYS`); `services/config/app/config_store.py` (`save_config`, `load_config`) \
-  Pinned by: `services/config/tests/test_config.py` (`test_save_settings_refuses_keys_outside_the_schema`, `test_save_settings_with_unknown_key_leaves_existing_file_unchanged`, `test_unknown_key_is_refused_before_the_required_check`, `test_save_settings_with_schema_keys_only_saves`, `test_save_settings_keeps_keys_already_in_the_file_outside_the_schema`, `test_load_config_non_object_returns_empty`, `test_save_settings_missing_required`, `test_save_config_blank_required`, `test_save_and_get_settings`)
+  Pinned by: `services/config/tests/test_config.py` (`test_save_settings_refuses_keys_outside_the_schema`, `test_save_settings_with_unknown_key_leaves_existing_file_unchanged`, `test_unknown_key_is_refused_before_the_required_check`, `test_save_settings_with_schema_keys_only_saves`, `test_save_settings_keeps_keys_already_in_the_file_outside_the_schema`, `test_load_config_non_object_returns_empty`, `test_save_settings_missing_required`, `test_save_config_blank_required`, `test_save_and_get_settings`); `services/config/tests/test_service_setting_fields.py` (`test_keys_that_name_no_field_are_carried_over_by_a_save`)
 - **OPS-CONFIG-13.** `POST /apply` makes one call, a `POST /restart` with no query and
   an empty body to the restarter at `restarter:8000` on the internal `herd-ctl`
   network; nothing from the apply request (query, body, headers, session) is passed
@@ -1065,6 +1069,51 @@ usual (IAM-UI-9 in `identity-and-access.md`).
   Enforced in: `services/config/app/config_schema.py` (`CONFIG_SCHEMA`, `REQUIRED_KEYS`); `services/config/app/config_store.py` (`spelling_conflicts`); `docker-compose.yml` (`config`) \
   Pinned by: `services/config/tests/test_database_settings.py` (`test_the_schema_offers_no_database_setting`, `test_a_save_naming_a_database_setting_is_refused_and_writes_nothing`, `test_a_file_from_before_keeps_its_database_values_unshown_and_unchanged`, `test_the_bootstrap_needs_and_copies_no_database_setting`, `test_a_hand_placed_database_url_is_refused_by_the_read_and_every_save`, `test_a_key_that_only_contains_database_url_is_carried_over`, `test_removing_the_database_url_lets_the_save_through`, `test_the_refusal_never_holds_the_url`, `test_every_database_service_is_found`, `test_under_compose_every_service_connects_with_the_url_built_from_dot_env`, `test_outside_compose_a_service_derives_the_url_from_the_files_database_values`, `test_no_compose_file_hands_the_config_service_a_database_credential`); `tests/unit/test_compose_settings_wiring.py` (`test_every_database_service_connects_with_the_url_compose_builds_from_dot_env`)
 
+- **OPS-CONFIG-38.** A `config.json` key the services read into the settings field of
+  its own name is refused by the config page unless it is a schema key (issue #1801, by
+  decision). Every service but
+  config reads each key of the file into the settings field of its lower-cased name
+  (OPS-CONFIG-35, OPS-SET-5), so a key placed there by hand whose name is a field the page
+  does not offer, such as `DB_POOL_SIZE`, `db_schema`, or `SECRETS_SERVICE_URL`, with a
+  value that is neither null nor blank (an empty or all-space string, which the loader
+  skips), sets that field in every service that has it: in place of the environment's
+  value once a save has made the file outrank the environment (OPS-SET-1), and, while
+  the bootstrap marker exists, only where the environment leaves the field unset
+  (OPS-SET-2). The page neither shows nor judges such a key: before
+  issue #1801 `GET /settings` hid it and every save carried it over, so a value the field
+  refuses stopped the service at its next start with an error naming a setting the page
+  does not show, and any other value ran unseen. A key outside the schema whose
+  lower-cased name (Python's `str.lower`) is the name of a field of any reading service's
+  `Settings` is refused by name, whatever its value, a blank or null one included: a
+  second spelling of a schema key and a `database_url` key keep their own messages
+  (OPS-CONFIG-35, OPS-CONFIG-37); every other such key is named as `<key> is in
+  config.json, which the config service refuses: the services read it as their <field>
+  setting, which the config page does not offer; remove <key> from <path> by hand`,
+  where `<field>` is the lower-cased name and `<path>` the config service's own path of
+  the file. While the file holds one, `GET /settings` answers 409 with one entry for
+  each key this rule, OPS-CONFIG-35, or OPS-CONFIG-37 refuses, in the file's order,
+  joined by `; ` as its `detail`, and a save answers 422
+  `{"errors": [...]}` with them, alone, and writes nothing, the bootstrap marker
+  included; the page shows either as OPS-CONFIG-35 describes. A body that names such a
+  key is OPS-CONFIG-12's `Unknown settings` 422, checked first. `POST /apply` writes no
+  file and does not check the file's keys; the page's Save and Restart saves first and
+  stops on the refusal (OPS-CONFIG-19, OPS-CONFIG-35). A key that names no field
+  (`POSTGRES_USER`, `old_database_url`, `DB_POOL_SIZES`, `db_pool_size` with a space) is
+  carried over by a save as before (OPS-CONFIG-12); no settings field is read from it
+  (the three `POSTGRES_*` keys still derive a `DATABASE_URL` where the environment has
+  none, OPS-SET-5).
+  The config service imports neither `herd_common` nor the services, so the field names
+  are a copy, `SERVICE_SETTING_FIELDS`, held equal to the union of every reading
+  service's `Settings` field names by loading each in a subprocess; the same test
+  shows, for every field of every reading service, that a file holding its name in
+  upper case, with no bootstrap marker beside it, stops that service naming the field
+  or sets the field to the file's value, and that a file holding the tested keys that
+  name no field loads the same settings as one without them, with compose's
+  `DATABASE_URL` in the environment. `docs/TROUBLESHOOTING.md` says how to remove such a
+  key. \
+  Enforced in: `services/config/app/service_settings.py` (`SERVICE_SETTING_FIELDS`); `services/config/app/config_store.py` (`refused_file_keys`, `save_config`); `services/config/app/main.py` (`get_settings`) \
+  Pinned by: `services/config/tests/test_service_setting_fields.py` (`test_the_table_is_every_readers_settings_fields`, `test_every_field_is_read_by_its_lower_cased_name`, `test_a_hand_placed_field_name_is_read_by_every_service_that_has_the_field`, `test_keys_that_name_no_field_change_no_service`, `test_every_field_name_in_any_case_is_refused_with_its_own_message`, `test_a_key_that_names_no_field_is_not_refused`, `test_every_schema_key_as_written_is_not_refused`, `test_the_refusal_is_by_name_whatever_the_value`, `test_no_message_holds_the_value`, `test_every_refused_key_is_named_in_the_files_order_across_the_classes`, `test_save_config_writes_nothing_while_the_file_holds_a_field_name`, `test_the_read_and_the_save_refuse_a_file_holding_any_field_name`, `test_every_refused_key_is_named_on_the_read_and_the_save`, `test_a_body_naming_a_field_is_refused_as_unknown_first`, `test_removing_the_key_lets_the_read_and_the_save_through`, `test_keys_that_name_no_field_are_carried_over_by_a_save`)
+
 **Out of scope.** The superadmin seed that reads `SUPERADMIN_*` (`identity-and-access.md`,
 IAM-BOOT-1 to IAM-BOOT-5); the meaning of each field (each area's Configuration section).
 
@@ -1093,7 +1142,7 @@ upgrade in
 - **OPS-SCHEMA-2.** A fresh schema gets every model table and is stamped at the
   migration head; a chain with no revisions leaves it unstamped, with a warning. \
   Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`, `_stamp_head`) \
-  Pinned by: `services/common/tests/test_schema_init.py` (`test_fresh_schema_stamps_head`, `test_fresh_schema_without_revisions_is_left_unstamped`); `tests/integration/test_schema_heads_after_start.py` (`test_the_compose_file_names_every_service_with_a_migration_chain`, `test_each_schema_is_stamped_at_its_chains_head_after_start`)
+  Pinned by: `services/common/tests/test_schema_init.py` (`test_fresh_schema_stamps_head`, `test_fresh_schema_without_revisions_is_left_unstamped`); `tests/integration/test_schema_heads_after_start.py` (`test_the_compose_file_names_every_service_with_a_migration_chain`, `test_each_schema_is_stamped_at_its_chains_head_after_start`); `services/acl/tests/test_schema_start_as_deployed.py` (`test_a_fresh_database_gets_the_grants_table_in_the_acl_schema_stamped_at_the_head`); `services/user-profile/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_creates_the_table_and_stamps_the_chain_head`); `services/secrets/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_builds_the_schema_and_the_key_ring`)
 - **OPS-SCHEMA-3.** A managed schema gets no table from `create_all` and no stamp from it
   at boot; its new tables appear only through its Alembic chain, run at start
   (OPS-SCHEMA-11) or by `make migrate`. By decision; issue #419. \
@@ -1190,7 +1239,7 @@ upgrade in
   `migrate=settings.db_migrate_on_start` and its own name from its lifespan, and
   `docker-compose.yml` passes the variable to each, defaulting to true. Issue #1349. \
   Enforced in: `services/common/herd_common/schema_init.py` (`create_all_and_stamp`, `decide_start_step`, `_upgrade`, `_alembic_upgrade_head`); `services/common/herd_common/base_settings.py` (`db_migrate_on_start`); `services/acl/app/main.py` (`lifespan`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/auth/app/main.py` (`lifespan`); `services/cabling/app/main.py` (`lifespan`); `services/execution/app/main.py` (`lifespan`); `services/integration/app/main.py` (`lifespan`); `services/inventory/app/main.py` (`lifespan`); `services/notifications/app/main.py` (`lifespan`); `services/reservations/app/main.py` (`lifespan`); `services/secrets/app/main.py` (`lifespan`); `services/user-profile/app/main.py` (`lifespan`); `docker-compose.yml` (`DB_MIGRATE_ON_START`) \
-  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_decide_start_step_covers_every_input`, `test_only_the_create_and_upgrade_steps_write`, `test_a_schema_behind_the_head_is_upgraded_and_its_rows_kept`, `test_with_migrate_off_a_schema_behind_the_head_is_left_and_warned_about`, `test_a_schema_at_the_head_starts_with_no_upgrade_call`, `test_a_fresh_schema_with_migrate_on_is_created_and_stamped_as_before`, `test_a_stamp_with_no_model_table_is_reported_not_upgraded`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_not_answered_until_the_upgrade_has_reached_the_head`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`); `tests/unit/test_schema_upgrade_wiring.py` (`test_the_schema_owning_services_agree_between_compose_and_the_chains`, `test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_compose_detector_reports_a_missing_or_wrong_knob_and_accepts_the_right_one`, `test_compose_detector_reports_a_command_or_a_probe_that_skips_the_lifespan`, `test_dockerfile_detector`, `test_main_detector_reports_each_broken_call_and_accepts_an_honest_reorder`, `test_the_derivation_sees_a_new_service_on_either_side`)
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_decide_start_step_covers_every_input`, `test_only_the_create_and_upgrade_steps_write`, `test_a_schema_behind_the_head_is_upgraded_and_its_rows_kept`, `test_with_migrate_off_a_schema_behind_the_head_is_left_and_warned_about`, `test_a_schema_at_the_head_starts_with_no_upgrade_call`, `test_a_fresh_schema_with_migrate_on_is_created_and_stamped_as_before`, `test_a_stamp_with_no_model_table_is_reported_not_upgraded`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_not_answered_until_the_upgrade_has_reached_the_head`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`); `services/acl/tests/test_schema_start_as_deployed.py` (`test_a_schema_stamped_by_a_newer_build_refuses_the_start`, `test_with_migrate_on_start_off_the_same_schema_starts_untouched`); `tests/unit/test_schema_upgrade_wiring.py` (`test_the_schema_owning_services_agree_between_compose_and_the_chains`, `test_every_schema_owning_service_is_wired_for_the_upgrade_at_start`, `test_compose_detector_reports_a_missing_or_wrong_knob_and_accepts_the_right_one`, `test_compose_detector_reports_a_command_or_a_probe_that_skips_the_lifespan`, `test_dockerfile_detector`, `test_main_detector_reports_each_broken_call_and_accepts_an_honest_reorder`, `test_the_derivation_sees_a_new_service_on_either_side`); `services/user-profile/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_creates_the_table_and_stamps_the_chain_head`, `test_with_migrate_on_start_off_the_service_starts_on_that_schema_and_leaves_it`); `services/secrets/tests/test_schema_at_start.py` (`test_with_migrate_on_start_off_the_service_starts_on_that_schema_and_leaves_it`)
 - **OPS-SCHEMA-12.** Every schema write at start (OPS-SCHEMA-2's create and stamp,
   OPS-SCHEMA-4's create, OPS-SCHEMA-11's upgrade) runs while the process holds a
   session-level Postgres advisory lock on `herd-schema-upgrade:<schema>` (hashed by
@@ -1223,7 +1272,7 @@ upgrade in
   refused by decision (issue #1349): before it, the service started on it with a
   warning, which `DB_MIGRATE_ON_START=false` still gives. \
   Enforced in: `services/common/herd_common/schema_init.py` (`_finish_without_writes`, `_upgrade`, `_refuse`, `SchemaStartRefused`, `upgrade_failed_line`, `not_at_head_line`, `newer_schema_line`, `unreadable_chain_line`) \
-  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_a_schema_stamped_by_a_newer_build_is_refused_and_left_as_it_is`, `test_a_stamped_schema_whose_chain_cannot_be_read_is_refused`, `test_a_failed_upgrade_is_refused_with_the_class_name_only_and_no_chained_text`, `test_an_upgrade_that_leaves_the_schema_short_of_the_head_is_refused`, `test_an_upgrade_whose_stamp_cannot_be_read_afterwards_is_refused`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_never_answered_when_the_upgrade_fails`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_failed_upgrade_on_postgres_keeps_the_schema_at_its_old_revision`)
+  Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_a_schema_stamped_by_a_newer_build_is_refused_and_left_as_it_is`, `test_a_stamped_schema_whose_chain_cannot_be_read_is_refused`, `test_a_failed_upgrade_is_refused_with_the_class_name_only_and_no_chained_text`, `test_an_upgrade_that_leaves_the_schema_short_of_the_head_is_refused`, `test_an_upgrade_whose_stamp_cannot_be_read_afterwards_is_refused`); `services/common/tests/test_schema_upgrade_on_start_socket.py` (`test_health_is_never_answered_when_the_upgrade_fails`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_failed_upgrade_on_postgres_keeps_the_schema_at_its_old_revision`); `services/acl/tests/test_schema_start_as_deployed.py` (`test_a_schema_stamped_by_a_newer_build_refuses_the_start`, `test_with_migrate_on_start_off_the_same_schema_starts_untouched`); `services/user-profile/tests/test_schema_at_start.py` (`test_a_start_on_a_schema_a_newer_build_stamped_is_refused_naming_the_service`); `services/secrets/tests/test_schema_at_start.py` (`test_a_start_on_a_schema_a_newer_build_stamped_is_refused_naming_the_service`)
 - **OPS-SCHEMA-14.** Every service's `migrations/env.py` hands Alembic its database URL
   through `alembic_config_value`, which doubles each `%`: Alembic's Config is a
   ConfigParser, which refuses a bare `%`, and a URL holds one wherever a character is
@@ -1790,7 +1839,8 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-1.** `POST /secrets` is admin only and takes a `name` of 1 to 255
   characters, a `type` of `api_key`, `ssh_key`, `password`, `token`, or `generic`
   (default `generic`), an optional `description` up to 1024 characters, and a non-empty
-  `data` object of string values; it answers 201 with metadata only. A `data` key or
+  `data` object of string values; it answers 201 with metadata only, `created_by` and
+  `updated_by` both the id of the admin who made it. A `data` key or
   value holding a lone surrogate is refused with the shared 422, one `string_unicode`
   item at `["body"]` (OPS-VALID-6), and nothing is stored: before issue #1456 the plain `dict[str, str]`
   accepted one, and every reveal of the stored secret then answered 500 (a value) or
@@ -1810,16 +1860,20 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   listed, read, revealed, updated, and deleted by id as before, since no response shape
   applies the rule, and the internal read by name does not find it (OPS-SECRET-9). \
   Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`); `services/secrets/app/schemas/secret.py` (`SecretCreate`, `SecretResponse`, `name_problem`, `REFUSED_NAME_CATEGORIES`, `NAME_CONTROL_CHARACTER_REFUSAL`, `NAME_MAX_LENGTH`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_empty_data_is_422`, `test_non_admin_cannot_create`); `services/secrets/tests/test_secret_names.py` (`test_the_rule_refuses_exactly_the_control_characters_and_the_two_separators`, `test_the_rule_finds_a_refused_character_anywhere_in_a_name`, `test_the_rule_allows_the_neighbors_format_characters_and_wide_characters`, `test_the_name_limit_is_the_columns_width`, `test_the_admin_create_refuses_a_control_character_and_stores_nothing`, `test_the_admin_create_refuses_a_name_that_is_only_a_refused_character`, `test_the_admin_create_refuses_a_control_character_before_the_reserved_prefix`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`, `test_a_stored_name_the_rule_now_refuses_works_on_every_admin_route_by_id`, `test_a_managed_stored_name_the_rule_now_refuses_works_on_the_internal_routes`); `services/secrets/tests/test_unencodable_data.py` (`test_a_create_holding_a_lone_surrogate_is_422_and_stores_nothing`, `test_honest_data_sent_escaped_round_trips_exactly`); `tests/integration/test_secrets_flow.py` (`test_a_lone_surrogate_in_data_is_refused_and_nothing_is_stored`, `test_a_name_with_a_control_character_is_refused_and_nothing_is_stored`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_empty_data_is_422`, `test_non_admin_cannot_create`); `services/secrets/tests/test_secret_names.py` (`test_the_rule_refuses_exactly_the_control_characters_and_the_two_separators`, `test_the_rule_finds_a_refused_character_anywhere_in_a_name`, `test_the_rule_allows_the_neighbors_format_characters_and_wide_characters`, `test_the_name_limit_is_the_columns_width`, `test_the_admin_create_refuses_a_control_character_and_stores_nothing`, `test_the_admin_create_refuses_a_name_that_is_only_a_refused_character`, `test_the_admin_create_refuses_a_control_character_before_the_reserved_prefix`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`, `test_a_stored_name_the_rule_now_refuses_works_on_every_admin_route_by_id`, `test_a_managed_stored_name_the_rule_now_refuses_works_on_the_internal_routes`); `services/secrets/tests/test_unencodable_data.py` (`test_a_create_holding_a_lone_surrogate_is_422_and_stores_nothing`, `test_honest_data_sent_escaped_round_trips_exactly`); `tests/integration/test_secrets_flow.py` (`test_a_lone_surrogate_in_data_is_refused_and_nothing_is_stored`, `test_a_name_with_a_control_character_is_refused_and_nothing_is_stored`); `services/secrets/tests/test_secret_row.py` (`test_create_records_its_admin_and_a_put_records_its_own`)
 - **OPS-SECRET-2.** A taken name is 409 `A secret with this name already exists`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_duplicate_name_is_409`); `services/secrets/tests/test_routers_direct.py` (`test_create_secret_direct_duplicate_name_is_409`)
 - **OPS-SECRET-3.** `data` is stored as AES-GCM ciphertext under the active data key with
   the secret id and key version as associated data, so altered ciphertext, a row swapped
   onto another secret, or a changed key version fails to decrypt; the stored row holds no
-  plaintext. \
-  Enforced in: `services/secrets/app/services/crypto.py` (`encrypt_value`, `decrypt_value`, `_value_aad`) \
-  Pinned by: `services/secrets/tests/test_crypto.py` (`test_value_round_trip`, `test_tampered_ciphertext_fails_auth_tag`, `test_row_swap_fails_via_aad`, `test_key_version_swap_fails_via_aad`); `services/secrets/tests/test_api.py` (`test_ciphertext_in_db_has_no_plaintext`)
+  plaintext. The stored format, which a row written by an earlier release keeps: a
+  value's nonce is 12 bytes, in its own column, and its associated data is
+  `herd-secrets:value:<secret id>:<key version>`; a wrapped data key is its 12-byte
+  nonce followed by the AES-GCM ciphertext of the key under `SECRETS_KEK`, with
+  `herd-secrets:kek-wrap:<version>` as associated data. \
+  Enforced in: `services/secrets/app/services/crypto.py` (`encrypt_value`, `decrypt_value`, `_value_aad`, `NONCE_BYTES`, `wrap_dek`, `unwrap_dek`, `_wrap_aad`) \
+  Pinned by: `services/secrets/tests/test_crypto.py` (`test_value_round_trip`, `test_tampered_ciphertext_fails_auth_tag`, `test_row_swap_fails_via_aad`, `test_key_version_swap_fails_via_aad`); `services/secrets/tests/test_api.py` (`test_ciphertext_in_db_has_no_plaintext`); `services/secrets/tests/test_crypto_format.py` (`test_a_wrapped_key_is_a_12_byte_nonce_then_the_ciphertext`, `test_a_key_wrapped_in_that_format_unwraps`, `test_a_value_nonce_is_12_bytes_and_the_ciphertext_is_aes_gcm_over_the_row`, `test_a_value_encrypted_in_that_format_decrypts`)
 - **OPS-SECRET-4.** No metadata response and no log line carries plaintext. \
   Enforced in: `services/secrets/app/schemas/secret.py` (`SecretResponse`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_plaintext_never_hits_the_logs`)
@@ -1831,15 +1885,16 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-6.** `GET /secrets/{secret_id}` answers metadata to an admin or a holder of
   `view` or `manage`; anyone else gets the same 404 `Secret not found` as an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`get_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`, `test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
 - **OPS-SECRET-7.** `GET /secrets/{secret_id}/value` answers `{id, name, data}` in
-  plaintext to an admin or a holder of `manage`. \
+  plaintext to an admin or a holder of `manage`, and 404 `Secret not found` for an
+  unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`reveal_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_reveal_round_trips`, `test_manage_grant_reveals`); `tests/integration/test_secrets_flow.py` (`test_manage_grant_lets_a_member_reveal`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_reveal_round_trips`, `test_manage_grant_reveals`); `tests/integration/test_secrets_flow.py` (`test_manage_grant_lets_a_member_reveal`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`)
 - **OPS-SECRET-8.** A holder of `view` only gets 403 `manage permission required` on
   reveal; a caller with no grant gets 404 `Secret not found`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`reveal_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_view_grant_sees_metadata_but_reveal_is_403`); `services/secrets/tests/test_routers_direct.py` (`test_reveal_secret_direct_no_grant_is_404`, `test_reveal_secret_direct_view_only_is_403`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_view_grant_sees_metadata_but_reveal_is_403`); `services/secrets/tests/test_routers_direct.py` (`test_reveal_secret_direct_no_grant_is_404`, `test_reveal_secret_direct_view_only_is_403`); `services/secrets/tests/test_route_contract.py` (`test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
 - **OPS-SECRET-9.** The internal reveal by id or by exact name answers the plaintext to a
   caller with the internal token, and 404 `Secret not found` for an unknown one. The
   read by name answers that 404 without a query for every name no create could have
@@ -1859,7 +1914,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   own 404 `{"detail": "Not Found"}`, so such a row is reached by id only. The token is
   still checked first (OPS-SECRET-24) wherever the route matches. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_reveal_by_id`, `internal_reveal_by_name`); `services/secrets/app/schemas/secret.py` (`could_be_stored`, `name_problem`, `NAME_MAX_LENGTH`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_internal_reveal_by_id`, `test_internal_reveal_by_name`, `test_internal_unknown_secret_is_404`); `services/secrets/tests/test_secret_names.py` (`test_could_be_stored_holds_the_field_bounds_and_the_body_check`, `test_the_read_by_name_answers_404_for_a_control_character_without_a_query`, `test_the_read_by_name_answers_404_for_a_name_that_is_only_a_refused_character`, `test_the_empty_name_matches_no_by_name_route_and_is_404_before_the_token`, `test_a_stored_name_holding_a_slash_is_not_found_by_name_and_is_read_by_id`, `test_the_read_by_name_answers_404_for_a_name_past_the_limit_without_a_query`, `test_the_read_by_name_finds_a_stored_name_up_to_the_limit`, `test_the_read_by_name_queries_for_an_unknown_name_it_could_store`, `test_the_read_by_name_without_the_token_is_403_for_an_unstorable_name`, `test_the_read_by_name_handler_never_queries_for_an_unstorable_name`, `test_a_stored_name_the_rule_now_refuses_is_not_found_by_name`); `services/secrets/tests/test_secret_names_live_pg.py` (`test_a_refused_character_is_the_ordinary_404_with_no_query`, `test_a_name_past_the_column_is_the_ordinary_404_with_no_query`, `test_a_storable_unknown_name_is_the_ordinary_404_from_a_query`, `test_postgres_refuses_a_nul_in_the_routes_select`); `tests/integration/test_secrets_flow.py` (`test_internal_token_retrieval`, `test_the_read_by_name_answers_404_for_a_name_no_create_could_store`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_internal_reveal_by_id`, `test_internal_reveal_by_name`, `test_internal_unknown_secret_is_404`); `services/secrets/tests/test_secret_names.py` (`test_could_be_stored_holds_the_field_bounds_and_the_body_check`, `test_the_read_by_name_answers_404_for_a_control_character_without_a_query`, `test_the_read_by_name_answers_404_for_a_name_that_is_only_a_refused_character`, `test_the_empty_name_matches_no_by_name_route_and_is_404_before_the_token`, `test_a_stored_name_holding_a_slash_is_not_found_by_name_and_is_read_by_id`, `test_the_read_by_name_answers_404_for_a_name_past_the_limit_without_a_query`, `test_the_read_by_name_finds_a_stored_name_up_to_the_limit`, `test_the_read_by_name_queries_for_an_unknown_name_it_could_store`, `test_the_read_by_name_without_the_token_is_403_for_an_unstorable_name`, `test_the_read_by_name_handler_never_queries_for_an_unstorable_name`, `test_a_stored_name_the_rule_now_refuses_is_not_found_by_name`); `services/secrets/tests/test_secret_names_live_pg.py` (`test_a_refused_character_is_the_ordinary_404_with_no_query`, `test_a_name_past_the_column_is_the_ordinary_404_with_no_query`, `test_a_storable_unknown_name_is_the_ordinary_404_from_a_query`, `test_postgres_refuses_a_nul_in_the_routes_select`); `tests/integration/test_secrets_flow.py` (`test_internal_token_retrieval`, `test_the_read_by_name_answers_404_for_a_name_no_create_could_store`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_secret_is_the_exact_404_on_both_internal_reveals`)
 - **OPS-SECRET-10.** A missing, empty, or wrong internal token is 403 `Invalid internal
   token`, checked before any lookup. \
   Enforced in: `services/secrets/app/routers/internal.py` (`_check_internal_token`) \
@@ -1868,54 +1923,72 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   description when given; a given `data` replaces the whole object, re-encrypted under the
   active key, and without it the ciphertext is untouched. The name cannot change. A
   `data` key or value holding a lone surrogate is refused as on create (OPS-SECRET-1)
-  and the stored data is kept. \
+  and the stored data is kept. A description is up to 1024 characters, as on create; a
+  longer one is the shared 422, one `too_long` item at `["body", "description"]`, and
+  the stored one is kept. `updated_by` becomes the id of the admin making the PUT,
+  whichever fields the body gives, none included, and `created_by` stays. An unknown id
+  is 404 `Secret not found`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`update_secret`); `services/secrets/app/schemas/secret.py` (`SecretUpdate`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_update_data_reencrypts`); `services/secrets/tests/test_routers_direct.py` (`test_update_secret_direct_reencrypts_and_updates_metadata`, `test_update_secret_direct_no_data_leaves_ciphertext_untouched`, `test_update_secret_direct_not_found`); `services/secrets/tests/test_unencodable_data.py` (`test_an_update_holding_a_lone_surrogate_is_422_and_keeps_the_old_data`)
-- **OPS-SECRET-12.** `DELETE /secrets/{secret_id}` is admin only, answers 204, and 404 for
-  an unknown id. \
+  Pinned by: `services/secrets/tests/test_api.py` (`test_update_data_reencrypts`); `services/secrets/tests/test_routers_direct.py` (`test_update_secret_direct_reencrypts_and_updates_metadata`, `test_update_secret_direct_no_data_leaves_ciphertext_untouched`, `test_update_secret_direct_not_found`); `services/secrets/tests/test_unencodable_data.py` (`test_an_update_holding_a_lone_surrogate_is_422_and_keeps_the_old_data`); `services/secrets/tests/test_secret_row.py` (`test_create_records_its_admin_and_a_put_records_its_own`, `test_a_put_with_no_field_moves_updated_at_only_for_another_admin`, `test_a_put_stores_a_description_up_to_1024_characters`, `test_a_put_refuses_a_description_past_1024_characters_and_keeps_the_old`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`)
+- **OPS-SECRET-12.** `DELETE /secrets/{secret_id}` is admin only, answers 204, and 404
+  `Secret not found` for an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`delete_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_delete_then_404`); `services/secrets/tests/test_routers_direct.py` (`test_delete_secret_direct_not_found`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_delete_then_404`); `services/secrets/tests/test_routers_direct.py` (`test_delete_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`)
 - **OPS-SECRET-13.** A delete is refused with 409 `{"error": "secret_in_use",
   "hypervisor_ids", "hypervisor_names"}` while inventory reports a hypervisor that
   references the secret; there is no force flag. By decision; issue #456. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`delete_secret`); `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`) \
   Pinned by: `services/secrets/tests/test_api.py` (`test_delete_refused_while_hypervisor_references_secret`); `services/secrets/tests/test_routers_direct.py` (`test_delete_secret_direct_refused_while_referenced`)
 - **OPS-SECRET-14.** An unreachable inventory (a timeout of 5 seconds a phase, the wait
-  for a pooled connection included), a non-200 answer, or a 200 whose body is not a JSON
-  list of objects refuses the delete with 503 and deletes nothing; the unreadable 200
-  uses the non-200 wording. With `INTERNAL_API_TOKEN` unset the guard answers the
+  for a pooled connection included), a non-200 answer whatever its body (a JSON list of
+  objects, the empty list included, is not read unless the status is 200), or a 200
+  whose body is not a JSON list of objects refuses the delete with 503 and deletes
+  nothing; the unreadable 200 uses the non-200 wording. With `INTERNAL_API_TOKEN` unset
+  the guard answers the
   non-200 503 without calling inventory, whose internal route refuses an empty token
   (issue #1346). \
   Enforced in: `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`, `UPSTREAM_ERROR_DETAIL`, `INVENTORY_TIMEOUT_SECONDS`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`, `test_unset_internal_token_fails_closed_503_without_calling`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`)
+  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`, `test_unset_internal_token_fails_closed_503_without_calling`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`); `services/secrets/tests/test_reference_check_status.py` (`test_a_non_200_is_the_503_whatever_its_body`, `test_a_200_carrying_that_body_is_read`, `test_the_admin_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`, `test_the_internal_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`)
 - **OPS-SECRET-15.** The service refuses to start unless `SECRETS_KEK` is base64 for
-  exactly 32 bytes, naming the variable; on an empty key table it creates key version 1. \
+  exactly 32 bytes, naming the variable; the base64 is strict, so a character outside
+  its alphabet refuses the start even where the rest decodes to 32 bytes, and the
+  refusal never repeats the key. On an empty key table it creates key version 1,
+  wrapped under `SECRETS_KEK`. \
   Enforced in: `services/secrets/app/services/crypto.py` (`load_kek`); `services/secrets/app/services/keyring.py` (`bootstrap_keyring`); `services/secrets/app/main.py` (`lifespan`) \
-  Pinned by: `services/secrets/tests/test_crypto.py` (`test_load_kek_empty_is_a_boot_error`, `test_load_kek_invalid_base64`, `test_load_kek_wrong_length`, `test_load_kek_names_the_variable`); `services/secrets/tests/test_keyring.py` (`test_first_boot_creates_version_1`, `test_reboot_recovers_the_same_dek`, `test_missing_kek_refuses_to_boot`)
+  Pinned by: `services/secrets/tests/test_crypto.py` (`test_load_kek_empty_is_a_boot_error`, `test_load_kek_invalid_base64`, `test_load_kek_wrong_length`, `test_load_kek_names_the_variable`, `test_load_kek_refuses_a_32_byte_key_with_its_encoding_bent`); `services/secrets/tests/test_keyring.py` (`test_first_boot_creates_version_1`, `test_reboot_recovers_the_same_dek`, `test_missing_kek_refuses_to_boot`); `services/secrets/tests/test_crypto_format.py` (`test_load_kek_refuses_a_character_outside_the_base64_alphabet`); `services/secrets/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_builds_the_schema_and_the_key_ring`)
 - **OPS-SECRET-16.** At start, a key version that does not unwrap under `SECRETS_KEK` is
   unwrapped under `SECRETS_KEK_PREVIOUS` and re-wrapped under the current key; one that
-  unwraps under neither refuses the start. \
-  Enforced in: `services/secrets/app/services/keyring.py` (`bootstrap_keyring`) \
-  Pinned by: `services/secrets/tests/test_keyring.py` (`test_wrong_kek_refuses_to_boot`, `test_kek_rotation_rewraps_and_sticks`); `services/secrets/tests/test_crypto.py` (`test_dek_unwrap_wrong_kek_fails`)
+  unwraps under neither refuses the start, and so does one under the previous key while
+  `SECRETS_KEK_PREVIOUS` is unset. A `SECRETS_KEK_PREVIOUS` that is set and is not
+  base64 for exactly 32 bytes refuses the start, naming `SECRETS_KEK_PREVIOUS`. A start
+  that re-wraps logs one INFO line `keyring_rewrapped` (action `kek_rotation`) with the
+  number of versions it re-wrapped in `count`, and a start that re-wraps none logs no
+  such line. \
+  Enforced in: `services/secrets/app/services/keyring.py` (`bootstrap_keyring`); `services/secrets/app/main.py` (`lifespan`) \
+  Pinned by: `services/secrets/tests/test_keyring.py` (`test_wrong_kek_refuses_to_boot`, `test_kek_rotation_rewraps_and_sticks`); `services/secrets/tests/test_crypto.py` (`test_dek_unwrap_wrong_kek_fails`); `services/secrets/tests/test_keyring_rules.py` (`test_the_start_logs_how_many_versions_it_rewrapped`, `test_a_previous_kek_that_is_not_a_key_refuses_the_start_naming_it`); `services/secrets/tests/test_schema_at_start.py` (`test_a_key_version_under_the_previous_kek_is_rewrapped_at_start`, `test_without_the_previous_kek_that_key_version_refuses_the_start`)
 - **OPS-SECRET-17.** `POST /keys/rotate` is admin only: in one transaction it adds key
   version `max + 1`, re-encrypts every secret to it, and retires every earlier version
   without deleting it, then answers `{new_version, reencrypted}`. The key table is the
   source of truth and each process's keyring is a cache of it: a key version a process
   has not seen (another replica's rotation) is read and unwrapped on first use, and every
-  write encrypts under the newest unretired version in the table, so a rotation binds
-  every replica with no restart. A version that is missing or does not unwrap under this
+  write encrypts under the newest unretired version in the table (not the newest
+  version: a retired version numbered above it is passed over; with every version
+  retired, which no rotation leaves, the write keeps the version the process holds),
+  so a rotation binds every replica with no restart. A version that is missing or does
+  not unwrap under this
   process's `SECRETS_KEK` answers 503 `Secret key material is unavailable to this service`
   on reveal, internal reveal, create, update, and rotate, logged with action
   `key_version_unavailable`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`rotate_keys`, `_encrypt_into`, `_decrypt`); `services/secrets/app/routers/internal.py` (`_reveal`); `services/secrets/app/services/keyring.py` (`rotate_dek`, `load_dek`, `current`, `key_unavailable_http`) \
-  Pinned by: `services/secrets/tests/test_keyring.py` (`test_dek_rotation_reencrypts_and_retires`, `test_dek_rotation_survives_reboot`, `test_peer_replica_loads_a_rotated_version_on_first_use`, `test_peer_replica_encrypts_new_data_under_the_rotated_version`, `test_load_dek_unknown_version_is_unavailable`, `test_load_dek_under_a_different_kek_is_unavailable`, `test_stale_replica_rotation_picks_the_next_version`); `services/secrets/tests/test_api.py` (`test_rotate_endpoint`, `test_rotate_requires_admin`, `test_reveal_on_a_replica_that_missed_the_rotation`, `test_write_on_a_replica_that_missed_the_rotation_uses_the_new_version`, `test_unloadable_key_version_is_503_with_a_fixed_detail`); `tests/integration/test_secrets_flow.py` (`test_rotation_preserves_plaintext`)
+  Pinned by: `services/secrets/tests/test_keyring.py` (`test_dek_rotation_reencrypts_and_retires`, `test_dek_rotation_survives_reboot`, `test_peer_replica_loads_a_rotated_version_on_first_use`, `test_peer_replica_encrypts_new_data_under_the_rotated_version`, `test_load_dek_unknown_version_is_unavailable`, `test_load_dek_under_a_different_kek_is_unavailable`, `test_stale_replica_rotation_picks_the_next_version`); `services/secrets/tests/test_api.py` (`test_rotate_endpoint`, `test_rotate_requires_admin`, `test_reveal_on_a_replica_that_missed_the_rotation`, `test_write_on_a_replica_that_missed_the_rotation_uses_the_new_version`, `test_unloadable_key_version_is_503_with_a_fixed_detail`); `tests/integration/test_secrets_flow.py` (`test_rotation_preserves_plaintext`); `services/secrets/tests/test_keyring_rules.py` (`test_current_is_the_newest_unretired_version`, `test_with_every_version_retired_current_keeps_the_held_version`, `test_the_admin_create_writes_under_the_newest_unretired_version`, `test_a_rotation_that_cannot_unwrap_a_key_version_is_the_fixed_503`)
 - **OPS-SECRET-18.** Every rotation takes one transaction-scoped Postgres advisory lock
   (`herd-secrets-dek-rotation`) before it reads the key table, so two rotations, in one
   process or two replicas, run one after the other and the second moves to the next
-  version. If the new version is taken anyway, the rotation rolls back and answers 409
+  version. If the new version is taken anyway, the rotation rolls back its session,
+  which its caller can go on using, and answers 409
   `Another key rotation committed first; nothing was changed. Retry.`; it never answers 500. \
   Enforced in: `services/secrets/app/services/keyring.py` (`rotate_dek`, `DEK_ROTATION_LOCK_KEY`); `services/secrets/app/routers/secrets.py` (`rotate_keys`) \
-  Pinned by: `services/secrets/tests/test_keyring.py` (`test_rotation_takes_the_lock_before_reading_the_key_table`, `test_concurrent_rotation_conflict_is_refused_and_changes_nothing`); `services/secrets/tests/test_api.py` (`test_rotation_conflict_is_409_not_500`)
+  Pinned by: `services/secrets/tests/test_keyring.py` (`test_rotation_takes_the_lock_before_reading_the_key_table`, `test_concurrent_rotation_conflict_is_refused_and_changes_nothing`); `services/secrets/tests/test_api.py` (`test_rotation_conflict_is_409_not_500`); `services/secrets/tests/test_keyring_rules.py` (`test_a_rotation_that_loses_the_race_leaves_its_session_rolled_back`)
 - **OPS-SECRET-19.** A secret stored before OPS-SECRET-1 refused a lone surrogate can
   hold one in a `data` key or value. Its reveal, the user reveal and both internal reveals,
   fails closed: 409 `Stored secret data is not valid UTF-8 text; an admin must replace it
@@ -1992,7 +2065,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   existing row, managed or not, keeps its data and its manager: nothing is overwritten
   or adopted. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_create_managed`); `services/secrets/app/schemas/secret.py` (`InternalSecretCreate`); `services/secrets/app/services/managed.py` (`MANAGED_SECRET_SHAPES`, `shape_refusal`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`, `test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix`, `test_internal_create_refuses_a_name_without_the_managers_prefix`, `test_internal_create_refuses_any_type_but_the_managers`, `test_internal_create_refuses_data_without_exactly_the_managers_keys`); `services/secrets/tests/test_secret_names.py` (`test_the_internal_create_refuses_a_control_character_before_the_shape`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`); `services/secrets/tests/test_managed_by_migration.py` (`test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`)
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_create_stores_a_managed_secret`, `test_internal_create_accepts_only_a_listed_manager_and_never_echoes_it`, `test_internal_create_without_a_manager_is_422`, `test_internal_create_on_a_taken_name_is_409_and_neither_overwrites_nor_adopts`, `test_internal_create_accepts_a_name_that_starts_with_the_managers_prefix`, `test_internal_create_refuses_a_name_without_the_managers_prefix`, `test_internal_create_refuses_any_type_but_the_managers`, `test_internal_create_refuses_data_without_exactly_the_managers_keys`); `services/secrets/tests/test_secret_names.py` (`test_the_internal_create_refuses_a_control_character_before_the_shape`, `test_both_creates_store_an_allowed_character_and_the_name_is_found`); `services/secrets/tests/test_managed_by_migration.py` (`test_the_prefix_is_the_one_the_integration_service_names_its_keys_with`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_create_managed_direct_records_the_manager`, `test_internal_create_managed_direct_taken_name_is_409`); `tests/integration/test_secrets_flow.py` (`test_managed_secret_lifecycle_through_the_internal_routes`); `services/secrets/tests/test_secret_row.py` (`test_a_managed_secret_has_no_acting_user_and_its_managers_type`)
 - **OPS-SECRET-23.** `DELETE /internal/secrets/{secret_id}?managed_by=<name>` removes a
   secret for the service that manages it: a missing or unlisted `managed_by` is the
   shared 422; an unknown id is 404 `Secret not found`; a secret that is unmanaged, or
@@ -2004,7 +2077,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   shared by every service, so the manager name guards against one service removing
   another's secret by mistake; it does not identify the caller. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_delete_managed`); `services/secrets/app/services/managed.py` (`NOT_MANAGED_BY_CALLER_DETAIL`); `services/secrets/app/services/inventory_guard.py` (`secret_in_use_http`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_delete_removes_a_secret_its_caller_manages`, `test_internal_delete_refuses_a_secret_its_caller_does_not_manage`, `test_internal_delete_takes_only_a_listed_manager`, `test_internal_delete_of_an_unknown_id_is_404`, `test_internal_delete_keeps_a_secret_a_hypervisor_references`, `test_internal_delete_fails_closed_when_the_reference_check_cannot_answer`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_delete_managed_direct`)
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_delete_removes_a_secret_its_caller_manages`, `test_internal_delete_refuses_a_secret_its_caller_does_not_manage`, `test_internal_delete_takes_only_a_listed_manager`, `test_internal_delete_of_an_unknown_id_is_404`, `test_internal_delete_keeps_a_secret_a_hypervisor_references`, `test_internal_delete_fails_closed_when_the_reference_check_cannot_answer`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_delete_managed_direct`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_the_internal_delete`)
 - **OPS-SECRET-24.** Every internal route checks the token before FastAPI reads the
   request body or validates the path, the query, or the body (the router's route
   class), so a missing, empty, or wrong token is 403 `Invalid internal token`
@@ -2064,7 +2137,9 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   the fields the
   admin changed, and only those are judged: an untouched type, even one the service no
   longer accepts, and an untouched description are never sent. Save with nothing
-  changed sends no request (the route would still set `updated_by` and `updated_at`)
+  changed sends no request (the route would still record the admin as `updated_by`,
+  and move `updated_at` when that admin is not the one who last updated the secret,
+  OPS-SECRET-31)
   and closes the dialog with the toast `No changes to save`. Both forms refuse what the
   service refuses: an empty name, a name over 255 code points, a name holding a lone
   surrogate, a control character, U+2028, or U+2029, or starting with
@@ -2197,6 +2272,25 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   encrypted, so neither needs this one. \
   Enforced in: `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/secrets/app/schemas/secret.py` (`_SecretFields`, `SecretUpdate`) \
   Pinned by: `services/secrets/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_internal_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_update_with_a_nul_in_its_description_is_a_422_and_changes_nothing`, `test_a_description_with_tabs_and_newlines_is_stored`); `services/secrets/tests/test_request_text_nul_live_pg.py` (`test_a_create_and_an_update_with_a_nul_description_are_a_422_with_no_query`, `test_postgres_refuses_a_nul_in_a_description`)
+- **OPS-SECRET-31.** Both tables, `key_versions` and `secrets`, live in the schema
+  `DB_SCHEMA` names (`secrets` in compose; the unit suites set it empty, the default
+  schema). A secret's `created_at` and `updated_at` are set by the database when the
+  row is inserted (a server default). The service's ORM sets `updated_at` again
+  whenever a write through it changes a column of the row (`onupdate` in the model):
+  a PUT that changes a field, and a PUT by an admin other than the one who last
+  updated the secret, since it changes `updated_by` (OPS-SECRET-11). A PUT that changes
+  no column, such as one with no field by the admin who last updated the secret,
+  leaves `updated_at` as it was, and so does a read, the metadata read or a reveal.
+  The service never writes `created_at` after the insert. The migration chain gives
+  `updated_at` only the server default and no trigger, so a write made outside the
+  service's ORM leaves it as it was. \
+  Enforced in: `services/secrets/app/models/secret.py` (`KeyVersion`, `Secret`, `_schema`, `_fk_target`); `services/secrets/app/routers/secrets.py` (`update_secret`) \
+  Pinned by: `services/secrets/tests/test_secret_row.py` (`test_a_put_moves_updated_at_and_a_read_does_not`, `test_create_records_its_admin_and_a_put_records_its_own`, `test_a_put_with_no_field_moves_updated_at_only_for_another_admin`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_both_tables_are_built_and_written_in_the_db_schema`)
+- **OPS-SECRET-32.** The service's OpenAPI document declares each route's answer as the
+  route tables of sections 5 and 7 give it, and documents the `X-Internal-Token` header
+  on every internal route. \
+  Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`, `list_secrets`, `get_secret`, `reveal_secret`, `update_secret`, `delete_secret`, `rotate_keys`); `services/secrets/app/routers/internal.py` (`internal_create_managed`, `internal_delete_managed`, `internal_reveal_by_id`, `internal_reveal_by_name`, `require_internal_token`) \
+  Pinned by: `services/secrets/tests/test_route_contract.py` (`test_the_expected_table_names_every_route_of_the_routers`, `test_each_route_declares_its_success_status_and_body`, `test_each_declared_body_schema_names_its_fields`, `test_each_internal_route_documents_the_token_header`)
 
 **Out of scope.** Granting `view` and `manage` (`identity-and-access.md`); hypervisor
 registration and its secret check (`inventory.md`); how execution uses a hypervisor
@@ -2216,9 +2310,12 @@ are stored on the server, so they follow the user between browsers.
 
 - **OPS-PREF-1.** Every route acts on the caller's own row, keyed by the token's subject;
   a missing or non-UUID subject is 401. `GET /preferences` creates an empty row on first
-  access, and two first accesses at once converge on one row. \
-  Enforced in: `services/user-profile/app/routers/preferences.py` (`get_preferences_endpoint`); `services/user-profile/app/services/preferences_service.py` (`get_or_create`) \
-  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_get_preferences_auto_creates_empty`, `test_get_preferences_idempotent`, `test_user_isolation`); `services/user-profile/tests/test_preferences_edge.py` (`test_get_preferences_invalid_uuid_in_sub_returns_401`, `test_get_or_create_recovers_from_lost_insert_race`)
+  access, and two first accesses at once converge on one row. Every route, the internal
+  read included, answers `PreferencesResponse` (`user_id`, `saved_filters`,
+  `page_sizes`, `extras`, `updated_at`) and declares it as its 200 answer in the
+  service's OpenAPI document. \
+  Enforced in: `services/user-profile/app/routers/preferences.py` (`get_preferences_endpoint`, `response_model`); `services/user-profile/app/services/preferences_service.py` (`get_or_create`) \
+  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_get_preferences_auto_creates_empty`, `test_get_preferences_idempotent`, `test_user_isolation`); `services/user-profile/tests/test_preferences_edge.py` (`test_get_preferences_invalid_uuid_in_sub_returns_401`, `test_get_or_create_recovers_from_lost_insert_race`); `services/user-profile/tests/test_preferences_route_contract.py` (`test_the_expected_table_names_every_route_of_the_router`, `test_each_route_declares_its_response_model`)
 - **OPS-PREF-2.** `PUT /preferences` replaces all three objects, an omitted one becoming
   empty; unknown body fields are ignored. \
   Enforced in: `services/user-profile/app/routers/preferences.py` (`put_preferences_endpoint`); `services/user-profile/app/services/preferences_service.py` (`replace`) \
@@ -2230,22 +2327,32 @@ are stored on the server, so they follow the user between browsers.
   Pinned by: `services/user-profile/tests/test_preferences.py` (`test_patch_merges_page_sizes_without_clobbering_filters`, `test_patch_shallow_merge_overwrites_same_key`, `test_patch_empty_body_is_noop`); `services/user-profile/tests/test_preferences_edge.py` (`test_patch_explicit_null_does_not_clear`, `test_patch_partial_updates_only_named_keys`, `test_patch_empty_dict_for_key_replaces_with_empty`)
 - **OPS-PREF-4.** Each object holds at most 200 keys, `saved_filters` and `extras` at most
   64 KB serialized, and every page size is an integer from 1 to 500 (a boolean is
-  refused); a request over a cap is 422. \
+  refused); a request over a cap is 422. A `page_sizes` object that OPS-PREF-8 and
+  OPS-PREF-9 pass is refused with one item `{"type": "value_error", "loc": ["body",
+  "page_sizes"], "msg": "Value error, <message>"}` and writes nothing. The key cap is
+  judged first (`page_sizes has too many keys (max 200)`); then the keys, in the order
+  the request gives them, and the item names the first that fails:
+  `page_sizes[<key>] must be an integer` for a value that is not an integer, or
+  `page_sizes[<key>] must be between 1 and 500` for one outside that range, `<key>`
+  being the key as Python's `repr` writes it (`'devices'`, or `"a'b"` for a key that
+  holds an apostrophe). 1 and 500 are stored. \
   Enforced in: `services/user-profile/app/schemas/preferences.py` (`_validate_page_sizes`, `_validate_blob`, `_MAX_KEYS`, `_MAX_PAGE_SIZE`, `_MAX_BLOB_BYTES`) \
-  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_put_preferences_rejects_invalid_page_sizes`, `test_put_preferences_accepts_valid_page_size`, `test_put_preferences_rejects_oversized_blob`); `services/user-profile/tests/test_preferences_edge.py` (`test_put_with_non_dict_saved_filters_returns_422`)
-- **OPS-PREF-5.** The caps apply to the merged result of a PATCH too: a merge over a cap
-  is 422 `merged <reason>` and leaves the row unchanged. \
+  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_put_preferences_rejects_invalid_page_sizes`, `test_put_preferences_accepts_valid_page_size`, `test_put_preferences_rejects_oversized_blob`); `services/user-profile/tests/test_preferences_edge.py` (`test_put_with_non_dict_saved_filters_returns_422`); `services/user-profile/tests/test_preferences_caps.py` (`test_a_page_size_from_1_to_500_is_stored`, `test_a_page_size_past_either_end_is_refused_naming_its_key`, `test_the_refusal_names_the_first_key_that_fails_as_python_repr`)
+- **OPS-PREF-5.** The caps apply to the merged result of a PATCH too, for each of the
+  three objects: a merge over a cap is 422 `merged <reason>` (for example `merged extras
+  has too many keys (max 200)`) and leaves all three objects of the row unchanged; a
+  merge that lands exactly on the key cap is stored. \
   Enforced in: `services/user-profile/app/services/preferences_service.py` (`patch`) \
-  Pinned by: `services/user-profile/tests/test_preferences_edge.py` (`test_patch_past_blob_cap_returns_422_and_leaves_row_unchanged`, `test_patch_merge_past_key_cap_returns_422`, `test_patch_merge_past_page_sizes_key_cap_returns_422`, `test_patch_rejection_leaves_other_fields_untouched`, `test_patch_overwriting_existing_keys_stays_within_cap`)
+  Pinned by: `services/user-profile/tests/test_preferences_edge.py` (`test_patch_past_blob_cap_returns_422_and_leaves_row_unchanged`, `test_patch_merge_past_key_cap_returns_422`, `test_patch_merge_past_page_sizes_key_cap_returns_422`, `test_patch_rejection_leaves_other_fields_untouched`, `test_patch_overwriting_existing_keys_stays_within_cap`); `services/user-profile/tests/test_preferences_caps.py` (`test_a_patch_whose_merge_is_over_a_cap_is_refused_and_changes_nothing`, `test_the_service_patch_refuses_a_merge_over_a_cap_and_changes_nothing`, `test_a_patch_whose_merge_lands_on_the_key_cap_is_stored`)
 - **OPS-PREF-6.** `DELETE /preferences` empties all three objects and answers the empty
   row. \
   Enforced in: `services/user-profile/app/services/preferences_service.py` (`reset`) \
   Pinned by: `services/user-profile/tests/test_preferences.py` (`test_delete_resets_to_defaults`, `test_delete_without_existing_row`)
 - **OPS-PREF-7.** The internal read takes a `user_id` (422 when missing or not a UUID),
-  needs the internal token (401 `Invalid internal token` when missing, empty, or wrong),
-  and creates an empty row when none exists. \
+  needs the internal token (401 `Invalid internal token` when missing, empty, or wrong,
+  and then it creates nothing), and creates an empty row when none exists. \
   Enforced in: `services/user-profile/app/routers/preferences.py` (`get_preferences_internal`, `_require_internal_token`) \
-  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_internal_endpoint_requires_token`, `test_internal_endpoint_rejects_wrong_token`, `test_internal_endpoint_returns_prefs_and_auto_creates`); `services/user-profile/tests/test_preferences_edge.py` (`test_internal_endpoint_missing_user_id_returns_422`, `test_internal_endpoint_blank_token_value_rejected`)
+  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_internal_endpoint_requires_token`, `test_internal_endpoint_rejects_wrong_token`, `test_internal_endpoint_returns_prefs_and_auto_creates`); `services/user-profile/tests/test_preferences_edge.py` (`test_internal_endpoint_missing_user_id_returns_422`, `test_internal_endpoint_blank_token_value_rejected`); `services/user-profile/tests/test_preferences_route_contract.py` (`test_the_internal_read_refuses_without_the_token_and_creates_nothing`, `test_the_internal_read_with_the_token_answers_and_creates_the_row`)
 - **OPS-PREF-8.** A PUT or a PATCH whose `saved_filters`, `page_sizes`, or `extras`
   holds a NUL character in any string or key, at any depth, answers 422 with one item
   of type `text_holds_nul` at `["body", "<field>"]` and the message `Value holds a NUL
@@ -2286,6 +2393,13 @@ are stored on the server, so they follow the user between browsers.
   user's row is not affected. \
   Enforced in: `services/user-profile/app/routers/preferences.py` (`_answer`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`) \
   Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_route_answers_a_row_stored_past_the_bound_without_its_deep_keys`, `test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound`, `test_only_the_keys_that_nest_past_the_bound_are_left_out_of_each_object`, `test_a_stored_notifications_opt_out_beside_a_deep_key_is_still_read`)
+- **OPS-PREF-11.** A preferences row created with only its user id holds three empty
+  objects, and the table refuses a row whose `saved_filters`, `page_sizes`, or `extras`
+  is SQL NULL. The answer's `updated_at` is written by the database: when the row is
+  created, and again by each PUT, PATCH, or DELETE that changes a stored object; a read
+  (`GET /preferences` or the internal read) leaves it as it was. \
+  Enforced in: `services/user-profile/app/models/preferences.py` (`UserPreferences`) \
+  Pinned by: `services/user-profile/tests/test_preferences_row.py` (`test_a_row_created_with_only_its_user_id_holds_three_empty_objects`, `test_the_table_refuses_a_row_whose_object_is_sql_null`, `test_the_create_stamps_updated_at`, `test_a_write_that_changes_the_row_sets_updated_at_to_its_time`, `test_a_read_leaves_updated_at_as_it_was`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce and load merge
 (the page owners' documents); notification channel preferences (`integration.md`).
@@ -2473,14 +2587,16 @@ page's Frontend card; the name links to the author's LinkedIn profile in a new t
 **What it does.** Static tests keep the deployment files honest: every setting can be set
 from `.env`, nothing but the gateway listens beyond the host, every published host port
 is a setting so a second stack can run beside the first, the gateway serves a
-certificate the checkout generated, and the images run the locked dependency set. The
+certificate the checkout generated, the gateway reads Docker only through a GET-only
+socket proxy and sends the browser security headers the owner decided on, and the
+images run the locked dependency set. The
 frontend build fails when its bundle breaks its budget, and the frontend's nginx never
 lets a browser reuse a cached `index.html` without asking.
 
 **Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`,
-`docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
+`docker-compose.ai-mock.yml`, `.github/dependabot.yml`, `docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
 and `stack-down`, `scripts/check_gateway_ports_free.sh`, the service Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
-`infra/traefik/dynamic.yml`, and the unit tests under `tests/unit/` named below; the CI
+`infra/traefik/dynamic.yml` (which also holds the security header middlewares), and the unit tests under `tests/unit/` named below; the CI
 backend job (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
 `frontend/tooling/bundleBudget.ts`, which every `npm run build` runs (the CI frontend
 job, the gates' "Building frontend" step, and the frontend image build).
@@ -2564,13 +2680,13 @@ job, the gates' "Building frontend" step, and the frontend image build).
   Pinned by: `tests/unit/test_make_init.py` (`test_make_init_fills_exactly_the_shapes_compose_reads_as_unset`, `test_compose_reads_every_shape_as_the_table_says`, `test_a_second_run_changes_nothing_and_prints_no_value`, `test_a_created_file_differs_from_the_template_only_in_the_values_it_filled`, `test_an_absent_file_is_created_from_the_template_with_mode_0600_under_any_umask`, `test_an_existing_file_keeps_its_mode`, `test_the_first_run_names_each_key_and_prints_only_the_superadmin_password_once`, `test_a_blank_kek_in_an_existing_file_is_left_alone_with_a_note`, `test_a_blank_superadmin_seed_in_an_existing_file_is_left_alone`, `test_a_file_that_appears_while_it_runs_is_never_replaced`, `test_without_hard_links_a_file_or_link_that_appears_is_never_written`, `test_a_failed_write_leaves_no_temporary_file`, `test_a_signal_during_the_write_leaves_no_temporary_file`, `test_a_failed_replace_prints_no_file_data`, `test_a_written_file_git_would_stage_gets_a_warning`, `test_every_generated_value_is_fresh_and_needs_no_quoting`, `test_the_required_set_is_the_one_compose_and_the_config_service_require`, `test_nothing_runs_init_implicitly`, `test_make_init_creates_the_checkout_s_env_and_calls_no_docker`); `services/auth/tests/test_make_init_settings.py` (`test_auth_settings_load_from_the_generated_file`, `test_the_generated_superadmin_seed_passes_the_rules_the_seed_applies`); `services/secrets/tests/test_make_init_settings.py` (`test_the_secrets_service_boots_its_key_material_from_the_generated_file`)
 
 - **OPS-GUARD-6.** In `docker-compose.yml` and `docker-compose.override.yml` together,
-  the services whose mounts reach the Docker socket are exactly the restarter and
-  Traefik. A host path reaches it when, normalized, it is `/var/run/docker.sock`,
+  the services whose mounts reach the Docker socket are exactly the restarter and the
+  socket proxy, so Traefik holds none (issue #1424, OPS-GUARD-14). A host path reaches it when, normalized, it is `/var/run/docker.sock`,
   `/run/docker.sock`, or a directory above one of them by whole path components; the
   mount may be a bind, a named volume whose `driver_opts.device` is such a path, or a
   top-level `configs` or `secrets` file the service uses, and no such top-level entry
   may exist at all. No service uses `volumes_from` or `extends`, or a `network_mode` of
-  `service:` or `container:`. Traefik's socket mount names the socket itself. The
+  `service:` or `container:`. The
   restarter mounts exactly the socket at `/var/run/docker.sock`, is on the `herd-ctl`
   network only, publishes no port, carries no `traefik.*` label, and sets none of
   `user`, `devices`, `privileged`, `cap_add`, `pid`, `ipc`, `network_mode`, `configs`,
@@ -2580,10 +2696,10 @@ job, the gates' "Building frontend" step, and the frontend image build).
   and `no-new-privileges` (any of its three spellings), which the override does not
   change; its `HERD_COMPOSE_PROJECT` is one `${COMPOSE_PROJECT_NAME:?...}`
   substitution; and the services other than config that mount `herd-config` equal
-  `RESTART_SERVICES`, each read-only at `/etc/herd`. Traefik's other mounts and keys
-  are out of this guard's reach by decision; issue #1424 tracks its socket. \
-  Enforced in: `docker-compose.yml` (`restarter`, `herd-ctl`); `docker-compose.override.yml` (`config`) \
-  Pinned by: `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_traefik`, `test_restarter_is_on_herd_ctl_only_with_no_ports_or_gateway_route`, `test_only_config_and_restarter_join_the_internal_herd_ctl`, `test_restarter_runs_read_only_without_capabilities`, `test_restarter_project_is_the_compose_project_name`, `test_restart_allowlist_equals_the_services_that_read_config_json`, `test_reaches_socket_compares_whole_components`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`)
+  `RESTART_SERVICES`, each read-only at `/etc/herd`. The socket proxy's own definition
+  is OPS-GUARD-14's. \
+  Enforced in: `docker-compose.yml` (`restarter`, `herd-ctl`, `socket-proxy`); `docker-compose.override.yml` (`config`) \
+  Pinned by: `tests/unit/test_restarter_compose_guard.py` (`test_socket_holders_are_exactly_restarter_and_socket_proxy`, `test_restarter_is_on_herd_ctl_only_with_no_ports_or_gateway_route`, `test_only_config_and_restarter_join_the_internal_herd_ctl`, `test_restarter_runs_read_only_without_capabilities`, `test_restarter_project_is_the_compose_project_name`, `test_restart_allowlist_equals_the_services_that_read_config_json`, `test_reaches_socket_compares_whole_components`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`)
 - **OPS-GUARD-7.** Every `services/*/Dockerfile` ships a final stage that runs as a
   non-root user: the last `USER` of the final stage, or, when it has none, of the
   earlier stage its `FROM` names, followed through every such link; a stage built
@@ -2703,6 +2819,133 @@ job, the gates' "Building frontend" step, and the frontend image build).
   so it never follows another stack (issue #1745). \
   Enforced in: `docker-compose.stack.yml` (`herd.extra-stack`, `x-extra-stack-built-service`); `Makefile` (`MAKECMDGOALS`, `STACK_TARGETS`, `STACK_REFUSED`, `STACK_PORT_BASES`, `STACK_PORTS`, `STACK_COMPOSE`, `STACK_OWNER_CHECK`, `SEED_BASE_URL`); `scripts/extra_stack.sh` (`LABEL`, `marked_images`); `infra/oidc-test/dex.yaml` (`redirectURIs`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_the_extra_stack_marker_replaces_the_gateway_ports_without_plain_http`); `tests/unit/test_extra_stack.py` (`test_every_target_under_stack_is_refused_or_acts_only_on_the_stack`, `test_the_stray_call_judge_reads_project_files_and_subcommand`, `test_no_goal_and_every_goal_of_a_list_are_judged`, `test_the_command_line_cannot_widen_the_targets_or_skip_the_ownership_check`, `test_a_blank_stack_given_in_any_form_stops_make`, `test_a_goal_list_not_from_make_stops_make`, `test_an_eval_cannot_widen_the_stack_mode`, `test_an_eval_under_stack_is_refused_before_docker_is_asked`, `test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart`, `test_rmi_removes_only_the_images_with_both_labels`, `test_stack_down_never_removes_the_images_of_a_project_it_did_not_start`, `test_stack_down_fails_when_an_image_of_the_stack_is_left`, `test_the_oidc_lab_registers_each_extra_stack_bases_callback`, `test_the_nats_probe_reads_the_port_from_the_url`, `test_no_stack_suite_probes_a_loopback_port_at_a_literal_number`, `test_the_literal_probe_scan_flags_both_kinds`, `test_the_marker_adds_only_the_label_and_each_services_logging`, `test_the_marker_names_every_service_volume_and_network_of_the_stack`, `test_the_marked_stack_runs_exactly_what_the_test_stack_runs`, `test_owned_accepts_only_a_fully_marked_or_empty_project`, `test_docker_that_cannot_answer_is_a_distinct_failure`, `test_gone_lists_every_leftover_and_fails`, `test_gone_is_silent_when_nothing_is_left`, `test_a_malformed_call_is_a_usage_error_that_asks_docker_nothing`, `test_a_compose_project_name_is_accepted`, `test_stack_mode_moves_every_port_by_its_base_and_addresses_the_stack`, `test_the_environment_and_the_command_line_cannot_redirect_a_stack`, `test_without_stack_nothing_is_exported_for_a_stack`, `test_a_malformed_stack_is_refused_before_docker_is_asked`, `test_the_stack_targets_need_a_stack`, `test_a_project_stack_up_did_not_start_is_never_acted_on`, `test_docker_that_cannot_answer_refuses_a_stack`, `test_stack_up_starts_the_marked_stack_beside_a_gate_on_80_and_443`, `test_stack_up_is_refused_while_another_stack_holds_its_ports`, `test_stack_down_removes_exactly_the_project_and_proves_it`, `test_stack_down_fails_when_something_of_the_stack_is_left`, `test_every_compose_call_of_the_stack_targets_names_the_project_and_files`, `test_logs_under_stack_follows_the_stacks_own_project`, `test_logs_under_stack_with_no_container_stops_and_never_looks_elsewhere`, `test_the_base_moves_every_port_the_stacks_files_publish`, `test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint`)
+- **OPS-GUARD-14.** Traefik reads Docker only through the `socket-proxy` service
+  (`wollomatic/socket-proxy`, issue #1424, owner decision 2026-12-05). Traefik mounts no
+  Docker socket (OPS-GUARD-6); its one `--providers.docker.endpoint` is
+  `tcp://socket-proxy:2375`, it sets no environment variable whose name starts with
+  `DOCKER_` in any root compose file (the Docker client reads `DOCKER_HOST` after the
+  flag), it joins `herd-sock`, and it waits for the proxy to be healthy. The proxy's
+  command is exactly `-listenip=0.0.0.0`, `-proxyport=2375`, `-allowfrom=traefik`,
+  `-allowGET=(/_ping|/v1\.[0-9]+/(version|containers/json|containers/[0-9a-f]{64}/json|events))`,
+  `-allowhealthcheck`, `-watchdoginterval=60`, and `-stoponwatchdog`: GET is the one
+  method with an allowlist, so the proxy answers any other method 405 and a GET of any
+  other path 403. The proxy searches the path with `^` + that expression + `$`, so it
+  admits exactly `/_ping` and, under `/v1.<n>/`, `version`, `containers/json`,
+  `containers/<64 lowercase hex>/json`, and `events`, the requests Traefik's
+  discovery makes (its client's HEAD `/_ping` is refused, and it falls back to GET); a
+  container's export, archive, logs, or exec, a create, start, stop, or restart, and an
+  inspect by name or short id are refused. It answers only requests from the address
+  `traefik` resolves to (another peer's request is 403). The proxy runs
+  `wollomatic/socket-proxy` at a `MAJOR.MINOR.PATCH` tag of 1.13.0 or later (outside GHSA-c7vj-4cqh-8cv9) with a
+  digest, as uid `0:0` (the image's own user cannot open the root-owned socket without a
+  host-specific group id), mounts exactly the host's `/var/run/docker.sock` read-only
+  at the same path, joins `herd-sock` only, runs with `read_only: true`, a `cap_drop`
+  containing `ALL`, and `no-new-privileges`, uses the image's `/healthcheck`, carries no
+  `traefik.*` label, and in no root compose file sets an environment (which could add an
+  allowlist), an entrypoint, a published or exposed port, a profile, a privilege key, a
+  `container_name`, or a `userns_mode`; `docker-compose.override.yml`,
+  `docker-compose.ai-mock.yml`, and
+  `docker-compose.stack.yml` give it only `logging` and `labels` and give Traefik only
+  `logging`, `labels`, and `ports`. Only traefik and the proxy join `herd-sock`, which is
+  `internal: true`, not external, not renamed, and not aliased by another network's
+  `name`. Traefik sets no `container_name`, and no service in any root compose file has
+  a `network_mode` of `service:traefik` or `service:socket-proxy`, or any `container:`
+  value (which could name either), since sharing Traefik's network stack would give a
+  service the address the proxy answers without its listing `herd-sock`. A
+  `docker-compose` block of `.github/dependabot.yml` tracks the proxy image and does not
+  ignore all its updates. Residual exposure, by decision: a container
+  inspect returns the container's environment, and Traefik lists and inspects every
+  container on the host, so a flaw in Traefik can still read the environment of any
+  container on the host; it can no longer change one (ADR 0017, "Addendum: Traefik
+  behind a read-only socket proxy"). \
+  Enforced in: `docker-compose.yml` (`socket-proxy`, `herd-sock`, `traefik`); `docker-compose.stack.yml` (`socket-proxy`, `herd-sock`); `.github/dependabot.yml` (`docker-compose`) \
+  Pinned by: `tests/unit/test_socket_proxy_guard.py` (`test_the_proxy_admits_only_the_discovery_reads`, `test_the_allowlist_string_is_pinned_exactly`, `test_the_proxy_holds_the_socket_read_only_and_hardened`, `test_traefik_reads_docker_only_through_the_proxy`, `test_only_traefik_and_the_proxy_join_the_internal_herd_sock`, `test_dependabot_tracks_the_proxy_image`, `test_admits_reads_the_expression_as_the_proxy_anchors_it`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`, `test_the_dependabot_check_fails_when_the_proxy_is_not_kept_current`, `test_the_dependabot_check_passes_a_major_ignore`); `tests/unit/test_socket_proxy_requests.py` (`test_the_proxy_command_has_one_allow_flag_and_it_is_get`, `test_each_request_expects_the_status_the_proxy_gives`, `test_the_admitted_rows_are_the_discovery_reads_and_the_rest_are_refused`, `test_the_unversioned_version_is_a_refused_row`, `test_each_row_has_a_bare_path_and_a_method_wget_can_send`, `test_a_row_target_adds_the_query_after_the_filled_path`, `test_the_api_version_is_read_from_the_ping_headers`, `test_the_integration_test_sends_only_rows_of_the_table`, `test_the_scan_sees_a_hand_written_path_and_skips_docstrings`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/integration/test_socket_proxy.py` (`test_every_router_answers_through_the_gateway`, `test_traefik_holds_no_docker_socket`, `test_the_proxy_answers_the_discovery_reads`, `test_the_proxy_refuses_each_request_discovery_does_not_make`, `test_a_herd_net_only_service_cannot_resolve_the_proxy`)
+- **OPS-GUARD-15.** Every answer a router on the gateway's `websecure` entry point
+  serves carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+  `Referrer-Policy: same-origin` (issue #1332): the `security-headers` middleware sets
+  exactly those three, and the Traefik command attaches it to that entry point, so a
+  router added later carries them too. Every router HERD defines is on `websecure`
+  alone (a router that names no entry point would also be on the dashboard's), and
+  there is no TCP or UDP router, in a label or in the file provider (Traefik applies
+  no HTTP middleware to a TCP router). An answer Traefik makes itself, with no router
+  (its own 404 for a path no working router matches), carries none of the three. No
+  answer carries `Strict-Transport-Security`, by decision while the certificate is
+  self-signed (issue #1239); the owner's decision is recorded on issue #1332. \
+  Enforced in: `infra/traefik/dynamic.yml` (`security-headers`, `contentTypeNosniff`, `frameDeny`, `referrerPolicy`); `docker-compose.yml` (`security-headers@file`) \
+  Pinned by: `tests/unit/test_gateway_security_headers.py` (`test_the_middlewares_set_exactly_the_decided_headers`, `test_the_baseline_is_attached_to_the_websecure_entry_point`, `test_every_router_is_on_websecure_and_only_the_frontend_has_the_policy`, `test_the_base_file_alone_carries_every_header_line`, `test_each_check_fails_on_a_broken_file`, `test_no_check_fails_on_an_honest_change`); `tests/integration/test_gateway_security_headers.py` (`test_every_api_router_sends_the_baseline_and_no_policy`, `test_an_error_answer_from_an_api_router_carries_the_baseline`, `test_the_frontend_router_sends_the_baseline_and_the_policy`)
+- **OPS-GUARD-16.** The frontend router, and no other, adds an enforcing
+  `Content-Security-Policy` of exactly `default-src 'self'; script-src 'self';
+  style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';
+  object-src 'none'; base-uri 'self'; frame-ancestors 'none'` (the `frontend-csp`
+  middleware, named by the frontend router's label). Every other router to the web app
+  carries it too: every router a label of the `frontend` compose service defines,
+  every label router whose `service` is `frontend` or `frontend@docker`, and every file
+  router whose `service` is `frontend@docker`. The frontend router is the only router
+  with the catch-all rule PathPrefix(`/`), and no router outside the web app sets an
+  explicit `priority` equal to or above the frontend router's (its explicit priority,
+  else the length of its rule, Traefik's default), so no other router can take the web
+  app's pages. The API routers carry no policy,
+  by decision (issue #1332): each service's Swagger page loads its script from a CDN
+  with an inline bootstrap, which `script-src 'self'` would block. Each source's reason
+  is in `docs/OPERATIONS.md` ("Browser security headers"). \
+  Enforced in: `infra/traefik/dynamic.yml` (`frontend-csp`, `contentSecurityPolicy`); `docker-compose.yml` (`frontend-csp@file`) \
+  Pinned by: `tests/unit/test_gateway_security_headers.py` (`test_the_middlewares_set_exactly_the_decided_headers`, `test_every_router_is_on_websecure_and_only_the_frontend_has_the_policy`, `test_each_check_fails_on_a_broken_file`); `tests/integration/test_gateway_security_headers.py` (`test_every_api_router_sends_the_baseline_and_no_policy`, `test_the_frontend_router_sends_the_baseline_and_the_policy`)
+- **OPS-GUARD-17.** The web app runs under that policy: in Chromium the policy admits
+  every kind of load the built app makes (same-origin module scripts, `modulepreload`
+  links, and `import()`; same-origin stylesheets; a `<style>` element written at run
+  time, as react-hot-toast's goober writes one; `style` attributes; `data:` and
+  same-origin images; same-origin `fetch`) and refuses an inline script, `eval`, a
+  script, stylesheet, image, or connection on another origin, a `blob:` image, an
+  `<object>`, a `<base>` on another origin, and framing; and the smoke pass loads every
+  routed page and fails it unless its document was served with exactly this policy
+  (one header, this value) and no refusal was seen. The smoke check records the
+  browser's `securitypolicyviolation` events from every document the page loads and
+  fails the page with `CSP violation: <directive> <blocked URI>` for each (the event's
+  `effectiveDirective` and `blockedURI`; ` (report only)` added for a report-only
+  policy); it also fails the page on a console error naming a Content Security Policy
+  refusal unless the line holds a recorded event's blocked URI. In Chromium 159 a
+  refused `eval` logs no console line and a page refused as a frame fires no event in
+  the page that frames it, so each signal catches a refusal the other misses. No
+  known console text excuses either. \
+  Enforced in: `infra/traefik/dynamic.yml` (`frontend-csp`); `tests/e2e/smoke_checks.py` (`LoadProbe`, `_CSP_RECORDER_JS`, `CSP_MARKER`, `check_page`) \
+  Pinned by: `tests/unit/test_smoke_csp_probe.py` (`test_a_csp_refusal_is_reported_as_a_violation`, `test_no_known_console_text_excuses_a_csp_refusal`, `test_the_policy_the_smoke_pass_requires_is_the_gateways`, `test_each_violation_event_is_one_problem_line`, `test_an_events_own_console_lines_are_not_reported_again`, `test_a_console_refusal_no_event_names_is_still_reported`, `test_an_event_with_no_blocked_uri_hides_no_console_line`, `test_no_known_text_excuses_an_event`, `test_every_smoke_page_is_checked_against_the_gateway_policy`, `test_the_policy_wiring_guard_fails_a_broken_module`, `test_the_policy_wiring_guard_passes_an_honest_change`); `tests/e2e/test_smoke_checks_playwright.py` (`test_the_gateway_policy_admits_what_the_web_app_loads`, `test_the_gateway_policy_refuses_and_the_check_reports_it`, `test_framing_is_refused_and_reported_from_the_console`, `test_two_refusals_are_two_problems`, `test_a_csp_violation_fails_the_page_and_no_known_text_excuses_it`, `test_a_report_only_violation_is_reported_too`, `test_a_page_must_be_served_with_the_policy_it_is_checked_against`, `test_a_page_served_with_the_policy_twice_is_not_served_with_exactly_it`); `tests/e2e/test_smoke_playwright.py` (`test_admin_signs_in_through_the_login_page`, `test_page_loads_renders_and_scrolls`)
+- **OPS-GUARD-18.** The `Default` cell of every `docs/ENV_VARS.md` row for a
+  `Settings` field states that field's default (issue #1737). Compared: every field
+  with a default reached through one variable (its own name or the renamed one
+  OPS-GUARD-1 records; a required field and `DATABASE_URL` are not compared). The
+  variable must have a row somewhere in the document, exempt or not; an exempt
+  variable is judged no further. Otherwise at least one of its rows must be in a
+  table with a `Default` column, unless the variable is listed in `NO_DEFAULT_CELL`
+  with a reason (today the six documented only in the Required table and the
+  superadmin seed table); its services must share one default; a default with no
+  written form (None, a dict) fails, saying the variable needs an exemption; and
+  every row of it in a table with a `Default` column is read. A table is read when
+  its lines start with `|` after at most three spaces and its header has a cell
+  exactly `Variable`. In every table a header cell that, ignoring case, `*`, `_`,
+  backticks, and surrounding white space, starts with `variable` must be exactly
+  `Variable`; in a table with a `Variable` cell one that starts with `default` must
+  be exactly `Default`; a header holds at most one cell of each kind; a header that
+  breaks this fails, naming its line. A row counts when its `Variable` cell is
+  exactly the name in single backticks. A cell is read as the code span it starts
+  with, the text after the span ignored even when it contradicts the span, or as the
+  empty string when it is exactly `(empty)`; any other cell is unreadable. A number
+  default matches a value of decimal digits with an optional sign and fraction
+  compared as a number (`90.0` matches 90); every other default is compared as exact
+  text, a bool written `true` or `false` and a list as its items joined by commas
+  with no spaces. A variable whose cells the guard cannot judge (`DB_SCHEMA`, whose
+  services each default to their own schema, and `CORS_ORIGINS`, whose cell states
+  the code and compose defaults separately) is exempt with a reason in
+  `DEFAULT_CELL_EXEMPTIONS`. An entry of `DEFAULT_CELL_EXEMPTIONS` or
+  `NO_DEFAULT_CELL` is stale, and fails, when no compared field has the variable; an
+  exemption also when the variable would pass without it, a `NO_DEFAULT_CELL` entry
+  also when the variable has a row with a `Default` cell. Not read: a table indented
+  four or more spaces (GitHub renders one inside a list item; a variable documented
+  only there fails as having no row, and the message says to unindent it), the defaults of the
+  `NO_DEFAULT_CELL` variables, rows of variables that are no `Settings` field, tables
+  in other documents, and the compose default (OPS-GUARD-1 holds that one). Rows
+  inside an HTML comment or a fenced code block are read like any other. \
+  Enforced in: `docs/ENV_VARS.md` (`Default`) \
+  Pinned by: `tests/unit/test_env_vars_default_column.py` (`test_every_default_cell_states_the_settings_default`, `test_no_stale_default_cell_exemptions`, `test_no_stale_no_default_cell_entries`, `test_only_env_vars_md_is_read`, `test_read_default_cell`, `test_a_value_that_states_the_default_matches`, `test_a_value_that_does_not_state_the_default_fails`, `test_table_reader_finds_rows_and_their_default_cells`, `test_a_table_indented_four_spaces_is_not_read_and_the_message_says_to_unindent`, `test_split_cells_keeps_an_escaped_pipe_in_its_cell`, `test_a_variable_cell_that_is_not_exactly_the_name_in_backticks_is_not_a_row`, `test_a_header_near_miss_fails_naming_the_line`, `test_an_exact_header_or_a_table_without_a_variable_column_passes`, `test_an_honest_document_passes`, `test_a_drifted_default_fails_naming_the_line_and_both_values`, `test_text_after_the_leading_code_span_is_ignored_even_when_it_contradicts`, `test_a_field_with_no_row_fails`, `test_an_unreadable_cell_fails`, `test_every_default_row_of_a_variable_is_compared`, `test_a_row_in_a_table_without_a_default_column_is_a_row_but_not_compared`, `test_a_variable_with_rows_only_in_tables_without_a_default_column_fails`, `test_a_no_default_cell_variable_still_needs_a_row`, `test_a_no_default_cell_variable_with_a_default_cell_is_compared`, `test_a_stale_no_default_cell_entry_fails`, `test_a_no_default_cell_entry_still_needed_is_not_stale`, `test_a_default_with_no_written_form_fails_saying_to_exempt_it`, `test_rows_in_an_html_comment_or_a_fenced_block_are_read`, `test_services_that_disagree_fail_unless_exempt`, `test_required_and_several_variable_fields_are_not_compared`, `test_a_renamed_field_is_compared_under_its_operator_variable`, `test_an_exempt_variable_is_skipped`, `test_an_exempt_variable_still_needs_a_row`, `test_an_exemption_for_a_field_that_no_longer_exists_is_stale`, `test_an_exemption_that_is_no_longer_needed_is_stale`, `test_an_exemption_still_needed_is_not_stale`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3115,6 +3358,53 @@ not rendered by this handler; each such detail is its area's rule (OPS-VALID-7 f
 value outside a fixed set). What auth's and config's password fields refuse is
 IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 
+### 8.18 Database connection pool and browser origins
+
+**What it does.** Each backend service keeps a bounded pool of database connections,
+sized by three settings, and answers a browser's cross-origin requests only from the
+web origins an operator lists.
+
+**Surfaces.** `services/common/herd_common/database.py` (`make_database`), called from
+each database service's `app/database.py`; `services/common/herd_common/cors.py`
+(`add_cors_middleware`), called from each service's `app/main.py` but config's; the
+services' `environment` blocks in `docker-compose.yml`.
+
+**Rules.**
+
+- **OPS-POOL-1.** Each service that owns a database (the eleven with an
+  `app/database.py`: acl, ai-orchestrator, auth, cabling, execution, integration,
+  inventory, notifications, reservations, secrets, and user-profile) builds the engine
+  its sessions use through `make_database`, with `DB_POOL_SIZE` as the pool's size,
+  `DB_MAX_OVERFLOW` as its overflow, and `DB_POOL_PRE_PING` as its pre-ping
+  (`docs/ENV_VARS.md`), so that engine holds at most size plus overflow
+  connections.
+  The settings' defaults are `make_database`'s: 5, 10, and pre-ping on;
+  `docker-compose.yml` passes the three to each of the eleven with the same defaults.
+  An SQLite URL (the unit suites) takes the pre-ping only. Issue #1352. \
+  Enforced in: `services/common/herd_common/database.py` (`make_database`, `engine_options`, `DEFAULT_POOL_SIZE`, `DEFAULT_MAX_OVERFLOW`, `DEFAULT_POOL_PRE_PING`); `services/common/herd_common/base_settings.py` (`db_pool_size`, `db_max_overflow`, `db_pool_pre_ping`); `services/acl/app/database.py` (`make_database`); `services/ai-orchestrator/app/database.py` (`make_database`); `services/auth/app/database.py` (`make_database`); `services/cabling/app/database.py` (`make_database`); `services/execution/app/database.py` (`make_database`); `services/integration/app/database.py` (`make_database`); `services/inventory/app/database.py` (`make_database`); `services/notifications/app/database.py` (`make_database`); `services/reservations/app/database.py` (`make_database`); `services/secrets/app/database.py` (`make_database`); `services/user-profile/app/database.py` (`make_database`); `docker-compose.yml` (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_PRE_PING`) \
+  Pinned by: `services/common/tests/test_database.py` (`test_postgres_engine_gets_the_pool_defaults_and_pre_ping`, `test_postgres_engine_takes_the_pool_arguments_it_is_given`, `test_sqlite_size_arguments_are_dropped_because_its_pool_refuses_them`); `services/common/tests/test_base_settings.py` (`test_pool_settings_default_to_five_ten_and_pre_ping`, `test_pool_settings_read_their_env_vars`); `tests/unit/test_compose_capacity.py` (`test_every_service_passes_its_pool_settings_to_make_database`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_the_pool_settings_reach_the_engine_pool`); `services/user-profile/tests/test_service_wiring_as_deployed.py` (`test_the_pool_settings_reach_the_service_engine`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_the_pool_settings_reach_the_service_engine`)
+- **OPS-CORS-1.** Each service that serves browsers through the gateway, config
+  excepted, allows cross-origin requests from exactly the origins its `CORS_ORIGINS`
+  setting lists, comma-separated, with spaces around an entry and empty entries
+  dropped, and allows credentials, every method, and every header: a request or a
+  preflight from a listed origin gets that origin back in
+  `Access-Control-Allow-Origin`; a request from any other origin gets no such header,
+  and a preflight from one is refused with 400 and none. Those services are the eleven
+  of OPS-POOL-1; each one's own default is empty, which allows no origin, and
+  `docker-compose.yml` passes `CORS_ORIGINS` to each with the default
+  `https://localhost`. Config, also served through the gateway, is the exception by
+  decision (OPS-CONFIG-21, and the `herd_common.cors` module docstring): it allows any
+  origin and no credentials. Of the eleven, only acl, reservations, secrets, and
+  user-profile have a test that sees their own CORS answer; for the other seven, nothing
+  beyond their `app/main.py` shows the call. \
+  Enforced in: `services/common/herd_common/cors.py` (`add_cors_middleware`); `services/acl/app/main.py` (`add_cors_middleware`); `services/ai-orchestrator/app/main.py` (`add_cors_middleware`); `services/auth/app/main.py` (`add_cors_middleware`); `services/cabling/app/main.py` (`add_cors_middleware`); `services/execution/app/main.py` (`add_cors_middleware`); `services/integration/app/main.py` (`add_cors_middleware`); `services/inventory/app/main.py` (`add_cors_middleware`); `services/notifications/app/main.py` (`add_cors_middleware`); `services/reservations/app/main.py` (`add_cors_middleware`); `services/secrets/app/main.py` (`add_cors_middleware`); `services/user-profile/app/main.py` (`add_cors_middleware`); `docker-compose.yml` (`CORS_ORIGINS`) \
+  Pinned by: `services/common/tests/test_cors.py` (`test_registers_cors_middleware`, `test_add_cors_middleware_parses_origins`, `test_allowed_origin_receives_cors_headers`, `test_disallowed_origin_gets_no_cors_header`); `services/reservations/tests/test_service_wiring_as_deployed.py` (`test_an_origin_in_cors_origins_is_allowed_and_another_is_not`); `services/acl/tests/test_service_wiring_as_deployed.py` (`test_an_origin_in_cors_origins_is_allowed_and_another_is_not`); `services/user-profile/tests/test_service_wiring_as_deployed.py` (`test_every_origin_in_cors_origins_is_allowed_and_another_is_not`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_every_origin_in_cors_origins_is_allowed_and_another_is_not`)
+
+**Out of scope.** Where each schema's tables go and what the start does to them
+(section 8.7); the connection budget compose sets against Postgres's
+`max_connections` (`docs/ENV_VARS.md`, `tests/unit/test_compose_capacity.py`); the
+config service's own CORS rule (OPS-CONFIG-21).
+
 ## 9. Errors
 
 | Status | Error key or detail | When | Rule |
@@ -3138,6 +3428,8 @@ IAM-REG-2, IAM-LOGIN-5 (`identity-and-access.md`), and OPS-CONFIG-8.
 | 422 | `{"errors": ["LOG_LEVEL must be a logging level name in any case: DEBUG, INFO, WARNING, ERROR, CRITICAL, NOTSET, WARN, or FATAL"]}` | a config save with a `LOG_LEVEL` whose upper-case form is not a level name in Python's `logging` module | OPS-CONFIG-36 |
 | 422 | `{"errors": ["DATABASE_URL is in config.json as <key>, which the config service refuses: the database connection is set in .env only; remove <key> from <path> by hand", ...]}`, `<path>` the config service's path of the file | a config save while `config.json` holds a key outside the schema whose lower-cased name is `database_url` | OPS-CONFIG-37 |
 | 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-37 |
+| 422 | `{"errors": ["<key> is in config.json, which the config service refuses: the services read it as their <field> setting, which the config page does not offer; remove <key> from <path> by hand", ...]}`, `<field>` the key lower-cased, `<path>` the config service's path of the file | a config save while `config.json` holds a key outside the schema, neither a second spelling nor `database_url`, whose lower-cased name is a settings field of a service that reads the file | OPS-CONFIG-38 |
+| 409 | the same entries joined by `; ` | a config `GET /settings` while `config.json` holds such a key | OPS-CONFIG-10, OPS-CONFIG-38 |
 | 400 | `No configuration to apply` | config apply with no `config.json` | OPS-CONFIG-15 |
 | 200 | `{"restarted": [...], "errors": [...]}` | config apply; failures are entries in `errors` | OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-24 |
 | 503 | `The config data directory is not writable; the config service log names the one-time fix` | a config write (login's first auth file, change-password, save) the data directory refuses | OPS-CONFIG-29 |
@@ -3211,6 +3503,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
 | Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s) | run count | Fail open: null (OPS-REPORT-12) |
 | Out (config) | restarter | `POST /restart` on `herd-ctl` (720 s) | Save and Restart | Reported as one `errors` entry with a fixed sentence; the restarter's body is passed through only in the expected shape (OPS-CONFIG-24) |
+| Out (traefik) | socket-proxy, then Docker | `GET /_ping`, the version, the container list, an inspect of each container, and the event stream, over `herd-sock` | route discovery | A refused or failed read leaves the routes Traefik last built; its provider retries with backoff (OPS-GUARD-14) |
 | Out (restarter) | Docker | the container list (10 s) and one restart per container (60 s each) over the host socket | Save and Restart | Reported in `errors` by exception class; nothing restarted when the project is unset (OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-28) |
 | In | every service | reads `config.json` at import | settings | A missing or corrupt file falls back to the environment (OPS-SET-3, OPS-SET-4) |
 
@@ -3250,6 +3543,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `TEMPLATE_CACHE_TTL_SECONDS` (execution) | `300` | Poller template cache (OPS-POLL-10) |
 | `EXECUTION_POLLER_ONLY` (execution) | `false` | Serve no API routes on this replica (OPS-LIVE-2) |
 | `DB_MIGRATE_ON_START` (every database service) | `true` | Upgrade the schema to the build's head at start and refuse a newer one (OPS-SCHEMA-11, OPS-SCHEMA-13) |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_PRE_PING` (every database service) | `5`, `10`, `true` | The size, overflow, and pre-ping of the pool of the engine the service's sessions use (OPS-POOL-1) |
+| `CORS_ORIGINS` (every service but config) | empty in code; `https://localhost` in `docker-compose.yml` | The browser origins the service's CORS middleware allows, comma-separated (OPS-CORS-1) |
 | `SECRETS_KEK` (secrets) | none; required | Key-encryption key, base64 of 32 bytes (OPS-SECRET-15) |
 | `SECRETS_KEK_PREVIOUS` (secrets) | empty | Previous key during a key rotation (OPS-SECRET-16) |
 | `UTILIZATION_MAX_SPAN_DAYS` (reservations) | `366` | Longest report window; 0 disables; a negative value stops startup (OPS-REPORT-1) |
@@ -3268,11 +3563,11 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_compose_settings_wiring.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
-| Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py` | httpx against the app |
-| Integration (running stack) | `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
+| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`, `test_crypto_format.py`, `test_keyring_rules.py`, `test_secret_row.py`, `test_schema_at_start.py` (the service's own lifespan against an in-memory database), `test_service_wiring_as_deployed.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `services/user-profile/tests/test_schema_at_start.py` (the service's own start, in a process of its own, against a SQLite file), `test_service_wiring_as_deployed.py`, `test_preferences_route_contract.py`, `test_preferences_row.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_gateway_security_headers.py`, `test_smoke_csp_probe.py`, `test_compose_settings_wiring.py`, `test_env_vars_default_column.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
+| Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`, `test_route_contract.py`, `test_reference_check_status.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py`; `services/reservations/tests/test_service_wiring_as_deployed.py` and `services/acl/tests/test_service_wiring_as_deployed.py` (`app.main` imported in a subprocess with what compose passes: the JSON log, the access log, and CORS, and for acl the pool); `services/acl/tests/test_schema_start_as_deployed.py` (acl's start through its own lifespan in a subprocess, on a fresh schema and on one a newer build stamped) | httpx against the app |
+| Integration (running stack) | `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
-| Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py` | No browser test covers the health badge or the help link |
+| Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | No browser test covers the health badge or the help link |
 
 Not run for this document: nothing was checked against a running stack. The
 integration, live-Postgres, load, and browser suites were read, not run; `tests/unit/`
@@ -3292,16 +3587,38 @@ run against a stack; so were the large canvas save and the 1 MiB fork canvas sav
 OPS-GUARD-9 and OPS-GUARD-10 were added for issue #1340 with their unit tests and a
 production build run; the nginx file was not loaded by nginx (`nginx -t`) and no
 browser suite was run against the split bundle.
+OPS-GUARD-14 was added for issue #1424 with its unit guard run; the request set
+Traefik's discovery makes was read from Traefik v3.8.0's provider and its Docker client
+(moby client v0.6.0), and the proxy's matching from its 1.14.0 source, not observed on
+a daemon; `tests/integration/test_socket_proxy.py` was written and not run against a
+stack.
 OPS-GUARD-11 was added for issue #1310 with its unit and functional tests run (every
 line shape checked against real `docker compose config`, no daemon); the review ran
 `make init` then a stack start in an isolated compose project, which no automated suite
 does.
+OPS-GUARD-18 was added for issue #1737 with its unit tests run; it is a static
+repository guard, so functional, integration, load, and browser tests do not apply.
+
+OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
+and a production `vite build` read for the policy's sources. The stack-free browser tests
+(`tests/e2e/test_smoke_checks_playwright.py` and `tests/e2e/test_editor_checks_playwright.py`)
+were run in Chromium 159 (Playwright 1.65.3, the versions the lock pins). The review of
+the change opened a production build of the web app in headless Chromium under exactly
+the policy and saw no violation on the smoke routes. The Traefik configuration was not
+loaded by Traefik, and `tests/integration/test_gateway_security_headers.py` and the smoke
+pass against a stack (`tests/e2e/test_smoke_playwright.py`) were written, not run. Load
+tests do not apply: the headers are fixed text added to every answer.
 
 OPS-NATS-16 (issue #1350) was written with its unit tests and the two services' real
 client tests run (a closed port, then a listener on it); the live test
 `tests/integration/test_consumer_start_retry_live.py` runs in CI's `integration` job
 against the CI stack, not on the host that wrote it. Load and browser tests do not
 apply: the retry runs once per failed start, before any event.
+
+OPS-POOL-1 and OPS-CORS-1 were written with the acl, reservations, secrets, user-profile, and common suites
+and the `tests/unit/` guards run; no stack was started, so neither was seen through
+the gateway, and no load or browser test applies: both are fixed when a process
+starts.
 
 OPS-SCHEMA-11 to OPS-SCHEMA-15 (issue #1349) were written with their unit, socket, and
 wiring tests run and their live-Postgres suite run against a throwaway PostgreSQL 16;
@@ -3365,11 +3682,23 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
   replicas count separately, and a cross-source wait applies to the operator too
   (OPS-CONFIG-22). Recorded in the module docstring of
   `services/config/app/login_limits.py`.
-- The restarter runs as root inside its container, because the host's Docker socket
-  is root-owned, and Traefik still holds the full socket for discovery; the restarter
-  is hardened instead (OPS-GUARD-6, OPS-GUARD-7). Recorded in
-  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md); issue #1424
-  tracks Traefik.
+- The restarter and the socket proxy run as root inside their containers, because the
+  host's Docker socket is root-owned; both are hardened instead (OPS-GUARD-6,
+  OPS-GUARD-7, OPS-GUARD-14). Recorded in
+  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md).
+- Traefik's discovery reads through the socket proxy include a container inspect, which
+  returns the container's environment, of every container on the host, so a flaw in
+  Traefik can still read other containers' settings, though it can change none
+  (OPS-GUARD-14). The proxy judges a request by method and path only: it does not check
+  the query string, so the container list and the inspect accept `size=1` (the daemon
+  then computes container sizes, reading the host's disk) and the event stream accepts
+  `since=` (past events the daemon still holds); the event stream covers every
+  container on the host, and an exec event carries the command line the exec ran. The
+  proxy's read-only mount of the socket protects nothing by itself, since a read-only
+  bind mount does not stop a `connect` to a socket; the protection is the filtering.
+  Recorded in
+  [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md), "Addendum:
+  Traefik behind a read-only socket proxy".
 - The config service's restart set is an allowlist (OPS-CONFIG-14): a new service is
   not restarted until it mounts the config file, when the guard makes the list follow.
   Recorded in [ADR 0017](../design/0017-config-restart-without-the-docker-socket.md).

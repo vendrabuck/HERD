@@ -503,7 +503,7 @@ async def test_template_import_rows_past_a_column_bound_name_the_field(admin_cli
         (
             f"int-bulk-nul-{tag}",
             "reject",
-            "description: Value error, must not contain a NUL character",
+            "description: Value holds a NUL character, which no database column takes",
         ),
         (
             f"int-bulk-poll-{tag}",

@@ -17,10 +17,18 @@ vi.mock("@/components/device-config/ApplyJobsPanel", () => ({
 const toastSuccess = vi.fn();
 const toastError = vi.fn();
 vi.mock("react-hot-toast", () => ({
-  default: { success: (m: string) => toastSuccess(m), error: (m: string) => toastError(m) },
+  default: {
+    success: (m: string) => toastSuccess(m),
+    error: (...args: unknown[]) => toastError(...args),
+    dismiss: vi.fn(),
+  },
 }));
 
-import { DeviceConfigSection } from "@/components/device-config/DeviceConfigSection";
+import {
+  CONFIG_RESTORE_ANSWER_LOST_TEXT,
+  DeviceConfigSection,
+} from "@/components/device-config/DeviceConfigSection";
+import { toastText } from "../toastText";
 import type { DeviceConfigVersion } from "@/api/deviceConfig";
 
 const DEVICE_ID = "device-1";
@@ -555,6 +563,52 @@ describe("DeviceConfigSection", () => {
       );
       await confirmRestore();
       await waitFor(() => expect(toastError).toHaveBeenCalledWith(unreachable));
+    });
+
+    // Issue #1813 (CFG-UI-4): the route answers its 4xx and its 503 before it
+    // writes, so any other failure may follow a stored restore. It says so, in a
+    // toast that stays until dismissed, and the version list is read again.
+    it.each([
+      ["a 500", () => HttpResponse.json({ detail: "boom" }, { status: 500 })],
+      ["a gateway 502", () => HttpResponse.json({}, { status: 502 })],
+      ["a gateway 504", () => HttpResponse.json({}, { status: 504 })],
+      ["no answer", () => HttpResponse.error()],
+      [
+        "an unreadable answer",
+        () => new HttpResponse("<html></html>", { headers: { "content-type": "text/html" } }),
+      ],
+    ])("after %s it says the version may have been restored and reads the list again", async (_name, lost) => {
+      let listReads = 0;
+      server.use(
+        http.get(VERSIONS_URL, () => {
+          listReads += 1;
+          return HttpResponse.json({ items: [makeVersion()], total: 1, skip: 0, limit: 50 });
+        }),
+        http.post(`${VERSION_URL}/restore`, lost),
+      );
+      await confirmRestore();
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      const [message, options] = toastError.mock.calls[0];
+      expect(toastText(message)).toBe(CONFIG_RESTORE_ANSWER_LOST_TEXT);
+      expect(options).toEqual({ duration: Infinity });
+      await waitFor(() => expect(listReads).toBe(2));
+      expect(toastSuccess).not.toHaveBeenCalled();
+    });
+
+    it("a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again", async () => {
+      let listReads = 0;
+      server.use(
+        http.get(VERSIONS_URL, () => {
+          listReads += 1;
+          return HttpResponse.json({ items: [makeVersion()], total: 1, skip: 0, limit: 50 });
+        }),
+        http.post(`${VERSION_URL}/restore`, () =>
+          HttpResponse.json({ detail: "manage permission required" }, { status: 403 }),
+        ),
+      );
+      await confirmRestore();
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith("manage permission required"));
+      await waitFor(() => expect(listReads).toBe(2));
     });
 
     it("restores and shows a success toast", async () => {
