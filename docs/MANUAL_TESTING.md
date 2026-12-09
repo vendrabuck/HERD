@@ -108,8 +108,8 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
   `docker ps` timestamps for both projects.
 - Expected: only the eleven HERD services that read `config.json`
   restart (the Restart Result panel lists them); config, traefik,
-  postgres, nats, frontend, and restarter keep their uptime, and so do the
-  unrelated project's containers; the changed key is live afterward
+  socket-proxy, postgres, nats, frontend, and restarter keep their uptime,
+  and so do the unrelated project's containers; the changed key is live afterward
   (verify via the relevant service's behavior or /api/config).
 
 ## M5. LDAP login edge cases against a real directory

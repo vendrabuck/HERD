@@ -46,6 +46,12 @@ function renderBundled(
   return render(<BundledEdge {...props} />);
 }
 
+/** A matcher for the member line whose whole text, each port's <bdi> included, is `text`. */
+function memberLine(text: string) {
+  return (_content: string, element: Element | null) =>
+    element?.tagName === "SPAN" && element.textContent === text;
+}
+
 function edge(
   id: string,
   source: string,
@@ -231,8 +237,23 @@ describe("BundledEdge", () => {
       ]),
     ).not.toThrow();
     fireEvent.click(screen.getByRole("button", { name: /connections/ }));
-    expect(screen.getByText("? to ?")).toBeInTheDocument();
+    expect(screen.getByText(memberLine("? to ?"))).toBeInTheDocument();
     expect(screen.getAllByText("L2")).toHaveLength(2);
+  });
+
+  it("a member's port names holding a stray U+2069, an open isolate, and a separator are each contained in a <bdi>, the line around them exact (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    renderBundled([
+      { id: "e1", data: { layer: "L2", source_port_name: "eth\u2069\u202E1", target_port_name: "0/0\u2029\u2067x" } },
+      { id: "e2", data: { layer: "L2", source_port_name: "eth2", target_port_name: "0/0/2" } },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /connections/ }));
+    const line = screen.getByText(memberLine("eth\u202E1 to 0/0 \u2067x\u2069"));
+    const bdis = line.querySelectorAll("bdi");
+    expect(Array.from(bdis, (b) => b.textContent)).toEqual(["eth\u202E1", "0/0 \u2067x\u2069"]);
+    bdis.forEach((b) => expect(b).toHaveClass("[overflow-wrap:anywhere]"));
+    // The member's delete control keeps the raw names as its accessible name.
+    expect(screen.getByRole("button", { name: "Remove eth\u2069\u202E1 to 0/0\u2029\u2067x" })).toBeInTheDocument();
   });
 
   it("clicking the badge expands the per-connection list, each with its own status label; clicking again collapses it", () => {
@@ -246,11 +267,11 @@ describe("BundledEdge", () => {
         data: { layer: "L3", source_port_name: "eth2", target_port_name: "0/0/2", pathValid: true, pathHopCount: 2 },
       },
     ]);
-    expect(screen.queryByText("eth1 to 0/0/1")).not.toBeInTheDocument();
+    expect(screen.queryByText(memberLine("eth1 to 0/0/1"))).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /connections/ }));
-    expect(screen.getByText("eth1 to 0/0/1")).toBeInTheDocument();
-    expect(screen.getByText("eth2 to 0/0/2")).toBeInTheDocument();
+    expect(screen.getByText(memberLine("eth1 to 0/0/1"))).toBeInTheDocument();
+    expect(screen.getByText(memberLine("eth2 to 0/0/2"))).toBeInTheDocument();
     expect(screen.getByText("L1")).toBeInTheDocument();
     expect(screen.getByText("L3")).toBeInTheDocument();
     // The invalid member's status label survives being folded into the bundle.
@@ -258,7 +279,7 @@ describe("BundledEdge", () => {
     expect(screen.getByText("2 hops")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /connections/ }));
-    expect(screen.queryByText("eth1 to 0/0/1")).not.toBeInTheDocument();
+    expect(screen.queryByText(memberLine("eth1 to 0/0/1"))).not.toBeInTheDocument();
   });
 
   it("per-member delete removes just that one connection from the store (review item 2)", () => {

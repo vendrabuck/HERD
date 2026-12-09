@@ -243,6 +243,27 @@ describe("DevicePage", () => {
     expect(navigate).toHaveBeenCalledWith("/inventory");
   });
 
+  it("the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)", async () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    server.use(
+      http.get(`/api/inventory/devices/${DEVICE_ID}`, () =>
+        HttpResponse.json({ ...DEVICE, name: "fw\u2069\u202E-01\u2029\u2067x" }),
+      ),
+    );
+    renderPage();
+    await screen.findByText("Device Details");
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    const confirm = screen.getByText("Delete Device").closest("dialog") as HTMLElement;
+    const text = document.getElementById(confirm.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    const bdis = text.querySelectorAll("bdi");
+    expect(bdis).toHaveLength(1);
+    expect(bdis[0].textContent).toBe("fw\u202E-01 \u2067x\u2069");
+    expect(bdis[0]).toHaveClass("[overflow-wrap:anywhere]");
+    expect(text.textContent).toBe(
+      'Delete device "fw\u202E-01 \u2067x\u2069"? This will also delete all ports. This cannot be undone.',
+    );
+  });
+
   it("toasts a readable message when delete is blocked by an active reservation (409)", async () => {
     // Issue #391: inventory's delete guard 409s with a structured
     // {error, reservation_ids} detail, not a plain string; the page must not

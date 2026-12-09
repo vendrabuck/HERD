@@ -217,7 +217,7 @@ in the same order (INV-STATUS-11).
 | POST | `/device-groups/{id}/permissions/bulk-remove` | admin | 200 | INV-AUTH-2, INV-GRP-9 |
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
-| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-CSV-1, INV-CSV-2 |
+| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
 | POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
@@ -467,10 +467,14 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `frontend/src/pages/TemplatesPage.tsx` (`TYPE_FILTER_OPTIONS`, `TemplatesPage`) \
   Pinned by: `frontend/src/test/pages/TemplatesPage.test.tsx` (`offers a Dynamic option and filters by it (issue #473)`); `frontend/src/test/pages/TemplatesPage.states.test.tsx` (`a non-admin sees no Create Template button and no Actions column`, `an admin sees the Create Template button and Actions column`)
 - **INV-TPL-23.** The template editor disables the type select when editing an existing
-  template, offers only non-Hypervisor drivers for a device template and only
-  Hypervisor drivers for a dynamic one. \
-  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`) \
-  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`Type select is disabled once editing an existing template`); `frontend/src/test/pages/TemplateEditorPage.test.tsx` (`device type: driver dropdown excludes Hypervisor-type drivers`, `dynamic type: shows a Recipe Driver selector filtered to Hypervisor-type drivers`)
+  template, offers only non-Hypervisor drivers for a device template and only Hypervisor
+  drivers for a dynamic one. Each driver option (`<name> (<connection type>)`) and each
+  hypervisor option of a dynamic template (`<name> (<hypervisor type>)`) puts the name
+  through `isolated`, its value the id, and the read-only view's driver line holds the
+  driver's name in a `<bdi>` holding `containedText` of it and carrying
+  `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`TemplateEditorPage`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`Type select is disabled once editing an existing template`, `renders the read-only summary fields`); `frontend/src/test/pages/TemplateEditorPage.test.tsx` (`device type: driver dropdown excludes Hypervisor-type drivers`, `dynamic type: shows a Recipe Driver selector filtered to Hypervisor-type drivers`, `each driver and hypervisor option names it through its isolate, the value its id (issue #1854)`)
 - **INV-TPL-24.** The update body has no `template_type` field, so a template's type
   never changes after create; a `template_type` sent in the body is ignored. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`) \
@@ -701,7 +705,9 @@ deleted, and can be booked.
 - **INV-DEV-15.** Edit copies the device as it stands at that moment into the form, and
   the device page's Save sends only the fields the admin changed since then (name,
   topology type, status, or the whole `field_data` object); a status the admin did not
-  touch is never sent, and a save with no change sends nothing (issue #1020). \
+  touch is never sent, and a save with no change sends nothing (issue #1020), except on
+  a device whose answer Edit copied and whose current answer both carry
+  `field_data_withheld` true, where Save always sends `field_data` (INV-DEV-20). \
   Enforced in: `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`a rename does not write back a status that changed server-side after the page loaded`, `Edit starts from the current device, not the copy taken when the page opened`, `saving with nothing changed sends no request and leaves edit mode`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends only the changed name, trimmed, and never the status`)
 - **INV-DEV-16.** When the device read fails, the device page renders no details, no
@@ -755,19 +761,46 @@ deleted, and can be booked.
   value, so only a row stored before issue #1842 can be one; past 255 levels no
   response could serialize it, and every one of those reads, and the update and the
   status write after their commit, answered 500. The admin export
-  `GET /devices/export` (INV-BULK-1) is not a device answer and is the one route that
-  still carries the stored `field_data` whole, withheld keys included, with no
-  `field_data_withheld`: it writes each device's record as stored, under INV-BULK-3.
+  `GET /devices/export` (INV-BULK-1) is not a device answer and never writes a record
+  with keys left out: it leaves such a device out of the file whole, with one warning
+  naming it (INV-BULK-29), and writes every other device's `field_data` as stored,
+  under INV-BULK-3.
   Execution drives no device answered
   with `field_data_withheld` true (`device-configuration.md` CFG-EXEC-17,
   `provisioning-and-wiring.md` WIRE-DRIVER-9). An admin finds the row in the device
   list (the warning names its id) and removes it with `DELETE /devices/{id}`, or an
-  update that names `field_data` replaces the value (INV-DEV-9). A port's `field_data`
+  update that names `field_data` replaces the value (INV-DEV-9), which the device
+  page's Save sends for such a device (INV-DEV-20). A port's `field_data`
   has no such rule: a port stored deeper than the bound would still answer 500 on the
   port reads, and no route can store one (the port create, bulk create, and update are
   the only port writes, and INV-COL-7 bounds each). \
-  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`); `services/inventory/app/services/bulk_service.py` (`exportable_device_records`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_device_read_answers_a_row_stored_past_the_bound_with_field_data_withheld`, `test_a_write_to_a_row_stored_past_the_bound_answers_it_withheld_and_never_500`, `test_an_internal_repost_onto_a_row_stored_past_the_bound_answers_it_withheld`, `test_a_row_stored_at_the_bound_is_answered_in_full_with_no_warning`, `test_every_device_answer_says_field_data_withheld_false_for_an_ordinary_row`, `test_the_list_and_the_delete_reach_a_row_stored_past_the_bound`, `test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`); `services/common/tests/test_json_depth.py` (`test_an_object_within_the_bound_is_answered_as_the_same_object`, `test_only_the_keys_that_make_the_object_too_deep_are_left_out`, `test_an_object_whose_every_key_is_too_deep_is_answered_empty`, `test_a_stored_value_that_is_not_an_object_is_answered_whole_or_empty`, `test_a_value_far_past_the_recursion_limit_is_answered_without_recursion`)
+- **INV-DEV-20.** The device page of a device inventory answered with
+  `field_data_withheld` true (INV-DEV-19) shows a notice, role `status`, above the
+  device's fields in the detail view and in the edit form, headed `Some stored field
+  values are not shown`. It says that part of the device's stored field data is nested
+  too deeply to show and is left out, and that no driver runs against the device until
+  its fields are saved again, or, to a role that cannot edit, until an admin saves its
+  fields again (CFG-EXEC-17); an admin's notice adds `Saving this device replaces the
+  stored field data with the values this page holds, so the values left out are
+  deleted.` The notice follows the device's current answer, so a refetch that answers
+  the flag false removes it, in the edit form too. The edit form's Save sends
+  `field_data` whether or not a field changed (the exception to INV-DEV-15) exactly
+  when both the answer Edit copied and the device's current answer carry the flag
+  true; a save then replaces the stored value (INV-DEV-9) without the keys left out,
+  and the device's next answer has `field_data_withheld` false. When either does not,
+  Save keeps INV-DEV-15: a refetch during the edit that shows the device repaired puts
+  Save back on sending only what changed, and an Edit that copied an answer with the
+  flag false keeps INV-DEV-15 even if a later answer carries it. The inventory list
+  marks such a device's row `Values withheld` beside its name, and its Duplicate says
+  the withheld values were not copied (INV-LIST-20). A flag that is false, missing (an
+  inventory from before issue #1842), or any value but `true` shows no notice and no
+  marker and leaves INV-DEV-15 as it is. No browser end-to-end test covers this: no
+  route stores a `field_data` past the bound (INV-COL-7), so no test can seed such a
+  row through the stack. \
+  Enforced in: `frontend/src/components/devices/FieldDataWithheldNotice.tsx` (`FieldDataWithheldNotice`); `frontend/src/pages/DevicePage.tsx` (`DevicePage`, `FieldDataWithheldNotice`); `frontend/src/lib/deviceEdit.ts` (`deviceEditPayload`); `frontend/src/pages/InventoryPage.tsx` (`DeviceRow`) \
+  Pinned by: `frontend/src/test/components/FieldDataWithheldNotice.test.tsx` (`tells an admin what is left out, that no driver runs, and what saving does`, `tells a user who cannot save that an admin must, and says nothing about saving`, `renders nothing when the flag is %s`); `frontend/src/test/pages/DevicePageFieldDataWithheld.test.tsx` (`shows an admin the notice above the fields, in the detail view and the edit form`, `Save with nothing changed sends the field data the page holds, and the notice goes once it is replaced`, `Save after editing sends the edited field data and every answered key, nothing more`, `Save with nothing changed sends a password field's stored value and a key the template does not define, verbatim`, `a refetch during the edit that shows the device repaired removes the notice, and Save with nothing changed sends nothing`, `a refetch during the edit that still answers the flag true keeps the notice, and Save with nothing changed sends the field data`, `an Edit begun after a repair sends nothing for a save with nothing changed, even when a refetch answers the flag true again`, `tells a user who cannot edit that an admin must save, with no Edit and no saving sentence`, `with the flag %s there is no notice and a save with nothing changed sends nothing`); `frontend/src/test/lib/deviceEdit.test.ts` (`sends the form's field_data when nothing changed`, `sends the edited field_data, and only the other fields that changed`, `sends nothing when nothing changed and nothing is withheld`); `frontend/src/test/pages/InventoryPage.test.tsx` (`marks only the row of a device answered with field_data withheld (INV-DEV-20)`, `with the source's field data withheld %s, copies the answered values and words the toast to match`); `frontend/src/test/lib/deviceCopy.test.ts` (`words outcome %# with the sentence last`)
 
 **Out of scope.** Changing a device's template: the update body has no template
 field. The configuration section of the device page and the ports section's
@@ -974,7 +1007,7 @@ connection reads for an expanded row, and Copy's reads of the source's ports and
 `GET /templates/{id}` for its device and port templates). Import and export controls
 and Copy render for admins only. Copy names the new device `Copy of <name>` (cut to
 fit, INV-LIST-16) and sends the source's template, topology type, and `field_data`
-without the keys its template does not define, or all of it as stored when that
+without the keys its template does not define, or all of it as answered when that
 template cannot be read (INV-LIST-20), leaving the status to the default; the Template
 filter pages through the device templates instead of stopping at the first 500
 (issue #1336).
@@ -1007,9 +1040,11 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`, `each filter sends its own parameter, and All removes it again`, `composes the filters with the search in one request`, `resets to the first page on a filter change and shows the filtered total`)
 - **INV-LIST-6.** The Template filter lists device templates, each labelled with its
-  vendor and model. \
-  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`templateOptionLabel`); `frontend/src/api/templates.ts` (`useTemplates`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`)
+  vendor and model. An option's label takes text only, so the template's name, its vendor,
+  and its model each go through `isolated`, an empty vendor or model is left out, and the
+  option's value stays the template's id (CONVENTIONS, Toasts; issue #1854). \
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`templateOptionLabel`); `frontend/src/api/templates.ts` (`useTemplates`); `frontend/src/lib/operatorText.ts` (`isolated`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`sends no filter parameter at All, and labels templates with vendor and model`); `tests/e2e/test_inventory_filters_playwright.py` (`test_inventory_status_and_template_filters`)
 - **INV-LIST-7.** The saved filter is read and written only through
   `parseSavedInventoryFilter` and `serializeInventoryFilter`: a filter at All is
   omitted, and an old object holding only `search` still loads. \
@@ -1088,16 +1123,21 @@ filter pages through the device templates instead of stopping at the first 500
   not a list, a section that is not an object or whose `fields` is not a list, a field
   that is not an object with a string `key`), leaves nothing out: the values are sent as stored and inventory's own check judges
   them, so no key is dropped on a guess and a refusal is reported with its reason. A
+  source answered with `field_data_withheld` true (INV-DEV-19) is copied from the
+  answered `field_data`, which lacks the withheld keys (INV-DEV-20). A
   device create that is refused shows the server's text through `errorDetail`
-  (fallback `Failed to duplicate device`). When no port was refused and nothing was
-  left out, the toast is INV-LIST-16's count. When ports were refused, an error toast
-  that stays until dismissed reads `Device duplicated, but <failed> of <total>
-  port(s) failed to copy:` naming each refused port with the server's reason in
-  parentheses; otherwise, when keys were left out, a success toast that stays until
+  (fallback `Failed to duplicate device`). When no port was refused, nothing was left
+  out, and the source's `field_data_withheld` is not `true`, the toast is INV-LIST-16's
+  count. When ports were refused, an error toast that stays until dismissed reads
+  `Device duplicated, but <failed> of <total> port(s) failed to copy:` naming each
+  refused port with the server's reason in parentheses; otherwise, when keys were left
+  out or the source's `field_data_withheld` is `true`, a success toast that stays until
   dismissed reads `Device duplicated with <total> port(s).` (or `Device
   duplicated.`). Either adds, when keys were left out, `Values with no template field
   were left out:` naming `the device` and each port copied (`port <name>`) with its
-  keys, sorted; a refused port's keys are not listed. Each port name, each key, and
+  keys, sorted; a refused port's keys are not listed. Either ends, when the source's
+  `field_data_withheld` is `true`, with the page's own fixed sentence `Values nested
+  too deeply to show were not copied.` (`COPY_WITHHELD_TEXT`). Each port name, each key, and
   each refused port's reason (the server's text, which can name operator-written keys)
   goes through `isolated`, and both until-dismissed toasts take `BREAK_ANYWHERE_CLASS`
   (CONVENTIONS, Toasts). Each list names at
@@ -1106,8 +1146,8 @@ filter pages through the device templates instead of stopping at the first 500
   `COPY_LIST_MAX_LENGTH` (300) characters, counting code points, ending in one U+2069
   for each isolate the cut left open and `...`, so a long list cannot overflow the
   toast (issue #1827). \
-  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copySections`, `portsForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
-  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`, `isolates each port name and key, so a direction control in one reorders nothing after it`, `closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH`, `closes the isolate a cut leaves open in the port failures list`, `adds no closer when the cut falls outside every isolate`, `closes the reason's isolate, and every one it opened, when the cut falls inside it`, `isolates a port's reason holding %s, so it reorders nothing after it (issue #1841)`, `reads the sections of a template-shaped answer`, `reads an answer with %s as unreadable (null)`, `passes a list of ports through`, `refuses a ports answer with %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration until its Dismiss button closes it, with the class on its box`); `frontend/src/test/pages/InventoryPage.test.tsx` (`sends the values as stored when a template read answers sections that are not a list`, `sends a port's values as stored when its template's sections hold a non-object`, `isolates a port name holding a direction control in the toast`, `copies nothing when the device's own field data is not an object, and says why`, `copies nothing when the ports answer is %s, and says why`, `leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`); `frontend/src/test/lib/operatorText.test.ts` (`wraps text between U+2068 and U+2069, and leaves a plain or right-to-left name as it is`, `the two reported shapes stay inside: db, U+2069, U+202E, -root; and U+05D0, U+2067, x`, `treats an unmatched opener, an extra closer, a nested pair, and a separator together, each by its own rule`, `holds the invariant for every one, ordered pair, and ordered triple of the class, between ordinary and right-to-left letters`)
+  Enforced in: `frontend/src/pages/InventoryPage.tsx` (`handleCopy`, `readTemplateSections`); `frontend/src/lib/deviceCopy.ts` (`fieldDataForCopy`, `copySections`, `portsForCopy`, `copyOutcomeText`, `droppedKeysText`, `portFailuresText`, `COPY_ENTRIES_SHOWN`, `COPY_KEYS_SHOWN`, `COPY_LIST_MAX_LENGTH`, `COPY_WITHHELD_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`); `frontend/src/lib/untypedFieldKeys.ts` (`untypedFieldKeys`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessUntilDismissed`, `toastErrorUntilDismissed`) \
+  Pinned by: `frontend/src/test/lib/deviceCopy.test.ts` (`after %s, leaves out exactly the keys the template does not define`, `leaves out nothing when the template could not be read`, `treats a key named like an inherited member as its own key`, `names at most COPY_KEYS_SHOWN keys per entry and COPY_ENTRIES_SHOWN entries`, `cuts a list longer than COPY_LIST_MAX_LENGTH characters, counting code points`, `names each refused port with its reason, at most COPY_ENTRIES_SHOWN`, `words outcome %# as its toast text`, `isolates each port name and key, so a direction control in one reorders nothing after it`, `closes every isolate a cut inside %s leaves open, within COPY_LIST_MAX_LENGTH`, `closes the isolate a cut leaves open in the port failures list`, `adds no closer when the cut falls outside every isolate`, `closes the reason's isolate, and every one it opened, when the cut falls inside it`, `isolates a port's reason holding %s, so it reorders nothing after it (issue #1841)`, `is the page's own fixed sentence`, `words outcome %# with the sentence last`, `closes every isolate a cut list leaves open before the sentence`, `reads the sections of a template-shaped answer`, `reads an answer with %s as unreadable (null)`, `passes a list of ports through`, `refuses a ports answer with %s`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration until its Dismiss button closes it, with the class on its box`); `frontend/src/test/pages/InventoryPage.test.tsx` (`sends the values as stored when a template read answers sections that are not a list`, `sends a port's values as stored when its template's sections hold a non-object`, `isolates a port name holding a direction control in the toast`, `copies nothing when the device's own field data is not an object, and says why`, `copies nothing when the ports answer is %s, and says why`, `leaves the device's untyped keys out of the copy and names them`, `leaves each port's untyped keys out of its copy and names them, reading the port template once`, `leaves untyped keys out of the device and its ports together and names both`, `bounds the list of keys left out, per device or port and in all`, `sends a port's values as stored when its template cannot be read, and names the refusal`, `names a port refused for another reason with its reason, never as keys left out`, `sends the device's values as stored when its template cannot be read, and shows the refusal`, `shows a 422 list's entries for a device create refused for another reason`, `copies nothing when the ports cannot be read, and says why`, `reports the count of ports that failed to copy without failing the whole operation`, `shows an error toast when the device create itself fails`, `with the source's field data withheld %s, copies the answered values and words the toast to match`, `names the keys left out and then says the withheld values were not copied`); `tests/e2e/test_device_untyped_field_values_playwright.py` (`test_duplicate_leaves_out_values_under_renamed_fields_and_names_them`); `frontend/src/test/lib/operatorText.test.ts` (`wraps text between U+2068 and U+2069, and leaves a plain or right-to-left name as it is`, `the two reported shapes stay inside: db, U+2069, U+202E, -root; and U+05D0, U+2067, x`, `treats an unmatched opener, an extra closer, a nested pair, and a separator together, each by its own rule`, `holds the invariant for every one, ordered pair, and ordered triple of the class, between ordinary and right-to-left letters`)
 - **INV-LIST-18.** When the list answers no device at all (`total` 0) and no search or
   filter is applied, the message depends on the viewer's role (issue #1334): any role
   other than `admin` and `superadmin`, or no account loaded, reads `No devices to show.
@@ -1807,11 +1847,14 @@ under `/hypervisors`.
   an empty list. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors_by_secret`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorSecretRefResponse`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_lists_referencing_hypervisors`, `test_by_secret_internal_unknown_secret_returns_empty`); `tests/integration/test_dynamic_resources.py` (`test_secret_delete_refused_while_hypervisor_references_it`)
-- **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists
-  as `Deleted secret <first 8>` once the secrets list has loaded (a truncated id
-  before), and the edit form keeps it selected with a warning. \
-  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
-  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list keeps the neutral truncated id while secrets are still loading`, `edit form selects the orphaned option and warns`)
+- **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists as
+  `Deleted secret <first 8>` once the secrets list has loaded (a truncated id before), and
+  the edit form keeps it selected with a warning. The form's secret picker names each
+  secret, and the disabled current choice a service manages, through `isolated` in its
+  option's label (`<name> (<type>)`, `<name> (managed by <service>)`), and the option's
+  value stays the secret's id (issue #1854). \
+  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/operatorText.ts` (`isolated`) \
+  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list keeps the neutral truncated id while secrets are still loading`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
 - **INV-HYP-11.** Name, endpoint, and type must not be blank or whitespace, on create
   and on update. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorCreate`, `HypervisorUpdate`) \
@@ -1870,7 +1913,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   name (device and template names are unique, so the order is total). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`); `services/inventory/app/routers/bulk.py` (`export_devices`, `export_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_devices_json_carries_template_name_not_uuid`, `test_export_templates_json_carries_driver_name`, `test_export_templates_carries_hypervisor_name`, `test_the_json_device_export_is_exactly_the_versioned_document`, `test_the_csv_device_export_writes_enumeration_values`); `services/inventory/tests/test_list_bounds.py` (`test_the_device_export_is_in_name_order`, `test_the_template_export_is_in_name_order`)
-- **INV-BULK-3.** A device export includes `field_data` with password values in clear. \
+- **INV-BULK-3.** A device export includes `field_data` with password values in clear,
+  as stored (a device stored past the depth bound is left out, INV-BULK-29). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`) \
   Pinned by: none
 - **INV-BULK-4.** Import accepts a JSON list or an object with an `items` list; invalid
@@ -2077,7 +2121,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   document (from about 20 ms to about 130 ms and from about 35 ms to about 75 ms for a 10 MiB file on one core, more the smaller and more numerous its items; on Python 3.13 and later a JSON export's render is one such call as well). The decode, the CSV or
   JSON parse, the lone surrogate scan, and the decode of each row's JSON text cell
   (`field_data` for a device, `sections` for a template) run on a worker thread before
-  the import's first query; an export renders its records into one body the same way.
+  the import's first query; an export renders its records into one body the same way,
+  and the device export chooses its records (INV-BULK-29) on that thread, in the same
+  call, before the render.
   The threads are the shared `run_bulk_work`'s: anyio worker threads, never asyncio's
   default executor (the one `loop.getaddrinfo` resolves names on, see issue #1416),
   and at most `BULK_WORK_THREADS` (2) of them run bulk work at once in the process, for
@@ -2097,7 +2143,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   before it waits for a slot, so it holds no pooled connection while it waits or
   renders. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_read_device_import`, `_read_template_import`, `_decode_json_cells`, `_DecodedCell`, `_CellDecodeError`, `_coerce_json_cell`); `services/inventory/app/routers/bulk.py` (`_export_response`); `services/common/herd_common/bulk_work.py` (`run_bulk_work`, `bulk_work_limiter`, `BULK_WORK_THREADS`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_a_csv_json_cell_is_decoded_off_the_loop`, `test_a_cell_decoded_with_the_file_keeps_the_outcome_the_row_loop_gave`, `test_a_template_sections_cell_is_decoded_with_the_file`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`, `test_two_concurrent_csv_import_reads_with_long_cells_both_read`); `services/inventory/tests/test_bulk_service_unit.py` (`test_decode_json_cells_wraps_text_cells_and_leaves_the_rest`, `test_a_decoded_cell_raises_what_the_decode_raised_where_the_row_reads_it`, `test_a_failed_cell_decode_leaves_no_reference_cycle`, `test_identical_failed_cells_share_one_reason_and_hold_no_exception`, `test_a_decoded_cell_is_not_an_empty_cell`); `services/common/tests/test_bulk_work.py` (`test_two_threads_at_most`, `test_anyio_is_handed_the_modules_own_worker_limiter`, `test_work_that_fails_after_its_caller_left_logs_nothing`, `test_the_work_runs_on_a_worker_thread_and_returns_its_result`, `test_an_exception_comes_back_unchanged`, `test_the_work_never_takes_the_default_executor`, `test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_a_cancelled_caller_keeps_its_slot_until_its_thread_ends`, `test_a_caller_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_a_csv_json_cell_is_decoded_off_the_loop`, `test_a_cell_decoded_with_the_file_keeps_the_outcome_the_row_loop_gave`, `test_a_template_sections_cell_is_decoded_with_the_file`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_the_device_export_chooses_its_records_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`, `test_two_concurrent_csv_import_reads_with_long_cells_both_read`); `services/inventory/tests/test_bulk_service_unit.py` (`test_decode_json_cells_wraps_text_cells_and_leaves_the_rest`, `test_a_decoded_cell_raises_what_the_decode_raised_where_the_row_reads_it`, `test_a_failed_cell_decode_leaves_no_reference_cycle`, `test_identical_failed_cells_share_one_reason_and_hold_no_exception`, `test_a_decoded_cell_is_not_an_empty_cell`); `services/common/tests/test_bulk_work.py` (`test_two_threads_at_most`, `test_anyio_is_handed_the_modules_own_worker_limiter`, `test_work_that_fails_after_its_caller_left_logs_nothing`, `test_the_work_runs_on_a_worker_thread_and_returns_its_result`, `test_an_exception_comes_back_unchanged`, `test_the_work_never_takes_the_default_executor`, `test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_a_cancelled_caller_keeps_its_slot_until_its_thread_ends`, `test_a_caller_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`)
 - **INV-BULK-28.** A rejected row's reason, device or template, CSV or JSON, committed
   or dry run, is wording the importer chooses by the failure's class, never the text
   of an exception, and so are its log lines. A refusal raised by the create or update
@@ -2142,12 +2188,34 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`, `test_an_import_row_name_is_checked_for_a_nul_before_its_length`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-BULK-21.** A device export, CSV or JSON, leaves out every dynamic-instance device
-  (a device carrying a `request_id`); every other device is exported. An instance device
+  (a device carrying a `request_id`); every other device is exported, except a device
+  whose stored `field_data` nests past the depth bound (INV-BULK-29). An instance device
   lives only as long as its reservation, and its dynamic template cannot hold a device,
   so its row would be rejected on another instance (`Template is not a device
   template`) and would update the live instance device on its own. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_export_leaves_out_instance_devices`, `test_device_export_with_instance_device_imports_clean_on_a_fresh_stack`, `test_device_export_reimported_on_its_own_stack_leaves_instance_device_alone`)
+- **INV-BULK-29.** A device export, CSV or JSON, leaves out every device whose stored
+  `field_data` nests deeper than 63 levels (`JSON_OBJECT_MAX_DEPTH`, INV-DEV-19), its
+  whole record, and exports every other device as stored, a `field_data` at exactly
+  63 levels included, with 200. Each export logs one WARNING per device it leaves out,
+  with `action` `device_left_out_of_export` and `device_id`, naming no key and no
+  content, and its response carries `X-Export-Skipped: <n>`, the number of devices it
+  left out for depth (`0` when none is), for JSON and CSV alike; the header has the
+  name cabling's topology export uses (TOPO-BULK-24), and the template export does not
+  carry it. Only a row stored before issue #1842 can be one (INV-COL-7). The row is left
+  out rather than refused or trimmed: a refusal naming the device would fail every
+  other device's export for one row, and a record with keys left out (INV-DEV-19's
+  read rule) would, imported back, replace the stored value with the partial one
+  (INV-BULK-12); left out, an import of the file does not touch the row, which the
+  importer would reject anyway (INV-COL-7). The test is the bound, not whether the
+  value renders, so the file does not depend on the interpreter: before issue #1857 a
+  JSON export holding a `field_data` nested past the interpreter's recursion limit
+  (about 990 levels on Python 3.12) answered 500 for the whole file, and a CSV export
+  wrote one that deep whole (to about 9,997 levels). The admin finds the device by the id the warning names and
+  deletes it or replaces its `field_data` (INV-DEV-19). \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`exportable_device_records`); `services/inventory/app/routers/bulk.py` (`export_devices`, `_export_response`, `_choose_and_render`, `EXPORT_SKIPPED_HEADER`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_the_export_leaves_out_a_row_stored_past_the_bound_with_one_warning`, `test_the_export_carries_a_row_stored_at_the_bound_whole_with_no_warning`, `test_the_export_counts_the_devices_it_leaves_out_in_x_export_skipped`, `test_the_export_keeps_a_record_exactly_when_its_field_data_is_within_the_bound`); `services/inventory/tests/test_bulk.py` (`test_device_export_reimported_leaves_a_device_left_out_for_depth_untouched`, `test_the_device_export_chooses_its_records_off_the_loop`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_row_stored_2000_levels_deep_is_left_out_of_the_export_and_refused_by_the_diff`); `tests/unit/test_export_skipped_header.py` (`test_both_exports_name_the_skipped_count_x_export_skipped`)
 
 **Out of scope.** Topology import and export (`topology.md`). Ports and device groups
 are not exported or imported.
@@ -2258,9 +2326,12 @@ convention, not a service rule.
   device group page leave for their list. The Inventory page's summary is built by
   `summarizeBulk`, and a refused row and a row with no usable answer stay selected while
   a deleted row leaves the selection with the list read (INV-LIST-12), as on the
-  Topologies and Reservations pages. \
-  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/components/devices/PortsSection.tsx` (`handleDelete`); `frontend/src/pages/TemplatesPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DriversPage.tsx` (`handleDelete`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleDelete`, `handleRemoveDevices`, `handleRemovePermissions`); `frontend/src/pages/InventoryPage.tsx` (`handleBulkDelete`, `bulkDeletingRef`); `frontend/src/api/inventory.ts` (`useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`, `bulkAnswerLostSentence`, `toastBulkOutcome`); `frontend/src/pages/InventoryPage.tsx` (`listRead`); `frontend/src/lib/reservationBulk.ts` (`summarizeBulk`); `frontend/src/components/ui/TransferList.tsx` (`TransferList`) \
-  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`, `the Inventory page's Delete Selected is disabled while its deletes are out, and a repeat sends nothing`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`, `says they may have been deleted, in the plural, when two rows get no usable answer`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`a window-focus refetch leaves the row actions free, and focus stays on the one the user is on`, `an invalidation by another component leaves the row actions free`, `a page change leaves the shown rows' actions free while the next page is read`, `after a delete the server took, the rows' Edit and Delete are held until its read lands, and a click or Enter does nothing`, `after an edit the server took, the Edit that opened the dialog keeps focus when it gets it back, and ignores Enter until the read lands`, `when the read after a success fails, the row actions come back and the page shows its load error`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`%s`, `holds data stored in the same millisecond as the success (it counts as before), and nothing stored after`, `from a success until the read it started lands, and not after: a later refetch holds nothing`, `held: aria-disabled, never disabled, and a click reaches neither the handler, nor an ancestor, nor a default action`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`); `frontend/src/test/removal/readAfterAction.test.tsx` (`leaving the page and coming back before the delete's read lands shows the old rows held: the second DELETE is never sent`, `leaving the page while the DELETE is out: when it is taken, the page shown again holds the old rows until its read lands`, `after the read a delete started has landed, a page change holds nothing while the next page is read`, `after the failed read, a later read holds nothing while it is out and replaces the rows when it lands`)
+  Topologies and Reservations pages. The delete confirmations on the device page, in the
+  ports section, and on the Templates and Hypervisors pages name the item in a `<bdi>`
+  holding `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS,
+  Toasts), so no character of the name reorders the sentence around it (issue #1854). \
+  Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/components/devices/PortsSection.tsx` (`handleDelete`); `frontend/src/pages/TemplatesPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DriversPage.tsx` (`handleDelete`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupsPage.tsx` (`handleDelete`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleDelete`, `handleRemoveDevices`, `handleRemovePermissions`); `frontend/src/pages/InventoryPage.tsx` (`handleBulkDelete`, `bulkDeletingRef`); `frontend/src/api/inventory.ts` (`useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`, `bulkAnswerLostSentence`, `toastBulkOutcome`); `frontend/src/pages/InventoryPage.tsx` (`listRead`); `frontend/src/lib/reservationBulk.ts` (`summarizeBulk`); `frontend/src/components/ui/TransferList.tsx` (`TransferList`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`, `the Inventory page's Delete Selected is disabled while its deletes are out, and a repeat sends nothing`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`, `says they may have been deleted, in the plural, when two rows get no usable answer`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`a window-focus refetch leaves the row actions free, and focus stays on the one the user is on`, `an invalidation by another component leaves the row actions free`, `a page change leaves the shown rows' actions free while the next page is read`, `after a delete the server took, the rows' Edit and Delete are held until its read lands, and a click or Enter does nothing`, `after an edit the server took, the Edit that opened the dialog keeps focus when it gets it back, and ignores Enter until the read lands`, `when the read after a success fails, the row actions come back and the page shows its load error`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`%s`, `holds data stored in the same millisecond as the success (it counts as before), and nothing stored after`, `from a success until the read it started lands, and not after: a later refetch holds nothing`, `held: aria-disabled, never disabled, and a click reaches neither the handler, nor an ancestor, nor a default action`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`); `frontend/src/test/removal/readAfterAction.test.tsx` (`leaving the page and coming back before the delete's read lands shows the old rows held: the second DELETE is never sent`, `leaving the page while the DELETE is out: when it is taken, the page shown again holds the old rows until its read lands`, `after the read a delete started has landed, a page change holds nothing while the next page is read`, `after the failed read, a later read holds nothing while it is out and replaces the rows when it lands`); `frontend/src/test/pages/DevicePage.test.tsx` (`the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`); `frontend/src/test/components/PortsSection.test.tsx` (`the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`); `frontend/src/test/pages/TemplatesPage.states.test.tsx` (`clicking Delete opens a confirm dialog with the template name in the description`, `the confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`delete button shows confirm dialog`, `the delete confirmation holds a name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`)
 
 ### 8.14 Dynamic-instance devices
 
@@ -2522,8 +2593,9 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   the interpreter's recursion limit is refused by its depth. The response models
   refuse to serialize a value past 255 levels: before issue #1842 the internal create
   stored such a `field_data`, answered 500, and left a row every read of which
-  answered 500 (INV-DEV-19 answers those rows now, and a configuration version stored
-  that deep is refused with a fixed 409, CFG-VER-3). The bound is the one
+  answered 500 (INV-DEV-19 answers those rows now, INV-BULK-29 leaves them out of the
+  export, and a configuration version stored that deep is refused with a fixed 409,
+  CFG-VER-3). The bound is the one
   `herd_common.json_depth` holds for every service, and execution refuses a recipe's
   `field_data` past the same bound before sending it (DYN-RESULT-5). A unit check
   walks every route's request models (`request_object_fields`) and fails when a field

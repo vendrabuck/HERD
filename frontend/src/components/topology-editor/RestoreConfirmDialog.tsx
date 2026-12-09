@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { Modal } from "@/components/ui/Modal";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { TopologyVersion } from "@/types/topology.types";
 
 interface RestoreConfirmDialogProps {
@@ -70,7 +71,11 @@ export function RestoreConfirmDialog({
             checked={restoreName}
             onChange={(e) => setRestoreName(e.target.checked)}
           />
-          Also restore the topology name to "{version.name}"
+          {/* The stored name is operator text, held in its own <bdi> (issue #1854). */}
+          <span>
+            Also restore the topology name to &quot;
+            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(version.name)}</bdi>&quot;
+          </span>
         </label>
 
         <div className="flex justify-end gap-3 pt-2">
