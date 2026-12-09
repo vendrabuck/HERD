@@ -54,6 +54,7 @@ import {
   RELOAD_FAILED_FALLBACK,
   restoreAnswerLostText,
   restoreNotTakenText,
+  SAVE_REFUSED_AFTER_LANDING_TEXT,
   sameJson,
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
@@ -1510,7 +1511,13 @@ function TopologyEditorInner() {
   const saveNaming = async (expectedRevision: number | null) => {
     if (!id || !canvasReady || expectedRevision === null) return;
     const trimmed = description.trim();
+    // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
+    // changes the editor and the cached topology only when no landing (a
+    // Restore, a Reload) replaced the canvas on screen while the Save was out.
+    // canvasLandingRef is the one record of landings.
     const landingAtSend = canvasLandingRef.current;
+    const adoptsAnswer = () => canvasLandingRef.current === landingAtSend;
+    let adopted: boolean;
     try {
       const saved = await updateTopology.mutateAsync({
         id,
@@ -1518,25 +1525,32 @@ function TopologyEditorInner() {
         canvas_data: persistableCanvas,
         expected_revision: expectedRevision,
         ...(trimmed ? { description: trimmed } : {}),
+        adoptsAnswer,
       });
-      // The canvas on screen is the one this Save stored, unless a landing (a
-      // Restore, a Reload) replaced it while the Save was out: then the
-      // landing's revision stays what the next Save names.
-      if (canvasLandingRef.current === landingAtSend) baseRevisionRef.current = saved.revision;
-      setTopologyChanged(null);
-      // Issue #1653 review: while a Restore is in flight the page compares
-      // the canvas on screen with storedBeforeRestore, not with the query
-      // cache, so the canvas this Save stored becomes that baseline. Outside
-      // a Restore this changes nothing: the mutation's own cache update is
-      // what reads clean.
-      setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
+      adopted = adoptsAnswer();
+      if (adopted) {
+        // The canvas on screen is the one this Save stored. After a landing,
+        // the landing's revision stays what the next Save names.
+        baseRevisionRef.current = saved.revision;
+        setTopologyChanged(null);
+        // Issue #1653 review: while a Restore is in flight the page compares
+        // the canvas on screen with storedBeforeRestore, not with the query
+        // cache, so the canvas this Save stored becomes that baseline. Outside
+        // a Restore this changes nothing: the mutation's own cache update is
+        // what reads clean.
+        setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
+      }
     } catch (err) {
       // Issue #1813: the topology was written after this canvas was read. The
       // dialog offers Reload or Overwrite; nothing was stored, so the canvas
-      // and what it is compared with stay as they are (TOPO-UI-24).
+      // and what it is compared with stay as they are (TOPO-UI-24). Issue
+      // #1887: once a landing replaced the canvas this Save sent, the dialog
+      // would offer Overwrite with a canvas the Save never sent, so a toast
+      // says the Save stored nothing instead.
       const changed = topologyChangedDetail(err);
       if (changed) {
-        setTopologyChanged({ currentRevision: changed.current_revision });
+        if (adoptsAnswer()) setTopologyChanged({ currentRevision: changed.current_revision });
+        else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
         return;
       }
       // Any other failure: the mutation's onError already surfaced it as a
@@ -1545,6 +1559,8 @@ function TopologyEditorInner() {
       // dialog stays open after a failed Overwrite, offering it again.
       return;
     }
+    // The Save was stored with this description either way, so the field is
+    // cleared and the Save is reported.
     setDescription("");
     if (dynamicPrefill.length > 0) {
       // Owner's call on #472: placeholders are ephemeral, but a save must not
@@ -1553,6 +1569,10 @@ function TopologyEditorInner() {
     } else {
       toast.success("Topology saved");
     }
+    // Issue #1887: the routing check below reads the stored topology and names
+    // the nodes of the canvas this Save sent; after a landing neither is the
+    // canvas on screen, so the route problems are left as the landing set them.
+    if (!adopted) return;
 
     // ADR 0014 phase 2 (issue #34), E5: a plain topology save never gates on
     // routing intent (only a fork save/create does), so this is the only
@@ -2009,7 +2029,9 @@ function TopologyEditorInner() {
           if (outcome === "unknown") {
             toastErrorUntilDismissed(restoreAnswerLostText(target.version_number));
           } else if (outcome === "not-taken") {
-            toast.error(restoreNotTakenText(target.version_number));
+            // Issue #1887: a long message asking for a check before the
+            // next restore, so it stays until dismissed (CONVENTIONS, Toasts).
+            toastErrorUntilDismissed(restoreNotTakenText(target.version_number));
           } else {
             if (ownDialogOpen()) closeRestoreDialog();
             toastRestoreLanding(outcome, target.version_number);

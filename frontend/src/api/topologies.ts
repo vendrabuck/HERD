@@ -70,7 +70,20 @@ async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
   return resp.data;
 }
 
-async function updateTopology({ id, ...data }: TopologySave & { id: string }): Promise<TopologyDetail> {
+/**
+ * A Save as `useUpdateTopology` takes it: the body, the topology's id, and,
+ * from the editor, `adoptsAnswer`, asked when the Save is taken. When it
+ * answers false (a canvas landed on screen while the Save was out,
+ * TOPO-UI-37), the answer is kept out of the topology's cached entry. Neither
+ * the id nor `adoptsAnswer` is sent.
+ */
+export type TopologySaveRequest = TopologySave & { id: string; adoptsAnswer?: () => boolean };
+
+async function updateTopology({
+  id,
+  adoptsAnswer: _adoptsAnswer,
+  ...data
+}: TopologySaveRequest): Promise<TopologyDetail> {
   const resp = await apiClient.put<TopologyDetail>(`/cabling/topologies/${id}`, data);
   return resp.data;
 }
@@ -132,9 +145,13 @@ export function useUpdateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateTopology,
-    onSuccess: (data) => {
+    // The answer is the stored topology, written into the cache before the Save
+    // settles, unless the caller no longer adopts it (issue #1887): the cached
+    // entry then keeps what the landing put there. The topologies are read
+    // again either way, since the Save was stored.
+    onSuccess: (data, { adoptsAnswer }) => {
       queryClient.invalidateQueries({ queryKey: ["topologies"] });
-      queryClient.setQueryData(["topologies", data.id], data);
+      if (adoptsAnswer?.() ?? true) queryClient.setQueryData(["topologies", data.id], data);
     },
     // The precondition's 409 (topology_changed, TOPO-EDIT-7) is the editor's to
     // show: it opens the dialog that offers Reload or Overwrite, so no toast.
