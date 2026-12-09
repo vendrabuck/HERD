@@ -7,6 +7,7 @@ unresolvable handling (Decision 5), the frozen no-op (Decision 7), and the
 upstream-vs-driver error split (Decision 7).
 """
 
+import logging
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -31,10 +32,12 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    FirstAttemptFails,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
     assert_text_stored_nowhere,
+    failed_attempt_lines,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -683,6 +686,37 @@ async def test_driver_failure_acks_and_does_not_raise():
     await _run(_event(1, released=[], built=PAIR_12), execute_fn)
     assert len(await _assignments("FAILED")) == 1
     assert await _last_applied() == 1
+
+
+@pytest.mark.asyncio
+async def test_each_failed_l1_attempt_line_names_the_switch_the_call_ran_on(caplog):
+    """WIRE-DRIVER-10 through the L1 path: two cross-connects on two switches, every
+    driver call failing once and succeeding on its retry. Each failed attempt (login,
+    connect_ports, and logout on each switch) logs one `wiring_driver_call_failed`
+    line whose device id is the id of the switch the call ran on, and the pass still
+    builds both pairs."""
+    await _seed_state(last_applied=0)
+    inner, _calls = _sandbox_recorder()
+    sandbox = FirstAttemptFails(inner)
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        await _run(_event(1, released=[], built=PAIR_12 + PAIR_SW2), sandbox)
+
+    assert sorted(sandbox.failed) == sorted(
+        (action, switch)
+        for switch in (SWITCH_ID, SWITCH2_ID)
+        for action in ("login", "connect_ports", "logout")
+    )
+    assert failed_attempt_lines(caplog.records) == [
+        (action, switch, 1) for action, switch in sandbox.failed
+    ]
+    active = await _assignments("ACTIVE")
+    assert {(str(r.switch_device_id), r.port_a, r.port_b) for r in active} == {
+        (SWITCH_ID, "0/0/1", "0/0/2"),
+        (SWITCH2_ID, "1/0/1", "1/0/2"),
+    }
 
 
 @pytest.mark.asyncio

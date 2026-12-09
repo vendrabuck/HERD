@@ -526,8 +526,8 @@ async def test_retry_records_a_raised_driver_call_by_class_name(channel, intende
     last_error, the action's run carries the same error, and the manual channel's
     answer reports it. The exception's message is in no row and in neither channel's
     answer. Each attempt logs one warning whose message carries the exception's text
-    and whose record carries its traceback, with the class name, not the text, in its
-    extra fields."""
+    and whose record carries its traceback, with the switch's id and the class name,
+    not the text, in its extra fields."""
     await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error="old boom", intended=intended)
     recorder = SandboxRecorder(raises=(action,))
     with (
@@ -550,8 +550,8 @@ async def test_retry_records_a_raised_driver_call_by_class_name(channel, intende
     await assert_text_stored_nowhere(TestSessionLocal, answer)
 
     logs = [r for r in caplog.records if getattr(r, "action", None) == "wiring_driver_call_raised"]
-    assert [(r.driver_action, r.attempt, r.error_class) for r in logs] == [
-        (action, n, "SandboxCallRaised") for n in range(1, WIRING_DRIVER_ATTEMPTS + 1)
+    assert [(r.driver_action, r.device_id, r.attempt, r.error_class) for r in logs] == [
+        (action, SWITCH_ID, n, "SandboxCallRaised") for n in range(1, WIRING_DRIVER_ATTEMPTS + 1)
     ]
     assert len(recorder.of(action)) == WIRING_DRIVER_ATTEMPTS
     assert all(RAISED_MARKER in r.getMessage() and r.exc_info for r in logs)

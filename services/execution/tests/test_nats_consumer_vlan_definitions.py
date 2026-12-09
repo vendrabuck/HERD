@@ -38,10 +38,12 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    FirstAttemptFails,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
     assert_text_stored_nowhere,
+    failed_attempt_lines,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -2178,3 +2180,29 @@ async def test_a_create_vlan_answered_on_a_retry_is_told_apart_by_its_failed_att
         r for r in caplog.records if getattr(r, "action", None) == "vlan_delete_skipped_not_created"
     ]
     assert skipped.switch_ids == [SW_L2]
+
+
+async def test_each_failed_definition_attempt_line_names_the_switch_the_call_ran_on(caplog):
+    """WIRE-DRIVER-10 through the VLAN definition path: the chain defines the VLAN on
+    both member switches and the transit-only SW_MID, and the release deletes it from
+    all three, every driver call failing once and succeeding on its retry. Each failed
+    attempt, the definition session's login, create_vlan or delete_vlan, and logout
+    included, logs one `wiring_driver_call_failed` line whose device id is the id of
+    the switch the call ran on."""
+    inner, _calls = _recorder()
+    sandbox = FirstAttemptFails(inner)
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        await _reconcile(CHAIN_WIRES, fork_version=1, execute_fn=sandbox, calls=[])
+        await _reconcile([], fork_version=2, execute_fn=sandbox, calls=[])
+
+    switches = (SW_L2, SW_MID, SW_L2_B)
+    for op in ("create_vlan", "delete_vlan"):
+        assert sorted(s for action, s in sandbox.failed if action == op) == sorted(switches)
+    assert {s for action, s in sandbox.failed if action in ("login", "logout")} == set(switches)
+    assert failed_attempt_lines(caplog.records) == [
+        (action, switch, 1) for action, switch in sandbox.failed
+    ]
+    assert len(await _allocation("RELEASED")) == 1

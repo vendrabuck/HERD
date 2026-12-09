@@ -32,6 +32,11 @@ row's window at that resolution.
 
 `record_extras` returns the `extra` fields of a log record, so a test can check that
 an exception's text is in the record's message and not in those fields.
+
+`FirstAttemptFails` wraps another stand-in so the first attempt of every driver call a
+wiring path makes answers a sandbox failure and its retry gets the wrapped answer;
+`failed_attempt_lines` reads back the `wiring_driver_call_failed` lines those failed
+attempts log (WIRE-DRIVER-10), so a layer's test can check the device each line names.
 """
 
 from __future__ import annotations
@@ -332,3 +337,50 @@ _STANDARD = set(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message
 def record_extras(record: logging.LogRecord) -> dict:
     """The `extra` fields of a log record: every attribute a plain record lacks."""
     return {k: v for k, v in vars(record).items() if k not in _STANDARD}
+
+
+class FirstAttemptFails:
+    """A stand-in for execute_driver_method over `inner`, another stand-in.
+
+    Calls are keyed by (action, `HERD_device_id` of the context, method kwargs). A
+    call whose key has no failed attempt pending answers a sandbox failure, is appended
+    to `failed` as (action, that device id), and leaves its key pending; the next call
+    with that key, which is the wiring retry's next attempt, is answered by `inner` and
+    clears it. So every driver call a wiring path makes, a second login of the same
+    switch included, fails once and then gets `inner`'s answer, and the path goes on
+    as `inner` alone would drive it. The device id kept is the context's, which the
+    wiring paths build from the switch's id (`execution_service.build_context`); a
+    test compares it with its own constants.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._pending: set = set()
+        self.failed: list[tuple[str, str | None]] = []
+
+    def __call__(self, driver_path, action, context, **kwargs):
+        device_id = (context or {}).get("HERD_device_id")
+        key = (action, device_id, json.dumps(kwargs.get("method_kwargs"), sort_keys=True))
+        if key in self._pending:
+            self._pending.discard(key)
+        else:
+            self._pending.add(key)
+            self.failed.append((action, device_id))
+            return {
+                "success": False,
+                "output": None,
+                "error": f"{action} first attempt failed",
+                "duration_ms": 1,
+            }
+        return self._inner(driver_path, action, context, **kwargs)
+
+
+def failed_attempt_lines(records) -> list[tuple[str, object, int]]:
+    """(driver_action, device_id, attempt) of every `wiring_driver_call_failed` record
+    of the consumer's logger, in the order logged."""
+    return [
+        (r.driver_action, r.device_id, r.attempt)
+        for r in records
+        if r.name == "app.services.nats_consumer"
+        and getattr(r, "action", None) == "wiring_driver_call_failed"
+    ]

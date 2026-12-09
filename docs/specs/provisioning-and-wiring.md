@@ -1698,16 +1698,17 @@ it fails, and counted as done only when the driver's own answer says so.
   `app.services.nats_consumer` logger, the last attempt included: the message
   `Wiring driver call <action> on device <device id> returned failure on attempt <n>
   of 3`, and the fields `action` (`wiring_driver_call_failed`), `driver_action`,
-  `device_id`, and `attempt`. Nothing of the result reaches the record, its error
-  included, and nothing of the context but the device id, which is the
-  `HERD_device_id` the context's builder wrote (`DriverContext.written`) and None for
-  a context without one, so a field's value is never logged in its place. An attempt
-  that raised logs only its `wiring_driver_call_raised` line (WIRE-DRIVER-5), and a
-  successful attempt logs neither. The run records only the last attempt, so this
-  line is the one trace of an earlier attempt that failed and may still have changed
-  the switch (issue #1791; section 13). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`) \
-  Pinned by: `services/execution/tests/test_wiring_driver_attempt_failure_log.py` (`test_each_attempt_that_returned_failure_logs_one_warning`, `test_every_retried_action_logs_its_returned_failures`, `test_the_device_id_is_logged_only_from_the_entry_the_builder_wrote`, `test_a_field_named_like_the_device_id_is_not_what_is_logged`, `test_no_driver_or_device_text_reaches_the_log_record`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_a_create_vlan_answered_on_a_retry_is_told_apart_by_its_failed_attempt_line`)
+  `device_id`, and `attempt`. Nothing of the result reaches that record, its error
+  included, and nothing of the context. An attempt that raised logs only its
+  `wiring_driver_call_raised` line (WIRE-DRIVER-5), which carries the same
+  `device_id` field, and a successful attempt logs neither. The device id in both
+  lines is `str()` of the `device_id` argument of `_run_driver_with_retry`, a
+  required keyword-only UUID that every call site passes as the id of the switch it
+  drives (`switch_uuid`); nothing in the context is read for it. The run records only
+  the last attempt, so these lines are the one trace of an earlier attempt that failed
+  and may still have changed the switch (issue #1791; section 13). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`, `_apply_wiring_pairs`, `_apply_one_port_action`, `_run_vlan_definition_op`, `_apply_l2_memberships`, `_undo_lost_join`, `_apply_one_vlan_action`, `_drive_l3_route`, `_apply_l3_adjacency`) \
+  Pinned by: `services/execution/tests/test_wiring_driver_attempt_failure_log.py` (`test_each_attempt_that_returned_failure_logs_one_warning`, `test_every_retried_action_logs_its_returned_failures`, `test_the_device_id_is_a_required_keyword_only_argument`, `test_a_call_without_the_device_id_keyword_runs_no_attempt`, `test_the_context_changes_nothing_in_either_line`, `test_no_driver_or_device_text_reaches_the_log_record`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_each_failed_l1_attempt_line_names_the_switch_the_call_ran_on`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_each_failed_l2_attempt_line_names_the_switch_the_call_ran_on`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_each_failed_l3_attempt_line_names_the_switch_the_call_ran_on`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_each_failed_definition_attempt_line_names_the_switch_the_call_ran_on`, `test_a_create_vlan_answered_on_a_retry_is_told_apart_by_its_failed_attempt_line`); `services/execution/tests/test_wiring_retry_l2.py` (`test_each_failed_attempt_line_of_a_lost_join_and_its_undo_names_the_switch`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_records_a_raised_driver_call_by_class_name`)
 
 **Out of scope.** Driver package loading, caching, and validation (`inventory.md`,
 `device-configuration.md`); the driver method contract (`DRIVERS.md`).
@@ -2490,7 +2491,7 @@ of one hour for an unchanged line (WIRE-RETRY-25).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`; `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
+| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`; `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
 | Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py` and `services/execution/tests/test_wiring_pinned_release_redrive.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, and `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
 | Stress and load | None | No load test drives fork saves, wiring retries, or teardown; `tests/load/locustfile.py` covers reservations and topology validation only |
@@ -2910,11 +2911,13 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   commit of `record_allocation_defined` (the switch stays pending and the next pass finds
   the VLAN present). These err in the safe direction. The run of an in-line retry
   records only the attempt that succeeded, so the earlier attempt is told apart by its
-  `create_vlan` log line inside that run's window: `wiring_driver_call_failed`, which
-  names the switch, when it returned failure, a timeout included (WIRE-DRIVER-10,
-  #1791), or `wiring_driver_call_raised`, which does not, when it raised
-  (WIRE-DRIVER-5); `docs/TROUBLESHOOTING.md`
-  (`vlan_delete_skipped_not_created`) says how to read them. A switch recorded this way is
+  `create_vlan` log line, which names the switch in `device_id`, inside that run's
+  window: `wiring_driver_call_failed` when it returned failure, a timeout included, or
+  `wiring_driver_call_raised` when it raised (WIRE-DRIVER-10, #1791);
+  `docs/TROUBLESHOOTING.md` (`vlan_delete_skipped_not_created`) says how to read them,
+  the log's whole-second timestamp against the run's window included. Neither line
+  carries the VLAN number, so two runs for different VLANs that overlap on one switch
+  cannot be told apart by device and time. A switch recorded this way is
   named in the release's `vlan_delete_skipped_not_created` line; in the crash case, an
   allocation released before any later pass records the switch has it in neither list,
   and no line names it. The record fails toward deleting in one known way: a driver

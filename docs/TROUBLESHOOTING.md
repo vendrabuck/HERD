@@ -672,15 +672,26 @@ in `output`. For the VLAN number in the line:
   with none of the above: the VLAN was most likely the site's own, and nothing needs
   doing. An in-line retry looks the same in the runs, since a run records only its last
   attempt; its trace is in the execution log, as a WARNING with `driver_action`
-  `create_vlan` logged between that run's `started_at` and `completed_at`. When the
-  failed attempt returned failure, a timeout included, the line's action is
-  `wiring_driver_call_failed`, its `device_id` is the switch's id, and its message is
-  `Wiring driver call create_vlan on device <switch id> returned failure on attempt <n>
-  of 3`. When it raised, the action is `wiring_driver_call_raised`, which names no
-  device, so match it by time alone (another switch's `create_vlan` running at the same
-  moment can log one too). Either line means an earlier attempt may have created the
-  VLAN, so it may be HERD's. Neither line carries the VLAN number: the run's time
-  window is what ties the line to the run;
+  `create_vlan` and `device_id` the switch's id, written inside that run's window. When
+  the failed attempt returned failure, a timeout included, the line's action is
+  `wiring_driver_call_failed` and its message is `Wiring driver call create_vlan on
+  device <switch id> returned failure on attempt <n> of 3`; when it raised, the action
+  is `wiring_driver_call_raised` and its message is `Wiring driver call create_vlan
+  raised <ClassName> on attempt <n> of 3: <error text>`. Either line means an earlier
+  attempt may have created the VLAN, so it may be HERD's. To place a line in the
+  window: the log's `timestamp` is `YYYY-MM-DD HH:MM:SS`, whole seconds with the
+  fraction dropped (not rounded) and no zone, in the container's local time, which is
+  UTC: the execution image keeps its Debian base's UTC default and the compose files
+  set no zone (a deployment that sets `TZ` or mounts `/etc/localtime` shifts it); the
+  run's `started_at` and `completed_at` are UTC to the microsecond. Round both down to
+  the second and compare to the second: the line is in the window when its `timestamp`
+  is at or after the rounded `started_at` and at or before the rounded `completed_at`,
+  so a line written in the same second as `started_at` counts even though it reads as
+  earlier. Neither line carries the VLAN number, so when two runs for different VLANs
+  overlap on the same switch, device and time cannot tell their lines apart, and a
+  line inside both windows may belong to either run. With more than one execution
+  replica, "the execution log" means the logs of every replica: the line is in the log
+  of the replica that ran the call;
 - no `created` key in any `create_vlan` run's `output`: the driver does not report it,
   and HERD cannot tell; check the switch's own history.
 

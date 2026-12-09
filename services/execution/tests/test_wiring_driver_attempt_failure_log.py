@@ -9,13 +9,16 @@ a `create_vlan` that landed on a timed-out first attempt and answered `created: 
 on its retry looked exactly like a VLAN the site owned. These tests drive the helper
 with a scripted sandbox and enumerate the space: every sequence of attempt outcomes the
 helper can run (a success, a returned failure of either kind, a raise), every action
-the wiring paths retry, the device id read only from the builder-written context
-entry, and a hostile failure result whose text must reach no part of any log record.
-The reproduction through the VLAN definition path is in
-`test_nats_consumer_vlan_definitions.py`.
+the wiring paths retry, the device id taken from the caller's `device_id` argument and
+never from the context, and a hostile failure result whose text must reach no part of
+any log record. The reproduction through the VLAN definition path is in
+`test_nats_consumer_vlan_definitions.py`; each layer's own test checks that the id its
+call sites pass is the switch's (the L1, L2, L3, VLAN definition, and lost-join undo
+tests that name WIRE-DRIVER-10 in their docstrings).
 """
 
 import copy
+import inspect
 import itertools
 import json
 import logging
@@ -120,7 +123,9 @@ def _context(**field_data) -> DriverContext:
     return build_context(device, DEVICE_ID, USER_ID, RES_ID)
 
 
-async def _run(sandbox, action="create_vlan", context=None, password_keys=frozenset()):
+async def _run(
+    sandbox, action="create_vlan", context=None, password_keys=frozenset(), device_id=DEVICE_ID
+):
     with (
         no_retry_backoff(),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=sandbox),
@@ -135,6 +140,7 @@ async def _run(sandbox, action="create_vlan", context=None, password_keys=frozen
             _context() if context is None else context,
             set(password_keys),
             method_kwargs={"vlan_id": 100},
+            device_id=device_id,
         )
 
 
@@ -161,7 +167,8 @@ def _expected_lines(sequence, action, device_id=str(DEVICE_ID)):
                 )
             )
         elif kind == RAISE:
-            # The line an attempt that raised has always logged, unchanged.
+            # The line an attempt that raised has always logged, with the device id
+            # added (issue #1791); nothing else of it changed.
             lines.append(
                 (
                     logging.WARNING,
@@ -170,6 +177,7 @@ def _expected_lines(sequence, action, device_id=str(DEVICE_ID)):
                     {
                         "action": "wiring_driver_call_raised",
                         "driver_action": action,
+                        "device_id": device_id,
                         "attempt": n,
                         "error_class": "SandboxCallRaised",
                     },
@@ -221,49 +229,91 @@ async def test_every_retried_action_logs_its_returned_failures(action, caplog):
     assert _observed_lines(caplog) == _expected_lines(sequence, action)
 
 
-def _context_with_device_id_rewritten() -> DriverContext:
-    context = _context()
-    context["HERD_device_id"] = "rewritten-after-build-7c1e"
-    return context
+def test_the_device_id_is_a_required_keyword_only_argument():
+    """A call site cannot leave the device id out or pass it by position: the parameter
+    is keyword-only with no default, so a call without it raises TypeError before any
+    attempt runs."""
+    param = inspect.signature(_run_driver_with_retry).parameters["device_id"]
+    assert (param.kind, param.default, param.annotation) == (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.empty,
+        uuid.UUID,
+    )
 
 
 @pytest.mark.parametrize(
-    "context",
+    "call",
     [
         pytest.param(
-            {"HERD_device_id": "plain-dict-entry-7c1e", "HERD_ip": "10.0.0.1"}, id="plain_dict"
+            lambda: _run_driver_with_retry("/tmp/driver", "login", {}, set()), id="left_out"
         ),
-        pytest.param(_context_with_device_id_rewritten(), id="rewritten_after_build"),
-        pytest.param(DriverContext({"HERD_device_id": "unwritten-entry-7c1e"}), id="not_written"),
+        pytest.param(
+            lambda: _run_driver_with_retry("/tmp/driver", "login", {}, set(), None, DEVICE_ID),
+            id="by_position",
+        ),
     ],
 )
-async def test_the_device_id_is_logged_only_from_the_entry_the_builder_wrote(context, caplog):
-    """A context with no builder-written `HERD_device_id` (a plain dict, an entry
-    rewritten after the builder returned, an entry the builder never wrote) logs the
-    device id None: whatever value sits under that key is never logged in its place."""
-    assert "HERD_device_id" not in getattr(context, "written", frozenset())
+async def test_a_call_without_the_device_id_keyword_runs_no_attempt(call):
+    """Left out, or given by position, the device id fails the call with TypeError
+    before the sandbox is reached."""
+    sandbox = ScriptedSandbox((OK,))
+    with (
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=sandbox),
+        pytest.raises(TypeError, match="device_id|positional"),
+    ):
+        await call()
+    assert sandbox.calls == 0
+
+
+# A context entry under the device id key that is not the switch's id, with a newline
+# so a forged second log line would show.
+FORGED_ID = "forged-device-id-3e9a\nWARNING forged line"
+
+
+def _forged_written() -> DriverContext:
+    """The builder's context with its own entry replaced by a forged one that is still
+    listed in `written`, as a builder that wrote a wrong value would leave it."""
+    built = _context()
+    return DriverContext({**built, "HERD_device_id": FORGED_ID}, written=built.written)
+
+
+def _forged_after_build() -> DriverContext:
+    context = _context()
+    context["HERD_device_id"] = FORGED_ID
+    return context
+
+
+HOSTILE_CONTEXTS = [
+    pytest.param(_forged_written, id="forged_written"),
+    pytest.param(_forged_after_build, id="forged_after_build"),
+    pytest.param(lambda: {**_context(), "HERD_device_id": FORGED_ID}, id="forged_plain_dict"),
+    pytest.param(lambda: _context().copy(), id="copied_plain_dict"),
+    pytest.param(lambda: {"HERD_ip": "10.0.0.1"}, id="no_device_id_entry"),
+]
+
+
+@pytest.mark.parametrize("make_context", HOSTILE_CONTEXTS)
+async def test_the_context_changes_nothing_in_either_line(make_context, caplog):
+    """The device id is the caller's argument alone: whatever the context holds under
+    `HERD_device_id` (a forged value with a newline, listed in `written` or not, in a
+    `DriverContext` or a plain dict, a copied context, or no entry at all), both lines
+    are exactly the lines the builder's own context gives, naming the device passed."""
+    sequence = (RESULT_FAIL, RAISE, SANDBOX_FAIL)
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        await _run(ScriptedSandbox((RESULT_FAIL, OK)), context=context)
+        await _run(ScriptedSandbox(sequence))
+    baseline = _observed_lines(caplog)
+    caplog.clear()
 
-    (record,) = _records(caplog)
-    assert (record.action, record.device_id, record.attempt) == (
-        "wiring_driver_call_failed",
-        None,
-        1,
-    )
-    assert "7c1e" not in record.getMessage()
-
-
-async def test_a_field_named_like_the_device_id_is_not_what_is_logged(caplog):
-    """A device field spelled `device_id` is overwritten by the builder's own entry
-    (WIRE-DRIVER-6), so the logged id is the device's, never the field's value."""
-    context = _context(device_id="field-value-7c1e")
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
-        await _run(ScriptedSandbox((SANDBOX_FAIL, OK)), context=context)
+        await _run(ScriptedSandbox(sequence), context=make_context())
 
-    (record,) = _records(caplog)
-    assert record.device_id == str(DEVICE_ID)
-    assert "7c1e" not in record.getMessage()
+    assert _observed_lines(caplog) == baseline == _expected_lines(sequence, "create_vlan")
+    formatter = JSONFormatter("execution")
+    for record in _records(caplog):
+        assert record.device_id == str(DEVICE_ID)
+        assert "forged" not in json.dumps(record.args, default=str)
+        assert "forged" not in json.dumps(record_extras(record), default=str)
+        assert "forged" not in formatter.format(record)
 
 
 HOSTILE = "hostile-driver-text-91d4"
