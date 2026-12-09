@@ -1137,6 +1137,26 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   once converted to UTC`, never a 500. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_as_utc`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
   Pinned by: `services/reservations/tests/test_reservation_create_utc.py` (`test_the_calendar_window_is_judged_by_the_instant_in_every_form`, `test_the_calendar_answers_422_for_a_bound_with_no_utc_equivalent`)
+- **RES-CAL-5.** On the calendar page, blocks of one device row that would cover each
+  other on screen are drawn in sub-lanes (issue #1903). A block is drawn from its start
+  clamped to the window, for its clamped duration but never narrower than 0.5% of the
+  row's time track; the button carries no padding of its own (the label inside it
+  does), so it is drawn exactly that wide. Two blocks intersect when those drawn
+  extents do, judged as instants rather than percents; an extent is half-open, so two
+  blocks whose times only touch do not intersect, while two short blocks apart in time
+  can, through the minimum width. Taken in order of start, end, and id, each block gets
+  the lowest lane not held by a block it intersects, so no two blocks in one lane
+  intersect, in the day, week, and month views and at any track width, and a row has
+  as many lanes as the most blocks intersecting at one instant. A row with one lane is
+  drawn as before: a 40 px minimum track, each block inset 4 px from its top and
+  bottom. A row with N lanes has a minimum track of 40N + 4 px, its blocks 36 px tall
+  and 4 px apart, and the device label cell stretches with it. Every status is laid out
+  alike. A row's blocks stay in the answer's start-time order in the document, so the
+  tab order follows time, not lanes; their labels, colours, titles, and click (the
+  detail modal) are unchanged. The lanes are computed once per answer and window, in
+  O(n log n) for a row of n blocks. \
+  Enforced in: `frontend/src/lib/calendarLanes.ts` (`calendarBlockExtent`, `assignLanes`, `laneRowMinHeightPx`, `laneBlockPosition`); `frontend/src/pages/ReservationCalendarPage.tsx` (`buildRowLayouts`, `ReservationCalendarPage`) \
+  Pinned by: `frontend/src/test/lib/calendarLanes.test.ts` (`draws a very short block at the minimum width, and its extent says so`, `the extent in ms is the drawn percent scaled by the range, in every view`, `two equal ranges take two lanes, the lower id on top, whatever the input order`, `a partial overlap takes two lanes, the earlier start on top`, `three blocks over one instant take three lanes`, `a chain (A meets B, B meets C, A misses C) takes two lanes, not three`, `blocks whose times only touch share a lane, in every view`, `touching blocks at arbitrary instants never cross by a rounding error`, `two short blocks that miss in time but meet at the minimum width take two lanes`, `a freed lane is reused lowest first, not the one freed first`, `random rows: no two blocks in one lane intersect, lanes are lowest-free, and the count is optimal`, `a row of 3000 blocks keeps the invariant and the optimal count`, `a row grows by one 36 px block and a 4 px gap per lane`, `lanes never overlap vertically and the last ends one inset above the row's bottom`); `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`two equal ranges: two buttons at the same horizontal place in different lanes, each opening its own reservation`, `a partial overlap takes two lanes and keeps each block's own horizontal place`, `three blocks over one instant take three lanes and the row grows to hold them`, `rows with no overlap are drawn exactly as before: 40 px track, class-based position, the same left and width`, `a reservation on two devices takes a lane in each row by that row's overlaps alone`, `every status goes through the same lanes, cancelled and finished ones included`, `the blocks of a row stay in time order in the document (tab order), whatever their lanes`, `lanes are laid out once per row for an answer, not again when the page re-renders`, `a block's inset is on its label, so the button draws no wider than its width`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`)
 
 **Out of scope.** Utilization reports (`GET /reports/utilization` and its CSV) live in
 this service but belong to `operations-and-observability.md`.
