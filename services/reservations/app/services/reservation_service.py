@@ -3268,10 +3268,13 @@ class WindowConflict(LookupError):
 
     def __init__(self, conflicts: list[DeviceHolds], window_label: str):
         self.conflicts = conflicts
-        super().__init__(
+        # The refusal sentence, built here from device ids and a fixed label; the routes
+        # answer this attribute as the 409's `detail`.
+        self.detail = (
             f"Time conflict: devices {[str(h.device_id) for h in conflicts]} already reserved "
             f"in the {window_label}"
         )
+        super().__init__(self.detail)
 
 
 async def _assert_no_window_conflicts(

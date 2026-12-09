@@ -369,7 +369,7 @@ def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
         ).model_dump(mode="json")
         for h in exc.conflicts
     ]
-    return JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": conflicts})
+    return JSONResponse(status_code=409, content={"detail": exc.detail, "conflicts": conflicts})
 
 
 AVAILABILITY_VISIBILITY_UNAVAILABLE = (
