@@ -9,12 +9,19 @@ into COMPLETED, CANCELLED, or FAILED.
 
 Rows already terminal get the best value that can be shown true:
 `purpose_classify_requested_at`, which is stamped with the clock in the same
-transaction as each of the seven terminal transitions (only if it was null), or later
-by the admin backfill for terminal rows that had none. It is never earlier than the
-real end: exact for a row that ended after the stamp shipped, an upper bound for an
-older row the backfill stamped. The report counts a reservation to the earlier of
-`end_time` and `ended_at`, so a filled row can only move toward its real hours, never
-below them. A terminal row with no stamp, and every live row, stays NULL.
+transaction as a terminal transition (only if it was null), or later by the admin
+backfill for terminal rows that had none. It is never earlier than the real end. It
+is the real end for a row whose transition already stamped when the row ended: the
+release, the cancel, the failed provision result, and the sweep's auto-complete and
+dynamic timeout failure since 2026-09-04 (commit 8461ddf3), the sweep's elapsed-window
+failure since that transition was added on 2026-09-30 (#898), and the create path's
+inventory-flip failure only since 2026-10-07 (#996). On any other ended row a stamp
+can only come from the backfill and is later than the real end. The report counts a
+reservation to the earlier of `end_time` and `ended_at`, so a filled row can only move
+toward its real hours, never below them. A terminal row with no stamp, and every live
+row, stays NULL. A reservation released or cancelled early before 2026-09-04 therefore
+has no recorded real end and counts its whole booked window, or up to the backfill's
+stamp where the backfill ran before that window ended.
 
 A nullable column with no default, then one UPDATE of the terminal rows that hold a
 stamp. The UPDATE compares the status as text, never as an enum literal: `alembic

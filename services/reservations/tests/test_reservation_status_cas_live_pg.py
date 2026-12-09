@@ -26,9 +26,12 @@ through the real production functions and the real ORM models:
     pg_stat_activity (by its own `application_name`), then the second, then the holder
     commits. Postgres queues row-lock waiters on the tuple lock in arrival order, so
     the first party wins; the stored `ended_at` is its clock (each party has a
-    distinct one) and never the loser's.
+    distinct one) and never the loser's;
+  - the utilization report on the real `timestamptz` column: an `ended_at` written at
+    a non-UTC offset is counted as its instant (OPS-REPORT-2), which SQLite, keeping no
+    offset, cannot show.
 
-Asserted in every case: the row ends in exactly one terminal status, exactly one
+Asserted in every race: the row ends in exactly one terminal status, exactly one
 terminal event is staged for it, a lost create stages no reservation.created and
 makes no fork call, and no zombie ACTIVE survives a cancel that returned CANCELLED.
 
@@ -67,6 +70,7 @@ import pytest
 from app.models.outbox import OutboxEvent
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.schemas.reservation import ReservationCreate
+from app.services.reporting_service import build_utilization_report
 from app.services.reservation_service import (
     cancel_reservation,
     create_reservation,
@@ -592,4 +596,50 @@ async def test_cancel_racing_release_stores_the_winners_end(session_factory, sco
         assert (status, ended_at) == (COMPLETED, release_clock)
         assert len(await sc.events("herd.reservations.completed")) == 1
         assert await sc.events("herd.reservations.cancelled") == []
+    assert await sc.foreign_snapshot() == foreign_before
+
+
+async def test_the_report_counts_an_ended_at_written_at_an_offset_as_its_instant(
+    session_factory, scope
+):
+    """OPS-REPORT-2 on the real `timestamptz` column. A three-hour booking from 22:00
+    UTC whose `ended_at` is written at -08:00 for 00:00 UTC the next day (16:00 local on
+    the first) is read back as that instant and counted for two hours by a report built
+    in a new session. Read as its wall time, it would fall before the start and count
+    nothing. Every site stores a UTC clock, and SQLite drops the offset, so this case
+    runs here and not in test_report_real_end.py. The window is in 2001, the report
+    covers the whole table, and only this test's user's bucket is read."""
+    sc, foreign_before = scope
+    start = datetime(2001, 3, 2, 22, tzinfo=timezone.utc)
+    real_end = start + timedelta(hours=2)
+    at_offset = real_end.astimezone(timezone(timedelta(hours=-8)))
+    assert (at_offset.hour, at_offset.day) == (16, 2)
+    rid = uuid.uuid4()
+    async with session_factory() as s:
+        s.add(
+            Reservation(
+                id=rid,
+                user_id=sc.user_id,
+                device_ids=[str(d) for d in sc.device_ids],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="live pg ended_at offset",
+                start_time=start,
+                end_time=start + timedelta(hours=3),
+                ended_at=at_offset,
+                status=COMPLETED,
+            )
+        )
+        await s.commit()
+
+    status, stored = await _ended_at_of(session_factory, rid)
+    assert (status, stored) == (COMPLETED, real_end)
+    async with session_factory() as s:
+        report = await build_utilization_report(
+            s,
+            start - timedelta(days=1),
+            start + timedelta(days=2),
+            [COMPLETED],
+            include_transit=False,
+        )
+    assert [b.hours for b in report.by_user if b.user_id == sc.user_id] == [2.0]
     assert await sc.foreign_snapshot() == foreign_before

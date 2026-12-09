@@ -2,8 +2,9 @@
 
 The SQLite suite (`test_reservation_ended_at_migration.py`) pins the rule; this one runs
 the revision where the stack runs it: the native `reservationstatus` enum (the fill's
-`status IN ('COMPLETED', 'CANCELLED', 'FAILED')` compares enum values with text
-literals), a `timestamptz` column, the table qualified with `DB_SCHEMA=reservations`,
+`CAST(status AS TEXT) IN ('COMPLETED', 'CANCELLED', 'FAILED')` casts each enum value to
+text and compares it with text literals, never with an enum literal), a `timestamptz`
+column, the table qualified with `DB_SCHEMA=reservations`,
 and rows the test does not own. Inside one transaction the test seeds rows of every
 status with and without `purpose_classify_requested_at`, runs the downgrade (the
 column and every value in it are dropped), the upgrade (the column comes back and the

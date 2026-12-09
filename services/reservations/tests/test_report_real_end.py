@@ -7,7 +7,11 @@ window, `end_time` alone when `ended_at` is NULL. Pinned here:
   second after the start, at one third of the window, exactly at the end; a sweep that
   completed the row after its end (no extra hours); ended exactly at the start or
   before it (zero hours, never negative, not counted); ended before the report window
-  opens while booked into it (zero); and the window's own clips on both sides;
+  opens while booked into it (zero); and the window's own clips on both sides. Every
+  row is written in one session and the report built in a new one, so each value
+  goes through storage; the stored values are UTC, as every site writes them (an
+  `ended_at` at another offset is counted as its instant on Postgres,
+  test_reservation_status_cas_live_pg.py, since SQLite drops the offset);
 - every section takes the same hours: user, device (reserved and transit), topology
   type, day (split at UTC midnight and summing to the total), group, purpose
   (device-hours), and fleet;
@@ -46,13 +50,14 @@ TRANSIT = uuid.uuid4()
 
 
 @pytest.fixture
-async def db_session():
+async def sessions():
+    """A session factory on a private in-memory database. Each test writes its rows in
+    one session and builds the report in a new one, so every value the report reads
+    has been through storage."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as session:
-        yield session
+    yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     await engine.dispose()
 
 
@@ -128,10 +133,13 @@ _EDGES = {
         1.0,
         1,
     ),
-    "ended-at-an-offset-is-compared-as-an-instant": (
+    # Every site stores a UTC clock. SQLite keeps a datetime's wall time and drops its
+    # offset, so a value written at another offset would come back as a different
+    # instant here; that case runs on Postgres, in test_reservation_status_cas_live_pg.py.
+    "ended-at-two-hours-in-utc-across-midnight": (
         START,
         START + BOOKED,
-        (START + timedelta(hours=2)).astimezone(timezone(timedelta(hours=-8))),
+        START + timedelta(hours=2),
         2.0,
         1,
     ),
@@ -139,12 +147,14 @@ _EDGES = {
 
 
 @pytest.mark.parametrize("name", sorted(_EDGES))
-async def test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end(db_session, name):
+async def test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end(sessions, name):
     start, end, ended_at, hours, count = _EDGES[name]
-    db_session.add(_res(start, end, ended_at))
-    await db_session.commit()
+    async with sessions() as db:
+        db.add(_res(start, end, ended_at))
+        await db.commit()
 
-    report = await _report(db_session)
+    async with sessions() as db:
+        report = await _report(db)
 
     assert report.total_hours == hours
     assert report.total_hours >= 0
@@ -153,7 +163,7 @@ async def test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end(db
     assert round(sum(d.hours for d in report.by_day), 4) == hours
 
 
-async def test_every_section_counts_an_early_release_to_its_real_end(db_session):
+async def test_every_section_counts_an_early_release_to_its_real_end(sessions):
     """Booked 22:00 to 04:00 (six hours over two UTC days) on two devices with a
     confirmed category and one transit device on its fork, released at 01:00: three
     hours, two on the first day and one on the second, in every section."""
@@ -164,21 +174,23 @@ async def test_every_section_counts_an_early_release_to_its_real_end(db_session)
         device_ids=(DEVICE_A, DEVICE_B),
         purpose_category="training",
     )
-    db_session.add(row)
-    await db_session.commit()
+    async with sessions() as db:
+        db.add(row)
+        await db.commit()
 
     with patch(
         "app.services.reporting_service._fetch_transit_devices",
         new=AsyncMock(return_value={row.id: [DEVICE_A, TRANSIT]}),
     ):
-        report = await _report(
-            db_session,
-            fleet_status_filter=[ReservationStatus.COMPLETED],
-            fleet_devices=[
-                {"id": str(d), "name": f"d{i}", "status": "AVAILABLE"}
-                for i, d in enumerate((DEVICE_A, DEVICE_B, TRANSIT))
-            ],
-        )
+        async with sessions() as db:
+            report = await _report(
+                db,
+                fleet_status_filter=[ReservationStatus.COMPLETED],
+                fleet_devices=[
+                    {"id": str(d), "name": f"d{i}", "status": "AVAILABLE"}
+                    for i, d in enumerate((DEVICE_A, DEVICE_B, TRANSIT))
+                ],
+            )
 
     assert report.total_hours == 3.0
     assert [(b.user_id, b.hours) for b in report.by_user] == [(USER, 3.0)]

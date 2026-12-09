@@ -235,7 +235,7 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   only if it left `PENDING_PROVISION` or `ACTIVE`, then requests a fork archive (a
   no-op for a `PENDING` row, which has no fork). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_cancel_reservation_archives_fork`)
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_cancel_reservation_archives_fork`); `services/reservations/tests/test_reservation_ended_at.py` (`test_site_cancel_that_loses_its_first_attempt_stores_the_clock_read_before_it`)
 - **RES-RELEASE-3.** Release on any status other than `ACTIVE` answers 200 with the
   reservation unchanged. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`) \
@@ -288,9 +288,15 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   cycle's `now` for the sweep's auto-complete, its elapsed-window failure, and its
   dynamic timeout failure, the instant those rows were selected against, so a
   completion records a time at or after `end_time`. A cancel before the window opens
-  records a time before `start_time`. \
+  records a time before `start_time`. That no other code writes the column is checked
+  by an AST scan of `services/reservations/app/` only, which classifies every call of
+  the two helpers however it is spelled and fails on a terminal claim without a time,
+  a live claim with one, any other use of a helper's name, and a write of the column
+  in one of the forms its docstring lists (`_EndedAtScan`); the same docstring lists
+  what it cannot see, such as a column name built at run time or a row list built in
+  another function. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`, `create_reservation`, `apply_provision_result`, `cancel_reservation`, `release_reservation`); `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`, `_run_expiration_cycle`); `services/reservations/app/models/reservation.py` (`ended_at`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`) \
-  Pinned by: `services/reservations/tests/test_reservation_ended_at.py` (`test_a_claim_into_each_terminal_status_writes_the_time_it_is_given`, `test_a_claim_into_a_terminal_status_without_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_with_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_leaves_ended_at_null`, `test_a_lost_claim_keeps_the_winners_time`, `test_the_provision_wrapper_passes_the_time_through_and_refuses_the_same_mistakes`, `test_site_create_flip_failure_stores_the_create_clock`, `test_site_provision_result_failure_stores_the_callback_clock`, `test_site_cancel_from_each_live_status_stores_the_request_clock`, `test_site_cancel_of_a_row_that_has_not_started_stores_a_time_before_its_start`, `test_site_release_stores_the_request_clock_before_end_time`, `test_the_sweeps_three_terminal_sites_store_the_cycle_clock`, `test_create_into_a_live_status_leaves_ended_at_null`, `test_create_of_a_dynamic_booking_and_its_successful_callback_leave_ended_at_null`, `test_the_sweeps_live_sites_leave_ended_at_null`, `test_a_patch_same_status_claim_leaves_ended_at_null`, `test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended_at`, `test_the_guard_fails_each_way_of_skipping_or_bypassing_the_time`, `test_the_guard_passes_honest_claims_and_reads`, `test_the_guard_counts_each_honest_terminal_claim_once`); `services/reservations/tests/test_report_real_end.py` (`test_release_and_cancel_answer_and_store_the_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_release_racing_the_sweep_stores_the_winners_end`, `test_cancel_racing_release_stores_the_winners_end`); `services/reservations/tests/test_reservation_ended_at_migration.py` (`test_upgrade_fills_exactly_the_ended_rows_that_hold_a_stamp`, `test_the_fill_leaves_a_value_already_set`, `test_downgrade_drops_the_column_and_keeps_the_rows_and_a_second_upgrade_fills_again`, `test_upgrade_honours_db_schema`, `test_offline_sql_on_postgres_is_one_add_one_fill_and_one_drop`, `test_the_fill_names_every_terminal_status_and_no_other`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0022_is_the_head_revising_0021`); `services/reservations/tests/test_reservation_ended_at_migration_live_pg.py` (`test_migration_0022_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
+  Pinned by: `services/reservations/tests/test_reservation_ended_at.py` (`test_a_claim_into_each_terminal_status_writes_the_time_it_is_given`, `test_a_claim_into_a_terminal_status_without_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_with_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_leaves_ended_at_null`, `test_a_lost_claim_keeps_the_winners_time`, `test_the_provision_wrapper_passes_the_time_through_and_refuses_the_same_mistakes`, `test_site_create_flip_failure_stores_the_create_clock`, `test_site_provision_result_failure_stores_the_callback_clock`, `test_site_cancel_from_each_live_status_stores_the_request_clock`, `test_site_cancel_that_loses_its_first_attempt_stores_the_clock_read_before_it`, `test_site_cancel_of_a_row_that_has_not_started_stores_a_time_before_its_start`, `test_site_release_stores_the_request_clock_before_end_time`, `test_the_sweeps_three_terminal_sites_store_the_cycle_clock`, `test_create_into_a_live_status_leaves_ended_at_null`, `test_create_of_a_dynamic_booking_and_its_successful_callback_leave_ended_at_null`, `test_the_sweeps_live_sites_leave_ended_at_null`, `test_a_patch_same_status_claim_leaves_ended_at_null`, `test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended_at`, `test_the_guard_fails_each_way_of_skipping_or_bypassing_the_time`, `test_a_function_named_like_a_helper_is_exempt_only_at_the_top_of_the_helpers_module`, `test_the_guard_passes_honest_claims_and_reads`, `test_the_guard_counts_each_honest_terminal_claim_once`); `services/reservations/tests/test_report_real_end.py` (`test_release_and_cancel_answer_and_store_the_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_release_racing_the_sweep_stores_the_winners_end`, `test_cancel_racing_release_stores_the_winners_end`); `services/reservations/tests/test_reservation_ended_at_migration.py` (`test_upgrade_fills_exactly_the_ended_rows_that_hold_a_stamp`, `test_the_fill_leaves_a_value_already_set`, `test_downgrade_drops_the_column_and_keeps_the_rows_and_a_second_upgrade_fills_again`, `test_upgrade_honours_db_schema`, `test_offline_sql_on_postgres_is_one_add_one_fill_and_one_drop`, `test_the_fill_names_every_terminal_status_and_no_other`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0022_is_the_head_revising_0021`); `services/reservations/tests/test_reservation_ended_at_migration_live_pg.py` (`test_migration_0022_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 
 ## 5. API surface
 
@@ -2064,11 +2070,19 @@ None.
   `end_time` for an elapsed-window failure. The default report counts only `COMPLETED`
   rows (OPS-REPORT-3). Telling these rows apart needs the status the row left, which is
   not recorded. Recorded with issue #1938 (its open question 2, the default taken).
-- `ended_at` on a row that ended before migration 0022 is `purpose_classify_requested_at`,
-  which is the real end for a row that ended after that stamp shipped and later than the
-  real end for an older row the admin backfill stamped; an ended row with neither is null
-  and the report counts it to `end_time`. The report's minimum with `end_time` keeps
-  either from adding hours. Recorded in the docstring of migration 0022.
+- `ended_at` on a row that ended before migration 0022 is its `purpose_classify_requested_at`,
+  written in the same transaction as the transition that ended the row, if that
+  transition stamped when it ran, and otherwise later, by the admin backfill. It is the
+  real end for a release, a cancel, a failed provision result, a sweep auto-complete, or
+  a sweep dynamic timeout failure from 2026-09-04 (commit 8461ddf3) on, a sweep
+  elapsed-window failure from 2026-09-30 (#898, when that transition was added) on, and
+  a create-path inventory-flip failure only from 2026-10-07 (#996) on; on any other
+  ended row a stamp came from the backfill and is later than the real end. An ended row
+  with no stamp is null and the report counts it to `end_time`. The report's minimum
+  with `end_time` keeps a late stamp from adding hours. A reservation released or
+  cancelled early before 2026-09-04 therefore has no recorded real end and counts its
+  whole booked window, or up to the backfill's stamp where the backfill ran before that
+  window ended. Recorded in the docstring of migration 0022.
 - The v1 facade (`integration.md`) does not carry `ended_at`; its reservation view is
   frozen and adding the field is a decision of its own (issue #1938, open question 3).
 
