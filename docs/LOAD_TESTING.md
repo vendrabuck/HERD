@@ -262,116 +262,155 @@ exit code to 1, never to 0, so request errors fail the run exactly as before. On
 run given `--p95-budgets` is judged: the OIDC sign-in load, `make test-load-ui`, and a
 hand-run locust are not.
 
-### How the table was derived
+### How the table is derived
 
-`tests/load/p95_budgets.py` derives it, never by hand, from five green nightly runs
-after the AI mock landed (#1637), as the owner decided on 2026-11-28: 47543791190,
-47494446751, 47463940732, 47411582689, and 47401653627 (2026-12-04 and 2026-12-05,
-all on main). Those runs predate the stats artifact, so the p95 values were read from
-the percentile table each run's log prints after its last `Shutting down (exit code
-0)` line. For a row present in all five runs:
+`tests/load/p95_budgets.py` derives it, never by hand, from every green nightly on
+main that carries the `nightly-load-stats` artifact, as the owner decided on
+2026-12-08 (issue #1739). A run counts only when `gh` reports it as a run of the
+`Nightly` workflow on `main` whose conclusion is `success`: a red, cancelled, or
+unfinished run, or a run on another branch, is never counted, even when it uploaded
+the artifact. The runs' stats are kept in the store, `tests/unit/fixtures/load_p95/`
+(each run's `load_stats.csv`, unchanged, as `<run id>.csv`, and `runs.json` with each
+run's id, start time, commit, branch, workflow, and conclusion). The table lists every
+run it was derived from, with its start time and commit, and every budgeted row's
+p95 in each run. For each row any stored run recorded:
 
-- budget = max(ceil(1.5 x the median of its five p95 values), 250 ms), when the row
-  has at least 21 requests in every run;
-- a row with fewer requests in any run is not budgeted (`too_few_requests`). Locust's
-  p95 of 20 requests or fewer is the slowest single request (its percentile walks
-  down from the top and stops at the first request), so for such a row the "p95" is
-  one request's time, not a percentile. From 21 to 40 requests it is the second
-  slowest, which is where most budgeted rows sit, so the 21-request minimum is a
-  floor on what the number means, not a promise that it is a stable percentile.
+- budget = max(ceil(1.5 x the worst of its p95 values), 250 ms), rounded up to a
+  whole ms, when the row has at least 21 requests in every run;
+- a row with fewer requests in any run, a run that did not record it counting as 0,
+  is not budgeted (`too_few_requests`). Locust's p95 of 20 requests or fewer is the
+  slowest single request (its percentile walks down from the top and stops at the
+  first request), so for such a row the "p95" is one request's time, not a
+  percentile. From 21 to 40 requests it is the second slowest, which is where four of
+  the eight budgeted rows sit in most runs, so the 21-request minimum is a floor on what the number means,
+  not a promise that it is a stable percentile.
 
 A budgeted row is judged in every run whatever its request count in that run; a row
 under `too_few_requests` or not in the table passes.
 
-| Row | p95 in the five runs (ms) | Median | Budget |
-|---|---|---|---|
-| `GET /api/cabling/topologies?limit=50` | 62, 56, 78, 94, 31 | 62 | 250 |
-| `GET /api/inventory/devices` | 35, 54, 100, 51, 23 | 51 | 250 |
-| `GET /api/notifications/notifications/unread-count` | 12, 12, 16, 12, 9 | 12 | 250 |
-| `GET /api/reservations/` | 42, 34, 53, 17, 21 | 34 | 250 |
-| `POST /api/acl/check/batch` | 55, 45, 64, 31, 25 | 45 | 250 |
-| `POST /api/auth/login` | 640, 630, 620, 530, 520 | 620 | 930 |
-| `POST /api/auth/login [429 attempt limit]` | 7, 6, 7, 6, 4 | 6 | 250 |
+Why 1.5 times the worst green run. A budget must fail on a regression and never on
+noise. The worst green p95 of a row is noise the stack has already been seen to make
+on a GitHub runner, so a budget 1.5 times above it fails a run only when the row is
+half as slow again as the slowest green run measured. The first table (issue #1305)
+took 1.5 times the median of five runs; that gave the login 930 ms, and the green run
+47720867091 then measured 790 ms, 1.18 times under it. With the worst value as the
+base, a green run added to the store can only keep or raise a budget, never lower it.
 
-Why the floor and the request minimum, from the data: 61 rows appear in all five
-runs. With 1.5 x the median alone, 43 of their 305 values would have failed the budget
-derived from them, every one of the five runs at least once, and so would every one of
-eight other green nightlies checked against that table (47551951765 and 46816115260 on
-main, 47389830287, 46749927881, 46739513380, 46739509137, 46724858270, and
-46612425926 on branches). A GitHub runner's p95 for a fast endpoint moves between
-about 10 and 140 ms from run to run, and a row of 16 requests (the bulk connection
-create) reached 1100 ms in one of those green runs (46749927881).
+The table is derived from at least five runs. One run is one draw of a noisy number:
+if the green runs' p95 values of a row are exchangeable, the chance that the next
+green run is slower than the worst of n runs is 1 / (n + 1), so a table from one run
+is beaten by every other run half the time, and from five runs at most one time in
+six; the 1.5 margin covers how far past the worst such a run lands.
 
-The floor is 250 ms. The first table used 150 ms; judged against 40 green nightlies
-(the five, the eight above, and 27 earlier ones), two rows came within 7 percent of
-it: `GET /api/cabling/topologies?limit=50` at 140 ms (run 46739513380) and
-`GET /api/reservations/` at 140 ms (run 46081688251). The judged number is the second
-slowest of about 35 requests, and its tail is fat. At 250 ms the worst green p95 of
-every row at the floor has at least 1.79 times headroom, and even the slowest single
-request of every such row stays at or under 250 ms in all 40 runs, which also covers a
-run in which such a row falls under 21 requests. None of the 40 nightlies, and none
-of the nine gate runs below, fails the table.
+The 250 ms floor is from issue #1305. The first table used 150 ms; judged against 40
+green nightlies, two rows came within 7 percent of it
+(`GET /api/cabling/topologies?limit=50` at 140 ms in run 46739513380 and
+`GET /api/reservations/` at 140 ms in run 46081688251). The floor only ever raises a
+budget, so every budget is still at least 1.5 times its row's worst green p95.
 
-What the check catches, from those 40 runs. A fixed delay added to every request of a
+The table of 2026-12-09, from the 15 green nightlies on main with the artifact
+(47590563897 of 2026-12-06 to 48180810493 of 2026-12-08; the 185 older green
+nightlies the listing returned all ran before #1305 merged, so they have no artifact):
+
+| Row | Worst green p95 (ms), run | Budget before #1739 (ms) | Budget (ms) | Headroom over the worst |
+|---|---|---|---|---|
+| `GET /api/cabling/topologies?limit=50` | 106, 47604703592 | 250 | 250 | 2.36x |
+| `GET /api/inventory/devices` | 56, 47964917796 | 250 | 250 | 4.46x |
+| `GET /api/inventory/devices/[id]` | 79, 47720867091 | none | 250 | 3.16x |
+| `GET /api/notifications/notifications/unread-count` | 17, 47739123125 | 250 | 250 | 14.7x |
+| `GET /api/reservations/` | 80, 47964917796 | 250 | 250 | 3.12x |
+| `POST /api/acl/check/batch` | 53, 47739123125 | 250 | 250 | 4.72x |
+| `POST /api/auth/login` | 790, 47720867091 | 930 | 1185 | 1.50x |
+| `POST /api/auth/login [429 attempt limit]` | 9, 47604703592 | 250 | 250 | 27.8x |
+
+The login is the one budget the rule raised (930 to 1185 ms), and the device detail
+row is budgeted for the first time (it had no fixed name before #1305, so the first
+table's runs never recorded it); every other budget stayed at the floor. The p95 of
+each row in each run is in `tests/load/p95_budgets.json`.
+
+What the check catches, from those 15 runs. A fixed delay added to every request of a
 row moves its p95 by the same amount, so it fails a run once it is more than the
 budget minus that run's p95; "every run" below is the budget minus the smallest p95
-of the 40. A slowdown by a factor f multiplies the p95 by f, so it fails a run once f
+of the 15. A slowdown by a factor f multiplies the p95 by f, so it fails a run once f
 is more than the budget over that run's p95: "every run" divides by the smallest p95
-of the 40, "half the runs" by their median. Locust rounds a time over 100 ms to 10 ms,
+of the 15, "half the runs" by their median. Locust rounds a time over 100 ms to 10 ms,
 so each edge holds to a few ms.
 
-| Row | Budget (ms) | Worst green p95 of 40 (ms) | Headroom | Delay that fails every run | Slowdown that fails every run | Slowdown that fails half |
-|---|---|---|---|---|---|---|
-| `GET /api/cabling/topologies?limit=50` | 250 | 140 | 1.79x | over 219 ms | over 8.1x | over 4.4x |
-| `GET /api/inventory/devices` | 250 | 100 | 2.50x | over 227 ms | over 10.9x | over 5.9x |
-| `GET /api/notifications/notifications/unread-count` | 250 | 16 | 15.6x | over 245 ms | over 50x | over 22.7x |
-| `GET /api/reservations/` | 250 | 140 | 1.79x | over 235 ms | over 16.7x | over 9.1x |
-| `POST /api/acl/check/batch` | 250 | 67 | 3.73x | over 226 ms | over 10.4x | over 6.5x |
-| `POST /api/auth/login` | 930 | 710 | 1.31x | over 490 ms | over 2.1x | over 1.7x |
-| `POST /api/auth/login [429 attempt limit]` | 250 | 11 | 22.7x | over 247 ms | over 83x | over 50x |
+| Row | Budget (ms) | Delay that fails every run | Slowdown that fails every run | Slowdown that fails half |
+|---|---|---|---|---|
+| `GET /api/cabling/topologies?limit=50` | 250 | over 221 ms | over 8.6x | over 5.4x |
+| `GET /api/inventory/devices` | 250 | over 230 ms | over 12.5x | over 6.6x |
+| `GET /api/inventory/devices/[id]` | 250 | over 243 ms | over 35.7x | over 17.9x |
+| `GET /api/notifications/notifications/unread-count` | 250 | over 243 ms | over 35.7x | over 25x |
+| `GET /api/reservations/` | 250 | over 231 ms | over 13.2x | over 9.6x |
+| `POST /api/acl/check/batch` | 250 | over 236 ms | over 17.9x | over 10.9x |
+| `POST /api/auth/login` | 1185 | over 735 ms | over 2.6x | over 2.1x |
+| `POST /api/auth/login [429 attempt limit]` | 250 | over 246 ms | over 62.5x | over 50x |
 
-So a deliberate 2 s delay on any one of the seven rows fails every one of the 40 runs
-(each row's smallest p95 plus 2000 ms is at least 2003 ms, over every budget); on a
-row at the floor a delay of 300 ms does too, and on the login one of 500 ms. A
-slowdown is caught only once it is large: a threefold slowdown of the device list
-fails 1 of the 40 runs and a fourfold one 5, and a 50 percent slowdown of the login
-fails 13. The 54 rows that run too rarely in one minute are not judged at all, nor
-are the rows the five runs did not have (docs/GAPS.md names the busiest of both). A
-longer run would let more rows in; the owner kept the run at one minute.
+So a deliberate 2 s delay on any one of the eight rows fails every one of the 15 runs
+(each row's smallest p95 plus 2000 ms is at least 2004 ms, over every budget); on a
+row at the floor a delay of 250 ms does too, and on the login one of 740 ms. A
+slowdown is caught only once it is large: a threefold slowdown of the topology list
+fails 3 of the 15 runs and a fivefold one of the device list 1, and on the login a 50
+percent slowdown fails none (790 x 1.5 is the budget itself, which passes) and a
+twofold one 4. The 61 rows that run too rarely in one minute are not judged at all
+(docs/GAPS.md names the busiest of them). A longer run would let more rows in; the
+owner kept the run at one minute.
 
 One table serves the nightly and the gate. The gate runs on a faster host: in the nine
 `make everything` runs of 2026-11-29 to 2026-12-05 on the 32-core build host the
-login p95 was 340 to 370 ms against its 930 ms budget and every other budgeted row was
-at most 90 ms against 250 ms, so budgets from GitHub runners only ever pass more easily
-there. Nothing scales the budgets for a host busy with other work: a run that fails a
-budget names the row, its p95, and its budget, and a failure that does not repeat on
-a second `make test-load` was the host, not the code.
+login p95 was 340 to 370 ms and every other budgeted row was at most 90 ms, so
+budgets from GitHub runners only ever pass more easily there. Nothing scales the
+budgets for a host busy with other work: a run that fails a budget names the row, its
+p95, and its budget, and a failure that does not repeat on a second `make test-load`
+was the host, not the code.
 
-### Deriving the table again
+### Refreshing the data
 
-After a change that moves latency on purpose, or once five green nightlies carry the
-`nightly-load-stats` artifact, derive the table from five green nightly runs:
+When new green nightlies exist (after a change that moves latency on purpose, or
+before the newest runs' artifacts expire after 30 days), refresh the store and the
+table:
 
 ```bash
-uv run python tests/load/p95_budgets.py <run id> <run id> <run id> <run id> <run id> \
-  --save-dir tests/unit/fixtures/load_p95
+uv run python tests/load/p95_budgets.py
 ```
 
-It refuses a run that is not a successful `Nightly` run, reads each run's
-`load_stats.csv` from its artifact (or, for an older run, its log), writes
-`tests/load/p95_budgets.json` with the run ids and the date, and keeps what it read
-under `tests/unit/fixtures/load_p95/` (remove the old runs' files there):
-`tests/unit/test_load_p95_budgets.py` derives the table again from those files and
-fails when it differs from the checked-in one. `--source RUN_ID=PATH` reads a saved
-log or CSV instead of fetching the run, and then nothing checks that the run was a
-green nightly: only use it for a run you checked yourself.
+It only reads GitHub, through these `gh` commands:
 
-The first table had no stats under the fixed row names (issue #1305 gave the device
-detail and the calendar requests one name each), so a table derived from runs that
-carry the `nightly-load-stats` artifact will hold NEW budgeted rows, such as
-`GET /api/inventory/devices/[id]` and `GET /api/reservations/calendar`. A reviewer of
-that change should expect them and read each new row as a tightening: a row that
-passed unjudged before can now fail a run.
+```bash
+gh run list --workflow nightly.yml --branch main --status success --limit 200 \
+  --json databaseId,createdAt,headSha,headBranch,workflowName,conclusion
+gh api --paginate "repos/{owner}/{repo}/actions/artifacts?name=nightly-load-stats&per_page=100" \
+  --jq '.artifacts[] | select(.expired | not) | .workflow_run.id'
+gh run download <run id> --name nightly-load-stats --dir <a temporary directory>
+```
+
+The first lists the green Nightly runs on main (a record that is not green is named
+and dropped all the same); the second, the runs whose artifact has not expired; the
+third runs once for each green run with a live artifact that the store does not hold
+yet. Each such run's `load_stats.csv` goes into the store and its record into
+`runs.json`; then the table is derived from every run in the store, old and new, and
+written to `tests/load/p95_budgets.json`, and the command prints how many green runs
+it skipped for having no live artifact and each budgeted row's worst p95 and budget.
+A refresh that fails (fewer than five runs, an artifact without `load_stats.csv`, a
+store that does not match its manifest) writes nothing. Commit the table and the
+store together: `tests/unit/test_load_p95_budgets.py` derives the table again from
+the store and fails on any difference. `--offline` derives from the store alone,
+without `gh`. Never run a load test or a stack to refresh: the data are the
+nightlies'.
+
+A run stays in the store after its artifact expires, so a budget never drops because
+GitHub deleted a file. To drop runs on purpose (after a change that made a row
+faster), remove their CSV files and their records in `runs.json` and derive again
+with `--offline`; the pull request says why.
+
+The table and the locustfile must name the same rows: the unit tests fail on a row of
+the table the locustfile does not send, and on a row the locustfile sends that no
+stored run recorded, unless `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py` names
+it with the reason. A pull request that adds a request names its row there; the
+refresh after the nightlies ran it brings the row in, and the test then asks for the
+entry to be removed. Each newly budgeted row is a tightening: a row that passed
+unjudged before can now fail a run.
 
 ## Where the stats are kept
 
@@ -414,7 +453,9 @@ To add a new scenario:
 6. Give a request whose path carries an id, or whose query parameters change from
    call to call, a fixed `name=` (`/api/inventory/devices/[id]`), so its stats row is
    the same in every run; `tests/unit/test_load_p95_budgets.py` fails on one that has
-   none. A new row runs unbudgeted (`p95 no budget`) until the table is derived again.
+   none. A new row runs unbudgeted (`p95 no budget`) until the data are refreshed, and
+   until then needs an entry in `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`
+   ("Refreshing the data" above).
 
 Run a short smoke before committing:
 

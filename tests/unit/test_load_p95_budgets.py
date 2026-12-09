@@ -1,19 +1,30 @@
-"""The locust load test's per-endpoint p95 budgets (issue #1305).
+"""The locust load test's per-endpoint p95 budgets (issues #1305 and #1739).
 
 `tests/load/p95_budgets.py` reads locust stats, derives the budget table
-`tests/load/p95_budgets.json`, and judges a run against it; the locustfile's
-`--p95-budgets` option and `quitting` listener apply it when `make test-load` runs.
-These tests pin, without a stack:
+`tests/load/p95_budgets.json` from every green main nightly kept in its store, and
+judges a run against it; the locustfile's `--p95-budgets` option and `quitting`
+listener apply it when `make test-load` runs. These tests pin, without a stack:
 
 - the judging rules, row by row (under, at, and over the budget, a budgeted row with
   no requests or missing, a row with no budget, a known row with too few requests);
-- the derivation rules (the margin, the floor, the request minimum, rows missing
-  from a run) and that the checked-in table is exactly what the derivation gives
-  from the five runs it names, whose stats are kept under
-  `tests/unit/fixtures/load_p95/` (the `log_excerpt` of each run's nightly log);
-- reading a log (the last locust run only, which must have exited 0) and a stats
-  CSV, and fetching a run through a fake `gh` (refused unless a successful Nightly
-  run; the artifact's CSV first, the log second);
+- the derivation rule: a budget is max(ceil(1.5 x the worst p95), 250 ms), checked
+  at its boundaries and for every worst value from 0 to 3000 ms; the request minimum;
+  a row missing from a run counting as 0 requests; any number of runs from five up,
+  and fewer refused; a slower green run raising a budget and a faster one leaving it;
+  a run that is not a green main nightly (red, cancelled, unfinished, another branch,
+  another workflow) refused, never counted;
+- that every budget of the checked-in table is that rule applied to the p95 values
+  the table itself lists, that the table is exactly what the derivation gives from
+  every run of the store (`tests/unit/fixtures/load_p95/`: the artifacts'
+  `load_stats.csv` files and `runs.json`), that every stored run is green, and that
+  every stored run passes the table;
+- the store (what it writes it reads back; a listed run without its CSV, a file the
+  manifest does not list, or files without a manifest are refused);
+- the refresh through a fake `gh`: the run listing asks for green Nightly runs on
+  main and drops any other record, only runs with a live artifact are downloaded,
+  stored runs stay when their artifact has expired, `--offline` calls no `gh`, and a
+  refused refresh writes neither the table nor the store;
+- reading a log (the last locust run only, which must have exited 0) and a stats CSV;
 - the listener on real locust objects, in a subprocess so gevent's monkey patching
   stays out of this process: the option parses, the p95 it judges is the one locust
   prints and writes to its CSV, a row over its budget or without requests sets the
@@ -28,9 +39,11 @@ These tests pin, without a stack:
   built in a variable counts as variable, a `params=` value that is a name is taken
   as computed, and a call that forwards `**kwargs` (the `_auth_*` wrappers) is left
   to its callers;
-- that every budgeted row of the table is a row some request of the locustfile
-  produces, so a renamed budgeted request fails here and not only at the next nightly
-  (how the scan reads a row, and its limits, are in the comment above those tests).
+- that the table and the locustfile name the same rows, both ways: a row the
+  locustfile sends that no stored run recorded fails unless `NOT_IN_THE_DATA` names
+  it with a reason, a row of the table (budgeted or not) the locustfile does not send
+  fails, and so does a stale `NOT_IN_THE_DATA` entry (how the scan reads a row, and
+  its limits, are in the comment above those tests).
 
 What these tests do NOT prove: that a real load run on a real stack stays inside the
 budgets. That is the nightly's and the gate's load step (NOT RUN here, no stack).
@@ -77,7 +90,7 @@ Row = pb.Row
 def _table(budgets: dict[str, int], too_few: tuple[str, ...] = ()) -> dict:
     return {
         "budgets": {key: {"budget_ms": ms} for key, ms in budgets.items()},
-        "too_few_requests": {key: {"requests": [1] * pb.RUNS} for key in too_few},
+        "too_few_requests": {key: {"requests": [1] * pb.MIN_RUNS} for key in too_few},
     }
 
 
@@ -172,87 +185,193 @@ def test_the_verdict_table_lists_every_row_with_its_numbers():
 # --- Deriving the table ------------------------------------------------------------
 
 
+def _ceil_margin(worst: int) -> int:
+    """1.5 x worst rounded up to a whole ms, in integers (not the module's float)."""
+    return -(-3 * worst // 2)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
-        ([6, 6, 7, 6, 4], pb.FLOOR_MS),
+        ([6, 9, 4, 5, 4], pb.FLOOR_MS),
         ([166, 166, 166, 166, 166], pb.FLOOR_MS),
-        ([167, 167, 167, 167, 167], 251),
-        ([201, 1, 1, 500, 900], 302),
-        ([640, 630, 620, 530, 520], 930),
+        ([1, 1, 1, 1, 167], 251),
+        ([201, 1, 1, 1, 1], 302),
+        ([550, 520, 660, 560, 450, 550, 570, 470, 790, 640, 540, 560, 680, 550, 560], 1185),
     ],
-    ids=["tiny", "just-under-the-floor", "just-over-the-floor", "rounded-up", "login"],
+    ids=["tiny", "just-under-the-floor", "worst-alone-over-the-floor", "rounded-up", "login"],
 )
-def test_a_budget_is_the_margin_times_the_median_but_never_below_the_floor(values, expected):
+def test_a_budget_is_the_margin_times_the_worst_value_rounded_up_never_below_the_floor(
+    values, expected
+):
     assert (pb.MARGIN, pb.FLOOR_MS) == (1.5, 250)
     assert pb.budget_ms(values) == expected
 
 
-def _runs(per_run: list[dict[str, Row]]) -> dict[str, dict[str, Row]]:
-    return {str(100 + n): rows for n, rows in enumerate(per_run)}
+def test_every_budget_is_at_least_the_margin_times_the_worst_and_less_than_a_ms_over():
+    for worst in range(0, 3001):
+        budget = pb.budget_ms([0, worst // 2, worst])
+        assert budget >= 1.5 * worst
+        assert budget == max(_ceil_margin(worst), pb.FLOOR_MS), worst
+
+
+def _run(n: int, **changes) -> pb.Run:
+    fields = {
+        "id": str(1000 + n),
+        "created_at": f"2026-12-01T{n:02d}:00:00Z",
+        "head_sha": f"{n:040x}",
+        "branch": "main",
+        "workflow": "Nightly",
+        "conclusion": "success",
+    }
+    return pb.Run(**{**fields, **changes})
+
+
+def _derive(per_run: list[dict[str, Row]], changes: dict[int, dict] | None = None) -> dict:
+    changes = changes or {}
+    pairs = [(_run(n, **changes.get(n, {})), rows) for n, rows in enumerate(per_run)]
+    return pb.derive(pairs, "2026-12-09")
 
 
 def test_derive_budgets_rows_with_enough_requests_in_every_run_and_lists_the_rest():
     many, few, partial = "GET /many", "GET /few", "GET /partial"
     per_run = []
-    for n in range(pb.RUNS):
+    for n in range(6):
         rows = {
-            many: Row(pb.MIN_REQUESTS + n, [300, 100, 200, 500, 400][n]),
+            many: Row(pb.MIN_REQUESTS + n, [300, 100, 200, 500, 400, 450][n]),
             few: Row(pb.MIN_REQUESTS - 1 if n == 3 else 50, 10),
         }
         if n:
             rows[partial] = Row(100, 10)
         per_run.append(rows)
-    runs = _runs(per_run)
-    table = pb.derive(runs, {i: "run log" for i in runs}, "2026-12-05")
+    table = _derive(per_run)
     assert table["budgets"] == {
         many: {
-            "requests": [21, 22, 23, 24, 25],
-            "p95_ms": [300, 100, 200, 500, 400],
-            "median_ms": 300,
-            "budget_ms": 450,
+            "requests": [21, 22, 23, 24, 25, 26],
+            "p95_ms": [300, 100, 200, 500, 400, 450],
+            "worst_ms": 500,
+            "worst_run": "1003",
+            "budget_ms": 750,
         }
     }
-    assert table["too_few_requests"] == {few: {"requests": [50, 50, 50, 20, 50]}}
-    assert [run["id"] for run in table["runs"]] == list(runs)
-    assert (table["margin"], table["floor_ms"], table["min_requests"]) == (1.5, 250, 21)
+    assert table["too_few_requests"] == {
+        few: {"requests": [50, 50, 50, 20, 50, 50]},
+        partial: {"requests": [0, 100, 100, 100, 100, 100]},
+    }
+    assert [run["id"] for run in table["runs"]] == [str(1000 + n) for n in range(6)]
+    assert table["runs"][0] == {
+        "id": "1000",
+        "created_at": "2026-12-01T00:00:00Z",
+        "head_sha": f"{0:040x}",
+    }
+    assert (table["margin"], table["floor_ms"], table["min_requests"], table["min_runs"]) == (
+        1.5,
+        250,
+        21,
+        5,
+    )
     assert json.loads(pb.dump_table(table)) == table
 
 
-@pytest.mark.parametrize("count", [4, 6])
-def test_derive_refuses_any_other_number_of_runs(count):
-    runs = _runs([{KEY: Row(30, 10)}] * count)
-    with pytest.raises(ValueError, match=f"exactly 5 runs, not {count}"):
-        pb.derive(runs, {i: "x" for i in runs}, "2026-12-05")
+@pytest.mark.parametrize("count", [0, 1, 4])
+def test_derive_refuses_fewer_runs_than_the_minimum(count):
+    with pytest.raises(ValueError, match=f"at least 5 green runs, not {count}"):
+        _derive([{KEY: Row(30, 10)}] * count)
 
 
-def _fixture_runs(table: dict) -> dict[str, dict[str, Row]]:
-    runs = {}
-    for run in table["runs"]:
-        paths = [FIXTURES / f"{run['id']}.{ext}" for ext in ("csv", "txt")]
-        found = [path for path in paths if path.is_file()]
-        assert len(found) == 1, f"keep the stats of run {run['id']} under {FIXTURES}"
-        runs[run["id"]] = pb.parse_stats(found[0].read_text())
-    return runs
+@pytest.mark.parametrize("count", [5, 6, 15, 40])
+def test_derive_takes_every_run_it_is_given_from_the_minimum_up(count):
+    table = _derive([{KEY: Row(30, 10 + n)} for n in range(count)])
+    assert len(table["runs"]) == count
+    assert table["budgets"][KEY]["p95_ms"] == [10 + n for n in range(count)]
+    assert table["budgets"][KEY]["worst_ms"] == 10 + count - 1
 
 
-def test_the_checked_in_table_is_what_the_derivation_gives_from_its_five_runs():
+def test_a_slower_green_run_raises_a_budget_and_a_faster_one_never_lowers_it():
+    base = [{KEY: Row(30, ms)} for ms in (300, 400, 200, 350, 100)]
+    before = _derive(base)["budgets"][KEY]
+    slower = _derive([*base, {KEY: Row(30, 500)}])["budgets"][KEY]
+    faster = _derive([*base, {KEY: Row(30, 5)}])["budgets"][KEY]
+    assert (before["worst_ms"], before["budget_ms"], before["worst_run"]) == (400, 600, "1001")
+    assert (slower["worst_ms"], slower["budget_ms"], slower["worst_run"]) == (500, 750, "1005")
+    assert (faster["worst_ms"], faster["budget_ms"], faster["worst_run"]) == (400, 600, "1001")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"conclusion": "failure"},
+        {"conclusion": "cancelled"},
+        {"conclusion": ""},
+        {"branch": "fix/some-branch"},
+        {"workflow": "CI"},
+    ],
+    ids=["red", "cancelled", "unfinished", "other-branch", "other-workflow"],
+)
+def test_derive_never_counts_a_run_that_is_not_a_green_main_nightly(changes):
+    per_run = [{KEY: Row(30, 10)}] * 5 + [{KEY: Row(30, 9000)}]
+    with pytest.raises(ValueError, match="run 1005 is a .*; only green runs count"):
+        _derive(per_run, {5: changes})
+    assert _run(5, **changes).not_green() is not None
+    assert _run(5).not_green() is None
+
+
+def test_derive_refuses_a_run_given_twice():
+    pairs = [(_run(n), {KEY: Row(30, 10)}) for n in range(5)]
+    with pytest.raises(ValueError, match="a run is given twice"):
+        pb.derive([*pairs, pairs[0]], "2026-12-09")
+
+
+def test_derive_orders_the_runs_by_their_start_time():
+    pairs = [(_run(n), {KEY: Row(30, 10 * (n + 1))}) for n in range(5)]
+    table = pb.derive(list(reversed(pairs)), "2026-12-09")
+    assert [run["id"] for run in table["runs"]] == ["1000", "1001", "1002", "1003", "1004"]
+    assert table["budgets"][KEY]["p95_ms"] == [10, 20, 30, 40, 50]
+
+
+def test_every_budget_of_the_checked_in_table_is_the_rule_applied_to_its_own_data():
     table = json.loads(TABLE_PATH.read_text())
-    runs = _fixture_runs(table)
-    sources = {run["id"]: run["source"] for run in table["runs"]}
-    again = pb.derive(runs, sources, table["derived_on"])
+    ids = [run["id"] for run in table["runs"]]
+    assert len(ids) >= pb.MIN_RUNS and len(set(ids)) == len(ids)
+    assert (table["margin"], table["floor_ms"], table["min_requests"]) == (1.5, 250, 21)
+    assert table["budgets"]
+    for key, entry in table["budgets"].items():
+        assert len(entry["p95_ms"]) == len(entry["requests"]) == len(ids), key
+        assert min(entry["requests"]) >= table["min_requests"], key
+        worst = max(entry["p95_ms"])
+        assert entry["worst_ms"] == worst, key
+        assert entry["worst_run"] == ids[entry["p95_ms"].index(worst)], key
+        assert entry["budget_ms"] >= 1.5 * worst, key
+        assert entry["budget_ms"] == max(_ceil_margin(worst), table["floor_ms"]), key
+    for key, entry in table["too_few_requests"].items():
+        assert len(entry["requests"]) == len(ids), key
+        assert min(entry["requests"]) < table["min_requests"], key
+    assert not set(table["budgets"]) & set(table["too_few_requests"])
+
+
+def test_the_checked_in_table_is_what_the_derivation_gives_from_every_stored_run():
+    table = json.loads(TABLE_PATH.read_text())
+    stored = pb.read_store(FIXTURES)
+    again = pb.derive([(run, rows) for run, rows, _ in stored], table["derived_on"])
     assert again == table
     assert TABLE_PATH.read_text() == pb.dump_table(again)
-    assert sorted(path.stem for path in FIXTURES.iterdir()) == sorted(runs)
+    assert sorted(path.name for path in FIXTURES.iterdir()) == sorted(
+        [pb.MANIFEST, *(f"{run.id}.csv" for run, _, _ in stored)]
+    )
 
 
-def test_the_checked_in_table_loads_and_its_own_runs_pass_it():
+def test_every_stored_run_is_a_green_main_nightly():
+    stored = pb.read_store(FIXTURES)
+    assert len(stored) >= pb.MIN_RUNS
+    assert [run.not_green() for run, _, _ in stored] == [None] * len(stored)
+
+
+def test_the_checked_in_table_loads_and_every_stored_run_passes_it():
     table = pb.load_table(TABLE_PATH)
-    assert len(table["budgets"]) >= 5
     assert "POST /api/auth/login" in table["budgets"]
-    for rows in _fixture_runs(table).values():
+    for run, rows, _ in pb.read_store(FIXTURES):
         verdict = pb.evaluate(table, rows)
-        assert not verdict.failed, verdict.failure_lines()
+        assert not verdict.failed, (run.id, verdict.failure_lines())
 
 
 @pytest.mark.parametrize(
@@ -264,6 +383,57 @@ def test_load_table_refuses_a_table_without_whole_ms_budgets(tmp_path, text):
     path.write_text(text)
     with pytest.raises(ValueError):
         pb.load_table(path)
+
+
+# --- The store of runs -------------------------------------------------------------
+
+CSV_HEAD = "Type,Name,Request Count,95%\n"
+
+
+def _csv(rows: dict[str, Row]) -> str:
+    lines = [
+        f"{key.split(' ', 1)[0]},{key.split(' ', 1)[1]},{r.requests},{r.p95_ms}"
+        for key, r in rows.items()
+    ]
+    return CSV_HEAD + "\n".join(lines) + "\n,Aggregated,1,1\n"
+
+
+def _stored(count: int, ms: int = 100) -> list:
+    out = []
+    for n in range(count):
+        rows = {KEY: Row(30, ms + n)}
+        out.append((_run(n), rows, _csv(rows)))
+    return out
+
+
+def test_the_store_reads_back_what_it_wrote(tmp_path):
+    runs = _stored(5)
+    pb.write_store(tmp_path, list(reversed(runs)))
+    assert pb.read_store(tmp_path) == runs
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        ["runs.json", *(f"{1000 + n}.csv" for n in range(5))]
+    )
+
+
+def test_an_absent_or_empty_store_holds_no_runs(tmp_path):
+    assert pb.read_store(tmp_path / "missing") == []
+    assert pb.read_store(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        (lambda d: (d / "1002.csv").unlink(), "run 1002 is listed in runs.json but has no CSV"),
+        (lambda d: (d / "47401653627.txt").write_text("old"), "files runs.json does not list"),
+        (lambda d: (d / "runs.json").unlink(), "holds files but no runs.json"),
+    ],
+    ids=["listed-run-without-csv", "stray-file", "no-manifest"],
+)
+def test_the_store_refuses_files_its_manifest_does_not_match(tmp_path, damage, message):
+    pb.write_store(tmp_path, _stored(5))
+    damage(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        pb.read_store(tmp_path)
 
 
 # --- Reading locust stats ----------------------------------------------------------
@@ -323,15 +493,6 @@ def test_parse_log_refuses_what_is_not_a_green_run_s_table(lines, message):
         pb.parse_log("\n".join(lines))
 
 
-def test_log_excerpt_keeps_exactly_what_parse_log_reads():
-    text = "\n".join(_PREFIX + line for line in ["a", *_locust_tail(0, _LOAD_ROWS), "after"])
-    excerpt = pb.log_excerpt(text)
-    assert pb.parse_log(excerpt) == pb.parse_log(text)
-    assert excerpt.splitlines()[0].endswith("Shutting down (exit code 0)")
-    assert excerpt.splitlines()[-1].split()[-13] == "Aggregated"
-    assert "after" not in excerpt and "req/s" not in excerpt
-
-
 def test_parse_stats_csv_reads_request_rows_and_skips_the_aggregate():
     header = (
         "Type,Name,Request Count,Failure Count,Median Response Time,Average Response Time,"
@@ -347,87 +508,175 @@ def test_parse_stats_csv_reads_request_rows_and_skips_the_aggregate():
             ",Aggregated,22,0,10,11,3,22,9,0.3,0,10,11,12,14,18,21,22,22,22,22,22",
         ]
     )
-    assert pb.parse_stats(text) == {
+    assert pb.parse_stats_csv(text) == {
         "GET /api/cabling/topologies [search, owner, sort]": Row(22, 21)
     }
     with pytest.raises(ValueError, match="not a locust stats CSV"):
         pb.parse_stats_csv("a,b\n1,2\n")
 
 
+def _record(n: int, **changes) -> dict:
+    run = _run(n)
+    record = {
+        "databaseId": int(run.id),
+        "createdAt": run.created_at,
+        "headSha": run.head_sha,
+        "headBranch": run.branch,
+        "workflowName": run.workflow,
+        "conclusion": run.conclusion,
+    }
+    return {**record, **changes}
+
+
 class FakeGh:
-    def __init__(self, info: dict, csv_text: str | None, log: str):
-        self.info, self.csv_text, self.log, self.calls = info, csv_text, log, []
+    """`gh` for the refresh: the run listing, the live artifacts, and each download."""
+
+    def __init__(self, listed: list[dict], live: dict[str, str | None]):
+        self.listed, self.live, self.calls = listed, live, []
 
     def __call__(self, args: list[str]) -> str:
-        self.calls.append(args[:3])
+        self.calls.append(args)
+        if args[:2] == ["run", "list"]:
+            return json.dumps(self.listed)
+        if args[0] == "api":
+            return "".join(f"{run_id}\n" for run_id in sorted(self.live))
         if args[:2] == ["run", "download"]:
-            if self.csv_text is None:
-                raise RuntimeError("no artifact")
-            Path(args[args.index("--dir") + 1], pb.STATS_CSV).write_text(self.csv_text)
+            text = self.live[args[2]]
+            if text is not None:
+                Path(args[args.index("--dir") + 1], pb.STATS_CSV).write_text(text)
             return ""
-        if "--json" in args:
-            return json.dumps(self.info)
-        return self.log
+        raise AssertionError(f"unexpected gh call {args}")
+
+    def downloaded(self) -> list[str]:
+        return [args[2] for args in self.calls if args[:2] == ["run", "download"]]
 
 
-GREEN = {"conclusion": "success", "workflowName": "Nightly"}
-LOG = "\n".join(_locust_tail(0, _LOAD_ROWS))
+def _live(count: int, ms: int = 100, first: int = 0) -> dict[str, str]:
+    return {str(1000 + n): _csv({KEY: Row(30, ms + n)}) for n in range(first, first + count)}
+
+
+def test_list_green_runs_asks_gh_for_green_main_nightlies_and_drops_any_other_record():
+    listed = [
+        _record(0),
+        _record(1, conclusion="failure"),
+        _record(2, headBranch="fix/x"),
+        _record(3, workflowName="CI"),
+        _record(4),
+    ]
+    gh = FakeGh(listed, {})
+    green, refused = pb.list_green_runs(gh)
+    assert gh.calls == [
+        [
+            "run",
+            "list",
+            "--workflow",
+            "nightly.yml",
+            "--branch",
+            "main",
+            "--status",
+            "success",
+            "--limit",
+            "200",
+            "--json",
+            "databaseId,createdAt,headSha,headBranch,workflowName,conclusion",
+        ]
+    ]
+    assert [run.id for run in green] == ["1000", "1004"]
+    assert green[0] == _run(0)
+    assert [line.split(" is ")[0] for line in refused] == ["run 1001", "run 1002", "run 1003"]
+    assert all(line.endswith(": not counted") for line in refused)
+
+
+def test_live_artifact_runs_lists_the_unexpired_stats_artifacts_in_one_call():
+    gh = FakeGh([], {"7": None, "9": None})
+    assert pb.live_artifact_runs(gh) == {"7", "9"}
+    assert gh.calls == [
+        [
+            "api",
+            "--paginate",
+            "repos/{owner}/{repo}/actions/artifacts?name=nightly-load-stats&per_page=100",
+            "--jq",
+            ".artifacts[] | select(.expired | not) | .workflow_run.id",
+        ]
+    ]
+
+
+def test_fetch_stats_refuses_an_artifact_without_the_stats_csv():
+    with pytest.raises(RuntimeError, match="run 7: the nightly-load-stats artifact has no"):
+        pb.fetch_stats("7", FakeGh([], {"7": None}))
+    assert pb.fetch_stats("8", FakeGh([], {"8": "x"})) == "x"
+
+
+def _refresh(tmp_path, gh, *extra) -> tuple[int, Path, Path]:
+    out, store = tmp_path / "table.json", tmp_path / "store"
+    code = pb.main(
+        ["--store", str(store), "--out", str(out), "--date", "2026-12-09", *extra], gh=gh
+    )
+    return code, out, store
+
+
+def test_a_refresh_counts_every_green_run_with_a_live_artifact_and_nothing_else(tmp_path, capsys):
+    live = _live(5)
+    live["1005"] = _csv({KEY: Row(30, 9000)})  # a red run's artifact: never read
+    listed = [_record(n) for n in range(5)] + [
+        _record(5, conclusion="failure"),
+        _record(6),  # green, but its artifact is gone
+    ]
+    gh = FakeGh(listed, live)
+    code, out, store = _refresh(tmp_path, gh)
+    assert code == 0, capsys.readouterr().err
+    table = json.loads(out.read_text())
+    assert [run["id"] for run in table["runs"]] == ["1000", "1001", "1002", "1003", "1004"]
+    assert table["budgets"][KEY]["worst_ms"] == 104
+    assert sorted(gh.downloaded()) == ["1000", "1001", "1002", "1003", "1004"]
+    assert [run.id for run, _, _ in pb.read_store(store)] == [run["id"] for run in table["runs"]]
+    printed = capsys.readouterr().out
+    assert "run 1005 is a 'failure' run of 'Nightly' on 'main'" in printed
+    assert "1 green runs from 1006 to 1006 have no live nightly-load-stats artifact" in printed
+    assert "5 green runs (5 new)" in printed
+
+
+def test_a_refresh_keeps_stored_runs_never_reads_them_again_and_adds_slower_ones(tmp_path, capsys):
+    store = tmp_path / "store"
+    pb.write_store(store, _stored(5, ms=100))
+    listed = [_record(n) for n in range(6)]
+    # 1001 to 1004 expired; 1000's artifact is still live, with other numbers in it,
+    # and must not be read again: the store's copy is the one that counts.
+    live = {"1000": _csv({KEY: Row(30, 5000)}), "1005": _csv({KEY: Row(30, 300)})}
+    gh = FakeGh(listed, live)
+    code, out, _ = _refresh(tmp_path, gh)
+    assert code == 0, capsys.readouterr().err
+    table = json.loads(out.read_text())
+    assert len(table["runs"]) == 6
+    assert table["budgets"][KEY]["p95_ms"] == [100, 101, 102, 103, 104, 300]
+    assert (table["budgets"][KEY]["worst_run"], table["budgets"][KEY]["budget_ms"]) == ("1005", 450)
+    assert gh.downloaded() == ["1005"]
+    assert len(pb.read_store(store)) == 6
+
+
+def test_an_offline_refresh_calls_no_gh(tmp_path):
+    pb.write_store(tmp_path / "store", _stored(5))
+    gh = FakeGh([], {})
+    code, out, _ = _refresh(tmp_path, gh, "--offline")
+    assert (code, gh.calls) == (0, [])
+    assert len(json.loads(out.read_text())["runs"]) == 5
 
 
 @pytest.mark.parametrize(
-    "info",
+    ("live", "message"),
     [
-        {"conclusion": "failure", "workflowName": "Nightly"},
-        {"conclusion": "success", "workflowName": "CI"},
+        (_live(4), "at least 5 green runs, not 4"),
+        ({**_live(4), "1004": None}, "run 1004: the nightly-load-stats artifact has no"),
     ],
-    ids=["red-nightly", "green-ci"],
+    ids=["too-few-runs", "artifact-without-csv"],
 )
-def test_fetch_run_refuses_anything_but_a_successful_nightly(info):
-    gh = FakeGh(info, None, LOG)
-    with pytest.raises(RuntimeError, match="not a successful 'Nightly' run"):
-        pb.fetch_run("1", gh)
-    assert gh.calls == [["run", "view", "1"]]
-
-
-def test_fetch_run_reads_the_artifact_csv_first_and_the_log_otherwise():
-    csv_text = "Type,Name,Request Count,95%\nPOST,/api/auth/login,100,600\n,Aggregated,100,600\n"
-    rows, source, name, kept = pb.fetch_run("7", FakeGh(GREEN, csv_text, LOG))
-    assert (rows, source, name, kept) == (
-        {"POST /api/auth/login": Row(100, 600)},
-        "nightly-load-stats/load_stats.csv",
-        "7.csv",
-        csv_text,
-    )
-    rows, source, name, kept = pb.fetch_run("7", FakeGh(GREEN, None, LOG))
-    assert (rows, source, name) == (pb.parse_log(LOG), "run log", "7.txt")
-    assert kept == pb.log_excerpt(LOG)
-
-
-def test_main_writes_the_table_and_keeps_what_it_read(tmp_path):
-    out, keep = tmp_path / "table.json", tmp_path / "kept"
-    saved = tmp_path / "saved.txt"
-    saved.write_text(LOG)
-    ids = ["1", "2", "3", "4", "5"]
-    code = pb.main(
-        [
-            *ids,
-            "--source",
-            f"5={saved}",
-            "--out",
-            str(out),
-            "--save-dir",
-            str(keep),
-            "--date",
-            "2026-12-05",
-        ],
-        gh=FakeGh(GREEN, None, LOG),
-    )
-    assert code == 0
-    table = json.loads(out.read_text())
-    assert table["derived_on"] == "2026-12-05"
-    assert table["runs"][4] == {"id": "5", "source": "saved file saved.txt"}
-    assert sorted(path.name for path in keep.iterdir()) == ["1.txt", "2.txt", "3.txt", "4.txt"]
-    assert table["budgets"]["POST /api/auth/login"]["budget_ms"] == 960
+def test_a_refused_refresh_writes_nothing(tmp_path, capsys, live, message):
+    gh = FakeGh([_record(n) for n in range(5)], live)
+    code, out, store = _refresh(tmp_path, gh)
+    assert code == 1
+    assert message in capsys.readouterr().err
+    assert not out.exists()
+    assert not store.exists()
 
 
 def test_main_dates_the_table_with_the_utc_day_when_no_date_is_given(tmp_path):
@@ -438,32 +687,18 @@ def test_main_dates_the_table_with_the_utc_day_when_no_date_is_given(tmp_path):
         local = datetime(2026, 12, 4, 23, 30, tzinfo=timezone(timedelta(hours=-8)))
         return local.astimezone(tz)
 
-    out = tmp_path / "t.json"
-    code = pb.main(
-        ["1", "2", "3", "4", "5", "--out", str(out)], gh=FakeGh(GREEN, None, LOG), clock=clock
-    )
-    assert code == 0
+    store, out = tmp_path / "store", tmp_path / "t.json"
+    pb.write_store(store, _stored(5))
+    argv = ["--offline", "--store", str(store), "--out", str(out)]
+    assert pb.main(argv, gh=FakeGh([], {}), clock=clock) == 0
     assert json.loads(out.read_text())["derived_on"] == "2026-12-05"
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [["1", "2", "3", "4"], ["1", "2", "3", "4", "4"], ["1", "2", "3", "4", "5", "--source", "9=x"]],
-    ids=["four-runs", "repeated-run", "source-for-another-run"],
-)
-def test_main_refuses_a_bad_command_line(argv, tmp_path):
+def test_main_refuses_a_run_id_on_the_command_line(tmp_path):
     with pytest.raises(SystemExit) as exit_info:
-        pb.main([*argv, "--out", str(tmp_path / "t.json")], gh=FakeGh(GREEN, None, LOG))
+        pb.main(["47720867091", "--out", str(tmp_path / "t.json")], gh=FakeGh([], {}))
     assert exit_info.value.code == 2
     assert not (tmp_path / "t.json").exists()
-
-
-def test_main_reports_a_refused_run_and_writes_nothing(tmp_path, capsys):
-    out = tmp_path / "t.json"
-    code = pb.main(["1", "2", "3", "4", "5", "--out", str(out)], gh=FakeGh({}, None, LOG))
-    assert code == 1
-    assert "not a successful 'Nightly' run" in capsys.readouterr().err
-    assert not out.exists()
 
 
 # --- The listener on real locust objects -------------------------------------------
@@ -614,7 +849,10 @@ def test_the_listener_passes_a_run_at_its_budgets_and_reports_a_new_row(listener
     assert green["exit_code"] is None
     assert ["INFO"] * 2 == [level for level, _ in green["messages"]]
     assert green["messages"][0][1].startswith("p95 no budget: GET /api/brand/new: p95 9000 ms")
-    assert green["messages"][1][1].startswith("p95 budgets: 7 budgeted, 7 within, 0 over")
+    count = len(json.loads(TABLE_PATH.read_text())["budgets"])
+    assert green["messages"][1][1].startswith(
+        f"p95 budgets: {count} budgeted, {count} within, 0 over"
+    )
     assert green["report"].splitlines()[0] == green["messages"][1][1]
     assert (tmp / "green_p95_budgets.txt").is_file()
 
@@ -844,30 +1082,42 @@ def test_the_name_scan_flags_exactly_the_unstable_calls(snippet, flagged):
     assert bool(_unstable_requests(snippet)) is flagged
 
 
-# --- Every budgeted row is one the locustfile produces ------------------------------
+# --- The table and the locustfile name the same rows --------------------------------
 #
-# Load runs in no per-PR CI job, so a budgeted request renamed in the locustfile would
-# pass every unit test and fail only the next nightly or gate ("recorded no
-# requests"). This scan reads the stats rows the locustfile can produce and fails when
-# a budgeted row is not among them. A request's row is `METHOD name`, where:
+# The budgets come from the rows the nightlies recorded, so the table and the
+# locustfile must name the same rows. Load runs in no per-PR CI job: without these
+# tests a renamed budgeted request would fail only the next nightly or gate ("recorded
+# no requests"), a new or renamed request would run unbudgeted with nobody told, and a
+# row the locustfile stopped sending would stay in the table. The scan reads the rows
+# the locustfile can send, and the tests fail on a row it sends that is in neither the
+# table nor `NOT_IN_THE_DATA` (tests/load/p95_budgets.py), on a row of the table,
+# budgeted or not, that it does not send, and on an entry of `NOT_IN_THE_DATA` that the
+# table holds or the locustfile does not send. A request's row is `METHOD name`, where:
 #
 # - the method is the requester's (`_auth_get` is GET, `client.post` is POST), or, for
 #   `client.request(method, ...)`, its first argument when that is a constant, and any
 #   method when it is not;
-# - the name is its `name=` keyword when that is a string constant or a module-level
-#   string constant (`NAME = "..."` at the top of the file); else, with no `name=`, its
-#   path (a constant or a module-level constant) plus, for a `params=` dict whose keys
-#   and values are all constants, `?` and the query requests builds from it;
+# - the name is its `name=` keyword when that is a string constant, a module-level
+#   string constant (`NAME = "..."` at the top of the file), or a name the function
+#   holding the call assigns one string constant and nothing else; else, with no
+#   `name=`, its path (read the same way) plus, for a `params=` dict whose keys and
+#   values are all constants, `?` and the query requests builds from it;
 # - a `<x>.request_meta["name"] = <constant>` assignment (how `_login_limited` records
-#   a 429 under LOGIN_LIMITED_NAME) produces that name under any method.
+#   a 429 under LOGIN_LIMITED_NAME) produces that name under any method;
+# - `OversizedBodySender` names its request with an f-string over
+#   `OVERSIZED_BODY_ROUTES`, which the scan cannot read: the tests read that tuple (a
+#   literal) and build the two names of each route, but only while the locustfile holds
+#   that exact f-string line, so a changed name template fails every such row.
 #
-# Limits: a request whose name or path is computed (an f-string, a parameter, a local
-# variable, a call) produces no row the scan can read, so a budgeted row produced only
-# that way fails the scan even though the run would record it; give such a request a
-# constant `name=`. The scan does not know whether the code that sends a request runs
-# (a task that returns early, a class left out of the run): it proves the row can be
-# produced, not that the run produces it. Only the budgeted rows are checked; a renamed
-# `too_few_requests` row passes as a row with no budget.
+# Limits: a request whose name or path is computed any other way (another f-string, a
+# parameter, a call) produces no row the scan can read, so a row sent only that way
+# fails the reverse test even though the run records it; give such a request a
+# constant `name=`. Requests sent through `_expect` (the OIDC sign-in chain, which runs
+# only in its own phase, writes `oidc_stats.csv`, and is not in the data) are not read.
+# The scan does not know whether the code that sends a request runs (a task that
+# returns early, a class left out of the run): it proves a row can be sent, not that a
+# run sends it, which is why a row no green run recorded is named in `NOT_IN_THE_DATA`
+# with its reason.
 
 _METHOD_OF = {
     "_auth_get": "GET",
@@ -900,14 +1150,48 @@ def _string(node: ast.AST | None, strings: dict[str, str]) -> str | None:
     return None
 
 
+def _function_scopes(tree: ast.Module, module: dict[str, str]) -> dict[int, dict[str, str]]:
+    """For each node inside a function, the strings it can read: the names that
+    function assigns exactly one string constant and nothing else, and the module's
+    names it does not assign at all. An inner function's scope wins over its outer
+    function's."""
+    scopes: dict[int, dict[str, str]] = {}
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        values: dict[str, set] = {}
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        constant = isinstance(node.value, ast.Constant) and isinstance(
+                            node.value.value, str
+                        )
+                        values.setdefault(target.id, set()).add(
+                            node.value.value if constant else None
+                        )
+        local = {
+            name: next(iter(found))
+            for name, found in values.items()
+            if len(found) == 1 and None not in found
+        }
+        strings = {name: v for name, v in module.items() if name not in values}
+        strings.update(local)
+        for node in ast.walk(func):
+            scopes[id(node)] = strings
+    return scopes
+
+
 def _produced_rows(source: str) -> set[tuple[str | None, str]]:
     """(method, name) for every stats row the source can produce; method None is any."""
     from urllib.parse import urlencode
 
     tree = ast.parse(source)
-    strings = _module_strings(tree)
+    module = _module_strings(tree)
+    scope = _function_scopes(tree, module)
     rows: set[tuple[str | None, str]] = set()
     for node in ast.walk(tree):
+        strings = scope.get(id(node), module)
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if (
@@ -1007,6 +1291,27 @@ def test_renaming_a_budgeted_request_in_the_real_locustfile_is_caught():
             False,
         ),
         ('P = "/api/x"\nself._auth_get(P)', "GET /api/x", True),
+        (
+            'def f():\n    n = "/api/x [n]"\n    self._auth_get(p, name=n)',
+            "GET /api/x [n]",
+            True,
+        ),
+        (
+            'def f():\n    n = "/api/x [n]"\ndef g():\n    self._auth_get(p, name=n)',
+            "GET /api/x [n]",
+            False,
+        ),
+        (
+            'def f(c):\n    n = "/api/x [n]"\n    if c:\n        n = "/api/y"\n'
+            "    self._auth_get(p, name=n)",
+            "GET /api/x [n]",
+            False,
+        ),
+        (
+            'N = "/api/x [n]"\ndef f():\n    N = g()\n    self._auth_get(p, name=N)',
+            "GET /api/x [n]",
+            False,
+        ),
         ('self._auth_get(f"/api/x/{i}")', "GET /api/x/{i}", False),
         ('self._auth_get("/api/x", params={"limit": 50})', "GET /api/x?limit=50", True),
         ('self._auth_get("/api/x", params={"limit": 50})', "GET /api/x", False),
@@ -1028,3 +1333,170 @@ def test_renaming_a_budgeted_request_in_the_real_locustfile_is_caught():
 )
 def test_the_produced_row_scan_reads_exactly_the_rows_a_request_names(snippet, key, produced):
     assert (_budgeted_rows_not_produced(snippet, [key]) == []) is produced
+
+
+_OVERSIZED_NAME_LINE = (
+    "name = f\"{path} [413 over the body limit{', chunked' if chunked else ''}]\""
+)
+
+
+def _oversized_rows(source: str) -> set[tuple[str, str]]:
+    """The two rows of each route in OVERSIZED_BODY_ROUTES, while the locustfile still
+    names them with exactly the f-string these names are built from; else none."""
+    if _OVERSIZED_NAME_LINE not in source:
+        return set()
+    for node in ast.parse(source).body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "OVERSIZED_BODY_ROUTES"
+        ):
+            routes = ast.literal_eval(node.value)
+            return {
+                (method, f"{path} [413 over the body limit{suffix}]")
+                for method, path in routes
+                for suffix in ("", ", chunked")
+            }
+    return set()
+
+
+def _sent_rows(source: str) -> set[tuple[str | None, str]]:
+    return _produced_rows(source) | _oversized_rows(source)
+
+
+def _sends(rows: set[tuple[str | None, str]], key: str) -> bool:
+    method, name = key.split(" ", 1)
+    return (method, name) in rows or (None, name) in rows
+
+
+def _sent_but_not_in_the_data(source: str, table: dict, not_in_data) -> list[str]:
+    known = set(table["budgets"]) | set(table["too_few_requests"]) | set(not_in_data)
+    names = {key.split(" ", 1)[1] for key in known}
+    missing = []
+    for method, name in sorted(_sent_rows(source), key=lambda row: (row[1], row[0] or "")):
+        if method is None:
+            if name not in names:
+                missing.append(f"* {name}")
+        elif f"{method} {name}" not in known:
+            missing.append(f"{method} {name}")
+    return missing
+
+
+def _in_the_data_but_not_sent(source: str, table: dict) -> list[str]:
+    rows = _sent_rows(source)
+    keys = sorted(set(table["budgets"]) | set(table["too_few_requests"]))
+    return [key for key in keys if not _sends(rows, key)]
+
+
+def test_every_row_the_locustfile_sends_is_in_the_data_or_named_as_not_in_it():
+    table = json.loads(TABLE_PATH.read_text())
+    missing = _sent_but_not_in_the_data(LOCUSTFILE.read_text(), table, pb.NOT_IN_THE_DATA)
+    assert missing == [], (
+        f"rows {missing} are sent by tests/load/locustfile.py but no run of the store "
+        "recorded them: refresh the store and the table once the nightlies ran them "
+        '(docs/LOAD_TESTING.md, "Refreshing the data"), and until then name each in '
+        "NOT_IN_THE_DATA in tests/load/p95_budgets.py with the reason"
+    )
+
+
+def test_every_row_of_the_data_is_one_the_locustfile_sends():
+    missing = _in_the_data_but_not_sent(LOCUSTFILE.read_text(), json.loads(TABLE_PATH.read_text()))
+    assert missing == [], (
+        f"rows {missing} of tests/load/p95_budgets.json are sent by no request of "
+        "tests/load/locustfile.py: rename the request back, or remove the runs that "
+        "recorded the old name from the store and derive the table again"
+    )
+
+
+def _stale_not_in_the_data(source: str, table: dict, not_in_data) -> list[str]:
+    rows = _sent_rows(source)
+    data = set(table["budgets"]) | set(table["too_few_requests"])
+    stale = []
+    for key, reason in sorted(not_in_data.items()):
+        if not str(reason).strip():
+            stale.append(f"{key}: no reason given")
+        if not _sends(rows, key):
+            stale.append(f"{key}: the locustfile no longer sends it")
+        if key in data:
+            stale.append(f"{key}: in the data now, remove it from NOT_IN_THE_DATA")
+    return stale
+
+
+def test_every_row_named_as_not_in_the_data_is_sent_and_still_not_in_it():
+    stale = _stale_not_in_the_data(LOCUSTFILE.read_text(), _real_table(), pb.NOT_IN_THE_DATA)
+    assert stale == []
+
+
+def test_the_oversized_body_rows_are_read_from_the_routes_and_the_name_line():
+    source = LOCUSTFILE.read_text()
+    assert source.count(_OVERSIZED_NAME_LINE) == 1
+    rows = _oversized_rows(source)
+    assert len(rows) == 24
+    assert ("PUT", "/api/config/settings [413 over the body limit, chunked]") in rows
+    changed = source.replace(_OVERSIZED_NAME_LINE, _OVERSIZED_NAME_LINE.replace("413 over", "413,"))
+    assert _oversized_rows(changed) == set()
+
+
+def _real_table() -> dict:
+    return json.loads(TABLE_PATH.read_text())
+
+
+def test_a_new_request_in_the_real_locustfile_fails_until_it_is_in_the_data_or_named():
+    source = LOCUSTFILE.read_text()
+    old = 'self._auth_get("/api/reservations/")'
+    assert source.count(old) == 1
+    added = source.replace(old, f'{old}\n        self._auth_get("/api/brand/new")')
+    table = _real_table()
+    assert _sent_but_not_in_the_data(source, table, pb.NOT_IN_THE_DATA) == []
+    assert _sent_but_not_in_the_data(added, table, pb.NOT_IN_THE_DATA) == ["GET /api/brand/new"]
+    named = {**pb.NOT_IN_THE_DATA, "GET /api/brand/new": "added before any nightly ran it"}
+    assert _sent_but_not_in_the_data(added, table, named) == []
+    measured = {
+        **table,
+        "too_few_requests": {**table["too_few_requests"], "GET /api/brand/new": {}},
+    }
+    assert _sent_but_not_in_the_data(added, measured, pb.NOT_IN_THE_DATA) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "gone"),
+    [
+        (
+            'name="/api/inventory/devices [config load device]"',
+            'name="/api/inventory/devices [config device]"',
+            "POST /api/inventory/devices [config load device]",
+        ),
+        (
+            'name = "/api/inventory/devices/[id] [config load device]"',
+            'name = "/api/inventory/devices/[id] [config device]"',
+            "DELETE /api/inventory/devices/[id] [config load device]",
+        ),
+        (
+            '("POST", "/api/v1/webhooks"),\n',
+            "",
+            "POST /api/v1/webhooks [413 over the body limit, chunked]",
+        ),
+    ],
+    ids=["module-call-name", "function-local-name", "oversized-route"],
+)
+def test_a_row_of_the_data_the_real_locustfile_stops_sending_is_caught(old, new, gone):
+    source = LOCUSTFILE.read_text()
+    assert source.count(old) == 1
+    table = _real_table()
+    assert _in_the_data_but_not_sent(source, table) == []
+    assert gone in _in_the_data_but_not_sent(source.replace(old, new), table)
+
+
+def test_a_stale_not_in_the_data_entry_is_caught_every_way():
+    source, table = LOCUSTFILE.read_text(), _real_table()
+    key = next(iter(pb.NOT_IN_THE_DATA))
+    measured = {**table, "too_few_requests": {**table["too_few_requests"], key: {}}}
+    assert _stale_not_in_the_data(source, measured, pb.NOT_IN_THE_DATA) == [
+        f"{key}: in the data now, remove it from NOT_IN_THE_DATA"
+    ]
+    gone = {"DELETE /api/never/sent": "a reason"}
+    assert _stale_not_in_the_data(source, table, gone) == [
+        "DELETE /api/never/sent: the locustfile no longer sends it"
+    ]
+    assert _stale_not_in_the_data(source, table, {key: " "}) == [f"{key}: no reason given"]
