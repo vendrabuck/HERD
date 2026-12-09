@@ -14,7 +14,10 @@ them is left afterwards:
 - the call interrupted by a `BaseException` (a cancellation, an interrupt) while it
   waits on the child, and a cancellation of the coroutine that awaits the worker
   thread the call runs on;
-- a manual execute through the route whose arguments cannot be written;
+- a retry through the route of a stored run whose arguments cannot be written (an
+  execute's own arguments are bounded before any run or driver call, CFG-EXEC-18; a
+  run stored before that bound holds the arguments it was sent, and its retry hands
+  them to the sandbox, CFG-RUN-9);
 - every way a real child ends: it answers, the driver raises, it exits with a
   status, it outlives the timeout, the driver removes the files itself (a file
   already gone is not an error);
@@ -42,6 +45,7 @@ from unittest.mock import AsyncMock
 import pytest
 from app.database import Base, get_db
 from app.main import app
+from app.models.execution_run import ExecutionRun
 from app.routers import executions as ex_router
 from app.routers.executions import get_current_user_payload
 from app.services import driver_sandbox
@@ -52,6 +56,7 @@ from app.services.driver_sandbox import (
     execute_driver_method,
 )
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.timeout(60)
@@ -467,11 +472,12 @@ def test_a_call_file_replaced_by_a_directory_raises_and_leaves_only_that_directo
     shutil.rmtree(directory)
 
 
-# --- through the route: a manual execute whose arguments cannot be written ---
+# --- through the route: a retry of a stored run whose arguments cannot be written ---
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 ADMIN_PAYLOAD = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
+DEVICE_ID = str(uuid.uuid4())
 
 
 @pytest.fixture
@@ -492,20 +498,49 @@ async def admin_client():
         await conn.run_sync(Base.metadata.drop_all)
 
 
-def _nested_json(depth: int) -> str:
-    return '{"commands": ' + "[" * depth + "]" * depth + "}"
+async def _seed_failed_run(input_params: dict) -> str:
+    """A FAILED run row written through the session, as a run stored before its
+    arguments were bounded (CFG-EXEC-18) or masked (CFG-EXEC-8) was."""
+    async with TestSessionLocal() as session:
+        run = ExecutionRun(
+            device_id=uuid.UUID(DEVICE_ID),
+            driver_id=uuid.uuid4(),
+            driver_sha256="sha",
+            action="configure",
+            status="FAILED",
+            user_id=uuid.UUID(ADMIN_PAYLOAD["sub"]),
+            input_params=input_params,
+        )
+        session.add(run)
+        await session.commit()
+        return str(run.id)
 
 
-async def test_a_manual_execute_whose_arguments_cannot_be_written_leaves_no_file(
+async def _run_ids() -> list[str]:
+    async with TestSessionLocal() as session:
+        return [str(i) for i in (await session.execute(select(ExecutionRun.id))).scalars()]
+
+
+async def test_a_retry_of_stored_arguments_that_cannot_be_written_leaves_no_file(
     admin_client, private_temp_root, monkeypatch
 ):
-    """The real route, run row, worker thread, and sandbox: only the device and
-    template reads and the driver download are stubbed. Arguments the request
-    parser accepts but the sandbox cannot write fail the run with the fixed text,
-    and the call leaves no file."""
-    device_id = str(uuid.uuid4())
+    """The real retry route, run row, worker thread, and sandbox: only the device and
+    template reads and the driver download are stubbed. A request cannot carry
+    arguments the sandbox cannot write (`POST /execute` and `/execute/internal`
+    refuse them before any run or driver call, CFG-EXEC-18,
+    `test_method_kwargs_depth.py`), but a retry hands the driver the arguments a
+    stored run holds (CFG-RUN-9), and a run stored before that bound can hold
+    arguments nested past what the arguments file's `json.dump` writes. The retry's
+    new run fails with the fixed text, and the call leaves no file."""
+    run_id = await _seed_failed_run(
+        {
+            "method_kwargs": {"commands": _nested_past_the_recursion_limit()},
+            "method_kwargs_redacted": False,
+            "dry_run": False,
+        }
+    )
     device = {
-        "id": device_id,
+        "id": DEVICE_ID,
         "driver_id": str(uuid.uuid4()),
         "driver_sha256": "sha",
         "driver_filename": "driver.zip",
@@ -529,16 +564,10 @@ async def test_a_manual_execute_whose_arguments_cannot_be_written_leaves_no_file
 
     monkeypatch.setattr(ex_service, "execute_driver_method", _execute)
 
-    response = await admin_client.post(
-        "/execute",
-        content=(
-            '{"device_id": "%s", "action": "configure", "user_id": "%s", '
-            '"method_kwargs": %s}' % (device_id, ADMIN_PAYLOAD["sub"], _nested_json(5000))
-        ),
-        headers={"content-type": "application/json"},
-    )
+    response = await admin_client.post(f"/runs/{run_id}/retry")
 
-    assert response.status_code == 201, response.text
+    assert response.status_code == 200, response.text
+    assert sorted(await _run_ids()) == sorted([run_id, response.json()["id"]])
     assert response.json()["status"] == "FAILED"
     assert response.json()["error"] == "execution failed: RecursionError"
     assert reached == ["sandbox"]
