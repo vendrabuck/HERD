@@ -328,8 +328,9 @@ export function useClearLongRunning() {
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
       toast.success("Long-running test cleared");
     },
-    // The route answers its 401, 404, 409, and 422 before its one UPDATE and has
-    // no 503 of its own, so the shared removal rule holds (issue #1782).
+    // The route answers its 401 and 422 before its one UPDATE, a 409 or 404 after
+    // it only when the UPDATE changed nothing, and has no 503 of its own, so the
+    // shared removal rule holds (issue #1782).
     onError: (err) => {
       toastRemovalFailure(err, LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT, "Failed to clear the long-running test");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });

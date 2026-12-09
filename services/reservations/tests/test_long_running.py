@@ -23,7 +23,7 @@ from app.services.reservation_service import (
     stored_long_running_note,
 )
 from herd_common.column_text import nul_text_refusal
-from sqlalchemy import select, update
+from sqlalchemy import Update, select, update
 
 from tests._harness import TestSessionLocal
 
@@ -351,37 +351,38 @@ async def test_a_row_passing_through_provisioning_is_written_on_the_next_attempt
 
 
 async def test_a_row_that_never_settles_is_refused_after_the_attempts():
+    """The conditional UPDATE alone is wrapped, and a SEPARATE session moves the row:
+    to PENDING_PROVISION just before each UPDATE (so it matches nothing) and to
+    PENDING just after it (so whatever read decides the miss finds an allowed status
+    and runs the UPDATE again). Nothing here depends on how that read is written."""
     rid = await _insert(status=ReservationStatus.PENDING_PROVISION)
     real_execute = reservation_service.AsyncSession.execute
     attempts = 0
 
-    async def always_back_to_pending(self, statement, *args, **kwargs):
-        nonlocal attempts
-        if getattr(statement, "is_dml", False) and statement.is_update:
-            attempts += 1
-            result = await real_execute(self, statement, *args, **kwargs)
-            # The read after this miss sees PENDING; the next UPDATE sees it moved on.
+    async def move_row_to(status: ReservationStatus) -> None:
+        async with TestSessionLocal() as other:
             await real_execute(
-                self,
-                update(Reservation)
-                .where(Reservation.id == rid)
-                .values(status=ReservationStatus.PENDING),
+                other,
+                update(Reservation).where(Reservation.id == rid).values(status=status),
             )
-            return result
+            await other.commit()
+
+    async def around_the_update(self, statement, *args, **kwargs):
+        nonlocal attempts
+        if not isinstance(statement, Update):
+            return await real_execute(self, statement, *args, **kwargs)
+        attempts += 1
+        await move_row_to(ReservationStatus.PENDING_PROVISION)
         result = await real_execute(self, statement, *args, **kwargs)
-        await real_execute(
-            self,
-            update(Reservation)
-            .where(Reservation.id == rid)
-            .values(status=ReservationStatus.PENDING_PROVISION),
-        )
+        await move_row_to(ReservationStatus.PENDING)
         return result
 
-    with patch.object(reservation_service.AsyncSession, "execute", always_back_to_pending):
+    with patch.object(reservation_service.AsyncSession, "execute", around_the_update):
         async with TestSessionLocal() as db:
             with pytest.raises(reservation_service.LongRunningStatusRefused):
                 await reservation_service.declare_long_running(db, rid, OWNER, "n")
-    assert attempts == reservation_service._LONG_RUNNING_WRITE_ATTEMPTS
+    # Three attempts in all (RES-LONGRUN-4), pinned as a number so changing the limit fails.
+    assert attempts == 3
     assert (await _row(rid)).long_running_declared_at is None
 
 

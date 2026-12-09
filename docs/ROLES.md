@@ -2096,8 +2096,9 @@ this in the UI through `canReleaseAs`).
 every role too: the holder declares and clears a long-running test, and anyone else, an
 admin or superadmin included, gets the 404 an unknown id gets. Both answer 409 on a
 reservation that is not `PENDING` or `ACTIVE`. Anyone who can read the reservation
-(its owner by id, and everyone a list, the calendar, or the purpose review shows it to)
-reads the declaration.
+(its owner by id, and everyone a list or the calendar shows it to) reads the declaration;
+the purpose review LIST does not carry it, and only the review's accept and dismiss
+answers do.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

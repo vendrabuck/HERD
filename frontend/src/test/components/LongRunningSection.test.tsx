@@ -281,4 +281,23 @@ describe("the long-running test on the Details tab (RES-LONGRUN-7)", () => {
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Long-running test saved"));
     expect(requests.map((r) => r.method)).toEqual(["PUT"]);
   });
+
+  it("Save and Clear are disabled while a Clear is out, so a second click sends nothing", async () => {
+    let answer: () => void = () => {};
+    writeAnswer = () =>
+      new Promise<Response>((resolve) => {
+        answer = () => resolve(HttpResponse.json({ ...stored, long_running_declared_at: null, long_running_note: null }));
+      });
+    renderModal({ ...BASE, long_running_declared_at: DECLARED_AT, long_running_note: "old" });
+    const save = section().getByRole("button", { name: "Save long-running test" });
+    const clear = section().getByRole("button", { name: "Clear long-running test" });
+    fireEvent.click(clear);
+    await waitFor(() => expect(clear).toBeDisabled());
+    expect(save).toBeDisabled();
+    fireEvent.click(clear);
+    fireEvent.click(save);
+    answer();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Long-running test cleared"));
+    expect(requests.map((r) => r.method)).toEqual(["DELETE"]);
+  });
 });

@@ -43,6 +43,7 @@ async def test_declare_read_back_redeclare_clear_read_back(user_client, visible_
     res = await _create_reservation(user_client, [visible_fresh_device["id"]])
     res_id = res["id"]
     try:
+        assert res["status"] == "ACTIVE", f"create did not come back ACTIVE: {res}"
         assert res["long_running_declared_at"] is None
         assert res["long_running_note"] is None
 
@@ -86,6 +87,7 @@ async def test_an_admin_who_does_not_own_it_gets_404_and_changes_nothing(
     res = await _create_reservation(user_client, [visible_fresh_device["id"]])
     res_id = res["id"]
     try:
+        assert res["status"] == "ACTIVE", f"create did not come back ACTIVE: {res}"
         assert (
             await user_client.put(f"/reservations/{res_id}/long-running", json={"note": "mine"})
         ).status_code == 200
@@ -109,6 +111,7 @@ async def test_a_finished_reservation_is_refused_with_409(user_client, visible_f
     res = await _create_reservation(user_client, [visible_fresh_device["id"]])
     res_id = res["id"]
     try:
+        assert res["status"] == "ACTIVE", f"create did not come back ACTIVE: {res}"
         released = await user_client.put(f"/reservations/{res_id}/release")
         assert released.json()["status"] == "COMPLETED"
         put = await user_client.put(f"/reservations/{res_id}/long-running", json={"note": "late"})

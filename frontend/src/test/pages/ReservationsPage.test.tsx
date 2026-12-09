@@ -203,9 +203,16 @@ describe("ReservationsPage", () => {
       purpose: "finished soak",
       status: "COMPLETED",
     };
+    // Declared with no note: the badge follows the declaration, not the note.
+    const noNote = {
+      ...declared,
+      id: "44444444-5555-6666-7777-888888888888",
+      purpose: "declared without a note",
+      long_running_note: null,
+    };
     server.use(
       http.get("/api/reservations/", () =>
-        HttpResponse.json({ items: [declared, plain, finished], total: 3, skip: 0, limit: 50 }),
+        HttpResponse.json({ items: [declared, plain, finished, noNote], total: 4, skip: 0, limit: 50 }),
       ),
     );
     renderWithProviders(<ReservationsPage />);
@@ -218,6 +225,7 @@ describe("ReservationsPage", () => {
     expect(within(declaredRow).getByText("ACTIVE")).toBeInTheDocument();
     expect(within(await row("22222222")).queryByText("Long-running test")).toBeNull();
     expect(within(await row("33333333")).getByText("Long-running test", { exact: true })).toBeInTheDocument();
+    expect(within(await row("44444444")).getByText("Long-running test", { exact: true })).toBeInTheDocument();
   });
 
   it("clicking a row opens the detail modal", async () => {

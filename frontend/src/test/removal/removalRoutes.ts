@@ -310,7 +310,7 @@ export const REMOVAL_ROUTES: readonly RemovalRoute[] = [
     request: "DELETE /api/reservations/{id}/long-running",
     route: "services/reservations/app/routers/reservations.py clear_reservation_long_running",
     rule: "4xx-or-503",
-    why: "401, 422, 404 (not the caller's), and 409 (not PENDING or ACTIVE) before its one conditional UPDATE and commit; no 503 of its own; a clear of an undeclared reservation answers 200 and changes nothing",
+    why: "401 and 422 before its one conditional UPDATE and commit, and a 404 (not the caller's) or 409 (not PENDING or ACTIVE) after it only when the UPDATE changed nothing; no 503 of its own; a clear of an undeclared reservation answers 200 and changes nothing",
     repeatGuard:
       "Save and Clear are disabled while a declare or clear is out; the answer is written into the reservation's own cache entry before the clear settles, so the detail modal shows it undeclared and offers no Clear",
     status: "moved",
