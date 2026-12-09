@@ -8,6 +8,11 @@ reads it from the driver cache; both read it as an unusable published schema and
 with the registry's Management schema instead: a config the registry takes is stored
 and applied, one it refuses answers the registry's 422. Before the fix inventory
 answered 500 and the configure ended FAILED with `execution failed: RecursionError`.
+
+A second driver publishes a schema the schema check accepts and that judges no config
+within the step budget (PUBLISHED_SCHEMA_STEP_BUDGET, CFG-SCHEMA-15): fourteen levels of
+`anyOf` over two `$ref`s to the next level. Both services read it as unusable for the
+config at hand and judge with the registry the same way.
 """
 
 from __future__ import annotations
@@ -22,10 +27,21 @@ from ._device_teardown import delete_device_checked
 
 pytestmark = pytest.mark.asyncio
 
-# What the driver publishes, and what inventory's schema proxy must answer for it.
+# What the drivers publish, and what inventory's schema proxy must answer for them.
 CYCLIC_SCHEMA = {"title": "cyclic", "$ref": "#"}
+PAST_THE_BUDGET_SCHEMA = {
+    "title": "past the step budget",
+    "$defs": {
+        **{
+            f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+            for i in range(14)
+        },
+        "d14": {"type": "string"},
+    },
+    "$ref": "#/$defs/d0",
+}
 
-_CYCLIC_SCHEMA_DRIVER = """
+_DRIVER_SOURCE = """
 class Driver:
     def __init__(self, context):
         self.context = context
@@ -47,12 +63,12 @@ class Driver:
 
     @classmethod
     def config_schema(cls):
-        return {"title": "cyclic", "$ref": "#"}
+        return SCHEMA
 """
 
 
-def _tarball() -> bytes:
-    data = _CYCLIC_SCHEMA_DRIVER.encode()
+def _tarball(schema: dict) -> bytes:
+    data = f"SCHEMA = {schema!r}\n{_DRIVER_SOURCE}".encode()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         info = tarfile.TarInfo("driver.py")
@@ -61,15 +77,16 @@ def _tarball() -> bytes:
     return buf.getvalue()
 
 
-@pytest.fixture
-async def cyclic_schema_device(admin_client):
+@pytest.fixture(params=["cyclic", "past-the-budget"])
+async def unusable_schema_device(admin_client, request):
+    schema = CYCLIC_SCHEMA if request.param == "cyclic" else PAST_THE_BUDGET_SCHEMA
     upload = await admin_client.post(
         "/inventory/drivers",
-        files={"file": ("cyclic_schema.tar.gz", _tarball(), "application/gzip")},
+        files={"file": (f"{request.param}_schema.tar.gz", _tarball(schema), "application/gzip")},
         data={
-            "name": f"int-cyclic-schema-{uuid.uuid4().hex[:8]}",
+            "name": f"int-{request.param}-schema-{uuid.uuid4().hex[:8]}",
             "connection_type": "Management",
-            "description": "integration: a config schema whose $ref points at itself",
+            "description": "integration: a config schema no config can be judged with",
         },
     )
     assert upload.status_code == 201, upload.text
@@ -80,11 +97,11 @@ async def cyclic_schema_device(admin_client):
         tpl = await admin_client.post(
             "/inventory/templates",
             json={
-                "name": f"int-cyclic-schema-tpl-{uuid.uuid4().hex[:8]}",
+                "name": f"int-{request.param}-schema-tpl-{uuid.uuid4().hex[:8]}",
                 "template_type": "device",
                 "driver_id": driver["id"],
                 "vendor": "Integration",
-                "model": "CyclicSchema",
+                "model": "UnusableSchema",
                 "sections": [
                     {
                         "name": "General",
@@ -98,7 +115,7 @@ async def cyclic_schema_device(admin_client):
         dev = await admin_client.post(
             "/inventory/devices",
             json={
-                "name": f"int-cyclic-schema-dev-{uuid.uuid4().hex[:8]}",
+                "name": f"int-{request.param}-schema-dev-{uuid.uuid4().hex[:8]}",
                 "template_id": template["id"],
                 "topology_type": "PHYSICAL",
                 "status": "AVAILABLE",
@@ -107,7 +124,7 @@ async def cyclic_schema_device(admin_client):
         )
         assert dev.status_code == 201, dev.text
         device = dev.json()
-        yield device, driver
+        yield device, driver, schema
     finally:
         # Devices before their template, the template before its driver; deleting
         # the device also removes its versions (CFG-VER-15). The template and driver
@@ -122,13 +139,13 @@ async def cyclic_schema_device(admin_client):
             await admin_client.delete(f"/inventory/drivers/{driver['id']}")
 
 
-async def test_a_cyclic_published_schema_is_answered_by_the_registry(
-    admin_client, cyclic_schema_device
+async def test_an_unusable_published_schema_is_answered_by_the_registry(
+    admin_client, unusable_schema_device
 ):
-    device, driver = cyclic_schema_device
+    device, driver, published = unusable_schema_device
 
     # The schema is read before any write: inventory's proxy answers the driver's own
-    # cyclic schema with `source` `driver`, so the 201 and 422 below come from the
+    # schema with `source` `driver`, so the 201 and 422 below come from the
     # fallback after a schema that was read, not from a read that failed open (a cold
     # driver load past inventory's 10 s config-schema timeout answers the registry
     # here too). Inventory memoizes the answer for 30 s per driver and SHA256
@@ -140,7 +157,7 @@ async def test_a_cyclic_published_schema_is_answered_by_the_registry(
         driver["id"],
         "Management",
         "driver",
-        CYCLIC_SCHEMA,
+        published,
     )
 
     refusal = {

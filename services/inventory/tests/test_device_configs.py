@@ -1876,6 +1876,27 @@ _UNJUDGEABLE_SCHEMAS = {
         "title": _UNJUDGEABLE_MARKER,
         "patternProperties": {"a{4294967296}": {}},
     },
+    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 14 levels
+    # of `anyOf` over two `$ref`s to the next level.
+    "past-the-step-budget": {
+        "title": _UNJUDGEABLE_MARKER,
+        "$defs": {
+            **{
+                f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(14)
+            },
+            "d14": {"type": "string"},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    "pattern-outside-the-syntax": {
+        "title": _UNJUDGEABLE_MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": "(a)\\1"}},
+    },
+    "patterns-past-the-limit": {
+        "title": _UNJUDGEABLE_MARKER,
+        "patternProperties": {f"{c}{{996}}": {} for c in "abcdefghijklmnopqrstu"},
+    },
 }
 # The fixed text each shape falls back with. The class is pinned only where HERD's own
 # rule names it (CFG-SCHEMA-5): a RecursionError for a cyclic `$ref`, an OverflowError
@@ -1889,6 +1910,11 @@ _UNJUDGEABLE_TEXT = {
     "ref-to-a-list": None,
     "uncompilable-pattern": "published schema could not be read (OverflowError)",
     "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
+    "past-the-step-budget": "published schema could not judge the config within 100000 steps",
+    "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
+    "patterns-past-the-limit": (
+        "published schema's patterns compile to more than 20000 instructions"
+    ),
 }
 _COULD_NOT_JUDGE_A_CLASS = re.compile(
     r"published schema could not judge the config \([A-Za-z_][A-Za-z0-9_]*\)"
@@ -2020,6 +2046,33 @@ async def test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry(
     assert _fallback_texts(caplog.records, name) == [
         "published schema could not judge the config (RecursionError)"
     ]
+
+
+@pytest.mark.asyncio
+async def test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15 on the restore: the stored config is judged again, the published
+    schema spends its budget, and the registry takes the config."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS["past-the-step-budget"])
+    created = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+    )
+    assert created.status_code == 201, created.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        restored = await client.post(
+            f"/devices/{device_id}/config-versions/{created.json()['id']}/restore", json={}
+        )
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["config"] == {"vlan": 10}
+    assert _fallback_texts(caplog.records, name) == [
+        "published schema could not judge the config within 100000 steps"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
 
 
 @pytest.mark.asyncio

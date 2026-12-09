@@ -19,6 +19,7 @@ are patched.
 import json
 import logging
 import re
+import sys
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -58,6 +59,27 @@ SCHEMAS = {
         "title": MARKER,
         "patternProperties": {"a{4294967296}": {}},
     },
+    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 14 levels
+    # of `anyOf` over two `$ref`s to the next level.
+    "past-the-step-budget": {
+        "title": MARKER,
+        "$defs": {
+            **{
+                f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(14)
+            },
+            "d14": {"type": "string"},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    "pattern-outside-the-syntax": {
+        "title": MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": "(a)\\1"}},
+    },
+    "patterns-past-the-limit": {
+        "title": MARKER,
+        "patternProperties": {f"{c}{{996}}": {} for c in "abcdefghijklmnopqrstu"},
+    },
 }
 # The fixed text each shape falls back with. The class is pinned only where HERD's own
 # rule names it (CFG-SCHEMA-5): RecursionError for a cyclic `$ref`, OverflowError for a
@@ -71,6 +93,11 @@ FAILURE_TEXT = {
     "ref-to-a-number": None,
     "uncompilable-pattern": "published schema could not be read (OverflowError)",
     "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
+    "past-the-step-budget": "published schema could not judge the config within 100000 steps",
+    "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
+    "patterns-past-the-limit": (
+        "published schema's patterns compile to more than 20000 instructions"
+    ),
 }
 COULD_NOT_JUDGE_A_CLASS = re.compile(
     r"published schema could not judge the config \([A-Za-z_][A-Za-z0-9_]*\)"
@@ -237,3 +264,37 @@ async def test_a_configure_on_a_self_referencing_published_schema_is_judged_by_i
             "does not allow the field 'b'"
         },
     )
+
+
+async def test_the_registry_judges_a_fallback_outside_the_published_schema_error(
+    client, monkeypatch
+):
+    """The registry validation of a fallback runs past the handling of the
+    published-schema error, as inventory's does: no exception is being handled when
+    it runs, so its refusal carries no published-schema error as its context."""
+    driver_id = await _seed(SCHEMAS["past-the-step-budget"])
+    _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    real = ex_service.validate_device_config
+    handling: list = []
+    raised: list = []
+
+    def registry(*args, **kwargs):
+        handling.append(sys.exc_info()[1])
+        try:
+            return real(*args, **kwargs)
+        except Exception as exc:
+            raised.append(exc)
+            raise
+
+    monkeypatch.setattr(ex_service, "validate_device_config", registry)
+
+    taken = await _configure(client, device_id, {"hostname": "mgmt"})
+    refused = await _configure(client, device_id, {"bogus": 1})
+
+    assert taken.status_code == 201, taken.text
+    assert refused.status_code == 422, refused.text
+    assert handling == [None, None]
+    assert len(raised) == 1
+    assert raised[0].__context__ is None
+    assert raised[0].__cause__ is None

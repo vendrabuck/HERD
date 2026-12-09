@@ -859,6 +859,7 @@ async def _drive_run(
     if action == "configure":
         try:
             published_schema = await get_driver_config_schema(db, driver_id)
+            judged = False
             try:
                 validate_device_config_with_schema(
                     connection_type or None,
@@ -866,6 +867,7 @@ async def _drive_run(
                     schema=published_schema,
                     role=device_data.get("name") or None,
                 )
+                judged = True
             except PublishedSchemaError as exc:
                 # A driver must never break validation by shipping an unsafe or
                 # malformed config_schema(); fall back to the registry, matching
@@ -876,6 +878,9 @@ async def _drive_run(
                     exc,
                     extra={"driver_id": str(driver_id), "error_class": type(exc).__name__},
                 )
+            if not judged:
+                # Past the handling of the PublishedSchemaError, as inventory does: a
+                # registry refusal carries no published-schema error as its context.
                 validate_device_config(
                     connection_type or None,
                     method_kwargs,

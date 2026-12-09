@@ -562,8 +562,15 @@ both services.
 - **CFG-SCHEMA-5.** A published schema is used only after cleaning: it must be a JSON
   object, any `$ref` that is not a local `#` pointer rejects it whole, every `$id`,
   `$anchor`, `$dynamicAnchor`, `$dynamicRef`, and `$schema` key is removed, and the
-  result must be a valid draft 2020-12 schema. A schema that cannot be read at all is
-  unusable for every config: one nested too deeply to clean (`RecursionError`), and one
+  result must be a valid draft 2020-12 schema. Cleaning goes by position: it acts in
+  every schema the library can enter, which is the root, each subschema of a keyword
+  that holds one, a list of them, or an object of them (the keywords the `referencing`
+  library walks as draft 2020-12 subresources), and each value a `$ref` of one of those
+  points at, wherever it sits (under `$defs` or a key HERD does not know), and so on
+  from there; a key that is a property name (a property called `$id` or `$ref`) and a
+  value that is data (`const`, `enum`, `default`, `examples`) are kept as they are.
+  Last, every pattern of those schemas is compiled with RE2 (CFG-SCHEMA-15). A schema
+  that cannot be read at all is unusable for every config: one nested too deeply to clean (`RecursionError`), and one
   whose validity check raises anything but the library's own refusal, such as a
   `pattern` or a `patternProperties` key whose repetition count is past the regex
   engine's limit (`a{4294967296}` raises `OverflowError`, which the check's regex test,
@@ -593,16 +600,19 @@ both services.
   `published schema is not a JSON object`,
   `published schema uses a non-local $ref; remote references are forbidden`,
   `published schema is not a valid JSON Schema (draft 2020-12)`,
-  `published schema could not be read (<ClassName>)`, or
+  `published schema could not be read (<ClassName>)`,
   `published schema could not judge the config (<ClassName>)`, each class the one
-  that was raised; it holds nothing the driver wrote and has no cause or context, and
-  both callers log it in one WARNING. No schema causes a fetch. Before issue #1923 a
-  cyclic `$ref` made inventory's create and restore answer 500 and every `configure` on
+  that was raised, or one of the three of CFG-SCHEMA-15; it holds nothing the driver
+  wrote and has no cause or context, and both callers log it in one WARNING, after
+  which the registry validation runs outside the handling of that error, so a
+  registry refusal carries no context either. No schema causes a fetch: the library
+  judges with a registry that retrieves nothing, so a `$ref` the schema does not hold
+  is one the library cannot follow. Before issue #1923 a cyclic `$ref` made inventory's create and restore answer 500 and every `configure` on
   the driver end `FAILED` with `execution failed: RecursionError` (an uncompilable
   pattern the same with `OverflowError`), and the error's text
   quoted the refused `$ref` or the library's message about the schema. \
   Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_clean_published_schema`, `_is_local_ref`, `_published_best_match`, `validate_device_config_with_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_the_check_cannot_compile_is_unusable`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`); `tests/integration/test_unjudgeable_published_schema.py` (`test_a_cyclic_published_schema_is_answered_by_the_registry`)
+  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_budget.py` (`test_a_property_named_like_a_keyword_is_kept_and_judged`, `test_keywords_inside_data_are_kept_as_data`, `test_the_subschema_keywords_are_the_ones_referencing_walks`, `test_a_remote_ref_in_every_subschema_position_is_refused`, `test_a_base_uri_keyword_in_every_subschema_position_is_dropped`, `test_a_ref_target_outside_the_subschema_positions_is_cleaned_as_a_schema`, `test_a_pointer_is_read_the_way_the_referencing_library_reads_it`, `test_judging_retrieves_nothing_even_for_a_ref_cleaning_never_saw`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_the_check_cannot_compile_is_unusable`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`, `test_the_registry_judges_a_fallback_outside_the_published_schema_error`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-6.** A usable published schema replaces the registry entirely: it can
   accept a config the registry refuses and refuse one the registry accepts. \
   Enforced in: `services/common/herd_common/device_config.py` (`validate_device_config_with_schema`) \
@@ -696,6 +706,40 @@ both services.
   stored schema nested 255 levels or more, which the serializer of its answer refuses. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`CONFIG_SCHEMA_MAX_DEPTH`, `extract_config_schema_json`, `get_driver_config_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
   Pinned by: `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to`, `test_a_schema_at_the_bound_is_captured_whole`, `test_a_schema_past_the_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bound_whole`, `test_the_reader_answers_a_stored_schema_past_the_bound_as_none_with_one_warning`, `test_the_route_answers_a_stored_schema_at_the_bound`, `test_the_route_answers_a_stored_schema_past_the_bound_as_no_schema`, `test_a_load_through_the_real_sandbox_captures_a_schema_only_within_the_bound`, `test_a_configure_on_a_driver_whose_stored_schema_is_too_deep_is_judged_by_the_registry`); `tests/integration/test_deep_values.py` (`test_a_driver_publishing_a_schema_past_the_bound_is_answered_the_registry`)
+- **CFG-SCHEMA-15.** Judging one config with a published schema does at most a fixed
+  amount of work, counted in steps, deterministically (the same schema and config
+  spend the same steps on any host): every keyword the library evaluates costs 1
+  step plus 1 per entry of its value and of the config value it judges when either is
+  a list or an object (`const` and `enum` the weight of their value instead, every
+  value in it and 1 per 64 characters of each string, and `uniqueItems` the list's
+  length times its weight); every error costs 1 step each time it passes a keyword
+  on its way up, plus, where it is made, the weight of the value its message shows;
+  each pattern match costs 1 step plus 1 per 256 units of the text's UTF-8 bytes times
+  the pattern's RE2 program size; and the `unevaluatedProperties` and
+  `unevaluatedItems` walks cost 1 step per schema they visit plus the entries they
+  iterate there. A judgment stops at `PUBLISHED_SCHEMA_STEP_BUDGET` (100,000 steps):
+  a config that needs more makes the schema unusable for that config (CFG-SCHEMA-5's
+  per-config rule) with `published schema could not judge the config within 100000
+  steps`, and the registry judges it. The FRR management driver's largest config
+  costs 717 steps (its refusal of 100 lines all too long, 1,917), and the registry's
+  own schemas judged as published ones cost at most 4,664 on a 50-interface,
+  50-route Layer 3 config. Patterns of a published schema (`pattern` values,
+  `patternProperties` names) are compiled with RE2 when the schema is read and
+  matched with RE2, never with Python's `re`, including where a refusal names the
+  fields `additionalProperties` refused; the registry's own patterns stay on Python's
+  `re`. A pattern RE2 cannot compile (a backreference, lookahead or lookbehind, an
+  atomic group, a possessive quantifier, `\Z`, a `(?#...)` comment, a repetition count
+  above 1000) makes the schema unusable for every config with
+  `published schema uses a pattern outside the supported syntax`, and so do patterns
+  whose RE2 programs come to more than `PATTERN_INSTRUCTION_LIMIT` (20,000)
+  instructions together, with `published schema's patterns compile to more than 20000
+  instructions`. Where both engines accept a pattern, RE2's meaning applies: `$`
+  matches only at the end of the text, and `\d`, `\w`, `\s`, and `\b` are ASCII
+  only. A config string holding a lone surrogate cannot be matched by RE2, so the
+  schema cannot judge that config (`... (UnicodeEncodeError)`). Which schemas a load
+  stores is decided by CFG-SCHEMA-11 and CFG-SCHEMA-14 alone. \
+  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_STEP_BUDGET`, `PATTERN_INSTRUCTION_LIMIT`, `_published_judgment`, `_published_best_match`, `_PublishedValidator`, `_counted_match`, `_published_pattern`, `_sanitize_published_schema`, `_disallowed_keys`); `services/common/pyproject.toml` (`google-re2`) \
+  Pinned by: `services/common/tests/test_published_schema_budget.py` (`test_the_budget_and_its_texts_are_the_documented_ones`, `test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable`, `test_the_judgment_stops_at_its_budget_on_both_sides`, `test_the_published_validator_refuses_to_run_outside_a_judgment`, `test_a_schema_past_the_budget_for_one_config_still_judges_another`, `test_the_fan_out_family_costs_its_derived_step_count`, `test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it`, `test_a_nested_quantifier_is_matched_by_re2_in_steps_linear_in_the_text`, `test_every_pattern_keyword_matches_with_re2_and_never_with_python_re`, `test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re`, `test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable`, `test_patterns_up_to_the_instruction_limit_judge_and_one_more_is_unusable`, `test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config`, `test_work_that_grows_with_a_value_is_counted`, `test_each_schema_the_unevaluated_walks_visit_costs_steps`, `test_the_unevaluated_walks_are_counted`, `test_the_counted_unevaluated_walks_answer_as_the_library_does`, `test_ordinary_schemas_judge_exactly_as_the_library_does`, `test_the_costliest_shapes_measured_finish_judging_within_two_seconds`); `services/inventory/tests/test_device_configs.py` (`test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
 
 **Out of scope.** The assistant's schema tool (`ai-features.md`, AI-TOOL-7) and the AI
 commit's own config check (AI-COMMIT-3), both built on the registry here. What the

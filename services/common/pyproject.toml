@@ -7,6 +7,10 @@ dependencies = [
     "fastapi>=0.165.0",
     "pyjwt>=2.15.0",
     "jsonschema>=4.21.0",
+    # herd_common.device_config judges a driver-published config schema with no
+    # registry that retrieves, and matches its patterns with RE2.
+    "referencing>=0.37.0",
+    "google-re2>=1.1.20251105",
     "sqlalchemy[asyncio]>=2.1.9",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",

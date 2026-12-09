@@ -14,11 +14,16 @@ truth.
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
+from urllib.parse import unquote
 
 import jsonschema
+import re2
+import referencing
 
 from herd_common.config_redaction import is_keyword_token, redact_command_text
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
@@ -197,11 +202,15 @@ def _is_local_ref(ref: str) -> bool:
     return ref == "" or ref.startswith("#")
 
 
+PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the supported syntax"
+
+
 def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     """Validate-and-clean a driver-published schema before it is ever used.
 
     Security posture (SSRF): a driver could point `$ref` or `$id` at an internal
-    URL and the validator would try to FETCH it. So:
+    URL and the validator would try to FETCH it. So, in every schema the library
+    can enter (`_clean_published_schema` says which):
       - reject the whole schema if any `$ref` is non-local (raises
         PublishedSchemaError; the caller falls back to the registry), and
       - strip every `$id`/`$anchor` so no remote base URI can be established.
@@ -213,6 +222,13 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     check cannot compile with an error other than `re.error` (a repetition count
     past the regex engine's limit, OverflowError) raises PublishedSchemaError
     with the fixed text `published schema could not be read (<ClassName>)`.
+    Last, every pattern of the schemas the library can enter (a `pattern` string,
+    a `patternProperties` name) is compiled with RE2, the engine the published
+    path matches with (`_published_pattern`), each distinct pattern once, in sorted
+    order: the first one RE2 cannot compile raises PublishedSchemaError with
+    PATTERN_OUTSIDE_SUPPORTED_SYNTAX, and patterns whose programs come to more
+    than PATTERN_INSTRUCTION_LIMIT instructions together raise it with
+    PATTERNS_PAST_THE_LIMIT, so reading a schema compiles a bounded amount.
 
     Returns a NEW sanitized dict; the input is not mutated.
     """
@@ -223,7 +239,7 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     # PublishedSchemaError has no context that could carry the library's text.
     failure: str | None = None
     try:
-        cleaned = _clean_published_schema(schema)
+        cleaned, schemas = _clean_published_schema(schema)
         jsonschema.Draft202012Validator.check_schema(cleaned)
     except PublishedSchemaError:
         raise
@@ -233,36 +249,616 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
         failure = f"published schema could not be read ({type(exc).__name__})"
     if failure is not None:
         raise PublishedSchemaError(failure)
+    patterns: set[str] = set()
+    for node in schemas:
+        pattern = node.get("pattern")
+        if isinstance(pattern, str):
+            patterns.add(pattern)
+        properties = node.get("patternProperties")
+        if isinstance(properties, dict):
+            patterns.update(name for name in properties if isinstance(name, str))
+    instructions = 0
+    for pattern in sorted(patterns):
+        try:
+            instructions += _published_pattern(pattern).programsize
+        except Exception:
+            failure = PATTERN_OUTSIDE_SUPPORTED_SYNTAX
+            break
+        if instructions > PATTERN_INSTRUCTION_LIMIT:
+            failure = PATTERNS_PAST_THE_LIMIT
+            break
+    if failure is not None:
+        raise PublishedSchemaError(failure)
     return cleaned
 
 
-def _clean_published_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """The cleaning walk of `_sanitize_published_schema`: refuse a non-local `$ref`
-    and drop the base-URI-establishing keywords, at every level."""
+# Where a draft 2020-12 schema holds subschemas: the keywords whose value is one
+# subschema, a list of them, or an object whose values are subschemas. These are
+# the sets the `referencing` library walks as a draft 2020-12 schema's subresources,
+# so the cleaner treats as a schema exactly what the library can enter as one. Every
+# other value is data (`const`, `enum`, `default`, `examples`, `required`, a key
+# HERD does not know) and is copied as it is.
+_SUBSCHEMA_VALUE_KEYWORDS = frozenset(
+    {
+        "additionalProperties",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SUBSCHEMA_MAP_KEYWORDS = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+# The keywords that can establish a base URI or switch the dialect, dropped from
+# every schema the library can enter, so no remote base can be resolved against a
+# local `$ref` or by a `$dynamicRef`, and every schema is judged as draft 2020-12.
+_BASE_URI_KEYWORDS = frozenset({"$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$schema"})
 
-    def _clean(node: Any) -> Any:
-        if isinstance(node, dict):
-            cleaned: dict[str, Any] = {}
-            for key, value in node.items():
-                if key == "$ref":
-                    if not _is_local_ref(value):
-                        raise PublishedSchemaError(
-                            "published schema uses a non-local $ref; "
-                            "remote references are forbidden"
-                        )
-                    cleaned[key] = value
-                    continue
-                # Drop base-URI-establishing keywords entirely so no remote base
-                # can be resolved against a local $ref or by a $dynamicRef.
-                if key in ("$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$schema"):
-                    continue
-                cleaned[key] = _clean(value)
-            return cleaned
-        if isinstance(node, list):
-            return [_clean(item) for item in node]
-        return node
+_NOWHERE = object()
 
-    return _clean(schema)
+
+def _copy_json(node: Any) -> Any:
+    """A copy of a JSON value: new dicts and lists, the same scalars."""
+    if isinstance(node, dict):
+        return {key: _copy_json(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_copy_json(item) for item in node]
+    return node
+
+
+def _pointer_target(root: Any, ref: str) -> Any:
+    """What a local `$ref` lands on in `root`, read the way the `referencing`
+    library reads it (`Resolver.lookup`, `Resource.pointer`), or _NOWHERE when it
+    lands on nothing (a missing key, an index out of range, an anchor, which the
+    cleaning removes). The library resolves every `$ref` of a cleaned schema
+    against its root, since cleaning leaves no `$id` it could change the base by."""
+    fragment = ref[1:] if ref.startswith("#") else ""
+    if not fragment:
+        return root
+    if not fragment.startswith("/"):
+        return _NOWHERE
+    node = root
+    for segment in unquote(fragment[1:]).split("/"):
+        if isinstance(node, (list, str)):
+            try:
+                node = node[int(segment)]
+            except (ValueError, IndexError):
+                return _NOWHERE
+        elif isinstance(node, dict):
+            key = segment.replace("~1", "/").replace("~0", "~")
+            if key not in node:
+                return _NOWHERE
+            node = node[key]
+        else:
+            return _NOWHERE
+    return node
+
+
+def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The cleaning walk of `_sanitize_published_schema`, by JSON Schema position.
+
+    The schemas the library can enter are the root, every subschema a keyword of
+    `_SUBSCHEMA_VALUE_KEYWORDS`, `_SUBSCHEMA_LIST_KEYWORDS`, or
+    `_SUBSCHEMA_MAP_KEYWORDS` holds, and every value a `$ref` of one of them lands
+    on (wherever it sits, `$defs` or a key HERD does not know), and so on from
+    each. In each of those, and only there, a `$ref` that is not local refuses the
+    whole schema and a keyword of `_BASE_URI_KEYWORDS` is dropped. A key that is a
+    NAME (a property called `$id` or `$ref` under `properties`) and a value that is
+    data (a `const`, an `enum` item, a `default`) is kept as it is: the library
+    never reads data as a schema unless a `$ref` lands on it, and then it is one
+    of the schemas cleaned here.
+
+    Returns the cleaned copy and the schemas (objects) in it the library can enter.
+    """
+    cleaned = _copy_json(schema)
+    schemas: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    pending: list[Any] = [cleaned]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        schemas.append(node)
+        for key in list(node):
+            value = node[key]
+            if key == "$ref":
+                if not _is_local_ref(value):
+                    raise PublishedSchemaError(
+                        "published schema uses a non-local $ref; remote references are forbidden"
+                    )
+                target = _pointer_target(cleaned, value)
+                if target is not _NOWHERE:
+                    pending.append(target)
+            elif key in _BASE_URI_KEYWORDS:
+                del node[key]
+            elif key in _SUBSCHEMA_VALUE_KEYWORDS:
+                pending.append(value)
+            elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
+                pending.extend(value)
+            elif key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+                pending.extend(value.values())
+    return cleaned, schemas
+
+
+# --- Judging a published schema within a fixed budget of steps -----------------
+#
+# A published schema is a program a driver wrote, and the schema library runs it
+# against a config inside the inventory and execution processes. The published
+# path runs it with `_PublishedValidator`, a draft 2020-12 validator that counts
+# its work in steps and stops at PUBLISHED_SCHEMA_STEP_BUDGET, so one judgment does
+# a bounded amount of work whatever the schema's shape and the config's content.
+# The count is deterministic: the same schema and config spend the same steps on
+# any host. What a step is:
+#
+# - every keyword the library evaluates costs 1 step, plus 1 per entry of its
+#   value when that value is a list or an object (`anyOf`'s subschemas,
+#   `properties`' names, `required`'s names), plus 1 per entry of the config
+#   value it judges when that is a list or an object; `const` and `enum` cost the
+#   weight of their value (`_weight`) instead, and `uniqueItems` the config list's
+#   length times its weight instead;
+# - every error a keyword reports costs 1 step each time it passes a keyword on
+#   its way up, plus, where it is made, the weight of the value its message shows;
+# - every pattern match costs 1 step plus 1 per _MATCH_UNITS_PER_STEP units of
+#   work, a unit being one byte of the text (UTF-8) times one instruction of the
+#   pattern's compiled RE2 program (`programsize`), the bound on RE2's work for
+#   that match;
+# - the walks `unevaluatedProperties` and `unevaluatedItems` make cost 1 step per
+#   schema they visit, plus the entries of the config value and of the lists they
+#   iterate there.
+#
+# Work not counted is linear in the schema's or the config's size: the scan of a
+# schema's keys, done once per schema per judgment (`_published_keywords_of`), and
+# the refusal text built after the judgment. Compiling the schema's patterns,
+# when the schema is read, is held to PATTERN_INSTRUCTION_LIMIT instructions for
+# all of them together.
+#
+# Patterns are matched with RE2 (google-re2), whose work is linear in the text it
+# reads; Python's `re` never matches a published pattern. RE2 does not accept
+# every pattern Python's `re` accepts (no backreferences, no lookaround, no
+# possessive or atomic groups, no `\Z`, no `(?#...)` comment, a repetition count of
+# at most 1000), and where both accept a pattern they can disagree: in RE2 `$`
+# matches only at the end of the text, and `\d`, `\w`, `\s`, and `\b` are ASCII
+# only, as in the ECMA-262 regular expressions JSON Schema names. A config string
+# holding a lone surrogate cannot be matched by RE2: the schema then cannot judge
+# that config.
+#
+# PUBLISHED_SCHEMA_STEP_BUDGET was sized from measurement on 2026-12-09: the FRR
+# management driver's schema (`drivers/frr_mgmt`) judges its largest config (100
+# commands of 512 characters) in 717 steps and refuses 100 commands that are all
+# too long in 1,917; the registry's schemas, judged as published ones, take 30
+# steps (Management), 1,612 (Layer 2, 200 assignments), and 4,664 (Layer 3, 50
+# interfaces and 50 routes); the budget is twenty times the largest of these, and
+# the most costly schemas measured spend it in about half a second on that host.
+PUBLISHED_SCHEMA_STEP_BUDGET = 100_000
+PATTERN_INSTRUCTION_LIMIT = 20_000
+_CHARS_PER_STEP = 64
+_MATCH_UNITS_PER_STEP = 256
+
+_RE2_OPTIONS = re2.Options()
+_RE2_OPTIONS.log_errors = False
+
+PATTERNS_PAST_THE_LIMIT = (
+    f"published schema's patterns compile to more than {PATTERN_INSTRUCTION_LIMIT} instructions"
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _published_pattern(pattern: str) -> Any:
+    """A published pattern compiled with RE2 (raises when RE2 cannot compile it)."""
+    return re2.compile(pattern, _RE2_OPTIONS)
+
+
+def _published_search(pattern: str, text: str) -> bool:
+    """Whether `pattern` matches anywhere in `text`, by RE2, uncounted (the refusal
+    text's use, after the judgment)."""
+    return _published_pattern(pattern).search(text) is not None
+
+
+class _StepBudgetSpent(Exception):
+    """A judgment spent its step budget, or a step was counted outside a judgment."""
+
+
+class _Judgment:
+    """The steps one judgment may spend and has spent, and its memo of each
+    schema's keywords."""
+
+    __slots__ = ("keywords", "limit", "patterns", "spent")
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.spent = 0
+        self.keywords: dict[int, tuple[Any, list[tuple[str, Any]]]] = {}
+        self.patterns: dict[str, Any] = {}
+
+
+_JUDGMENT: contextvars.ContextVar[_Judgment | None] = contextvars.ContextVar(
+    "herd_published_schema_judgment", default=None
+)
+
+
+def _spend(steps: int) -> None:
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        # The published validator outside a judgment: refuse, never run uncounted.
+        raise _StepBudgetSpent
+    judgment.spent += steps
+    if judgment.spent > judgment.limit:
+        raise _StepBudgetSpent
+
+
+def _counted_match(pattern: str, text: str) -> bool:
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        raise _StepBudgetSpent
+    # Each pattern is compiled at most once per judgment, whatever the shared
+    # cache holds; reading the schema held their programs to the limit.
+    compiled = judgment.patterns.get(pattern)
+    if compiled is None:
+        compiled = judgment.patterns[pattern] = _published_pattern(pattern)
+    units = len(text.encode("utf-8", "surrogatepass")) * compiled.programsize
+    _spend(1 + units // _MATCH_UNITS_PER_STEP)
+    return compiled.search(text) is not None
+
+
+def _weight(value: Any) -> int:
+    """1 per JSON value in `value` (itself, each list item, each object member's
+    value), plus 1 per _CHARS_PER_STEP characters of each string in it."""
+    total = 0
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        total += 1
+        if isinstance(node, str):
+            total += len(node) // _CHARS_PER_STEP
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return total
+
+
+def _entries(value: Any) -> int:
+    return len(value) if isinstance(value, (dict, list)) else 0
+
+
+def _keyword_steps(keyword: str, value: Any, instance: Any) -> int:
+    steps = 1
+    if keyword in ("const", "enum"):
+        steps += _weight(value)
+    else:
+        steps += _entries(value)
+    if keyword == "uniqueItems" and value and isinstance(instance, list):
+        steps += len(instance) * _weight(instance)
+    else:
+        steps += _entries(instance)
+    return steps
+
+
+# A ValidationError's `validator` before the library sets it: an error that still
+# has it was made by the keyword it comes out of.
+_UNSET = jsonschema.ValidationError("").validator
+
+
+def _errors_counted(errors: Iterable[Any], instance: Any) -> Iterator[Any]:
+    for error in errors:
+        if error.validator is _UNSET:
+            _spend(1 + _weight(instance))
+        elif error.validator is None:
+            # A `false` subschema's error, made where the library enters it; its
+            # message shows the value it refused.
+            _spend(1 + _weight(error.instance))
+        else:
+            _spend(1)
+        yield error
+
+
+def _counted(keyword: str, implementation: Callable[..., Any]) -> Callable[..., Any]:
+    def evaluate(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
+        _spend(_keyword_steps(keyword, value, instance))
+        return _errors_counted(implementation(validator, value, instance, schema), instance)
+
+    evaluate.__name__ = f"counted_{implementation.__name__}"
+    return evaluate
+
+
+def _ref(validator: Any, ref: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`$ref`, counted in one generator (the library's own adds a frame per hop)."""
+    _spend(1)
+    for error in validator._validate_reference(ref=ref, instance=instance):
+        _spend(1)
+        yield error
+
+
+def _pattern(validator: Any, patrn: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    if validator.is_type(instance, "string") and not _counted_match(patrn, instance):
+        yield jsonschema.ValidationError(f"{instance!r} does not match {patrn!r}")
+
+
+def _pattern_properties(
+    validator: Any, pattern_properties: Any, instance: Any, schema: Any
+) -> Iterator[Any]:
+    if not validator.is_type(instance, "object"):
+        return
+    for pattern, subschema in pattern_properties.items():
+        for key, value in instance.items():
+            if _counted_match(pattern, key):
+                yield from validator.descend(value, subschema, path=key, schema_path=pattern)
+
+
+def _additional_keys(instance: dict[str, Any], schema: dict[str, Any]) -> Iterator[str]:
+    """The keys of `instance` neither `properties` nor `patternProperties` covers."""
+    properties = schema.get("properties", {})
+    patterns = list(schema.get("patternProperties", {}))
+    for key in instance:
+        if key in properties:
+            continue
+        if any(_counted_match(pattern, key) for pattern in patterns):
+            continue
+        yield key
+
+
+def _extras_text(extras: list[Any]) -> str:
+    verb = "was" if len(extras) == 1 else "were"
+    return f"{', '.join(repr(extra) for extra in extras)} {verb}"
+
+
+def _additional_properties(
+    validator: Any, additional: Any, instance: Any, schema: Any
+) -> Iterator[Any]:
+    if not validator.is_type(instance, "object"):
+        return
+    extras = set(_additional_keys(instance, schema))
+    if validator.is_type(additional, "object"):
+        for extra in extras:
+            yield from validator.descend(instance[extra], additional, path=extra)
+    elif not additional and extras:
+        if "patternProperties" in schema:
+            verb = "does" if len(extras) == 1 else "do"
+            joined = ", ".join(repr(each) for each in sorted(extras))
+            patterns = ", ".join(repr(each) for each in sorted(schema["patternProperties"]))
+            yield jsonschema.ValidationError(
+                f"{joined} {verb} not match any of the regexes: {patterns}"
+            )
+        else:
+            yield jsonschema.ValidationError(
+                "Additional properties are not allowed "
+                f"({_extras_text(sorted(extras, key=str))} unexpected)"
+            )
+
+
+def _is_valid(errors: Iterator[Any]) -> bool:
+    return next(errors, None) is None
+
+
+def _walk_steps(instance: Any, schema: dict[str, Any], keywords: Iterable[str]) -> int:
+    return (
+        1
+        + _entries(instance)
+        + sum(_entries(schema.get(keyword)) for keyword in keywords if keyword in schema)
+    )
+
+
+# The two walks below are jsonschema 4.26's `find_evaluated_property_keys_by_schema`
+# and `find_evaluated_item_indexes_by_schema` (jsonschema/_utils.py) with each
+# visit counted, the patterns matched by RE2, and no `$dynamicRef` branch (cleaning
+# removes every `$dynamicRef`). They are copies because the library's own recurse by
+# module name, where no count can reach. `test_published_schema_budget.py` holds
+# them to the library's verdicts.
+_PROPERTY_WALK_KEYWORDS = ("dependentSchemas", "patternProperties", "allOf", "oneOf", "anyOf")
+_ITEM_WALK_KEYWORDS = ("allOf", "oneOf", "anyOf")
+
+
+def _evaluated_property_keys(validator: Any, instance: Any, schema: Any) -> list[Any]:
+    if validator.is_type(schema, "boolean"):
+        _spend(1)
+        return []
+    _spend(_walk_steps(instance, schema, _PROPERTY_WALK_KEYWORDS))
+    evaluated: list[Any] = []
+
+    ref = schema.get("$ref")
+    if ref is not None:
+        resolved = validator._resolver.lookup(ref)
+        evaluated.extend(
+            _evaluated_property_keys(
+                validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
+                instance,
+                resolved.contents,
+            )
+        )
+
+    properties = schema.get("properties")
+    if validator.is_type(properties, "object"):
+        evaluated += properties.keys() & instance.keys()
+
+    for keyword in ("additionalProperties", "unevaluatedProperties"):
+        if (subschema := schema.get(keyword)) is None:
+            continue
+        evaluated += (
+            key for key, value in instance.items() if _is_valid(validator.descend(value, subschema))
+        )
+
+    if "patternProperties" in schema:
+        for key in instance:
+            for pattern in schema["patternProperties"]:
+                if _counted_match(pattern, key):
+                    evaluated.append(key)
+
+    if "dependentSchemas" in schema:
+        for key, subschema in schema["dependentSchemas"].items():
+            if key not in instance:
+                continue
+            evaluated += _evaluated_property_keys(validator, instance, subschema)
+
+    for keyword in ("allOf", "oneOf", "anyOf"):
+        for subschema in schema.get(keyword, []):
+            if not _is_valid(validator.descend(instance, subschema)):
+                continue
+            evaluated += _evaluated_property_keys(validator, instance, subschema)
+
+    if "if" in schema:
+        if validator.evolve(schema=schema["if"]).is_valid(instance):
+            evaluated += _evaluated_property_keys(validator, instance, schema["if"])
+            if "then" in schema:
+                evaluated += _evaluated_property_keys(validator, instance, schema["then"])
+        elif "else" in schema:
+            evaluated += _evaluated_property_keys(validator, instance, schema["else"])
+
+    return evaluated
+
+
+def _evaluated_item_indexes(validator: Any, instance: Any, schema: Any) -> list[int]:
+    if validator.is_type(schema, "boolean"):
+        _spend(1)
+        return []
+    _spend(_walk_steps(instance, schema, _ITEM_WALK_KEYWORDS))
+    evaluated: list[int] = []
+
+    if "items" in schema:
+        return list(range(len(instance)))
+
+    ref = schema.get("$ref")
+    if ref is not None:
+        resolved = validator._resolver.lookup(ref)
+        evaluated.extend(
+            _evaluated_item_indexes(
+                validator.evolve(schema=resolved.contents, _resolver=resolved.resolver),
+                instance,
+                resolved.contents,
+            )
+        )
+
+    if "prefixItems" in schema:
+        evaluated += list(range(len(schema["prefixItems"])))
+
+    if "if" in schema:
+        if validator.evolve(schema=schema["if"]).is_valid(instance):
+            evaluated += _evaluated_item_indexes(validator, instance, schema["if"])
+            if "then" in schema:
+                evaluated += _evaluated_item_indexes(validator, instance, schema["then"])
+        elif "else" in schema:
+            evaluated += _evaluated_item_indexes(validator, instance, schema["else"])
+
+    for keyword in ("contains", "unevaluatedItems"):
+        if keyword in schema:
+            for index, item in enumerate(instance):
+                if validator.evolve(schema=schema[keyword]).is_valid(item):
+                    evaluated.append(index)
+
+    for keyword in ("allOf", "oneOf", "anyOf"):
+        for subschema in schema.get(keyword, []):
+            if next(validator.descend(instance, subschema), None) is None:
+                evaluated += _evaluated_item_indexes(validator, instance, subschema)
+
+    return evaluated
+
+
+def _unevaluated_properties(
+    validator: Any, unevaluated: Any, instance: Any, schema: Any
+) -> Iterator[Any]:
+    if not validator.is_type(instance, "object"):
+        return
+    evaluated = set(_evaluated_property_keys(validator, instance, schema))
+    unevaluated_keys = []
+    for key in instance:
+        if key not in evaluated:
+            for _ in validator.descend(instance[key], unevaluated, path=key, schema_path=key):
+                unevaluated_keys.append(key)  # noqa: PERF401 (the library's shape)
+    if unevaluated_keys:
+        if unevaluated is False:
+            extras = sorted(unevaluated_keys, key=str)
+            yield jsonschema.ValidationError(
+                f"Unevaluated properties are not allowed ({_extras_text(extras)} unexpected)"
+            )
+        else:
+            yield jsonschema.ValidationError(
+                "Unevaluated properties are not valid under the given schema "
+                f"({_extras_text(unevaluated_keys)} unevaluated and invalid)"
+            )
+
+
+def _unevaluated_items(
+    validator: Any, unevaluated: Any, instance: Any, schema: Any
+) -> Iterator[Any]:
+    if not validator.is_type(instance, "array"):
+        return
+    evaluated = set(_evaluated_item_indexes(validator, instance, schema))
+    unevaluated_items = [item for index, item in enumerate(instance) if index not in evaluated]
+    if unevaluated_items:
+        yield jsonschema.ValidationError(
+            f"Unevaluated items are not allowed ({_extras_text(unevaluated_items)} unexpected)"
+        )
+
+
+_DRAFT_2020_12 = jsonschema.Draft202012Validator
+_PUBLISHED_KEYWORDS: dict[str, Callable[..., Any]] = {
+    keyword: _counted(keyword, implementation)
+    for keyword, implementation in {
+        **_DRAFT_2020_12.VALIDATORS,
+        "pattern": _pattern,
+        "patternProperties": _pattern_properties,
+        "additionalProperties": _additional_properties,
+        "unevaluatedProperties": _unevaluated_properties,
+        "unevaluatedItems": _unevaluated_items,
+    }.items()
+}
+_PUBLISHED_KEYWORDS["$ref"] = _ref
+
+
+def _published_keywords_of(schema: Any) -> list[tuple[str, Any]]:
+    """The keywords of `schema` the published validator evaluates, read once per
+    schema per judgment (the library scans a schema's keys each time it enters
+    it; here only the first scan is work, and it is linear in the schema)."""
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        raise _StepBudgetSpent
+    entry = judgment.keywords.get(id(schema))
+    if entry is None or entry[0] is not schema:
+        found = [(key, value) for key, value in schema.items() if key in _PUBLISHED_KEYWORDS]
+        entry = (schema, found)
+        judgment.keywords[id(schema)] = entry
+    return entry[1]
+
+
+# Draft 2020-12 with every keyword counted and the pattern keywords on RE2. Created
+# with no version, so the library never picks it for a schema by its `$schema`.
+_PublishedValidator = jsonschema.validators.create(
+    meta_schema=_DRAFT_2020_12.META_SCHEMA,
+    validators=_PUBLISHED_KEYWORDS,
+    type_checker=_DRAFT_2020_12.TYPE_CHECKER,
+    format_checker=_DRAFT_2020_12.FORMAT_CHECKER,
+    id_of=_DRAFT_2020_12.ID_OF,
+    applicable_validators=_published_keywords_of,
+)
+
+# A registry that retrieves nothing: a `$ref` the published schema does not hold
+# itself is unresolvable, never fetched (cleaning refuses one already).
+_NO_RETRIEVAL: referencing.Registry = referencing.Registry()
+
+
+def _published_judgment(
+    config: dict[str, Any], schema: dict[str, Any], *, budget: int
+) -> tuple[jsonschema.ValidationError | None, int]:
+    """The library's best match for `config` against a cleaned published schema,
+    and the steps it spent; raises _StepBudgetSpent past `budget`. Both the
+    library's walk (`iter_errors`) and the choice among its errors (`best_match`,
+    which drives the walk) run inside the one judgment."""
+    judgment = _Judgment(budget)
+    token = _JUDGMENT.set(judgment)
+    try:
+        validator = _PublishedValidator(schema, registry=_NO_RETRIEVAL)
+        error = jsonschema.exceptions.best_match(validator.iter_errors(config))
+    finally:
+        _JUDGMENT.reset(token)
+    return error, judgment.spent
 
 
 # --- Refusal text (issue #1457) -----------------------------------------------
@@ -424,15 +1020,18 @@ def _bound_rule(keyword: str, bound: Any) -> str | None:
     return rules.get(keyword)
 
 
-def _disallowed_keys(error: jsonschema.ValidationError) -> list[Any]:
-    """The keys an `additionalProperties: false` refused, computed the way
-    jsonschema does: not in `properties`, matching no `patternProperties`."""
+def _disallowed_keys(error: jsonschema.ValidationError, *, published: bool) -> list[Any]:
+    """The keys an `additionalProperties: false` refused, computed the way the
+    validator that judged did: not in `properties`, matching no
+    `patternProperties`, each pattern matched by the engine that judged (RE2 for a
+    published schema, Python's `re` for the registry's)."""
     instance = error.instance
     schema = error.schema if isinstance(error.schema, dict) else {}
     if not isinstance(instance, dict):
         return []
     declared = schema.get("properties") or {}
     patterns = list((schema.get("patternProperties") or {}).keys())
+    search: Callable[[str, str], Any] = _published_search if published else re.search
     extras = []
     for key in instance:
         if key in declared:
@@ -440,10 +1039,10 @@ def _disallowed_keys(error: jsonschema.ValidationError) -> list[Any]:
         matched = False
         for pattern in patterns:
             try:
-                if re.search(pattern, key):
+                if search(pattern, key):
                     matched = True
                     break
-            except (re.error, TypeError):
+            except (re.error, re2.error, TypeError, UnicodeError):
                 continue
         if not matched:
             extras.append(key)
@@ -508,7 +1107,7 @@ def _rule_text(error: jsonschema.ValidationError, *, show_schema_values: bool) -
                 return f"{subject} needs {_schema_names_text(missing, show_schema_values)}"
         return "is missing a field another field depends on"
     if keyword == "additionalProperties":
-        extras = _disallowed_keys(error)
+        extras = _disallowed_keys(error, published=not show_schema_values)
         if extras:
             noun = _plural(len(extras), "field", "fields")
             return f"does not allow the {noun} {_names_text(extras)}"
@@ -542,7 +1141,9 @@ def schema_error_text(error: jsonschema.ValidationError, *, show_schema_values: 
     `at <path>: <rule>`, for example `at commands[0]: must be at most 512
     characters long`. An error from inside `propertyNames` is about a key's
     name, so its rule is prefixed `a field name`. See the block comment above for
-    what may appear.
+    what may appear. `show_schema_values` is true only for HERD's own registry
+    schemas; false means a driver-published schema, whose patterns this matches
+    with RE2, as its judgment did.
     """
     rule = _rule_text(error, show_schema_values=show_schema_values)
     if "propertyNames" in error.absolute_schema_path:
@@ -637,20 +1238,32 @@ def _published_best_match(
     limit on a config within the bound, and that config then falls back). Only
     the library's call is guarded: an error in HERD's own refusal text is not
     hidden behind a fallback.
+
+    The judgment is held to PUBLISHED_SCHEMA_STEP_BUDGET steps
+    (`_published_judgment`); a config that needs more makes the schema unusable
+    for that config, with the fixed text `published schema could not judge the
+    config within <budget> steps`.
     """
-    failure: str | None = None
+    text: str
     try:
-        validator = jsonschema.Draft202012Validator(schema)
-        return jsonschema.exceptions.best_match(validator.iter_errors(config))
+        error, _ = _published_judgment(config, schema, budget=PUBLISHED_SCHEMA_STEP_BUDGET)
+        return error
+    except _StepBudgetSpent:
+        text = BUDGET_SPENT_TEXT
     except RecursionError:
         if nested_deeper_than(config, JSON_OBJECT_MAX_DEPTH):
             raise
-        failure = "RecursionError"
+        text = "published schema could not judge the config (RecursionError)"
     except Exception as exc:
-        failure = type(exc).__name__
+        text = f"published schema could not judge the config ({type(exc).__name__})"
     # Raised here, after the `except` blocks, so the error has no context that
     # could carry the library's message, which quotes the schema.
-    raise PublishedSchemaError(f"published schema could not judge the config ({failure})")
+    raise PublishedSchemaError(text)
+
+
+BUDGET_SPENT_TEXT = (
+    f"published schema could not judge the config within {PUBLISHED_SCHEMA_STEP_BUDGET} steps"
+)
 
 
 def validate_device_config(
@@ -723,7 +1336,10 @@ def validate_device_config_with_schema(
     HTTP boundary, keeps the SSRF guard right next to where the schema is used.
     It either judges the config or raises PublishedSchemaError, with one
     exception: a RecursionError while judging a config nested deeper than
-    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it.
+    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it. Judging
+    takes at most PUBLISHED_SCHEMA_STEP_BUDGET steps of the library's work; a
+    config that needs more raises PublishedSchemaError (BUDGET_SPENT_TEXT), and
+    the published schema's patterns are matched with RE2, never Python's `re`.
     """
     if schema is None:
         validate_device_config(connection_type, config, role=role)

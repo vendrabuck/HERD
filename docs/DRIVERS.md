@@ -1592,6 +1592,39 @@ schema object itself being level 1: a deeper one is not used, the load stores no
 schema and logs one warning naming the driver, and the registry applies (issue #1905);
 the package validation report leaves such a schema out the same way.
 
+What a published schema may use, and what judging a config with it may cost
+(CFG-SCHEMA-15):
+
+- Judging one config with your schema is held to a fixed budget of 100,000 steps of
+  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`); a step is roughly one
+  keyword evaluated, one entry of a list or object it walks, or one error it reports
+  (`herd_common.device_config` has the exact count). A config that needs more is
+  judged by the registry instead, with the WARNING
+  `published schema could not judge the config within 100000 steps`; other configs
+  are still judged by your schema. The FRR management driver's largest config costs
+  under 2,000 steps. Combinators that each try several subschemas (`anyOf`, `oneOf`)
+  nested through `$ref`s multiply their cost per level.
+- `pattern` values and `patternProperties` names are regular expressions in the RE2
+  syntax (https://github.com/google/re2/wiki/Syntax), matched by RE2 in time linear
+  in the text, and they must also compile in Python's `re`, which the schema check
+  uses. Not supported: backreferences (`\1`, `(?P=name)`), lookahead and lookbehind
+  (`(?=`, `(?!`, `(?<=`, `(?<!`), atomic groups (`(?>`), possessive quantifiers
+  (`a++`, `a*+`), `\Z` (use `$`), comments (`(?#...)`), and a repetition
+  count above 1000. A schema holding such a pattern is unusable for every config
+  (`published schema uses a pattern outside the supported syntax`), and so is one whose
+  patterns compile to more than 20,000 RE2 instructions together (a counted
+  repetition such as `.{200}` costs about 8 instructions per count). Where both
+  engines accept a pattern, RE2's meaning applies: `$` matches only at the very end
+  of the text (not before a final newline), and `\d`, `\w`, `\s`, and `\b` match ASCII
+  only, as in the ECMA-262 regular expressions JSON Schema is written for. A match
+  costs steps in proportion to the text's length times the pattern's compiled size,
+  so bound a string's length with `maxLength` rather than with a counted repetition.
+- Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
+  `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
+  kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key
+  HERD does not know, such as `#/components/x`); what it points at is cleaned and
+  judged as a draft 2020-12 schema, so a `$schema` or `$id` there is dropped too.
+
 A config your schema refuses is answered (and, for a `configure` run, stored on the
 run) as `device '<name>': config failed schema validation at <path>: <rule>`, for
 example `at commands[0]: must be at most 512 characters long` (issue #1457). The text

@@ -166,6 +166,8 @@ DISTRIBUTION_OF = {
     "jwt": "pyjwt",
     # nats-py installs the package `nats`.
     "nats": "nats-py",
+    # google-re2 installs the package `re2`.
+    "re2": "google-re2",
     # pydantic-settings installs `pydantic_settings`: normalisation alone resolves it;
     # the line is here so the first reader of the real-tree failure sees the pattern.
     "pydantic_settings": "pydantic-settings",
