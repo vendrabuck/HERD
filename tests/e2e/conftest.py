@@ -1164,23 +1164,32 @@ def pw_refuse_preference_writes(page) -> None:
     PATCH (a typed search waits 300 ms, then the store waits 200 ms more), so a
     write can leave the page after the test's last line. Nothing removes this
     route: a test that unrouted it in its `finally` let such a late write save
-    its typed search for the shared admin, and every later Inventory test saw a
-    filtered empty list (nightly runs 48197259884 and 48219229231). Once the
-    context is closing, Playwright stalls an intercepted request instead of
-    handing it to the handler, so a write sent then never leaves either.
+    its typed search for the shared admin, and the Selenium Inventory tests that
+    ran later met a filtered empty list (nightly runs 48197259884 and
+    48219229231). Once the context is closing, Playwright stalls an intercepted
+    request instead of handing it to the handler, so a write sent then never
+    leaves either.
 
     Two uses: from the start of a test whose UI actions must persist nothing,
     and as the first step of a `finally` (or fixture teardown) that restores a
-    preference baseline through the API, so the restore is the last write the
-    server takes. A write already on the wire when the route is added can still
-    land; the route covers every request the page sends after it. A closed page
-    sends nothing, so on one this returns without routing, and the restore that
-    follows it in a `finally` still runs.
+    preference baseline through the API, so the restore follows every write the
+    page can still send. A write already on the wire when the route is added
+    can still land, at most one network round trip later; that window is
+    accepted. A closed page sends nothing, so on one this returns without
+    routing, and the restore that follows it in a `finally` still runs. So does
+    a page whose `route` raises Playwright's `Error` (a crashed target): this
+    prints one line and returns.
     `tests/unit/test_e2e_preference_writes.py` keeps both uses in place.
     """
+    from playwright.sync_api import Error as PlaywrightError
+
     if page.is_closed():
         return
-    page.route(PREFERENCES_ROUTE, pw_refuse_preference_write)
+    try:
+        page.route(PREFERENCES_ROUTE, pw_refuse_preference_write)
+    except PlaywrightError as exc:
+        first_line = (str(exc).splitlines() or [""])[0]
+        print(f"preference writes not refused: page.route raised {first_line}")
 
 
 # A point clear of the bottom-centre toast stack (issue #942): a toast is

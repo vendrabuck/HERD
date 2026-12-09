@@ -21,12 +21,22 @@ NO_MATCH = (
 SEARCH_INPUT = (By.CSS_SELECTOR, "input[placeholder*='Search']")
 
 
-def _inventory_page_state(driver, saved_filter: dict) -> str:
+def _describe_saved_inventory_filter(resp) -> str:
+    """The admin's saved inventory filter for a failure message, from the response
+    to `GET /user-profile/preferences`: the filter itself, `none saved`, or
+    `could not be read: HTTP <status>` when the read did not answer 200."""
+    if resp.status_code != 200:
+        return f"could not be read: HTTP {resp.status_code}"
+    saved = (resp.json().get("saved_filters") or {}).get("inventory")
+    return repr(saved) if saved else "none saved"
+
+
+def _inventory_page_state(driver, saved_filter: str) -> str:
     """What the Inventory page shows instead of a device row, for a failure message.
 
     Names the filtered empty state when it is on screen (a saved filter hid every
-    row), the search box's value, and the saved inventory filter as read from
-    user-profile.
+    row), the search box's value, and `saved_filter`, the saved inventory filter
+    as `_describe_saved_inventory_filter` words it.
     """
     searches = driver.find_elements(*SEARCH_INPUT)
     search = searches[0].get_attribute("value") if searches else None
@@ -34,7 +44,7 @@ def _inventory_page_state(driver, saved_filter: dict) -> str:
         shown = "the filtered empty state ('No devices match the current filters.')"
     else:
         shown = "neither a device row nor the filtered empty state"
-    return f"the page shows {shown}; search box {search!r}; saved inventory filter {saved_filter!r}"
+    return f"the page shows {shown}; search box {search!r}; saved inventory filter: {saved_filter}"
 
 
 @pytest.mark.empty_stack
@@ -66,8 +76,11 @@ def test_inventory_page_loads(logged_in_browser, base_url):
         try:
             wait.until(EC.presence_of_element_located(device_row))
         except TimeoutException:
+            prefs = api_request(
+                logged_in_browser, "GET", "/user-profile/preferences", allow_errors=True
+            )
             state = _inventory_page_state(
-                logged_in_browser, _read_inventory_filter(logged_in_browser)
+                logged_in_browser, _describe_saved_inventory_filter(prefs)
             )
             pytest.fail(f"no device row within {WAIT}s although {total} device(s) exist: {state}")
         assert logged_in_browser.find_elements(*empty_state) == []
