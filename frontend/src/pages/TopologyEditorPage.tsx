@@ -1514,13 +1514,13 @@ function TopologyEditorInner() {
     // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
     // changes the editor and the cached topology only when no landing (a
     // Restore, a Reload) replaced the canvas on screen while the Save was out.
-    // canvasLandingRef is the one record of landings. The guard keeps its first
-    // answer: useUpdateTopology asks it before its cache write and this page
-    // asks it again once mutateAsync resolves, and a landing can run between
-    // the two, so both read the one remembered answer and always agree.
+    // canvasLandingRef is the one record of landings. The guard is asked fresh
+    // each time: useUpdateTopology asks it before its cache write and this page
+    // asks it again once mutateAsync resolves. A landing between the two makes
+    // the page leave the answer alone; the cache entry the hook wrote is then
+    // repaired by the topologies the Save reads again.
     const landingAtSend = canvasLandingRef.current;
-    let adoptedAnswer: boolean | undefined;
-    const adoptsAnswer = () => (adoptedAnswer ??= canvasLandingRef.current === landingAtSend);
+    const adoptsAnswer = () => canvasLandingRef.current === landingAtSend;
     let adopted: boolean;
     try {
       const saved = await updateTopology.mutateAsync({

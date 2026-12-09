@@ -72,10 +72,13 @@ async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
 
 /**
  * A Save as `useUpdateTopology` takes it: the body, the topology's id, and,
- * from the editor, `adoptsAnswer`, asked when the Save is taken. When it
- * answers false (a canvas landed on screen while the Save was out,
- * TOPO-UI-37), the answer is kept out of the topology's cached entry. Neither
- * the id nor `adoptsAnswer` is sent.
+ * from the editor, `adoptsAnswer`. The hook asks it in `onSuccess`, before its
+ * cache write; when it answers false (a canvas landed on screen while the Save
+ * was out, TOPO-UI-37), the answer is kept out of the topology's cached entry.
+ * The editor asks it again once the Save resolves, so the two answers differ
+ * only when a landing falls between them; the cache entry is then repaired by
+ * the topologies the Save reads again. Neither the id nor `adoptsAnswer` is
+ * sent.
  */
 export type TopologySaveRequest = TopologySave & { id: string; adoptsAnswer?: () => boolean };
 

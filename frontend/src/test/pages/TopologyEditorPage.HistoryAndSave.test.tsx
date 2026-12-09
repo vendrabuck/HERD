@@ -2118,39 +2118,6 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
     },
   );
 
-  it("the guard a Save hands useUpdateTopology keeps its first answer after a later landing, so the hook and the page read one answer", async () => {
-    const [, taken] = ANSWERS[0];
-    const h = harness(1, taken, "200");
-    try {
-      await waitForCanvasReady();
-      act(() => {
-        useTopologyStore.setState({ nodes: [deviceNode("n-live", "d-live")], edges: [], selectedEdgeLayer: "L2" });
-      });
-      fireEvent.click(saveButton());
-      await waitFor(() => expect(h.puts.length).toBe(1));
-      h.releaseSave();
-      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
-      const guards = h.client
-        .getMutationCache()
-        .getAll()
-        .map((m) => (m.state.variables as { adoptsAnswer?: unknown } | undefined)?.adoptsAnswer)
-        .filter((g): g is () => boolean => typeof g === "function");
-      expect(guards).toHaveLength(1);
-      const [guard] = guards;
-      // Answered with no landing while it was out: adopted.
-      expect(guard()).toBe(true);
-
-      // A landing after the answer does not change what the guard answers.
-      await restoreV1();
-      await waitFor(() => expect(nodeIds()).toEqual(["v1-node"]));
-      expect(guard()).toBe(true);
-    } finally {
-      h.releaseReads();
-      h.releaseSave();
-      await waitFor(() => expect(h.client.isFetching()).toBe(0));
-    }
-  });
-
   it("a Save answered 200 after a Restore landed, with a second Restore out, leaves what the page compares with to the landing", async () => {
     const [, taken] = ANSWERS[0];
     const h = harness(1, taken, "200");
