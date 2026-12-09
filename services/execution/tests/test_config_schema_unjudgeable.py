@@ -5,7 +5,9 @@ Before issue #1923 a cyclic `$ref` in the stored schema made the validator raise
 `RecursionError`, which no caller anticipated: the run-wide guard ended every
 `configure` on that driver `FAILED` with `execution failed: RecursionError`, whatever
 the arguments. A `$ref` the library cannot follow ended it the same way with the
-library's own class. The validator now raises `PublishedSchemaError` for each, so the
+library's own class, and a `pattern` or `patternProperties` key whose repetition count
+is past the regex engine's limit with `OverflowError`, which the schema check let
+through. The validator now raises `PublishedSchemaError` for each, so the
 configure falls back to the registry: arguments the registry takes reach the driver,
 arguments it refuses answer its 422.
 
@@ -16,6 +18,7 @@ are patched.
 
 import json
 import logging
+import re
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,14 +50,34 @@ SCHEMAS = {
     },
     "ref-to-a-missing-target": {"title": MARKER, "$ref": "#/$defs/missing"},
     "ref-to-a-number": {"title": MARKER, "minimum": 1, "$ref": "#/minimum"},
+    "uncompilable-pattern": {
+        "title": MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}},
+    },
+    "uncompilable-pattern-property": {
+        "title": MARKER,
+        "patternProperties": {"a{4294967296}": {}},
+    },
 }
-FAILURE_CLASS = {
-    "ref-to-root": "RecursionError",
-    "allof-ref-to-root": "RecursionError",
-    "defs-a-to-b-to-a": "RecursionError",
-    "ref-to-a-missing-target": "_WrappedReferencingError",
-    "ref-to-a-number": "TypeError",
+# The fixed text each shape falls back with. The class is pinned only where HERD's own
+# rule names it (CFG-SCHEMA-5): RecursionError for a cyclic `$ref`, OverflowError for a
+# pattern the check cannot compile. Elsewhere the library picks the class, so None
+# means "a bare class name", whichever.
+FAILURE_TEXT = {
+    "ref-to-root": "published schema could not judge the config (RecursionError)",
+    "allof-ref-to-root": "published schema could not judge the config (RecursionError)",
+    "defs-a-to-b-to-a": "published schema could not judge the config (RecursionError)",
+    "ref-to-a-missing-target": None,
+    "ref-to-a-number": None,
+    "uncompilable-pattern": "published schema could not be read (OverflowError)",
+    "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
 }
+COULD_NOT_JUDGE_A_CLASS = re.compile(
+    r"published schema could not judge the config \([A-Za-z_][A-Za-z0-9_]*\)"
+)
+FALLBACK_PREFIX = (
+    "Driver-published schema unusable (PublishedSchemaError); falling back to registry: "
+)
 
 
 @pytest.fixture(autouse=True)
@@ -171,15 +194,16 @@ async def test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_r
         for r in caplog.records
         if r.getMessage().startswith("Driver-published schema unusable")
     ]
-    assert fallbacks == 2 * [
-        (
-            logging.WARNING,
-            "Driver-published schema unusable (PublishedSchemaError); falling back to "
-            f"registry: published schema could not judge the config ({FAILURE_CLASS[shape]})",
-            "PublishedSchemaError",
-            str(driver_id),
-        )
+    assert [(level, cls, drv) for level, _, cls, drv in fallbacks] == 2 * [
+        (logging.WARNING, "PublishedSchemaError", str(driver_id))
     ]
+    for _, message, _, _ in fallbacks:
+        assert message.startswith(FALLBACK_PREFIX), message
+        text = message[len(FALLBACK_PREFIX) :]
+        if FAILURE_TEXT[shape] is not None:
+            assert text == FAILURE_TEXT[shape]
+        else:
+            assert COULD_NOT_JUDGE_A_CLASS.fullmatch(text), text
     assert "execution failed" not in _log_text(caplog)
     assert MARKER not in taken.text + refused.text
     assert MARKER not in _log_text(caplog)

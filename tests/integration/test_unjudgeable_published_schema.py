@@ -22,6 +22,9 @@ from ._device_teardown import delete_device_checked
 
 pytestmark = pytest.mark.asyncio
 
+# What the driver publishes, and what inventory's schema proxy must answer for it.
+CYCLIC_SCHEMA = {"title": "cyclic", "$ref": "#"}
+
 _CYCLIC_SCHEMA_DRIVER = """
 class Driver:
     def __init__(self, context):
@@ -104,21 +107,42 @@ async def cyclic_schema_device(admin_client):
         )
         assert dev.status_code == 201, dev.text
         device = dev.json()
-        yield device
+        yield device, driver
     finally:
         # Devices before their template, the template before its driver; deleting
-        # the device also removes its versions (CFG-VER-15).
-        if device is not None:
-            await delete_device_checked(admin_client, device["id"])
-        if template is not None:
-            await admin_client.delete(f"/inventory/templates/{template['id']}")
-        await admin_client.delete(f"/inventory/drivers/{driver['id']}")
+        # the device also removes its versions (CFG-VER-15). The template and driver
+        # deletes sit in a nested `finally`, so a refused device delete does not skip
+        # them (docs/specs/TESTING.md, "Teardown contract").
+        try:
+            if device is not None:
+                await delete_device_checked(admin_client, device["id"])
+        finally:
+            if template is not None:
+                await admin_client.delete(f"/inventory/templates/{template['id']}")
+            await admin_client.delete(f"/inventory/drivers/{driver['id']}")
 
 
 async def test_a_cyclic_published_schema_is_answered_by_the_registry(
     admin_client, cyclic_schema_device
 ):
-    device = cyclic_schema_device
+    device, driver = cyclic_schema_device
+
+    # The schema is read before any write: inventory's proxy answers the driver's own
+    # cyclic schema with `source` `driver`, so the 201 and 422 below come from the
+    # fallback after a schema that was read, not from a read that failed open (a cold
+    # driver load past inventory's 10 s config-schema timeout answers the registry
+    # here too). Inventory memoizes the answer for 30 s per driver and SHA256
+    # (CFG-SCHEMA-8), so the writes right below judge with this read.
+    schema = await admin_client.get(f"/inventory/drivers/{driver['id']}/config-schema")
+    assert schema.status_code == 200, schema.text
+    body = schema.json()
+    assert (body["driver_id"], body["connection_type"], body["source"], body["schema"]) == (
+        driver["id"],
+        "Management",
+        "driver",
+        CYCLIC_SCHEMA,
+    )
+
     refusal = {
         "detail": f"device '{device['name']}': config failed schema validation at the top "
         "level: does not allow the field 'bogus'"
@@ -141,6 +165,7 @@ async def test_a_cyclic_published_schema_is_answered_by_the_registry(
             "user_id": str(uuid.uuid4()),
             "method_kwargs": {"hostname": "mgmt"},
         },
+        timeout=90.0,
     )
     assert run.status_code == 201, run.text
     assert (run.json()["status"], run.json()["error"]) == ("SUCCESS", None)

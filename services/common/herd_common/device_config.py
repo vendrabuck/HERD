@@ -206,10 +206,13 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
         PublishedSchemaError; the caller falls back to the registry), and
       - strip every `$id`/`$anchor` so no remote base URI can be established.
     The schema is pinned to JSON Schema draft 2020-12; the cleaned schema is
-    checked with Draft202012Validator.check_schema and rejected if invalid. A
-    schema nested too deeply for either walk (both recurse) raises
-    PublishedSchemaError too: no config is involved yet, so the fault is the
-    schema's.
+    checked with Draft202012Validator.check_schema and rejected if invalid. Any
+    other error either step raises is the schema's too, since no config is
+    involved yet: a schema nested too deeply for either walk (both recurse,
+    RecursionError) or a `pattern` or `patternProperties` key whose regex the
+    check cannot compile with an error other than `re.error` (a repetition count
+    past the regex engine's limit, OverflowError) raises PublishedSchemaError
+    with the fixed text `published schema could not be read (<ClassName>)`.
 
     Returns a NEW sanitized dict; the input is not mutated.
     """
@@ -222,10 +225,12 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     try:
         cleaned = _clean_published_schema(schema)
         jsonschema.Draft202012Validator.check_schema(cleaned)
+    except PublishedSchemaError:
+        raise
     except jsonschema.exceptions.SchemaError:
         failure = "published schema is not a valid JSON Schema (draft 2020-12)"
-    except RecursionError:
-        failure = "published schema could not be read (RecursionError)"
+    except Exception as exc:
+        failure = f"published schema could not be read ({type(exc).__name__})"
     if failure is not None:
         raise PublishedSchemaError(failure)
     return cleaned
@@ -621,14 +626,17 @@ def _published_best_match(
     falls back to the registry.
 
     The one exception kept: a RecursionError while `config` nests deeper than
-    JSON_OBJECT_MAX_DEPTH is raised as it is. Every route holds a config to that
-    bound, so a config past it is one only a retry of arguments stored before the
-    bound can bring here, and its own depth can take the library past the limit
-    against a healthy schema; that RecursionError is the config's, never a
-    fallback. Within the bound, a healthy schema stays below the limit (a
-    `properties` self-reference judges a config of the bound's depth), so a
-    RecursionError there is the schema's. Only the library's call is guarded: an
-    error in HERD's own refusal text is not hidden behind a fallback.
+    JSON_OBJECT_MAX_DEPTH is raised as it is, whatever caused it (a cyclic schema
+    included), never a fallback. Every route holds a config to that bound, so a
+    config past it is one only a retry of arguments stored before the bound can
+    bring here, and its own depth can take the library past the limit against a
+    healthy schema. Within the bound, a RecursionError is read as the schema's,
+    whatever took the library past the limit, and this config falls back to the
+    registry (a `properties` self-reference judges a config of the bound's depth;
+    a schema with a long `$ref` chain at every level of the config can pass the
+    limit on a config within the bound, and that config then falls back). Only
+    the library's call is guarded: an error in HERD's own refusal text is not
+    hidden behind a fallback.
     """
     failure: str | None = None
     try:
@@ -708,14 +716,14 @@ def validate_device_config_with_schema(
     role-prefixed error wording as the registry path apply, except that a
     refusal does not quote the driver's own free text (an `enum` or `const`
     value, a `pattern`); numbers, type names, and key names are shown on both
-    paths. If the published
-    schema is unsafe or invalid, or the schema library cannot judge the config
+    paths. If the published schema is unsafe, invalid, or cannot be read
+    (`_sanitize_published_schema`), or the schema library cannot judge the config
     with it (`_published_best_match`), this raises PublishedSchemaError so the
     CALLER can decide to fall back to the registry; sanitizing here, not at the
     HTTP boundary, keeps the SSRF guard right next to where the schema is used.
     It either judges the config or raises PublishedSchemaError, with one
-    exception: a config nested deeper than JSON_OBJECT_MAX_DEPTH keeps the
-    RecursionError its own depth causes.
+    exception: a RecursionError while judging a config nested deeper than
+    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it.
     """
     if schema is None:
         validate_device_config(connection_type, config, role=role)

@@ -5,16 +5,17 @@ schema (CFG-SCHEMA-5, issue #1923).
 published schema or raises `PublishedSchemaError`, which both callers (inventory's
 config-version writes and execution's `configure`) read as "fall back to the
 registry". Before issue #1923 a cyclic `$ref` made the library raise
-`RecursionError`, and a `$ref` it could not follow raised the library's own error
-classes; neither is a `PublishedSchemaError`, so inventory answered 500 and every
-execution `configure` on that driver ended `FAILED` with `execution failed:
-<ClassName>`.
+`RecursionError`, a `$ref` it could not follow raised the library's own error
+classes, and a `pattern` whose repetition count is past the regex engine's limit made
+the schema check raise `OverflowError`; none is a `PublishedSchemaError`, so inventory
+answered 500 and every execution `configure` on that driver ended `FAILED` with
+`execution failed: <ClassName>`.
 
-The one exception kept: a config nested deeper than the 63-level bound every route
-holds a config to (`JSON_OBJECT_MAX_DEPTH`) can itself take the library past the
-interpreter's recursion limit, and that `RecursionError` is raised as it was. Only a
-retry, which hands back arguments stored before that bound, can bring such a config
-here.
+The one exception kept: for a config nested deeper than the 63-level bound every route
+holds a config to (`JSON_OBJECT_MAX_DEPTH`), a `RecursionError` while judging it is
+raised as it was, whatever caused it (its own depth can, against a healthy schema).
+Only a retry, which hands back arguments stored before that bound, can bring such a
+config here.
 
 Every message is fixed text: nothing the driver wrote (a `$ref`, a pattern, a title)
 reaches it, and no error carries a cause or a context, so a logged traceback cannot
@@ -23,6 +24,7 @@ print the library's own message, which quotes the schema.
 
 from __future__ import annotations
 
+import re
 import urllib.request
 from typing import Any
 
@@ -40,6 +42,11 @@ MARKER = "drv-marker-5c1e"
 BOUND = 63
 
 COULD_NOT_JUDGE = "published schema could not judge the config ({})"
+COULD_NOT_READ = "published schema could not be read ({})"
+
+# The parenthesised part is a bare class name: an identifier, no spaces, so neither
+# the library's message nor anything the schema holds can be in it.
+_CLASS_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 
 
 def _titled(schema: dict) -> dict:
@@ -104,6 +111,19 @@ def _assert_fixed(exc: pytest.ExceptionInfo, text: str) -> None:
     assert exc.value.__cause__ is None
     assert exc.value.__context__ is None
     assert MARKER not in str(exc.value)
+
+
+def _assert_fixed_with_a_class_name(exc: pytest.ExceptionInfo, template: str) -> None:
+    """The fixed text with only a bare class name in its parentheses. Which class the
+    library raises for a given shape is the library's choice, so it is not pinned;
+    that the text names a class and nothing else is."""
+    text = str(exc.value)
+    prefix, suffix = template.split("{}")
+    pattern = re.escape(prefix) + f"({_CLASS_NAME})" + re.escape(suffix)
+    assert re.fullmatch(pattern, text), text
+    assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
+    assert MARKER not in text
 
 
 @pytest.mark.parametrize("schema", list(CYCLES.values()), ids=list(CYCLES))
@@ -172,51 +192,40 @@ def test_the_bound_decides_whose_recursion_it_is_on_both_sides():
 
 
 # A $ref the library cannot follow, or one that lands on something that is not a
-# schema: the library raises its own classes, each read as an unusable schema. The
-# class name is the only thing of the failure the message keeps.
+# schema: the library raises its own classes, each read as an unusable schema. A class
+# name is the only thing of the failure the message keeps.
 UNFOLLOWABLE = {
-    "missing-pointer": ({"$ref": "#/$defs/missing"}, "_WrappedReferencingError"),
-    "missing-pointer-below-a-property": (
-        {"properties": {"hostname": {"$ref": "#/$defs/missing"}}},
-        "_WrappedReferencingError",
-    ),
-    "anchor-that-was-stripped": (
-        {"$defs": {"x": {"$anchor": "here"}}, "$ref": "#here"},
-        "_WrappedReferencingError",
-    ),
-    "fragment-that-reads-like-a-url": (
-        {"$ref": "#http://example.invalid/"},
-        "_WrappedReferencingError",
-    ),
-    "pointer-with-a-bad-escape": ({"$ref": "#/a~2"}, "_WrappedReferencingError"),
-    "pointer-into-a-list-by-name": ({"allOf": [{}], "$ref": "#/allOf/x"}, "ValueError"),
-    "pointer-to-a-list": ({"required": ["hostname"], "$ref": "#/required"}, "AttributeError"),
-    "pointer-to-a-number": ({"minimum": 1, "$ref": "#/minimum"}, "TypeError"),
-    "pointer-to-a-string": ({"$ref": "#/title"}, "AttributeError"),
-    "pointer-to-null": ({"default": None, "$ref": "#/default"}, "TypeError"),
-    "dependentschemas-to-a-number": (
-        {"minProperties": 0, "dependentSchemas": {"hostname": {"$ref": "#/minProperties"}}},
-        "TypeError",
-    ),
+    "missing-pointer": {"$ref": "#/$defs/missing"},
+    "missing-pointer-below-a-property": {"properties": {"hostname": {"$ref": "#/$defs/missing"}}},
+    "anchor-that-was-stripped": {"$defs": {"x": {"$anchor": "here"}}, "$ref": "#here"},
+    "fragment-that-reads-like-a-url": {"$ref": "#http://example.invalid/"},
+    "pointer-with-a-bad-escape": {"$ref": "#/a~2"},
+    "pointer-into-a-list-by-name": {"allOf": [{}], "$ref": "#/allOf/x"},
+    "pointer-to-a-list": {"required": ["hostname"], "$ref": "#/required"},
+    "pointer-to-a-number": {"minimum": 1, "$ref": "#/minimum"},
+    "pointer-to-a-string": {"$ref": "#/title"},
+    "pointer-to-null": {"default": None, "$ref": "#/default"},
+    "dependentschemas-to-a-number": {
+        "minProperties": 0,
+        "dependentSchemas": {"hostname": {"$ref": "#/minProperties"}},
+    },
 }
 
 
-@pytest.mark.parametrize(
-    ("schema", "class_name"), list(UNFOLLOWABLE.values()), ids=list(UNFOLLOWABLE)
-)
-def test_a_ref_the_library_cannot_follow_is_unusable(schema, class_name):
+@pytest.mark.parametrize("schema", list(UNFOLLOWABLE.values()), ids=list(UNFOLLOWABLE))
+def test_a_ref_the_library_cannot_follow_is_unusable(schema):
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(_titled(schema))
-    _assert_fixed(exc, COULD_NOT_JUDGE.format(class_name))
+    _assert_fixed_with_a_class_name(exc, COULD_NOT_JUDGE)
 
 
 def test_a_number_the_library_cannot_divide_is_an_unusable_schema():
-    """`multipleOf` 0.1 against an integer too large for a float: the library's own
-    OverflowError, read as a schema that cannot judge this config."""
+    """`multipleOf` 0.1 against an integer too large for a float: the division fails
+    inside the library, read as a schema that cannot judge this config."""
     schema = _titled({"properties": {"vlan": {"multipleOf": 0.1}}})
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema, {"vlan": 10**400})
-    _assert_fixed(exc, COULD_NOT_JUDGE.format("OverflowError"))
+    _assert_fixed_with_a_class_name(exc, COULD_NOT_JUDGE)
 
 
 def test_a_pointer_to_a_boolean_schema_is_followed():
@@ -224,6 +233,48 @@ def test_a_pointer_to_a_boolean_schema_is_followed():
     _judge(schema, {"vlan": 1})
     with pytest.raises(ConfigValidationError):
         _judge(schema, {"hostname": "r1"})
+
+
+# A repetition count past the regex engine's limit: `re.compile` raises OverflowError,
+# not the `re.error` the library's regex format check catches, so it escaped
+# `check_schema` before; as a `pattern` and as a `patternProperties` key, the two
+# places the draft 2020-12 meta-schema checks a regex.
+UNCOMPILABLE = {
+    "pattern": {"properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}}},
+    "pattern-property": {"patternProperties": {"a{4294967296}": {}}},
+}
+
+
+@pytest.mark.parametrize("schema", list(UNCOMPILABLE.values()), ids=list(UNCOMPILABLE))
+@pytest.mark.parametrize("config", [{"hostname": "r1"}, {"vlan": 1}], ids=["reaches", "misses"])
+def test_a_pattern_the_check_cannot_compile_is_unusable(schema, config):
+    """Read before any config is judged, so it is unusable whatever the config holds."""
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_titled(schema), config)
+    _assert_fixed(exc, COULD_NOT_READ.format("OverflowError"))
+
+
+def test_the_fallback_is_decided_per_config():
+    """The library runs only what a config reaches: a broken `$ref` under a property the
+    config does not hold is never followed, so the schema judges that config (its own
+    pattern refuses it), and the same config plus that property makes it unusable for
+    that config alone."""
+    schema = _titled(
+        {
+            "properties": {
+                "hostname": {"type": "string", "pattern": "^[a-z]+$"},
+                "description": {"$ref": "#/$defs/missing"},
+            }
+        }
+    )
+    with pytest.raises(ConfigValidationError) as refused:
+        _judge(schema, {"hostname": "R1"})
+    assert str(refused.value) == (
+        "device 'r1': config failed schema validation at hostname: must match the schema's pattern"
+    )
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"hostname": "R1", "description": "edge"})
+    _assert_fixed_with_a_class_name(exc, COULD_NOT_JUDGE)
 
 
 def test_a_schema_too_deep_to_read_is_unusable():
@@ -234,7 +285,7 @@ def test_a_schema_too_deep_to_read_is_unusable():
         schema = {"not": schema}
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
-    _assert_fixed(exc, "published schema could not be read (RecursionError)")
+    _assert_fixed(exc, COULD_NOT_READ.format("RecursionError"))
 
 
 REMOTE_REFS = [
