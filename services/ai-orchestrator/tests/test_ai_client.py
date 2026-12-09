@@ -7,10 +7,17 @@ correctness lives in test_anthropic_provider.py.
 """
 
 import json
+import logging
 from typing import Any
 
 import pytest
-from app.services.ai_client import NO_SUMMARY_FALLBACK_ANSWER, AIClient, AIError, TurnSegment
+from app.services.ai_client import (
+    NO_SUMMARY_FALLBACK_ANSWER,
+    AIClient,
+    AIError,
+    AIProviderUnavailableError,
+    TurnSegment,
+)
 from app.services.llm_provider import (
     LLMProvider,
     Message,
@@ -542,6 +549,147 @@ async def test_tool_loop_iteration_cap_with_no_text_raises_aierror():
             max_iterations=1,
         )
     assert "exhausted" in str(exc.value).lower()
+
+
+class _ClosingScriptProvider:
+    """Serves the closing call's requests from `closing`, a ProviderResponse or an
+    exception to raise per request, after one tool turn: served by `call` for the
+    buffered loop, by `call_stream` for the streaming one. Records every request."""
+
+    def __init__(self, closing: list, *, streaming: bool) -> None:
+        self._tool_turn = _resp(
+            [_tool_use("get_device", {"device_id": "d"}, "toolu_1")], stop_reason="tool_use"
+        )
+        self._closing = list(closing)
+        self.calls: list[dict[str, Any]] = []
+        if not streaming:
+            self._closing.insert(0, self._tool_turn)
+        else:
+            self.call_stream = self._call_stream
+
+    async def call(self, **kwargs: Any) -> ProviderResponse:
+        self.calls.append(kwargs)
+        reply = self._closing.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    async def _call_stream(self, **kwargs: Any):
+        self.calls.append(kwargs)
+        yield StreamDone(response=self._tool_turn)
+
+
+async def _closing_turn(client: AIClient, streaming: bool, **kwargs: Any):
+    if streaming:
+        events = await _collect_stream(
+            client, messages=_msgs("<reservation/>", "?"), max_iterations=1, **kwargs
+        )
+        return events[-1].result
+    return await client.answer_reservation_question_with_tools(
+        messages=_msgs("<reservation/>", "?"), max_iterations=1, **kwargs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_closing_call_fallback_counts_the_tokens_of_every_answered_request(streaming, caplog):
+    """AI-LOOP-3: when the closing call's first reply holds calls and no text, the
+    turn's usage counts the loop's call, that discarded reply, and the fallback's
+    reply; the iteration count stays the loop's, and the cap log names two closing
+    requests."""
+    provider = _ClosingScriptProvider(
+        [
+            _resp(
+                [_tool_use("get_device", {"device_id": "d"}, "toolu_2")],
+                stop_reason="tool_use",
+                input_tokens=7,
+                output_tokens=3,
+            ),
+            _resp([TextBlock(text="Closing.")], input_tokens=1, output_tokens=2),
+        ],
+        streaming=streaming,
+    )
+    with caplog.at_level(logging.INFO, logger="app.services.ai_client"):
+        turn = await _closing_turn(_make_client(provider), streaming, dispatcher=_FakeDispatcher())
+
+    assert turn.answer == "Closing."
+    assert (turn.usage.input_tokens, turn.usage.output_tokens) == (18, 25)
+    assert turn.iteration == 1
+    assert [c["tool_choice"] for c in provider.calls] == [
+        ToolChoiceAuto(),
+        ToolChoiceNone(),
+        ToolChoiceAuto(),
+    ]
+    assert [c["tools"] is None for c in provider.calls] == [False, False, True]
+    if not streaming:
+        [cap] = [r for r in caplog.records if r.message == "ai_assistant_iteration_cap"]
+        assert cap.closing_requests == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_a_failed_fallback_leaves_the_discarded_reply_tokens_in_the_callers_usage(
+    streaming,
+):
+    """AI-LOOP-3 with AI-LOOP-8: the fallback request failing raises as a single
+    closing call's failure did, and the caller's usage still holds the tokens of the
+    first closing reply, which were spent though its calls were discarded."""
+    provider = _ClosingScriptProvider(
+        [
+            _resp(
+                [_tool_use("get_device", {"device_id": "d"}, "toolu_2")],
+                stop_reason="tool_use",
+                input_tokens=7,
+                output_tokens=3,
+            ),
+            AIError("AI call exceeded 20.0s"),
+        ],
+        streaming=streaming,
+    )
+    caller_usage = Usage()
+    caller_segments: list = []
+
+    with pytest.raises(AIError, match="exceeded"):
+        await _closing_turn(
+            _make_client(provider),
+            streaming,
+            dispatcher=_FakeDispatcher(),
+            usage=caller_usage,
+            segments=caller_segments,
+        )
+
+    assert (caller_usage.input_tokens, caller_usage.output_tokens) == (17, 23)
+    assert len(caller_segments) == 1
+    assert len(provider.calls) == 3
+
+
+class _SdkStatusError(Exception):
+    """An SDK status error that is not one of the closing call's refusals."""
+
+    status_code = 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        AIError("AI call exceeded 20.0s"),
+        AIProviderUnavailableError("AI provider endpoint unreachable: ConnectError"),
+        _SdkStatusError("Error code: 400"),
+    ],
+    ids=["timeout", "unreachable", "other-class-with-a-400-status"],
+)
+async def test_a_closing_call_failure_that_is_not_a_refusal_is_not_retried(streaming, failure):
+    """AI-LOOP-3: a timeout, an unreachable endpoint, or an error that is not one of
+    the SDKs' refusal classes (whatever status it carries) ends the turn as a single
+    closing call's failure did, with no second closing request."""
+    provider = _ClosingScriptProvider([failure], streaming=streaming)
+
+    with pytest.raises(type(failure) if isinstance(failure, AIError) else AIError):
+        await _closing_turn(_make_client(provider), streaming, dispatcher=_FakeDispatcher())
+
+    assert len(provider.calls) == 2
 
 
 # --- shared-mutable segments/usage output params (issue #871) ---

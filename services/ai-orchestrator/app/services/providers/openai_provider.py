@@ -28,7 +28,7 @@ import ssl
 from typing import Any
 
 import httpx
-from openai import APIConnectionError, AsyncOpenAI
+from openai import APIConnectionError, AsyncOpenAI, BadRequestError, UnprocessableEntityError
 
 from app.services.llm_provider import (
     AIError,
@@ -55,6 +55,12 @@ logger = logging.getLogger(__name__)
 # prepend this sentinel to the tool-result content so the model sees the
 # textual error signal even though the protocol bit is lost.
 _TOOL_ERROR_SENTINEL = "[tool error] "
+
+# The SDK errors of an endpoint that refused a request as malformed: HTTP 400 and
+# 422. The assistant's closing call reads them to fall back to a request with no
+# tools (AI-LOOP-3); every other error (auth, rate limit, 5xx, transport) is not
+# one of them.
+REQUEST_REFUSED_ERRORS: tuple[type[Exception], ...] = (BadRequestError, UnprocessableEntityError)
 
 
 def _build_http_client(*, verify_tls: bool, ca_cert: str | None) -> httpx.AsyncClient | None:

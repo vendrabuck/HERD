@@ -324,7 +324,7 @@ The orchestrator supports two backends via `AI_PROVIDER`: `anthropic` (the Async
 | `UPLOAD_MAX_FILE_BYTES` | `5242880` (5 MB) | Per-file cap for AI reference uploads. |
 | `UPLOAD_MAX_FILES` | `5` | Max files per AI request. |
 | `UPLOAD_MAX_EXTRACTED_CHARS` | `80000` | Aggregate text extracted from all files; per-file `truncated` flag appears in the response. |
-| `ASSISTANT_MAX_TOOL_ITERATIONS` | `8` | Reservation assistant tool-use loop cap. On hit, one final call with tool use refused (the same tools, a tool choice of none) forces a graceful answer. |
+| `ASSISTANT_MAX_TOOL_ITERATIONS` | `8` | Reservation assistant tool-use loop cap. On hit, a closing call forces a graceful answer: one request with the same tools and a tool choice of none, which forbids a call where the endpoint honors it; when the endpoint refuses that request with HTTP 400 or 422, or ignores the choice and answers with tool calls and no text, exactly one more request with no tools and no tool choice. |
 | `ASSISTANT_TOOL_RESULT_CHAR_CAP` | `8000` | Per-tool-result truncation ceiling. Larger payloads are clipped with a `[truncated: N chars omitted]` marker before reaching the model. |
 | `ASSISTANT_OVERALL_DEADLINE_S` | `90.0` | Hard deadline for the reservation assistant route. 504 above this. |
 | `ASSISTANT_PER_CALL_TIMEOUT_S` | `20.0` | Per-call timeout inside the assistant loop. 502 above this. |
@@ -373,6 +373,10 @@ Tool-use support (which both `/generate` and the reservation assistant require) 
 ```
 
 The exact parser name depends on the model family and your vLLM version (Hermes-style works for Qwen3; some vLLM releases ship a model-specific `qwen3` parser; consult your vLLM docs). Without these flags the model emits tool-call-shaped text and vLLM returns it as a plain string, the orchestrator sees `stop_reason="end_turn"` with no tool block, and the loop exits with whatever free-form output the model produced.
+
+Also add `--exclude-tools-when-tool-choice-none`. The reservation assistant's closing call after its tool iteration cap sends the tools with a tool choice of none; by default vLLM still renders the tool definitions into the prompt under that choice and does not parse the output for tool calls, so a model can write tool-call markup into its answer, which then reaches the user as text. With the flag, vLLM leaves the tools out of the prompt when the choice is none.
+
+For `AI_PROVIDER=anthropic` against vLLM's `/v1/messages` endpoint: vLLM accepts a tool choice of none there from 0.17.0. An older vLLM refuses the closing call's request with a 400 or 422, and the orchestrator answers it through the closing call's one fallback request with no tools (see `ASSISTANT_MAX_TOOL_ITERATIONS`), so a capped turn still gets an answer, at the cost of one extra request.
 
 If the vLLM server terminates TLS with a self-signed certificate (common for an on-prem deployment reached over HTTPS), you have two options. Preferred: pin the certificate. Fetch it (`openssl s_client -connect <host>:8000 </dev/null 2>/dev/null | openssl x509 > server-ca.pem`), mount it into the orchestrator container, and set `AI_CA_CERT` to its in-container path; verification stays on and fails closed. The cert's SAN must cover the host in `AI_BASE_URL` (IP or DNS name) or verification fails on a hostname mismatch. Quicker but less safe: set `AI_TLS_VERIFY=false` to skip verification entirely. Without one of these the orchestrator's HTTP client rejects the certificate and the call fails with a connection error before the request is sent. Leave both at their defaults for endpoints with a CA-signed certificate or plain-HTTP local servers.
 

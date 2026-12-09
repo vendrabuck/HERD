@@ -15,7 +15,13 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2 as httpx
-from anthropic import APIConnectionError, AsyncAnthropic, DefaultAsyncHttpxClient
+from anthropic import (
+    APIConnectionError,
+    AsyncAnthropic,
+    BadRequestError,
+    DefaultAsyncHttpxClient,
+    UnprocessableEntityError,
+)
 
 from app.services.llm_provider import (
     AIError,
@@ -37,6 +43,12 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
+
+# The SDK errors of an endpoint that refused a request as malformed: HTTP 400 and
+# 422. The assistant's closing call reads them to fall back to a request with no
+# tools (AI-LOOP-3); every other error (auth, rate limit, 5xx, transport) is not
+# one of them.
+REQUEST_REFUSED_ERRORS: tuple[type[Exception], ...] = (BadRequestError, UnprocessableEntityError)
 
 
 def _build_anthropic_http_client(

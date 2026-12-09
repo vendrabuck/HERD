@@ -730,6 +730,11 @@ async def test_an_unpaired_history_is_refused_by_the_mock_as_an_ai_error(ai):
     dispatcher = _Dispatcher()
     with pytest.raises(AIError) as raised:
         await ai.answer_reservation_question_with_tools(messages=history, dispatcher=dispatcher)
-    assert "BadRequestError" in str(raised.value)
-    assert ai_mock.UNPAIRED_DETAIL in str(raised.value)
+    # The mock's refusal is the cause, read from the SDK's own error, not from
+    # AIError's wording, which need not carry upstream text.
+    refusal = raised.value.__cause__
+    assert type(refusal).__name__ == "BadRequestError"
+    assert refusal.status_code == 400
+    body = refusal.body
+    assert body.get("error", body)["message"] == ai_mock.UNPAIRED_DETAIL
     assert dispatcher.calls == []

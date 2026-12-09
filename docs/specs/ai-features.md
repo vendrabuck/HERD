@@ -1099,21 +1099,42 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   their results returned in order under their call ids. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_one_tool_call_then_text`, `test_tool_loop_parallel_tool_calls_in_one_turn`, `test_tool_loop_exits_when_stop_reason_is_max_tokens_with_text`); `services/ai-orchestrator/tests/test_provider_round_trip.py` (`test_parallel_tool_calls_preserve_each_id_in_order`, `test_tool_use_id_round_trips_into_next_turn`)
-- **AI-LOOP-3.** After `ASSISTANT_MAX_TOOL_ITERATIONS` tool rounds, one more call is made
-  with the same tools every loop call of the turn sent and a tool choice of none, the
-  base system prompt, and an added "exhausted your tool budget" user message; its text
-  is the answer. The history that call sends holds the turn's tool calls and results,
-  and neither provider documents a request with tool blocks in its history and no tools
-  defined, so the tools stay; the tool choice of none, which both document (Anthropic
-  `tool_choice` `{"type": "none"}`, OpenAI-compatible `tool_choice` `"none"`), is what
-  forbids another tool round. Each provider sends `tools` with every tool choice, none
-  included, in its own form (the Anthropic provider leaves out auto, the API's default
-  when tools are present), and sends neither field when a call has no tools. A model
-  that returns tool calls anyway is answered as AI-LOOP-9 says: the calls are not
-  dispatched and not stored. \
-  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`, `RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_build_kwargs`, `_tool_choice_to_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`call`, `_tool_choice_to_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused`, `test_streaming_iteration_cap_forces_buffered_final_answer`); `services/ai-orchestrator/tests/test_provider_round_trip.py` (`test_loop_refuses_tool_use_in_iteration_cap_followup_call`); `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_every_tool_choice_is_sent_with_the_tools`, `test_without_tools_no_tool_field_is_sent`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_every_tool_choice_is_sent_with_the_tools`, `test_without_tools_no_tool_field_is_sent`); `services/ai-orchestrator/tests/test_assistant_loop_ending_tool_call_route.py` (`test_a_turn_ended_by_a_reply_holding_tool_calls_replays`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_the_closing_call_after_the_cap_is_answered_by_the_mock`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_iteration_cap_exceeded_still_returns_200`)
-- **AI-LOOP-4.** That final call returning no text raises `AIError`. \
+- **AI-LOOP-3.** After `ASSISTANT_MAX_TOOL_ITERATIONS` tool rounds, the closing call is
+  made: one request with the same tools every loop call of the turn sent and a tool
+  choice of none, the base system prompt, and an added "exhausted your tool budget"
+  user message; its text is the answer. The history that request sends holds the
+  turn's tool calls and results, and neither provider documents a request with tool
+  blocks in its history and no tools defined, so the tools stay; the tool choice of
+  none, which both document (Anthropic `tool_choice` `{"type": "none"}`,
+  OpenAI-compatible `tool_choice` `"none"`), is what forbids another tool round. Each
+  provider sends `tools` with every tool choice, none included, in its own form (the
+  Anthropic provider leaves out auto, the API's default when tools are present), and
+  sends neither field when a call has no tools. Not every endpoint honors that request,
+  so the closing call makes exactly one more request, the same one with no tools and so
+  neither field on the wire (the closing call's shape before issue #1929), in two
+  cases: the endpoint refused the first as a bad request, which is the SDK's
+  `BadRequestError` (HTTP 400) or `UnprocessableEntityError` (HTTP 422) of either
+  provider (`CLOSING_CALL_REFUSED_ERRORS`; for example an Anthropic-compatible
+  endpoint with no none choice, such as vLLM before 0.17.0); or it answered the first
+  with tool calls and no text, as an endpoint that ignores the choice can (Ollama's
+  OpenAI-compatible endpoint does not support `tool_choice`). Every other failure of
+  the first request (another status such as 401, 403, 429, or 5xx, a timeout, an
+  unreachable endpoint) raises as it did, and a failure or an empty answer of the
+  second ends the turn as a single closing call's did (AI-LOOP-4); there is never a
+  third request. A first reply with text is the answer whatever calls it holds, and a
+  first reply with neither text nor calls raises as AI-LOOP-4 says, with no second
+  request. The fallback is logged once as `ai_assistant_closing_call_fallback` with its
+  reason and the error's class and status only. The turn's token usage counts every answered
+  request, the discarded first reply included, and a refused request reports none;
+  the turn's iteration count is the loop's, and the buffered loop's
+  `ai_assistant_iteration_cap` log names the closing requests made. The closing call
+  is buffered on the streaming route as well, so no frame is sent from a request it
+  refused or a reply it discarded. A model that returns tool calls in the reply kept
+  is answered as AI-LOOP-9 says: the calls are not dispatched and not stored. \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_closing_call`, `CLOSING_CALL_NUDGE`, `CLOSING_CALL_REFUSED_ERRORS`, `answer_reservation_question_with_tools`, `answer_reservation_question_streaming`, `RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_build_kwargs`, `_tool_choice_to_anthropic`, `REQUEST_REFUSED_ERRORS`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`call`, `_tool_choice_to_openai`, `REQUEST_REFUSED_ERRORS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused`, `test_streaming_iteration_cap_forces_buffered_final_answer`, `test_closing_call_fallback_counts_the_tokens_of_every_answered_request`, `test_a_failed_fallback_leaves_the_discarded_reply_tokens_in_the_callers_usage`, `test_a_closing_call_failure_that_is_not_a_refusal_is_not_retried`); `services/ai-orchestrator/tests/test_provider_round_trip.py` (`test_loop_refuses_tool_use_in_iteration_cap_followup_call`); `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_every_tool_choice_is_sent_with_the_tools`, `test_without_tools_no_tool_field_is_sent`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_every_tool_choice_is_sent_with_the_tools`, `test_without_tools_no_tool_field_is_sent`); `services/ai-orchestrator/tests/test_assistant_loop_ending_tool_call_route.py` (`test_a_turn_ended_by_a_reply_holding_tool_calls_replays`, `test_each_sdk_raises_the_class_the_stand_in_raises`, `test_the_closing_call_falls_back_once_to_no_tools`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_the_closing_call_after_the_cap_is_answered_by_the_mock`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_iteration_cap_exceeded_still_returns_200`)
+- **AI-LOOP-4.** The closing call's reply (the fallback's, when AI-LOOP-3 made one)
+  holding no text raises `AIError`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_iteration_cap_with_no_text_raises_aierror`, `test_streaming_iteration_cap_no_text_raises_aierror`)
 - **AI-LOOP-5.** A reply that ends the loop with no text raises `AIError`
@@ -1137,8 +1158,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-LOOP-9.** A reply that ends the loop, whatever its stop reason (`end_turn`,
   `max_tokens`, or another, such as an OpenAI-compatible reply with `finish_reason`
   `stop` that also holds `tool_calls`), and the closing reply after the iteration cap,
-  whatever its stop reason (its call refuses tool use, AI-LOOP-3, but a model can still
-  return a call), are stored without their tool calls: the loop dispatches none of them, so none has a
+  whatever its stop reason (its request refuses tool use or, after the fallback of
+  AI-LOOP-3, offers no tools, but a model can still return a call), are stored without their tool calls: the loop dispatches none of them, so none has a
   result, and both providers refuse a history that holds a tool call with no result, so
   keeping one would make every later turn of the conversation fail. The reply's text is
   stored as it came and is the answer. No result is written for a dropped call, since
