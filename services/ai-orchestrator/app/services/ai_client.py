@@ -54,6 +54,7 @@ from app.services.tools import (
     docs_tools_enabled,
     get_active_tool_definitions,
     withhold_deep_tool_inputs,
+    without_unanswered_tool_calls,
 )
 
 if TYPE_CHECKING:
@@ -892,7 +893,12 @@ class AIClient:
                     answer = NO_SUMMARY_FALLBACK_ANSWER
                     segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
                 else:
-                    segments.append(TurnSegment(assistant_blocks=kept_content))
+                    # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
+                    # without its tool calls, which were never dispatched and so
+                    # have no result; kept, they would wedge every later turn.
+                    segments.append(
+                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
+                    )
                 return AssistantTurnResult(
                     answer=answer,
                     usage=aggregated,
@@ -959,7 +965,9 @@ class AIClient:
         answer = _extract_text(final.content)
         if not answer:
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
-        segments.append(TurnSegment(assistant_blocks=withhold_deep_tool_inputs(final.content)))
+        # The closing call offers no tools, but a reply may still hold a call; like
+        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         return AssistantTurnResult(
             answer=answer,
             usage=aggregated,
@@ -1097,7 +1105,10 @@ class AIClient:
                     # buffered-fallback branch above.
                     yield AssistantToken(text=answer)
                 else:
-                    segments.append(TurnSegment(assistant_blocks=kept_content))
+                    # Same rule as the buffered loop (issue #1929, AI-LOOP-9).
+                    segments.append(
+                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
+                    )
                 yield AssistantDone(
                     result=AssistantTurnResult(
                         answer=answer,
@@ -1174,7 +1185,9 @@ class AIClient:
         for block in final.content:
             if isinstance(block, TextBlock) and block.text:
                 yield AssistantToken(text=block.text)
-        segments.append(TurnSegment(assistant_blocks=withhold_deep_tool_inputs(final.content)))
+        # The closing call offers no tools, but a reply may still hold a call; like
+        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         yield AssistantDone(
             result=AssistantTurnResult(
                 answer=answer,
