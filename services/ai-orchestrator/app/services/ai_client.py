@@ -147,16 +147,17 @@ PROVIDER_REFUSED_ERRORS: tuple[type[Exception], ...] = (
 
 # The text blocks a structured call adds after the user message's own text once it
 # asks under a tool choice of auto (AI-PROV-21): the instruction on every such request,
-# and the reminder too on the one retry after a reply that did not call the tool.
-# Anthropic's documentation for models that refuse a forced choice: use auto "and
-# add explicit instructions in a `user` message".
+# and the reminder too on the one retry after a reply that did not call the tool. The
+# retry is a new request that does not carry the earlier reply, so the reminder names
+# no earlier reply. Anthropic's documentation for models that refuse a forced choice:
+# use auto "and add explicit instructions in a `user` message".
 STRUCTURED_CALL_INSTRUCTION = (
     "Answer by calling the {tool} tool exactly once, with your complete answer as its "
     "input. Do not answer in plain text."
 )
 STRUCTURED_CALL_REMINDER = (
-    "Your previous reply did not call the {tool} tool. Call it now, exactly once, with "
-    "your complete answer as its input."
+    "You must answer by calling the {tool} tool now, exactly once, with your complete "
+    "answer as its input."
 )
 
 
@@ -685,16 +686,23 @@ class AIClient:
         HTTP 400 or 422 from either SDK), the call asks again under a tool choice of
         auto, the user message followed by STRUCTURED_CALL_INSTRUCTION. Auto does not
         guarantee a call, so a reply holding no call of `tool` gets exactly one retry
-        that adds STRUCTURED_CALL_REMINDER; the retry's reply is returned whatever it
-        holds, and the caller's existing handling of a reply without the call applies
-        to it. Any other failure of the forced request (auth, rate limit, 5xx,
-        timeout, transport) raises as it did; there are at most three requests.
+        that adds STRUCTURED_CALL_REMINDER, unless that reply stopped on `max_tokens`:
+        the retry would send the same budget, so that reply is returned at once. The
+        retry's reply is returned whatever it holds, and the caller's existing handling
+        of a reply without the call applies to either. Any other failure of the forced
+        request (auth, rate limit, 5xx, timeout, transport) raises as it did; there are
+        at most three requests.
+
+        When the first auto request after a refused forced request is refused too, the
+        forced request's error is raised, so the log names the first cause; any other
+        failure of an auto request raises its own error.
 
         Once an auto request of this client was answered after a refusal, the client's
         later structured calls start under auto (the client lives one route request).
         A refused request reports no tokens; when a later request fails after an
         earlier one was answered, the error carries the answered requests' tokens.
         """
+        forced_refusal: AIError | None = None
         if not self._forced_choice_refused:
             try:
                 resp = await self._call_provider(
@@ -709,6 +717,7 @@ class AIClient:
                 refusal = exc.__cause__
                 if not isinstance(refusal, PROVIDER_REFUSED_ERRORS):
                     raise
+                forced_refusal = exc
                 logger.warning(
                     "ai_structured_call_forced_choice_refused",
                     extra={
@@ -736,6 +745,12 @@ class AIClient:
                     timeout_s=None,
                 )
             except AIError as exc:
+                if (
+                    attempt == 1
+                    and forced_refusal is not None
+                    and isinstance(exc.__cause__, PROVIDER_REFUSED_ERRORS)
+                ):
+                    raise forced_refusal
                 if attempt == 2:
                     spent = Usage()
                     spent.add(usage)
@@ -746,6 +761,11 @@ class AIClient:
             usage.add(resp.usage)
             self._forced_choice_refused = True
             if any(isinstance(b, ToolUseBlock) and b.name == tool.name for b in resp.content):
+                break
+            if resp.stop_reason == "max_tokens":
+                logger.warning(
+                    "ai_structured_call_stopped_at_max_tokens", extra={"tool": tool.name}
+                )
                 break
         return resp, usage
 

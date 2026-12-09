@@ -137,6 +137,16 @@ def _text(tokens: int = 3) -> ProviderResponse:
     return _reply([TextBlock(text="I think the answer is plain.")], tokens)
 
 
+def _stopped(stop_reason: str, tokens: int = 3) -> ProviderResponse:
+    """A text reply without the call that stopped for `stop_reason`."""
+    return ProviderResponse(
+        content=[TextBlock(text="The answer, cut short")],
+        stop_reason=stop_reason,
+        usage=Usage(input_tokens=tokens, output_tokens=tokens + 1),
+        raw_model="m",
+    )
+
+
 def _texts(call: dict) -> list[str]:
     [message] = call["messages"]
     assert message.role == "user"
@@ -332,11 +342,104 @@ async def test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_t
     assert len(provider.calls) == 2
     assert raised.value.usage is None
 
-    provider = _Provider([sdk_error(anthropic, 400), _text(3), sdk_error(anthropic, 400)])
+    retry_refused = sdk_error(anthropic, 400)
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), retry_refused])
     with pytest.raises(AIError) as raised:
         await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
     assert len(provider.calls) == 3
     assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([3])
+    # The retry follows an answered auto request: its own refusal is the cause.
+    assert raised.value.__cause__ is retry_refused
+
+
+@pytest.mark.parametrize(
+    ("auto_sdk", "auto_status"),
+    [("anthropic", 400), ("anthropic", 422), ("openai", 400), ("openai", 422)],
+)
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error(
+    name, auto_sdk, auto_status
+):
+    """The forced request refused, then the auto request refused too: the error raised
+    is the forced request's, so the route's log names the first cause."""
+    forced_refused = sdk_error(anthropic, 400)
+    auto_refused = sdk_error(SDKS[auto_sdk], auto_status)
+    provider = _Provider([forced_refused, auto_refused])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 2
+    assert raised.value.__cause__ is forced_refused
+    assert raised.value.usage is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sdk_error(anthropic, 401),
+        sdk_error(anthropic, 429),
+        sdk_error(anthropic, 500),
+        sdk_error(openai, 500),
+        _NotARefusal("Error code: 400"),
+    ],
+    ids=["anthropic-401", "anthropic-429", "anthropic-500", "openai-500", "other-class-400"],
+)
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_an_auto_request_failing_any_other_way_raises_its_own_error(name, failure):
+    """Only a refusal of the first auto request swaps in the forced error: any other
+    failure of it raises as itself."""
+    provider = _Provider([sdk_error(anthropic, 400), failure])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 2
+    assert raised.value.__cause__ is failure
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_client_already_under_auto_raises_its_auto_refusal_as_itself(name):
+    """A structured call that started under auto made no forced request this call, so
+    a refused auto request raises its own error."""
+    auto_refused = sdk_error(openai, 422)
+    provider = _Provider([sdk_error(anthropic, 400), _call(name), auto_refused])
+    ai = AIClient(provider=provider, max_tokens=64)
+    await METHODS[name][0](ai)
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](ai)
+    assert len(provider.calls) == 3
+    assert raised.value.__cause__ is auto_refused
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_an_auto_reply_stopped_at_max_tokens_is_not_retried(name):
+    """A retry would send the same max_tokens and cannot do better: the reply ends the
+    call, in the method's existing AIError with that reply's tokens."""
+    provider = _Provider([sdk_error(anthropic, 400), _stopped("max_tokens", 9), _call(name)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 2
+    assert str(raised.value) == METHODS[name][4]
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([9])
+
+
+@pytest.mark.parametrize("stop_reason", ["end_turn", "tool_use", "stop_sequence", "other"])
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_every_other_stop_reason_gets_its_one_retry(name, stop_reason):
+    provider = _Provider([sdk_error(anthropic, 400), _stopped(stop_reason, 3), _call(name)])
+    result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 3
+    _assert_auto(provider.calls[2], name, retry=True)
+    assert result == METHODS[name][3]
+    assert (usage.input_tokens, usage.output_tokens) == _usage([3, 7])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most(name):
+    """The max_tokens rule only spares a retry; a retry that stops there ends the call
+    as any retry does."""
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), _stopped("max_tokens", 5)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 3
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([3, 5])
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))
@@ -386,3 +489,28 @@ async def test_the_refusal_and_the_retry_are_logged_by_name_without_provider_tex
     )
     assert retry.tool == name
     assert all(REFUSAL not in str(r.__dict__) for r in records)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name(name, caplog):
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+    provider = _Provider([sdk_error(anthropic, 400), _stopped("max_tokens")])
+    with pytest.raises(AIError):
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    records = [r for r in caplog.records if r.name == "app.services.ai_client"]
+    assert [r.getMessage() for r in records] == [
+        "ai_structured_call_forced_choice_refused",
+        "ai_structured_call_stopped_at_max_tokens",
+    ]
+    assert records[1].tool == name
+    assert "cut short" not in str(records[1].__dict__)
+
+
+def test_the_reminder_stands_alone():
+    """The retry carries no earlier reply, so the reminder must not refer to one."""
+    reminder = STRUCTURED_CALL_REMINDER.format(tool="suggest_identity")
+    assert reminder == (
+        "You must answer by calling the suggest_identity tool now, exactly once, with "
+        "your complete answer as its input."
+    )
+    assert "previous" not in reminder.lower()

@@ -215,10 +215,14 @@ def _refusal(sdk) -> Exception:
     return sdk.BadRequestError("Error code: 400", response=response, body=body)
 
 
+CUT = "cut"
+
+
 class _Wire:
     """One provider's scripted SDK. `refuses` answers a forced choice with the SDK's
     documented 400; every other request gets the next reply of `replies`: True for a
-    call of the offered tool with `tool_input`, False for a text answer."""
+    call of the offered tool with `tool_input`, False for a text answer, CUT for a text
+    answer stopped at the output token cap (Anthropic `max_tokens`, OpenAI `length`)."""
 
     sdk = None
 
@@ -228,7 +232,7 @@ class _Wire:
         self.tool_input = tool_input
         self.requests: list[dict] = []
 
-    def take(self, kwargs: dict, forced: bool) -> bool:
+    def take(self, kwargs: dict, forced: bool) -> bool | str:
         self.requests.append(kwargs)
         if forced and self.refuses:
             raise _refusal(self.sdk)
@@ -245,7 +249,8 @@ class _AnthropicWire(_Wire):
 
     async def _create(self, **kwargs):
         forced = (kwargs.get("tool_choice") or {}).get("type") in ("tool", "any")
-        calls = self.take(kwargs, forced)
+        reply = self.take(kwargs, forced)
+        calls = reply is True
         [tool] = kwargs["tools"]
         content = (
             [
@@ -259,7 +264,7 @@ class _AnthropicWire(_Wire):
         return SimpleNamespace(
             content=content,
             usage=SimpleNamespace(input_tokens=5, output_tokens=5),
-            stop_reason="tool_use" if calls else "end_turn",
+            stop_reason="tool_use" if calls else "max_tokens" if reply == CUT else "end_turn",
         )
 
 
@@ -275,7 +280,8 @@ class _OpenAIWire(_Wire):
 
     async def _create(self, **kwargs):
         forced = isinstance(kwargs.get("tool_choice"), dict)
-        calls = self.take(kwargs, forced)
+        reply = self.take(kwargs, forced)
+        calls = reply is True
         [tool] = kwargs["tools"]
         tool_calls = (
             [
@@ -297,7 +303,7 @@ class _OpenAIWire(_Wire):
                         content=None if calls else "Here is my answer in prose.",
                         tool_calls=tool_calls,
                     ),
-                    finish_reason="tool_calls" if calls else "stop",
+                    finish_reason="tool_calls" if calls else "length" if reply == CUT else "stop",
                 )
             ],
             usage=SimpleNamespace(prompt_tokens=5, completion_tokens=5),
@@ -436,3 +442,18 @@ async def test_a_forced_reply_in_text_answers_the_same_502_as_before(wire_name, 
 
     assert (status, body) == (502, {"detail": detail})
     assert len(wire.requests) == 1
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("route", sorted(ROUTES))
+async def test_an_auto_answer_cut_at_the_token_cap_gets_no_retry(wire_name, route):
+    """Each SDK's own stop reason for the output cap (Anthropic `max_tokens`, OpenAI
+    `length`) ends the call after the first auto request: a retry would send the same
+    `max_tokens`. The route answers its existing 502, after two requests."""
+    _tool, _input, request, _check, detail = ROUTES[route]
+    wire = _route_with(wire_name, route, refuses=True, replies=[CUT])
+
+    status, body = await _post(request())
+
+    assert (status, body) == (502, {"detail": detail})
+    assert len(wire.requests) == 2

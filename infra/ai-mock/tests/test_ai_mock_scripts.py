@@ -1284,10 +1284,18 @@ def test_one_builder_tool_not_forced_is_answered_by_its_builder(wire, name):
     [
         # One tool, but no builder for it: the assistant, which answers its default.
         ([_tool("draft_recipe")], "assistant"),
-        # A builder tool among others: the assistant, never the builder.
+        # A builder tool among others: the assistant, never the builder, whether the
+        # builder comes first in the request, first by name, or both.
         ([_tool("suggest_identity"), _tool("get_device")], "assistant"),
+        ([_CLASSIFY_TOOL, _tool("get_device")], "assistant"),
+        ([_tool("get_device"), _CLASSIFY_TOOL], "assistant"),
     ],
-    ids=["one-tool-without-a-builder", "a-builder-tool-among-others"],
+    ids=[
+        "one-tool-without-a-builder",
+        "a-builder-tool-among-others",
+        "a-builder-tool-first-in-the-request-and-by-name",
+        "a-builder-tool-first-by-name-only",
+    ],
 )
 def test_only_a_lone_builder_tool_is_answered_by_its_builder(wire, tools, expected):
     message = _user("<template_name>EX4300</template_name>")

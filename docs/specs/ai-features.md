@@ -216,26 +216,34 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   recipe draft, purpose classification) each offer one tool and make their requests in
   one place, `AIClient._structured_call`. The first request forces that tool (Anthropic
   `tool_choice` `{"type": "tool", "name": ...}`, OpenAI-compatible
-  `{"type": "function", ...}`), the only request an endpoint that accepts it gets, and
-  its reply is read as before. Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and
-  Mythos 5.1 and 5.2 refuse a forced choice with a 400; when the endpoint refuses the
-  forced request with the SDK's `BadRequestError` (HTTP 400) or
-  `UnprocessableEntityError` (HTTP 422) of either provider (`PROVIDER_REFUSED_ERRORS`),
-  the call asks again for the same tool under a tool choice of auto, the user message
-  followed by a text block that tells the model to call the tool once
-  (`STRUCTURED_CALL_INSTRUCTION`). A reply under auto holding no call of the tool (text,
-  nothing, or a call of another name) gets exactly one retry that adds
-  `STRUCTURED_CALL_REMINDER`, and the retry's reply is read as any reply is, so a reply
-  without the call ends in the route's existing 502 with its existing text. Any other
-  failure of the forced request (another status, a timeout, an unreachable endpoint)
-  raises as before; there are at most three requests. Once an auto request was answered
-  after a refusal, the same client (one route request) starts its later structured
-  calls under auto. The usage returned, or carried by the error, counts every answered
-  request; a refused one reports none. The refusal and the retry are logged as
-  `ai_structured_call_forced_choice_refused` (tool, error class, status) and
-  `ai_structured_call_retry` (tool), never with provider text. \
+  `{"type": "function", ...}`), the only request an endpoint that accepts it gets, and its reply is read as
+  before. Anthropic documents that Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and
+  Mythos 5.1 and 5.2 refuse a forced choice with a 400 (the fallback is tested against
+  the scripted AI mock, not a live model); when the endpoint refuses the forced request
+  with the SDK's `BadRequestError` (HTTP 400) or `UnprocessableEntityError` (HTTP 422)
+  of either provider (`PROVIDER_REFUSED_ERRORS`), the call asks again for the same tool
+  under a tool choice of auto, the user message followed by a text block that tells the
+  model to call the tool once (`STRUCTURED_CALL_INSTRUCTION`). A reply under auto
+  holding no call of the tool (text, nothing, or a call of another name) gets exactly
+  one retry that adds `STRUCTURED_CALL_REMINDER`, a text that names no earlier reply
+  (the retry does not carry one), unless that reply stopped on `max_tokens` (OpenAI
+  `length`): a retry would send the same `max_tokens`, so that reply is read at once.
+  The reply read last is read as any reply is, so a reply without the call ends in the
+  route's existing 502 with its existing text and the answered requests' tokens. Any
+  other failure of the forced request (another status, a timeout, an unreachable
+  endpoint) raises as before; there are at most three requests. When the first auto
+  request after a refused forced request is refused too (`PROVIDER_REFUSED_ERRORS`), the
+  forced request's error is raised, so the route's log names the first cause; any other
+  failure of an auto request, and a refusal of the retry, raises its own error. Once an
+  auto request was answered after a refusal, the same client (one route request) starts
+  its later structured calls under auto. The usage returned, or carried by the error,
+  counts every answered request; a refused one reports none. The refusal and the retry
+  are logged as `ai_structured_call_forced_choice_refused` (tool, error class, status)
+  and `ai_structured_call_retry` (tool), and a reply under auto that stopped on
+  `max_tokens` as `ai_structured_call_stopped_at_max_tokens` (tool), never with provider
+  text. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `classify_purpose`) \
-  Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
