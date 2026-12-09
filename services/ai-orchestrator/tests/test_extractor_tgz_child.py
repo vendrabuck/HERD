@@ -46,7 +46,7 @@ from app.services.extractor import (
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES
 
-from tests._tgz_helpers import child_wrapper, walk
+from tests._tgz_helpers import address_space_past_the_childs_start, child_wrapper, walk
 from tests.test_extractor_pdf import (
     _PARENT_GROWTH_KIB,
     _reset_peak,
@@ -104,10 +104,11 @@ def _tarfile_tgz(members: list[tuple[str, bytes]], tar_format: int = tarfile.GNU
 
 _NOTES = _member("notes.txt", b"hello")
 # Three members of four bytes a character, 1.2 million of them each, in a 15 KB upload.
-# Read whole under a raised budget, the walk peaks at about 54 MiB of address space
-# (measured since issue #1648, which read one such member whole in about 30 MiB, so
-# one no longer passes a 32 MiB limit); under the default budget it reads one character
-# past the budget of the first (about 320 KB) and stays at the interpreter's 23 MiB.
+# Read whole under a raised budget, the walk needs about 34 MiB above the child's start
+# (measured on uv's 3.12.12 and 3.14.0 and the distribution's 3.12.3, whose starts are
+# 39, 43, and 22 MiB); under the default budget it reads one character past the budget
+# of the first (about 320 KB) and needs about 2.4 to 2.9 MiB above the start, 1 MiB of
+# it the child's own reserve.
 _WIDE_CHARS = 1_200_000
 _WIDE_MEMBERS = 3
 _WIDE = _tgz(
@@ -196,12 +197,15 @@ async def test_nested_archives_and_pdfs_in_a_tgz_are_not_read(monkeypatch):
 async def test_a_tgz_past_the_address_space_limit_is_refused_and_this_process_survives(
     monkeypatch,
 ):
-    """The address space is lowered to 32 MiB and the character budget raised, so the
-    walk of an honest wide-character archive needs more than the child may map. It
-    ends with the fixed memory refusal, this process's resident peak does not move by
-    the walk's size, and no child is left. The same archive under the same limit with
-    the default budget extracts: the refusal is the limit's, not the archive's."""
-    monkeypatch.setattr(extractor, "TGZ_ADDRESS_SPACE_BYTES", 32 * _MIB)
+    """The address space is lowered to the child's start on this interpreter plus a
+    margin (issue #1894) and the character budget raised, so the walk of an honest
+    wide-character archive needs more than the child may map. It ends with the fixed
+    memory refusal, this process's resident peak does not move by the walk's size, and
+    no child is left. The same archive under the same limit with the default budget
+    extracts: that catches a child that starts but cannot finish an honest read under the
+    limit; a child that cannot start already fails the refusal assertion above, which
+    names the memory detail, not the reader failure."""
+    monkeypatch.setattr(extractor, "TGZ_ADDRESS_SPACE_BYTES", address_space_past_the_childs_start())
     monkeypatch.setattr(config_module.settings, "upload_max_extracted_chars", 10_000_000)
     children = live_children()
     base = _reset_peak()
