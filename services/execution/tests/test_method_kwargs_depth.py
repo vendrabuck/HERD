@@ -14,7 +14,10 @@ Unit: the request-body walk (`request_object_fields`) finds exactly one field of
 app that takes a JSON object, and the bound guards it. Functional, through both real
 routes: arguments of 63 levels answer 201 and reach the driver whole; 64, 300, and
 2000 levels answer the one 422 item `json_too_deep` at `["body", "method_kwargs"]`
-before any device read, run row, or driver call, carrying nothing of the value.
+before any device read, run row, or driver call, carrying nothing of the value and
+leaving no file in the temp directory (`private_temp_root`). A retry of a run stored
+before the bound still hands the sandbox what the row holds (CFG-RUN-9); the call's
+files are removed then too (CFG-SBX-1, `test_sandbox_temp_files.py`).
 """
 
 import json
@@ -169,7 +172,7 @@ PAST_BOUND = [BOUND + 1, 300, 2000]
 @pytest.mark.parametrize("levels", PAST_BOUND, ids=[str(n) for n in PAST_BOUND])
 @ROUTES
 async def test_arguments_past_the_bound_are_the_one_422_before_any_device_read_or_run(
-    client, monkeypatch, path, headers, levels
+    client, monkeypatch, path, headers, levels, private_temp_root
 ):
     async def _no_read(*args, **kwargs):
         raise AssertionError("a refused execute reads no device and writes no run")
@@ -193,6 +196,7 @@ async def test_arguments_past_the_bound_are_the_one_422_before_any_device_read_o
     assert MARKER not in resp.text
     assert sandbox.call_count == 0
     assert await _run_count() == 0
+    assert list(private_temp_root.iterdir()) == []
 
 
 @ROUTES
