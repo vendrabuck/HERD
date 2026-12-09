@@ -4,10 +4,13 @@ A nightly run lost zebra one second after the FRR node booted. staticd stayed
 up, so every route a test configured was accepted and never installed, and the
 three FRR feature tests failed on route assertions that said nothing about why.
 The lab's healthcheck now asks zebra too (infra/nos-test/docker-compose.yml);
-this is the second line, for a zebra that dies after the node was reported
-healthy. `frr_zebra_up` in tests/nos_lab/conftest.py calls `preflight_failure`
-once per session and fails every FRR test with its message, so a dead zebra
-reads as one plain sentence instead of several unrelated assertion failures.
+this is the second line, for a zebra that is down while the node still reads
+healthy (the healthcheck turns a healthy node unhealthy only after its whole
+`retries` window). `frr_zebra_up` in tests/nos_lab/conftest.py calls
+`preflight_failure` once per session and fails every FRR test with its
+message, so a zebra that is down before the session's first FRR test reads as
+one plain sentence instead of several unrelated assertion failures; a zebra
+that dies mid-session still shows up as failed route assertions.
 
 What it asks: `docker exec nos-test-frr vtysh -c 'show ip route summary'`, the
 same zebra-only command the healthcheck runs. vtysh prints "zebra is not

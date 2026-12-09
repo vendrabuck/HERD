@@ -262,8 +262,8 @@ jobs:
       # shared Makefile collector as the CI integration job (_collect-
       # stack-diagnostics), so the two jobs cannot drift apart; the NOS lab's
       # collector (_collect-nos-lab-diagnostics: container logs, the FRR node's
-      # processes, its zebra and staticd log files; issue #1837) is shared with
-      # ci.yml's nos-dialect job the same way.
+      # processes, its zebra and staticd log files, the host's kernel log; issue
+      # #1837) is shared with ci.yml's nos-dialect job the same way.
       - name: Collect stack diagnostics
         if: failure()
         run: |
@@ -284,6 +284,7 @@ jobs:
             logs-*.txt
             nos-lab-logs.txt
             nos-frr-*.txt
+            nos-host-kernel.txt
             oidc-lab-logs.txt
             e2e-artifacts/**
           retention-days: 7

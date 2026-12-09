@@ -1365,9 +1365,13 @@ The FRR node answers SSH but its zebra daemon does not: `docker exec nos-test-fr
 but nothing installs them, so the suites stop before any route assertion. zebra's own log
 is `/var/log/frr/zebra.log` in the node (`docker exec nos-test-frr cat
 /var/log/frr/zebra.log`, or `make _collect-nos-lab-diagnostics`, which also copies
-staticd's log and the node's process list); the container log (`make nos-logs`) holds
-watchfrr's `zebra state -> down` line. watchfrr restarts zebra after about a minute, and
-the healthcheck reports the node unhealthy until then; `make nos-reset` reboots the lab.
+staticd's log, the node's process list, and the host's kernel log); the container log
+(`make nos-logs`) holds watchfrr's `zebra state -> down` line. watchfrr restarts a dead
+zebra about 60 s after it exits. The node's health does not always show it: Docker turns
+a healthy node unhealthy only after `retries: 30` consecutive failed probes `interval: 3s`
+apart (infra/nos-test/docker-compose.yml), about 90 s, so a zebra that dies after the node
+was healthy and comes back within the minute never shows as unhealthy, and a zebra lost at
+boot leaves the node `starting` until the restart. `make nos-reset` reboots the lab.
 `could not ask the lab's zebra whether it is up` means the probe itself failed (no
 `docker`, no such container, a timeout), not that zebra is down. `docs/NOS_LAB.md`
 ("The FRR node's health and daemon logs") has the detail.

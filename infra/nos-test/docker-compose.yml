@@ -148,8 +148,13 @@ services:
       #   zebra-only command, so with zebra down vtysh prints "zebra is not
       #   running" and exits 1. A nightly run lost zebra one second after boot
       #   while staticd stayed up, and the `show version` probe alone reported
-      #   the node healthy. With this probe the node stays unhealthy until
-      #   watchfrr restarts zebra. Nothing here asks staticd.
+      #   the node healthy. watchfrr restarts a dead zebra about 60 s after it
+      #   exits. Docker turns a healthy node unhealthy only after `retries: 30`
+      #   consecutive failed probes `interval: 3s` apart, about 90 s, so a
+      #   zebra that dies after the node was healthy and comes back within the
+      #   minute never shows as unhealthy. A zebra lost at boot keeps the node
+      #   "starting" until the restart, and `make nos-up` waits for it.
+      #   Nothing here asks staticd.
       # - `nc -z` (issue #783): start.sh's own `set -e` plus sshd check stops
       #   the container on a dead sshd at boot, and this catches sshd dying
       #   LATER, after boot succeeded.
