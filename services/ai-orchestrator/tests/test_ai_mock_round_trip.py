@@ -50,7 +50,7 @@ from app.services.ai_client import (
     get_ai_client,
 )
 from app.services.inventory_client import InventorySummary
-from app.services.llm_provider import Message, TextBlock
+from app.services.llm_provider import Message, TextBlock, ToolUseBlock
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
@@ -641,3 +641,95 @@ async def test_stack_twin_classify_picks_the_category_the_stack_tests_expect(
     result, _usage = await classify_purpose(ai, categories=categories, signals_block=signals)
     assert result["distribution"][0] == {"category": top, "probability": 0.8}
     assert result["rationale"] == rationale
+
+
+# --- Issue #1929: the closing call, end-with-call, and the pairing refusal ---------
+
+
+async def test_the_closing_call_after_the_cap_is_answered_by_the_mock(ai, provider):
+    """The closing call sends the loop's tools with a tool choice of none (AI-LOOP-3)
+    through each provider's SDK; the mock accepts that shape, calls no tool, and
+    answers its plain text, as it did when the call sent no tools."""
+    dispatcher = _Dispatcher()
+    result = await ai.answer_reservation_question_with_tools(
+        messages=_seed_question(f"herd-ai-mock:read {DEVICE}"),
+        dispatcher=dispatcher,
+        max_iterations=1,
+    )
+    assert dispatcher.calls == [("get_device", {"device_id": DEVICE})]
+    assert result.answer == ai_mock.PLAIN_ANSWER
+    assert result.iteration == 1
+    assert [b.text for b in result.segments[-1].assistant_blocks] == [ai_mock.PLAIN_ANSWER]
+
+
+def _history(first: list[Message], segments) -> list[Message]:
+    """What the next turn resends of a stored turn: the question, then each segment's
+    assistant blocks and, when tools ran, their results."""
+    history = list(first)
+    for segment in segments:
+        history.append(Message(role="assistant", content=list(segment.assistant_blocks)))
+        if segment.tool_result_blocks:
+            history.append(Message(role="user", content=list(segment.tool_result_blocks)))
+    return history
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_stack_twin_a_reply_ending_the_turn_with_a_call_replays(ai, provider, streaming):
+    """tests/integration/test_ai_assistant_tools.py::
+    test_a_reply_ending_the_turn_with_a_call_replays_on_the_mock: the end-with-call
+    reply holds a get_device call under the stop reason that ends a turn; the loop
+    dispatches nothing, keeps the text without the call (AI-LOOP-9), and the next turn
+    of the same conversation is answered, which the mock would refuse if the call had
+    been kept."""
+    dispatcher = _Dispatcher()
+    first = _seed_question(f"herd-ai-mock:end-with-call {DEVICE}")
+    if streaming:
+        events = [
+            e
+            async for e in ai.answer_reservation_question_streaming(
+                messages=first, dispatcher=dispatcher
+            )
+        ]
+        assert isinstance(events[-1], AssistantDone)
+        result = events[-1].result
+    else:
+        result = await ai.answer_reservation_question_with_tools(
+            messages=first, dispatcher=dispatcher
+        )
+    assert dispatcher.calls == []
+    assert result.answer == ai_mock.END_WITH_CALL_ANSWER
+    assert result.iteration == 1
+    assert result.stop_reason == "end_turn"
+    [segment] = result.segments
+    assert [type(b).__name__ for b in segment.assistant_blocks] == ["TextBlock"]
+
+    history = _history(first, result.segments)
+    history.append(Message(role="user", content=[TextBlock(text="What devices are here?")]))
+    follow_up = await ai.answer_reservation_question_with_tools(
+        messages=history, dispatcher=dispatcher
+    )
+    assert follow_up.answer == ai_mock.DEFAULT_ANSWER
+    assert dispatcher.calls == []
+
+
+async def test_an_unpaired_history_is_refused_by_the_mock_as_an_ai_error(ai):
+    """The shape stored before issue #1929, resent: each provider's SDK gets the mock's
+    400 and the loop raises AIError, which the assistant routes answer as their
+    provider failure (502 `Assistant call failed`, or the stream's error frame)."""
+    history = [
+        *_seed_question("how is it?"),
+        Message(
+            role="assistant",
+            content=[
+                TextBlock(text="r1 is up."),
+                ToolUseBlock(id="toolu_left", name="get_device", input={"device_id": DEVICE}),
+            ],
+        ),
+        Message(role="user", content=[TextBlock(text="and now?")]),
+    ]
+    dispatcher = _Dispatcher()
+    with pytest.raises(AIError) as raised:
+        await ai.answer_reservation_question_with_tools(messages=history, dispatcher=dispatcher)
+    assert "BadRequestError" in str(raised.value)
+    assert ai_mock.UNPAIRED_DETAIL in str(raised.value)
+    assert dispatcher.calls == []

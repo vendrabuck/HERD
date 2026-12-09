@@ -42,6 +42,7 @@ from app.services.llm_provider import (
     ProviderResponse,
     TextBlock,
     ToolChoiceAuto,
+    ToolChoiceNone,
     ToolChoiceTool,
     ToolResultBlock,
     ToolSchema,
@@ -929,7 +930,9 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit; force a final answer with tools disabled.
+        # Iteration cap hit; force a final answer. The history holds this turn's tool
+        # calls and results, so the call sends the same tools the loop offered, with
+        # a tool choice of none, which forbids another tool round (AI-LOOP-3).
         working_messages.append(
             Message(
                 role="user",
@@ -947,8 +950,8 @@ class AIClient:
         final = await self._call_provider(
             system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
+            tools=neutral_tools,
+            tool_choice=ToolChoiceNone(),
             max_tokens=self._max_tokens,
             timeout_s=per_call_timeout_s,
         )
@@ -965,7 +968,7 @@ class AIClient:
         answer = _extract_text(final.content)
         if not answer:
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
-        # The closing call offers no tools, but a reply may still hold a call; like
+        # The closing call forbids tool use, but a reply may still hold a call; like
         # any reply that ends the loop it is kept without it (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         return AssistantTurnResult(
@@ -1150,8 +1153,9 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit: force a final answer with tools disabled (buffered,
-        # the forced close is short and not worth streaming).
+        # Iteration cap hit: force a final answer with the same tools and a tool
+        # choice of none, as the buffered loop does (AI-LOOP-3); buffered, since the
+        # forced close is short and not worth streaming.
         working_messages.append(
             Message(
                 role="user",
@@ -1169,8 +1173,8 @@ class AIClient:
         final = await self._call_provider(
             system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
+            tools=neutral_tools,
+            tool_choice=ToolChoiceNone(),
             max_tokens=self._max_tokens,
             timeout_s=per_call_timeout_s,
         )
@@ -1185,7 +1189,7 @@ class AIClient:
         for block in final.content:
             if isinstance(block, TextBlock) and block.text:
                 yield AssistantToken(text=block.text)
-        # The closing call offers no tools, but a reply may still hold a call; like
+        # The closing call forbids tool use, but a reply may still hold a call; like
         # any reply that ends the loop it is kept without it (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         yield AssistantDone(

@@ -708,3 +708,474 @@ def test_an_openai_reply_carries_json_arguments_and_the_finish_reason():
     assert text["choices"][0]["finish_reason"] == "stop"
     assert text["choices"][0]["message"] == {"role": "assistant", "content": "hi"}
     assert text["usage"]["total_tokens"] == 4 + text["usage"]["completion_tokens"]
+
+
+# --- end-with-call: a reply that ends the turn while holding a call (issue #1929) ---
+
+
+def test_end_with_call_answers_text_and_a_call_under_a_stop_that_ends_the_turn():
+    script, reply = _assistant(_user(f"herd-ai-mock:end-with-call {DEVICE}"))
+    assert script == "end-with-call"
+    assert reply.text == ai_mock.END_WITH_CALL_ANSWER
+    assert _calls_of(reply) == [("get_device", {"device_id": DEVICE})]
+    assert reply.ends_turn is True
+    message = ai_mock.anthropic_message(_conversation(), reply, 1)
+    assert message["stop_reason"] == "end_turn"
+    assert [b["type"] for b in message["content"]] == ["text", "tool_use"]
+    events = ai_mock.anthropic_events(message)
+    assert events[-2][1]["delta"]["stop_reason"] == "end_turn"
+    choice = ai_mock.openai_completion(_conversation(), reply, 1)["choices"][0]
+    assert choice["finish_reason"] == "stop"
+    assert choice["message"]["content"] == ai_mock.END_WITH_CALL_ANSWER
+    assert [c["function"]["name"] for c in choice["message"]["tool_calls"]] == ["get_device"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "messages", "tools", "expected"),
+    [
+        ("nothing", (), ASSISTANT_TOOLS, "end-with-call needs a device id"),
+        (DEVICE, (), [_tool("search_docs")], "the tool get_device is not offered"),
+        (
+            DEVICE,
+            (_calls("get_device"), _results({"name": "x"})),
+            ASSISTANT_TOOLS,
+            "the get_device call of end-with-call was dispatched",
+        ),
+    ],
+    ids=["no-device", "not-offered", "already-dispatched"],
+)
+def test_end_with_call_answers_in_text_otherwise(arguments, messages, tools, expected):
+    reply = _assistant(_user(f"herd-ai-mock:end-with-call {arguments}"), *messages, tools=tools)[1]
+    assert reply.text == f"herd-ai-mock answer: {expected}"
+    assert reply.calls == []
+    assert ai_mock.anthropic_message(_conversation(), reply, 1)["stop_reason"] == "end_turn"
+
+
+def test_only_a_reply_marked_to_end_the_turn_keeps_its_calls_under_end_turn():
+    """The stop reason still follows the calls for every other reply."""
+    call = ai_mock.ToolCall("get_device", {"device_id": DEVICE})
+    plain = ai_mock.Reply(text="t", calls=[call])
+    assert ai_mock.anthropic_message(_conversation(), plain, 1)["stop_reason"] == "tool_use"
+    choice = ai_mock.openai_completion(_conversation(), plain, 1)["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+
+
+# --- The tool choice of none ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("choice", "script"),
+    [({"type": "none"}, "plain"), ({"type": "auto"}, "read"), (None, "read")],
+    ids=["none", "auto", "absent"],
+)
+def test_the_anthropic_tool_choice_of_none_gets_the_plain_answer(choice, script):
+    """The closing call after the iteration cap: the tools are offered, their use is
+    not, so no script may call one."""
+    body = {"messages": [_user(f"herd-ai-mock:read {DEVICE}")], "tools": ASSISTANT_TOOLS}
+    if choice is not None:
+        body["tool_choice"] = choice
+    conversation = ai_mock.read_anthropic(body)
+    assert conversation.tool_use_refused is (script == "plain")
+    name, reply = ai_mock.reply_for(conversation)
+    assert name == script
+    if script == "plain":
+        assert (reply.text, reply.calls) == (ai_mock.PLAIN_ANSWER, [])
+
+
+@pytest.mark.parametrize(
+    ("choice", "script"), [("none", "plain"), ("auto", "read"), (None, "read")]
+)
+def test_the_openai_tool_choice_of_none_gets_the_plain_answer(choice, script):
+    body = {
+        "messages": [{"role": "user", "content": f"herd-ai-mock:read {DEVICE}"}],
+        "tools": [{"type": "function", "function": {"name": "get_device", "parameters": {}}}],
+    }
+    if choice is not None:
+        body["tool_choice"] = choice
+    name, reply = ai_mock.reply_for(ai_mock.read_openai(body))
+    assert name == script
+    if script == "plain":
+        assert (reply.text, reply.calls) == (ai_mock.PLAIN_ANSWER, [])
+
+
+# --- The pairing rule of each wire format (issue #1929) ---------------------------
+
+
+def _text(role: str, text: str = "x") -> dict:
+    return {"role": role, "content": [{"type": "text", "text": text}]}
+
+
+_A_CALL = {"type": "tool_use", "id": "a", "name": "get_device", "input": {}}
+_B_CALL = {"type": "tool_use", "id": "b", "name": "get_device", "input": {}}
+_A_RESULT = {"type": "tool_result", "tool_use_id": "a", "content": "{}"}
+_B_RESULT = {"type": "tool_result", "tool_use_id": "b", "content": "{}"}
+
+
+@pytest.mark.parametrize(
+    ("messages", "unpaired"),
+    [
+        ([_text("user")], False),
+        (
+            [
+                _text("user"),
+                {"role": "assistant", "content": [_A_CALL, _B_CALL]},
+                {"role": "user", "content": [_B_RESULT, _A_RESULT]},
+                _text("assistant"),
+                _text("user"),
+            ],
+            False,
+        ),
+        ([_text("user"), {"role": "assistant", "content": [_A_CALL]}], True),
+        (
+            [_text("user"), {"role": "assistant", "content": [_A_CALL]}, _text("user", "q")],
+            True,
+        ),
+        (
+            [
+                {"role": "assistant", "content": [_A_CALL, _B_CALL]},
+                {"role": "user", "content": [_A_RESULT]},
+            ],
+            True,
+        ),
+        (
+            [
+                {"role": "assistant", "content": [_A_CALL]},
+                _text("user"),
+                {"role": "user", "content": [_A_RESULT]},
+            ],
+            True,
+        ),
+        (
+            [
+                {"role": "assistant", "content": [_A_CALL]},
+                {"role": "assistant", "content": [_A_RESULT]},
+            ],
+            True,
+        ),
+        # The only result of `a` comes after a later call reusing the id: it answers
+        # that call, never the first one, which the next message left open.
+        (
+            [
+                {"role": "assistant", "content": [_A_CALL]},
+                _text("user"),
+                {"role": "assistant", "content": [_A_CALL]},
+                {"role": "user", "content": [_A_RESULT]},
+            ],
+            True,
+        ),
+        ([_text("assistant"), {"role": "user", "content": [_A_RESULT]}], True),
+        ([{"role": "user", "content": [_A_RESULT]}], True),
+        (
+            [
+                {"role": "assistant", "content": [_A_CALL]},
+                {"role": "user", "content": [_A_RESULT]},
+                _text("assistant"),
+                {"role": "user", "content": [_A_RESULT]},
+            ],
+            True,
+        ),
+    ],
+    ids=[
+        "no-calls",
+        "paired-two-calls",
+        "call-last",
+        "call-then-a-question",
+        "one-of-two-answered",
+        "result-two-messages-later",
+        "result-in-an-assistant-message",
+        "result-only-after-a-later-call-of-the-id",
+        "result-after-a-text-reply",
+        "result-first",
+        "result-answered-again-later",
+    ],
+)
+def test_the_anthropic_pairing_rule(messages, unpaired):
+    assert ai_mock.anthropic_unpaired(messages) is unpaired
+    conversation = ai_mock.read_anthropic({"messages": messages, "tools": ASSISTANT_TOOLS})
+    assert conversation.unpaired is unpaired
+
+
+def _oai_call(*ids: str) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": i, "type": "function", "function": {"name": "get_device", "arguments": "{}"}}
+            for i in ids
+        ],
+    }
+
+
+def _oai_result(call_id: str) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": "{}"}
+
+
+_Q = {"role": "user", "content": "q"}
+_SYSTEM = {"role": "system", "content": "s"}
+_DONE = {"role": "assistant", "content": "done"}
+
+
+@pytest.mark.parametrize(
+    ("messages", "unpaired"),
+    [
+        ([_SYSTEM, _Q], False),
+        ([_SYSTEM, _Q, _oai_call("a", "b"), _oai_result("b"), _oai_result("a"), _DONE, _Q], False),
+        ([_SYSTEM, _Q, _oai_call("a")], True),
+        ([_Q, _oai_call("a"), _Q], True),
+        ([_Q, _oai_call("a", "b"), _oai_result("a"), _DONE], True),
+        ([_Q, _oai_call("a"), _Q, _oai_result("a")], True),
+        ([_Q, _oai_call("a"), _Q, _oai_call("a"), _oai_result("a")], True),
+        ([_Q, _DONE, _oai_result("a")], True),
+        ([_oai_result("a")], True),
+        ([_Q, _oai_call("a"), _oai_result("a"), _oai_result("a")], True),
+        ([_Q, _oai_call("a"), _oai_result("a"), _DONE, _oai_result("a")], True),
+    ],
+    ids=[
+        "no-calls",
+        "paired-two-calls",
+        "call-last",
+        "call-then-a-question",
+        "one-of-two-answered",
+        "result-two-messages-later",
+        "result-only-after-a-later-call-of-the-id",
+        "result-after-a-text-reply",
+        "result-first",
+        "answered-twice",
+        "result-answered-again-later",
+    ],
+)
+def test_the_openai_pairing_rule(messages, unpaired):
+    assert ai_mock.openai_unpaired(messages) is unpaired
+    conversation = ai_mock.read_openai({"messages": messages})
+    assert conversation.unpaired is unpaired
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"messages": [{"role": "assistant", "content": [_A_CALL]}], "tools": ASSISTANT_TOOLS},
+        # A forced tool or no tools at all: the history is checked before any script.
+        {
+            "messages": [{"role": "assistant", "content": [_A_CALL]}],
+            "tools": [_tool("suggest_identity")],
+            "tool_choice": {"type": "tool", "name": "suggest_identity"},
+        },
+        {"messages": [{"role": "assistant", "content": [_A_CALL]}]},
+    ],
+    ids=["assistant", "forced", "plain"],
+)
+def test_an_unpaired_history_is_refused_before_any_script(body):
+    with pytest.raises(ai_mock.UnpairedHistory):
+        ai_mock.reply_for(ai_mock.read_anthropic(body))
+
+
+# --- Every script replays as the product stores it (issue #1929) ------------------
+
+# Each assistant script, keyed by the name its directive carries, with the question
+# that runs it to its end on the results below and the answer it ends with. A script
+# added to ASSISTANT_SCRIPTS must be added here (the test below fails until it is).
+SCRIPT_RUNS = {
+    ai_mock._directive(question)[0]: (question, expected)
+    for question, expected in [
+        (f"herd-ai-mock:read {DEVICE}", "the device is named dev-1"),
+        (
+            f"herd-ai-mock:write {DEVICE} demo-fw-1",
+            "the dry run is scheduled; confirm it in the assistant tab",
+        ),
+        ("herd-ai-mock:docs ldap", "according to the manual page LDAP sync"),
+        (f"herd-ai-mock:deep 4 {DEVICE}", "get_device ran the nested call"),
+        (f"herd-ai-mock:end-with-call {DEVICE}", None),
+    ]
+}
+RESULTS = {
+    "get_device": {"name": "dev-1"},
+    "get_device_config_schema": {"allowed_keys": ["hostname"]},
+    "propose_config_change": {"validation": "ok", "version_id": VERSION},
+    "schedule_config_apply": {"job_id": "j"},
+    "search_docs": {"hits": [{"source": "herd-manual", "path": "admin/ldap.md"}]},
+    "read_doc": {"title": "LDAP sync"},
+}
+TOOL_NAMES = [t["name"] for t in ASSISTANT_TOOLS]
+
+
+class _Product:
+    """The assistant's tool loop as the ai-orchestrator runs it, in one wire format,
+    against the mock's own reader, scripts, and writers: a reply under the tool stop
+    reason has each call answered in the next message; a reply that ends the turn is
+    stored with its text only (AI-LOOP-9), or with its calls too when `keep_calls` is
+    set, the shape stored before issue #1929; after `cap` tool rounds a closing call
+    offers the tools with a tool choice of none (AI-LOOP-3)."""
+
+    def __init__(self, wire: str, *, cap: int = 8, keep_calls: bool = False) -> None:
+        self.wire = wire
+        self.cap = cap
+        self.keep_calls = keep_calls
+        self.messages: list[dict] = [{"role": "system", "content": "s"}] if wire == "openai" else []
+
+    def _body(self, refuse: bool) -> dict:
+        if self.wire == "anthropic":
+            body = {"messages": self.messages, "tools": [_tool(n) for n in TOOL_NAMES]}
+            if refuse:
+                body["tool_choice"] = {"type": "none"}
+            return body
+        body = {
+            "messages": self.messages,
+            "tools": [{"type": "function", "function": {"name": n}} for n in TOOL_NAMES],
+            "tool_choice": "none" if refuse else "auto",
+        }
+        return body
+
+    def _ask(self, refuse: bool = False) -> tuple[str, dict]:
+        reader = ai_mock.read_anthropic if self.wire == "anthropic" else ai_mock.read_openai
+        conversation = reader(self._body(refuse))
+        _script, reply = ai_mock.reply_for(conversation)
+        if self.wire == "anthropic":
+            message = ai_mock.anthropic_message(conversation, reply, 1)
+            return message["stop_reason"], {"role": "assistant", "content": message["content"]}
+        choice = ai_mock.openai_completion(conversation, reply, 1)["choices"][0]
+        stop = "tool_use" if choice["finish_reason"] == "tool_calls" else "end_turn"
+        return stop, choice["message"]
+
+    def _calls(self, message: dict) -> list[tuple[str, str]]:
+        if self.wire == "anthropic":
+            return [(b["id"], b["name"]) for b in message["content"] if b["type"] == "tool_use"]
+        return [(c["id"], c["function"]["name"]) for c in message.get("tool_calls") or []]
+
+    def _store_final(self, message: dict) -> str:
+        if self.wire == "anthropic":
+            text = "".join(b["text"] for b in message["content"] if b["type"] == "text")
+            kept = (
+                message["content"]
+                if self.keep_calls
+                else [b for b in message["content"] if b["type"] == "text"]
+            )
+            self.messages.append({"role": "assistant", "content": kept})
+            return text
+        text = message["content"]
+        if self.keep_calls:
+            self.messages.append(message)
+        else:
+            self.messages.append({"role": "assistant", "content": text})
+        return text
+
+    def turn(self, question: str) -> tuple[str, int]:
+        """(the turn's answer, the tool calls it dispatched)."""
+        if self.wire == "anthropic":
+            self.messages.append(_user(question))
+        else:
+            self.messages.append({"role": "user", "content": question})
+        dispatched = 0
+        for _ in range(self.cap):
+            stop, message = self._ask()
+            calls = self._calls(message)
+            if stop != "tool_use" or not calls:
+                return self._store_final(message), dispatched
+            dispatched += len(calls)
+            self.messages.append(message)
+            results = [(i, json.dumps(RESULTS[name])) for i, name in calls]
+            if self.wire == "anthropic":
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": i, "content": c}
+                            for i, c in results
+                        ],
+                    }
+                )
+            else:
+                self.messages += [
+                    {"role": "tool", "tool_call_id": i, "content": c} for i, c in results
+                ]
+        self.messages.append(
+            _user("You have exhausted your tool budget.")
+            if self.wire == "anthropic"
+            else {"role": "user", "content": "You have exhausted your tool budget."}
+        )
+        _stop, message = self._ask(refuse=True)
+        return self._store_final(message), dispatched
+
+
+WIRES = ["anthropic", "openai"]
+
+
+def test_every_assistant_script_has_a_run():
+    assert set(SCRIPT_RUNS) == set(ai_mock.ASSISTANT_SCRIPTS)
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("script", sorted(SCRIPT_RUNS))
+def test_every_script_leaves_a_history_the_next_turn_replays(wire, script):
+    """Each script runs to its end, every request on the way passing the pairing
+    check, and a second turn in the same conversation is answered: no existing
+    script makes the stacks' assistant tests meet the new refusal."""
+    question, expected = SCRIPT_RUNS[script]
+    product = _Product(wire)
+    answer, dispatched = product.turn(question)
+    if expected is None:
+        assert (answer, dispatched) == (ai_mock.END_WITH_CALL_ANSWER, 0)
+    else:
+        assert answer == f"herd-ai-mock answer: {expected}"
+        assert dispatched >= 1
+    assert product.turn("What devices are here?") == (ai_mock.DEFAULT_ANSWER, 0)
+    assert product.turn(question)[0] == answer
+
+
+@pytest.mark.parametrize("wire", WIRES)
+def test_the_default_answer_and_the_closing_call_replay(wire):
+    """No directive answers at once; a script cut short by the iteration cap gets the
+    plain answer from the closing call (tools offered, their use refused), and the
+    conversation goes on."""
+    product = _Product(wire, cap=1)
+    assert product.turn("hello") == (ai_mock.DEFAULT_ANSWER, 0)
+    assert product.turn(f"herd-ai-mock:write {DEVICE} demo-fw-1") == (ai_mock.PLAIN_ANSWER, 1)
+    assert product.turn("and now?") == (ai_mock.DEFAULT_ANSWER, 0)
+
+
+@pytest.mark.parametrize("wire", WIRES)
+def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wire):
+    """The shape issue #1929 fixed: stored with its call, the end-with-call reply makes
+    the next request unpaired, which the mock refuses."""
+    product = _Product(wire, keep_calls=True)
+    assert product.turn(f"herd-ai-mock:end-with-call {DEVICE}")[0] == ai_mock.END_WITH_CALL_ANSWER
+    with pytest.raises(ai_mock.UnpairedHistory):
+        product.turn("What devices are here?")
+
+
+@pytest.mark.parametrize(
+    ("tool", "message"),
+    [
+        (_topology_tool(["c-router"]), "two routers"),
+        (
+            _tool(
+                "classify_purpose",
+                {
+                    "type": "object",
+                    "properties": {
+                        "distribution": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"category": {"type": "string", "enum": ["other"]}},
+                            },
+                        }
+                    },
+                },
+            ),
+            "<purpose_text>x</purpose_text>",
+        ),
+        (_tool("suggest_identity"), "<template_name>EX</template_name>"),
+    ],
+    ids=sorted(ai_mock.FORCED_TOOL_BUILDERS),
+)
+def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
+    """The forced calls of generate, classify, and identity send one user message and
+    no history, so the check never refuses them."""
+    assert sorted(ai_mock.FORCED_TOOL_BUILDERS) == [
+        "classify_purpose",
+        "propose_topology",
+        "suggest_identity",
+    ]
+    conversation = _anthropic([_user(message)], tools=[tool], choice=tool["name"], system=INVENTORY)
+    assert conversation.unpaired is False
+    assert ai_mock.reply_for(conversation)[0] == tool["name"]

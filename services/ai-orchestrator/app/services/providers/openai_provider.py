@@ -114,7 +114,10 @@ class OpenAICompatProvider:
             "messages": oai_messages,
             "max_tokens": max_tokens,
         }
-        if not isinstance(tool_choice, ToolChoiceNone) and tools is not None:
+        # The tools go out with every choice, "none" included, so a call whose history
+        # holds tool_calls and tool messages keeps the tools defined while "none"
+        # keeps the model from calling one (AI-LOOP-3).
+        if tools is not None:
             kwargs["tools"] = [_tool_to_openai(t) for t in tools]
             kwargs["tool_choice"] = _tool_choice_to_openai(tool_choice)
 
@@ -195,7 +198,8 @@ def _tool_choice_to_openai(c: ToolChoice) -> Any:
         return "required"
     if isinstance(c, ToolChoiceAuto):
         return "auto"
-    # ToolChoiceNone is filtered out by the caller; reaching here is a bug.
+    if isinstance(c, ToolChoiceNone):
+        return "none"
     raise AIError(f"unsupported tool_choice: {type(c).__name__}")
 
 

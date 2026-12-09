@@ -324,7 +324,7 @@ The orchestrator supports two backends via `AI_PROVIDER`: `anthropic` (the Async
 | `UPLOAD_MAX_FILE_BYTES` | `5242880` (5 MB) | Per-file cap for AI reference uploads. |
 | `UPLOAD_MAX_FILES` | `5` | Max files per AI request. |
 | `UPLOAD_MAX_EXTRACTED_CHARS` | `80000` | Aggregate text extracted from all files; per-file `truncated` flag appears in the response. |
-| `ASSISTANT_MAX_TOOL_ITERATIONS` | `8` | Reservation assistant tool-use loop cap. On hit, one final call without tools forces a graceful answer. |
+| `ASSISTANT_MAX_TOOL_ITERATIONS` | `8` | Reservation assistant tool-use loop cap. On hit, one final call with tool use refused (the same tools, a tool choice of none) forces a graceful answer. |
 | `ASSISTANT_TOOL_RESULT_CHAR_CAP` | `8000` | Per-tool-result truncation ceiling. Larger payloads are clipped with a `[truncated: N chars omitted]` marker before reaching the model. |
 | `ASSISTANT_OVERALL_DEADLINE_S` | `90.0` | Hard deadline for the reservation assistant route. 504 above this. |
 | `ASSISTANT_PER_CALL_TIMEOUT_S` | `20.0` | Per-call timeout inside the assistant loop. 502 above this. |

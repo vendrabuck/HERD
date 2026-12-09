@@ -110,7 +110,10 @@ class AnthropicProvider:
             "system": _system_to_anthropic(system),
             "messages": [_message_to_anthropic(m) for m in messages],
         }
-        if not isinstance(tool_choice, ToolChoiceNone) and tools is not None:
+        # The tools go out with every choice, none included, so a call whose history
+        # holds tool_use and tool_result blocks keeps the tools defined while
+        # `{"type": "none"}` keeps the model from calling one (AI-LOOP-3).
+        if tools is not None:
             kwargs["tools"] = [_tool_to_anthropic(t) for t in tools]
             anthropic_choice = _tool_choice_to_anthropic(tool_choice)
             if anthropic_choice is not None:
@@ -256,8 +259,9 @@ def _tool_choice_to_anthropic(c: ToolChoice) -> dict[str, Any] | None:
         return {"type": "tool", "name": c.name}
     if isinstance(c, ToolChoiceRequired):
         return {"type": "any"}
+    if isinstance(c, ToolChoiceNone):
+        return {"type": "none"}
     # ToolChoiceAuto: omit; Anthropic defaults to auto when tools are present.
-    # ToolChoiceNone is handled by the caller (drops both tools and tool_choice).
     return None
 
 

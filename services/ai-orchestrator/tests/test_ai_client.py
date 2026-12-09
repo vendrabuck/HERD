@@ -22,7 +22,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolCallRecord
+from app.services.tools import ToolCallRecord, get_active_tool_definitions
 
 
 class _FakeProvider:
@@ -488,7 +488,11 @@ async def test_tool_loop_parallel_tool_calls_in_one_turn():
 
 
 @pytest.mark.asyncio
-async def test_tool_loop_iteration_cap_forces_final_answer_without_tools():
+async def test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused():
+    """AI-LOOP-3: the closing call after the cap sends the history holding this turn's
+    calls and results with the same tools every loop call sent, and a tool choice of
+    none, so the request names every tool its history uses and no tool round can
+    start."""
     responses = [
         _resp(
             [_tool_use("get_device", {"device_id": f"d{i}"}, f"toolu_{i}")],
@@ -508,8 +512,10 @@ async def test_tool_loop_iteration_cap_forces_final_answer_without_tools():
     assert answer == "Best guess answer."
     assert iters == 3
     assert len(provider.calls) == 4
-    # The final call must have tools=None.
-    assert provider.calls[3]["tools"] is None
+    loop_tools = provider.calls[0]["tools"]
+    assert [t.name for t in loop_tools] == [t["name"] for t in get_active_tool_definitions()]
+    assert all(c["tools"] == loop_tools for c in provider.calls)
+    assert [c["tool_choice"] for c in provider.calls] == [ToolChoiceAuto()] * 3 + [ToolChoiceNone()]
     # Last message is a user nudge from the post-cap branch.
     last_msg = provider.calls[3]["messages"][-1]
     assert last_msg.role == "user"
@@ -917,9 +923,8 @@ async def test_draft_recipe_skips_tool_use_block_with_wrong_name():
 
 
 def test_tool_choice_none_is_instantiable():
-    """Smoke test: ToolChoiceNone is wired into the algebra (even if the loop
-    today never passes it; left here so future write-tool iterations have a
-    test scaffolding hook)."""
+    """Smoke test: ToolChoiceNone is wired into the algebra (the closing call after
+    the iteration cap passes it, AI-LOOP-3)."""
     assert ToolChoiceNone().kind == "none"
 
 
@@ -1103,14 +1108,16 @@ async def test_streaming_no_text_after_failed_tool_returns_fallback():
 class _StreamingCapFakeProvider:
     """call_stream always returns a tool_use turn, so the streaming tool loop
     never returns early and runs to its iteration cap; call serves the forced
-    buffered close the cap path makes with tools disabled (the streaming
+    buffered close the cap path makes with tool use refused (the streaming
     _StreamingFakeProvider.call raises, so it cannot exercise this). Records the
-    buffered call kwargs so a test can assert tools=None and the nudge message.
+    kwargs of both kinds of call so a test can compare their tools and read the
+    tool choice and the nudge message.
     """
 
     def __init__(self, *, final: ProviderResponse) -> None:
         self._final = final
         self.stream_calls = 0
+        self.stream_kwargs: list[dict[str, Any]] = []
         self.buffered_calls: list[dict[str, Any]] = []
 
     async def call(self, **kwargs: Any) -> ProviderResponse:
@@ -1119,6 +1126,7 @@ class _StreamingCapFakeProvider:
 
     async def call_stream(self, **kwargs: Any):
         self.stream_calls += 1
+        self.stream_kwargs.append(kwargs)
         i = self.stream_calls
         yield StreamDone(
             response=_resp(
@@ -1130,11 +1138,12 @@ class _StreamingCapFakeProvider:
 
 @pytest.mark.asyncio
 async def test_streaming_iteration_cap_forces_buffered_final_answer():
-    """Streaming twin of test_tool_loop_iteration_cap_forces_final_answer_without_tools.
+    """Streaming twin of test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused.
 
     Every streamed turn is a tool_use turn, so the loop exhausts its iteration
-    budget and forces a final buffered answer with tools disabled. The forced
-    close streams its text as token(s) and the done event carries the answer.
+    budget and forces a final buffered answer with the loop's tools and a tool
+    choice of none. The forced close streams its text as token(s) and the done
+    event carries the answer.
     """
     provider = _StreamingCapFakeProvider(
         final=_resp([TextBlock(text="Best guess answer.")], stop_reason="end_turn"),
@@ -1150,8 +1159,14 @@ async def test_streaming_iteration_cap_forces_buffered_final_answer():
     # Three streamed tool turns, then exactly one forced buffered close.
     assert provider.stream_calls == 3
     assert len(provider.buffered_calls) == 1
-    # The forced close disables tools and nudges with an "exhausted" user message.
-    assert provider.buffered_calls[0]["tools"] is None
+    # The forced close sends the tools every streamed call sent, refuses tool use,
+    # and nudges with an "exhausted" user message.
+    loop_tools = provider.stream_kwargs[0]["tools"]
+    assert [t.name for t in loop_tools] == [t["name"] for t in get_active_tool_definitions()]
+    assert all(k["tools"] == loop_tools for k in provider.stream_kwargs)
+    assert [k["tool_choice"] for k in provider.stream_kwargs] == [ToolChoiceAuto()] * 3
+    assert provider.buffered_calls[0]["tools"] == loop_tools
+    assert provider.buffered_calls[0]["tool_choice"] == ToolChoiceNone()
     nudge = provider.buffered_calls[0]["messages"][-1]
     assert nudge.role == "user"
     assert "exhausted" in nudge.content[0].text.lower()

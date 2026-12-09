@@ -10,11 +10,17 @@ call. The real ToolDispatcher runs on a mock transport standing in for inventory
 Every loop exit that can store a reply holding tool calls is driven: a reply that
 ends the loop with stop reason `end_turn`, `max_tokens`, or another non-tool reason
 (OpenAI's `stop`, `length`, `content_filter`), and the forced closing reply after
-the iteration cap. Each turn first dispatches one call, so the stored history holds
-a paired call the fix must keep; then the loop-ending reply carries text and two
-calls. A second turn must replay: each call in the resent history answered by its
-result, in the provider's own wire format. A conversation stored before the fix,
-with an unanswered call already in a row, must replay too.
+the iteration cap, with a non-tool stop reason and with `tool_use` (the closing call
+refuses tool use, AI-LOOP-3, but a model may still answer with calls). Each turn
+first dispatches one call, so the stored history holds a paired call the fix must
+keep; then the loop-ending reply carries text and two calls. A second turn must
+replay: each call in the resent history answered by its result, in the provider's
+own wire format. A conversation stored before the fix, with an unanswered call
+already in a row, must replay too.
+
+Every request either provider sends here, the closing call included, also defines
+every tool its history names (`undefined_tools`), and the closing call carries the
+tool choice of none in its wire format.
 """
 
 import json
@@ -161,6 +167,30 @@ def openai_unpaired(messages: list[dict]) -> list[str]:
     return problems
 
 
+def undefined_tools(wire_name: str, request: dict) -> list[str]:
+    """The names of the tools the request's history calls that its `tools` field does
+    not define, in either wire format; empty for a request that defines them all."""
+    if wire_name == "anthropic":
+        used = {
+            b["name"]
+            for m in request["messages"]
+            if isinstance(m["content"], list)
+            for b in m["content"]
+            if b["type"] == "tool_use"
+        }
+        defined = {t["name"] for t in request.get("tools") or []}
+    else:
+        used = {
+            c["function"]["name"] for m in request["messages"] for c in m.get("tool_calls") or []
+        }
+        defined = {t["function"]["name"] for t in request.get("tools") or []}
+    return sorted(used - defined)
+
+
+# The tool choice of none in each wire format.
+NONE_CHOICE = {"anthropic": {"type": "none"}, "openai": "none"}
+
+
 # --- The scripted SDKs ------------------------------------------------------------
 
 # A neutral stop reason as each API spells it.
@@ -301,7 +331,33 @@ def test_the_checkers_hold_each_rule():
             {"role": "user", "content": [result]},
         ]
     ) == ["call a unanswered", "result a has no call"]
+    assert undefined_tools(
+        "anthropic", {"messages": [{"role": "assistant", "content": [call]}], "tools": []}
+    ) == ["get_device"]
+    assert (
+        undefined_tools(
+            "anthropic",
+            {
+                "messages": [{"role": "assistant", "content": [call]}],
+                "tools": [{"name": "get_device"}],
+            },
+        )
+        == []
+    )
     oai_call = {"id": "a", "type": "function", "function": {"name": "n", "arguments": "{}"}}
+    assert undefined_tools(
+        "openai", {"messages": [{"role": "assistant", "content": None, "tool_calls": [oai_call]}]}
+    ) == ["n"]
+    assert (
+        undefined_tools(
+            "openai",
+            {
+                "messages": [{"role": "assistant", "content": None, "tool_calls": [oai_call]}],
+                "tools": [{"type": "function", "function": {"name": "n"}}],
+            },
+        )
+        == []
+    )
     assert (
         openai_unpaired(
             [
@@ -338,6 +394,7 @@ EXITS = {
     "max_tokens": ("max_tokens", 8),
     "other": ("other", 8),
     "iteration_cap": ("end_turn", 1),
+    "iteration_cap_tool_use": ("tool_use", 1),
 }
 ROUTES = ["assistant", "assistant/stream"]
 
@@ -411,10 +468,15 @@ async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     assert [(c["name"], c["error"]) for c in first["tool_calls"]] == [("get_device", None)]
     # Only the first call ran: the loop-ending reply's calls reach no handler.
     assert [p for p in harness if p.endswith(f"/devices/{DEVICE}")] == [f"GET /devices/{DEVICE}"]
-    if exit_name == "iteration_cap":
-        assert "tools" not in wire.requests[1]
+    # Every request defines the tools: the loop's, and the closing call the same ones
+    # with the tool choice of none (AI-LOOP-3).
+    assert wire.requests[0]["tools"]
+    assert all(r["tools"] == wire.requests[0]["tools"] for r in wire.requests)
+    closing_choice = wire.requests[1].get("tool_choice")
+    if exit_name.startswith("iteration_cap"):
+        assert closing_choice == NONE_CHOICE[wire_name]
     else:
-        assert "tools" in wire.requests[1]
+        assert closing_choice == (None if wire_name == "anthropic" else "auto")
     stored = await _stored(first["conversation_id"])
     assert [role for role, _ in stored] == [
         MessageRole.USER,
@@ -435,6 +497,8 @@ async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     checker = anthropic_unpaired if wire_name == "anthropic" else openai_unpaired
     assert checker(resent) == []
     assert _call_ids(wire_name, resent) == ["toolu_first"]
+    assert len(wire.requests) == 3
+    assert [undefined_tools(wire_name, r) for r in wire.requests] == [[], [], []]
 
 
 async def _store_conversation(user: uuid.UUID, rows) -> str:
@@ -505,6 +569,7 @@ async def test_a_conversation_stored_with_an_unanswered_call_replays(harness, wi
     checker = anthropic_unpaired if wire_name == "anthropic" else openai_unpaired
     assert checker(resent) == []
     assert _call_ids(wire_name, resent) == ["toolu_first", "toolu_later"]
+    assert undefined_tools(wire_name, wire.requests[-1]) == []
     if wire_name == "anthropic":
         assert resent[1]["content"][0] == {"type": "text", "text": "Looking."}
         assert resent[3]["content"] == [{"type": "text", "text": ANSWER}]
