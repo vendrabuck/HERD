@@ -401,7 +401,10 @@ _MARK_LAST_CONTROL_JS = r"""
 # styled `pointer-events: none` is still found under the point. Before it
 # measures, it scrolls each overflow-x auto or scroll ancestor sideways so the
 # control is horizontally inside it (a wide table's last column); it never
-# scrolls vertically. It also returns `scrolled`, the summed vertical scroll
+# scrolls vertically. It also returns `inView`, whether that point is inside
+# the viewport and inside the padding box of every ancestor below <body> whose
+# overflow is not visible (only the wording of a failure depends on it);
+# `scrolled`, the summed vertical scroll
 # offset the wheel loop compares; `below`, how far the point it measures sits
 # below the viewport's bottom edge; and `distance` and `steps`, the scrollable
 # distance seen so far and the wheel steps of `delta` px it needs.
@@ -471,6 +474,18 @@ _REACH_JS = r"""
   const y = el.getAttribute('data-smoke-last') === 'scroller'
     ? box.bottom - Math.min(4, box.height / 2)
     : box.top + box.height / 2;
+  // In view: the point is inside the viewport and inside the padding box of
+  // every ancestor below <body> whose overflow is not visible (a box that
+  // clips or scrolls), so a point under the fold of an inner box is not.
+  let inView = x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight;
+  for (let a = el.parentElement; inView && a && a !== document.body; a = a.parentElement) {
+    const style = getComputedStyle(a);
+    if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+    const outer = a.getBoundingClientRect();
+    const left = outer.left + a.clientLeft;
+    const top = outer.top + a.clientTop;
+    inView = x >= left && x < left + a.clientWidth && y >= top && y < top + a.clientHeight;
+  }
   let hit = null;
   if (x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight) {
     const before = el.style.pointerEvents;
@@ -492,6 +507,7 @@ _REACH_JS = r"""
   }
   return {
     reachable: hit !== null && (hit === el || el.contains(hit)),
+    inView,
     top: box.top,
     bottom: box.bottom,
     hit: label,
@@ -520,6 +536,45 @@ def _wheel_point(page, root_selector: str | None) -> tuple[float, float]:
     right = min(box["x"] + box["width"], width)
     bottom = min(box["y"] + box["height"], height)
     return (left + right) / 2, (top + bottom) / 2
+
+
+# One measurement of the wheel loop: the steps turned so far, the wheel delta
+# of the last step in px (None before the first), the control's top and the
+# summed scroll offset, both rounded to a pixel, and a note (a re-marked
+# control), empty when there is none.
+TraceEntry = tuple[int, int | None, int, int, str]
+
+
+def trace_text(trace: list[TraceEntry]) -> str:
+    """The wheel loop's measurements as text, every step accounted for.
+
+    A run of consecutive steps with the same delta, top, and offset and no
+    note is written once as `a to b`, so a page stuck for its last steps adds
+    one entry, not one per step; the measurement at load is `load`.
+    """
+    groups: list[list] = []
+    for step, delta, top, scrolled, note in trace:
+        last = groups[-1] if groups else None
+        if (
+            last is not None
+            and not note
+            and not last[4]
+            and step == last[1] + 1
+            and (delta, top, scrolled) == (last[2], last[3], last[5])
+        ):
+            last[1] = step
+        else:
+            groups.append([step, step, delta, top, note, scrolled])
+    parts = []
+    for first, final, delta, top, note, scrolled in groups:
+        steps = "load" if first == 0 else str(first) if first == final else f"{first} to {final}"
+        wheel = "-" if delta is None else f"{delta} px"
+        part = f"{steps}: {wheel}, top {top}, offset {scrolled}"
+        parts.append(f"{part} ({note})" if note else part)
+    return (
+        "the wheel's steps (steps: wheel delta, control top, summed scroll offset): "
+        + "; ".join(parts)
+    )
 
 
 def last_control_problem(page, root_selector: str | None) -> str | None:
@@ -556,8 +611,15 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
       page grows), plus STILL_STEPS, have run;
     - the backstop: MAX_WHEEL_STEPS steps have run (a page that keeps growing
       as it scrolls raises the derived bound with every step).
-    The last two add to the problem the reason the wheel stopped, and, when
-    the scrollable distance grew while the wheel turned, by how much.
+    The problem says which of the last three stopped the wheel, by how much
+    the scrollable distance grew while the wheel turned when it grew, the
+    derived bound in force at the last measurement and the backstop, and every
+    measurement the loop took (trace_text). Its verdict is `cannot be reached
+    with the mouse wheel` when the point _REACH_JS measures is outside the
+    viewport or outside an ancestor box that clips or scrolls (`inView`), and
+    `is covered where a user points at it` when the point is in view and
+    another element lies over it (issue #1899: a calendar row's reservation
+    block under its twin was reported as out of the wheel's reach at y=691).
     `root_selector` None measures the whole document.
 
     A control no scroll container holds and whose centre is below the viewport
@@ -579,7 +641,9 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     state: dict = {}
     first_distance = None
     turned = 0
-    stopped = ""
+    delta: int | None = None
+    note = ""
+    trace: list[TraceEntry] = []
     while True:
         state = page.evaluate(_REACH_JS, [wheel_x, wheel_y, WHEEL_DELTA_PX])
         if state.get("gone"):
@@ -592,15 +656,23 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
             if info.get("none"):
                 return f"the last control, {label}, left the page while it was scrolled"
             remarked = True
+            note = f"{label} left the page, {info['label']} marked"
             continue
         if state["reachable"]:
             return None
+        trace.append((turned, delta, round(state["top"]), round(state["scrolled"]), note))
+        note = ""
         if first_distance is None:
             first_distance = state["distance"]
+        bound = BOUND_FACTOR * state["steps"] + STILL_STEPS
         position = (state["top"], state["scrolled"])
         if position == previous:
             still += 1
             if still >= STILL_STEPS:
+                stopped = (
+                    f"the wheel stopped after {turned} steps, the last {STILL_STEPS} "
+                    "of them scrolling nothing"
+                )
                 break
         else:
             still = 0
@@ -608,32 +680,44 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         if turned >= MAX_WHEEL_STEPS:
             stopped = f"the wheel stopped at the backstop of {MAX_WHEEL_STEPS} steps"
             break
-        bound = BOUND_FACTOR * state["steps"] + STILL_STEPS
         if turned >= bound:
             stopped = (
                 f"the wheel stopped after {turned} steps, the bound for "
                 f"{state['distance']} px of scrollable distance"
             )
             break
-        page.mouse.wheel(0, max(WHEEL_DELTA_PX, math.floor(state["below"])))
+        delta = max(WHEEL_DELTA_PX, math.floor(state["below"]))
+        page.mouse.wheel(0, delta)
         page.evaluate(_TWO_FRAMES_JS)
         turned += 1
     scrollers = ", ".join(info["scrollers"]) or "none"
+    # In view but not hit: something else lies over the point, so the wheel
+    # did its part and the verdict says what covers the control instead.
+    covered = bool(state["inView"] and state["hit"])
+    verdict = (
+        "is covered where a user points at it"
+        if covered
+        else "cannot be reached with the mouse wheel"
+    )
+    under = state["hit"] or "outside the viewport"
     problem = (
-        f"the last control, {info['label']}, cannot be reached with the mouse wheel: "
-        f"it ends at y={state.get('bottom', info['bottom']):.0f} in a {info['viewport']} px "
+        f"the last control, {info['label']}, {verdict}: "
+        f"it ends at y={state['bottom']:.0f} in a {info['viewport']} px "
         f"viewport (y={info['bottom']:.0f} at load), the point under its centre is "
-        f"{state.get('hit') or 'outside the viewport'}, and its scroll containers are: "
+        f"{under}{', another element' if covered else ''}, and its scroll containers are: "
         f"{scrollers}"
     )
-    if stopped:
-        if first_distance is not None and state["distance"] > first_distance:
-            stopped = (
-                f"the scrollable distance grew from {first_distance} px to "
-                f"{state['distance']} px while the wheel turned, and {stopped}"
-            )
-        problem += f"; {stopped}"
-    return problem
+    if first_distance is not None and state["distance"] > first_distance:
+        stopped = (
+            f"the scrollable distance grew from {first_distance} px to "
+            f"{state['distance']} px while the wheel turned, and {stopped}"
+        )
+    return (
+        f"{problem}; {stopped}; the bound in force was {bound} steps ({BOUND_FACTOR} times "
+        f"the {state['steps']} steps of {WHEEL_DELTA_PX} px that {state['distance']} px of "
+        f"scrollable distance needs, plus {STILL_STEPS}) and the backstop "
+        f"{MAX_WHEEL_STEPS} steps; {trace_text(trace)}"
+    )
 
 
 def landmark_problem(page, landmark: Landmark) -> str | None:
