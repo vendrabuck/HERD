@@ -615,11 +615,9 @@ async def test_closing_call_fallback_counts_the_tokens_of_every_answered_request
     assert turn.answer == "Closing."
     assert (turn.usage.input_tokens, turn.usage.output_tokens) == (18, 25)
     assert turn.iteration == 1
-    assert [c["tool_choice"] for c in provider.calls] == [
-        ToolChoiceAuto(),
-        ToolChoiceNone(),
-        ToolChoiceAuto(),
-    ]
+    # The second closing request has no tools, and with none a provider sends neither
+    # tools nor tool_choice, so its tool_choice never reaches the wire and is not pinned.
+    assert [c["tool_choice"] for c in provider.calls[:2]] == [ToolChoiceAuto(), ToolChoiceNone()]
     assert [c["tools"] is None for c in provider.calls] == [False, False, True]
     if not streaming:
         [cap] = [r for r in caplog.records if r.message == "ai_assistant_iteration_cap"]

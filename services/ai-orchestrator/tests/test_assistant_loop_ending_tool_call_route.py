@@ -65,6 +65,7 @@ from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.reservation_context import ReservationSeed
 from app.services.tools import ToolDispatcher
+from herd_common.logging import RESERVED_LOG_RECORD_ATTRS, JSONFormatter
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -700,15 +701,20 @@ async def test_each_sdk_raises_the_class_the_stand_in_raises(wire_name, status):
 CAPPED = (None, [GET], "tool_use")
 CALLS_ONLY = (None, DANGLING, "tool_use")
 BLANK_WITH_CALLS = ("\n", DANGLING, "tool_use")
+EMPTY_NO_CALLS = (None, [], "end_turn")
+BLANK_NO_CALLS = ("\n", [], "end_turn")
 CLOSING_ANSWER = (ANSWER, [], "end_turn")
 
 # Each case: the replies to the closing call's requests (an HTTP status is the SDK's
-# error for it), and whether the closing call falls back to a second request.
+# error for it), and whether the closing call falls back to a second request. A first
+# reply with neither text nor calls is not retried: the route fails (AI-LOOP-4).
 FALLBACK_CASES = {
     "refused_400": ([400, CLOSING_ANSWER], True),
     "refused_422": ([422, CLOSING_ANSWER], True),
     "calls_without_text": ([CALLS_ONLY, CLOSING_ANSWER], True),
     "blank_text_with_calls": ([BLANK_WITH_CALLS, CLOSING_ANSWER], True),
+    "empty_no_calls": ([EMPTY_NO_CALLS], False),
+    "blank_no_calls": ([BLANK_NO_CALLS], False),
     "auth_401": ([401], False),
     "rate_limit_429": ([429], False),
     "server_500": ([500], False),
@@ -792,7 +798,11 @@ async def test_the_closing_call_falls_back_once_to_no_tools(
         assert record.reason == ("refused" if refused else "tool_calls_without_text")
         assert record.status_code == (closing[0] if refused else None)
         assert record.error_class == (STATUS_ERRORS[closing[0]] if refused else None)
-        assert REFUSAL_MESSAGE not in record.getMessage()
+        # The log line carries the record's extras too (JSONFormatter writes every one),
+        # so pin the extras' names and check the formatted line, not getMessage() alone.
+        extras = {k for k in record.__dict__ if k not in RESERVED_LOG_RECORD_ATTRS}
+        assert extras == {"reason", "error_class", "status_code"}
+        assert REFUSAL_MESSAGE not in JSONFormatter("ai-orchestrator").format(record)
 
     if case in ANSWERED:
         assert status == 200, body
