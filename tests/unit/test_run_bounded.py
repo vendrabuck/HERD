@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit._signals import _default_signals, _started_with
 from tests.unit.test_gate_summary import Processes, _no_core_files, wait_until
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run_bounded.py"
@@ -146,7 +147,8 @@ def test_the_suite_s_own_status_is_the_script_s(processes, status):
 
 
 def test_a_suite_that_dies_by_a_signal_reads_128_plus_n_as_a_shell_reports_it(processes):
-    run = _Run(processes)
+    # SIGUSR1 at its default and unblocked in the script, so in the suite it execs.
+    run = _Run(processes, preexec_fn=_started_with("SIGUSR1", signal.SIG_DFL))
     pid, _ = run.wait_started()
     os.kill(pid, signal.SIGUSR1)
     assert run.run.wait() == 128 + signal.SIGUSR1
@@ -185,7 +187,8 @@ def test_a_suite_that_ignores_sigterm_past_its_bound_is_killed_after_the_grace(p
         "run_bounded: coverage-stub still running 0.5 s on; sending SIGKILL to its group"
     ]
     assert run.signals() == []
-    assert _gone(pid) and _gone(grandchild)
+    # The grandchild ends by the group SIGKILL, sent with no wait for it to land (#1874).
+    wait_until(lambda: _gone(pid) and _gone(grandchild), f"{pid} and {grandchild} to end")
 
 
 def test_a_suite_within_its_bound_is_never_signalled(processes):
@@ -289,6 +292,7 @@ def test_each_signal_handled_is_sent_on_exactly_once_wherever_its_handler_runs(t
         capture_output=True,
         text=True,
         timeout=60,
+        preexec_fn=_default_signals,
     )
     sent = [
         tuple(int(w) for w in line.split()) for line in (tmp_path / "sent").read_text().splitlines()
@@ -329,7 +333,9 @@ def test_what_the_suite_left_in_its_group_ends_with_it_on_a_green_run(processes)
     run.wait_started()
     grandchild = int(run.read("grandchild"))
     assert run.run.wait() == 0
-    assert _gone(grandchild)
+    # The script sends SIGKILL to the group just before it returns; a grandchild the
+    # scheduler has not run since still reads as running for a moment (#1874).
+    wait_until(lambda: _gone(grandchild), f"grandchild {grandchild} to end")
 
 
 @pytest.mark.parametrize(
