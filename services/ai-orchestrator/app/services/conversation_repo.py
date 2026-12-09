@@ -235,17 +235,21 @@ def _mask_replayed_tool_results(messages: list[Message]) -> list[Message]:
     """Mask every stored tool_result block before it is resent (issue #1464,
     AI-TOOL-13): a conversation stored before the assistant's tools masked
     configs holds them unmasked. Each result is matched to its tool by the
-    tool_use block of the same id; an unmatched result is masked too. Text
-    blocks are resent as stored (masking prose would cut ordinary chat at any
-    mention of a password). Returns new Message objects; rows are not changed.
+    tool_use block of the same id in the assistant message right before the
+    result's message, the call it answers: a provider can reuse a call id in a
+    later reply, and that later call names no earlier result's tool. An
+    unmatched result is masked too. Text blocks are resent as stored (masking
+    prose would cut ordinary chat at any mention of a password). Returns new
+    Message objects; rows are not changed.
     """
-    tool_names: dict[str, str] = {}
-    for message in messages:
-        for block in message.content:
-            if isinstance(block, ToolUseBlock):
-                tool_names[block.id] = block.name
     masked_messages: list[Message] = []
-    for message in messages:
+    for index, message in enumerate(messages):
+        before = messages[index - 1] if index > 0 else None
+        tool_names = (
+            {b.id: b.name for b in before.content if isinstance(b, ToolUseBlock)}
+            if before is not None and before.role == "assistant"
+            else {}
+        )
         blocks: list[ContentBlock] = []
         for block in message.content:
             if isinstance(block, ToolResultBlock):

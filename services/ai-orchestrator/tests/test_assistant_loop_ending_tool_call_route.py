@@ -292,6 +292,15 @@ def test_the_checkers_hold_each_rule():
     assert anthropic_unpaired(
         [{"role": "assistant", "content": [text]}, {"role": "user", "content": [result]}]
     ) == ["result a has no call"]
+    # A result two messages later answers nothing: the call stays open and the result
+    # has no call right before it.
+    assert anthropic_unpaired(
+        [
+            {"role": "assistant", "content": [call]},
+            {"role": "user", "content": [text]},
+            {"role": "user", "content": [result]},
+        ]
+    ) == ["call a unanswered", "result a has no call"]
     oai_call = {"id": "a", "type": "function", "function": {"name": "n", "arguments": "{}"}}
     assert (
         openai_unpaired(

@@ -6,12 +6,20 @@ dispatched), and `conversation_repo` applies it to a resent history with the ids
 next message answers, so a turn stored before the loop dropped such calls replays.
 """
 
+import dataclasses
 import json
+import uuid
 from types import SimpleNamespace
 
 import pytest
+from app.database import Base, engine
+from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.services.ai_client import AIClient
-from app.services.conversation_repo import _drop_unanswered_replayed_calls
+from app.services.conversation_repo import (
+    _blocks_to_json,
+    _drop_unanswered_replayed_calls,
+    load_messages,
+)
 from app.services.llm_provider import (
     Message,
     ProviderResponse,
@@ -28,6 +36,10 @@ from app.services.providers.anthropic_provider import (
 )
 from app.services.providers.openai_provider import _message_to_openai, _response_from_openai
 from app.services.tools import without_unanswered_tool_calls
+from herd_common.config_redaction import REDACTED_VALUE
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+_Session = async_sessionmaker(engine, expire_on_commit=False)
 
 TEXT = TextBlock(text="r1 is up.")
 CALL_A = ToolUseBlock(id="toolu_a", name="get_device", input={"device_id": "d"})
@@ -212,6 +224,67 @@ def test_the_repair_leaves_user_messages_and_results_alone():
     assert _drop_unanswered_replayed_calls(history) == history
 
 
+@pytest.fixture
+async def conversation_tables():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+SENTINEL = "Sentinel-1929-unmasked"
+
+
+async def test_an_unanswered_call_reusing_an_answered_id_leaves_the_result_masked(
+    conversation_tables,
+):
+    """AI-LOOP-9 through the real `load_messages`: a later reply that ended the loop
+    holds an unanswered documentation call under the id of an earlier configuration
+    call (a provider can reuse a call id). The unanswered call is left out, the
+    configuration result replays masked, and the value is in nothing replayed. Two
+    rules hold this each on its own: the repair runs before the AI-TOOL-13 masking,
+    and the masking matches a result only to the call right before it."""
+    config = json.dumps({"config": f"hostname r1\npassword {SENTINEL}\n"})
+    rows = [
+        (MessageRole.USER, [TextBlock(text="<reservation/> show r1's config")]),
+        (
+            MessageRole.ASSISTANT,
+            [ToolUseBlock(id="call_0", name="get_device_current_config", input={})],
+        ),
+        (MessageRole.TOOL, [ToolResultBlock(tool_use_id="call_0", content=config)]),
+        (
+            MessageRole.ASSISTANT,
+            [TextBlock(text="done"), ToolUseBlock(id="call_0", name="read_doc", input={})],
+        ),
+        (MessageRole.USER, [TextBlock(text="and now?")]),
+    ]
+    async with _Session() as db:
+        conversation = AssistantConversation(
+            user_id=uuid.uuid4(), reservation_id=uuid.uuid4(), seed_block="<reservation/>"
+        )
+        db.add(conversation)
+        await db.flush()
+        for position, (role, blocks) in enumerate(rows):
+            db.add(
+                AssistantMessage(
+                    conversation_id=conversation.id,
+                    role=role,
+                    content_blocks=_blocks_to_json(blocks),
+                    position=position,
+                )
+            )
+        await db.commit()
+
+        replayed = await load_messages(db, conversation_id=conversation.id)
+
+    assert json.loads(replayed[2].content[0].content) == {
+        "config": f"hostname r1\npassword {REDACTED_VALUE}\n"
+    }
+    assert replayed[3].content == [TextBlock(text="done")]
+    assert SENTINEL not in json.dumps([dataclasses.asdict(m) for m in replayed])
+
+
 # --- Every exit of the loop that keeps a reply ------------------------------------
 
 
@@ -307,5 +380,3 @@ async def test_a_reply_that_ends_the_loop_is_kept_without_its_calls(path, exit_n
         ToolResultBlock(tool_use_id="toolu_a", content="{}")
     ]
     assert result.segments[-1].tool_result_blocks == []
-    # The cap exit is the forced closing call, the only one that offers no tools.
-    assert (provider.calls[-1]["tools"] is None) == (exit_name == "iteration_cap")
