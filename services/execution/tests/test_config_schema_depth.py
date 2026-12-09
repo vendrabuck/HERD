@@ -1,10 +1,11 @@
 """A driver's published config schema nests at most 64 levels (CFG-SCHEMA-14, issue
 #1905).
 
-The internal config-schema route answers the stored schema with no response model, so
-FastAPI's encoder walks it recursively: a schema nested past about 1,000 levels raised
-`RecursionError` there and the route answered 500. The schema is now bounded where it
-is captured, `CONFIG_SCHEMA_MAX_DEPTH` levels (the schema itself level 1), the bound the
+The internal config-schema route answers the stored schema through pydantic's
+serializer, which refuses an answer nested past 255 levels: a stored schema of 255
+levels or more (the answer wraps it in one more) made the route answer 500. The
+schema is now bounded where it is captured, `CONFIG_SCHEMA_MAX_DEPTH` levels (the
+schema itself level 1), the bound the
 package validation report already shows a published schema to (`REPORT_MAX_DEPTH`,
 CFG-VAL-9), so a schema that report shows as present is the one a load captures. A
 deeper schema is treated as a schema that is not an object is: nothing is stored, one
@@ -123,7 +124,7 @@ def test_a_schema_at_the_bound_is_captured_whole(caplog, tmp_path):
     answer = _sandbox_answer(_schema(BOUND))
     with patch("app.services.driver_sandbox.extract_config_schema", answer):
         captured = extract_config_schema_json(tmp_path, driver_id=driver_id)
-    assert captured == json.dumps(_schema(BOUND))
+    assert json.loads(captured) == _schema(BOUND)
     assert _records(caplog, CAPTURE_ACTION) == []
 
 

@@ -559,7 +559,7 @@ async def get_driver_config_schema(db: AsyncSession, driver_id: uuid.UUID) -> di
     registry".
 
     A row captured before CONFIG_SCHEMA_MAX_DEPTH existed can hold a schema nested
-    deeper, or one too deep for the JSON reader itself (which raises
+    deeper, and a row can hold one too deep for the JSON reader itself (which raises
     `RecursionError`): either is read as None, with one WARNING naming the driver by
     id and nothing of the schema (CFG-SCHEMA-14), so the config-schema route answers
     `has_schema` false and a configure validates against the registry. The row is

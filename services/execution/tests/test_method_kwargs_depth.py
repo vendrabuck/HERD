@@ -8,7 +8,7 @@ now takes the one depth bound every stored JSON object takes
 (`herd_common.json_depth.refuse_too_deep`, `JSON_OBJECT_MAX_DEPTH`, 63 levels, the
 object itself level 1), the bound inventory holds a configuration version's `config`
 to (INV-COL-7), which its apply paths forward here as `method_kwargs`: so execution
-takes every configuration inventory stores, and refuses nothing inventory would take.
+takes every configuration inventory forwards, and refuses nothing inventory would take.
 
 Unit: the request-body walk (`request_object_fields`) finds exactly one field of the
 app that takes a JSON object, and the bound guards it. Functional, through both real

@@ -647,8 +647,8 @@ both services.
   schema is treated as one that is not an object: no schema is stored, the load
   succeeds, and one WARNING `Driver <id> published a config schema nested deeper than
   64 levels; stored no schema` is logged with `action` `driver_config_schema_too_deep`
-  and `driver_id`. A cache row captured before the bound can hold a deeper schema, or
-  one too deep for the JSON reader itself (which raises `RecursionError`): the one
+  and `driver_id`. A cache row captured before the bound can hold a deeper schema, and a
+  row can hold one too deep for the JSON reader itself (which raises `RecursionError`): the one
   reader, `get_driver_config_schema`, reads either as no schema with one WARNING
   `Driver <id> has a stored config schema nested deeper than 64 levels; read as no
   schema` (`action` `stored_driver_config_schema_too_deep`, `driver_id`) and leaves the
@@ -656,7 +656,7 @@ both services.
   (CFG-SCHEMA-10) and a configure validates against the registry (CFG-SCHEMA-12).
   Neither record carries the schema. The deepest schema HERD ships nests 7 levels (the
   `Layer 3 Switch` registry entry). Before issue #1905 the route answered 500 for a
-  stored schema nested past 255 levels, which the serializer of its answer refuses. \
+  stored schema nested 255 levels or more, which the serializer of its answer refuses. \
   Enforced in: `services/execution/app/services/driver_loader.py` (`CONFIG_SCHEMA_MAX_DEPTH`, `extract_config_schema_json`, `get_driver_config_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
   Pinned by: `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to`, `test_a_schema_at_the_bound_is_captured_whole`, `test_a_schema_past_the_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bound_whole`, `test_the_reader_answers_a_stored_schema_past_the_bound_as_none_with_one_warning`, `test_the_route_answers_a_stored_schema_at_the_bound`, `test_the_route_answers_a_stored_schema_past_the_bound_as_no_schema`, `test_a_load_through_the_real_sandbox_captures_a_schema_only_within_the_bound`, `test_a_configure_on_a_driver_whose_stored_schema_is_too_deep_is_judged_by_the_registry`); `tests/integration/test_deep_values.py` (`test_a_driver_publishing_a_schema_past_the_bound_is_answered_the_registry`)
 
@@ -1248,8 +1248,8 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   driver whole. It is the bound every stored JSON object takes (`refuse_too_deep`) and
   the bound inventory holds a configuration version's `config` to (INV-COL-7), which
   its apply paths forward as `method_kwargs`, so every configuration inventory forwards
-  is taken. A commit device's `config` (AI-TEXT-1) takes no depth bound at its own
-  request, so a deeper one is refused here for that device. The NUL refusal of
+  is taken. A commit device's `config` (AI-TEXT-1) is judged against the registry before anything
+  is booked (AI-COMMIT-3), which refuses any config nested that deep. The NUL refusal of
   CFG-EXEC-14 comes first: arguments both too deep and holding a NUL answer its item
   alone. The sandbox writes the arguments to a JSON file for the driver child, and that
   `json.dump` raises `RecursionError` past about 990 levels; before issue #1915
