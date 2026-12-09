@@ -265,3 +265,91 @@ async def test_200_body_not_an_object_falls_back_to_none(monkeypatch, body):
 
     result = await mod.published_schema_for_driver(driver)
     assert result is None
+
+
+# --- A published schema's structural bounds, where inventory receives it (CFG-SCHEMA-16)
+
+PAST_A_BOUND = {
+    "objects": (
+        {"type": "object", "x-objects": [{} for _ in range(200)]},
+        "published schema holds more than 200 JSON objects",
+    ),
+    "string": (
+        {"type": "object", "description": "d" * 1025},
+        "published schema holds a string longer than 1024 characters",
+    ),
+    "size": (
+        {"type": "object", "x-filler": ["a" * 1000] * 66},
+        "published schema is larger than 65536 bytes of JSON",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", list(PAST_A_BOUND))
+async def test_a_schema_past_a_bound_is_refused_once_where_it_is_received(
+    monkeypatch, caplog, bound
+):
+    schema, problem = PAST_A_BOUND[bound]
+    driver = _make_driver()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json={"has_schema": True, "schema": schema})
+
+    _patch_transport(monkeypatch, handler)
+    caplog.set_level("WARNING", logger=mod.logger.name)
+
+    assert await mod.published_schema_for_driver(driver) is None
+    assert await mod.published_schema_for_driver(driver) is None
+    assert calls["n"] == 1  # the refusal is remembered like any answer
+    assert [r.getMessage() for r in caplog.records] == [
+        f"published schema for driver {driver.id} is past a published schema's bounds "
+        f"({problem}); using registry"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_schema_at_the_bounds_is_received_whole(monkeypatch):
+    schema = {"type": "object", "x-objects": [{} for _ in range(199)]}
+    driver = _make_driver()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"has_schema": True, "schema": schema})
+
+    _patch_transport(monkeypatch, handler)
+    assert await mod.published_schema_for_driver(driver) == schema
+
+
+def test_the_memo_holds_at_most_256_answers_dropping_the_oldest():
+    assert mod._MEMO_MAX_ENTRIES == 256
+    for i in range(300):
+        mod._remember((f"d{i}", "sha"), 1000.0, None)
+        assert len(mod._MEMO) <= 256
+    assert len(mod._MEMO) == 256
+    assert ("d43", "sha") not in mod._MEMO
+    assert ("d44", "sha") in mod._MEMO
+    assert ("d299", "sha") in mod._MEMO
+
+
+def test_a_store_drops_the_expired_answers():
+    mod._remember(("old", "sha"), 0.0, None)  # expires at 30.0
+    mod._remember(("live", "sha"), 10.0, None)  # expires at 40.0
+    mod._remember(("new", "sha"), 30.0, None)
+    assert set(mod._MEMO) == {("live", "sha"), ("new", "sha")}
+
+
+def test_storing_an_answer_again_makes_it_the_newest():
+    """A full memo: storing `d100` again moves it to the newest place and drops no
+    other answer, so 101 new answers then drop `d0` to `d99` and `d101`, never it."""
+    for i in range(256):
+        mod._remember((f"d{i}", "sha"), 1000.0, None)
+    mod._remember(("d100", "sha"), 1000.0, {"type": "object"})
+    assert len(mod._MEMO) == 256
+    assert ("d0", "sha") in mod._MEMO
+    for i in range(101):
+        mod._remember((f"n{i}", "sha"), 1000.0, None)
+    assert mod._MEMO[("d100", "sha")] == (1030.0, {"type": "object"})
+    assert ("d101", "sha") not in mod._MEMO
+    assert ("d102", "sha") in mod._MEMO

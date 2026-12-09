@@ -27,6 +27,7 @@ import importlib.util
 import re
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -99,26 +100,39 @@ def _enum_schema(items: int) -> dict:
     return {"title": MARKER, "properties": {"vlan": {"enum": [5] + [0] * (items - 1)}}}
 
 
-def _enum_schema_costing(steps: int) -> dict:
-    base = _steps(_enum_schema(1), {"vlan": 5})
-    assert _steps(_enum_schema(2), {"vlan": 5}) == base + 1
-    return _enum_schema(1 + steps - base)
+def _scaled_schema(items: int) -> dict:
+    """`_enum_schema`, plus a list whose every item costs the same: each is judged by
+    an `enum` of 900 zeros, so a config's list `x` sets the cost in large strides and
+    `vlan`'s `enum` sets it to the step, within the published schema's bounds."""
+    schema = _enum_schema(items)
+    schema["properties"]["x"] = {"items": {"enum": [0] * 900}}
+    return schema
+
+
+def _costing(steps: int) -> tuple[dict, dict]:
+    """A schema and the config {"vlan": 5, "x": [0] * n} that it judges in `steps`."""
+    base = _steps(_scaled_schema(1), {"vlan": 5, "x": []})
+    stride = _steps(_scaled_schema(1), {"vlan": 5, "x": [0]}) - base
+    assert _steps(_scaled_schema(1), {"vlan": 5, "x": [0, 0]}) == base + 2 * stride
+    assert _steps(_scaled_schema(2), {"vlan": 5, "x": []}) == base + 1
+    count, rest = divmod(steps - base, stride)
+    return _scaled_schema(1 + rest), {"vlan": 5, "x": [0] * count}
 
 
 def test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable():
-    at_budget = _enum_schema_costing(BUDGET)
-    past_budget = _enum_schema_costing(BUDGET + 1)
-    assert _steps(at_budget, {"vlan": 5}) == BUDGET
-    assert _steps(past_budget, {"vlan": 5}) == BUDGET + 1
+    at_budget, config = _costing(BUDGET)
+    past_budget, past_config = _costing(BUDGET + 1)
+    assert _steps(at_budget, config) == BUDGET
+    assert _steps(past_budget, past_config) == BUDGET + 1
 
-    _judge(at_budget, {"vlan": 5})
+    _judge(at_budget, config)
     # A refusal costs its error's steps on top, so the same schema refusing a config
     # is past the budget: that config falls back as well.
     with pytest.raises(PublishedSchemaError) as exc:
-        _judge(at_budget, {"vlan": 6})
+        _judge(at_budget, {**config, "vlan": 6})
     _assert_fixed(exc, BUDGET_SPENT_TEXT)
     with pytest.raises(PublishedSchemaError) as exc:
-        _judge(past_budget, {"vlan": 5})
+        _judge(past_budget, past_config)
     _assert_fixed(exc, BUDGET_SPENT_TEXT)
 
 
@@ -178,30 +192,32 @@ def _fan_out(levels: int, *, under: str = "vlan") -> dict:
 def _fan_out_steps(levels: int) -> int:
     """The count, derived from the rules, for the config {"vlan": 5}.
 
-    The leaf costs 3: `type` 1, its error 1 plus the weight of 5 (1). A level costs
-    9 plus twice the level below: `anyOf` 1 plus its 2 subschemas; each branch's
-    `$ref` 1, plus the error that comes up through it 1; `anyOf`'s own error 1 plus
-    the weight of 5. So f(levels) = 12 * 2**levels - 9. The root adds 9: `type` 1 plus
-    the config's 1 entry, `properties` 1 plus its 2 names plus the config's 1 entry,
-    the `$ref` 1, and the error passing that `$ref` and `properties`, 1 each.
+    The leaf costs 4: `type` 1, its error 1 plus the weight of 5 (1) plus the weight
+    of `"string"` (1). A level costs 14 plus twice the level below: `anyOf` 1 plus its
+    2 subschemas; each branch's `$ref` 1 (a reference under 64 characters), plus the
+    error that comes up through it 1; `anyOf`'s own error 1 plus the weight of 5 (1)
+    plus the weight of its value (5: the list, its two objects, their two strings).
+    So f(levels) = 18 * 2**levels - 14. The root adds 9: `type` 1 plus the config's 1
+    entry, `properties` 1 plus its 2 names plus the config's 1 entry, the `$ref` 1,
+    and the error passing that `$ref` and `properties`, 1 each.
     """
-    return 12 * 2**levels
+    return 18 * 2**levels - 5
 
 
-@pytest.mark.parametrize("levels", [1, 2, 5, 10, 13])
+@pytest.mark.parametrize("levels", [1, 2, 5, 10, 12])
 def test_the_fan_out_family_costs_its_derived_step_count(levels):
     assert _steps(_fan_out(levels), {"vlan": 5}) == _fan_out_steps(levels)
 
 
 def test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it():
-    assert _fan_out_steps(13) <= BUDGET < _fan_out_steps(14)
+    assert _fan_out_steps(12) <= BUDGET < _fan_out_steps(13)
     with pytest.raises(ConfigValidationError) as refused:
-        _judge(_fan_out(13), {"vlan": 5})
+        _judge(_fan_out(12), {"vlan": 5})
     assert str(refused.value) == (
         "device 'r1': config failed schema validation at vlan: "
         "must match at least one of the shapes the schema allows"
     )
-    for levels in (14, 18, 22, 40):
+    for levels in (13, 18, 22, 40):
         with pytest.raises(PublishedSchemaError) as exc:
             _judge(_fan_out(levels), {"vlan": 5})
         _assert_fixed(exc, BUDGET_SPENT_TEXT)
@@ -231,26 +247,116 @@ def _pattern_schema(pattern: str) -> dict:
     return {"title": MARKER, "properties": {"hostname": {"type": "string", "pattern": pattern}}}
 
 
-@pytest.mark.parametrize("length", [26, 40, 1000, 100_000])
-def test_a_nested_quantifier_is_matched_by_re2_in_steps_linear_in_the_text(length):
-    """A match costs 1 step plus one per 256 units of (UTF-8 bytes x program
-    instructions); `^(a+)+$` compiles to 7 instructions."""
-    schema = _pattern_schema(NESTED_QUANTIFIER)
-    config = {"hostname": "a" * length + "!"}
+# The documented charge of one match, as literals: 1 step, plus 1 per 512 units, a
+# match being (1 + the text's UTF-8 bytes) times the program's instructions units.
+def _match_steps(text_bytes: int, program: int) -> int:
+    return 1 + ((1 + text_bytes) * program) // 512
+
+
+# A refusal by `pattern` also costs its error: 1, plus the weight of the string (1, plus
+# 1 per 64 characters), plus the weight of the pattern (1, plus 1 per 64 characters).
+def _pattern_error_steps(text: str, pattern: str) -> int:
+    return 1 + (1 + len(text) // 64) + (1 + len(pattern) // 64)
+
+
+MATCH_PATTERNS = [NESTED_QUANTIFIER, "^[a-z]{1,200}$", "^(?:ab|cd|ef){1,50}x$"]
+
+
+@pytest.mark.parametrize("pattern", MATCH_PATTERNS)
+@pytest.mark.parametrize("length", [0, 26, 40, 1000, 100_000])
+def test_a_match_costs_steps_linear_in_the_text_and_the_program(pattern, length):
+    """A text the pattern refuses, against the empty text (refused too): the steps
+    differ by the documented charge of the two matches and of the two errors, whatever
+    the program's size, which is read from RE2, never pinned."""
+    program = device_config._published_pattern(pattern).programsize
+    schema = _pattern_schema(pattern)
+    text = "!" + "a" * length
     base = _steps(schema, {"hostname": ""})
-    match_on_empty = 1
-    match = 1 + ((length + 1) * 7) // 256
-    # The refusal's error also costs its value's weight: 1 + chars // 64.
-    error = 1 + 1 + (length + 1) // 64
-    empty_error = 1 + 1
-    assert device_config._published_pattern(NESTED_QUANTIFIER).programsize == 7
-    assert _steps(schema, config) == base - match_on_empty - empty_error + match + error
+    assert _steps(schema, {"hostname": text}) == (
+        base
+        - _match_steps(0, program)
+        - _pattern_error_steps("", pattern)
+        + _match_steps(len(text), program)
+        + _pattern_error_steps(text, pattern)
+    )
     with pytest.raises(ConfigValidationError) as refused:
-        _judge(schema, config)
+        _judge(schema, {"hostname": text})
     assert str(refused.value) == (
         "device 'r1': config failed schema validation at hostname: must match the schema's pattern"
     )
-    _judge(schema, {"hostname": "a" * length})
+
+
+def test_the_match_charge_grows_with_the_program_on_the_same_text():
+    """Two patterns of different program sizes over the same 10,000-byte text: each
+    costs its own documented charge, so the larger program costs more."""
+    text = "!" + "a" * 9_999
+    small, large = "^a+$", "^[a-z]{1,200}$"
+    sizes = [device_config._published_pattern(p).programsize for p in (small, large)]
+    assert sizes[0] < sizes[1]
+    costs = []
+    for pattern, program in zip((small, large), sizes, strict=True):
+        cost = _steps(_pattern_schema(pattern), {"hostname": text})
+        base = _steps(_pattern_schema(pattern), {"hostname": ""})
+        assert cost - base == (
+            _match_steps(len(text), program)
+            - _match_steps(0, program)
+            + _pattern_error_steps(text, pattern)
+            - _pattern_error_steps("", pattern)
+        )
+        costs.append(cost - base)
+    assert costs[0] < costs[1]
+
+
+def test_a_match_is_charged_by_the_texts_utf8_bytes():
+    """`é` is two bytes in UTF-8: a text of 5,000 of them is charged as 10,000 bytes,
+    and its error's weight counts its 5,000 characters."""
+    pattern = "^[a-z]{1,200}$"
+    program = device_config._published_pattern(pattern).programsize
+    schema = _pattern_schema(pattern)
+    text = "\u00e9" * 5_000
+    assert len(text.encode("utf-8")) == 10_000
+    base = _steps(schema, {"hostname": ""})
+    assert _steps(schema, {"hostname": text}) == (
+        base
+        - _match_steps(0, program)
+        - _pattern_error_steps("", pattern)
+        + _match_steps(10_000, program)
+        + _pattern_error_steps(text, pattern)
+    )
+    assert _match_steps(10_000, program) > _match_steps(5_000, program)
+
+
+def test_an_empty_text_pays_for_the_program():
+    pattern = "^[a-z]{0,500}$"
+    program = device_config._published_pattern(pattern).programsize
+    assert program >= 512
+    schema = _pattern_schema(pattern)
+    without = _steps(
+        {"title": MARKER, "properties": {"hostname": {"type": "string"}}}, {"hostname": ""}
+    )
+    # `type` 1; `pattern` 1, its match on the empty text; the text matches, no error.
+    assert _steps(schema, {"hostname": ""}) - without == 1 + _match_steps(0, program)
+    assert _match_steps(0, program) >= 2
+
+
+@pytest.mark.parametrize(
+    ("capturing", "plain"),
+    [("^" + "()" * 120 + "a$", "^" + "(?:)" * 120 + "a$"), ("^((((a))))$", "^(?:(?:(?:(?:a))))$")],
+    ids=["empty-groups", "nested-groups"],
+)
+def test_capture_groups_add_nothing_to_a_program(capturing, plain):
+    """RE2 is asked only whether a pattern matches: a capturing group compiles to what
+    the same group without capture does."""
+    size = device_config._published_pattern(capturing).programsize
+    assert size == device_config._published_pattern(plain).programsize
+
+
+def test_a_nested_quantifier_judges_long_texts_both_ways():
+    schema = _pattern_schema(NESTED_QUANTIFIER)
+    for length in (26, 40, 1000, 100_000):
+        _judge(schema, {"hostname": "a" * length})
+        with pytest.raises(ConfigValidationError):
+            _judge(schema, {"hostname": "a" * length + "!"})
 
 
 def test_every_pattern_keyword_matches_with_re2_and_never_with_python_re(python_re_forbidden):
@@ -356,6 +462,17 @@ def test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable(patter
     assert pattern not in str(exc.value)
 
 
+def test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax():
+    """Each program may use at most 1 MiB: `(?:\\pL){100}0` (a hundred Unicode letters)
+    needs more, so RE2 does not compile it, and the schema is unusable for that reason,
+    before its size is weighed against the instruction limit. The compiled-pattern
+    cache keeps 64 programs."""
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_pattern_schema("(?:\\pL){100}0"), {"hostname": "a"})
+    _assert_fixed(exc, PATTERN_OUTSIDE_SUPPORTED_SYNTAX)
+    assert device_config._published_pattern.cache_info().maxsize == 64
+
+
 def _patterns_of(instructions: list[int]) -> dict:
     """patternProperties names compiling to exactly `instructions` each (`c{n}` is n+4)."""
     letters = "abcdefghijklmnopqrstuvwxyz"
@@ -400,9 +517,9 @@ def test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_conf
     ("schema", "config"),
     [
         ({"properties": {"x": {"uniqueItems": True}}}, {"x": [{"a": i} for i in range(400)]}),
-        ({"properties": {"x": {"items": {"allOf": [{}] * 2000}}}}, {"x": [0] * 100}),
+        ({"properties": {"x": {"items": {"allOf": [{}] * 190}}}}, {"x": [0] * 1000}),
         ({"properties": {"x": {"items": True, "contains": False}}}, {"x": [0] * 100_001}),
-        ({"properties": {"x": {"const": "A" * 64 * BUDGET}}}, {"x": "A"}),
+        ({"properties": {"x": {"items": {"const": ["A" * 1000] * 60}}}}, {"x": [0] * 1000}),
         ({"properties": {"x": {"type": "integer"}}}, {"x": "A" * 64 * BUDGET}),
         ({"properties": {"x": False}}, {"x": "A" * 64 * BUDGET}),
     ],
@@ -419,6 +536,124 @@ def test_work_that_grows_with_a_value_is_counted(schema, config):
     with pytest.raises(PublishedSchemaError) as exc:
         _judge({"title": MARKER, **schema}, config)
     _assert_fixed(exc, BUDGET_SPENT_TEXT)
+
+
+# Each case: a schema builder and a config builder over one text `t`, and the steps a
+# text 640 characters longer adds. Every text is under 64 characters in the short case
+# and 640 more in the long one, so the documented 1 step per 64 characters gives 10
+# per counted place.
+LONG = 640
+
+
+def _ref_case(t: str) -> tuple[dict, dict]:
+    return (
+        {"$defs": {t: {"type": "integer"}}, "properties": {"vlan": {"$ref": f"#/$defs/{t}"}}},
+        {"vlan": 1},
+    )
+
+
+def _ref_walk_case(keyword: str) -> Callable[[str], tuple[dict, dict]]:
+    def build(t: str) -> tuple[dict, dict]:
+        if keyword == "unevaluatedProperties":
+            target, value = {"properties": {"a": {}}}, {"a": 1}
+        else:
+            target, value = {"prefixItems": [{}]}, [1]
+        return (
+            {"$defs": {t: target}, "properties": {"x": {"$ref": f"#/$defs/{t}", keyword: False}}},
+            {"x": value},
+        )
+
+    return build
+
+
+def _not_case(t: str) -> tuple[dict, dict]:
+    # `not` refuses 1 (its subschema takes anything): its error weighs `not`'s value.
+    return {"properties": {"vlan": {"not": {"title": t}}}}, {"vlan": 1}
+
+
+def _key_case(t: str) -> tuple[dict, dict]:
+    # `type` refuses the object: its error weighs the config value, keys included.
+    return {"properties": {"x": {"type": "string"}}}, {"x": {t: 1}}
+
+
+@pytest.mark.parametrize(
+    ("build", "counted_places"),
+    [
+        (_ref_case, 1),
+        (_ref_walk_case("unevaluatedProperties"), 2),
+        (_ref_walk_case("unevaluatedItems"), 2),
+        (_not_case, 1),
+        (_key_case, 1),
+    ],
+    ids=[
+        "ref-followed",
+        "ref-in-the-properties-walk",
+        "ref-in-the-items-walk",
+        "error-weighs-the-keywords-value",
+        "error-weighs-the-configs-keys",
+    ],
+)
+def test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted(build, counted_places):
+    short = _steps(*build("k"))
+    long = _steps(*build("k" * (1 + LONG)))
+    assert long - short == counted_places * LONG // 64
+
+
+@pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
+def test_an_integer_in_the_config_weighs_one_step_per_256_bits(sign):
+    """`type` refuses the integer: its error weighs the value, 1 plus 1 per 256 bits, so
+    2**1023 (1,024 bits) weighs 5 and 1 weighs 1."""
+    schema = {"properties": {"vlan": {"type": "string"}}}
+    small = _steps(schema, {"vlan": sign})
+    assert _steps(schema, {"vlan": sign * 2**1023}) - small == 4
+    assert _steps(schema, {"vlan": sign * (2**1023 - 1)}) - small == 3
+    with pytest.raises(ConfigValidationError):
+        _judge(schema, {"vlan": sign * 10**4000})
+
+
+# Ordinary patterns over the largest configs the registry's own bounds allow: they are
+# judged by the published schema, not sent to the registry.
+ROUTE_PATTERN = "^(ip|ipv6) route .{1,200}$"
+
+
+def _route_schema() -> dict:
+    return {
+        "title": MARKER,
+        "type": "object",
+        "properties": {
+            "commands": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {"type": "string", "maxLength": 512, "pattern": ROUTE_PATTERN},
+            }
+        },
+        "additionalProperties": False,
+    }
+
+
+def test_an_ordinary_line_pattern_judges_100_lines_of_199_characters():
+    lines = ["ip route " + "a" * 190] * 100
+    assert {len(line) for line in lines} == {199}
+    assert _steps(_route_schema(), {"commands": lines}) < BUDGET
+    _judge(_route_schema(), {"commands": lines})
+    with pytest.raises(ConfigValidationError) as refused:
+        _judge(_route_schema(), {"commands": [*lines[:99], "ip rout " + "a" * 190]})
+    assert str(refused.value) == (
+        "device 'r1': config failed schema validation at commands[99]: "
+        "must match the schema's pattern"
+    )
+
+
+@pytest.mark.parametrize(("field", "length"), [("description", 500), ("hostname", 128)])
+def test_a_counted_repetition_judges_a_field_at_the_registrys_length(field, length):
+    schema = {
+        "title": MARKER,
+        "properties": {field: {"type": "string", "maxLength": length, "pattern": "^.{1,500}$"}},
+    }
+    assert _steps(schema, {field: "d" * length}) < BUDGET
+    _judge(schema, {field: "d" * length})
+    with pytest.raises(ConfigValidationError):
+        _judge(schema, {field: "d" * (length - 1) + "\n"})
 
 
 def _doubling_walk(keyword: str, levels: int) -> dict:
@@ -776,6 +1011,7 @@ def test_a_ref_target_outside_the_subschema_positions_is_cleaned_as_a_schema(mon
         ("", "root"),
         ("#/$defs/a~1b", "slash"),
         ("#/$defs/a~0b", "tilde"),
+        ("#/$defs/a~01b", "tilde-one"),
         ("#/$defs/a%25b", "percent"),
         ("#/allOf/0", "first"),
         ("#/allOf/-1", "first"),
@@ -793,6 +1029,7 @@ def test_a_pointer_is_read_the_way_the_referencing_library_reads_it(ref, lands):
         "$defs": {
             "a/b": {"title": "slash"},
             "a~b": {"title": "tilde"},
+            "a~1b": {"title": "tilde-one"},
             "a%b": {"title": "percent"},
         },
         "allOf": [{"title": "first"}],

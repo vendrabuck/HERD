@@ -1592,33 +1592,70 @@ schema object itself being level 1: a deeper one is not used, the load stores no
 schema and logs one warning naming the driver, and the registry applies (issue #1905);
 the package validation report leaves such a schema out the same way.
 
+What a published schema may be (CFG-SCHEMA-16). A schema past any of these bounds is
+not stored when your driver is loaded (one WARNING naming the driver and the bound),
+and a schema past one is never used to judge a config: the registry judges instead.
+
+| Bound | Limit |
+|---|---|
+| JSON text, as `json.dumps` writes it | at most 65,536 bytes |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included) | at most 200 |
+| JSON values in all, data included | at most 2,000 |
+| Length of every string, object keys included | at most 1,024 characters |
+| Integers | at most 64 bits in magnitude |
+| Floats | finite |
+| Patterns (`pattern` values and `patternProperties` keys, anywhere in the schema) | at most 64 |
+| Length of each pattern | at most 256 characters |
+
+The FRR management driver's schema is 424 bytes with 5 objects and 19 values; the
+largest registry schema is 1,216 bytes with 23 objects and 79 values.
+
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):
 
 - Judging one config with your schema is held to a fixed budget of 100,000 steps of
   the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`); a step is roughly one
-  keyword evaluated, one entry of a list or object it walks, or one error it reports
+  keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
+  one more per 64 characters of the reference), or one error it reports, which also
+  costs the size of the config value and of the keyword's value it can show
   (`herd_common.device_config` has the exact count). A config that needs more is
   judged by the registry instead, with the WARNING
   `published schema could not judge the config within 100000 steps`; other configs
   are still judged by your schema. The FRR management driver's largest config costs
-  under 2,000 steps. Combinators that each try several subschemas (`anyOf`, `oneOf`)
+  under 2,100 steps. Combinators that each try several subschemas (`anyOf`, `oneOf`)
   nested through `$ref`s multiply their cost per level.
 - `pattern` values and `patternProperties` names are regular expressions in the RE2
   syntax (https://github.com/google/re2/wiki/Syntax), matched by RE2 in time linear
   in the text, and they must also compile in Python's `re`, which the schema check
   uses. Not supported: backreferences (`\1`, `(?P=name)`), lookahead and lookbehind
   (`(?=`, `(?!`, `(?<=`, `(?<!`), atomic groups (`(?>`), possessive quantifiers
-  (`a++`, `a*+`), `\Z` (use `$`), comments (`(?#...)`), and a repetition
-  count above 1000. A schema holding such a pattern is unusable for every config
+  (`a++`, `a*+`), `\Z` (use `$`), comments (`(?#...)`), `\uXXXX` escapes (write the
+  character itself), and a repetition count above 1000. A schema holding such a
+  pattern is unusable for every config
   (`published schema uses a pattern outside the supported syntax`), and so is one whose
   patterns compile to more than 20,000 RE2 instructions together (a counted
-  repetition such as `.{200}` costs about 8 instructions per count). Where both
-  engines accept a pattern, RE2's meaning applies: `$` matches only at the very end
-  of the text (not before a final newline), and `\d`, `\w`, `\s`, and `\b` match ASCII
-  only, as in the ECMA-262 regular expressions JSON Schema is written for. A match
-  costs steps in proportion to the text's length times the pattern's compiled size,
-  so bound a string's length with `maxLength` rather than with a counted repetition.
+  repetition such as `.{200}` costs about 8 instructions per count).
+- Where both engines accept a pattern, RE2's meaning applies, and it is not always the
+  meaning of Python's `re` or of the ECMA-262 regular expressions JSON Schema is
+  written for:
+  - `$` matches only at the very end of the text (not before a final newline).
+  - `\d`, `\w`, and `\b` match ASCII only, as in ECMA-262 (Python's `re` takes
+    Unicode digits and letters).
+  - `\s` matches only tab, newline, form feed, carriage return, and space. ECMA-262's
+    `\s` (and Python's) also takes the vertical tab, the no-break space (U+00A0),
+    U+2028, U+3000, and the other Unicode spaces. So a negated class such as `\S` or
+    `[^\s]` matches MORE text than under the other engines: a pattern meant to refuse
+    a no-break space does not refuse it here. Write the characters you allow as an
+    explicit set instead, such as `^[A-Za-z0-9._-]+$`.
+  - `[[:alnum:]]` and the other POSIX classes are classes in RE2; in Python's `re`
+    `[[:alnum:]]` is a set of the literal characters `[:alnum` followed by a literal
+    `]`. Write `[A-Za-z0-9]`.
+  - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
+- A match costs steps in proportion to (1 + the text's length in bytes) times the
+  pattern's compiled size, so bound a string's length with `maxLength` rather than
+  with a counted repetition: `^(ip|ipv6) route .{1,200}$` over 100 lines of 199
+  characters is judged (about 71,500 steps), while `.{1,500}` over 100 lines of 512
+  characters costs about 454,000 and is judged by the registry.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
   kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key

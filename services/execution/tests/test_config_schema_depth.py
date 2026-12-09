@@ -180,8 +180,9 @@ async def _stored(driver_id: uuid.UUID) -> str | None:
 
 
 # The JSON reader itself raises RecursionError on a text nested this deep, which no
-# capture could have written but a row can hold.
-TOO_DEEP_TO_READ = '{"a":' * 100_000 + "1" + "}" * 100_000
+# capture could have written but a row can hold. At 65,401 bytes it is within a
+# published schema's size bound (CFG-SCHEMA-16), which the reader checks first.
+TOO_DEEP_TO_READ = '{"a":' * 10_900 + "1" + "}" * 10_900
 
 
 async def test_the_reader_answers_a_stored_schema_at_the_bound_whole(caplog):

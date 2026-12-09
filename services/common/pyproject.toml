@@ -6,7 +6,10 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165.0",
     "pyjwt>=2.15.0",
-    "jsonschema>=4.21.0",
+    # herd_common.device_config copies two private walks of jsonschema 4.26
+    # (`find_evaluated_property_keys_by_schema`, `find_evaluated_item_indexes_by_schema`):
+    # a new minor is read against those copies before this bound moves.
+    "jsonschema>=4.26.0,<4.27",
     # herd_common.device_config judges a driver-published config schema with no
     # registry that retrieves, and matches its patterns with RE2.
     "referencing>=0.37.0",

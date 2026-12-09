@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 from herd_common.device_config import (
+    PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
     ConfigValidationError,
     PublishedSchemaError,
     validate_device_config_with_schema,
@@ -85,7 +86,6 @@ RECURSING = {
         "properties": {"hostname": {"$ref": "#/$defs/s"}},
         "$defs": {"s": {"anyOf": [{"type": "object"}, {"$ref": "#/$defs/s"}]}},
     },
-    "acyclic-chain-of-2000-hops": _chain(2000),
 }
 
 
@@ -141,10 +141,11 @@ def test_every_other_schema_that_recurses_without_the_config_is_unusable(schema)
 
 
 def test_an_acyclic_chain_the_library_can_follow_is_judged():
-    """A long chain is not refused for being long: 300 hops still judge, both ways."""
-    schema = _chain(300)
+    """A long chain is not refused for being long: 190 hops, as long as a chain within
+    the published schema's 200 objects gets, still judge, both ways."""
+    schema = _chain(190)
     _judge(schema, {"hostname": "r1"})
-    schema["$defs"]["d300"] = {"type": "object", "additionalProperties": False}
+    schema["$defs"]["d190"] = {"type": "object", "additionalProperties": False}
     with pytest.raises(ConfigValidationError) as exc:
         _judge(schema, {"hostname": "r1"})
     assert str(exc.value) == (
@@ -235,23 +236,32 @@ def test_a_pointer_to_a_boolean_schema_is_followed():
         _judge(schema, {"hostname": "r1"})
 
 
-# A repetition count past the regex engine's limit: `re.compile` raises OverflowError,
-# not the `re.error` the library's regex format check catches, so it escaped
-# `check_schema` before; as a `pattern` and as a `patternProperties` key, the two
-# places the draft 2020-12 meta-schema checks a regex.
+# A repetition count past the regex engine's limit: Python's `re.compile` raises
+# OverflowError for it, not the `re.error` the library's regex format check catches.
+# RE2 reads a count too large to hold as literal text and compiles the pattern, so the
+# schema check meets it, as a `pattern`, as a `patternProperties` key, and under
+# `dependencies`, a place only the schema check reads in a draft 2020-12 schema.
+COULD_NOT_READ_OVERFLOW = COULD_NOT_READ.format("OverflowError")
 UNCOMPILABLE = {
-    "pattern": {"properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}}},
-    "pattern-property": {"patternProperties": {"a{4294967296}": {}}},
+    "pattern": (
+        {"properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}}},
+        COULD_NOT_READ_OVERFLOW,
+    ),
+    "pattern-property": ({"patternProperties": {"a{4294967296}": {}}}, COULD_NOT_READ_OVERFLOW),
+    "pattern-under-dependencies": (
+        {"dependencies": {"hostname": {"pattern": "a{4294967296}"}}},
+        COULD_NOT_READ_OVERFLOW,
+    ),
 }
 
 
-@pytest.mark.parametrize("schema", list(UNCOMPILABLE.values()), ids=list(UNCOMPILABLE))
+@pytest.mark.parametrize(("schema", "text"), list(UNCOMPILABLE.values()), ids=list(UNCOMPILABLE))
 @pytest.mark.parametrize("config", [{"hostname": "r1"}, {"vlan": 1}], ids=["reaches", "misses"])
-def test_a_pattern_the_check_cannot_compile_is_unusable(schema, config):
+def test_a_pattern_the_check_cannot_compile_is_unusable(schema, text, config):
     """Read before any config is judged, so it is unusable whatever the config holds."""
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(_titled(schema), config)
-    _assert_fixed(exc, COULD_NOT_READ.format("OverflowError"))
+    _assert_fixed(exc, text)
 
 
 def test_the_fallback_is_decided_per_config():
@@ -279,10 +289,13 @@ def test_the_fallback_is_decided_per_config():
 
 def test_a_schema_too_deep_to_read_is_unusable():
     """Cleaning walks the schema recursively; a schema nested past the interpreter's
-    limit cannot be cleaned, which is the schema's fault whatever the config."""
-    schema: dict = {"title": MARKER}
-    for _ in range(5000):
-        schema = {"not": schema}
+    limit cannot be cleaned, which is the schema's fault whatever the config. Arrays
+    under a key HERD does not know reach that depth within the published schema's
+    2,000 JSON values."""
+    deep: list = []
+    for _ in range(1990):
+        deep = [deep]
+    schema: dict = {"title": MARKER, "x-deep": deep}
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
     _assert_fixed(exc, COULD_NOT_READ.format("RecursionError"))
@@ -324,19 +337,34 @@ def test_judging_a_local_ref_fetches_nothing(schema, monkeypatch):
     assert fetched == []
 
 
+INVALID_SCHEMA = "published schema is not a valid JSON Schema (draft 2020-12)"
+
+
+# A pattern the judgment can use is compiled by RE2 before the schema check, so an
+# invalid one there is refused as outside the supported syntax; under `dependencies`,
+# which only the schema check reads, the check refuses it.
 @pytest.mark.parametrize(
-    "schema",
+    ("schema", "text"),
     [
-        {"properties": {"hostname": {"type": "string", "pattern": f"({MARKER}"}}},
-        {"patternProperties": {f"({MARKER}": {}}},
-        {"type": f"{MARKER}"},
+        (
+            {"properties": {"hostname": {"type": "string", "pattern": f"({MARKER}"}}},
+            PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
+        ),
+        ({"patternProperties": {f"({MARKER}": {}}}, PATTERN_OUTSIDE_SUPPORTED_SYNTAX),
+        ({"dependencies": {"hostname": {"pattern": f"({MARKER}"}}}, INVALID_SCHEMA),
+        ({"type": f"{MARKER}"}, INVALID_SCHEMA),
     ],
-    ids=["invalid-pattern", "invalid-pattern-property", "unknown-type"],
+    ids=[
+        "invalid-pattern",
+        "invalid-pattern-property",
+        "invalid-pattern-under-dependencies",
+        "unknown-type",
+    ],
 )
-def test_an_invalid_schema_is_refused_with_fixed_text(schema):
+def test_an_invalid_schema_is_refused_with_fixed_text(schema, text):
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
-    _assert_fixed(exc, "published schema is not a valid JSON Schema (draft 2020-12)")
+    _assert_fixed(exc, text)
 
 
 def test_an_unknown_dialect_is_stripped_and_the_schema_judges():

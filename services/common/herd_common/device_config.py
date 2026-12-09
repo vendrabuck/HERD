@@ -16,7 +16,11 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import json
+import math
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
@@ -205,50 +209,194 @@ def _is_local_ref(ref: str) -> bool:
 PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the supported syntax"
 
 
-def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
-    """Validate-and-clean a driver-published schema before it is ever used.
+# --- What a published schema may be: its structural bounds ---------------------
+#
+# Judging a config with a published schema is held together by two lines. The
+# first is here: a published schema is small and simple, by bounds checked in one
+# pass over it before any other work is done with it (before it is cleaned, before
+# any pattern is compiled by any engine, before the schema check), so no single
+# keyword, pattern, reference, number, or message the judgment meets can be large.
+# The second is the step budget (PUBLISHED_SCHEMA_STEP_BUDGET, below), which counts
+# what the judgment does within those bounds.
+#
+# The bounds were set on 2026-12-09 against the schemas HERD knows: the FRR
+# management driver's (`drivers/frr_mgmt`) is 424 bytes of JSON with 5 objects, 19
+# JSON values, and no pattern; the registry's largest (`Layer 3 Switch`) is 1,216
+# bytes with 23 objects and 79 values; the longest string in any of them is 64
+# characters, the largest integer 4094, and the one pattern (`^.+$`, Layer 2) is 4
+# characters.
+PUBLISHED_SCHEMA_MAX_BYTES = 65_536
+PUBLISHED_SCHEMA_MAX_OBJECTS = 200
+PUBLISHED_SCHEMA_MAX_VALUES = 2_000
+PUBLISHED_SCHEMA_MAX_STRING_CHARS = 1_024
+PUBLISHED_SCHEMA_MAX_INTEGER_BITS = 64
+PUBLISHED_SCHEMA_MAX_PATTERNS = 64
+PUBLISHED_SCHEMA_MAX_PATTERN_CHARS = 256
 
-    Security posture (SSRF): a driver could point `$ref` or `$id` at an internal
-    URL and the validator would try to FETCH it. So, in every schema the library
-    can enter (`_clean_published_schema` says which):
-      - reject the whole schema if any `$ref` is non-local (raises
-        PublishedSchemaError; the caller falls back to the registry), and
-      - strip every `$id`/`$anchor` so no remote base URI can be established.
-    The schema is pinned to JSON Schema draft 2020-12; the cleaned schema is
-    checked with Draft202012Validator.check_schema and rejected if invalid. Any
-    other error either step raises is the schema's too, since no config is
-    involved yet: a schema nested too deeply for either walk (both recurse,
-    RecursionError) or a `pattern` or `patternProperties` key whose regex the
-    check cannot compile with an error other than `re.error` (a repetition count
-    past the regex engine's limit, OverflowError) raises PublishedSchemaError
-    with the fixed text `published schema could not be read (<ClassName>)`.
-    Last, every pattern of the schemas the library can enter (a `pattern` string,
-    a `patternProperties` name) is compiled with RE2, the engine the published
-    path matches with (`_published_pattern`), each distinct pattern once, in sorted
-    order: the first one RE2 cannot compile raises PublishedSchemaError with
-    PATTERN_OUTSIDE_SUPPORTED_SYNTAX, and patterns whose programs come to more
-    than PATTERN_INSTRUCTION_LIMIT instructions together raise it with
-    PATTERNS_PAST_THE_LIMIT, so reading a schema compiles a bounded amount.
+SCHEMA_TOO_LARGE = f"published schema is larger than {PUBLISHED_SCHEMA_MAX_BYTES} bytes of JSON"
+SCHEMA_TOO_MANY_OBJECTS = (
+    f"published schema holds more than {PUBLISHED_SCHEMA_MAX_OBJECTS} JSON objects"
+)
+SCHEMA_TOO_MANY_VALUES = (
+    f"published schema holds more than {PUBLISHED_SCHEMA_MAX_VALUES} JSON values"
+)
+SCHEMA_STRING_TOO_LONG = (
+    f"published schema holds a string longer than {PUBLISHED_SCHEMA_MAX_STRING_CHARS} characters"
+)
+SCHEMA_INTEGER_TOO_LARGE = (
+    f"published schema holds an integer of more than {PUBLISHED_SCHEMA_MAX_INTEGER_BITS} bits"
+)
+SCHEMA_NUMBER_NOT_FINITE = "published schema holds a number that is not finite"
+SCHEMA_TOO_MANY_PATTERNS = (
+    f"published schema holds more than {PUBLISHED_SCHEMA_MAX_PATTERNS} patterns"
+)
+SCHEMA_PATTERN_TOO_LONG = (
+    f"published schema holds a pattern longer than {PUBLISHED_SCHEMA_MAX_PATTERN_CHARS} characters"
+)
 
-    Returns a NEW sanitized dict; the input is not mutated.
+
+def _structural_problem(schema: Any) -> str | None:
+    """The fixed text of the first structural bound `schema` exceeds, or None.
+
+    One walk, which stops as soon as a bound is exceeded: it counts each value
+    when it reaches the object or array holding it (by `len`, before iterating),
+    so it never iterates more than PUBLISHED_SCHEMA_MAX_VALUES values, and it adds
+    up a lower bound of the JSON text's length (each string's length plus its
+    quotes), so it stops early on a schema far past PUBLISHED_SCHEMA_MAX_BYTES; the
+    exact length is checked by the caller once the walk has passed. Every object is
+    counted toward PUBLISHED_SCHEMA_MAX_OBJECTS, wherever it sits, since a `$ref`
+    can make any of them a schema. A pattern is every string value of a `pattern`
+    key and every key of an object under a `patternProperties` key, in any object
+    of the schema, so the bound covers every place the schema check or the judgment
+    can read one.
     """
-    if not isinstance(schema, dict):
-        raise PublishedSchemaError("published schema is not a JSON object")
+    objects = 0
+    patterns = 0
+    values = 1
+    size = 0
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if len(node) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
+                return SCHEMA_STRING_TOO_LONG
+            size += len(node) + 2
+        elif isinstance(node, bool) or node is None:
+            size += 4
+        elif isinstance(node, int):
+            if node.bit_length() > PUBLISHED_SCHEMA_MAX_INTEGER_BITS:
+                return SCHEMA_INTEGER_TOO_LARGE
+            size += 1
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return SCHEMA_NUMBER_NOT_FINITE
+            size += 3
+        elif isinstance(node, dict):
+            objects += 1
+            if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
+                return SCHEMA_TOO_MANY_OBJECTS
+            values += len(node)
+            if values > PUBLISHED_SCHEMA_MAX_VALUES:
+                return SCHEMA_TOO_MANY_VALUES
+            size += 2
+            for key, value in node.items():
+                if isinstance(key, str):
+                    if len(key) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
+                        return SCHEMA_STRING_TOO_LONG
+                    size += len(key) + 4
+                if key == "pattern" and isinstance(value, str):
+                    names: Iterable[Any] = (value,)
+                    found = 1
+                elif key == "patternProperties" and isinstance(value, dict):
+                    names = value
+                    found = len(value)
+                else:
+                    found = 0
+                if found:
+                    patterns += found
+                    if patterns > PUBLISHED_SCHEMA_MAX_PATTERNS:
+                        return SCHEMA_TOO_MANY_PATTERNS
+                    for name in names:
+                        if isinstance(name, str) and len(name) > PUBLISHED_SCHEMA_MAX_PATTERN_CHARS:
+                            return SCHEMA_PATTERN_TOO_LONG
+                stack.append(value)
+        elif isinstance(node, (list, tuple)):
+            values += len(node)
+            if values > PUBLISHED_SCHEMA_MAX_VALUES:
+                return SCHEMA_TOO_MANY_VALUES
+            size += 2
+            stack.extend(node)
+        else:
+            size += 1
+        if size > PUBLISHED_SCHEMA_MAX_BYTES:
+            return SCHEMA_TOO_LARGE
+    return None
 
-    # Each failure is recorded and raised after its `except` block, so the
-    # PublishedSchemaError has no context that could carry the library's text.
+
+def published_schema_text(schema: Any) -> tuple[str | None, str | None]:
+    """`(text, None)` for a published schema within the structural bounds, where
+    `text` is its JSON text as `json.dumps` writes it (the form execution stores);
+    `(None, problem)` otherwise, `problem` being the fixed text of the first bound
+    it exceeds, or `published schema could not be read (<ClassName>)` when it has
+    no JSON text (a value JSON cannot hold, or nesting too deep to write). The
+    structural walk runs first, so the text is only written for a schema that walk
+    has passed, then its length is held to PUBLISHED_SCHEMA_MAX_BYTES."""
+    problem = _structural_problem(schema)
+    if problem is not None:
+        return None, problem
+    try:
+        text = json.dumps(schema)
+    except Exception as exc:
+        problem = f"published schema could not be read ({type(exc).__name__})"
+    if problem is not None:
+        return None, problem
+    if len(text) > PUBLISHED_SCHEMA_MAX_BYTES:
+        return None, SCHEMA_TOO_LARGE
+    return text, None
+
+
+# What reading a published schema came to, by its JSON text: the cleaned schema's
+# JSON text, or the fixed text of its refusal. A small LRU, so a schema judged
+# again is not read again and the memo cannot grow past _READ_MEMO_ENTRIES.
+_READ_MEMO_ENTRIES = 64
+_READ_MEMO: OrderedDict[str, tuple[str | None, str | None]] = OrderedDict()
+_READ_MEMO_LOCK = threading.Lock()
+
+
+def _read_published_text(text: str) -> tuple[str | None, str | None]:
+    """`(cleaned_text, None)` or `(None, refusal)` for a published schema's JSON
+    text, memoized by that text. The result is computed from the text alone (the
+    schema read back from it), so equal texts always share one answer."""
+    with _READ_MEMO_LOCK:
+        found = _READ_MEMO.get(text)
+        if found is not None:
+            _READ_MEMO.move_to_end(text)
+            return found
+    found = _read_published_uncached(text)
+    with _READ_MEMO_LOCK:
+        _READ_MEMO[text] = found
+        _READ_MEMO.move_to_end(text)
+        while len(_READ_MEMO) > _READ_MEMO_ENTRIES:
+            _READ_MEMO.popitem(last=False)
+    return found
+
+
+def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
+    """Clean the schema, compile its patterns with RE2, then check it, in that
+    order: the schema check compiles each pattern it sees with Python's `re`, and
+    by then each is at most PUBLISHED_SCHEMA_MAX_PATTERN_CHARS long and RE2 has
+    accepted every pattern the judgment can use."""
+    # Each failure is recorded and returned after its `except` block, so nothing
+    # that could carry the library's text is kept.
     failure: str | None = None
     try:
-        cleaned, schemas = _clean_published_schema(schema)
-        jsonschema.Draft202012Validator.check_schema(cleaned)
-    except PublishedSchemaError:
-        raise
-    except jsonschema.exceptions.SchemaError:
-        failure = "published schema is not a valid JSON Schema (draft 2020-12)"
+        cleaned, schemas = _clean_published_schema(json.loads(text))
+    except PublishedSchemaError as exc:
+        failure = str(exc)
     except Exception as exc:
         failure = f"published schema could not be read ({type(exc).__name__})"
     if failure is not None:
-        raise PublishedSchemaError(failure)
+        return None, failure
     patterns: set[str] = set()
     for node in schemas:
         pattern = node.get("pattern")
@@ -268,8 +416,66 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
             failure = PATTERNS_PAST_THE_LIMIT
             break
     if failure is not None:
+        return None, failure
+    try:
+        jsonschema.Draft202012Validator.check_schema(cleaned)
+        cleaned_text = json.dumps(cleaned)
+    except jsonschema.exceptions.SchemaError:
+        failure = "published schema is not a valid JSON Schema (draft 2020-12)"
+    except Exception as exc:
+        failure = f"published schema could not be read ({type(exc).__name__})"
+    if failure is not None:
+        return None, failure
+    return cleaned_text, None
+
+
+def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
+    """Validate-and-clean a driver-published schema before it is ever used.
+
+    First the structural bounds (`published_schema_text`): a schema past one is
+    unusable for every config with that bound's fixed text. What follows is
+    memoized per process by the schema's JSON text (`_read_published_text`, at most
+    _READ_MEMO_ENTRIES texts), a refusal included, and is computed from the schema
+    read back from that text.
+
+    Security posture (SSRF): a driver could point `$ref` or `$id` at an internal
+    URL and the validator would try to FETCH it. So, in every schema the library
+    can enter (`_clean_published_schema` says which):
+      - reject the whole schema if any `$ref` is non-local (raises
+        PublishedSchemaError; the caller falls back to the registry), and
+      - strip every `$id`/`$anchor` so no remote base URI can be established.
+    Then every pattern of the schemas the library can enter (a `pattern` string, a
+    `patternProperties` name) is compiled with RE2, the engine the published path
+    matches with (`_published_pattern`), each distinct pattern once, in sorted
+    order: the first one RE2 cannot compile raises PublishedSchemaError with
+    PATTERN_OUTSIDE_SUPPORTED_SYNTAX, and patterns whose programs come to more than
+    PATTERN_INSTRUCTION_LIMIT instructions together raise it with
+    PATTERNS_PAST_THE_LIMIT, so reading a schema compiles a bounded amount. Only
+    then is the schema pinned to JSON Schema draft 2020-12 and checked with
+    Draft202012Validator.check_schema, and rejected if invalid. Any other error a
+    step raises is the schema's too, since no config is involved yet: a schema
+    nested too deeply to write or read (RecursionError), or a pattern in a place
+    only the schema check reads (under `dependencies`) whose regex the check cannot
+    compile with an error other than `re.error` (a repetition count past the regex
+    engine's limit, OverflowError), raises PublishedSchemaError with the fixed text
+    `published schema could not be read (<ClassName>)`.
+
+    Returns a NEW sanitized dict; the input is not mutated.
+    """
+    if not isinstance(schema, dict):
+        raise PublishedSchemaError("published schema is not a JSON object")
+
+    text, problem = published_schema_text(schema)
+    if problem is not None:
+        raise PublishedSchemaError(problem)
+    cleaned_text, failure = _read_published_text(text)
+    if failure is not None:
         raise PublishedSchemaError(failure)
-    return cleaned
+    try:
+        return json.loads(cleaned_text)
+    except Exception as exc:
+        failure = f"published schema could not be read ({type(exc).__name__})"
+    raise PublishedSchemaError(failure)
 
 
 # Where a draft 2020-12 schema holds subschemas: the keywords whose value is one
@@ -392,10 +598,12 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # --- Judging a published schema within a fixed budget of steps -----------------
 #
 # A published schema is a program a driver wrote, and the schema library runs it
-# against a config inside the inventory and execution processes. The published
-# path runs it with `_PublishedValidator`, a draft 2020-12 validator that counts
-# its work in steps and stops at PUBLISHED_SCHEMA_STEP_BUDGET, so one judgment does
-# a bounded amount of work whatever the schema's shape and the config's content.
+# against a config inside the inventory and execution processes. Two lines bound
+# what one judgment does. The first is the structural bounds above: the schema is
+# read only when it is within them, so every keyword value, pattern, reference,
+# number, and string of the schema is small. The second is the step budget: the
+# published path runs the schema with `_PublishedValidator`, a draft 2020-12
+# validator that counts its work in steps and stops at PUBLISHED_SCHEMA_STEP_BUDGET.
 # The count is deterministic: the same schema and config spend the same steps on
 # any host. What a step is:
 #
@@ -405,53 +613,86 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #   value it judges when that is a list or an object; `const` and `enum` cost the
 #   weight of their value (`_weight`) instead, and `uniqueItems` the config list's
 #   length times its weight instead;
-# - every error a keyword reports costs 1 step each time it passes a keyword on
-#   its way up, plus, where it is made, the weight of the value its message shows;
+# - a `$ref` costs 1 step plus 1 per _CHARS_PER_STEP characters of the reference,
+#   where the validator follows it and where the `unevaluated*` walks below do;
+# - every error costs 1 step each time it passes a keyword on its way up; where a
+#   keyword makes it, it also costs the weight of the config value it judged and
+#   the weight of the keyword's value in the schema (a message can show both: `not`
+#   and `oneOf` show whole subschemas), and where a `false` subschema makes it, the
+#   weight of the config value;
 # - every pattern match costs 1 step plus 1 per _MATCH_UNITS_PER_STEP units of
-#   work, a unit being one byte of the text (UTF-8) times one instruction of the
-#   pattern's compiled RE2 program (`programsize`), the bound on RE2's work for
-#   that match;
+#   work, a match being (1 + the text's UTF-8 bytes) times the instructions of the
+#   pattern's compiled RE2 program (`programsize`) units, the bound on RE2's work
+#   for that match, so an empty text still pays for the program;
 # - the walks `unevaluatedProperties` and `unevaluatedItems` make cost 1 step per
 #   schema they visit, plus the entries of the config value and of the lists they
 #   iterate there.
 #
-# Work not counted is linear in the schema's or the config's size: the scan of a
-# schema's keys, done once per schema per judgment (`_published_keywords_of`), and
-# the refusal text built after the judgment. Compiling the schema's patterns,
-# when the schema is read, is held to PATTERN_INSTRUCTION_LIMIT instructions for
-# all of them together.
+# A value's weight is 1 per JSON value in it, plus 1 per _CHARS_PER_STEP characters
+# of each string and each object key in it, plus 1 per _INTEGER_BITS_PER_STEP bits
+# of each integer (writing a large integer out costs more than its size).
+#
+# Work not counted: reading the schema, which is done once per schema text and
+# memoized (`_sanitize_published_schema`), and which the structural bounds keep
+# small (a walk over at most PUBLISHED_SCHEMA_MAX_VALUES values, the RE2 compile of
+# at most PUBLISHED_SCHEMA_MAX_PATTERNS patterns whose programs come to at most
+# PATTERN_INSTRUCTION_LIMIT instructions together, and the library's schema check
+# of a schema of at most PUBLISHED_SCHEMA_MAX_BYTES); the scan of a schema's keys,
+# once per schema per judgment (`_published_keywords_of`), linear in the schema;
+# compiling a pattern again in a judgment when the compiled-pattern cache has
+# dropped it, at most once per pattern per judgment; and the refusal text built
+# after the judgment, which repeats at most the pattern matches the judgment
+# counted (`_disallowed_keys`).
 #
 # Patterns are matched with RE2 (google-re2), whose work is linear in the text it
-# reads; Python's `re` never matches a published pattern. RE2 does not accept
-# every pattern Python's `re` accepts (no backreferences, no lookaround, no
-# possessive or atomic groups, no `\Z`, no `(?#...)` comment, a repetition count of
-# at most 1000), and where both accept a pattern they can disagree: in RE2 `$`
-# matches only at the end of the text, and `\d`, `\w`, `\s`, and `\b` are ASCII
-# only, as in the ECMA-262 regular expressions JSON Schema names. A config string
-# holding a lone surrogate cannot be matched by RE2: the schema then cannot judge
-# that config.
+# reads; Python's `re` never matches a published pattern. RE2 is asked only
+# whether a pattern matches (`never_capture`), and each program may use at most
+# _RE2_MAX_MEM bytes. RE2 does not accept every pattern Python's `re` accepts (no
+# backreferences, no lookaround, no possessive or atomic groups, no `\Z`, no
+# `(?#...)` comment, no `\uXXXX` escape, a repetition count of at most 1000), and
+# where both accept a pattern they can disagree: in RE2 `$` matches only at the end
+# of the text; `\d`, `\w`, and `\b` are ASCII only, and `\s` is only tab, newline,
+# form feed, carriage return, and space (ECMA-262's `\s` also takes the vertical
+# tab, the no-break space, and the other Unicode spaces and line separators), so a
+# negated class such as `\S` or `[^\s]` matches more than it does in Python's `re`;
+# `[[:alnum:]]` is a POSIX class in RE2 and in Python's `re` a set of literal
+# characters followed by a literal `]`; and `{,n}` is literal text in RE2 and a
+# repetition in Python's `re`. A
+# config string holding a lone surrogate cannot be matched by RE2: the schema then
+# cannot judge that config.
 #
 # PUBLISHED_SCHEMA_STEP_BUDGET was sized from measurement on 2026-12-09: the FRR
 # management driver's schema (`drivers/frr_mgmt`) judges its largest config (100
 # commands of 512 characters) in 717 steps and refuses 100 commands that are all
-# too long in 1,917; the registry's schemas, judged as published ones, take 30
-# steps (Management), 1,612 (Layer 2, 200 assignments), and 4,664 (Layer 3, 50
-# interfaces and 50 routes); the budget is twenty times the largest of these, and
-# the most costly schemas measured spend it in about half a second on that host.
+# too long in 2,017; the registry's schemas, judged as published ones, take 30
+# steps (Management, every field at its longest), 1,612 (Layer 2, 200
+# assignments), and 3,225 (Layer 3, 50 interfaces and 50 routes); the budget is
+# about thirty times the largest of these.
+# _MATCH_UNITS_PER_STEP was set from the costliest RE2 match measured on that host
+# with these options, about 9 nanoseconds per unit (a counted repetition of a
+# character class over a long text, which RE2 runs without its DFA): a step of
+# matching then took at most about 4.6 microseconds, against about 2.5 for a step
+# of the costliest combinator schema measured, and a judgment that spent the whole
+# budget on matching took about half a second.
 PUBLISHED_SCHEMA_STEP_BUDGET = 100_000
 PATTERN_INSTRUCTION_LIMIT = 20_000
 _CHARS_PER_STEP = 64
-_MATCH_UNITS_PER_STEP = 256
+_INTEGER_BITS_PER_STEP = 256
+_MATCH_UNITS_PER_STEP = 512
+_RE2_MAX_MEM = 1 << 20
+_PATTERN_CACHE_ENTRIES = 64
 
 _RE2_OPTIONS = re2.Options()
 _RE2_OPTIONS.log_errors = False
+_RE2_OPTIONS.never_capture = True
+_RE2_OPTIONS.max_mem = _RE2_MAX_MEM
 
 PATTERNS_PAST_THE_LIMIT = (
     f"published schema's patterns compile to more than {PATTERN_INSTRUCTION_LIMIT} instructions"
 )
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=_PATTERN_CACHE_ENTRIES)
 def _published_pattern(pattern: str) -> Any:
     """A published pattern compiled with RE2 (raises when RE2 cannot compile it)."""
     return re2.compile(pattern, _RE2_OPTIONS)
@@ -504,14 +745,15 @@ def _counted_match(pattern: str, text: str) -> bool:
     compiled = judgment.patterns.get(pattern)
     if compiled is None:
         compiled = judgment.patterns[pattern] = _published_pattern(pattern)
-    units = len(text.encode("utf-8", "surrogatepass")) * compiled.programsize
+    units = (1 + len(text.encode("utf-8", "surrogatepass"))) * compiled.programsize
     _spend(1 + units // _MATCH_UNITS_PER_STEP)
     return compiled.search(text) is not None
 
 
 def _weight(value: Any) -> int:
     """1 per JSON value in `value` (itself, each list item, each object member's
-    value), plus 1 per _CHARS_PER_STEP characters of each string in it."""
+    value), plus 1 per _CHARS_PER_STEP characters of each string and each object
+    key in it, plus 1 per _INTEGER_BITS_PER_STEP bits of each integer in it."""
     total = 0
     stack = [value]
     while stack:
@@ -519,8 +761,15 @@ def _weight(value: Any) -> int:
         total += 1
         if isinstance(node, str):
             total += len(node) // _CHARS_PER_STEP
+        elif isinstance(node, bool):
+            pass
+        elif isinstance(node, int):
+            total += node.bit_length() // _INTEGER_BITS_PER_STEP
         elif isinstance(node, dict):
-            stack.extend(node.values())
+            for key, member in node.items():
+                if isinstance(key, str):
+                    total += len(key) // _CHARS_PER_STEP
+                stack.append(member)
         elif isinstance(node, list):
             stack.extend(node)
     return total
@@ -548,10 +797,12 @@ def _keyword_steps(keyword: str, value: Any, instance: Any) -> int:
 _UNSET = jsonschema.ValidationError("").validator
 
 
-def _errors_counted(errors: Iterable[Any], instance: Any) -> Iterator[Any]:
+def _errors_counted(errors: Iterable[Any], value: Any, instance: Any) -> Iterator[Any]:
     for error in errors:
         if error.validator is _UNSET:
-            _spend(1 + _weight(instance))
+            # Made by this keyword: its message can show the config value and the
+            # keyword's value in the schema.
+            _spend(1 + _weight(instance) + _weight(value))
         elif error.validator is None:
             # A `false` subschema's error, made where the library enters it; its
             # message shows the value it refused.
@@ -564,15 +815,21 @@ def _errors_counted(errors: Iterable[Any], instance: Any) -> Iterator[Any]:
 def _counted(keyword: str, implementation: Callable[..., Any]) -> Callable[..., Any]:
     def evaluate(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
         _spend(_keyword_steps(keyword, value, instance))
-        return _errors_counted(implementation(validator, value, instance, schema), instance)
+        return _errors_counted(implementation(validator, value, instance, schema), value, instance)
 
     evaluate.__name__ = f"counted_{implementation.__name__}"
     return evaluate
 
 
+def _ref_steps(ref: Any) -> int:
+    """A `$ref`: 1 step, plus 1 per _CHARS_PER_STEP characters of the reference (the
+    reference library's lookup reads the whole string)."""
+    return 1 + (len(ref) // _CHARS_PER_STEP if isinstance(ref, str) else 0)
+
+
 def _ref(validator: Any, ref: Any, instance: Any, schema: Any) -> Iterator[Any]:
     """`$ref`, counted in one generator (the library's own adds a frame per hop)."""
-    _spend(1)
+    _spend(_ref_steps(ref))
     for error in validator._validate_reference(ref=ref, instance=instance):
         _spend(1)
         yield error
@@ -666,6 +923,7 @@ def _evaluated_property_keys(validator: Any, instance: Any, schema: Any) -> list
 
     ref = schema.get("$ref")
     if ref is not None:
+        _spend(_ref_steps(ref))
         resolved = validator._resolver.lookup(ref)
         evaluated.extend(
             _evaluated_property_keys(
@@ -727,6 +985,7 @@ def _evaluated_item_indexes(validator: Any, instance: Any, schema: Any) -> list[
 
     ref = schema.get("$ref")
     if ref is not None:
+        _spend(_ref_steps(ref))
         resolved = validator._resolver.lookup(ref)
         evaluated.extend(
             _evaluated_item_indexes(
