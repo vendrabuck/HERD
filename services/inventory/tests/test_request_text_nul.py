@@ -8,8 +8,8 @@ section 8.17 through `app/schemas/column_bounds.py` (`ColumnText`, `column_strin
 INV-COL-2) as well as the rest (INV-COL-6), so each answers the same item (#1805).
 `CLASSIFICATION` is the space: the walk over the app's routes (`request_text_fields`)
 must find exactly these leaves, and each leaf classified as bound for a text or jsonb
-column must carry that refusal; the walk is given no other refuser, so a field guarded
-by a copy of the rule with its own wording fails it.
+column must carry that refusal; the walk counts only the shared refusal, so a field
+guarded by a copy of the rule with its own wording fails it.
 """
 
 import io

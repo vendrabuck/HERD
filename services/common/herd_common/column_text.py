@@ -55,7 +55,7 @@ import ipaddress
 import types
 import typing
 import uuid
-from collections.abc import AsyncIterable, Callable, Container, Iterable, Mapping
+from collections.abc import AsyncIterable, Container, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -189,12 +189,7 @@ _PARSED_TYPES = (
 )
 
 
-# The string refusers a walk counts: `refuse_nul` and a service's own copies of it.
-# `refuse_nul_deep` is the one deep refuser.
-_Refusers = frozenset[Callable[..., Any]]
-
-
-def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refusers) -> bool:
+def _metadata_refuses(metadata: Iterable[Any], annotated: Any) -> bool:
     """True when an item of `metadata`, the `Annotated` metadata on `annotated`, is a
     validator that refuses a NUL in every value of that type.
 
@@ -213,7 +208,7 @@ def _metadata_refuses(metadata: Iterable[Any], annotated: Any, refusers: _Refuse
     for item in metadata:
         if not isinstance(item, AfterValidator):
             continue
-        if item.func is refuse_nul_deep or (on_str and item.func in refusers):
+        if item.func is refuse_nul_deep or (on_str and item.func is refuse_nul):
             return True
     return False
 
@@ -288,7 +283,6 @@ def _walk(
     annotation: Any,
     key: str,
     refused: bool,
-    refusers: _Refusers,
     found: dict[str, _Leaf],
     seen_models: set[tuple[type, bool]],
     bound: int | None = None,
@@ -305,11 +299,11 @@ def _walk(
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     if origin is Annotated:
-        meta_refuses = _metadata_refuses(annotation.__metadata__, args[0], refusers)
+        meta_refuses = _metadata_refuses(annotation.__metadata__, args[0])
         # The bound of an outer `Annotated` is applied after the inner one's, so it wins.
         if bound is None:
             bound = _metadata_max_length(annotation.__metadata__)
-        _walk(args[0], key, refused or meta_refuses, refusers, found, seen_models, bound, lazy)
+        _walk(args[0], key, refused or meta_refuses, found, seen_models, bound, lazy)
         return
     if annotation is Any or annotation is object:
         _record(found, key, "any", refused, None)
@@ -320,10 +314,10 @@ def _walk(
         return
     if origin in (typing.Union, types.UnionType):
         for arg in args:
-            _walk(arg, key, refused, refusers, found, seen_models, bound, lazy)
+            _walk(arg, key, refused, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        _walk_model(annotation, refusers, found, seen_models, lazy)
+        _walk_model(annotation, found, seen_models, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _SCALARS_WITHOUT_TEXT):
         # An enum's members are a fixed set, a `str` enum's included.
@@ -336,10 +330,8 @@ def _walk(
         # A mapping outside `_EAGER_MAPPINGS` is walked as a lazily validated one.
         inner_lazy = lazy or container not in _EAGER_MAPPINGS
         key_type, value_type = (args + (Any, Any))[:2]
-        _walk(key_type, f"{key}{{key}}", refused, refusers, found, seen_models, None, inner_lazy)
-        _walk(
-            value_type, f"{key}{{value}}", refused, refusers, found, seen_models, None, inner_lazy
-        )
+        _walk(key_type, f"{key}{{key}}", refused, found, seen_models, None, inner_lazy)
+        _walk(value_type, f"{key}{{value}}", refused, found, seen_models, None, inner_lazy)
         return
     if container in _EAGER_COLLECTIONS:
         # Its elements are its leaves. In a list, tuple, set, or frozenset an Ellipsis
@@ -349,7 +341,7 @@ def _walk(
         plain = container in (list, tuple, set, frozenset)
         for arg in args or (Any,):
             if arg is not Ellipsis or not plain:
-                _walk(arg, f"{key}[]", refused, refusers, found, seen_models, None, lazy)
+                _walk(arg, f"{key}[]", refused, found, seen_models, None, lazy)
         return
     if isinstance(container, type) and issubclass(container, (Iterable, AsyncIterable, Container)):
         # Any other iterable or container: pydantic checks its elements only as the
@@ -357,14 +349,14 @@ def _walk(
         # allowed and then checks only the instance. Only the first argument is the
         # element type: a `Generator`'s send and return types are no request data.
         element = args[0] if args else Any
-        _walk(element, f"{key}[]", False, refusers, found, seen_models, None, lazy=True)
+        _walk(element, f"{key}[]", False, found, seen_models, None, lazy=True)
         return
     if annotation in (dict, list, tuple, set, frozenset):
         _record(found, key, "any", refused, None)
         return
     alias_value = getattr(annotation, "__value__", None)
     if isinstance(annotation, typing.TypeAliasType) and alias_value is not None:
-        _walk(alias_value, key, refused, refusers, found, seen_models, bound, lazy)
+        _walk(alias_value, key, refused, found, seen_models, bound, lazy)
         return
     if isinstance(annotation, type) and issubclass(annotation, _PARSED_TYPES):
         return
@@ -401,7 +393,6 @@ def _field_annotation(field: FieldInfo) -> Any:
 
 def _walk_model(
     model: type[BaseModel],
-    refusers: _Refusers,
     found: dict[str, _Leaf],
     seen_models: set[tuple[type, bool]],
     lazy: bool = False,
@@ -418,7 +409,6 @@ def _walk_model(
             _field_annotation(field),
             f"{model.__name__}.{name}",
             False,
-            refusers,
             found,
             seen_models,
             None,
@@ -437,7 +427,7 @@ def _dependants(dependant: Any) -> list[Any]:
     return found
 
 
-def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, _Leaf]:
+def _route_leaves(route: Any, label: str) -> dict[str, _Leaf]:
     found: dict[str, _Leaf] = {}
     for dependant in _dependants(route.dependant):
         for where, params in (
@@ -448,23 +438,23 @@ def _route_leaves(route: Any, label: str, refusers: _Refusers) -> dict[str, _Lea
             for param in params:
                 annotation = _field_annotation(param.field_info)
                 key = f"{label} {where} {param.alias}"
-                _walk(annotation, key, False, refusers, found, set())
+                _walk(annotation, key, False, found, set())
     return found
 
 
-def request_text_fields(
-    app: Any, *, refusers: Iterable[Callable[..., Any]] = ()
-) -> dict[str, TextField]:
+def request_text_fields(app: Any) -> dict[str, TextField]:
     """Every string leaf of `app`'s request bodies (form fields included), query
     parameters, and path parameters, by key (see `TextField`), over every route the
     OpenAPI document lists.
 
     A leaf counts as refused when an `AfterValidator` in the `Annotated` metadata of
-    the leaf, or of a container above it, has as its `func` either `refuse_nul` (or
-    one of the extra `refusers`, a service's own copy of that string rule) on a `str`
-    annotation, or `refuse_nul_deep` on an annotation of any type. A string refuser
-    on a container, a refuser in any other validator class or in a serializer, and a
-    validator written as a `field_validator` or a `model_validator` do not count.
+    the leaf, or of a container above it, has as its `func` either `refuse_nul` on a
+    `str` annotation, or `refuse_nul_deep` on an annotation of any type. A string
+    refuser on a container, a refuser in any other validator class or in a serializer,
+    and a validator written as a `field_validator` or a `model_validator` do not
+    count, and only the function object itself counts (a copy, a wrapper, or a
+    `functools.partial` of it does not): a field no such refusal guards is reported
+    unguarded.
     A leaf of kind `other` is never refused: the walk cannot tell what
     `refuse_nul_deep` sees of it.
 
@@ -518,7 +508,6 @@ def request_text_fields(
     """
     from fastapi.routing import APIRoute, iter_route_contexts
 
-    all_refusers = frozenset({refuse_nul, *refusers})
     leaves: dict[str, _Leaf] = {}
     routes: dict[str, set[str]] = {}
     # The same walk the OpenAPI generator takes: a route of an included router
@@ -528,7 +517,7 @@ def request_text_fields(
         if not isinstance(route, APIRoute):
             continue
         label = f"{','.join(sorted(context.methods or ()))} {context.path}"
-        for key, (kind, refused, bound) in _route_leaves(route, label, all_refusers).items():
+        for key, (kind, refused, bound) in _route_leaves(route, label).items():
             _record(leaves, key, kind, refused, bound)
             routes.setdefault(key, set()).add(label)
     return {
