@@ -26,6 +26,11 @@ the devices it leaves out in its `X-Export-Skipped` header, and exports every ot
 device as stored, one at the bound included (INV-BULK-29). Each is seeded one past
 the bound, at 300 levels, and at 2000, past the interpreter's recursion limit, where
 the diff and the JSON export answered 500 and the CSV export wrote the value whole.
+Issue #1861: a port stored past the bound is answered by its detail, its device's
+port list (admin and non-admin), and its update by the device rule, with
+`field_data_withheld` true and one warning naming the port, never a 500; seeded at
+64, 255, 256, 300, and 2000 levels; one at the bound is answered whole; an update that
+does not name `field_data` keeps the stored value (INV-PORT-12).
 
 The Postgres side (the real `json` column stores a value at the bound and the routes
 read it back; a row seeded past it reads by INV-DEV-19) is in
@@ -1179,3 +1184,148 @@ async def test_a_diff_with_a_version_stored_at_the_bound_is_answered(client, cap
     assert [
         r for r in caplog.records if getattr(r, "action", None) == "config_version_too_deep"
     ] == []
+
+
+# Functional: a port stored past the bound (INV-PORT-12, issue #1861) ---------------
+
+_PORT_WITHHELD = "port_field_data_withheld"
+# One past the bound; 255 and 256, the two sides of what pydantic serializes in a
+# PortResponse (every port answer was a 500 from 256 on); 300; and 2000, past the
+# interpreter's recursion limit.
+_PORT_PAST_BOUND = [64, 255, 256, 300, 2000]
+
+
+async def _seed_deep_port(client, levels: int) -> tuple[str, str, str]:
+    """A device with two ports, `deep` given a field_data `levels` deep through the
+    session, as a row stored before the bound was, and `other` shallow. Returns the
+    device id, the deep port's id, and the other port's id."""
+    device_template = await _template(client)
+    port_template = await client.post(
+        "/templates",
+        json={
+            "name": f"pt-{uuid.uuid4().hex[:6]}",
+            "template_type": "port",
+            "vendor": "V",
+            "model": "M",
+            "sections": _SECTIONS,
+        },
+    )
+    assert port_template.status_code == 201, port_template.text
+    device = await client.post(
+        "/devices",
+        json={"name": "d", "template_id": device_template, "topology_type": "PHYSICAL"},
+    )
+    assert device.status_code == 201, device.text
+    device_id = device.json()["id"]
+    ids = []
+    for name, field_data in (("deep", {"image": "i"}), ("other", {"image": "other"})):
+        port = await client.post(
+            f"/devices/{device_id}/ports",
+            json={
+                "name": name,
+                "template_id": port_template.json()["id"],
+                "field_data": field_data,
+            },
+        )
+        assert port.status_code == 201, port.text
+        assert port.json()["field_data_withheld"] is False
+        ids.append(port.json()["id"])
+    async with TestSessionLocal() as session:
+        (await session.get(Port, uuid.UUID(ids[0]))).field_data = _stored_deep(levels)
+        await session.commit()
+    return device_id, ids[0], ids[1]
+
+
+def _assert_one_port_warning(caplog, port_id: str) -> None:
+    """Exactly one withheld warning, naming the port by id in the device warning's
+    words; no record, its message or any `extra`, carries the stored content."""
+    records = [r for r in caplog.records if getattr(r, "action", None) == _PORT_WITHHELD]
+    assert [(r.levelno, r.port_id, r.getMessage()) for r in records] == [
+        (
+            logging.WARNING,
+            port_id,
+            f"Port {port_id} has a stored field_data nested deeper than 63 levels; "
+            "answered without the keys that nest past it",
+        )
+    ]
+    for record in caplog.records:
+        assert _MARKER not in record.getMessage()
+        assert _MARKER not in repr(vars(record))
+    caplog.clear()
+
+
+@pytest.mark.parametrize("levels", _PORT_PAST_BOUND, ids=[str(n) for n in _PORT_PAST_BOUND])
+async def test_every_port_read_answers_a_row_stored_past_the_bound_with_field_data_withheld(
+    client, caplog, levels
+):
+    """The detail and the device's port list, for an admin and for a non-admin who can
+    see the device: only the deep key is left out, `field_data_withheld` is true, one
+    warning names the port; the shallow port beside it answers as stored with the flag
+    false; the stored value is not changed."""
+    device_id, port_id, other_id = await _seed_deep_port(client, levels)
+    caplog.set_level(logging.INFO)
+
+    # A non-admin's answer masks the kept keys as INV-RED-1 says: `edge` is a key no
+    # template field defines.
+    for role, answered in (
+        (_ADMIN, _ANSWERED),
+        (_USER, {"image": "i", "edge": "********"}),
+    ):
+        _caller.clear()
+        _caller.update(role)
+        visible = AsyncMock(return_value={uuid.UUID(device_id)})
+        with patch("app.routers.ports._resolve_visible_device_ids", new=visible):
+            detail = await client.get(f"/ports/{port_id}")
+            assert (detail.status_code, _answer(detail.json())) == (200, (answered, True))
+            assert _MARKER not in detail.text
+            _assert_one_port_warning(caplog, port_id)
+
+            listed = await client.get(f"/devices/{device_id}/ports")
+            assert listed.status_code == 200, listed.text
+            items = _by_id(listed.json())
+            assert _answer(items[port_id]) == (answered, True)
+            assert _answer(items[other_id]) == ({"image": "other"}, False)
+            assert _MARKER not in listed.text
+            _assert_one_port_warning(caplog, port_id)
+
+            other = await client.get(f"/ports/{other_id}")
+            assert _answer(other.json()) == ({"image": "other"}, False)
+            assert [r for r in caplog.records if getattr(r, "action", None) == _PORT_WITHHELD] == []
+    _caller.clear()
+    _caller.update(_ADMIN)
+    assert await _stored_field_data(Port, port_id) == _stored_deep(levels)
+
+
+async def test_a_port_stored_at_the_bound_is_answered_whole_with_no_warning(client, caplog):
+    """63 levels, the bound as a number (not read from the helper, so a change of the
+    bound fails here), is answered whole; 64 is the first level withheld."""
+    device_id, port_id, _ = await _seed_deep_port(client, 63)
+    caplog.set_level(logging.INFO)
+    detail = await client.get(f"/ports/{port_id}")
+    assert _answer(detail.json()) == (_stored_deep(63), False)
+    listed = await client.get(f"/devices/{device_id}/ports")
+    assert _answer(_by_id(listed.json())[port_id]) == (_stored_deep(63), False)
+    assert [r for r in caplog.records if getattr(r, "action", None) == _PORT_WITHHELD] == []
+
+
+async def test_a_port_update_keeps_a_withheld_value_unless_it_names_field_data(client, caplog):
+    """A PUT that does not name `field_data` (a rename) leaves the stored value as it
+    is and answers it withheld, so no answered copy is written back; a PUT that names
+    `field_data` replaces the whole object, as a device's update does (INV-DEV-9), and
+    answers the flag false."""
+    _, port_id, _ = await _seed_deep_port(client, 300)
+    caplog.set_level(logging.INFO)
+
+    with patch("app.services.port_service.assert_port_uncabled", new=AsyncMock()) as uncabled:
+        renamed = await client.put(f"/ports/{port_id}", json={"name": "renamed"})
+    assert uncabled.await_count == 1
+    assert renamed.status_code == 200, renamed.text
+    assert (renamed.json()["name"], _answer(renamed.json())) == ("renamed", (_ANSWERED, True))
+    _assert_one_port_warning(caplog, port_id)
+    assert await _stored_field_data(Port, port_id) == _stored_deep(300)
+
+    replaced = await client.put(f"/ports/{port_id}", json={"field_data": {"image": "new"}})
+    assert replaced.status_code == 200, replaced.text
+    assert _answer(replaced.json()) == ({"image": "new"}, False)
+    assert [r for r in caplog.records if getattr(r, "action", None) == _PORT_WITHHELD] == []
+    assert await _stored_field_data(Port, port_id) == {"image": "new"}

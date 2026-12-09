@@ -274,8 +274,8 @@ Execution routes:
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-16, CFG-GATE-4 |
-| GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3 |
-| GET | `/runs/{id}` | admin | 200 | CFG-RUN-4 |
+| GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9 |
+| GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
 | POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7 |
 
@@ -1305,6 +1305,25 @@ reservation can list the runs tagged with it.
   any other `error` is answered as stored. The row itself is not changed. \
   Enforced in: `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/common/herd_common/device_config.py` (`withhold_legacy_refusal_text`, `LEGACY_REFUSAL_WITHHELD`) \
   Pinned by: `services/execution/tests/test_config_refusal_text.py` (`test_a_refusal_stored_before_the_fix_is_withheld_by_every_run_read`); `services/common/tests/test_device_config_refusal_text.py` (`test_an_old_refusal_keeps_its_prefix_and_loses_its_message`, `test_any_other_text_is_returned_unchanged`, `test_every_refusal_the_builder_writes_is_left_alone_on_read`)
+- **CFG-RUN-9.** Every run execution answers (the list, the detail, an execute, an
+  internal execute, a retry) whose stored `input_params` is nested deeper than 63
+  levels (`JSON_OBJECT_MAX_DEPTH`) is answered by inventory's INV-DEV-19 rule, through
+  the same helper: `input_params` without the top-level keys whose values make it too
+  deep, every other key as stored and in the stored order, and `input_params_withheld`
+  true; every other run answers it false. Each answer of such a run logs one WARNING,
+  `Run <id> has a stored input_params nested deeper than 63 levels; answered without
+  the keys that nest past it`, with `action` `run_input_params_withheld` and `run_id`,
+  naming no key and no content. The list's `total` and paging, and every other run in
+  it, are unaffected, and the row is not changed. A run written today cannot be one:
+  its `method_kwargs` are stored masked, which cuts them at 32 levels (CFG-EXEC-8), and
+  its context copies a device's `field_data`, bounded at 63 (INV-COL-7); only a run
+  stored before those can, and past 255 levels the list and the detail answered 500
+  for it (issue #1861). No route writes a run's `input_params` from an answer: a retry
+  of a run answered withheld hands the driver the arguments the row stores (CFG-RUN-7).
+  The rule sits beside CFG-RUN-8's in the one response model every run answer goes
+  through. \
+  Enforced in: `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`) \
+  Pinned by: `services/execution/tests/test_run_input_params_depth.py` (`test_the_detail_answers_a_run_stored_past_the_bound_with_input_params_withheld`, `test_the_list_answers_a_run_stored_past_the_bound_beside_a_shallow_one`, `test_a_run_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_an_execute_answers_its_new_run_whole_with_the_flag_false`, `test_a_retry_of_a_run_answered_withheld_pushes_the_stored_arguments`); `services/execution/tests/test_driver_text_nul_live_pg.py` (`test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `services/common/tests/test_json_depth.py` (`test_a_stored_object_within_the_bound_is_answered_whole_with_no_warning`, `test_a_stored_object_past_the_bound_is_answered_withheld_with_one_warning`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).

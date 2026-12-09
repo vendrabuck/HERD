@@ -1194,7 +1194,12 @@ describe("InventoryPage", () => {
     // `duplex` is gone.
     const PORT_SECTIONS = [{ name: "Link", fields: [{ key: "speed", label: "Speed", type: "string" }] }];
 
-    function sourcePort(id: string, name: string, fieldData: Record<string, unknown>) {
+    function sourcePort(
+      id: string,
+      name: string,
+      fieldData: Record<string, unknown>,
+      withheld: boolean = false,
+    ) {
       return {
         id,
         name,
@@ -1203,6 +1208,7 @@ describe("InventoryPage", () => {
         template_name: "Ethernet",
         template_icon: null,
         field_data: fieldData,
+        field_data_withheld: withheld,
         created_at: "2026-01-01T00:00:00Z",
         updated_at: "2026-01-01T00:00:00Z",
       };
@@ -1338,6 +1344,26 @@ describe("InventoryPage", () => {
         expect(toast).toEqual({ kind, text, options });
       },
     );
+
+    it("says the withheld values were not copied when a source port was answered withheld (INV-PORT-12)", async () => {
+      const { sent } = serveCopy({
+        deviceFieldData: { host: "h1" },
+        ports: [
+          sourcePort("p1", "eth0", { speed: "10G" }, true),
+          sourcePort("p2", "eth1", { speed: "1G" }),
+        ],
+      });
+      const toast = await duplicate();
+      expect(sent.ports).toEqual([
+        { name: "eth0", template_id: "pt-1", field_data: { speed: "10G" } },
+        { name: "eth1", template_id: "pt-1", field_data: { speed: "1G" } },
+      ]);
+      expect(toast).toEqual({
+        kind: "success",
+        text: "Device duplicated with 2 port(s). Values nested too deeply to show were not copied.",
+        options: UNTIL_DISMISSED,
+      });
+    });
 
     it("names the keys left out and then says the withheld values were not copied", async () => {
       serveCopy({ deviceFieldData: { host: "h1", password: "old" }, withheld: true });

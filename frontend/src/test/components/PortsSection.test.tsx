@@ -74,6 +74,7 @@ function makePort(overrides: Partial<Port> = {}): Port {
     template_icon: null,
     exclusive: true,
     field_data: { speed: "1G" },
+    field_data_withheld: false,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     ...overrides,
@@ -132,6 +133,22 @@ describe("PortsSection", () => {
     expect(tableQueries.getByText("GigE0/1")).toBeInTheDocument();
     expect(tableQueries.getByText("Ethernet Port")).toBeInTheDocument();
     expect(tableQueries.getByText("speed: 1G")).toBeInTheDocument();
+  });
+
+  it("marks exactly the port answered with field_data_withheld true as Values withheld (INV-PORT-12)", () => {
+    mockUsePorts.mockReturnValue({
+      data: [
+        makePort({ id: "withheld", name: "withheld-01", field_data_withheld: true }),
+        makePort({ id: "whole", name: "whole-01" }),
+      ],
+      isLoading: false,
+    });
+    renderWithProviders(<PortsSection deviceId={DEVICE_ID} />);
+    const row = (name: string) => screen.getByText(name).closest("tr") as HTMLElement;
+    expect(within(row("withheld-01")).getByText("Values withheld")).toBeInTheDocument();
+    expect(within(row("withheld-01")).getByText("speed: 1G")).toBeInTheDocument();
+    expect(within(row("whole-01")).queryByText("Values withheld")).toBeNull();
+    expect(screen.getAllByText("Values withheld")).toHaveLength(1);
   });
 
   it("renders a connected-device link derived from the connection map", () => {
