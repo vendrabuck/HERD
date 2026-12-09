@@ -1787,10 +1787,21 @@ the child entry point `services/execution/app/services/_runner.py`;
 
 - **CFG-SBX-1.** Each call starts `python -I -B _runner.py <driver dir> <action> <context file>`
   plus, when there are keyword arguments, the path of a second temporary JSON file that
-  holds them; no argument text is on the child's command line. Both files are written
-  with owner-only permissions and deleted when the call ends. \
-  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`); `services/execution/app/services/_runner.py` (`main`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_login`, `test_execute_context_passed`, `test_execute_connect_ports_via_method_kwargs`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_runner.py` (`test_runner_login_action`, `test_runner_connect_ports_with_args`, `test_runner_invalid_context_file`); `services/execution/tests/test_run_arguments_storage.py` (`test_driver_arguments_never_on_the_child_command_line`, `test_driver_call_without_arguments_passes_no_arguments_file`); `services/execution/tests/test_sandbox_isolation.py` (`test_child_command_is_isolated_and_env_carries_no_pythonpath`)
+  holds them; no argument text is on the child's command line. Both files, and the
+  transcript file the child appends to (`HERD_TRANSCRIPT_PATH`), are made with
+  owner-only permissions and removed when the call ends, however it ends: each is
+  recorded for removal as soon as it exists, before anything is written to it, so a
+  context or argument value JSON cannot write (nested past the recursion limit, a type
+  it has no form for, a value that contains itself), a later file that cannot be made,
+  a raise before or while the child runs (an exception or any other `BaseException`,
+  such as a cancellation), and every end of the child leave none of them. The removal
+  runs when the call ends, by return, error, timeout or cancellation; a process stopped
+  before the call ends does not run it. A file already gone is skipped, and one that
+  cannot be removed (any `OSError` but `FileNotFoundError`) does not keep the others:
+  every removal is tried, and the error for the first file whose removal was refused is
+  raised after the last removal. \
+  Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_remove_call_files`); `services/execution/app/services/_runner.py` (`main`) \
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_login`, `test_execute_context_passed`, `test_execute_connect_ports_via_method_kwargs`, `test_child_spawn_starts_a_new_session_without_preexec_fn`); `services/execution/tests/test_sandbox_temp_files.py` (`test_a_value_json_cannot_write_leaves_no_file_of_the_call`, `test_a_raise_before_the_child_ends_leaves_no_file_of_the_call`, `test_every_ending_of_a_real_child_leaves_no_file_of_the_call`, `test_a_file_that_cannot_be_made_leaves_none_of_the_ones_before_it`, `test_a_cancelled_awaiting_coroutine_leaves_no_file_once_the_call_ends`, `test_a_file_that_cannot_be_removed_does_not_keep_the_others`, `test_of_two_refused_removals_the_first_is_raised_after_the_last_removal`, `test_a_call_file_replaced_by_a_directory_raises_and_leaves_only_that_directory`, `test_a_manual_execute_whose_arguments_cannot_be_written_leaves_no_file`); `services/execution/tests/test_runner.py` (`test_runner_login_action`, `test_runner_connect_ports_with_args`, `test_runner_invalid_context_file`); `services/execution/tests/test_run_arguments_storage.py` (`test_driver_arguments_never_on_the_child_command_line`, `test_driver_call_without_arguments_passes_no_arguments_file`); `services/execution/tests/test_sandbox_isolation.py` (`test_child_command_is_isolated_and_env_carries_no_pythonpath`)
 - **CFG-SBX-2.** The keyword arguments are `method_kwargs` plus `port_a` and `port_b`
   when given and not already present. \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`) \
