@@ -141,6 +141,9 @@ const TEMPLATE = {
   poll_interval_seconds: null,
 };
 
+// The device's name as the page shows it; the closed delete confirm also holds it, in a <bdi>.
+const NOT_IN_CONFIRM = { ignore: "script, style, bdi" };
+
 const DEVICE = {
   id: "dev-1",
   name: "core-fw-01",
@@ -361,7 +364,7 @@ describe("DevicePage load failure (issue #1320)", () => {
     await screen.findByRole("alert");
     failure = null;
     fireEvent.click(screen.getByRole("button", { name: "Retry loading this device" }));
-    expect(await screen.findByText("core-fw-01")).toBeInTheDocument();
+    expect(await screen.findByText("core-fw-01", NOT_IN_CONFIRM)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -655,7 +658,7 @@ const REFRESH_SPECS: RefreshSpec[] = [
     url: "/inventory/dev-1",
     element: () => <DevicePage />,
     handlers: () => [failing("/api/inventory/devices/dev-1", DEVICE, "inventory is restarting")],
-    content: () => screen.findByText("core-fw-01"),
+    content: () => screen.findByText("core-fw-01", NOT_IN_CONFIRM),
   },
   {
     name: "SettingsPage",
@@ -744,7 +747,7 @@ describe("Retrying state (issue #1320 review)", () => {
     failure = null;
     server.use(failing("/api/inventory/devices/dev-1", DEVICE, "inventory is restarting"));
     renderAt("/inventory/:id", "/inventory/dev-1", <DevicePage />);
-    await screen.findByText("core-fw-01");
+    await screen.findByText("core-fw-01", NOT_IN_CONFIRM);
     failure = "server";
     await act(async () => {
       await lastClient!.refetchQueries();
@@ -758,7 +761,7 @@ describe("Retrying state (issue #1320 review)", () => {
     expect(retrying).toHaveAttribute("aria-disabled", "true");
     expect(retrying).not.toBeDisabled();
     expect(document.activeElement).toBe(retrying);
-    expect(screen.getByText("core-fw-01")).toBeInTheDocument();
+    expect(screen.getByText("core-fw-01", NOT_IN_CONFIRM)).toBeInTheDocument();
   });
 });
 
@@ -773,13 +776,13 @@ describe("DevicePage 404 on refresh (issue #1320, INV-DEV-16)", () => {
       ),
     );
     renderAt("/inventory/:id", "/inventory/dev-1", <DevicePage />);
-    await screen.findByText("core-fw-01");
+    await screen.findByText("core-fw-01", NOT_IN_CONFIRM);
     gone = true;
     await act(async () => {
       await lastClient!.refetchQueries();
     });
     expect(await screen.findByText("Device not found")).toBeInTheDocument();
-    expect(screen.queryByText("core-fw-01")).not.toBeInTheDocument();
+    expect(screen.queryByText("core-fw-01", NOT_IN_CONFIRM)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
   });
 });

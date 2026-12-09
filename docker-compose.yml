@@ -111,8 +111,8 @@ services:
 
   # --- Restarter (Save and Restart's Docker access, issue #1326, ADR 0017) ---
   #
-  # The one HERD container that holds the Docker socket (Traefik, below, holds it
-  # for discovery; issue #1424 tracks narrowing that). Its whole API is a
+  # One of the two HERD containers that hold the Docker socket; the other is the
+  # socket proxy below, which Traefik reads for discovery (issue #1424). Its whole API is a
   # parameterless POST /restart, which restarts the services that mount
   # herd-config:/etc/herd:ro within THIS compose project, and GET /health. It is on
   # herd-ctl only (internal: no route off the host, no gateway route), with no ports,
@@ -149,6 +149,59 @@ services:
       retries: 5
       start_period: 5s
 
+  # --- Socket proxy (Traefik's read-only view of Docker, issue #1424) ---
+  #
+  # Traefik discovers its routes from container labels and needs five read
+  # requests for it; a mounted socket would give the gateway, the container that parses
+  # every outside request, the whole Engine API. This proxy holds the socket
+  # instead and forwards only GET requests whose path is one of: /_ping, and under
+  # /v1.<n>/ the daemon version, the container list, the inspect of one container
+  # by its 64-hex id, and the event stream. Every other method is refused with
+  # 405 (no -allow flag for it, so the client's HEAD /_ping is refused and it
+  # falls back to GET), and every other path with 403, so a container's export,
+  # archive, logs, or exec is refused, and nothing creates, starts, stops, or
+  # restarts a container through it. The proxy anchors the expression with ^ and
+  # $ itself. It is on herd-sock only (internal: no route off the host, joined by
+  # traefik and this proxy alone), answers only the address `traefik` resolves to
+  # there, publishes no port, and has no traefik labels.
+  #
+  # It runs as uid 0 with no capabilities for the restarter's reason (ADR 0017,
+  # D7): the image's own user (65534) cannot open the root-owned socket without a
+  # host-specific docker group id. Read-only root filesystem, no-new-privileges.
+  # The watchdog stops the proxy when the socket stops answering (for example
+  # after a daemon upgrade replaced it), and the restart policy brings it back on
+  # a fresh mount. The image is pinned by tag and digest outside the range of
+  # GHSA-c7vj-4cqh-8cv9 (fixed in 1.13.0). tests/unit/test_socket_proxy_guard.py
+  # pins this definition, the allowlist string exactly.
+  socket-proxy:
+    logging: *default-logging
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    command:
+      - "-listenip=0.0.0.0"
+      - "-proxyport=2375"
+      - "-allowfrom=traefik"
+      - '-allowGET=(/_ping|/v1\.[0-9]+/(version|containers/json|containers/[0-9a-f]{64}/json|events))'
+      - "-allowhealthcheck"
+      - "-watchdoginterval=60"
+      - "-stoponwatchdog"
+    user: "0:0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - herd-sock
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
   # --- Traefik (API Gateway) ---
   #
   # The whole static configuration is these command-line flags, with no
@@ -157,7 +210,11 @@ services:
   # first one present wins, so a flag next to --configFile is ignored. Flags are
   # also the only source compose can interpolate.
   #
-  # Project isolation: every Traefik on a host reads the same Docker socket, and
+  # Discovery goes through the socket proxy below (issue #1424): Traefik mounts no
+  # Docker socket, and its Docker provider talks to socket-proxy over herd-sock,
+  # which admits only the read requests discovery makes.
+  #
+  # Project isolation: every Traefik on a host reads the same Docker daemon, and
   # the dev and gate stacks label their containers with the same router names,
   # so without the constraint one stack's Traefik load-balances across the
   # other stack's containers, half of them on a network it cannot reach (the
@@ -177,7 +234,11 @@ services:
       - "--entryPoints.web.http.redirections.entryPoint.to=websecure"
       - "--entryPoints.web.http.redirections.entryPoint.scheme=https"
       - "--entryPoints.websecure.address=:443"
-      - "--providers.docker.endpoint=unix:///var/run/docker.sock"
+      # Browser security headers on every router of the HTTPS entry point (issue
+      # #1332): the middleware is defined in infra/traefik/dynamic.yml, which also
+      # says why the frontend router alone adds the Content-Security-Policy.
+      - "--entryPoints.websecure.http.middlewares=security-headers@file"
+      - "--providers.docker.endpoint=tcp://socket-proxy:2375"
       - "--providers.docker.exposedByDefault=false"
       - "--providers.docker.constraints=Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:?the compose project name is empty (needs Docker Compose 2.27.1 or later); Traefik would route nothing}`)"
       - "--providers.docker.network=${COMPOSE_PROJECT_NAME:?the compose project name is empty (needs Docker Compose 2.27.1 or later); Traefik would route nothing}_herd-net"
@@ -199,11 +260,13 @@ services:
     volumes:
       - ./infra/traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
       - ./infra/traefik/certs:/etc/traefik/certs:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - herd-net
+      - herd-sock
     restart: unless-stopped
     depends_on:
+      socket-proxy:
+        condition: service_healthy
       config:
         condition: service_healthy
       auth:
@@ -1017,6 +1080,9 @@ services:
       - "traefik.http.routers.frontend.rule=PathPrefix(`/`)"
       - "traefik.http.routers.frontend.entrypoints=websecure"
       - "traefik.http.routers.frontend.tls=true"
+      # The Content-Security-Policy, on this router only (issue #1332; see
+      # infra/traefik/dynamic.yml). The entry point adds the other headers.
+      - "traefik.http.routers.frontend.middlewares=frontend-csp@file"
       - "traefik.http.services.frontend.loadbalancer.server.port=80"
     networks:
       - herd-net
@@ -1034,6 +1100,11 @@ networks:
   # Save and Restart's private link: config and restarter only, and internal, so
   # nothing on it reaches beyond the host (issue #1326).
   herd-ctl:
+    driver: bridge
+    internal: true
+  # Traefik's link to the socket proxy: traefik and socket-proxy only, and
+  # internal, so the proxy is reachable from nothing else (issue #1424).
+  herd-sock:
     driver: bridge
     internal: true
 

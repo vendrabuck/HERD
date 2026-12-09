@@ -212,18 +212,26 @@ describe("topologyUnconnectableDetail", () => {
 describe("formatUnconnectableDetail", () => {
   it("renders one 'source to target' line per pair under the message", () => {
     expect(formatUnconnectableDetail(DETAIL)).toBe(
-      "The lab has no cabled path for 2 proposed connections.\nfw-a to client\nfw-b to client",
+      "The lab has no cabled path for 2 proposed connections.\n\u2068fw-a\u2069 to \u2068client\u2069\n\u2068fw-b\u2069 to \u2068client\u2069",
     );
   });
 
   it("falls back to a sentence when the server sends none", () => {
     const text = formatUnconnectableDetail({ ...DETAIL, message: "" });
     expect(text).toMatch(/cannot be wired/);
-    expect(text).toContain("fw-a to client");
+    expect(text).toContain("\u2068fw-a\u2069 to \u2068client\u2069");
   });
 
   it("returns the message alone when there are no pairs", () => {
     expect(formatUnconnectableDetail({ ...DETAIL, pairs: [] })).toBe(DETAIL.message);
+  });
+
+  it("holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+000A is a space (no new line), the open U+2067 is closed.
+    const pairs = [{ ...DETAIL.pairs[0], source_role: "fw\u2069\u202E-a", target_role: "c\n\u2067x" }];
+    expect(formatUnconnectableDetail({ ...DETAIL, message: "M", pairs })).toBe(
+      "M\n\u2068fw\u202E-a\u2069 to \u2068c \u2067x\u2069\u2069",
+    );
   });
 });
 
@@ -247,9 +255,17 @@ describe("topologyMixedTypesDetail (#1038)", () => {
     expect(topologyMixedTypesDetail(axiosLike(409, MIXED))).toBeNull();
   });
 
+  it("holds a template name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const groups = [{ topology_type: "PHYSICAL" as const, roles: ["fw"], templates: ["EX\u2069\u202E1", "Q\u2029\u2067x"] }];
+    expect(formatMixedTypesDetail({ ...MIXED, message: "M", groups })).toBe(
+      "M\nPHYSICAL: \u2068EX\u202E1\u2069, \u2068Q \u2067x\u2069\u2069",
+    );
+  });
+
   it("renders the message then one line per type", () => {
     expect(formatMixedTypesDetail(MIXED)).toBe(
-      "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: CloudVM\nPHYSICAL: EX3400, QFX",
+      "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: \u2068CloudVM\u2069\nPHYSICAL: \u2068EX3400\u2069, \u2068QFX\u2069",
     );
   });
 });

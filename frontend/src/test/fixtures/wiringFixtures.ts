@@ -101,3 +101,14 @@ export function connectionFixture(
     updated_at: null,
   };
 }
+
+/**
+ * A `getByText` matcher for the `tag` element whose whole text is `text`. A
+ * message or title that names a port or a device holds the name in its own
+ * `<bdi>` (issue #1854), so the default matcher, which reads an element's own
+ * text nodes only, no longer sees the sentence as one string.
+ */
+export function wholeText(tag: string, text: string) {
+  return (_content: string, element: Element | null) =>
+    element?.tagName === tag.toUpperCase() && element.textContent === text;
+}
