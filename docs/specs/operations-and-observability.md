@@ -3544,7 +3544,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
 | a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
-| a service refuses to load its settings, naming the value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings, naming the setting and the bad entry, or the value below 2 | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
 | a service refuses to load its settings with `Input should be a valid string` at `nats_nak_backoff_seconds` | a `NATS_NAK_BACKOFF_SECONDS` in `config.json` that is a number, list, object, or boolean | OPS-NATS-17 |
 
 ## 10. Interactions with other services
