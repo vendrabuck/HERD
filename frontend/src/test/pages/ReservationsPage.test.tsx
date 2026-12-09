@@ -245,9 +245,10 @@ describe("ReservationsPage", () => {
       expect(titled[0].tagName).toBe("SPAN");
       expect(titled[0]).toHaveTextContent(purpose);
 
-      const confirmBdi = row.querySelector("dialog p bdi") as HTMLElement;
-      expect(confirmBdi.textContent).toBe(confirmText);
-      expect(confirmBdi.closest("dialog")?.open).toBe(false);
+      const confirmBdi = row.querySelector("dialog p bdi") as HTMLElement | null;
+      expect(confirmBdi).not.toBeNull();
+      expect(confirmBdi?.textContent).toBe(confirmText);
+      expect(confirmBdi?.closest("dialog")?.open).toBe(false);
       const exact = within(row).getAllByText(purpose);
       expect(exact.map((element) => element.tagName)).toEqual(exactTextTags);
 
