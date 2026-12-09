@@ -99,3 +99,25 @@ async def test_template_identity_on_the_mock_returns_the_scripted_identity(base_
         "confidence": "low",
         "reasoning": "herd-ai-mock: a fixed identity for every template",
     }
+
+
+@pytest.mark.asyncio
+async def test_template_identity_on_a_model_that_refuses_a_forced_choice(base_url, admin_token):
+    """Issue #1950 (AI-PROV-21): the description asks the mock to refuse the forced
+    tool choice with the 400 Anthropic documents for Claude Opus 5.5 and its siblings;
+    the service asks again under a tool choice of auto and answers the same identity."""
+    require_ai_mock()
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        resp = await client.post(
+            f"{base_url}/ai/templates/suggest-identity",
+            json={"name": "EX4300", "description": "herd-ai-mock:refuse-forced"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "vendor": "HERD AI Mock",
+        "model": "EX4300",
+        "part_number": None,
+        "confidence": "low",
+        "reasoning": "herd-ai-mock: a fixed identity for every template",
+    }

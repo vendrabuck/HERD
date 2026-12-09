@@ -5,8 +5,9 @@ The gate, CI, and nightly stacks point the ai-orchestrator at infra/ai-mock/ai_m
 drive it through this service's own provider classes and AIClient, with each provider's
 real SDK on the wire, so a change on either side that would break the stack tests
 fails here first, with no stack: the SDK request shape the mock reads, the response
-shape the SDK parses, the forced tool calls of generate, classify, and identity, the
-assistant's tool loop, and streaming.
+shape the SDK parses, the forced tool calls of generate, classify, and identity (and their
+fallback under auto when the forced choice is refused, issue #1950), the assistant's
+tool loop, and streaming.
 
 Streaming is where the two providers differ, and why the stacks run the mock in
 Anthropic mode: the Anthropic provider streams natively (the answer arrives as
@@ -42,6 +43,8 @@ from app.schemas.generate import GenerateResponse
 from app.services import docs_sources, purpose_signals
 from app.services import generator as generator_module
 from app.services.ai_client import (
+    IDENTITY_SUGGEST_TOOL,
+    PROVIDER_REFUSED_ERRORS,
     AIClient,
     AIError,
     AssistantDone,
@@ -50,7 +53,7 @@ from app.services.ai_client import (
     get_ai_client,
 )
 from app.services.inventory_client import InventorySummary
-from app.services.llm_provider import Message, TextBlock, ToolUseBlock
+from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUseBlock
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
@@ -738,3 +741,91 @@ async def test_an_unpaired_history_is_refused_by_the_mock_as_an_ai_error(ai):
     body = refusal.body
     assert body.get("error", body)["message"] == ai_mock.UNPAIRED_DETAIL
     assert dispatcher.calls == []
+
+
+# --- Issue #1950: a model that refuses a forced tool choice ------------------------
+
+_REFUSE = ai_mock.REFUSE_FORCED_DIRECTIVE
+
+
+async def _structured_on_the_mock(ai, tool: str):
+    """One structured call whose user content carries the mock's refusal directive."""
+    if tool == "propose_topology":
+        inventory = InventorySummary({"c-router": 2}, {"c-router": "2"})
+        raw, _usage = await ai.propose_topology(
+            inventory_block=inventory.to_prompt_block(),
+            user_prompt=f"a lab {_REFUSE} HERDMARK-REFUSED",
+            template_names=["c-router"],
+        )
+        proposal = GenerateResponse.model_validate(raw)
+        return [(d.role, d.template_name) for d in proposal.devices], proposal.notes
+    if tool == "suggest_identity":
+        result, _usage = await ai.suggest_template_identity(name="EX4300", description=_REFUSE)
+        return result["vendor"], result["model"]
+    result, _usage = await classify_purpose(
+        ai,
+        categories=["other", "qa_regression"],
+        signals_block=f"<purpose_text>qa_regression run</purpose_text>\n{_REFUSE}",
+    )
+    return result["distribution"][0]
+
+
+_REFUSED_EXPECTED = {
+    "propose_topology": (
+        [("mock-device-1", "c-router")],
+        "herd-ai-mock saw 0 attached file(s): none; markers: HERDMARK-REFUSED",
+    ),
+    "suggest_identity": ("HERD AI Mock", "EX4300"),
+    "classify_purpose": {"category": "qa_regression", "probability": 0.8},
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_REFUSED_EXPECTED))
+async def test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks(
+    ai, provider, caplog, tool
+):
+    """AI-PROV-21 end to end in process: the Anthropic SDK gets the mock's documented
+    400 for the forced choice and the same call under auto is answered by the tool's
+    builder; the OpenAI wire is never refused, so its one forced request answers. The
+    in-process twin of tests/integration/test_ai_generate_uploads.py::
+    test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal and
+    tests/integration/test_template_identity.py::
+    test_template_identity_on_a_model_that_refuses_a_forced_choice."""
+    name, _built = provider
+    with caplog.at_level("INFO", logger="ai_mock"):
+        assert await _structured_on_the_mock(ai, tool) == _REFUSED_EXPECTED[tool]
+    lines = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    if name == "anthropic":
+        assert lines == [
+            "POST /v1/messages 400 script=refuse-forced",
+            f"POST /v1/messages 200 script={tool}",
+        ]
+    else:
+        assert lines == [f"POST /v1/chat/completions 200 script={tool}"]
+
+
+async def test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text(
+    mock_port,
+):
+    """The class and message the fallback reads, from the real SDK on the real mock."""
+    built = AnthropicProvider(
+        api_key="", model=ai_mock.MODEL, base_url=f"http://127.0.0.1:{mock_port}"
+    )
+    try:
+        with pytest.raises(PROVIDER_REFUSED_ERRORS) as raised:
+            await built.call(
+                system="s",
+                messages=[Message(role="user", content=[TextBlock(text=_REFUSE)])],
+                tools=[IDENTITY_SUGGEST_TOOL],
+                tool_choice=ToolChoiceTool(name="suggest_identity"),
+                max_tokens=64,
+                timeout_s=None,
+            )
+    finally:
+        await built._client.close()
+    assert type(raised.value).__name__ == "BadRequestError"
+    assert raised.value.status_code == 400
+    assert raised.value.body["error"] == {
+        "type": "invalid_request_error",
+        "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+    }
