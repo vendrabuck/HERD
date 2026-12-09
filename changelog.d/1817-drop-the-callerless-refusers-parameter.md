@@ -1,0 +1,1 @@
+- Changed: `herd_common.column_text.request_text_fields` no longer takes a `refusers` argument; nothing has passed one since inventory moved to the shared refusal, and the walk counts exactly the refusals it counted before, `refuse_nul` on a `str` and `refuse_nul_deep` on any type (internal cleanup; #1817, #1805).

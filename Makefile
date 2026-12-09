@@ -1065,19 +1065,21 @@ test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
 # target, and coverage and coverage-parallel (CI's backend job) on
 # coverage-restarter below, as they do on test-root.
 test-restarter:  ## Run the restarter's suite (infra/restarter/tests, no stack needed)
-	uv run pytest infra/restarter/tests/ -v
+	$(SUITE_BOUND)uv run pytest infra/restarter/tests/ -v
 
 # The AI mock (infra/ai-mock/, issue #1408) is test infrastructure outside services/,
 # wired the same way as the restarter: test depends on test-ai-mock, and coverage
 # and coverage-parallel on coverage-ai-mock.
 test-ai-mock:  ## Run the AI mock's suite (infra/ai-mock/tests, no stack needed)
-	uv run pytest infra/ai-mock/tests/ -v
+	$(SUITE_BOUND)uv run pytest infra/ai-mock/tests/ -v
 
+# The loop runs as a shell of its own under scripts/run_bounded.py (SUITE_LOOP, see
+# SUITE_BOUND below), and each suite through the script too.
 test: test-root test-restarter test-ai-mock  ## Run every backend service's unit suite (plus tests/unit, the restarter, and the AI mock)
-	@for svc in $(SERVICES); do \
+	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		echo ">>> test $$svc"; \
-		(cd services/$$svc && uv run pytest tests/ -v) || exit $$?; \
-	done
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,test-$$svc))uv run pytest tests/ -v) || exit $$?; \
+	done'
 
 # The generated per-service pattern must not emit test-integration: that name
 # belongs to the cross-service suite below, and make would let the later
@@ -1085,10 +1087,10 @@ test: test-root test-restarter test-ai-mock  ## Run every backend service's unit
 # `make test-integration` could never reach the integration service's unit
 # suite). The service's own suite gets an unambiguous name instead.
 $(addprefix test-,$(filter-out integration,$(SERVICES))):
-	cd services/$(@:test-%=%) && uv run pytest tests/ -v
+	cd services/$(@:test-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v
 
 test-integration-service:  ## Run the integration service's unit suite (test-<svc> for the others)
-	cd services/integration && uv run pytest tests/ -v
+	cd services/integration && $(SUITE_BOUND)uv run pytest tests/ -v
 
 test-frontend:  ## Run the frontend vitest suite
 	cd frontend && npm test
@@ -2117,12 +2119,12 @@ _gate-oidc-stack-tests:
 # root for each service (used by CI as both the test gate and artifact source).
 
 coverage: test-root coverage-restarter coverage-ai-mock  ## Run every backend suite under coverage (COV_XML=1 emits xml)
-	@for svc in $(SERVICES); do \
+	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		pkg=app; [ "$$svc" = "common" ] && pkg=herd_common; \
 		echo ">>> coverage $$svc ($$pkg)"; \
-		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(CURDIR)/coverage-$$svc.xml"; \
-		(cd services/$$svc && uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
-	done
+		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(subst ','\'',$(CURDIR))/coverage-$$svc.xml"; \
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,coverage-$$svc))uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
+	done'
 
 # Parallel-friendly aggregator: each service is its own make target, so
 # `make -j4 coverage-parallel COV_XML=1` runs four suites at once (each suite
@@ -2165,22 +2167,14 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 #
 # GATE_JOBS defaults to the host's core count, capped at the number of suites (more
 # jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS on the parallel
-# make's command line, makes every recipe of the phase start its suite through
-# scripts/run_bounded.py (SUITE_BOUND): a suite still running after that many seconds
-# is stopped, a line naming it is printed, and its target fails with `Error 124`, so a
-# hung suite fails the phase instead of stalling it silently behind -Otarget. 1800 s
-# is about four times the slowest suite (execution, about 7 minutes). The script also
-# sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to its suite's process group
-# and ends what the suite left in that group (`exec` puts the script where the
-# recipe's shell was, which is where make sends a SIGTERM on to). SUITE_BOUND reads
-# SUITE_SECONDS only when it comes from make's command line (its origin is `command
-# line`, which a parent make passes on to its sub-makes): one in the environment, a
-# developer's or CI's, is ignored, so `make test`, `make coverage`, and CI's
-# `coverage-parallel` run each suite as they did before the bound existed unless
-# SUITE_SECONDS is given on their own command line. The phase's first line stops it,
-# before any suite starts, when GATE_SUITE_SECONDS is empty or anything but a whole
-# number of seconds above 0 with no leading zero (an empty value would otherwise give
-# every suite no bound at all).
+# make's command line, gives every suite of the phase a bound (SUITE_BOUND, below): a
+# suite still running after that many seconds is stopped, a line naming it is printed,
+# and its target fails with `Error 124`, so a hung suite fails the phase instead of
+# stalling it silently behind -Otarget. 1800 s is about four times the slowest suite
+# (execution, about 7 minutes). The phase's first line stops it, before any suite
+# starts, when GATE_SUITE_SECONDS is empty or anything but a whole number of seconds
+# above 0 with no leading zero (an empty value would otherwise give every suite no
+# bound at all).
 #
 # The parallel make itself runs through the same script, with no bound. A parallel GNU
 # make that a SIGINT or SIGTERM ends does not always wait for all its running recipes
@@ -2192,7 +2186,43 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 SUITE_PARALLEL_TARGETS = test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))
 GATE_JOBS ?= $(shell n=$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); m=$(words $(SUITE_PARALLEL_TARGETS)); if [ "$$n" -lt "$$m" ]; then echo "$$n"; else echo "$$m"; fi)
 GATE_SUITE_SECONDS ?= 1800
-SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))
+
+# Every backend suite runs through scripts/run_bounded.py (issue #1742): the recipe of
+# test-root, test-restarter, test-ai-mock, each test-<svc> (test-integration-service
+# for integration), coverage-restarter, coverage-ai-mock, and each coverage-<svc> starts
+# its suite with $(SUITE_BOUND), and each suite of the `test` and `coverage` loops
+# starts with $(call suite_bound,<target>-<svc>). Make sends a SIGTERM it gets on to
+# the shell of the recipe it is running and to nothing below it; `exec` puts the script
+# where that shell was, and the script sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it
+# gets on to its suite's process group and ends what the suite left in that group, so
+# a SIGTERM to make alone leaves no pytest running. Two things it cannot reach, as
+# before: a child the suite's code under test starts in a session of its own (the
+# execution driver sandbox's child, ai-orchestrator's capped child), which can run on
+# until it ends by itself or by a resource limit it runs under, and anything after a
+# SIGKILL to make, which make cannot pass on, so the script and its suite run on. A
+# suite that dies by signal N that the script did not send it (a crash, a kill of the
+# suite alone) makes make print `Error 128+N` (137 for SIGKILL, 143 for SIGTERM): the
+# script reports it as a shell does. A loop cannot `exec` (it has more suites to
+# start), so SUITE_LOOP runs the whole loop as a shell of its own under the script,
+# which sends the signal on to that shell and to each suite's own script; `|| exit
+# $$?` still ends the loop with the failing suite's status, which the script passes
+# on, so make's `Error N` line is unchanged. Without SUITE_SECONDS on make's
+# command line no suite has a bound: SUITE_SECONDS is read only when its origin is
+# `command line` (a parent make passes that on to its sub-makes), so one in the
+# environment, a developer's or CI's, adds nothing; given there, it bounds each suite,
+# never a loop as a whole. Suites run in a session of their own, so Ctrl-C reaches a
+# suite only through the script, once, and Ctrl-Z stops make and the script but not
+# the suite. The recipes need `python3` on PATH (FRESH_SETUP.md lists it). The
+# script's path is single-quoted, each `'` in the checkout's path written `'\''`, and a
+# loop's suites quote it once more with `$(subst ...)` for the loop's own single
+# quotes (the `coverage` loop's COV_XML report path too), so a checkout path that holds
+# a space, a quote, a `$`, or a backquote reaches python3 as one word. Only the COV_XML
+# report paths are written as before: unquoted in the suite targets (a space splits
+# one, a quote breaks it), and double-quoted in the `coverage` loop's `xml=` line (a
+# double quote or a backquote breaks the line, and a `$` is expanded).
+suite_bound = $(if $(1),exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),--seconds $(SUITE_SECONDS) ))--name $(1) -- )
+SUITE_BOUND = $(call suite_bound,$@)
+SUITE_LOOP = exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' --grace 60 --name $@ -- $(SHELL) $(.SHELLFLAGS)
 _gate-backend-coverage:
 	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
 	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \

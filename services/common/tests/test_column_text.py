@@ -8,6 +8,7 @@ import collections
 import collections.abc
 import dataclasses
 import enum
+import functools
 import types
 import typing
 import uuid
@@ -288,22 +289,31 @@ def test_what_the_walk_calls_refused_is_what_the_route_refuses():
 
 
 def _own_copy(value: str) -> str:
+    # A service's private copy of the rule: it refuses a NUL too, with its own error.
+    if "\x00" in value:
+        raise ValueError("a private copy of the rule")
     return value
 
 
-class _OwnCopyBody(BaseModel):
-    text: Annotated[str, AfterValidator(_own_copy)]
+@pytest.mark.parametrize(
+    "validator",
+    [
+        pytest.param(_own_copy, id="private-copy"),
+        # The walk matches the validator's `func` by identity with `refuse_nul`, so a
+        # `functools.partial` of it is another object: it refuses a NUL at run time but
+        # the walk cannot tell, and reports the leaf unguarded.
+        pytest.param(functools.partial(refuse_nul), id="partial-of-the-shared-function"),
+        pytest.param(lambda value: refuse_nul(value), id="lambda-calling-the-shared-function"),
+    ],
+)
+def test_a_validator_that_is_not_the_shared_refusal_is_reported_unguarded(validator):
+    def leaf(func):
+        model = create_model("_Own", text=(Annotated[str, AfterValidator(func)], ...))
+        return _walked(model)["_Own.text"]
 
-
-def test_an_extra_refuser_counts_as_a_refusal():
-    app = FastAPI()
-
-    @app.post("/x")
-    def x(body: _OwnCopyBody) -> dict:
-        return {}
-
-    assert not request_text_fields(app)["_OwnCopyBody.text"].refused
-    assert request_text_fields(app, refusers=[_own_copy])["_OwnCopyBody.text"].refused
+    # The control: the shared function itself is counted.
+    assert leaf(refuse_nul).refused
+    assert not leaf(validator).refused
 
 
 class _Tuples(BaseModel):
