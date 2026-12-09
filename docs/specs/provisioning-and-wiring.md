@@ -887,7 +887,7 @@ support.
   the handler never runs on it, and the event is never acked unrun). A cancellation
   from outside the read, an outer deadline that expires first included, propagates as
   itself and is never turned into `TransientUpstreamError`. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`); `services/execution/app/services/wiring/upstream.py` (`_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `_internal_record_found`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`); `services/execution/app/services/wiring/upstream.py` (`get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `internal_record_found`) \
   Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`)
 - **WIRE-GATE-4.** An event with no table entry, or with no `reservation_id`, makes no
   call and goes straight to its handler. \
@@ -1015,7 +1015,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   (#1001), and the release-direction retry tick finishes it. The read of a switch or its
   template for an allocation's `delete_vlan` is the other exception: it stops only that
   allocation's deletes and is not re-raised (WIRE-VLAN-12). \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `_get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`)
 - **WIRE-ORDER-12.** Within one upstream reader (`UpstreamReader`) each device, each
   switch's latest config, and each template read through `get_template` is fetched at
@@ -1362,7 +1362,7 @@ WIRE-VLAN-4.
   `vlan_id`, and `switch_ids` (the switches left listed by this failure), and the pass
   continues with the next allocation without raising. The failed read is not repeated
   in the pass (#1358): each call of `_release_orphaned_allocations` reads through its
-  own `_ReleasePassReads` view of the upstream reader, which shares the reader's answered
+  own `ReleasePassReads` view of the upstream reader, which shares the reader's answered
   reads and starts with an empty memory of failed ones, so each later allocation of the
   pass defined on that switch, or on a switch with the same template, is stopped at once
   with its own `vlan_delete_upstream_failed` line and no new request: an outage costs one
@@ -1375,7 +1375,7 @@ WIRE-VLAN-4.
   than kept `ACTIVE`, the definition left on those switches is never re-driven, and
   leaving a switch in a known-good state is the L2 driver's responsibility for its
   network ([DRIVERS.md](../DRIVERS.md)). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`, `_run_vlan_definition_op`); `services/execution/app/services/wiring/upstream.py` (`_ReleasePassReads`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`, `_run_vlan_definition_op`); `services/execution/app/services/wiring/upstream.py` (`ReleasePassReads`) \
   Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_release_upstream_failure_skips_only_that_allocation`, `test_release_upstream_failure_on_a_later_switch_keeps_what_is_not_proven_deleted`, `test_reconcile_release_tail_upstream_failure_still_stamps_the_version`, `test_release_pass_reads_a_failed_switch_once_however_many_allocations`, `test_release_pass_reads_each_of_two_failing_switches_once`, `test_next_release_pass_reads_the_failed_switch_again`); `services/execution/tests/test_nats_consumer.py` (`test_release_pass_reads_remember_a_failure_for_that_view_only`, `test_release_pass_reads_do_not_remember_other_exceptions`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`, `test_a_failure_in_one_release_pass_does_not_reach_a_later_pass_in_the_same_tick`, `test_a_failed_intent_read_does_not_stop_the_same_reservations_release_tail`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_release_tail_upstream_failure_releases_every_other_allocation`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_l2_superseded_allocation_release_failure_keeps_the_outcomes`, `test_manual_retry_superseded_release_switch_read_failure_reports_the_outcome`, `test_l2_apply_tail_delete_read_failure_is_not_a_reservation_skip`)
 - **WIRE-VLAN-13.** Only `TransientUpstreamError` is caught that way: any other
   exception from the switch read of an allocation's delete propagates out of the pass,
@@ -2461,7 +2461,7 @@ wait; three in-line driver attempts with 0.2 s doubling to 2 s; 10 s per phase f
 call the consumer and the retry channels make to inventory, cabling, reservations, and
 secrets, except two that take 30 s per phase: the dynamic device create
 (`POST /devices/internal`) and the driver package download, which also ends at 120 s in
-total (CFG-LOAD-2); 20 s in total for each read through `_get_internal` (the event
+total (CFG-LOAD-2); 20 s in total for each read through `get_internal` (the event
 check, and the device, template, latest config, hypervisor, secret, and fork reads;
 `INTERNAL_READ_DEADLINE_SECONDS`, issue #1498), while the other calls (the fabric
 lookup, the dynamic device create and delete, and the provision-result post) have no

@@ -6,7 +6,6 @@ import pytest
 from app.database import Base
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.nats_consumer import TransientUpstreamError
 from app.services.vlan_service import (
     VLAN_MAX,
     VLAN_MIN,
@@ -15,6 +14,7 @@ from app.services.vlan_service import (
     find_or_assign_allocation,
     find_or_assign_vlan,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 

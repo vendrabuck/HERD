@@ -22,12 +22,12 @@ from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.nats_consumer import (
-    TransientUpstreamError,
     _derive_l2_definition_scope,
     _derive_l2_memberships,
     _release_orphaned_allocations,
     handle_wiring_changed,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from herd_common.logging import JSONFormatter
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -565,7 +565,7 @@ async def test_supersession_lookup_failure_skips_the_delete_and_continues(caplog
     allocation (its switch stays listed as defined) and the error is logged. The pass
     continues: the next orphaned allocation, with no same-number rival, is released
     and undefined without asking cabling."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     f_old, f_other, f_lone = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     first = await _seed_allocation(RES_ID, f_old, 100, [SW_L2], [SW_L2])

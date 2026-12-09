@@ -26,6 +26,10 @@ from app.services.nats_consumer import (
     NATS_DLQ_SUBJECT,
     NATS_MAX_DELIVER,
     NATS_NAK_BACKOFF_SECONDS,
+    handle_reservation_event,
+    process_reservation_message,
+)
+from app.services.wiring.upstream import (
     PermanentEventError,
     StoredConfigRefused,
     TransientUpstreamError,
@@ -35,8 +39,6 @@ from app.services.nats_consumer import (
     _fetch_latest_config,
     _fetch_secret_value,
     _fetch_template,
-    handle_reservation_event,
-    process_reservation_message,
 )
 
 
@@ -643,7 +645,7 @@ async def test_fetch_template_returns_none_on_404():
 # or 403 during an INTERNAL_API_TOKEN rotation, a 409, a 422, a 5xx) and a transport
 # error raise TransientUpstreamError so the event NAKs and the row is driven again.
 # The tests drive the REAL helpers through a real httpx.AsyncClient on a
-# MockTransport, so _get_internal and the response judgement both run.
+# MockTransport, so get_internal and the response judgement both run.
 
 _FETCH_HELPERS = [
     pytest.param(_fetch_device, "dev-1", "/devices/dev-1/internal", "fetch device", id="device"),
@@ -1022,12 +1024,12 @@ async def test_fetch_context_caches_answers_and_never_remembers_a_failure(getter
     [("get_device", "_fetch_device"), ("get_template", "_fetch_template")],
 )
 async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, fetcher):
-    """A _ReleasePassReads view (issue #1358): a read that raised TransientUpstreamError
+    """A ReleasePassReads view (issue #1358): a read that raised TransientUpstreamError
     is requested once through the view, and every later read of it raises a new error
     of the same class with the same arguments, chained to the first. The failure is
     not written to the shared context (its own read requests again) and is not seen
     by a second view over the same context. Answers go through the context's cache."""
-    from app.services.wiring.upstream import UpstreamReader, _ReleasePassReads
+    from app.services.wiring.upstream import ReleasePassReads, UpstreamReader
 
     record = {"id": "ok"}
     calls: list[str] = []
@@ -1040,7 +1042,7 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
 
     with patch(f"app.services.wiring.upstream.{fetcher}", new=AsyncMock(side_effect=_fetch)):
         ctx = UpstreamReader(None)
-        view = _ReleasePassReads(ctx)
+        view = ReleasePassReads(ctx)
         with pytest.raises(TransientUpstreamError) as first:
             await getattr(view, getter)("down")
         for _ in range(3):
@@ -1056,7 +1058,7 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
         assert await getattr(ctx, getter)("up") == record
         assert calls == ["down", "up"], "an answer through the view fills the context cache"
 
-        second = _ReleasePassReads(ctx)
+        second = ReleasePassReads(ctx)
         assert await getattr(second, getter)("down") == record
         assert calls == ["down", "up", "down"], "a new view, same context: read again"
         assert await getattr(ctx, getter)("down") == record
@@ -1067,11 +1069,11 @@ async def test_release_pass_reads_remember_a_failure_for_that_view_only(getter, 
 async def test_release_pass_reads_do_not_remember_other_exceptions():
     """Only TransientUpstreamError is remembered by a release-pass view: any other
     exception from a read is not, so the next read makes a request again."""
-    from app.services.wiring.upstream import UpstreamReader, _ReleasePassReads
+    from app.services.wiring.upstream import ReleasePassReads, UpstreamReader
 
     fetch = AsyncMock(side_effect=[RuntimeError("not an upstream outage"), {"id": "d"}])
     with patch("app.services.wiring.upstream._fetch_device", new=fetch):
-        view = _ReleasePassReads(UpstreamReader(None))
+        view = ReleasePassReads(UpstreamReader(None))
         with pytest.raises(RuntimeError):
             await view.get_device("d")
         assert await view.get_device("d") == {"id": "d"}
