@@ -23,27 +23,34 @@ What is checked, without a stack or Docker (YAML, Python ASTs, and Dockerfile te
   an instruction's keyword matched in any case after any leading whitespace;
 - uvicorn reads the `UVICORN_LIFESPAN` environment variable as `--lifespan` (pinned
   against the installed uvicorn below): the service's `environment` in either compose
-  file, and every `ENV` of its Dockerfile, either leave it unset or set it to `on` or
-  `auto`. Any other value is reported, a value compose interpolates or takes from the
-  host included, since the guard cannot read what it resolves to;
-- its `app/main.py` holds exactly one call of `create_all_and_stamp`, awaited where it
-  is made (`await create_all_and_stamp(...)`: a coroutine that is not awaited never
-  runs), passing `schema=settings.db_schema`, `service="<the compose service name>"`,
+  file, and every `ENV` of its Dockerfile, either leave it unset or set it to `auto` or
+  `on`, which a compose file must quote: YAML reads an unquoted `on` or `off` as a
+  boolean, and a boolean is reported with the advice to quote the value. Any other
+  value is reported, a value compose interpolates or takes from the host included,
+  since the guard cannot read what it resolves to;
+- its `app/main.py` holds exactly one call of `create_all_and_stamp`, awaited directly
+  where it is made (`await create_all_and_stamp(...)`: a call never awaited never runs,
+  and one handed to another function, such as `asyncio.create_task`, `gather`,
+  `shield`, or `wait_for`, is not followed), passing `schema=settings.db_schema`,
+  `service="<the compose service name>"`,
   and `migrate=settings.db_migrate_on_start` (issue #1867 for `schema`: the services'
   own suites run on SQLite, which has no schemas, so a call that drops it passes them).
   The innermost function around the call, the holder, is an `async def` of any name;
-  the call comes before every `yield` of the holder (one after a yield runs when the
-  app shuts down), and the holder is the function the module's top level binds that
+  the call ends, in the file, before every `yield` of the holder starts (one after a
+  yield runs when the app shuts down; a `yield` inside the call's own arguments is
+  reported too), and the holder is the function the module's top level binds that
   name to at its end: a top-level def binds it, and any later binding of the name in
   the module's scope (see below), in a block or not, unbinds it;
 - the app those commands serve, the top-level `app` of `app/main.py`, gets as its
   lifespan the holder, or a top-level function that enters the holder: calls it by
-  bare name as an `async with` item, as the argument of an `enter_async_context(...)`
-  call, or as a `return` value, in its own body (not a nested function's) and before
-  every `yield` of its own, directly or through other top-level functions it enters
-  the same way (issue #1867: an app built without the lifespan starts with no schema
-  step at all). A call that only builds the context manager (a bare statement, a value
-  stored or awaited) does not count. `app` is resolved through straight-line
+  bare name as an `async with` item, as the argument of an awaited
+  `enter_async_context(...)` call (`await stack.enter_async_context(...)`; one not
+  awaited, or handed to another function, never enters it), or as a `return` value,
+  in its own body (not a nested function's) and before every `yield` of its own,
+  directly or through other top-level functions it enters the same way (issue #1867:
+  an app built without the lifespan starts with no schema step at all). A call that
+  only builds the context manager (a bare statement, a value stored or awaited) does
+  not count. `app` is resolved through straight-line
   top-level statements in order, the last binding winning: bound to `FastAPI(...)` (or
   `<module>.FastAPI(...)`), its lifespan is the `lifespan=` keyword, none when absent
   or `None`; bound to a name, it is what that name holds after the statements before
@@ -75,10 +82,13 @@ including in a decorator, a default value, or an annotation of a nested function
 not in a nested function, class, or lambda body, nor a comprehension's own target,
 which binds only inside the comprehension. A star import (`from <module> import *`)
 can bind any name: one at the top level unbinds every function the top level bound
-before it (so the holder must be defined after the last one), one in a block is
-reported, and one at the top level after a binding of a name `app` is resolved
-through, with no binding of that name after it, is reported. The services' own star
-imports of their models come before every def and binding, and are read that way.
+before it (so the holder, and a wrapper, must be defined after the last one; when one
+is what unbound the holder or the function given as the lifespan, the message names
+its line and says to define that function after the last star import), one in a
+block is reported, and one at the top level after a binding of a name `app` is
+resolved through, with no binding of that name after it, is reported. The services'
+own star imports of their models come after their imports and before every def and
+every binding of `app`, and are read that way.
 
 Reported as not followed, rather than read, each with what to do (build the app as
 `app = FastAPI(..., lifespan=<the holder>)`, or extend the guard): `**` unpacking into
@@ -118,7 +128,13 @@ attribute, a `functools.partial`, or a lambda; a `global` statement for any name
 `globals()`, `exec`, or a write through `vars()` or `__dict__`, a `del` of a name,
 `app.router` replaced, a middleware that does not pass the ASGI `lifespan` scope on,
 uvicorn's `--factory` and `--app-dir` options, and whether the function given as the
-lifespan has the form Starlette expects (an `@asynccontextmanager`). The reload check
+lifespan has the form Starlette expects (an `@asynccontextmanager`). A
+`return <holder>(app)` is counted as entering the holder whatever kind of function
+returns it (in an `async def` or a generator it fails at start instead of handing the
+holder on). Of a Dockerfile: a `# escape=` directive, the body of a heredoc, and a
+continuation that splits a word (read here as two words) are not read as Docker reads
+them; an `ENV` in a stage before the last is counted, and one in the base image is not
+seen. Of the compose files: `extends:` is not read. The reload check
 takes the image's migrations directory to be `/app/migrations` (each Dockerfile's
 `WORKDIR /app` and its `COPY` to `migrations/`) without reading the Dockerfile; it
 counts a short-syntax volume as a bind mount when its source starts with `.`, `/`, or
@@ -193,12 +209,22 @@ def _lifespan_env_values(environment) -> list[object]:
 
 
 def _lifespan_env_problems(name: str, where: str, values: list[object]) -> list[str]:
-    return [
-        f"service {name}: {where} sets {LIFESPAN_ENV} to {value!r}; uvicorn reads it as "
-        "--lifespan, and only 'on' or 'auto' run the lifespan"
-        for value in values
-        if value not in LIFESPAN_RUNS
-    ]
+    problems = []
+    for value in values:
+        if isinstance(value, bool):
+            # Which parser wins for an unquoted `off` cannot be known here, so a boolean
+            # is reported whichever it is, with the advice that settles it.
+            problems.append(
+                f"service {name}: {where} sets {LIFESPAN_ENV} to the boolean {value!r}: "
+                "YAML reads an unquoted on or off as a boolean; quote the value, and only "
+                "'on' or 'auto' run the lifespan"
+            )
+        elif value not in LIFESPAN_RUNS:
+            problems.append(
+                f"service {name}: {where} sets {LIFESPAN_ENV} to {value!r}; uvicorn reads "
+                "it as --lifespan, and only 'on' or 'auto' run the lifespan"
+            )
+    return problems
 
 
 def compose_problems(name: str, spec: dict, override_spec: dict | None) -> list[str]:
@@ -419,24 +445,41 @@ def _is_fastapi(node: ast.AST) -> bool:
     return getattr(func, "id", None) == "FastAPI" or getattr(func, "attr", None) == "FastAPI"
 
 
-def _top_level_functions(tree: ast.Module) -> dict[str, _Function]:
+def _top_level_functions(
+    tree: ast.Module, unbound_by_star: dict[str, ast.ImportFrom] | None = None
+) -> dict[str, _Function]:
     """The function each name is bound to by the module's top level, at its end.
 
     A top-level def binds its name; any later binding of the name in the module's
     scope by anything else (`_names_bound_by`: an assignment, an import, a class, a
     def in a block, a loop, `with`, or `except` target, a `match` capture, in a block
-    or not) unbinds it here, and a later star import unbinds every name.
+    or not) unbinds it here, and a later star import unbinds every name. When given,
+    `unbound_by_star` is filled with each name a top-level def bound that a later star
+    import unbinds, nothing binding it again after, and that star import.
     """
     bound: dict[str, _Function] = {}
+    starred = unbound_by_star if unbound_by_star is not None else {}
     for statement in tree.body:
         for node in _walk_scope([statement]):
             if _is_star_import(node):
+                assert isinstance(node, ast.ImportFrom)
+                starred.update(dict.fromkeys(bound, node))
                 bound.clear()
             for name in _names_bound_by(node):
                 bound.pop(name, None)
+                starred.pop(name, None)
         if isinstance(statement, _Function):
             bound[statement.name] = statement
     return bound
+
+
+def _unbound_by_star_text(name: str, star: ast.ImportFrom) -> str:
+    """The end of a message about a function a star import after its def unbinds."""
+    return (
+        f": app/main.py line {star.lineno} runs `{ast.unparse(star)}` after the def of "
+        f"{name}, and it can bind any name; define {name} after the last star import, or "
+        "extend the guard"
+    )
 
 
 def _before_every_yield(function: _Function, node: ast.AST) -> bool:
@@ -454,14 +497,19 @@ _ENTER = "enter_async_context"
 
 def _entered_calls(function: _Function) -> list[ast.Call]:
     """The calls by bare name whose result `function` itself runs as a context manager,
-    before every `yield` of its own: an `async with` item, the argument of an
-    `enter_async_context(...)` call, or a `return` value (its caller enters it)."""
+    before every `yield` of its own: an `async with` item, the argument of an awaited
+    `enter_async_context(...)` call (one not awaited where it is made never enters it),
+    or a `return` value (its caller enters it)."""
     found: list[ast.AST | None] = []
     for node in _walk_scope(function.body):
         if isinstance(node, ast.AsyncWith):
             found += [item.context_expr for item in node.items]
-        elif isinstance(node, ast.Call) and getattr(node.func, "attr", None) == _ENTER:
-            found += node.args
+        elif (
+            isinstance(node, ast.Await)
+            and isinstance(node.value, ast.Call)
+            and getattr(node.value.func, "attr", None) == _ENTER
+        ):
+            found += node.value.args
         elif isinstance(node, ast.Return):
             found.append(node.value)
     return [
@@ -711,11 +759,14 @@ def _router_lifespan_line(tree: ast.Module) -> int | None:
 
 def served_lifespan_problems(tree: ast.Module, holder: _Function) -> list[str]:
     """Why the served app might start without running `holder` (empty when it cannot)."""
-    functions = _top_level_functions(tree)
+    unbound_by_star: dict[str, ast.ImportFrom] = {}
+    functions = _top_level_functions(tree, unbound_by_star)
     if functions.get(holder.name) is not holder:
+        star = unbound_by_star.get(holder.name)
         return [
             f"create_all_and_stamp is called in {holder.name}, which is not a function the "
             "top level of app/main.py binds that name to"
+            + (_unbound_by_star_text(holder.name, star) if star is not None else "")
         ]
     served = _ServedApp(tree, functions, holder.name)
     what_to_do = _what_to_do(holder.name)
@@ -734,6 +785,12 @@ def served_lifespan_problems(tree: ast.Module, holder: _Function) -> list[str]:
                     f"the served app gets no lifespan, so {holder.name}, which calls "
                     "create_all_and_stamp, never runs"
                 )
+        elif isinstance(lifespan, ast.Name) and lifespan.id in unbound_by_star:
+            problems.append(
+                f"the served app's lifespan is {lifespan.id}, which is not a function the "
+                "top level of app/main.py binds that name to"
+                + _unbound_by_star_text(lifespan.id, unbound_by_star[lifespan.id])
+            )
         elif not (isinstance(lifespan, ast.Name) and lifespan.id in functions):
             problems.append(
                 f"the served app's lifespan is {ast.unparse(lifespan)}, not a function "
@@ -743,8 +800,8 @@ def served_lifespan_problems(tree: ast.Module, holder: _Function) -> list[str]:
             problems.append(
                 f"the served app's lifespan is {lifespan.id}, which never enters "
                 f"{holder.name}, the function that calls create_all_and_stamp (as an "
-                "`async with` item, an enter_async_context(...) argument, or a return "
-                f"value, before a yield){what_to_do}"
+                "`async with` item, the argument of an awaited enter_async_context(...), "
+                f"or a return value, before a yield){what_to_do}"
             )
     return problems
 
@@ -770,9 +827,10 @@ def main_problems(name: str, source: str) -> list[str]:
     problems = []
     if not isinstance(parent, ast.Await):
         problems.append(
-            f"service {name}: the call of create_all_and_stamp is not awaited where it is "
-            "made (`await create_all_and_stamp(...)`); a coroutine that is not awaited "
-            "never runs"
+            f"service {name}: the call of create_all_and_stamp is not awaited directly "
+            "where it is made; the guard requires `await create_all_and_stamp(...)` there "
+            "(a call never awaited never runs, and one handed to another function is not "
+            "followed)"
         )
     if not isinstance(holder, ast.AsyncFunctionDef):
         problems.append(f"service {name}: create_all_and_stamp is called outside an async def")
@@ -930,9 +988,8 @@ def test_compose_detector_reports_the_lifespan_turned_off_through_the_environmen
     def with_override(environment) -> list[str]:
         return compose_problems("acl", _GOOD_SPEC, {"environment": environment})
 
-    # A value compose interpolates, or takes from the host (no value), cannot be read;
-    # YAML reads a bare `off` as False.
-    for value in ("off", "${UVICORN_LIFESPAN:-off}", None, False):
+    # A value compose interpolates, or takes from the host (no value), cannot be read.
+    for value in ("off", "${UVICORN_LIFESPAN:-off}", None):
         assert with_base(value) == _env_says("docker-compose.yml", value), value
         assert with_override({LIFESPAN_ENV: value}) == _env_says(
             "docker-compose.override.yml", value
@@ -951,6 +1008,22 @@ def test_compose_detector_reports_the_lifespan_turned_off_through_the_environmen
         assert with_override([f"{LIFESPAN_ENV}={value}"]) == [], value
     assert with_override({"UVICORN_LIFESPAN_X": "off", "LOG_LEVEL": "off"}) == []
     assert with_override(["UVICORN_LIFESPAN_X=off", "LOG_LEVEL=off"]) == []
+    # YAML reads an unquoted on or off as a boolean: reported either way, with the
+    # advice to quote it; quoted, `on` passes.
+    for written, boolean in (("on", True), ("off", False)):
+        [environment] = yaml.safe_load(f"- {LIFESPAN_ENV}: {written}\n")
+        assert environment == {LIFESPAN_ENV: boolean}
+        for where, problems in (
+            ("docker-compose.yml", with_base(boolean)),
+            ("docker-compose.override.yml", with_override(environment)),
+        ):
+            assert problems == [
+                f"service acl: {where} sets {LIFESPAN_ENV} to the boolean {boolean!r}: YAML "
+                "reads an unquoted on or off as a boolean; quote the value, and only 'on' or "
+                "'auto' run the lifespan"
+            ], (written, where)
+    [quoted] = yaml.safe_load(f"- {LIFESPAN_ENV}: 'on'\n")
+    assert with_override(quoted) == []
 
 
 def test_dockerfile_detector():
@@ -999,6 +1072,8 @@ _DOCKERFILE_ENV_OFF = {
     "quoted": 'ENV UVICORN_LIFESPAN="off"\n',
     "a lower-case keyword": "env UVICORN_LIFESPAN=off\n",
     "continued": "ENV LOG_LEVEL=info \\\n    UVICORN_LIFESPAN=off\n",
+    # Every ENV counts, not only the last.
+    "the first of two ENV lines": "ENV UVICORN_LIFESPAN=off\nENV LOG_LEVEL=info\n",
 }
 
 
@@ -1070,8 +1145,9 @@ def test_main_detector_requires_the_call_to_pass_the_settings_schema():
 
 
 _NOT_AWAITED = (
-    "service acl: the call of create_all_and_stamp is not awaited where it is made "
-    "(`await create_all_and_stamp(...)`); a coroutine that is not awaited never runs"
+    "service acl: the call of create_all_and_stamp is not awaited directly where it is "
+    "made; the guard requires `await create_all_and_stamp(...)` there (a call never "
+    "awaited never runs, and one handed to another function is not followed)"
 )
 _AFTER_A_YIELD = (
     "service acl: create_all_and_stamp is called after a yield of lifespan, so it runs "
@@ -1088,11 +1164,26 @@ def test_main_detector_requires_the_call_awaited_before_every_yield():
             holder + f"    task = asyncio.create_task({_CALL})\n    yield\n",
             [_NOT_AWAITED],
         ),
+        # These three do run the call before the yield; the guard does not follow a
+        # call handed to another function, and its message says what it requires.
         "awaited through wait_for": (
             holder + f"    await asyncio.wait_for({_CALL}, 30)\n    yield\n",
             [_NOT_AWAITED],
         ),
+        "awaited through gather": (
+            holder + f"    await asyncio.gather({_CALL})\n    yield\n",
+            [_NOT_AWAITED],
+        ),
+        "awaited through shield": (
+            holder + f"    await asyncio.shield({_CALL})\n    yield\n",
+            [_NOT_AWAITED],
+        ),
         "after the yield": (holder + f"    yield\n    await {_CALL}\n", [_AFTER_A_YIELD]),
+        # The call ends after the yield in its own arguments starts.
+        "a yield inside the call's own arguments": (
+            holder + f"    await {_CALL.replace('engine, ', 'engine, (yield), ')}\n",
+            [_AFTER_A_YIELD],
+        ),
         "in a finally after the yield": (
             holder + f"    try:\n        yield\n    finally:\n        await {_CALL}\n",
             [_AFTER_A_YIELD],
@@ -1192,6 +1283,8 @@ _UNBOUND = {
     + "apps = [(app := item) for item in (FastAPI(),)]\n",
     "the served app rebound by := in a decorator": _GOOD_MAIN
     + "@register(app := FastAPI())\ndef handler():\n    pass\n",
+    "the served app rebound by := in a nested function's annotation": _GOOD_MAIN
+    + "def handler(request: (app := FastAPI())):\n    pass\n",
     "the served app rebound by a class": _GOOD_MAIN + "class app:\n    pass\n",
     "the served app rebound by an import in a block": _GOOD_MAIN
     + "if DEBUG:\n    from other import app\n",
@@ -1214,6 +1307,10 @@ _UNBOUND = {
     # A star import can bind any name: the holder's, so one after its def unbinds it,
     # and one after a name the served app is resolved through is not followed.
     "a star import at the end": _GOOD_MAIN + "from app.patches import *\n",
+    "a star import after the wrapper's def": "@asynccontextmanager\nasync def outer(app):\n"
+    + "    async with lifespan(app):\n        yield\n\nfrom app.patches import *\n"
+    + _GOOD_LIFESPAN
+    + "app = FastAPI(lifespan=outer)\n",
     "a star import in a block": "if DEBUG:\n    from app.patches import *\n" + _GOOD_MAIN,
     "a star import before the router is set": "app = FastAPI()\nfrom app.patches import *\n"
     + _GOOD_LIFESPAN
@@ -1256,6 +1353,18 @@ _UNBOUND = {
     "a wrapper that awaits it": _GOOD_LIFESPAN
     + "@asynccontextmanager\nasync def outer(app):\n    await lifespan(app)\n    yield\n\n"
     + "app = FastAPI(lifespan=outer)\n",
+    # An enter_async_context(...) call that is not awaited where it is made never enters
+    # the holder (the app starts with only a "never awaited" warning).
+    "a wrapper whose exit stack enters it unawaited": _GOOD_LIFESPAN
+    + "@asynccontextmanager\nasync def outer(app):\n"
+    + "    async with AsyncExitStack() as stack:\n"
+    + "        stack.enter_async_context(lifespan(app))\n        yield\n\n"
+    + "app = FastAPI(lifespan=outer)\n",
+    "a wrapper that hands its exit stack's entering to a task": _GOOD_LIFESPAN
+    + "@asynccontextmanager\nasync def outer(app):\n"
+    + "    async with AsyncExitStack() as stack:\n"
+    + "        asyncio.create_task(stack.enter_async_context(lifespan(app)))\n"
+    + "        yield\n\napp = FastAPI(lifespan=outer)\n",
     "a wrapper that enters it in a nested function": _GOOD_LIFESPAN
     + "@asynccontextmanager\nasync def outer(app):\n    async def later():\n"
     + "        async with lifespan(app):\n            pass\n    yield\n\n"
@@ -1377,6 +1486,7 @@ _IN_A_BLOCK = "inside a block or as a target, which this guard does not follow"
 _NOT_BOUND_HOLDER = "which is not a function the top level of app/main.py binds"
 _STAR = "and it can bind any name, which this guard does not follow"
 _RETURNS_IN_A_BLOCK = "create_app returns inside a block, which this guard does not follow"
+_AFTER_THE_LAST_STAR = "after the last star import, or extend the guard"
 _WHY = {
     "no lifespan argument": _NO_LIFESPAN,
     "lifespan=None": _NO_LIFESPAN,
@@ -1411,6 +1521,7 @@ _WHY = {
     "the served app rebound by :=": _IN_A_BLOCK,
     "the served app rebound by := in a comprehension": _IN_A_BLOCK,
     "the served app rebound by := in a decorator": _IN_A_BLOCK,
+    "the served app rebound by := in a nested function's annotation": _IN_A_BLOCK,
     "the served app rebound by a class": "app is bound to class app:, " + _NOT_FASTAPI,
     "the served app rebound by an import in a block": _IN_A_BLOCK,
     "the package imported in a block": _IN_A_BLOCK,
@@ -1421,7 +1532,8 @@ _WHY = {
     "the served app rebound by a match capture": _IN_A_BLOCK,
     "the served app rebound by a match star": _IN_A_BLOCK,
     "the served app rebound by a match mapping rest": _IN_A_BLOCK,
-    "a star import at the end": _NOT_BOUND_HOLDER,
+    "a star import at the end": "define lifespan " + _AFTER_THE_LAST_STAR,
+    "a star import after the wrapper's def": "define outer " + _AFTER_THE_LAST_STAR,
     "a star import in a block": "inside a block, " + _STAR,
     "a star import before the router is set": "after app is bound, " + _STAR,
     "a star import after an alias is bound": "after api is bound, " + _STAR,
@@ -1440,6 +1552,8 @@ _WHY = {
     "a wrapper that calls it without entering it": _NEVER_ENTERS,
     "a wrapper that stores it unentered": _NEVER_ENTERS,
     "a wrapper that awaits it": _NEVER_ENTERS,
+    "a wrapper whose exit stack enters it unawaited": _NEVER_ENTERS,
+    "a wrapper that hands its exit stack's entering to a task": _NEVER_ENTERS,
     "a wrapper that enters it in a nested function": _NEVER_ENTERS,
     "a wrapper that enters it after its own yield": _NEVER_ENTERS,
     "a plain def that returns another": _NEVER_ENTERS,
@@ -1470,17 +1584,26 @@ def test_main_detector_accepts_honest_reshapings_of_the_lifespan_binding():
 
 def test_main_detector_ends_each_message_on_a_shape_it_does_not_follow_with_what_to_do():
     # A message on what the guard found the app does not do says so plainly; every other
-    # one is about a shape it does not read, and says what to do.
+    # one is about a shape it does not read, and says what to do: for a function a star
+    # import after its def unbinds, to define it after the last star import.
     found = (_NO_LIFESPAN, "has no return", "returns None", "binds no top-level", _NOT_BOUND_HOLDER)
-    unread = 0
+    unread = starred = 0
     for label, source in _UNBOUND.items():
         for problem in main_problems("acl", source):
-            if any(fragment in problem for fragment in found):
+            if "star import, or extend the guard" in problem:
+                assert re.search(
+                    r"; define (\w+) after the last star import, or extend the "
+                    r"guard$",
+                    problem,
+                ), (label, problem)
+                assert " runs `from app.patches import *` after the def of " in problem
+                starred += 1
+            elif any(fragment in problem for fragment in found):
                 assert "extend the guard" not in problem, (label, problem)
             else:
                 assert problem.endswith(_WHAT_TO_DO), (label, problem)
                 unread += 1
-    assert unread >= 50
+    assert unread >= 50 and starred == 2
     renamed = _GOOD_MAIN.replace("def lifespan", "def start_and_stop").replace(
         "lifespan=lifespan", "**extra"
     )
@@ -1495,9 +1618,31 @@ def test_main_detector_says_which_app_lacks_the_lifespan_and_which_function_neve
     ]
     assert main_problems("acl", _UNBOUND["a different function"]) == [
         "service acl: the served app's lifespan is other, which never enters lifespan, the "
-        "function that calls create_all_and_stamp (as an `async with` item, an "
-        "enter_async_context(...) argument, or a return value, before a yield)" + _WHAT_TO_DO
+        "function that calls create_all_and_stamp (as an `async with` item, the argument "
+        "of an awaited enter_async_context(...), or a return value, before a yield)" + _WHAT_TO_DO
     ]
+    # A star import after the def of the holder, or of the function given as the
+    # lifespan, unbinds it: the message names that line and says what to do.
+    assert main_problems("acl", _UNBOUND["a star import at the end"]) == [
+        "service acl: create_all_and_stamp is called in lifespan, which is not a function "
+        "the top level of app/main.py binds that name to: app/main.py line 11 runs `from "
+        "app.patches import *` after the def of lifespan, and it can bind any name; define "
+        "lifespan after the last star import, or extend the guard"
+    ]
+    assert main_problems("acl", _UNBOUND["a star import after the wrapper's def"]) == [
+        "service acl: the served app's lifespan is outer, which is not a function the top "
+        "level of app/main.py binds that name to: app/main.py line 6 runs `from "
+        "app.patches import *` after the def of outer, and it can bind any name; define "
+        "outer after the last star import, or extend the guard"
+    ]
+    # Rebound by anything else, after a star import or not, the holder's message names no
+    # star import.
+    for after in ("", "from app.patches import *\n"):
+        rebound = _GOOD_LIFESPAN + after + "lifespan = other\napp = FastAPI(lifespan=lifespan)\n"
+        assert main_problems("acl", rebound) == [
+            "service acl: create_all_and_stamp is called in lifespan, which is not a function "
+            "the top level of app/main.py binds that name to"
+        ], after
     assert main_problems("acl", _UNBOUND["an imported lifespan"]) == [
         "service acl: the served app's lifespan is internal_client_lifespan, not a function "
         "app/main.py defines at its top level" + _WHAT_TO_DO
