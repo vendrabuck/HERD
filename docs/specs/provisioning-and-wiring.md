@@ -37,7 +37,7 @@ gated by execution itself. The endpoint matrix is in [ROLES.md](../ROLES.md).
 | Admin | The same for any reservation, through the proxy; re-drive an ended reservation's pinned release rows (`POST /reservations/{id}/wiring/redrive-pinned-releases`, WIRE-RETRY-21) | Call execution's internal routes |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Reservations: read the layered wiring status and trigger a manual retry (section 7) | Anything else in this area; there is no internal write route besides retry |
-| The NATS consumer (no user) | Apply `reservation.wiring_changed`, tear down on terminal events; every driver run it makes is attributed to the nil UUID (WIRE-DRIVER-5) | Act on an event reservations does not corroborate (WIRE-GATE-2) |
+| The NATS consumer (no user) | Apply `reservation.wiring_changed`, tear down on terminal events; every wiring driver run it makes is attributed to the nil UUID with initiator `wiring` (WIRE-DRIVER-5, CFG-RUN-10); its dynamic-instance recipe steps run as the event's user, the reservation owner, with the hypervisor as device and initiator `dynamic_instance` (DYN-DESTROY-16) | Act on an event reservations does not corroborate (WIRE-GATE-2) |
 
 ## 3. Concepts and data
 
@@ -1615,7 +1615,7 @@ it fails, and counted as done only when the driver's own answer says so.
   message goes to the log only. An
   empty output is stored as JSON `null` on a login, a port or VLAN change, and a VLAN
   definition op, and as no output on a logout or a route call. The acting user is the
-  nil UUID. A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the
+  nil UUID and the initiator `wiring` (CFG-RUN-10). A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the
   op alone: the login and logout of its own session write none, and a failed login is
   recorded on the op's run as `driver login failed: <error>`, the login's last error.
   Every attempt hands the sandbox exactly the loaded driver path, the action, the
@@ -2170,8 +2170,8 @@ interface in section 8.15.
   (WIRE-RETRY-22), and 503 `Upstream service unavailable` (fixed text) when an inventory
   read fails during the apply, and logs one line with the action
   `wiring_pinned_release_redrive`, the reservation, the caller's id, and the count of
-  each outcome. Its driver runs are attributed to the nil UUID like every wiring run
-  (WIRE-DRIVER-5). \
+  each outcome. Its driver runs are attributed to the nil UUID with initiator `wiring`
+  like every wiring run (WIRE-DRIVER-5). \
   Enforced in: `services/execution/app/routers/executions.py` (`redrive_pinned_release_rows`) \
   Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_the_route_drives_the_rows_for_an_admin_and_relays_the_outcomes`, `test_the_route_refuses_anyone_but_an_admin`, `test_the_route_answers_503_when_an_inventory_read_fails`)
 - **WIRE-RETRY-25.** Each tick, before it drives any row, counts the reservations whose

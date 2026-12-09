@@ -186,6 +186,7 @@ async def _seed_failed_run() -> uuid.UUID:
             user_id=uuid.UUID(ADMIN_ID),
             status="FAILED",
             input_params={"method_kwargs": {}, "dry_run": False},
+            initiator="user",
         )
         session.add(run)
         await session.commit()

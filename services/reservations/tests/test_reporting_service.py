@@ -18,6 +18,7 @@ from app.schemas.reservation import (
 from app.services.reporting_service import (
     build_utilization_report,
     fetch_execution_run_count,
+    fetch_health_poll_run_count,
     fetch_user_groups_map,
     report_to_csv,
     rollup_by_group,
@@ -648,6 +649,78 @@ async def test_fetch_execution_run_count_returns_none_on_non_200():
         instance.get = AsyncMock(return_value=mock_resp)
         count = await fetch_execution_run_count(NOW - timedelta(days=1), NOW, "Bearer tok")
     assert count is None
+
+
+def _sent_params(instance) -> dict:
+    (call,) = instance.get.await_args_list
+    return call.kwargs["params"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_execution_run_count_leaves_out_polls_and_device_checks():
+    """OPS-REPORT-12 (issue #1937): the headline count asks execution for every run of
+    the window but the health polls' and the device checks', one run per page."""
+    mock_resp = httpx.Response(200, json={"items": [], "total": 7, "skip": 0, "limit": 1})
+    start = NOW - timedelta(days=1)
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        instance = mock_client_cls.return_value.__aenter__.return_value
+        instance.get = AsyncMock(return_value=mock_resp)
+        count = await fetch_execution_run_count(start, NOW, "Bearer tok")
+    assert count == 7
+    assert _sent_params(instance) == {
+        "created_after": start.isoformat(),
+        "created_before": NOW.isoformat(),
+        "limit": 1,
+        "exclude_initiator": ["health_poll", "device_check"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_health_poll_run_count_asks_for_the_polls_only():
+    mock_resp = httpx.Response(200, json={"items": [], "total": 1440, "skip": 0, "limit": 1})
+    start = NOW - timedelta(days=1)
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        instance = mock_client_cls.return_value.__aenter__.return_value
+        instance.get = AsyncMock(return_value=mock_resp)
+        count = await fetch_health_poll_run_count(start, NOW, "Bearer tok")
+    assert count == 1440
+    assert _sent_params(instance) == {
+        "created_after": start.isoformat(),
+        "created_before": NOW.isoformat(),
+        "limit": 1,
+        "initiator": ["health_poll"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fetch", "action"),
+    [
+        (fetch_execution_run_count, "execution_run_count_unusable"),
+        (fetch_health_poll_run_count, "health_poll_run_count_unusable"),
+    ],
+    ids=["run-count", "health-poll"],
+)
+async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, action, caplog):
+    assert await fetch(NOW - timedelta(days=1), NOW, None) is None
+    answers = [
+        httpx.Response(200, json=[1]),
+        httpx.Response(200, json={"total": "7"}),
+        httpx.Response(200, json={"total": 7.0}),
+        httpx.Response(200, json={"total": 7.5}),
+        httpx.Response(200, json={"total": True}),
+        httpx.Response(200, json={"total": False}),
+        httpx.Response(200, json={"total": None}),
+        httpx.Response(200, json={}),
+        httpx.Response(500, text="down"),
+    ]
+    for answer in answers:
+        with patch("httpx.AsyncClient") as mock_client_cls:
+            instance = mock_client_cls.return_value.__aenter__.return_value
+            instance.get = AsyncMock(return_value=answer)
+            assert await fetch(NOW - timedelta(days=1), NOW, "Bearer tok") is None
+    (record,) = [r for r in caplog.records if getattr(r, "action", None) == action]
+    assert record.reason == "wrong_type"
 
 
 def test_rollup_by_group_buckets_users_into_groups():

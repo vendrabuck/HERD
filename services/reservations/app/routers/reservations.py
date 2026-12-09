@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -46,6 +47,7 @@ from app.services.reporting_service import (
     build_utilization_report,
     fetch_execution_run_count,
     fetch_fleet_devices,
+    fetch_health_poll_run_count,
     fetch_user_groups_map,
     report_to_csv,
     rollup_by_group,
@@ -380,7 +382,11 @@ async def get_utilization_report(
         raise HTTPException(status_code=422, detail=str(exc))
     except TransitGearUnavailable:
         raise HTTPException(status_code=503, detail={"error": "transit_gear_unavailable"})
-    report.execution_run_count = await fetch_execution_run_count(start, end, auth_header)
+    # The two run counts are asked of execution at once (OPS-REPORT-12, issue #1937).
+    report.execution_run_count, report.health_poll_run_count = await asyncio.gather(
+        fetch_execution_run_count(start, end, auth_header),
+        fetch_health_poll_run_count(start, end, auth_header),
+    )
     user_ids = [b.user_id for b in report.by_user]
     user_groups = await fetch_user_groups_map(user_ids, auth_header)
     report.by_group = rollup_by_group(report.by_user, user_groups)

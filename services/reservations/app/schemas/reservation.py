@@ -639,7 +639,11 @@ class UtilizationReport(BaseModel):
     by_topology_type: list[TopologyTypeBucket] = []
     by_day: list[DayBucket] = []
     by_group: list[GroupBucket] = []
+    # The runs created in the window that HERD's own health polls and device checks
+    # did not start, and the health polls' own runs (OPS-REPORT-12); each None when
+    # execution could not answer.
     execution_run_count: int | None = None
+    health_poll_run_count: int | None = None
     # None when the inventory service could not be reached; the rest of the
     # report is still served (same degrade contract as execution_run_count).
     fleet: FleetSection | None = None

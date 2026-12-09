@@ -47,6 +47,7 @@ async def _create_run(db, **overrides):
         "action": "login",
         "user_id": USER_ID,
         "input_params": {"HERD_ip_address": "10.0.1.50"},
+        "initiator": "user",
     }
     defaults.update(overrides)
     return await create_execution_run(db, **defaults)

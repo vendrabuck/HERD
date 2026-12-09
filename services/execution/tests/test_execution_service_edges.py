@@ -103,6 +103,7 @@ async def test_insert_command_log_all_rows_without_command_returns_zero(db):
         user_id=USER_ID,
         status="SUCCESS",
         input_params={},
+        initiator="user",
     )
     db.add(run)
     await db.commit()
@@ -129,6 +130,7 @@ async def test_list_execution_runs_created_after_and_before(db):
             status="SUCCESS",
             input_params={},
             created_at=base + timedelta(days=offset_days),
+            initiator="user",
         )
         db.add(run)
     await db.commit()
@@ -178,11 +180,7 @@ async def test_run_driver_action_driver_package_error_records_failed(db, monkeyp
     )
 
     run = await run_driver_action(
-        db,
-        _device_data(),
-        _template_data(),
-        "status",
-        USER_ID,
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
     )
     assert run.status == "FAILED"
     # The row stores only a fixed, HERD-authored class-name string (issue
@@ -205,12 +203,7 @@ async def test_run_driver_action_dry_run_refused_records_failed(db, monkeypatch)
     monkeypatch.setattr(ex_service, "execute_driver_method", MagicMock(side_effect=_refuse))
 
     run = await run_driver_action(
-        db,
-        _device_data(),
-        _template_data(),
-        "status",
-        USER_ID,
-        dry_run=True,
+        db, _device_data(), _template_data(), "status", USER_ID, dry_run=True, initiator="user"
     )
     assert run.status == "FAILED"
     assert "dry-run refused" in run.error
@@ -243,7 +236,9 @@ async def test_run_driver_action_command_log_failure_swallowed(db, monkeypatch):
         AsyncMock(side_effect=RuntimeError("insert failed")),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "SUCCESS"
     assert run.duration_ms == 7
 
@@ -273,7 +268,9 @@ async def test_run_driver_action_driver_result_failure_records_failed(db, monkey
         ),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "FAILED"
     assert run.error == "mock injected failure on connect_ports"
     assert run.output is not None
@@ -292,7 +289,9 @@ async def test_run_driver_action_driver_result_failure_without_error_message(db,
         MagicMock(return_value={"success": True, "output": {"success": False}, "duration_ms": 3}),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "FAILED"
     assert run.error == "driver reported failure"
 
@@ -319,7 +318,9 @@ async def test_run_driver_action_bare_data_output_stays_success(db, monkeypatch)
         ),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "SUCCESS"
     assert run.error is None
 
@@ -360,7 +361,9 @@ async def test_run_driver_action_falsy_success_value_records_failed(db, monkeypa
         ),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "FAILED"
     assert run.error == "driver reported failure"
 
@@ -398,7 +401,9 @@ async def test_run_driver_action_raised_exception_stores_class_name_only(db, mon
         ),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "FAILED"
     assert run.error == "driver raised AttributeError"
     # The secret-looking substring must not leak into anything persisted.
@@ -431,7 +436,9 @@ async def test_run_driver_action_raised_exception_logs_full_text_with_run_id(
     )
 
     with caplog.at_level("ERROR"):
-        run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+        )
 
     assert run.status == "FAILED"
     matching = [r for r in caplog.records if getattr(r, "run_id", None) == str(run.id)]
@@ -470,7 +477,9 @@ async def test_run_driver_action_returned_failure_keeps_driver_message(db, monke
         ),
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
     assert run.status == "FAILED"
     assert run.error == "vtysh: command rejected"
 
@@ -522,6 +531,7 @@ async def test_configure_accepts_commands_when_driver_publishes_schema(db, monke
         "configure",
         USER_ID,
         method_kwargs={"commands": ["ip route 192.0.2.0/24 blackhole"]},
+        initiator="user",
     )
     assert run.status == "SUCCESS"
 
@@ -551,7 +561,13 @@ async def test_run_driver_action_start_log_omits_method_kwargs_values(db, monkey
 
     with caplog.at_level("INFO"):
         run = await run_driver_action(
-            db, _device_data(), _template_data(), "configure", USER_ID, method_kwargs=method_kwargs
+            db,
+            _device_data(),
+            _template_data(),
+            "configure",
+            USER_ID,
+            method_kwargs=method_kwargs,
+            initiator="user",
         )
     assert run.status == "SUCCESS"
 
@@ -584,6 +600,7 @@ async def test_configure_registry_fallback_when_no_published_schema(db, monkeypa
         "configure",
         USER_ID,
         method_kwargs={"hostname": "mgmt"},
+        initiator="user",
     )
     assert ok.status == "SUCCESS"
 
@@ -597,6 +614,7 @@ async def test_configure_registry_fallback_when_no_published_schema(db, monkeypa
             "configure",
             USER_ID,
             method_kwargs={"commands": ["ip route 192.0.2.0/24 blackhole"]},
+            initiator="user",
         )
     assert exc.value.status_code == 422
 
@@ -629,6 +647,7 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
             "configure",
             USER_ID,
             method_kwargs={"hostname": "mgmt"},
+            initiator="user",
         )
     assert ok.status == "SUCCESS"
     (record,) = [
@@ -651,6 +670,7 @@ async def test_configure_unsafe_published_schema_falls_back_to_registry(db, monk
             "configure",
             USER_ID,
             method_kwargs={"commands": ["ip route 192.0.2.0/24 blackhole"]},
+            initiator="user",
         )
     assert exc.value.status_code == 422
 
@@ -683,6 +703,7 @@ async def test_configure_validation_runs_after_load_driver(db, monkeypatch):
         "configure",
         USER_ID,
         method_kwargs={"commands": ["ip route 192.0.2.0/24 blackhole"]},
+        initiator="user",
     )
     assert calls.index("load") < calls.index("schema")
 
@@ -713,7 +734,7 @@ async def test_run_driver_action_start_log_emits_context_keys_not_values(db, mon
     }
 
     with caplog.at_level("INFO"):
-        run = await run_driver_action(db, device, template, "status", USER_ID)
+        run = await run_driver_action(db, device, template, "status", USER_ID, initiator="user")
     assert run.status == "SUCCESS"
 
     matching = [r for r in caplog.records if r.getMessage() == "Starting driver execution"]
@@ -757,7 +778,9 @@ async def test_run_driver_action_unexpected_load_error_records_failed(db, monkey
         ),
     )
     with caplog.at_level("ERROR"):
-        run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+        )
 
     assert run.status == "FAILED"
     assert run.error == "execution failed: IntegrityError"
@@ -777,7 +800,9 @@ async def test_run_driver_action_unexpected_sandbox_error_records_failed(db, mon
         ex_service, "execute_driver_method", MagicMock(side_effect=OSError("fork failed"))
     )
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
 
     assert run.status == "FAILED"
     assert run.error == "execution failed: OSError"
@@ -796,6 +821,7 @@ async def test_fail_run_unexpected_keeps_a_final_status(db):
         user_id=USER_ID,
         status="SUCCESS",
         input_params={},
+        initiator="user",
     )
     db.add(run)
     await db.commit()
@@ -879,6 +905,7 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
         port_a="1/1",
         port_b="1/2",
         method_kwargs={"speed": "10g"},
+        initiator="user",
     )
 
     runs = await read_runs(TestSessionLocal)
@@ -928,7 +955,9 @@ async def test_dry_run_refused_run_carries_both_timestamps(db, monkeypatch):
         raise DryRunRefused("driver does not advertise dry-run support")
 
     _drive_with(monkeypatch, _refuse)
-    await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID, dry_run=True)
+    await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, dry_run=True, initiator="user"
+    )
 
     (run,) = await read_runs(TestSessionLocal)
     assert (run.status, run.output, run.error) == (
@@ -953,7 +982,9 @@ async def test_manual_run_stores_the_transcript_rows_with_their_exit_status(db, 
     ]
     _drive_with(monkeypatch, SandboxRecorder(transcript=transcript))
 
-    run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+    run = await run_driver_action(
+        db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+    )
 
     rows = await ex_service.list_command_log(db, run.id)
     assert [(r.seq, r.command, r.response, r.exit_status) for r in rows] == [
@@ -980,7 +1011,9 @@ async def test_driver_load_failure_log_names_the_cause_class(db, monkeypatch, ca
 
     monkeypatch.setattr(ex_service, "load_driver", _load)
     with caplog.at_level("ERROR"):
-        run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+        )
 
     expected = "ConnectionRefusedError" if wrapped else "DriverPackageError"
     assert (run.status, run.error) == ("FAILED", f"driver load failed: {expected}")
@@ -1019,6 +1052,7 @@ async def test_configure_refusal_names_the_device_on_both_validation_paths(
             "configure",
             USER_ID,
             method_kwargs={"commands": ["ip route 192.0.2.0/24 blackhole"]},
+            initiator="user",
         )
 
     assert exc.value.status_code == 422
@@ -1047,7 +1081,9 @@ async def test_child_failure_stderr_is_logged_only_without_a_structured_line(
     _drive_with(monkeypatch, MagicMock(return_value=result))
 
     with caplog.at_level("ERROR"):
-        run = await run_driver_action(db, _device_data(), _template_data(), "status", USER_ID)
+        run = await run_driver_action(
+            db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
+        )
 
     lines = [r.getMessage() for r in caplog.records if "stderr-marker-61" in r.getMessage()]
     if structured:

@@ -168,12 +168,14 @@
         "duration_ms": "anyOf",
         "error": "anyOf",
         "id": "string",
+        "initiator": "#/components/schemas/RunInitiator",
         "input_params": "object",
         "input_params_withheld": "boolean",
         "output": "anyOf",
         "port_a": "anyOf",
         "port_b": "anyOf",
         "reservation_id": "anyOf",
+        "retried_by": "anyOf",
         "started_at": "anyOf",
         "status": "string",
         "user_id": "string"
@@ -185,6 +187,7 @@
         "driver_id",
         "driver_sha256",
         "id",
+        "initiator",
         "input_params",
         "status",
         "user_id"
@@ -239,6 +242,11 @@
         "total"
       ],
       "type": "object"
+    },
+    "RunInitiator": {
+      "properties": {},
+      "required": [],
+      "type": "string"
     },
     "SchemaReport": {
       "properties": {

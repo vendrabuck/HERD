@@ -95,6 +95,7 @@ async def test_runs_list_breaks_created_at_ties_by_id(client, limit):
                     user_id=uuid.uuid4(),
                     input_params={},
                     created_at=created,
+                    initiator="user",
                 )
             )
             await session.flush()
