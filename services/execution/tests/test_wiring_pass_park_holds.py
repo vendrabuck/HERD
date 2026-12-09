@@ -297,7 +297,9 @@ async def _run_pass(pass_name: str, on_call) -> None:
     terminal teardown of RES, with `_run_driver_with_retry` answered by `on_call`
     (awaited with the action and the method kwargs before the call succeeds)."""
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         await on_call(action, method_kwargs)
         return True, 1, None, SUCCESS
 
@@ -671,7 +673,9 @@ async def test_a_failed_reconcile_removal_clears_the_hold_for_the_next_tick(laye
     (WIRE-STALE-4), not after a whole budget."""
     row_id = await _seed_case("reconcile", layer)
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         if _is_row_call(layer, action, method_kwargs):
             return False, 3, "boom", None
         return True, 1, None, SUCCESS
@@ -902,7 +906,9 @@ async def _reconcile_lone_stale_row(layer: str, *, load_error=None, login_error=
     row_id = await _seed(layer, ahead=False)
     calls: list[str] = []
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         calls.append(action)
         if action == "login" and login_error is not None:
             return False, 3, login_error, None
@@ -1029,7 +1035,9 @@ async def _run_teardown(on_call) -> None:
     """The terminal teardown of RES, with `_run_driver_with_retry` answered by
     `on_call(action, method_kwargs, switch id)` before the call succeeds."""
 
-    async def _driver(driver_path, action, context, password_keys, method_kwargs=None):
+    async def _driver(
+        driver_path, action, context, password_keys, method_kwargs=None, *, device_id
+    ):
         await on_call(action, method_kwargs, _switch_of(context))
         return True, 1, None, SUCCESS
 
