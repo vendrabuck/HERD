@@ -30,7 +30,7 @@ from app.services.ai_client import (
 from app.services.cabling_client import CablingUnavailableError
 from app.services.generator import CABLING_UNAVAILABLE_DETAIL, INVENTORY_UNAVAILABLE_DETAIL
 from app.services.inventory_client import InventorySummary, InventoryUnavailableError
-from app.services.llm_provider import ProviderResponse, ToolUseBlock, Usage
+from app.services.llm_provider import ProviderResponse, TextBlock, ToolUseBlock, Usage
 from app.services.providers.anthropic_provider import AnthropicProvider
 from fastapi import HTTPException
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES
@@ -806,6 +806,36 @@ async def test_generate_answers_502_for_a_proposal_nested_too_deep_and_meters_it
     _override_inventory({"EX3400": 1})
     _override_resolver(monkeypatch)
     provider = _ProposalProvider(_proposal_nested(levels))
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    assert resp.status_code == 502
+    assert resp.json() == {"detail": "AI returned no usable response"}
+    async with _TestSessionLocal() as db:
+        assert await usage_repo.get_today_total(db, uuid.UUID(_USER_ID)) == 30
+
+
+class _TextProposalProvider:
+    """The real AIClient's provider: a reply holding only `text`, no tool call."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def call(self, **kwargs: Any) -> ProviderResponse:
+        return ProviderResponse([TextBlock(text=self.text)], "end_turn", Usage(10, 20), "scripted")
+
+
+async def test_generate_answers_502_for_a_text_proposal_past_the_json_parser_and_meters_it(
+    async_client, monkeypatch
+):
+    """Issue #1914 (AI-GEN-17): text nested 20000 levels deep, past what the JSON
+    parser can read, is no usable answer, a 502 with the tokens metered, never the
+    bare `AI call failed` with nothing metered that its RecursionError gave."""
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1000)
+    _override_inventory({"EX3400": 1})
+    _override_resolver(monkeypatch)
+    provider = _TextProposalProvider('{"k":' * 20000 + "{}" + "}" * 20000)
     app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:

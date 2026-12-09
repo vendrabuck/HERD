@@ -619,12 +619,14 @@ class AIClient:
                 return _bounded_proposal(block.input, resp.usage), resp.usage
 
         # Fall back to parsing any text block as JSON (defensive; should not happen
-        # when tool_choice forces a tool call).
+        # when tool_choice forces a tool call). Text nested past the JSON parser's
+        # own limit raises RecursionError: like text that is not JSON, it is no
+        # candidate (issue #1914, AI-GEN-17).
         for block in resp.content:
             if isinstance(block, TextBlock):
                 try:
                     parsed = json.loads(block.text)
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, RecursionError):
                     continue
                 return _bounded_proposal(parsed, resp.usage), resp.usage
 
@@ -858,8 +860,8 @@ class AIClient:
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
             # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
             # history resent below and the stored segment) holds a placeholder for
-            # an input nested too deep; the dispatcher gets the input as sent and
-            # refuses it before any handler runs.
+            # an input with an argument nested too deep; the dispatcher gets the
+            # input as sent and refuses it at dispatch, before any handler runs.
             kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_iteration",
@@ -1060,8 +1062,8 @@ class AIClient:
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
             # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
             # history resent below and the stored segment) holds a placeholder for
-            # an input nested too deep; the dispatcher gets the input as sent and
-            # refuses it before any handler runs.
+            # an input with an argument nested too deep; the dispatcher gets the
+            # input as sent and refuses it at dispatch, before any handler runs.
             kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_stream_iteration",

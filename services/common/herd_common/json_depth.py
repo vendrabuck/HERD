@@ -32,8 +32,9 @@ Who uses it:
   (`driver_loader.CONFIG_SCHEMA_MAX_DEPTH`, CFG-SCHEMA-14), measured with
   `nested_deeper_than`: a deeper schema is stored, and a stored one read, as none;
 - ai-orchestrator, for model output rather than a caller's: an assistant tool call
-  whose input is deeper is refused before dispatch and kept with a placeholder input
-  (AI-TOOL-14), and a deeper topology proposal is no usable answer (AI-GEN-17).
+  with an argument nested deeper is refused at dispatch, before any handler runs, and
+  kept with a placeholder input (AI-TOOL-14), and a deeper topology proposal is no
+  usable answer (AI-GEN-17).
 
 A row stored before the bound existed may be deeper. Inventory's device and port
 answers, execution's run answers, and user-profile's preferences answers read a stored

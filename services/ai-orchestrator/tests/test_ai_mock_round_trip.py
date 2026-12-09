@@ -477,17 +477,21 @@ async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, m
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
-async def test_stack_twin_the_deep_script_is_refused_before_dispatch(ai, provider, streaming):
+async def test_stack_twin_the_deep_script_is_refused_at_dispatch(ai, provider, streaming):
     """tests/integration/test_ai_assistant_tools.py::
     test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock (issue #1914): the
     provider's SDK parses the deep tool call, the real dispatcher refuses it before
     the device scope check (it has no upstream here, so a read would fail
     differently), the model reads the refusal, and the kept call holds the
     placeholder. Streaming covers the Anthropic provider's own stream and the OpenAI
-    provider's fallback to the buffered loop. The calls are 5000 levels deep, except
-    on the Anthropic stream: its SDK's incremental JSON parser takes at most 200
-    levels, and a deeper call fails there as an AIError before any dispatch."""
-    refusal = "get_device input is nested deeper than 63 levels; call it again with a flatter input"
+    provider's fallback to the buffered loop. The calls are 5000 levels deep, the
+    input itself level 1, except on the Anthropic stream: its SDK's incremental JSON
+    parser fails on a call nested past about 200 levels (201 parses, 202 does not),
+    as an AIError before any dispatch, so the call there is 200 levels deep."""
+    refusal = (
+        "an argument of get_device is nested deeper than 63 levels; "
+        "call it again with a flatter value"
+    )
     levels = 200 if streaming and provider[0] == "anthropic" else 5000
     dispatcher = ToolDispatcher(token="t", reservation_id=uuid.uuid4())
     messages = _seed_question(f"herd-ai-mock:deep {levels} {DEVICE}")
@@ -516,7 +520,10 @@ async def test_stack_twin_the_deep_script_is_refused_before_dispatch(ai, provide
     assert kept.name == "get_device"
     assert kept.input == {
         "withheld": True,
-        "note": "HERD withheld this tool call's input because it is nested deeper than 63 levels.",
+        "note": (
+            "HERD withheld this tool call's input because an argument of it is nested "
+            "deeper than 63 levels."
+        ),
     }
 
 

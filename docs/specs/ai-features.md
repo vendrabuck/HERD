@@ -329,11 +329,19 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   proposal itself level 1, whether the `propose_topology` call's input or the JSON of the
   text fallback of AI-GEN-8, is no usable answer: the route answers 502
   `AI returned no usable response` with no repair attempt, and the tokens the call
-  reported are metered (AI-GEN-14). Before issue #1914 a proposal past about 255 levels
-  was answered through the response model, whose serializer refuses a value nested past
-  255 levels, and the route answered 500 with nothing metered. \
+  reported are metered (AI-GEN-14). A text block nested past the JSON parser's own
+  limit, about 10000 levels, is no candidate, like text that is not JSON (AI-GEN-8):
+  the fallback reads on, and with no other candidate the route answers the same metered
+  502. Before issue #1914 a proposal past about 255 levels was answered through the
+  response model, whose serializer refuses a value nested past 255 levels, and the route
+  answered 500 with nothing metered; a text block past the parser's limit answered 502
+  `AI call failed` with nothing metered. A `propose_topology` call nested past the
+  parser's limit never reaches this rule: the Anthropic SDK cannot read the response,
+  a failed call with no usage read, answered 502 `AI returned no usable response` with
+  nothing of that call metered, and the OpenAI-compatible provider reads the call's
+  arguments as `{}` (AI-TOOL-14), which AI-GEN-7 answers. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`propose_topology`, `_bounded_proposal`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_a_proposal_at_the_bound_is_returned`, `test_a_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_at_the_bound_is_returned`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_answers_502_for_a_proposal_nested_too_deep_and_meters_it`, `test_generate_answers_a_proposal_at_the_depth_bound`)
+  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_a_proposal_at_the_bound_is_returned`, `test_a_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_at_the_bound_is_returned`, `test_a_text_proposal_past_the_json_parser_is_no_usable_answer`, `test_the_text_fallback_reads_on_past_a_text_the_json_parser_cannot_read`, `test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_answers_502_for_a_proposal_nested_too_deep_and_meters_it`, `test_generate_answers_a_proposal_at_the_depth_bound`, `test_generate_answers_502_for_a_text_proposal_past_the_json_parser_and_meters_it`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -1334,27 +1342,42 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (section 13). The stored rows are never changed. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`load_messages`, `_mask_replayed_tool_results`); `services/ai-orchestrator/app/services/tools.py` (`mask_replayed_tool_result`, `REPLAY_WITHHELD_NOTE`) \
   Pinned by: `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_a_conversation_stored_before_masking_is_masked_when_it_is_resent`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_a_replayed_result_is_masked_as_a_structure_or_as_text`, `test_a_cut_replayed_result_is_masked_through_its_escapes`, `test_a_replayed_documentation_result_is_resent_as_stored`, `test_a_replayed_result_that_is_not_text_is_withheld`, `test_a_replayed_result_whose_masking_fails_is_withheld`)
-- **AI-TOOL-14.** A tool call whose input nests deeper than `JSON_OBJECT_MAX_DEPTH` (63)
-  levels, the input itself level 1 and objects and arrays alike counted, is refused at
-  dispatch before the device-scope check of AI-TOOL-11 reads it and before any handler
-  runs, with the tool error `<tool> input is nested deeper than 63 levels; call it again
-  with a flatter input`, which names only the tool and the bound; the write and
+- **AI-TOOL-14.** A tool call with an argument nested deeper than `JSON_OBJECT_MAX_DEPTH`
+  (63) levels, the argument itself level 1 and objects and arrays alike counted (the
+  input holding the arguments nested deeper than 64 levels), is refused at dispatch,
+  before the device-scope check of AI-TOOL-11 reads it and before any handler runs,
+  with the tool error `an argument of <tool> is nested deeper than 63 levels; call it
+  again with a flatter value`, which names only the tool and the bound; the write and
   documentation gates and the unknown-tool refusal are judged first, so the name in it
-  is always one of HERD's tools. Its `tool_calls` entry carries the refusal as `error`
-  and an empty argument summary. Wherever the turn keeps the call, the history resent
-  to the provider in the same turn and the stored `ASSISTANT` message, its input is
-  replaced by `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}` with its id and
-  name kept, so the refusal still pairs with it and the stored turn replays to either
-  provider; this holds for a call in every reply the loop keeps, a reply that ends the
-  loop and the closing reply after the iteration cap included. The turn is stored and
-  answers as any other (issue #1914; before, a call past about 490 levels made saving
-  the turn raise, the buffered route answered 500 and the streaming route an `error`
-  frame, and the turn, with the record of any write that had landed, was lost). The
-  write itself never fails on depth: a tool_use block deeper than the bound that
-  reaches it anyway is stored with the same placeholder and logs one WARNING,
-  `ai_tool_input_withheld_at_persistence`. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `tool_input_too_deep_refusal`, `withhold_deep_tool_inputs`, `TOOL_INPUT_WITHHELD_NOTE`); `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/conversation_repo.py` (`_blocks_to_json`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`, `test_the_forced_closing_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_before_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
+  is always one of HERD's tools. An argument at the bound runs: a `config_payload` of
+  63 levels, which inventory takes as a configuration version's `config` (INV-COL-7),
+  reaches inventory whole. Its `tool_calls` entry carries the refusal as `error` and an
+  empty argument summary. Wherever the turn keeps the call, the history resent to the
+  provider in the same turn and the stored `ASSISTANT` message, its input is replaced by
+  `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}` with its id and name kept; one
+  test, `tool_input_too_deep`, decides both the refusal and the placeholder, so a call
+  that ran is never kept withheld and a refused one never kept whole. The placeholder
+  holds for a call in every reply the loop keeps, a reply that ends the loop and the
+  closing reply after the iteration cap included. A call that has a result still pairs
+  with it under the placeholder, so for such calls the stored turn replays to either
+  provider; a tool call in a reply that ends the loop gets no result, at any depth, and
+  this rule claims no replay for it. The turn is stored and answers as any other (issue
+  #1914; before, a call past about 490 levels made saving the turn raise, the buffered
+  route answered 500 and the streaming route an `error` frame, and the turn, with the
+  record of any write that had landed, was lost). The write itself never fails on
+  depth: a tool_use block the same test holds that reaches it anyway is stored with the
+  same placeholder and logs one WARNING, `ai_tool_input_withheld_at_persistence`. A
+  call nested deeper than a provider's SDK can read never reaches dispatch: the
+  Anthropic provider's stream fails on a tool call nested past about 200 levels, the
+  input itself level 1 (201 parses), and a buffered Anthropic response nested past the
+  JSON parser's limit, about 10000 levels, fails to parse; either is a failed provider
+  call (`AIError`), answered by the error rules of AI-TURN-5 and AI-TURN-6 or AI-STREAM-4:
+  rolled back with no side effect, or kept as an incomplete turn when a write had landed.
+  An OpenAI-compatible call whose arguments nest past that limit is read as no arguments
+  (`{}`, logged as `openai_tool_arguments_malformed` with `error_kind`
+  `RecursionError`) and dispatched as such. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `tool_input_too_deep`, `TOOL_INPUT_MAX_DEPTH`, `tool_input_too_deep_refusal`, `withhold_deep_tool_inputs`, `TOOL_INPUT_WITHHELD_NOTE`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`); `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/conversation_repo.py` (`_blocks_to_json`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_the_dispatcher_refuses_exactly_the_calls_kept_withheld`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`, `test_the_forced_closing_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_a_config_payload_at_the_bound_reaches_inventory_whole`, `test_a_config_payload_past_the_bound_is_refused_with_no_request`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_at_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are

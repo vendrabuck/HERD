@@ -21,10 +21,12 @@ arguments (CFG-EXEC-8), and marks the result with `redacted` and a fixed note.
 A result that cannot be masked is withheld, never sent as stored: a tool result
 reaches the model provider and is stored in assistant_messages.content_blocks.
 
-Tool input depth (issue #1914, AI-TOOL-14): a tool call whose input nests deeper
-than `JSON_OBJECT_MAX_DEPTH` levels is refused in dispatch() before any handler
-runs, and `withhold_deep_tool_inputs` puts a fixed placeholder in place of that
-input wherever the call is kept (the history the loop resends, the stored turn).
+Tool input depth (issue #1914, AI-TOOL-14): a tool call with an argument nested
+deeper than `JSON_OBJECT_MAX_DEPTH` levels is refused at dispatch, before any
+handler runs, and `withhold_deep_tool_inputs` puts a fixed placeholder in place of
+that call's input wherever the call is kept (the history the loop resends, the
+stored turn). Both judge the call with `tool_input_too_deep`, so a call that ran is
+never kept withheld and a refused one is never kept whole.
 """
 
 from __future__ import annotations
@@ -624,34 +626,50 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
         return json.dumps({"withheld": True, "note": REPLAY_WITHHELD_NOTE})
 
 
+# A tool call's input is one level above its arguments, so an argument nested at
+# most JSON_OBJECT_MAX_DEPTH levels deep (the argument itself level 1) leaves the
+# input at most one level deeper: a `config_payload` inventory accepts whole as a
+# configuration version's `config` (INV-COL-7) is never refused here.
+TOOL_INPUT_MAX_DEPTH = JSON_OBJECT_MAX_DEPTH + 1
+
 TOOL_INPUT_WITHHELD_NOTE = (
-    "HERD withheld this tool call's input because it is nested deeper than "
-    f"{JSON_OBJECT_MAX_DEPTH} levels."
+    "HERD withheld this tool call's input because an argument of it is nested deeper "
+    f"than {JSON_OBJECT_MAX_DEPTH} levels."
 )
 
 
+def tool_input_too_deep(tool_input: Any) -> bool:
+    """Whether an argument of a tool call nests deeper than `JSON_OBJECT_MAX_DEPTH`
+    levels, the argument itself level 1 (issue #1914, AI-TOOL-14), measured on the
+    whole input as nesting deeper than `TOOL_INPUT_MAX_DEPTH` levels, which for an
+    object input is the same test. The ONE test of the rule: dispatch() refuses a
+    call it holds, and `withhold_deep_tool_inputs` keeps such a call with the
+    placeholder, so a call that ran is never kept withheld and a refused call is
+    never kept whole."""
+    return nested_deeper_than(tool_input, TOOL_INPUT_MAX_DEPTH)
+
+
 def tool_input_too_deep_refusal(tool_name: str) -> str:
-    """The tool error for a call whose input nests deeper than `JSON_OBJECT_MAX_DEPTH`
-    levels (issue #1914, AI-TOOL-14). It names the tool and the bound, never the
-    input; dispatch() builds it only for a tool HERD has a handler for, so the name
-    is always one of HERD's own."""
+    """The tool error for a call with an argument nested deeper than
+    `JSON_OBJECT_MAX_DEPTH` levels (issue #1914, AI-TOOL-14). It names the tool and
+    the bound, never the input; dispatch() builds it only for a tool HERD has a
+    handler for, so the name is always one of HERD's own."""
     return (
-        f"{tool_name} input is nested deeper than {JSON_OBJECT_MAX_DEPTH} levels; "
-        "call it again with a flatter input"
+        f"an argument of {tool_name} is nested deeper than {JSON_OBJECT_MAX_DEPTH} "
+        "levels; call it again with a flatter value"
     )
 
 
 def withhold_deep_tool_inputs(blocks: list[ContentBlock]) -> list[ContentBlock]:
-    """`blocks` as a new list in which every tool_use block whose input nests deeper
-    than `JSON_OBJECT_MAX_DEPTH` levels (the input itself level 1) is replaced by a
-    copy whose input is `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}`, the
-    shape a withheld replayed tool result takes (AI-TOOL-13); every other block is
-    kept as it is. The copy keeps the call's id and name, so its tool_result still
+    """`blocks` as a new list in which every tool_use block that `tool_input_too_deep`
+    holds is replaced by a copy whose input is
+    `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}`, the shape a withheld
+    replayed tool result takes (AI-TOOL-13); every other block is kept as it is. The
+    copy keeps the call's id and name, so its tool_result, when it has one, still
     pairs with it when the history is resent (issue #1914, AI-TOOL-14)."""
     return [
         replace(block, input={"withheld": True, "note": TOOL_INPUT_WITHHELD_NOTE})
-        if isinstance(block, ToolUseBlock)
-        and nested_deeper_than(block.input, JSON_OBJECT_MAX_DEPTH)
+        if isinstance(block, ToolUseBlock) and tool_input_too_deep(block.input)
         else block
         for block in blocks
     ]
@@ -759,10 +777,11 @@ class ToolDispatcher:
         documentation tools carry the same gate: a docs call with every source
         disabled is refused here, and a read_doc naming the web source while
         AI_DOCS_WEB_ENABLED is false is refused in the handler for the same
-        reason. An input nested deeper than JSON_OBJECT_MAX_DEPTH levels is
-        refused next, before the device scope check reads it and before any
-        handler runs, with a message naming only the tool and the bound, and
-        its argument summary is empty (issue #1914). A device-id argument
+        reason. A call with an argument nested deeper than JSON_OBJECT_MAX_DEPTH
+        levels (tool_input_too_deep) is refused next, before the device scope
+        check reads it and before any handler runs, with a message naming only
+        the tool and the bound, and its argument summary is empty (issue #1914).
+        A device-id argument
         outside the reservation's device list is refused here too, before the
         handler runs (_enforce_device_scope, issue #1054). The
         ToolError flows through the except branch into an is_error result the
@@ -788,7 +807,7 @@ class ToolDispatcher:
         error: str | None = None
         content: Any
         # Issue #1914 (AI-TOOL-14): measured once, before anything reads the input.
-        too_deep = nested_deeper_than(tool_input, JSON_OBJECT_MAX_DEPTH)
+        too_deep = tool_input_too_deep(tool_input)
         try:
             if tool_name in WRITE_TOOL_NAMES and not settings.ai_write_tools_enabled:
                 raise ToolError("write tools are disabled")

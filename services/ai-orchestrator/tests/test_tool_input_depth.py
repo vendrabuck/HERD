@@ -1,8 +1,10 @@
 """Issue #1914, unit: the depth bound on a model's tool input (AI-TOOL-14, AI-GEN-17).
 
-The bound is 63 levels, the input itself level 1, written here as literals rather than
-read from the product. Three input shapes are measured: objects in objects, arrays in
-an object, and the two alternating.
+The bound is 63 levels for each argument of a tool call, the argument itself level 1
+(the input holding it one level more), and 63 levels for a topology proposal, the
+proposal itself level 1, written here as literals rather than read from the product.
+Three argument shapes are measured: objects in objects, arrays in arrays, and the two
+alternating.
 """
 
 import json
@@ -23,39 +25,49 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolDispatcher, withhold_deep_tool_inputs
+from app.services.tools import ToolDispatcher, _summarise_args, withhold_deep_tool_inputs
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE = "33333333-3333-3333-3333-333333333333"
 PLACEHOLDER = {
     "withheld": True,
-    "note": "HERD withheld this tool call's input because it is nested deeper than 63 levels.",
+    "note": (
+        "HERD withheld this tool call's input because an argument of it is nested "
+        "deeper than 63 levels."
+    ),
 }
 SHAPES = ["dict", "list", "mixed"]
 TOO_DEEP = [64, 500, 5000]
 
 
+def _refusal(tool: str) -> str:
+    return (
+        f"an argument of {tool} is nested deeper than 63 levels; call it again with a flatter value"
+    )
+
+
 def _input(levels: int, shape: str) -> dict:
-    """A get_device input nested exactly `levels` deep, the input itself level 1."""
+    """A get_device input whose `nest` argument nests exactly `levels` deep, the
+    argument itself level 1 (the input is one level deeper)."""
     if shape == "dict":
         chain: object = {}
-        for _ in range(levels - 2):
+        for _ in range(levels - 1):
             chain = {"k": chain}
     elif shape == "list":
         chain = []
-        for _ in range(levels - 2):
+        for _ in range(levels - 1):
             chain = [chain]
     else:
         chain = {}
-        for index in range(levels - 2):
+        for index in range(levels - 1):
             chain = [chain] if index % 2 == 0 else {"k": chain}
     return {"device_id": DEVICE, "nest": chain}
 
 
-def test_the_input_builder_counts_the_input_as_level_one():
-    assert _input(4, "dict") == {"device_id": DEVICE, "nest": {"k": {"k": {}}}}
-    assert _input(4, "list") == {"device_id": DEVICE, "nest": [[[]]]}
-    assert _input(4, "mixed") == {"device_id": DEVICE, "nest": {"k": [{}]}}
+def test_the_input_builder_counts_the_argument_as_level_one():
+    assert _input(3, "dict") == {"device_id": DEVICE, "nest": {"k": {"k": {}}}}
+    assert _input(3, "list") == {"device_id": DEVICE, "nest": [[[]]]}
+    assert _input(3, "mixed") == {"device_id": DEVICE, "nest": {"k": [{}]}}
 
 
 # --- The dispatcher refuses before anything reads the input ------------------------
@@ -96,7 +108,7 @@ async def test_an_input_at_the_bound_reaches_the_handler(dispatcher_harness, sha
     assert handled == [tool_input]
     assert len(requests) == 1 and requests[0].endswith(f"/{RESERVATION_ID}")
     assert dispatcher.call_log[0].error is None
-    assert dispatcher.call_log[0].arguments_summary.startswith(f"device_id={DEVICE[:29]}")
+    assert dispatcher.call_log[0].arguments_summary == _summarise_args(tool_input) != ""
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -105,7 +117,7 @@ async def test_an_input_past_the_bound_is_refused_before_the_scope_check_and_han
     dispatcher_harness, levels, shape
 ):
     dispatcher, requests, handled = dispatcher_harness
-    refusal = "get_device input is nested deeper than 63 levels; call it again with a flatter input"
+    refusal = _refusal("get_device")
 
     result = await dispatcher.dispatch("get_device", _input(levels, shape))
 
@@ -148,6 +160,28 @@ async def test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing(
     assert json.loads(result["content"])["message"] == "write tools are disabled"
     assert requests == []
     assert dispatcher.call_log[0].arguments_summary == ""
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("levels", [1, 62, 63, 64, 65])
+async def test_the_dispatcher_refuses_exactly_the_calls_kept_withheld(
+    dispatcher_harness, levels, shape
+):
+    """One rule decides both: a call that ran is never kept with the placeholder, and
+    a call refused for depth is never kept whole."""
+    dispatcher, _requests, handled = dispatcher_harness
+    tool_input = _input(levels, shape)
+
+    result = await dispatcher.dispatch("get_device", tool_input)
+    [kept] = withhold_deep_tool_inputs(
+        [ToolUseBlock(id="toolu_1", name="get_device", input=tool_input)]
+    )
+
+    refused = result["is_error"]
+    assert refused is (levels > 63)
+    assert (handled == []) is refused
+    assert (kept.input == PLACEHOLDER) is refused
+    assert (kept.input is tool_input) is not refused
 
 
 # --- The kept form of a reply --------------------------------------------------------
@@ -365,3 +399,72 @@ async def test_a_text_proposal_at_the_bound_is_returned():
     proposal, _usage = await client.propose_topology(inventory_block="", user_prompt="x")
 
     assert proposal == _proposal(63)
+
+
+def _past_the_json_parser(levels: int = 20000) -> str:
+    """JSON text of objects nested `levels` deep, past what `json.loads` can read
+    (about 10000 levels), built as text since `json.dumps` cannot write it either."""
+    return '{"k":' * levels + "{}" + "}" * levels
+
+
+def test_the_text_past_the_parser_is_past_it():
+    with pytest.raises(RecursionError):
+        json.loads(_past_the_json_parser())
+
+
+async def test_a_text_proposal_past_the_json_parser_is_no_usable_answer():
+    """Text the JSON parser cannot read for depth is no candidate, as text that is not
+    JSON is not: no tool_use block, so no usable answer, with the call's tokens."""
+    text = TextBlock(text=_past_the_json_parser())
+    client = AIClient(provider=_Replies([_reply([text])]), max_tokens=64)
+
+    with pytest.raises(AIError) as raised:
+        await client.propose_topology(inventory_block="", user_prompt="x")
+
+    assert str(raised.value) == "AI did not return a tool_use block"
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == (1, 1)
+
+
+async def test_the_text_fallback_reads_on_past_a_text_the_json_parser_cannot_read():
+    deep = TextBlock(text=_past_the_json_parser())
+    usable = TextBlock(text=json.dumps(_proposal(5)))
+    client = AIClient(provider=_Replies([_reply([deep, usable])]), max_tokens=64)
+
+    proposal, _usage = await client.propose_topology(inventory_block="", user_prompt="x")
+
+    assert proposal == _proposal(5)
+
+
+async def test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call():
+    """A propose_topology call nested past the JSON parser's limit never reaches the
+    depth bound on the Anthropic provider: its SDK cannot read the response, and the
+    call fails with no usage read (AI-GEN-17)."""
+    import anthropic
+    import httpx2
+    from app.services.providers.anthropic_provider import AnthropicProvider
+
+    body = (
+        '{"id": "msg_1", "type": "message", "role": "assistant", "model": "m",'
+        ' "stop_reason": "tool_use", "stop_sequence": null,'
+        ' "usage": {"input_tokens": 1, "output_tokens": 1},'
+        ' "content": [{"type": "tool_use", "id": "t", "name": "propose_topology",'
+        ' "input": ' + _past_the_json_parser() + "}]}"
+    )
+    provider = AnthropicProvider(api_key="k", model="m")
+    provider._client = anthropic.AsyncAnthropic(
+        api_key="k",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(
+                lambda request: httpx2.Response(
+                    200, content=body, headers={"content-type": "application/json"}
+                )
+            )
+        ),
+    )
+    client = AIClient(provider=provider, max_tokens=64)
+
+    with pytest.raises(AIError) as raised:
+        await client.propose_topology(inventory_block="", user_prompt="x")
+
+    assert isinstance(raised.value.__cause__, RecursionError)
+    assert raised.value.usage is None

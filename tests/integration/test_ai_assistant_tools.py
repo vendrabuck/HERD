@@ -528,7 +528,10 @@ async def test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock(
     turn of the same conversation reads the device."""
     require_ai_mock()
     reservation, device = admin_reservation
-    refusal = "get_device input is nested deeper than 63 levels; call it again with a flatter input"
+    refusal = (
+        "an argument of get_device is nested deeper than 63 levels; "
+        "call it again with a flatter value"
+    )
 
     body = await _ask_on_the_mock(
         base_url, admin_token, reservation["id"], f"herd-ai-mock:deep 5000 {device['id']}"
