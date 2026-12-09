@@ -1,11 +1,23 @@
 """E2E tests for the reservations page."""
 
+import math
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
 import pytest
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from .conftest import api_request
+
 WAIT = 15
+
+# docker-compose.yml's default for RESERVATION_START_GRACE_SECONDS, the setting
+# that decides whether a new booking starts now or is scheduled.
+START_GRACE_COMPOSE_DEFAULT = "300"
 
 
 def test_reservations_page_loads(logged_in_browser, base_url):
@@ -104,3 +116,140 @@ def test_calendar_today_button_clickable(logged_in_browser, base_url):
     today.click()
     # Header still visible after clicking.
     assert today.is_displayed()
+
+
+# None when the element under the block's centre is the block or inside it,
+# else the start of the covering element's markup.
+_COVERED_AT_CENTRE_JS = """
+const r = arguments[0].getBoundingClientRect();
+const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+if (arguments[0].contains(hit)) return null;
+return hit ? hit.outerHTML.slice(0, 200) : "nothing";
+"""
+
+
+def _calendar_block(driver, purpose, timeout=WAIT):
+    """The calendar block whose title ends in this purpose (`<owner>: <purpose>`)."""
+    return WebDriverWait(driver, timeout).until(
+        EC.presence_of_element_located((By.XPATH, f"//button[contains(@title, ': {purpose}')]"))
+    )
+
+
+def _book(driver, device_id, purpose, start, end):
+    return api_request(
+        driver,
+        "POST",
+        "/reservations/",
+        json={
+            "device_ids": [device_id],
+            "purpose": purpose,
+            "start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+        },
+        allow_errors=True,
+    )
+
+
+def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_browser, base_url):
+    """Two reservations of one device over the same hour each show and each open (issue #1903).
+
+    The first is cancelled and the second booked over the same window, so the
+    device's calendar row holds two blocks over every instant of that hour. On
+    the old layout the second was drawn over the first, which could then be
+    neither seen nor clicked. Now each block is in its own lane: each is the
+    element under its own centre, a click there opens its own reservation, and
+    the two sit at different heights in the same row.
+
+    The window starts an hour past the stack's start grace, so both bookings
+    are scheduled, not started (RES-CREATE-11): each is created PENDING, with
+    no device status check, no inventory write, and nothing provisioned, and
+    holds only its window. The calendar opens on the browser's current week,
+    so the test goes forward a week at a time until the block shows, as often
+    as the window's distance needs. Both reservations are cancelled again in the
+    finally (a second cancel of a cancelled one changes nothing); the test
+    makes no topology or device, so there is nothing else to tear down.
+    """
+    driver = logged_in_browser
+    devices = api_request(
+        driver, "GET", "/inventory/devices?limit=100&dut_only=true", allow_errors=True
+    )
+    if devices.status_code != 200:
+        pytest.skip(f"cannot list devices: {devices.status_code}")
+    payload = devices.json()
+    items = payload.get("items", payload) if isinstance(payload, dict) else payload
+    candidates = [d for d in items if d.get("status") == "AVAILABLE" and d.get("exclusive", True)]
+    if not candidates:
+        pytest.skip("no available exclusive devices to reserve")
+
+    tag = uuid.uuid4().hex[:8]
+    purposes = [f"e2e 1903 first {tag}", f"e2e 1903 second {tag}"]
+    # A booking is scheduled (created PENDING, provisioned later) only when its
+    # start is more than the grace ahead of the service's clock; the grace has
+    # no upper bound, so it is read the way compose resolves it (the
+    # environment, with the repo-root .env the conftest loads, else the
+    # default) and the window starts an hour past it.
+    grace = int(os.getenv("RESERVATION_START_GRACE_SECONDS") or START_GRACE_COMPOSE_DEFAULT)
+    ahead = timedelta(seconds=grace) + timedelta(hours=1)
+    start = datetime.now(timezone.utc) + ahead
+    end = start + timedelta(hours=1)
+    created = []
+    try:
+        device_id = None
+        resp = None
+        for device in candidates[:10]:
+            resp = _book(driver, device["id"], purposes[0], start, end)
+            if resp.status_code == 201:
+                created.append(resp.json()["id"])
+                device_id = device["id"]
+                break
+        if device_id is None:
+            pytest.skip(
+                f"no available device is free from {start.isoformat()} for an hour: "
+                f"the last booking answered {resp.status_code} {resp.text}"
+            )
+
+        api_request(driver, "DELETE", f"/reservations/{created[0]}")
+        second = _book(driver, device_id, purposes[1], start, end)
+        assert second.status_code == 201, second.text
+        created.append(second.json()["id"])
+
+        driver.get(f"{base_url}/reservations/calendar")
+        WebDriverWait(driver, WAIT).until(
+            EC.presence_of_element_located((By.XPATH, "//button[normalize-space()='Today']"))
+        )
+        # The window begins in the browser's current week or in one of the next
+        # ceil(ahead / 7 days) weeks.
+        weeks_ahead = math.ceil(ahead / timedelta(days=7))
+        for week in range(weeks_ahead + 1):
+            try:
+                _calendar_block(driver, purposes[1])
+                break
+            except TimeoutException:
+                if week == weeks_ahead:
+                    raise
+                driver.find_element(By.XPATH, "//button[normalize-space()='Next']").click()
+
+        blocks = [_calendar_block(driver, p) for p in purposes]
+        rows = [b.find_element(By.XPATH, "./..") for b in blocks]
+        assert rows[0] == rows[1], "the two blocks are not in one device row"
+        assert blocks[0].location["x"] == blocks[1].location["x"]
+        assert blocks[0].location["y"] != blocks[1].location["y"], (
+            "the two blocks are drawn at the same height"
+        )
+
+        for block, purpose in zip(blocks, purposes):
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", block)
+            covered = driver.execute_script(_COVERED_AT_CENTRE_JS, block)
+            assert covered is None, f"the block for {purpose!r} is covered at its centre: {covered}"
+            block.click()
+            dialog = WebDriverWait(driver, WAIT).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, "dialog[open]"))
+            )
+            WebDriverWait(driver, WAIT).until(lambda d: purpose in dialog.text)
+            dialog.find_element(By.CSS_SELECTOR, "button[aria-label='Close dialog']").click()
+            WebDriverWait(driver, WAIT).until(
+                lambda d: not d.find_elements(By.CSS_SELECTOR, "dialog[open]")
+            )
+    finally:
+        for reservation_id in created:
+            api_request(driver, "DELETE", f"/reservations/{reservation_id}", allow_errors=True)

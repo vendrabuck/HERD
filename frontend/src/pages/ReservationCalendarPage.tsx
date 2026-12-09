@@ -6,6 +6,13 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState } from "@/lib/loadState";
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
 import { getDayRange, getWeekRange, getMonthRange } from "@/utils/dateUtils";
+import {
+  assignLanes,
+  calendarBlockExtent,
+  laneBlockPosition,
+  laneRowMinHeightPx,
+  type CalendarBlockExtent,
+} from "@/lib/calendarLanes";
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
 
 type ViewMode = "day" | "week" | "month";
@@ -36,6 +43,52 @@ const STATUS_HOVER: Record<string, string> = {
   CANCELLED: "hover:bg-red-500",
   FAILED: "hover:bg-red-700",
 };
+
+/** One device row's blocks, in the calendar's (start time) order, with their lanes. */
+interface RowLayout {
+  blocks: Array<{ reservation: Reservation; extent: CalendarBlockExtent; lane: number }>;
+  laneCount: number;
+}
+
+/**
+ * Every device row's blocks and lanes (issue #1903), built once per answer and
+ * range: one pass groups the reservations by device, keeping the answer's
+ * order, which is by start time (the route orders by `start_time`), so a
+ * row's tab order stays by time whatever lane a block takes; then each row is
+ * laid out by `assignLanes` over the drawn extents (RES-CAL-5).
+ */
+function buildRowLayouts(
+  reservations: readonly Reservation[],
+  rangeStartMs: number,
+  rangeEndMs: number,
+): Map<string, RowLayout> {
+  const byDevice = new Map<string, Reservation[]>();
+  for (const r of reservations) {
+    for (const did of new Set(r.device_ids)) {
+      const row = byDevice.get(did);
+      if (row) row.push(r);
+      else byDevice.set(did, [r]);
+    }
+  }
+  const layouts = new Map<string, RowLayout>();
+  for (const [deviceId, rowReservations] of byDevice) {
+    const extents = rowReservations.map((r) =>
+      calendarBlockExtent(r.start_time, r.end_time, rangeStartMs, rangeEndMs),
+    );
+    const { lanes, laneCount } = assignLanes(
+      extents.map((e, i) => ({ id: rowReservations[i].id, startMs: e.startMs, endMs: e.endMs })),
+    );
+    layouts.set(deviceId, {
+      blocks: rowReservations.map((reservation, i) => ({
+        reservation,
+        extent: extents[i],
+        lane: lanes[i],
+      })),
+      laneCount,
+    });
+  }
+  return layouts;
+}
 
 function getRange(mode: ViewMode, date: Date) {
   if (mode === "day") return getDayRange(date);
@@ -97,6 +150,12 @@ export function ReservationCalendarPage() {
 
   const { data: reservations, isLoading } = calendarQuery;
 
+  // Once per answer and range: a re-render for the detail modal, say, keeps it.
+  const rowLayouts = useMemo(() => {
+    const range = getRange(viewMode, currentDate);
+    return buildRowLayouts(reservations ?? [], range.start.getTime(), range.end.getTime());
+  }, [reservations, viewMode, currentDate]);
+
   const { data: devices } = useAllDevices();
 
   const deviceNames = useMemo(() => {
@@ -126,7 +185,6 @@ export function ReservationCalendarPage() {
   }, [reservations, deviceNames]);
 
   const columns = getTimeColumns(start, end, viewMode);
-  const rangeMs = end.getTime() - start.getTime();
 
   const toggleStatus = (s: ReservationStatus) => {
     setStatusFilter((prev) =>
@@ -252,41 +310,44 @@ export function ReservationCalendarPage() {
 
               {/* Device rows */}
               {deviceRows.map((deviceId) => {
-                const deviceReservations = reservations.filter((r) =>
-                  r.device_ids.includes(deviceId)
-                );
+                const layout = rowLayouts.get(deviceId);
+                const laneCount = layout?.laneCount ?? 1;
                 return (
                   <div key={deviceId} className="flex border-b border-gray-100 last:border-b-0">
                     <div className="w-40 shrink-0 px-3 py-3 text-sm text-gray-700 border-r border-gray-200 truncate" title={deviceNames.get(deviceId) || deviceId}>
                       {deviceNames.get(deviceId) || deviceId.slice(0, 8)}
                     </div>
-                    <div className="flex-1 relative" style={{ minHeight: "40px" }}>
+                    <div className="flex-1 relative" style={{ minHeight: `${laneRowMinHeightPx(laneCount)}px` }}>
                       {/* Grid lines */}
                       <div className="absolute inset-0 flex pointer-events-none">
                         {columns.map((_, i) => (
                           <div key={i} className="flex-1 border-r border-gray-50 last:border-r-0" />
                         ))}
                       </div>
-                      {/* Reservation blocks */}
-                      {deviceReservations.map((r) => {
-                        const rStart = new Date(r.start_time).getTime();
-                        const rEnd = new Date(r.end_time).getTime();
-                        const clampedStart = Math.max(rStart, start.getTime());
-                        const clampedEnd = Math.min(rEnd, end.getTime());
-                        const leftPct = ((clampedStart - start.getTime()) / rangeMs) * 100;
-                        const widthPct = ((clampedEnd - clampedStart) / rangeMs) * 100;
+                      {/* Reservation blocks: overlapping ones in sub-lanes (issue #1903) */}
+                      {layout?.blocks.map(({ reservation: r, extent, lane }) => {
+                        const position = laneBlockPosition(lane, laneCount);
+                        const vertical = position ? "" : " top-1 h-[calc(100%-8px)]";
                         return (
                           <button
                             key={`${r.id}-${deviceId}`}
                             onClick={() => setSelectedReservation(r)}
                             title={`${r.owner_name || r.user_id.slice(0, 8)}: ${r.purpose || "No purpose"}`}
-                            className={`absolute top-1 h-[calc(100%-8px)] rounded text-[10px] text-white px-1 truncate cursor-pointer ${STATUS_COLORS[r.status]} ${STATUS_HOVER[r.status]}`}
+                            className={`absolute${vertical} rounded overflow-hidden text-[10px] text-white cursor-pointer ${STATUS_COLORS[r.status]} ${STATUS_HOVER[r.status]}`}
                             style={{
-                              left: `${leftPct}%`,
-                              width: `${Math.max(widthPct, 0.5)}%`,
+                              left: `${extent.leftPct}%`,
+                              width: `${extent.widthPct}%`,
+                              ...(position && {
+                                top: `${position.top}px`,
+                                height: `${position.height}px`,
+                              }),
                             }}
                           >
-                            {r.owner_name || r.user_id.slice(0, 8)}
+                            {/* The inset lives on the label, not the button: padding on the
+                                button would floor its drawn width above `width` (#1903). */}
+                            <span className="block truncate px-1">
+                              {r.owner_name || r.user_id.slice(0, 8)}
+                            </span>
                           </button>
                         );
                       })}
