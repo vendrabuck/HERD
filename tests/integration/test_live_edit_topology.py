@@ -64,10 +64,13 @@ async def _create_topology(client, name_prefix: str = "int-live-edit") -> str:
 
 
 async def _set_canvas(client, topology_id: str, canvas: dict):
-    """PUT a canvas onto a topology; returns the raw response (callers assert)."""
+    """Read the topology, then PUT a canvas naming the revision read (TOPO-EDIT-7, as
+    the editor does); returns the PUT's raw response (callers assert)."""
+    read = await client.get(f"/cabling/topologies/{topology_id}")
+    read.raise_for_status()
     return await client.put(
         f"/cabling/topologies/{topology_id}",
-        json={"canvas_data": canvas},
+        json={"canvas_data": canvas, "expected_revision": read.json()["revision"]},
     )
 
 

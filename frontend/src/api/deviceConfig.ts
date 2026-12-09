@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tansta
 import type { PaginatedResponse } from "@/types/pagination.types";
 import apiClient from "./client";
 import { fetchAllPages, uniqueById } from "./paging";
+import { readAgainWithoutWaiting } from "./readAgain";
 
 export interface DeviceConfigVersion {
   id: string;
@@ -178,6 +179,14 @@ export function useRestoreDeviceConfigVersion(deviceId: string | undefined) {
       restoreVersion(deviceId!, versionId, body),
     onSuccess: () => {
       queryClient.invalidateQueries({
+        queryKey: ["devices", deviceId, "config-versions", "list"],
+      });
+    },
+    // A failure with no usable answer may follow a stored restore (issue
+    // #1813, CFG-UI-4), so the list is read again whatever the failure,
+    // without making the outcome wait for it.
+    onError: () => {
+      readAgainWithoutWaiting(queryClient, {
         queryKey: ["devices", deviceId, "config-versions", "list"],
       });
     },

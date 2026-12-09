@@ -16,11 +16,13 @@ import { describe, it, expect, vi } from "vitest";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { BulkImportExport } from "@/components/ui/BulkImportExport";
+import { TopologyChangedDialog } from "@/components/topology-editor/TopologyChangedDialog";
 
 const CENTRING_CLASS = "m-auto";
 
 // The known native dialogs. A new one must be added here AND carry the class.
 const KNOWN_DIALOG_FILES = [
+  "/src/components/topology-editor/TopologyChangedDialog.tsx",
   "/src/components/ui/BulkImportExport.tsx",
   "/src/components/ui/ConfirmDialog.tsx",
   "/src/components/ui/Modal.tsx",
@@ -66,6 +68,19 @@ describe("dialog centring (issue #979)", () => {
     expect(dialog).toHaveClass(CENTRING_CLASS);
     expect(dialog).toHaveClass("max-w-[824px]");
     expect(dialog).not.toHaveClass("max-w-lg");
+  });
+
+  it("TopologyChangedDialog carries the centring class (issue #1813)", () => {
+    const { container } = render(
+      <TopologyChangedDialog
+        open={false}
+        busy={false}
+        onReload={vi.fn()}
+        onOverwrite={vi.fn()}
+        onKeepEditing={vi.fn()}
+      />,
+    );
+    expect(dialogOf(container)).toHaveClass(CENTRING_CLASS);
   });
 
   it("BulkImportExport's import dialog carries the centring class", () => {
