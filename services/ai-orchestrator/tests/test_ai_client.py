@@ -7,10 +7,17 @@ correctness lives in test_anthropic_provider.py.
 """
 
 import json
+import logging
 from typing import Any
 
 import pytest
-from app.services.ai_client import NO_SUMMARY_FALLBACK_ANSWER, AIClient, AIError, TurnSegment
+from app.services.ai_client import (
+    NO_SUMMARY_FALLBACK_ANSWER,
+    AIClient,
+    AIError,
+    AIProviderUnavailableError,
+    TurnSegment,
+)
 from app.services.llm_provider import (
     LLMProvider,
     Message,
@@ -22,7 +29,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolCallRecord
+from app.services.tools import ToolCallRecord, get_active_tool_definitions
 
 
 class _FakeProvider:
@@ -488,7 +495,11 @@ async def test_tool_loop_parallel_tool_calls_in_one_turn():
 
 
 @pytest.mark.asyncio
-async def test_tool_loop_iteration_cap_forces_final_answer_without_tools():
+async def test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused():
+    """AI-LOOP-3: the closing call after the cap sends the history holding this turn's
+    calls and results with the same tools every loop call sent, and a tool choice of
+    none, so the request names every tool its history uses and no tool round can
+    start."""
     responses = [
         _resp(
             [_tool_use("get_device", {"device_id": f"d{i}"}, f"toolu_{i}")],
@@ -508,8 +519,10 @@ async def test_tool_loop_iteration_cap_forces_final_answer_without_tools():
     assert answer == "Best guess answer."
     assert iters == 3
     assert len(provider.calls) == 4
-    # The final call must have tools=None.
-    assert provider.calls[3]["tools"] is None
+    loop_tools = provider.calls[0]["tools"]
+    assert [t.name for t in loop_tools] == [t["name"] for t in get_active_tool_definitions()]
+    assert all(c["tools"] == loop_tools for c in provider.calls)
+    assert [c["tool_choice"] for c in provider.calls] == [ToolChoiceAuto()] * 3 + [ToolChoiceNone()]
     # Last message is a user nudge from the post-cap branch.
     last_msg = provider.calls[3]["messages"][-1]
     assert last_msg.role == "user"
@@ -536,6 +549,145 @@ async def test_tool_loop_iteration_cap_with_no_text_raises_aierror():
             max_iterations=1,
         )
     assert "exhausted" in str(exc.value).lower()
+
+
+class _ClosingScriptProvider:
+    """Serves the closing call's requests from `closing`, a ProviderResponse or an
+    exception to raise per request, after one tool turn: served by `call` for the
+    buffered loop, by `call_stream` for the streaming one. Records every request."""
+
+    def __init__(self, closing: list, *, streaming: bool) -> None:
+        self._tool_turn = _resp(
+            [_tool_use("get_device", {"device_id": "d"}, "toolu_1")], stop_reason="tool_use"
+        )
+        self._closing = list(closing)
+        self.calls: list[dict[str, Any]] = []
+        if not streaming:
+            self._closing.insert(0, self._tool_turn)
+        else:
+            self.call_stream = self._call_stream
+
+    async def call(self, **kwargs: Any) -> ProviderResponse:
+        self.calls.append(kwargs)
+        reply = self._closing.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    async def _call_stream(self, **kwargs: Any):
+        self.calls.append(kwargs)
+        yield StreamDone(response=self._tool_turn)
+
+
+async def _closing_turn(client: AIClient, streaming: bool, **kwargs: Any):
+    if streaming:
+        events = await _collect_stream(
+            client, messages=_msgs("<reservation/>", "?"), max_iterations=1, **kwargs
+        )
+        return events[-1].result
+    return await client.answer_reservation_question_with_tools(
+        messages=_msgs("<reservation/>", "?"), max_iterations=1, **kwargs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_closing_call_fallback_counts_the_tokens_of_every_answered_request(streaming, caplog):
+    """AI-LOOP-3: when the closing call's first reply holds calls and no text, the
+    turn's usage counts the loop's call, that discarded reply, and the fallback's
+    reply; the iteration count stays the loop's, and the cap log names two closing
+    requests."""
+    provider = _ClosingScriptProvider(
+        [
+            _resp(
+                [_tool_use("get_device", {"device_id": "d"}, "toolu_2")],
+                stop_reason="tool_use",
+                input_tokens=7,
+                output_tokens=3,
+            ),
+            _resp([TextBlock(text="Closing.")], input_tokens=1, output_tokens=2),
+        ],
+        streaming=streaming,
+    )
+    with caplog.at_level(logging.INFO, logger="app.services.ai_client"):
+        turn = await _closing_turn(_make_client(provider), streaming, dispatcher=_FakeDispatcher())
+
+    assert turn.answer == "Closing."
+    assert (turn.usage.input_tokens, turn.usage.output_tokens) == (18, 25)
+    assert turn.iteration == 1
+    # The second closing request has no tools, and with none a provider sends neither
+    # tools nor tool_choice, so its tool_choice never reaches the wire and is not pinned.
+    assert [c["tool_choice"] for c in provider.calls[:2]] == [ToolChoiceAuto(), ToolChoiceNone()]
+    assert [c["tools"] is None for c in provider.calls] == [False, False, True]
+    if not streaming:
+        [cap] = [r for r in caplog.records if r.message == "ai_assistant_iteration_cap"]
+        assert cap.closing_requests == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_a_failed_fallback_leaves_the_discarded_reply_tokens_in_the_callers_usage(
+    streaming,
+):
+    """AI-LOOP-3 with AI-LOOP-8: the fallback request failing raises as a single
+    closing call's failure did, and the caller's usage still holds the tokens of the
+    first closing reply, which were spent though its calls were discarded."""
+    provider = _ClosingScriptProvider(
+        [
+            _resp(
+                [_tool_use("get_device", {"device_id": "d"}, "toolu_2")],
+                stop_reason="tool_use",
+                input_tokens=7,
+                output_tokens=3,
+            ),
+            AIError("AI call exceeded 20.0s"),
+        ],
+        streaming=streaming,
+    )
+    caller_usage = Usage()
+    caller_segments: list = []
+
+    with pytest.raises(AIError, match="exceeded"):
+        await _closing_turn(
+            _make_client(provider),
+            streaming,
+            dispatcher=_FakeDispatcher(),
+            usage=caller_usage,
+            segments=caller_segments,
+        )
+
+    assert (caller_usage.input_tokens, caller_usage.output_tokens) == (17, 23)
+    assert len(caller_segments) == 1
+    assert len(provider.calls) == 3
+
+
+class _SdkStatusError(Exception):
+    """An SDK status error that is not one of the closing call's refusals."""
+
+    status_code = 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        AIError("AI call exceeded 20.0s"),
+        AIProviderUnavailableError("AI provider endpoint unreachable: ConnectError"),
+        _SdkStatusError("Error code: 400"),
+    ],
+    ids=["timeout", "unreachable", "other-class-with-a-400-status"],
+)
+async def test_a_closing_call_failure_that_is_not_a_refusal_is_not_retried(streaming, failure):
+    """AI-LOOP-3: a timeout, an unreachable endpoint, or an error that is not one of
+    the SDKs' refusal classes (whatever status it carries) ends the turn as a single
+    closing call's failure did, with no second closing request."""
+    provider = _ClosingScriptProvider([failure], streaming=streaming)
+
+    with pytest.raises(type(failure) if isinstance(failure, AIError) else AIError):
+        await _closing_turn(_make_client(provider), streaming, dispatcher=_FakeDispatcher())
+
+    assert len(provider.calls) == 2
 
 
 # --- shared-mutable segments/usage output params (issue #871) ---
@@ -917,9 +1069,8 @@ async def test_draft_recipe_skips_tool_use_block_with_wrong_name():
 
 
 def test_tool_choice_none_is_instantiable():
-    """Smoke test: ToolChoiceNone is wired into the algebra (even if the loop
-    today never passes it; left here so future write-tool iterations have a
-    test scaffolding hook)."""
+    """Smoke test: ToolChoiceNone is wired into the algebra (the closing call after
+    the iteration cap passes it, AI-LOOP-3)."""
     assert ToolChoiceNone().kind == "none"
 
 
@@ -1103,14 +1254,16 @@ async def test_streaming_no_text_after_failed_tool_returns_fallback():
 class _StreamingCapFakeProvider:
     """call_stream always returns a tool_use turn, so the streaming tool loop
     never returns early and runs to its iteration cap; call serves the forced
-    buffered close the cap path makes with tools disabled (the streaming
+    buffered close the cap path makes with tool use refused (the streaming
     _StreamingFakeProvider.call raises, so it cannot exercise this). Records the
-    buffered call kwargs so a test can assert tools=None and the nudge message.
+    kwargs of both kinds of call so a test can compare their tools and read the
+    tool choice and the nudge message.
     """
 
     def __init__(self, *, final: ProviderResponse) -> None:
         self._final = final
         self.stream_calls = 0
+        self.stream_kwargs: list[dict[str, Any]] = []
         self.buffered_calls: list[dict[str, Any]] = []
 
     async def call(self, **kwargs: Any) -> ProviderResponse:
@@ -1119,6 +1272,7 @@ class _StreamingCapFakeProvider:
 
     async def call_stream(self, **kwargs: Any):
         self.stream_calls += 1
+        self.stream_kwargs.append(kwargs)
         i = self.stream_calls
         yield StreamDone(
             response=_resp(
@@ -1130,11 +1284,12 @@ class _StreamingCapFakeProvider:
 
 @pytest.mark.asyncio
 async def test_streaming_iteration_cap_forces_buffered_final_answer():
-    """Streaming twin of test_tool_loop_iteration_cap_forces_final_answer_without_tools.
+    """Streaming twin of test_tool_loop_iteration_cap_forces_final_answer_with_tool_use_refused.
 
     Every streamed turn is a tool_use turn, so the loop exhausts its iteration
-    budget and forces a final buffered answer with tools disabled. The forced
-    close streams its text as token(s) and the done event carries the answer.
+    budget and forces a final buffered answer with the loop's tools and a tool
+    choice of none. The forced close streams its text as token(s) and the done
+    event carries the answer.
     """
     provider = _StreamingCapFakeProvider(
         final=_resp([TextBlock(text="Best guess answer.")], stop_reason="end_turn"),
@@ -1150,8 +1305,14 @@ async def test_streaming_iteration_cap_forces_buffered_final_answer():
     # Three streamed tool turns, then exactly one forced buffered close.
     assert provider.stream_calls == 3
     assert len(provider.buffered_calls) == 1
-    # The forced close disables tools and nudges with an "exhausted" user message.
-    assert provider.buffered_calls[0]["tools"] is None
+    # The forced close sends the tools every streamed call sent, refuses tool use,
+    # and nudges with an "exhausted" user message.
+    loop_tools = provider.stream_kwargs[0]["tools"]
+    assert [t.name for t in loop_tools] == [t["name"] for t in get_active_tool_definitions()]
+    assert all(k["tools"] == loop_tools for k in provider.stream_kwargs)
+    assert [k["tool_choice"] for k in provider.stream_kwargs] == [ToolChoiceAuto()] * 3
+    assert provider.buffered_calls[0]["tools"] == loop_tools
+    assert provider.buffered_calls[0]["tool_choice"] == ToolChoiceNone()
     nudge = provider.buffered_calls[0]["messages"][-1]
     assert nudge.role == "user"
     assert "exhausted" in nudge.content[0].text.lower()

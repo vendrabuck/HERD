@@ -10,11 +10,24 @@ call. The real ToolDispatcher runs on a mock transport standing in for inventory
 Every loop exit that can store a reply holding tool calls is driven: a reply that
 ends the loop with stop reason `end_turn`, `max_tokens`, or another non-tool reason
 (OpenAI's `stop`, `length`, `content_filter`), and the forced closing reply after
-the iteration cap. Each turn first dispatches one call, so the stored history holds
-a paired call the fix must keep; then the loop-ending reply carries text and two
-calls. A second turn must replay: each call in the resent history answered by its
-result, in the provider's own wire format. A conversation stored before the fix,
-with an unanswered call already in a row, must replay too.
+the iteration cap, with a non-tool stop reason and with `tool_use` (the closing call
+refuses tool use, AI-LOOP-3, but a model may still answer with calls). Each turn
+first dispatches one call, so the stored history holds a paired call the fix must
+keep; then the loop-ending reply carries text and two calls. A second turn must
+replay: each call in the resent history answered by its result, in the provider's
+own wire format. A conversation stored before the fix, with an unanswered call
+already in a row, must replay too.
+
+Every request either provider sends here, the closing call included, also defines
+every tool its history names (`undefined_tools`), and the closing call carries the
+tool choice of none in its wire format.
+
+The closing call's fallback (AI-LOOP-3) is driven last: an endpoint that refuses the
+none choice with the SDK's 400 or 422, or answers it with tool calls and no text, gets
+exactly one more request with neither field, and every other error is answered as a
+single closing call's was. The SDK error classes the stand-ins raise are pinned to
+what each real SDK raises for the HTTP status by
+test_each_sdk_raises_the_class_the_stand_in_raises.
 """
 
 import json
@@ -22,8 +35,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import anthropic
 import httpx
+import httpx2
 import jwt
+import openai
 import pytest
 from app import config as config_module
 from app.config import settings
@@ -31,13 +47,25 @@ from app.database import Base, engine
 from app.main import app
 from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.routes.reservation_assistant import get_reservation_seed_dep
-from app.services.ai_client import AIClient, get_ai_client
+from app.services.ai_client import (
+    CLOSING_CALL_NUDGE,
+    CLOSING_CALL_REFUSED_ERRORS,
+    AIClient,
+    get_ai_client,
+)
 from app.services.conversation_repo import _blocks_to_json
-from app.services.llm_provider import TextBlock, ToolResultBlock, ToolUseBlock
+from app.services.llm_provider import (
+    Message,
+    TextBlock,
+    ToolChoiceNone,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.reservation_context import ReservationSeed
 from app.services.tools import ToolDispatcher
+from herd_common.logging import RESERVED_LOG_RECORD_ATTRS, JSONFormatter
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -161,6 +189,30 @@ def openai_unpaired(messages: list[dict]) -> list[str]:
     return problems
 
 
+def undefined_tools(wire_name: str, request: dict) -> list[str]:
+    """The names of the tools the request's history calls that its `tools` field does
+    not define, in either wire format; empty for a request that defines them all."""
+    if wire_name == "anthropic":
+        used = {
+            b["name"]
+            for m in request["messages"]
+            if isinstance(m["content"], list)
+            for b in m["content"]
+            if b["type"] == "tool_use"
+        }
+        defined = {t["name"] for t in request.get("tools") or []}
+    else:
+        used = {
+            c["function"]["name"] for m in request["messages"] for c in m.get("tool_calls") or []
+        }
+        defined = {t["function"]["name"] for t in request.get("tools") or []}
+    return sorted(used - defined)
+
+
+# The tool choice of none in each wire format.
+NONE_CHOICE = {"anthropic": {"type": "none"}, "openai": "none"}
+
+
 # --- The scripted SDKs ------------------------------------------------------------
 
 # A neutral stop reason as each API spells it.
@@ -187,15 +239,23 @@ class _Wire:
         self.script = list(script)
         self.requests: list[dict] = []
 
+    sdk = None
+
     def take(self, kwargs: dict, check) -> tuple[str | None, list[tuple], str]:
         self.requests.append(kwargs)
         problems = check(kwargs["messages"])
         if problems:
             raise ValueError(f"{UNPAIRED}: {problems}")
-        return self.script.pop(0)
+        reply = self.script.pop(0)
+        if isinstance(reply, int):
+            # An HTTP status: the error the SDK raises for it.
+            raise sdk_status_error(self.sdk, reply)
+        return reply
 
 
 class _AnthropicWire(_Wire):
+    sdk = anthropic
+
     def provider(self) -> AnthropicProvider:
         built = AnthropicProvider(api_key="sk-ant-fake", model="m")
         built._client = SimpleNamespace(
@@ -240,6 +300,8 @@ class _AnthropicWire(_Wire):
 
 
 class _OpenAIWire(_Wire):
+    sdk = openai
+
     def provider(self) -> OpenAICompatProvider:
         built = OpenAICompatProvider(api_key="sk-test", base_url=None, model="m")
         built._client = SimpleNamespace(
@@ -267,6 +329,34 @@ class _OpenAIWire(_Wire):
 
 
 WIRES = {"anthropic": _AnthropicWire, "openai": _OpenAIWire}
+
+# The class each SDK raises for an HTTP status the stand-ins answer with; pinned to
+# the real SDKs by test_each_sdk_raises_the_class_the_stand_in_raises.
+STATUS_ERRORS = {
+    400: "BadRequestError",
+    401: "AuthenticationError",
+    422: "UnprocessableEntityError",
+    429: "RateLimitError",
+    500: "InternalServerError",
+}
+REFUSAL_MESSAGE = "tool_choice: none is not supported"
+
+
+def _error_body(sdk, message: str) -> dict:
+    """An error body in the SDK's provider's own shape."""
+    if sdk is anthropic:
+        return {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    return {"error": {"message": message, "type": "invalid_request_error", "code": None}}
+
+
+def sdk_status_error(sdk, status: int) -> Exception:
+    """The exception `sdk` raises for an HTTP `status` answer, built as the SDK builds it."""
+    body = _error_body(sdk, REFUSAL_MESSAGE)
+    response = httpx2.Response(
+        status, json=body, request=httpx2.Request("POST", "http://wire.test/v1/messages")
+    )
+    error_class = getattr(sdk, STATUS_ERRORS[status])
+    return error_class(f"Error code: {status}", response=response, body=body)
 
 
 def test_the_checkers_hold_each_rule():
@@ -301,7 +391,33 @@ def test_the_checkers_hold_each_rule():
             {"role": "user", "content": [result]},
         ]
     ) == ["call a unanswered", "result a has no call"]
+    assert undefined_tools(
+        "anthropic", {"messages": [{"role": "assistant", "content": [call]}], "tools": []}
+    ) == ["get_device"]
+    assert (
+        undefined_tools(
+            "anthropic",
+            {
+                "messages": [{"role": "assistant", "content": [call]}],
+                "tools": [{"name": "get_device"}],
+            },
+        )
+        == []
+    )
     oai_call = {"id": "a", "type": "function", "function": {"name": "n", "arguments": "{}"}}
+    assert undefined_tools(
+        "openai", {"messages": [{"role": "assistant", "content": None, "tool_calls": [oai_call]}]}
+    ) == ["n"]
+    assert (
+        undefined_tools(
+            "openai",
+            {
+                "messages": [{"role": "assistant", "content": None, "tool_calls": [oai_call]}],
+                "tools": [{"type": "function", "function": {"name": "n"}}],
+            },
+        )
+        == []
+    )
     assert (
         openai_unpaired(
             [
@@ -338,6 +454,7 @@ EXITS = {
     "max_tokens": ("max_tokens", 8),
     "other": ("other", 8),
     "iteration_cap": ("end_turn", 1),
+    "iteration_cap_tool_use": ("tool_use", 1),
 }
 ROUTES = ["assistant", "assistant/stream"]
 
@@ -411,10 +528,15 @@ async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     assert [(c["name"], c["error"]) for c in first["tool_calls"]] == [("get_device", None)]
     # Only the first call ran: the loop-ending reply's calls reach no handler.
     assert [p for p in harness if p.endswith(f"/devices/{DEVICE}")] == [f"GET /devices/{DEVICE}"]
-    if exit_name == "iteration_cap":
-        assert "tools" not in wire.requests[1]
+    # Every request defines the tools: the loop's, and the closing call the same ones
+    # with the tool choice of none (AI-LOOP-3).
+    assert wire.requests[0]["tools"]
+    assert all(r["tools"] == wire.requests[0]["tools"] for r in wire.requests)
+    closing_choice = wire.requests[1].get("tool_choice")
+    if exit_name.startswith("iteration_cap"):
+        assert closing_choice == NONE_CHOICE[wire_name]
     else:
-        assert "tools" in wire.requests[1]
+        assert closing_choice == (None if wire_name == "anthropic" else "auto")
     stored = await _stored(first["conversation_id"])
     assert [role for role, _ in stored] == [
         MessageRole.USER,
@@ -435,6 +557,8 @@ async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     checker = anthropic_unpaired if wire_name == "anthropic" else openai_unpaired
     assert checker(resent) == []
     assert _call_ids(wire_name, resent) == ["toolu_first"]
+    assert len(wire.requests) == 3
+    assert [undefined_tools(wire_name, r) for r in wire.requests] == [[], [], []]
 
 
 async def _store_conversation(user: uuid.UUID, rows) -> str:
@@ -505,6 +629,7 @@ async def test_a_conversation_stored_with_an_unanswered_call_replays(harness, wi
     checker = anthropic_unpaired if wire_name == "anthropic" else openai_unpaired
     assert checker(resent) == []
     assert _call_ids(wire_name, resent) == ["toolu_first", "toolu_later"]
+    assert undefined_tools(wire_name, wire.requests[-1]) == []
     if wire_name == "anthropic":
         assert resent[1]["content"][0] == {"type": "text", "text": "Looking."}
         assert resent[3]["content"] == [{"type": "text", "text": ANSWER}]
@@ -512,3 +637,196 @@ async def test_a_conversation_stored_with_an_unanswered_call_replays(harness, wi
         assert resent[2]["content"] == "Looking."
         assert resent[4] == {"role": "assistant", "content": ANSWER}
     assert (await _stored(conversation_id))[: len(before)] == before
+
+
+# --- The closing call's fallback (AI-LOOP-3) ---------------------------------------
+
+
+def _real_sdk_provider(wire_name: str, status: int):
+    """A provider whose real SDK client sends over a transport that answers every
+    request with `status` and an error body in the provider's shape, with the SDK's
+    own retries off so one call is one request."""
+    sdk = anthropic if wire_name == "anthropic" else openai
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, json=_error_body(sdk, REFUSAL_MESSAGE))
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(answer))
+    if wire_name == "anthropic":
+        built = AnthropicProvider(api_key="sk-ant-fake", model="m")
+        built._client = anthropic.AsyncAnthropic(
+            api_key="sk-ant-fake",
+            base_url="http://wire.test",
+            http_client=http_client,
+            max_retries=0,
+        )
+    else:
+        built = OpenAICompatProvider(api_key="sk-test", base_url=None, model="m")
+        built._client = openai.AsyncOpenAI(
+            api_key="sk-test",
+            base_url="http://wire.test/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+    return built
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 429, 500, 503])
+async def test_each_sdk_raises_the_class_the_stand_in_raises(wire_name, status):
+    """Each real SDK, answered with `status`, raises the class the stand-ins raise for
+    it, through the provider as the closing call makes it (the provider lets the SDK
+    error through); only 400 and 422 are the refusals the closing call falls back
+    on."""
+    provider = _real_sdk_provider(wire_name, status)
+
+    with pytest.raises(Exception) as raised:
+        await provider.call(
+            system="s",
+            messages=[Message(role="user", content=[TextBlock(text="q")])],
+            tools=None,
+            tool_choice=ToolChoiceNone(),
+            max_tokens=16,
+            timeout_s=None,
+        )
+
+    error = raised.value
+    assert error.status_code == status
+    if status in STATUS_ERRORS:
+        assert type(error).__name__ == STATUS_ERRORS[status]
+        assert type(error) is type(sdk_status_error(WIRES[wire_name].sdk, status))
+    assert isinstance(error, CLOSING_CALL_REFUSED_ERRORS) is (status in (400, 422))
+
+
+CAPPED = (None, [GET], "tool_use")
+CALLS_ONLY = (None, DANGLING, "tool_use")
+BLANK_WITH_CALLS = ("\n", DANGLING, "tool_use")
+EMPTY_NO_CALLS = (None, [], "end_turn")
+BLANK_NO_CALLS = ("\n", [], "end_turn")
+CLOSING_ANSWER = (ANSWER, [], "end_turn")
+
+# Each case: the replies to the closing call's requests (an HTTP status is the SDK's
+# error for it), and whether the closing call falls back to a second request. A first
+# reply with neither text nor calls is not retried: the route fails (AI-LOOP-4).
+FALLBACK_CASES = {
+    "refused_400": ([400, CLOSING_ANSWER], True),
+    "refused_422": ([422, CLOSING_ANSWER], True),
+    "calls_without_text": ([CALLS_ONLY, CLOSING_ANSWER], True),
+    "blank_text_with_calls": ([BLANK_WITH_CALLS, CLOSING_ANSWER], True),
+    "empty_no_calls": ([EMPTY_NO_CALLS], False),
+    "blank_no_calls": ([BLANK_NO_CALLS], False),
+    "auth_401": ([401], False),
+    "rate_limit_429": ([429], False),
+    "server_500": ([500], False),
+    "both_refused": ([400, 422], True),
+    "refused_then_calls_without_text": ([400, CALLS_ONLY], True),
+}
+ANSWERED = {"refused_400", "refused_422", "calls_without_text", "blank_text_with_calls"}
+
+
+async def _post_frames(path: str, user: uuid.UUID, body: dict):
+    """(status, body, frames): the streamed route's frames as (event, data) pairs."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/reservations/{RESERVATION_ID}/{path}",
+            json=body,
+            headers={"Authorization": f"Bearer {_token(user)}"},
+        )
+    if path == "assistant":
+        return resp.status_code, resp.json(), []
+    frames = []
+    for chunk in resp.text.strip().split("\n\n"):
+        event, data = chunk.splitlines()
+        frames.append((event[len("event: ") :], json.loads(data[len("data: ") :])))
+    return resp.status_code, frames[-1][1], frames
+
+
+async def _conversation_count(user: uuid.UUID) -> int:
+    async with _Session() as db:
+        rows = await db.execute(
+            select(AssistantConversation).where(AssistantConversation.user_id == user)
+        )
+        return len(rows.scalars().all())
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("path", ROUTES)
+@pytest.mark.parametrize("case", sorted(FALLBACK_CASES))
+async def test_the_closing_call_falls_back_once_to_no_tools(
+    harness, monkeypatch, caplog, wire_name, path, case
+):
+    """AI-LOOP-3: the closing call's first request sends the loop's tools with the
+    tool choice of none; a 400 or 422 refusal of it, or an answer holding tool calls
+    and no text, is followed by exactly one request with neither field, and its
+    answer ends the turn as a single closing call's did; any other error, and any
+    failure of the second request, answers the route's provider failure, as one
+    closing call's did. Never a third closing request."""
+    closing, falls_back = FALLBACK_CASES[case]
+    monkeypatch.setattr(settings, "assistant_max_tool_iterations", 1)
+    wire = WIRES[wire_name]([CAPPED, *closing])
+    provider = wire.provider()
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
+    user = uuid.uuid4()
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+
+    status, body, frames = await _post_frames(path, user, {"question": "how is r1?"})
+
+    # The wire: the loop's call, then one or two closing requests.
+    loop_request, first, *rest = wire.requests
+    assert len(rest) == (1 if falls_back else 0)
+    assert first["tools"] == loop_request["tools"]
+    assert first["tool_choice"] == NONE_CHOICE[wire_name]
+    assert first["messages"][-1]["content"] in (
+        [{"type": "text", "text": CLOSING_CALL_NUDGE}],
+        CLOSING_CALL_NUDGE,
+    )
+    if falls_back:
+        [second] = rest
+        assert "tools" not in second
+        assert "tool_choice" not in second
+        assert second["messages"] == first["messages"]
+        assert {k: v for k, v in second.items() if k != "messages"} == {
+            k: v for k, v in first.items() if k not in ("messages", "tools", "tool_choice")
+        }
+    # Only the loop's own call reached a handler.
+    assert [p for p in harness if p.endswith(f"/devices/{DEVICE}")] == [f"GET /devices/{DEVICE}"]
+    fallback_logs = [r for r in caplog.records if r.message == "ai_assistant_closing_call_fallback"]
+    assert len(fallback_logs) == (1 if falls_back else 0)
+    if fallback_logs:
+        [record] = fallback_logs
+        refused = isinstance(closing[0], int)
+        assert record.reason == ("refused" if refused else "tool_calls_without_text")
+        assert record.status_code == (closing[0] if refused else None)
+        assert record.error_class == (STATUS_ERRORS[closing[0]] if refused else None)
+        # The log line carries the record's extras too (JSONFormatter writes every one),
+        # so pin the extras' names and check the formatted line, not getMessage() alone.
+        extras = {k for k in record.__dict__ if k not in RESERVED_LOG_RECORD_ATTRS}
+        assert extras == {"reason", "error_class", "status_code"}
+        assert REFUSAL_MESSAGE not in JSONFormatter("ai-orchestrator").format(record)
+
+    if case in ANSWERED:
+        assert status == 200, body
+        assert body["answer"] == ANSWER
+        # Every answered request's tokens, five each; a refused one reports none.
+        answered_requests = 2 + (0 if isinstance(closing[0], int) else 1)
+        assert (body["input_tokens"], body["output_tokens"]) == (5 * answered_requests,) * 2
+        assert body["tool_iterations"] == 1
+        if path != "assistant":
+            # The close is buffered: its text arrives as one token frame, after the
+            # second request, and nothing of the discarded first reply is sent.
+            assert [d["text"] for e, d in frames if e == "token"] == [ANSWER]
+        stored = await _stored(body["conversation_id"])
+        assert [role for role, _ in stored] == [
+            MessageRole.USER,
+            MessageRole.ASSISTANT,
+            MessageRole.TOOL,
+            MessageRole.ASSISTANT,
+        ]
+        assert stored[3][1] == [{"type": "text", "text": ANSWER}]
+    else:
+        if path == "assistant":
+            assert (status, body) == (502, {"detail": "Assistant call failed"})
+        else:
+            assert frames[-1] == ("error", {"message": "Assistant call failed"})
+            assert [e for e, _ in frames if e == "token"] == []
+        assert await _conversation_count(user) == 0

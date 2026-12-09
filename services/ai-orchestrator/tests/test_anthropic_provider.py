@@ -159,18 +159,77 @@ def test_tool_choice_tool_returns_named_tool():
     assert _tool_choice_to_anthropic(ToolChoiceTool(name="foo")) == {"type": "tool", "name": "foo"}
 
 
-@pytest.mark.asyncio
-async def test_call_drops_tools_and_tool_choice_when_none():
-    provider, create_mock = _provider_with_response([_sdk_text("ok")])
-    await provider.call(
-        system="sys",
-        messages=[Message(role="user", content=[TextBlock(text="hi")])],
-        tools=[ToolSchema(name="x", description="x", input_schema={"type": "object"})],
-        tool_choice=ToolChoiceNone(),
-        max_tokens=100,
-        timeout_s=None,
+def test_tool_choice_none_returns_none_type():
+    assert _tool_choice_to_anthropic(ToolChoiceNone()) == {"type": "none"}
+
+
+# Each tool choice with tools, as the SDK receives it: the tools always, and the
+# choice except for auto, Anthropic's default when tools are present.
+_WIRE_CHOICES = [
+    (ToolChoiceAuto(), None),
+    (ToolChoiceRequired(), {"type": "any"}),
+    (ToolChoiceTool(name="x"), {"type": "tool", "name": "x"}),
+    (ToolChoiceNone(), {"type": "none"}),
+]
+_TOOL = ToolSchema(name="x", description="x", input_schema={"type": "object"})
+
+
+async def _sdk_kwargs(entry: str, tools, tool_choice) -> dict:
+    """The kwargs the SDK's messages.create (`call`) or messages.stream
+    (`call_stream`) receives for one provider call."""
+    seen: list[dict] = []
+    final = SimpleNamespace(
+        content=[_sdk_text("ok")],
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+        stop_reason="end_turn",
     )
-    kwargs = create_mock.call_args.kwargs
+
+    async def create(**kwargs):
+        seen.append(kwargs)
+        return final
+
+    def stream(**kwargs):
+        seen.append(kwargs)
+        return _FakeStream([], final)
+
+    provider = AnthropicProvider(api_key="sk-ant-fake", model="claude-opus-4-7")
+    provider._client = SimpleNamespace(messages=SimpleNamespace(create=create, stream=stream))
+    args = {
+        "system": "sys",
+        "messages": [Message(role="user", content=[TextBlock(text="hi")])],
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "max_tokens": 100,
+        "timeout_s": None,
+    }
+    if entry == "call":
+        await provider.call(**args)
+    else:
+        _ = [ev async for ev in provider.call_stream(**args)]
+    [kwargs] = seen
+    return kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["call", "call_stream"])
+@pytest.mark.parametrize(("choice", "wire"), _WIRE_CHOICES)
+async def test_every_tool_choice_is_sent_with_the_tools(entry, choice, wire):
+    """AI-LOOP-3: a tool choice of none still sends the tools (a history holding
+    tool blocks is sent with the tools they name) plus `{"type": "none"}`, which
+    forbids a call; every other choice sends the tools and its own form."""
+    kwargs = await _sdk_kwargs(entry, [_TOOL], choice)
+    assert kwargs["tools"] == [_tool_to_anthropic(_TOOL)]
+    if wire is None:
+        assert "tool_choice" not in kwargs
+    else:
+        assert kwargs["tool_choice"] == wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["call", "call_stream"])
+@pytest.mark.parametrize("choice", [choice for choice, _ in _WIRE_CHOICES])
+async def test_without_tools_no_tool_field_is_sent(entry, choice):
+    kwargs = await _sdk_kwargs(entry, None, choice)
     assert "tools" not in kwargs
     assert "tool_choice" not in kwargs
 

@@ -231,6 +231,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     DynamicRequestSpec: ["reservations.DynamicRequestSpec"],
     ReservationCreate: ["reservations.ReservationCreate"],
     ReservationUpdate: ["reservations.ReservationUpdate"],
+    LongRunningDeclaration: ["reservations.LongRunningDeclaration"],
     PreferencesPatch: ["user-profile.PreferencesPatchRequest"],
     SecretCreate: ["secrets.SecretCreate"],
     SecretUpdate: ["secrets.SecretUpdate"],

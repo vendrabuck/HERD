@@ -3,14 +3,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from herd_common.column_text import ColumnText
+from herd_common.column_text import ColumnText, column_text
 from herd_common.json_depth import answer_stored_object
 from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.config import settings
-from app.models.reservation import ReservationStatus, TopologyType
+from app.models.reservation import LONG_RUNNING_NOTE_MAX_LENGTH, ReservationStatus, TopologyType
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +254,19 @@ class PurposeCategoryUpdate(BaseModel):
     purpose_category: str | None = None
 
 
+class LongRunningDeclaration(BaseModel):
+    """Body of PUT /{reservation_id}/long-running (issue #1943, RES-LONGRUN-3).
+
+    `note` is the holder's optional note, at most LONG_RUNNING_NOTE_MAX_LENGTH
+    characters (one more is the 422 `string_too_long`) and holding no NUL (the 422
+    `text_holds_nul`); null or absent clears the note and keeps the declaration. The
+    service stores an empty or whitespace-only note as null and any other note as
+    given, never trimmed.
+    """
+
+    note: column_text(LONG_RUNNING_NOTE_MAX_LENGTH) | None = None
+
+
 class PurposeCategoriesResponse(BaseModel):
     """Body of GET /purpose-categories: the configured taxonomy, in order."""
 
@@ -388,6 +401,11 @@ class ReservationResponse(BaseModel):
     purpose_suggestion_withheld: bool = False
     purpose_suggested_at: datetime | None = None
     purpose_suggestion_dismissed_at: datetime | None = None
+    # The holder's long-running test declaration (issue #1943, RES-LONGRUN-6): when
+    # it was first declared and the holder's note, both null when not declared.
+    # Carried wherever a reservation is answered, as `purpose` is.
+    long_running_declared_at: datetime | None = None
+    long_running_note: str | None = None
 
     model_config = {"from_attributes": True}
 

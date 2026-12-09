@@ -113,6 +113,14 @@
       "/{reservation_id}/fork/versions/{version_id}/restore"
     ],
     [
+      "DELETE",
+      "/{reservation_id}/long-running"
+    ],
+    [
+      "PUT",
+      "/{reservation_id}/long-running"
+    ],
+    [
       "PATCH",
       "/{reservation_id}/purpose-category"
     ],
@@ -273,6 +281,13 @@
       "required": [
         "device_ids"
       ],
+      "type": "object"
+    },
+    "LongRunningDeclaration": {
+      "properties": {
+        "note": "anyOf"
+      },
+      "required": [],
       "type": "object"
     },
     "OwnsActiveResponse": {
@@ -467,6 +482,8 @@
         "dynamic_requests": "array",
         "end_time": "string",
         "id": "string",
+        "long_running_declared_at": "anyOf",
+        "long_running_note": "anyOf",
         "modified_by": "anyOf",
         "owner_name": "string",
         "purpose": "anyOf",

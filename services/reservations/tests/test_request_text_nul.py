@@ -36,6 +36,7 @@ CLASSIFICATION = {
     "ReservationCreate.purpose": written_to(Reservation.purpose),
     "ReservationCreate.purpose_category": _CATEGORY,
     "ReservationUpdate.purpose": written_to(Reservation.purpose),
+    "LongRunningDeclaration.note": written_to(Reservation.long_running_note),
     "PurposeCategoryUpdate.purpose_category": _CATEGORY,
     "PurposeReviewAcceptBody.purpose_category": _CATEGORY,
     "ProvisionResultRequest.error": (NOT_STORED, "only its class name is logged"),

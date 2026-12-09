@@ -28,6 +28,7 @@ from app.models.reservation import Reservation, ReservationDevice, ReservationSt
 from app.schemas.reservation import (
     UTC_RANGE_TEXT,
     HeldDevicesResponse,
+    LongRunningDeclaration,
     OwnsActiveResponse,
     PaginatedReservationResponse,
     ProvisionResultRequest,
@@ -54,6 +55,7 @@ from app.services.reporting_service import (
 from app.services.reservation_service import (
     _FORK_SAVE_TIMEOUT_SECONDS,
     PURPOSE_CATEGORY_NONE,
+    LongRunningStatusRefused,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -62,7 +64,9 @@ from app.services.reservation_service import (
     _lazy_create_reservation_fork,
     apply_provision_result,
     cancel_reservation,
+    clear_long_running,
     create_reservation,
+    declare_long_running,
     get_reservation,
     list_all_reservations,
     list_calendar_reservations,
@@ -858,6 +862,46 @@ async def set_reservation_purpose_category(
             status_code=403,
             detail="Only the reservation owner or an admin may set its purpose category",
         )
+    return reservation
+
+
+@router.put("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def declare_reservation_long_running(
+    reservation_id: uuid.UUID,
+    body: LongRunningDeclaration,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Declare, or re-declare, that the reservation runs a long unattended test
+    (issue #1943, RES-LONGRUN-1 to RES-LONGRUN-4). Owner only, every role: anyone
+    else, an admin included, gets the 404 an unknown id gets. PENDING or ACTIVE only
+    (409 otherwise)."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await declare_long_running(db, reservation_id, user_id, body.note)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    return reservation
+
+
+@router.delete("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def clear_reservation_long_running(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Clear the long-running declaration (issue #1943, RES-LONGRUN-5): the same
+    owner and status rules as the declaration; clearing an undeclared reservation
+    answers 200 and changes nothing."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await clear_long_running(db, reservation_id, user_id)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
     return reservation
 
 
