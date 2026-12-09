@@ -54,6 +54,7 @@ import {
   RELOAD_FAILED_FALLBACK,
   restoreAnswerLostText,
   restoreNotTakenText,
+  SAVE_REFUSED_AFTER_LANDING_TEXT,
   sameJson,
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
@@ -1510,7 +1511,17 @@ function TopologyEditorInner() {
   const saveNaming = async (expectedRevision: number | null) => {
     if (!id || !canvasReady || expectedRevision === null) return;
     const trimmed = description.trim();
+    // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
+    // changes the editor and the cached topology only when no landing (a
+    // Restore, a Reload) replaced the canvas on screen while the Save was out.
+    // canvasLandingRef is the one record of landings. The guard is asked fresh
+    // each time: useUpdateTopology asks it before its cache write and this page
+    // asks it again once mutateAsync resolves. A landing between the two makes
+    // the page leave the answer alone; the cache entry the hook wrote is then
+    // repaired by the topologies the Save reads again.
     const landingAtSend = canvasLandingRef.current;
+    const adoptsAnswer = () => canvasLandingRef.current === landingAtSend;
+    let adopted: boolean;
     try {
       const saved = await updateTopology.mutateAsync({
         id,
@@ -1518,25 +1529,32 @@ function TopologyEditorInner() {
         canvas_data: persistableCanvas,
         expected_revision: expectedRevision,
         ...(trimmed ? { description: trimmed } : {}),
+        adoptsAnswer,
       });
-      // The canvas on screen is the one this Save stored, unless a landing (a
-      // Restore, a Reload) replaced it while the Save was out: then the
-      // landing's revision stays what the next Save names.
-      if (canvasLandingRef.current === landingAtSend) baseRevisionRef.current = saved.revision;
-      setTopologyChanged(null);
-      // Issue #1653 review: while a Restore is in flight the page compares
-      // the canvas on screen with storedBeforeRestore, not with the query
-      // cache, so the canvas this Save stored becomes that baseline. Outside
-      // a Restore this changes nothing: the mutation's own cache update is
-      // what reads clean.
-      setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
+      adopted = adoptsAnswer();
+      if (adopted) {
+        // The canvas on screen is the one this Save stored. After a landing,
+        // the landing's revision stays what the next Save names.
+        baseRevisionRef.current = saved.revision;
+        setTopologyChanged(null);
+        // Issue #1653 review: while a Restore is in flight the page compares
+        // the canvas on screen with storedBeforeRestore, not with the query
+        // cache, so the canvas this Save stored becomes that baseline. Outside
+        // a Restore this changes nothing: the mutation's own cache update is
+        // what reads clean.
+        setStoredBeforeRestore((s) => (s ? { canvas: saved.canvas_data ?? null } : s));
+      }
     } catch (err) {
       // Issue #1813: the topology was written after this canvas was read. The
       // dialog offers Reload or Overwrite; nothing was stored, so the canvas
-      // and what it is compared with stay as they are (TOPO-UI-24).
+      // and what it is compared with stay as they are (TOPO-UI-24). Issue
+      // #1887: once a landing replaced the canvas this Save sent, the dialog
+      // would offer Overwrite with a canvas the Save never sent, so a toast
+      // says the Save stored nothing instead.
       const changed = topologyChangedDetail(err);
       if (changed) {
-        setTopologyChanged({ currentRevision: changed.current_revision });
+        if (adoptsAnswer()) setTopologyChanged({ currentRevision: changed.current_revision });
+        else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
         return;
       }
       // Any other failure: the mutation's onError already surfaced it as a
@@ -1545,7 +1563,11 @@ function TopologyEditorInner() {
       // dialog stays open after a failed Overwrite, offering it again.
       return;
     }
-    setDescription("");
+    // The Save was stored with this description either way, so it is reported,
+    // and the field is cleared only while it still holds the text this Save
+    // sent: it stays editable while the Save is out, and text typed since then
+    // was not stored.
+    setDescription((d) => (d.trim() === trimmed ? "" : d));
     if (dynamicPrefill.length > 0) {
       // Owner's call on #472: placeholders are ephemeral, but a save must not
       // silently drop planning work on the next reload.
@@ -1553,6 +1575,10 @@ function TopologyEditorInner() {
     } else {
       toast.success("Topology saved");
     }
+    // Issue #1887: the routing check below reads the stored topology and names
+    // the nodes of the canvas this Save sent; after a landing neither is the
+    // canvas on screen, so the route problems are left as the landing set them.
+    if (!adopted) return;
 
     // ADR 0014 phase 2 (issue #34), E5: a plain topology save never gates on
     // routing intent (only a fork save/create does), so this is the only
@@ -2009,7 +2035,9 @@ function TopologyEditorInner() {
           if (outcome === "unknown") {
             toastErrorUntilDismissed(restoreAnswerLostText(target.version_number));
           } else if (outcome === "not-taken") {
-            toast.error(restoreNotTakenText(target.version_number));
+            // Issue #1887: a long message asking for a check before the
+            // next restore, so it stays until dismissed (CONVENTIONS, Toasts).
+            toastErrorUntilDismissed(restoreNotTakenText(target.version_number));
           } else {
             if (ownDialogOpen()) closeRestoreDialog();
             toastRestoreLanding(outcome, target.version_number);
@@ -2127,6 +2155,15 @@ function TopologyEditorInner() {
       </div>
     );
   }
+
+  // Closes the live edit's fork History panel, from its own close button or
+  // the toolbar's History button alike (TOPO-UIFORK-7, issue #1908). Without
+  // also exiting here, a preview or diff left active keeps the canvas locked
+  // with the panel gone.
+  const closeForkHistory = () => {
+    forkPreview.exit();
+    setShowHistory(false);
+  };
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -2273,7 +2310,10 @@ function TopologyEditorInner() {
               </button>
             )}
             <button
-              onClick={() => setShowHistory((v) => !v)}
+              onClick={() => {
+                if (showHistory && isLiveEdit) closeForkHistory();
+                else setShowHistory((v) => !v);
+              }}
               disabled={!canvasReady}
               className="text-sm text-gray-700 hover:text-gray-900 px-2 py-1 rounded hover:bg-gray-100"
             >
@@ -2414,6 +2454,35 @@ function TopologyEditorInner() {
               }}
             />
           </ReactFlow>
+
+          {/* Both History panels sit inside the canvas area, the positioned box
+              below the toolbar, so their `absolute right-0 top-0 h-full` takes
+              the canvas area's box and covers no toolbar control and none of
+              the app header (TOPO-UI-38). In live-edit mode History lists the
+              FORK's versions (ADR 0006), not the parent topology's, so an
+              owner's edits never appear in the master's history.
+              Preview/diff/restore (issue #622, ADR 0006 addendum): Restore
+              renders ACTIVE-only, mirroring the Retry button's rule. */}
+          {showHistory && isLiveEdit && (
+            <ForkHistoryPanel
+              versions={fork?.versions ?? []}
+              isActiveReservation={liveReservation?.status === "ACTIVE"}
+              draftRestoredFromId={fork?.draft_restored_from_id ?? null}
+              preview={forkPreview}
+              onClose={closeForkHistory}
+            />
+          )}
+
+          {showHistory && !isLiveEdit && id && (
+            <HistoryPanel
+              topologyId={id}
+              onClose={() => setShowHistory(false)}
+              onPreview={handlePreviewVersion}
+              onRestore={openRestoreDialog}
+              onCompare={(a, b) => setDiffPair({ a, b })}
+              previewVersionId={previewVersion?.id ?? null}
+            />
+          )}
         </div>
 
         <UnsavedChangesDialog blocker={unsavedGuard.blocker} description={UNSAVED_TOPOLOGY_TEXT} />
@@ -2524,38 +2593,6 @@ function TopologyEditorInner() {
             existingWiredPortIds={existingWiredElementDevicePortIds}
             onConfirm={handleElementAttachConfirm}
             onCancel={handleElementAttachCancel}
-          />
-        )}
-
-        {/* In live-edit mode History lists the FORK's versions (ADR 0006), not the
-            parent topology's, so an owner's edits never appear in the master's
-            history. Preview/diff/restore (issue #622, ADR 0006 addendum): Restore
-            renders ACTIVE-only, mirroring the Retry button's rule. */}
-        {showHistory && isLiveEdit && (
-          <ForkHistoryPanel
-            versions={fork?.versions ?? []}
-            isActiveReservation={liveReservation?.status === "ACTIVE"}
-            draftRestoredFromId={fork?.draft_restored_from_id ?? null}
-            preview={forkPreview}
-            onClose={() => {
-              // Closing the panel is the only other way out besides the
-              // banner's own Exit button; without also exiting here, a
-              // preview/diff left active keeps the canvas locked with the
-              // panel gone and no visible way back in.
-              forkPreview.exit();
-              setShowHistory(false);
-            }}
-          />
-        )}
-
-        {showHistory && !isLiveEdit && id && (
-          <HistoryPanel
-            topologyId={id}
-            onClose={() => setShowHistory(false)}
-            onPreview={handlePreviewVersion}
-            onRestore={openRestoreDialog}
-            onCompare={(a, b) => setDiffPair({ a, b })}
-            previewVersionId={previewVersion?.id ?? null}
           />
         )}
 

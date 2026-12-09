@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
-from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, answerable_object
+from herd_common.json_depth import answer_stored_object
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -145,15 +145,12 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
     # levels no response could serialize it: every read answering the row would be a
     # 500. Each answer that withholds keys logs one warning naming the device by id,
     # never a key or the content; the stored value is not changed.
-    field_data, withheld = answerable_object(device.field_data)
-    if withheld:
-        logger.warning(
-            "Device %s has a stored field_data nested deeper than %d levels; answered "
-            "without the keys that nest past it",
-            device.id,
-            JSON_OBJECT_MAX_DEPTH,
-            extra={"action": "device_field_data_withheld", "device_id": str(device.id)},
-        )
+    field_data, withheld = answer_stored_object(
+        device.field_data,
+        logger=logger,
+        row=f"Device {device.id} has a stored field_data",
+        extra={"action": "device_field_data_withheld", "device_id": str(device.id)},
+    )
     if redact_passwords:
         field_data = redact_row_field_data(device.template, field_data)
     return DeviceResponse(
@@ -168,7 +165,7 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         topology_type=device.topology_type,
         status=device.status,
         field_data=field_data,
-        field_data_withheld=bool(withheld),
+        field_data_withheld=withheld,
         driver_id=device.template.driver_id if device.template else None,
         driver_name=(
             device.template.driver.name if device.template and device.template.driver else None

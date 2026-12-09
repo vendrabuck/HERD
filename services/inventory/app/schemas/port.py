@@ -64,6 +64,10 @@ class PortResponse(BaseModel):
     template_icon: str | None = None
     exclusive: bool = True
     field_data: dict[str, Any]
+    # True when the stored field_data nests deeper than JSON_OBJECT_MAX_DEPTH levels
+    # and `field_data` leaves out the top-level keys that make it so (INV-PORT-12):
+    # the answer is then not the whole stored value. False for every other row.
+    field_data_withheld: bool = False
     created_at: datetime
     updated_at: datetime
 

@@ -26,12 +26,18 @@ a field on the device template and on the port template, duplicates the device f
 Inventory page, and checks the toast that names the keys left out and the copy read back
 through the API. Its preference writes are refused until the page's context closes, so
 the search it types is never saved, not even by a write the page sends after the test.
+
+A value left under a removed field keeps its stored form through a Save (INV-FIELD-9,
+issue #1859): the fourth test stores `8.0` under a number field, removes the field,
+saves the device from the page with the host changed, and checks that the page sent `8`
+and the device still stores `8.0`.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import re
 import tarfile
 import uuid
 from pathlib import Path
@@ -352,3 +358,46 @@ def test_duplicate_leaves_out_values_under_renamed_fields_and_names_them(pw_page
         expect(pw_page.locator("body")).not_to_contain_text(STORED_VALUE)
     finally:
         _teardown(pw_page, seed, copy_name=f"Copy of {device_name}")
+
+
+def test_a_save_keeps_a_whole_float_left_under_a_removed_number_field(pw_page):
+    """INV-FIELD-9 in the browser (issue #1859): a device stores `8.0` under a number
+    field the template then removes. The page reads it as the number 8 and its Save
+    sends `8`; inventory takes that as the stored value, so a Save that changes the
+    host is accepted and the device still stores `8.0`."""
+    pw_login(pw_page)
+    suffix = uuid.uuid4().hex[:8]
+    seed: dict = {}
+    with_cores = _section("password") + [
+        {"name": "Size", "fields": [{"key": "cores", "label": "Cores", "type": "number"}]}
+    ]
+    try:
+        seed = _seed(pw_page, suffix)
+        device_id = seed["device_id"]
+        template_path = f"/inventory/templates/{seed['template_id']}"
+        pw_api(pw_page, "PUT", template_path, json={"sections": with_cores})
+        # httpx writes the float as `8.0`, which inventory stores as it came.
+        stored = {"host": "e2e-host", "password": STORED_VALUE, "cores": 8.0}
+        pw_api(pw_page, "PUT", f"/inventory/devices/{device_id}", json={"field_data": stored})
+        pw_api(pw_page, "PUT", template_path, json={"sections": _section("password")})
+
+        pw_page.goto(f"{HOST_BASE_URL}/inventory/{device_id}")
+        block = pw_page.get_by_test_id("untyped-field-values")
+        expect(block.get_by_text(LIST_HEADING, exact=True)).to_be_visible(timeout=WAIT_MS)
+        pw_page.get_by_role("button", name="Edit", exact=True).click()
+        pw_page.locator("#field-host").fill("e2e-host-2")
+        response = pw_click_for_response(
+            pw_page,
+            pw_page.get_by_role("button", name="Save", exact=True),
+            "PUT",
+            f"/inventory/devices/{device_id}",
+        )
+        assert re.search(r'"cores":8[,}]', response.request.post_data or ""), (
+            response.request.post_data
+        )
+
+        read = pw_api(pw_page, "GET", f"/inventory/devices/{device_id}")
+        assert read.json()["field_data"] == {**stored, "host": "e2e-host-2"}
+        assert '"cores":8.0' in read.text
+    finally:
+        _teardown(pw_page, seed)
