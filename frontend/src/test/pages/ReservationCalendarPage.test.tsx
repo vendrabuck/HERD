@@ -332,5 +332,28 @@ describe("ReservationCalendarPage", () => {
       expect(button).toHaveTextContent("narrow");
       expect(button).toHaveAttribute("title", "narrow: purpose of a");
     });
+
+    it("a block in the last 0.25% of the week is drawn inside the track, and the lanes judge it where it is drawn (issue #1919)", async () => {
+      // Minutes before the end of the current week (the default view), so the
+      // test holds in a week with a daylight-saving change too.
+      const { end } = getWeekRange(new Date());
+      const MIN = 60_000;
+      const at = (minutesBeforeEnd: number) => new Date(end.getTime() - minutesBeforeEnd * MIN).toISOString();
+      const tail = { ...booking("t", 0, 1, { owner: "tail" }), start_time: at(10), end_time: at(9) };
+      // Ends 40 minutes before the end: clear of the tail's start, but inside
+      // the minimum width (about 50 minutes of a week) the tail is drawn at.
+      const before = { ...booking("b", 0, 1, { owner: "before" }), start_time: at(160), end_time: at(40) };
+      serve([before, tail]);
+      renderPage();
+      const t = await block("tail");
+      const b = screen.getByRole("button", { name: "before" });
+      expect(t.style.left).toBe("99.5%");
+      expect(t.style.width).toBe("0.5%");
+      // Drawn ending at the right edge, the tail covers the end of "before": two lanes.
+      expect(b.style.top).toBe("4px");
+      expect(t.style.top).toBe("44px");
+      expect(track(t).style.minHeight).toBe("84px");
+      expect(parseFloat(b.style.left) + parseFloat(b.style.width)).toBeGreaterThan(99.5);
+    });
   });
 });

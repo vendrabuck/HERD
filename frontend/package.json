@@ -16,12 +16,12 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@tanstack/react-query": "^5.108.4",
-    "@tanstack/react-query-devtools": "^5.108.4",
+    "@tanstack/react-query": "^5.108.6",
+    "@tanstack/react-query-devtools": "^5.108.6",
     "@xyflow/react": "^13.0.3",
-    "axios": "^1.21.1",
+    "axios": "^1.22.0",
     "clsx": "^2.1.1",
-    "lucide-react": "^1.86.0",
+    "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-hot-toast": "^2.6.1",
