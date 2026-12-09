@@ -2057,6 +2057,53 @@ def test_the_retry_exception_carries_fixed_text_only():
     )
 
 
+async def test_each_signing_key_failure_reads_as_its_summary_and_fixed_reason(fake_secrets):
+    """INTEG-HOOK-28: every failure of the module is raised as `<summary> (<reason>)`,
+    the reason being a status, a transport class name, or a fixed code, so whatever
+    prints the exception prints only that."""
+    raised = []
+    fake_secrets.down.add("GET")
+    with pytest.raises(SigningKeyUnavailable) as unavailable:
+        await fetch_signing_key(uuid.uuid4(), SUBSCRIPTION_ID)
+    raised.append(unavailable.value)
+    fake_secrets.down.clear()
+    with pytest.raises(SigningKeyMissing) as missing:
+        await fetch_signing_key(uuid.uuid4(), SUBSCRIPTION_ID)
+    raised.append(missing.value)
+    fake_secrets.answer["POST"] = (500, None)
+    with pytest.raises(SigningKeyStoreError) as store_failed:
+        await store_signing_key(SUBSCRIPTION_ID, KEY)
+    raised.append(store_failed.value)
+    key_id = fake_secrets.put(KEY, SUBSCRIPTION_ID)
+    fake_secrets.in_use.add(key_id)
+    with pytest.raises(SigningKeyInUse) as in_use:
+        await delete_signing_key(key_id)
+    raised.append(in_use.value)
+
+    assert [(type(e).__name__, str(e), e.args) for e in raised] == [
+        (
+            "SigningKeyUnavailable",
+            "signing key unavailable (unreachable, ConnectError)",
+            ("signing key unavailable (unreachable, ConnectError)",),
+        ),
+        (
+            "SigningKeyMissing",
+            "signing key missing (HTTP 404)",
+            ("signing key missing (HTTP 404)",),
+        ),
+        (
+            "SigningKeyStoreError",
+            "signing key store failed (HTTP 500)",
+            ("signing key store failed (HTTP 500)",),
+        ),
+        (
+            "SigningKeyInUse",
+            "signing key store failed (HTTP 409)",
+            ("signing key store failed (HTTP 409)",),
+        ),
+    ]
+
+
 # --- logs ------------------------------------------------------------------------
 
 

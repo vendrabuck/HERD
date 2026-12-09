@@ -909,6 +909,7 @@
         "modified_by": "anyOf",
         "name": "string",
         "owner_name": "string",
+        "revision": "integer",
         "updated_at": "string"
       },
       "required": [
@@ -916,6 +917,7 @@
         "created_by",
         "id",
         "name",
+        "revision",
         "updated_at"
       ],
       "type": "object"
@@ -928,6 +930,7 @@
         "modified_by": "anyOf",
         "name": "string",
         "owner_name": "string",
+        "revision": "integer",
         "updated_at": "string"
       },
       "required": [
@@ -935,6 +938,7 @@
         "created_by",
         "id",
         "name",
+        "revision",
         "updated_at"
       ],
       "type": "object"
@@ -951,6 +955,7 @@
       "properties": {
         "canvas_data": "anyOf",
         "description": "anyOf",
+        "expected_revision": "anyOf",
         "name": "anyOf"
       },
       "required": [],

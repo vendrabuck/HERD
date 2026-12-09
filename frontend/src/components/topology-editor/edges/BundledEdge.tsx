@@ -13,6 +13,7 @@ import {
 } from "./edgeStatus";
 import { LAYER_STYLES } from "./layerStyles";
 import { ownValue } from "@/lib/ownValue";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { canvasRecord, canvasText } from "@/lib/canvasValues";
 
 const NEUTRAL_STROKE = "#4b5563";
@@ -121,7 +122,9 @@ export function BundledEdge({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono truncate" style={{ color: EDGE_PORT_LABEL_TEXT }}>
-                        {sourceName} to {targetName}
+                        {/* Each port's name sits in its own <bdi> (issue #1854). */}
+                        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(sourceName)}</bdi> to{" "}
+                        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(targetName)}</bdi>
                       </span>
                       <span
                         className="text-[11px] font-bold px-1 py-0.5 rounded border shrink-0"

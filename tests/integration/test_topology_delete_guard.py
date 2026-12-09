@@ -280,7 +280,8 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
         no_op = _editor_canvas(fresh_a, fresh_b, path_valid=False)
         assert no_op != _editor_canvas(a, b)
         resp = await user_client.put(
-            f"/cabling/topologies/{topology_id}", json={"canvas_data": no_op}
+            f"/cabling/topologies/{topology_id}",
+            json={"canvas_data": no_op, "expected_revision": first.json()["revision"]},
         )
         assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
         assert resp.json()["canvas_data"] == no_op
@@ -292,7 +293,10 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
         # Save, so the 200 above was the projection's doing, not a lapsed lock.
         moved = await user_client.put(
             f"/cabling/topologies/{topology_id}",
-            json={"canvas_data": _editor_canvas(fresh_a, fresh_b, a_x=40, path_valid=False)},
+            json={
+                "canvas_data": _editor_canvas(fresh_a, fresh_b, a_x=40, path_valid=False),
+                "expected_revision": resp.json()["revision"],
+            },
         )
         assert moved.status_code == 409, f"expected 409, got {moved.status_code}: {moved.text}"
         assert [r["id"] for r in moved.json()["detail"]["reservations"]] == [reservation_id]

@@ -218,6 +218,7 @@ def _frr_connected_nexthop() -> str:
     return str(candidate)
 
 
+@pytest.mark.usefixtures("frr_zebra_up")
 def test_frr_add_and_remove_static_route_is_independently_verifiable():
     prefix = _unique_test_prefix()
     nexthop = _frr_connected_nexthop()

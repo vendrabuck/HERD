@@ -200,7 +200,7 @@ async function openCreate() {
   fireEvent.click(screen.getByRole("button", { name: "Create Token" }));
   const dialog = await screen.findByRole("dialog", { name: "Create API token" });
   // The principal picker fills once the account list answers.
-  await within(dialog).findByRole("option", { name: "ci-bot (user)" });
+  await within(dialog).findByRole("option", { name: (_name, element) => (element as HTMLOptionElement).value === "u-user" });
   return dialog;
 }
 
@@ -610,9 +610,9 @@ describe("ApiTokensPage create form mirrors the server's role rules (IAM-APITOK-
     const dialog = await openCreate();
     expect(optionLabels(within(dialog).getByLabelText("Principal"))).toEqual([
       "Select an account",
-      "ci-admin (admin)",
-      "ci-bot (user)",
-      "old-bot (user, inactive)",
+      "\u2068ci-admin\u2069 (admin)",
+      "\u2068ci-bot\u2069 (user)",
+      "\u2068old-bot\u2069 (user, inactive)",
     ]);
     fillForm(dialog, { principal: "u-admin" });
     expect(optionLabels(within(dialog).getByLabelText("Role"))).toEqual(["user", "admin"]);
@@ -625,10 +625,10 @@ describe("ApiTokensPage create form mirrors the server's role rules (IAM-APITOK-
     const dialog = await openCreate();
     expect(optionLabels(within(dialog).getByLabelText("Principal"))).toEqual([
       "Select an account",
-      "ci-admin (admin)",
-      "ci-bot (user)",
-      "old-bot (user, inactive)",
-      "root-admin (superadmin)",
+      "\u2068ci-admin\u2069 (admin)",
+      "\u2068ci-bot\u2069 (user)",
+      "\u2068old-bot\u2069 (user, inactive)",
+      "\u2068root-admin\u2069 (superadmin)",
     ]);
     fillForm(dialog, { principal: "u-super" });
     expect(optionLabels(within(dialog).getByLabelText("Role"))).toEqual(["user", "admin", "superadmin"]);

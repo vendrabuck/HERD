@@ -24,14 +24,24 @@ describe("routeProblemLabel", () => {
 
   it("falls back to the raw node_id when the node is absent from the canvas", () => {
     const nodes: Node<CanvasNodeData>[] = [];
-    expect(routeProblemLabel(invalidRoute(), nodes)).toBe("missing-node[0] l3_bad_destination");
+    expect(routeProblemLabel(invalidRoute(), nodes)).toBe("\u2068missing-node\u2069[0] l3_bad_destination");
   });
 
   it("renders a switch-level (index null) entry's index as '-'", () => {
     const nodes: Node<CanvasNodeData>[] = [];
     expect(routeProblemLabel(invalidRoute({ index: null, reason: "l3_switch_unattached" }), nodes)).toBe(
-      "missing-node[-] l3_switch_unattached",
+      "\u2068missing-node\u2069[-] l3_switch_unattached",
     );
+  });
+
+  it.each([
+    ["a stray U+2069", "sw\u2069\u202E-1", "sw\u202E-1"],
+    ["an open U+2067", "\u05D0\u2067x", "\u05D0\u2067x\u2069"],
+    ["a U+2029", "sw\u2029\u202E-1", "sw \u202E-1"],
+  ])("holds a device name with %s inside its isolate, the label around it exact (issue #1854)", (_case, name, shown) => {
+    // The stray U+2069 is dropped, a separator is a space, an open isolate is closed.
+    const nodes = [{ id: "n-1", position: { x: 0, y: 0 }, data: { device: { name } } }] as unknown as Node<CanvasNodeData>[];
+    expect(routeProblemLabel(invalidRoute({ node_id: "n-1" }), nodes)).toBe(`\u2068${shown}\u2069[0] l3_bad_destination`);
   });
 });
 

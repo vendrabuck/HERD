@@ -281,7 +281,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _everything-seed _clean-images _test-e2e-run \
 	_assert-gateway-ports-free _assert-gate-ports-free \
-	_collect-stack-diagnostics
+	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
 
@@ -1454,6 +1454,30 @@ nos-reset:  ## Recreate the NOS test lab from scratch (discards all node state)
 	$(NOS_COMPOSE) down -v
 	$(MAKE) nos-up
 
+# NOS lab failure diagnostics (issue #1837), shared by ci.yml's nos-dialect job
+# and nightly.yml's full-stack job so the two cannot drift apart. Writes to
+# DIAG_DIR (defined with _collect-stack-diagnostics above): both nodes' container
+# logs, the FRR node's process list, the zebra and staticd log files the FRR
+# image's daemon options name (infra/nos-test/frr/Dockerfile), and the last 200
+# lines of the host's kernel log. A daemon's own log is where the reason it
+# exited is; the container log holds only watchfrr's "state -> down" line. The
+# daemon logs are read with `docker cp`, which also reaches a stopped
+# container, the case where they matter most; the process list needs a running
+# node, so a failed `docker exec ... ps` writes a line saying so instead of
+# leaving an empty file. The kernel log needs root: `sudo -n` never prompts,
+# so on a host without passwordless sudo the file is empty. Every collector
+# ends in `|| true` for the same reason _collect-stack-diagnostics' do: a lab
+# that is gone must not skip the rest. tests/unit/test_nos_lab_frr_health.py
+# pins each collector's line, that every log file the Dockerfile names is
+# collected here, and that both workflows upload what this writes.
+_collect-nos-lab-diagnostics:
+	mkdir -p $(DIAG_DIR)
+	$(NOS_COMPOSE) logs --tail 400 > $(DIAG_DIR)/nos-lab-logs.txt 2>&1 || true
+	docker exec nos-test-frr ps > $(DIAG_DIR)/nos-frr-ps.txt 2>&1 || echo "docker exec nos-test-frr ps failed: the node was not running, or docker could not reach it" >> $(DIAG_DIR)/nos-frr-ps.txt || true
+	docker cp nos-test-frr:/var/log/frr/zebra.log $(DIAG_DIR)/nos-frr-zebra-log.txt || true
+	docker cp nos-test-frr:/var/log/frr/staticd.log $(DIAG_DIR)/nos-frr-staticd-log.txt || true
+	sudo -n dmesg -T 2>/dev/null | tail -200 > $(DIAG_DIR)/nos-host-kernel.txt || true
+
 # Attach/detach the NOS test lab containers to the DEV stack's Docker network,
 # so HERD's own execution service can reach them by CONTAINER NAME over
 # Docker DNS (proven live 2026-09-11: netmiko from inside the execution
@@ -1622,7 +1646,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-two today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-three today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -1769,6 +1793,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_connection_list_order_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_author_bound_live_pg.py -v -p no:randomly) && \
+	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_topology_save_precondition_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_wiring_retry_claim_race_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
