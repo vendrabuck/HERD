@@ -6,19 +6,27 @@ on 127.0.0.1 (started and stopped inside each test, the way the socket tests of 
 request body limit run it), or by a bare asyncio server where uvicorn cannot play
 the part:
 
-- two calls in a row share one connection (the sibling sees one client port), where
-  per-call clients open one each;
+- two calls in a row share one connection, where per-call clients open one each;
 - a connection the sibling closed while it sat idle (its keep-alive timeout, a
   restart) is replaced, so the next call succeeds, and a call to a sibling that is
   down fails with the error a per-call client gets;
-- the keep-alive expiry, below the sibling's keep-alive timeout in the product's
-  ratio, keeps a call sent just as the sibling closes an idle connection from
-  failing, where an expiry above it lets some of those calls fail;
+- the pool never reuses a connection once the product's keep-alive expiry has passed
+  for it, so no call is sent on a connection the sibling is closing at the end of
+  uvicorn's keep-alive, where an expiry at or above that keep-alive, or none, sends
+  one into the sibling's close;
 - a request whose connection dies after the sibling received it fails and is never
   sent again;
 - the pool holds `MAX_CONNECTIONS` connections: one call past it waits, and fails
   with `httpx.PoolTimeout` at its timeout without reaching the sibling;
 - proxy settings from the environment apply as they do to a per-call client.
+
+A connection is identified by the client's network stream object
+(`response.extensions["network_stream"]`, one per connection), never by the client
+port the sibling sees: once a connection has closed, the kernel can hand its
+ephemeral port to the next connection, so two connections in a row can share a
+port (issue #1932, seen in CI and on the test host). A test that needs the client
+to have seen the sibling's close waits for that close to be readable on the client
+socket, which is what the pool checks before it reuses a connection.
 """
 
 from __future__ import annotations
@@ -41,23 +49,22 @@ from herd_common.internal_client import (
     call_service,
     internal_client_lifespan,
 )
+from httpcore._async import http11 as httpcore_http11
 
 _AUTH = InternalTokenAuth(token="tok")
 
 
 class _Sibling:
-    """A pure ASGI app standing in for a sibling service. It records the client
-    port and path of every request; `/block` waits until `release` is set."""
+    """A pure ASGI app standing in for a sibling service. It records the path and
+    host header of every request; `/block` waits until `release` is set."""
 
     def __init__(self) -> None:
-        self.ports: list[int] = []
         self.paths: list[str] = []
         self.hosts: list[str] = []
         self.release = asyncio.Event()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         assert scope["type"] == "http"
-        self.ports.append(scope["client"][1])
         self.paths.append(scope["path"])
         self.hosts.append(dict(scope["headers"]).get(b"host", b"").decode())
         while (await receive()).get("more_body"):
@@ -121,24 +128,53 @@ async def _until(predicate, *, what: str) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
+async def _read_request(reader: asyncio.StreamReader) -> bytes:
+    """Read one HTTP/1.1 request with a `content-length` body; return its request line."""
+    head = await reader.readuntil(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n"):
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value)
+    await reader.readexactly(length)
+    return head.split(b"\r\n", 1)[0]
+
+
 async def _get(base_url: str, path: str = "/ok", timeout: float = 10.0) -> httpx.Response:
     return await call_service(base_url, "GET", path, timeout=timeout, auth=_AUTH)
+
+
+def _stream(response: httpx.Response) -> object:
+    """The network stream the response came over: one object per connection."""
+    return response.extensions["network_stream"]
+
+
+def _connections(responses: list[httpx.Response]) -> int:
+    """How many connections the responses came over. The list holds every response,
+    and so every stream, alive, so no two streams share an id."""
+    return len({id(_stream(r)) for r in responses})
+
+
+async def _until_the_client_sees_the_close(response: httpx.Response) -> None:
+    """Wait until the sibling's close of the response's connection is readable on the
+    client socket: the state in which the pool drops the connection instead of
+    sending a call on it."""
+    await _until(
+        lambda: _stream(response).get_extra_info("is_readable"),
+        what="the client to see the sibling's close",
+    )
 
 
 async def test_two_calls_in_a_row_share_one_connection():
     sibling = _Sibling()
     async with _serving(sibling) as (url, _server):
         async with internal_client_lifespan():
-            assert (await _get(url)).status_code == 200
-            assert (await _get(url)).status_code == 200
-        pooled = list(sibling.ports)
-        sibling.ports.clear()
+            pooled = [await _get(url), await _get(url)]
         # The same two calls with no client installed: one connection each.
-        assert (await _get(url)).status_code == 200
-        assert (await _get(url)).status_code == 200
-        per_call = list(sibling.ports)
-    assert len(pooled) == 2 and len(set(pooled)) == 1
-    assert len(per_call) == 2 and len(set(per_call)) == 2
+        per_call = [await _get(url), await _get(url)]
+    assert [r.status_code for r in pooled + per_call] == [200] * 4
+    assert _connections(pooled) == 1
+    assert _connections(per_call) == 2
 
 
 async def test_a_connection_the_sibling_closed_while_idle_is_replaced():
@@ -148,28 +184,159 @@ async def test_a_connection_the_sibling_closed_while_idle_is_replaced():
     sibling = _Sibling()
     async with _serving(sibling, keep_alive=0.1) as (url, server):
         async with internal_client_lifespan():
-            assert (await _get(url)).status_code == 200
+            first = await _get(url)
             await _until(
                 lambda: not server.server_state.connections,
                 what="the sibling to close the idle connection",
             )
-            assert (await _get(url)).status_code == 200
-    assert len(sibling.ports) == 2 and len(set(sibling.ports)) == 2
+            await _until_the_client_sees_the_close(first)
+            second = await _get(url)
+    assert first.status_code == second.status_code == 200
+    assert _connections([first, second]) == 2
 
 
-# The sibling's keep-alive timeout in this test, and how many calls each half sends.
-_KEEP_ALIVE = 0.1
-_BOUNDARY_CALLS = 50
 # uvicorn's default keep-alive timeout, which every HERD service runs with.
 _UVICORN_KEEP_ALIVE = (
     inspect.signature(uvicorn.Config.__init__).parameters["timeout_keep_alive"].default
 )
 
 
-async def _post_at_the_boundary(url: str, expiry: float, monkeypatch) -> list[Exception]:
-    """POST once, then `_BOUNDARY_CALLS` more, each after an idle pause from 98.5 to
-    100 percent of the sibling's keep-alive timeout, where the sibling's close and
-    the next request cross. Returns the transport errors the calls raised."""
+class _PoolClock:
+    """The clock the pool's keep-alive expiry reads, standing still until the test
+    moves it. httpcore's HTTP/1.1 connection stamps a connection's expiry from
+    `time.monotonic()` when a response ends and reads the same clock before it hands
+    the connection out again; the test puts this object in place of the `time`
+    module that code reads, so an idle gap is a number the test sets, not a wait a
+    slow runner can stretch. If httpcore stops reading its clock there,
+    `monkeypatch.setattr` fails on the missing attribute, or the gaps stop expiring
+    anything and the test fails on the reuse; it does not pass unseen."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _KeepAliveSibling:
+    """A sibling on a bare asyncio server whose keep-alive timeout runs on the pool's
+    clock. It answers every request but one that arrives on a connection idle for
+    `keep_alive` or longer by that clock: such a request has crossed the sibling's
+    close of the idle connection, which uvicorn makes at its keep-alive timeout, so
+    the sibling records it in `crossed` and closes the connection without answering,
+    and the call fails with a transport error, as a call that crosses uvicorn's
+    close does. Connections are numbered from 0 in the order they were opened;
+    `answered` holds the number of the connection each answered request came on."""
+
+    def __init__(self, clock: _PoolClock, keep_alive: float) -> None:
+        self.clock = clock
+        self.keep_alive = keep_alive
+        self.answered: list[int] = []
+        self.crossed: list[int] = []
+        self._opened = 0
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        number = self._opened
+        self._opened += 1
+        idle_since: float | None = None
+        try:
+            while True:
+                try:
+                    await _read_request(reader)
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    return  # the client closed the connection
+                if idle_since is not None and self.clock.now - idle_since >= self.keep_alive:
+                    self.crossed.append(number)
+                    return
+                self.answered.append(number)
+                idle_since = self.clock.now
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                await writer.drain()
+        finally:
+            writer.close()
+
+
+@contextlib.asynccontextmanager
+async def _keep_alive_sibling(clock: _PoolClock) -> AsyncIterator[tuple[str, _KeepAliveSibling]]:
+    """A `_KeepAliveSibling` with uvicorn's default keep-alive, on 127.0.0.1."""
+    sibling = _KeepAliveSibling(clock, _UVICORN_KEEP_ALIVE)
+    server = await asyncio.start_server(sibling.handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", sibling
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def _calls_after_idle_gaps(url: str, clock: _PoolClock, gaps: list[float]) -> list[Exception]:
+    """One POST, then one more after each gap of `gaps` on the pool's clock, through
+    the real lifespan, factory, and `call_service`. The clock stands still during a
+    call, so each gap is exactly how long the connection sat idle by the clock the
+    pool and the sibling both read. Returns the transport errors the calls raised."""
+    errors: list[Exception] = []
+    async with internal_client_lifespan():
+        await call_service(url, "POST", "/p", json_body={"n": 0}, timeout=10, auth=_AUTH)
+        for n, gap in enumerate(gaps, start=1):
+            clock.now += gap
+            try:
+                await call_service(url, "POST", "/p", json_body={"n": n}, timeout=10, auth=_AUTH)
+            except httpx.TransportError as exc:
+                errors.append(exc)
+    return errors
+
+
+async def test_a_connection_past_the_keepalive_expiry_is_never_reused(monkeypatch):
+    """The product keeps an idle connection for the expiry of `INTERNAL_CLIENT_LIMITS`
+    (`KEEPALIVE_EXPIRY_SECONDS`, 4 s) against uvicorn's default keep-alive of 5 s,
+    unscaled, with the pool's clock in the test's hands. After gaps of none and half
+    the expiry the call goes on the kept connection; after a gap past the expiry but
+    short of the keep-alive, one at the keep-alive (where the sibling closes the
+    connection), and one at twice it, each call opens a new connection. No call is
+    sent into the sibling's close, and none fails.
+
+    Until #1932 this test scaled both sides down (a 0.1 s keep-alive against a 0.08 s
+    expiry) on the wall clock and counted the client ports the sibling saw. The
+    kernel can give a new connection the port of the one just closed, so the count
+    came up short with every connection new: in CI run 48255485622 and in 2 of 240
+    runs on the test host pinned to one core.
+    """
+    assert _UVICORN_KEEP_ALIVE == 5
+    expiry = INTERNAL_CLIENT_LIMITS.keepalive_expiry
+    assert expiry is not None, "the pooled client keeps an idle connection forever"
+    clock = _PoolClock()
+    monkeypatch.setattr(httpcore_http11, "time", clock)
+    gaps = [0.0, expiry / 2, (expiry + _UVICORN_KEEP_ALIVE) / 2]
+    gaps += [_UVICORN_KEEP_ALIVE, 2 * _UVICORN_KEEP_ALIVE]
+
+    async with _keep_alive_sibling(clock) as (url, sibling):
+        errors = await _calls_after_idle_gaps(url, clock, gaps)
+    assert errors == []
+    assert sibling.crossed == []
+    assert sibling.answered == [0, 0, 0, 1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    [
+        pytest.param(2 * _UVICORN_KEEP_ALIVE, id="above_the_keepalive"),
+        pytest.param(None, id="no_expiry"),
+    ],
+)
+async def test_an_expiry_not_below_the_keepalive_sends_a_call_into_the_siblings_close(
+    monkeypatch, expiry
+):
+    """The control for the test above: the same sibling and clock, with an expiry
+    above uvicorn's keep-alive, or none (an expiry exactly at the keep-alive is a race
+    between the two sides, so it is not a case here). After a gap of the keep-alive the pool
+    still holds the connection the sibling is closing and sends the call on it, and
+    that call fails; the next call opens a new connection.
+
+    `make_internal_client` takes no expiry (a parameter for a test would be reachable
+    from production code), so the test replaces `INTERNAL_CLIENT_LIMITS`, which the
+    real factory reads, with a copy whose only change is the expiry.
+    """
+    clock = _PoolClock()
+    monkeypatch.setattr(httpcore_http11, "time", clock)
     monkeypatch.setattr(
         internal_client,
         "INTERNAL_CLIENT_LIMITS",
@@ -179,65 +346,27 @@ async def _post_at_the_boundary(url: str, expiry: float, monkeypatch) -> list[Ex
             keepalive_expiry=expiry,
         ),
     )
-    errors: list[Exception] = []
-    async with internal_client_lifespan():
-        await call_service(url, "POST", "/p", json_body={"n": 0}, timeout=10, auth=_AUTH)
-        for i in range(_BOUNDARY_CALLS):
-            await asyncio.sleep(_KEEP_ALIVE * (0.985 + 0.015 * i / (_BOUNDARY_CALLS - 1)))
-            try:
-                await call_service(
-                    url, "POST", "/p", json_body={"n": i + 1}, timeout=10, auth=_AUTH
-                )
-            except httpx.TransportError as exc:
-                errors.append(exc)
-    return errors
+    gaps = [0.0, _UVICORN_KEEP_ALIVE / 2, _UVICORN_KEEP_ALIVE, 2 * _UVICORN_KEEP_ALIVE]
 
-
-async def test_the_keepalive_expiry_drops_a_connection_before_the_sibling_closes_it(
-    monkeypatch,
-):
-    """The product keeps an idle connection for the expiry of
-    `INTERNAL_CLIENT_LIMITS` (`KEEPALIVE_EXPIRY_SECONDS`, 4 s) against uvicorn's
-    default keep-alive of 5 s. Scaled down to a sibling keep-alive of
-    0.1 s with the same ratio (an expiry of 0.08 s), POSTs sent just as the sibling
-    would close the idle connection all succeed, each on a new connection, because
-    this side dropped the old one first. With an expiry above the keep-alive
-    (0.2 s), the client reuses the connection the sibling is closing, and at least
-    one of the same calls fails with a transport error.
-
-    `make_internal_client` takes no expiry (a parameter for a test would be reachable
-    from production code), so the test replaces `INTERNAL_CLIENT_LIMITS`, which the
-    real factory reads, with a copy whose only change is the expiry; the real
-    lifespan, factory, and `call_service` run. The sibling runs in this event loop,
-    so the crossing does not depend on the number of cores; how many of the
-    contrast's calls fail does depend on timing (from 10 to 17 of 50 in ten runs on
-    one host, pinned to one core and not), so the contrast asserts at least one.
-    """
-    assert _UVICORN_KEEP_ALIVE == 5
-    expiry = _KEEP_ALIVE * INTERNAL_CLIENT_LIMITS.keepalive_expiry / _UVICORN_KEEP_ALIVE
-
-    sibling = _Sibling()
-    async with _serving(sibling, keep_alive=_KEEP_ALIVE) as (url, _server):
-        below = await _post_at_the_boundary(url, expiry, monkeypatch)
-    assert below == []
-    assert len(sibling.paths) == _BOUNDARY_CALLS + 1
-    assert len(set(sibling.ports)) == _BOUNDARY_CALLS + 1
-
-    contrast = _Sibling()
-    async with _serving(contrast, keep_alive=_KEEP_ALIVE) as (url, _server):
-        above = await _post_at_the_boundary(url, 2 * _KEEP_ALIVE, monkeypatch)
-    assert above, "an expiry above the keep-alive never crossed the sibling's close"
+    async with _keep_alive_sibling(clock) as (url, sibling):
+        errors = await _calls_after_idle_gaps(url, clock, gaps)
+    assert sibling.crossed == [0]
+    assert [type(e) for e in errors] == [httpx.RemoteProtocolError]
+    assert sibling.answered == [0, 0, 0, 1]
 
 
 async def test_a_call_after_the_sibling_restarted_succeeds_on_a_new_connection():
     first, second = _Sibling(), _Sibling()
     async with internal_client_lifespan():
         async with _serving(first) as (url, _server):
-            assert (await _get(url)).status_code == 200
+            before = await _get(url)
+        await _until_the_client_sees_the_close(before)
         port = int(url.rsplit(":", 1)[1])
         async with _serving(second, port=port) as (url_again, _server):
             assert url_again == url
-            assert (await _get(url)).status_code == 200
+            after = await _get(url)
+    assert before.status_code == after.status_code == 200
+    assert _connections([before, after]) == 2
     assert first.paths == ["/ok"]
     assert second.paths == ["/ok"]
 
@@ -246,7 +375,8 @@ async def test_a_call_to_a_sibling_that_went_down_fails_as_a_per_call_clients_wo
     sibling = _Sibling()
     async with internal_client_lifespan():
         async with _serving(sibling) as (url, _server):
-            assert (await _get(url)).status_code == 200
+            assert (first := await _get(url)).status_code == 200
+        await _until_the_client_sees_the_close(first)
         with pytest.raises(httpx.HTTPError) as pooled:
             await _get(url)
     with pytest.raises(httpx.HTTPError) as per_call:
@@ -261,14 +391,7 @@ async def test_a_request_whose_connection_died_after_it_was_received_is_not_sent
 
     async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
-            head = await reader.readuntil(b"\r\n\r\n")
-            length = 0
-            for line in head.split(b"\r\n"):
-                name, _, value = line.partition(b":")
-                if name.strip().lower() == b"content-length":
-                    length = int(value)
-            await reader.readexactly(length)
-            received.append(head.split(b"\r\n", 1)[0])
+            received.append(await _read_request(reader))
             if len(received) == 1:
                 writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
                 await writer.drain()
@@ -315,7 +438,7 @@ async def test_a_call_past_the_pool_limit_waits_and_fails_as_a_pool_timeout():
             assert [getattr(a, "status_code", a) for a in answers] == [200] * MAX_CONNECTIONS
             assert (await _get(url)).status_code == 200
     assert sibling.paths.count("/ok") == 1
-    assert len(set(sibling.ports)) == MAX_CONNECTIONS
+    assert _connections(answers) == MAX_CONNECTIONS
 
 
 async def test_environment_proxy_settings_apply_as_to_a_per_call_client(monkeypatch):

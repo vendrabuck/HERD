@@ -59,26 +59,11 @@ EXPECTED = _expected(LIMIT)
 HTTP_IMPLS = [impl for impl in ("h11", "httptools") if importlib.util.find_spec(impl)]
 
 
-class _ClientPorts:
-    """Pure ASGI: records the client port of every HTTP request, refused ones too, so
-    a test can tell whether two requests shared one connection."""
-
-    def __init__(self, app: Any, ports: list[int]) -> None:
-        self.app = app
-        self.ports = ports
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http":
-            self.ports.append(scope["client"][1])
-        await self.app(scope, receive, send)
-
-
-def _app(ports: list[int]) -> FastAPI:
+def _app() -> FastAPI:
     app = FastAPI()
     add_cors_middleware(app, "https://herd.example")
     app.add_middleware(RequestLoggingMiddleware)
     install_validation_errors(app, max_body_bytes=LIMIT)
-    app.add_middleware(_ClientPorts, ports=ports)
 
     @app.post("/json")
     async def json_route(body: dict[str, Any] = Body(...)):
@@ -139,7 +124,9 @@ async def _chunks(total: int, size: int = 256 * 1024) -> AsyncIterator[bytes]:
 
 def _client(base_url: str) -> httpx.AsyncClient:
     # One connection at most: a refused body that cost the connection shows as a new
-    # client port on the next request.
+    # network stream (one per connection) on the next request. Never compare client
+    # ports for this: the kernel can give a new connection the port of the one that
+    # just closed (#1932).
     return httpx.AsyncClient(
         base_url=base_url, timeout=30.0, limits=httpx.Limits(max_connections=1)
     )
@@ -158,24 +145,22 @@ def _client(base_url: str) -> httpx.AsyncClient:
 async def test_every_refusal_reaches_the_client_and_the_connection_serves_the_next_request(
     http, body
 ):
-    ports: list[int] = []
-    async with _serving(_app(ports), http) as base_url, _client(base_url) as client:
+    async with _serving(_app(), http) as base_url, _client(base_url) as client:
         for attempt in range(ATTEMPTS):
-            ports.clear()
             refused = await client.post("/json", content=body(), headers=_JSON)
             assert refused.status_code == 413, (attempt, refused.status_code)
             assert refused.content == EXPECTED, attempt
             assert "close" not in refused.headers.get("connection", "").lower()
             ok = await client.get("/ok")
             assert ok.json() == {"ok": True}, attempt
-            assert len(ports) == 2 and ports[0] == ports[1], (attempt, ports)
+            assert ok.extensions["network_stream"] is refused.extensions["network_stream"], attempt
 
 
 @pytest.mark.parametrize("http", HTTP_IMPLS)
 async def test_a_body_at_the_limit_still_reaches_the_route(http):
     body = b'{"k":"' + b"v" * (LIMIT - 8) + b'"}'
     assert len(body) == LIMIT
-    async with _serving(_app([]), http) as base_url, _client(base_url) as client:
+    async with _serving(_app(), http) as base_url, _client(base_url) as client:
         resp = await client.post("/json", content=body, headers=_JSON)
     assert resp.json() == {"keys": 1}
 
@@ -193,24 +178,22 @@ async def test_a_large_json_route_refuses_one_byte_over_its_own_limit_and_keeps_
 ):
     """The marked route's 413 names its own limit, carries no `Connection: close`, and
     the same connection serves the next request."""
-    ports: list[int] = []
-    async with _serving(_app(ports), http) as base_url, _client(base_url) as client:
+    async with _serving(_app(), http) as base_url, _client(base_url) as client:
         for attempt in range(3):
-            ports.clear()
             refused = await client.post("/large", content=body(), headers=_JSON)
             assert refused.status_code == 413, (attempt, refused.status_code)
             assert refused.content == _expected(LARGE_LIMIT), attempt
             assert "close" not in refused.headers.get("connection", "").lower()
             ok = await client.get("/ok")
             assert ok.json() == {"ok": True}, attempt
-            assert len(ports) == 2 and ports[0] == ports[1], (attempt, ports)
+            assert ok.extensions["network_stream"] is refused.extensions["network_stream"], attempt
 
 
 @pytest.mark.parametrize("http", HTTP_IMPLS)
 async def test_a_body_at_a_large_json_routes_limit_reaches_it(http):
     body = b'{"k":"' + b"v" * (LARGE_LIMIT - 8) + b'"}'
     assert len(body) == LARGE_LIMIT
-    async with _serving(_app([]), http) as base_url, _client(base_url) as client:
+    async with _serving(_app(), http) as base_url, _client(base_url) as client:
         resp = await client.post("/large", content=body, headers=_JSON)
     assert resp.json() == {"keys": 1}
 
@@ -225,7 +208,7 @@ async def test_refusing_a_64_mib_chunked_body_holds_no_more_than_the_limit(http)
     allocates while that happens, client and server, stays under three times that
     limit, so under a fifth of the body: nothing holds the discarded part."""
     total = 64 * _MIB
-    async with _serving(_app([]), http) as base_url, _client(base_url) as client:
+    async with _serving(_app(), http) as base_url, _client(base_url) as client:
         await client.get("/ok")  # the connection and the app are warm before measuring
         tracemalloc.start()
         try:
