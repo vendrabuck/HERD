@@ -1082,6 +1082,7 @@
         "device_id": "string",
         "exclusive": "boolean",
         "field_data": "object",
+        "field_data_withheld": "boolean",
         "id": "string",
         "name": "string",
         "template_icon": "anyOf",
