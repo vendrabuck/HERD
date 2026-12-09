@@ -26,6 +26,9 @@ the child, whatever the child does:
   refusal the child names (``refused <name>``) is accepted only when the caller lists
   the name.
 
+At service shutdown, ``drain`` waits a bounded time for child starts still in progress
+and for background reaps, then kills every child left (issue #1741).
+
 Concurrency is capped by named pools (``acquire``, ``acquire_slot``): a fixed number of
 slots, a bounded wait, a bounded number of waiters, and optionally one slot per owner,
 so the number of children, and so their combined memory ceiling, is fixed. The
@@ -37,6 +40,7 @@ import asyncio
 import contextlib
 import enum
 import errno
+import logging
 import os
 import re
 import signal
@@ -45,6 +49,8 @@ import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # What the parent keeps of a child's stderr: the status line is short; an honest child
 # writes nothing else there (it switches logging and warnings off), so a child that
@@ -288,12 +294,39 @@ def classify(
 # Cleanup tasks of children whose start was cancelled, kept referenced until done.
 _BACKGROUND: set[asyncio.Task] = set()
 
+# Child starts not finished yet, kept so `drain` can wait for them (issue #1741).
+_STARTS: set[asyncio.Future] = set()
+
+# Every child started and not yet reaped, with the event loop it was started under
+# (issue #1741): `drain` sends SIGKILL to the group of each one of the running loop's.
+_CHILDREN: dict[asyncio.subprocess.Process, asyncio.AbstractEventLoop] = {}
+
+# How long the service's shutdown waits for starts and reaps (issue #1741): under the
+# 10 s compose gives a container to stop before the runtime's SIGKILL.
+SHUTDOWN_DRAIN_SECONDS = 5.0
+
+DRAIN_WARNING = "capped child drain: %d start(s) and %d reap(s) still pending after %g s"
+
+
+def _track_start(spawn: asyncio.Future) -> None:
+    """Keep `spawn` in ``_STARTS`` until it ends, and the child it starts in
+    ``_CHILDREN`` until it is reaped (``_kill_and_reap``, ``run_capped_child``)."""
+    _STARTS.add(spawn)
+
+    def started(done: asyncio.Future) -> None:
+        _STARTS.discard(done)
+        if not done.cancelled() and done.exception() is None:
+            _CHILDREN[done.result()] = done.get_loop()
+
+    spawn.add_done_callback(started)
+
 
 async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
     _killpg(proc.pid)
     if proc.stdin is not None:
         proc.stdin.close()
     await proc.wait()
+    _CHILDREN.pop(proc, None)
 
 
 def _reap_after_cancelled_start(spawn: asyncio.Future) -> None:
@@ -349,6 +382,7 @@ async def run_capped_child(
             start_new_session=True,
         )
     )
+    _track_start(spawn)
     try:
         proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
@@ -374,6 +408,7 @@ async def run_capped_child(
         if proc.returncode is None:
             # SIGKILL cannot be caught, so this wait is short.
             await proc.wait()
+        _CHILDREN.pop(proc, None)
         await asyncio.gather(*tasks, return_exceptions=True)
 
     try:
@@ -415,6 +450,43 @@ async def run_capped_child(
         # cleanup runs to its end even if the caller is cancelled again meanwhile, so
         # the child is reaped and every pipe task finished before this returns.
         await _uncancellable(asyncio.ensure_future(cleanup()))
+
+
+async def drain(timeout: float) -> None:
+    """Wait at most `timeout` seconds for every child start still in progress and
+    every background reap (``_reap_after_cancelled_start``) of the running event loop,
+    then send SIGKILL to the process group of every child of that loop that started
+    and is not reaped yet, and return (issue #1741). A start that ends during the wait
+    and whose request was cancelled gets its reap, which is waited for too. If the
+    bound passes with a start or a reap still pending, one WARNING (``DRAIN_WARNING``)
+    gives their counts.
+
+    The lifespan calls it at shutdown with ``SHUTDOWN_DRAIN_SECONDS``. On CPython 3.12
+    a start still pending when the event loop closes never finishes: the loop's
+    shutdown cancels the transport's pipe connection, and the transport's ``_wait()``
+    then waits for pipes that never connected (3.13 added a check for this case), so
+    ``asyncio.run`` never returns. A start still pending after the bound can still hang
+    the loop's close that way; the container runtime's kill is the last bound then.
+    Futures and children of another event loop (a test's earlier loop) are left alone.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+
+    def pending(futures) -> list[asyncio.Future]:
+        return [f for f in futures if f.get_loop() is loop and not f.done()]
+
+    while True:
+        waiting = pending(_STARTS) + pending(_BACKGROUND)
+        remaining = deadline - loop.time()
+        if not waiting or remaining <= 0:
+            break
+        await asyncio.wait(waiting, timeout=remaining)
+    starts, reaps = len(pending(_STARTS)), len(pending(_BACKGROUND))
+    for proc, owner in list(_CHILDREN.items()):
+        if owner is loop and proc.returncode is None:
+            _killpg(proc.pid)
+    if starts or reaps:
+        logger.warning(DRAIN_WARNING, starts, reaps, timeout)
 
 
 # --- Concurrency caps ---

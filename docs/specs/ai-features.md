@@ -728,6 +728,24 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   child and through the same walk in the test process and asserts the two agree. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `extract_files`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_one_character_past_it`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
+- **AI-UPLOAD-29.** The service's shutdown is bounded around the capped children (issue
+  #1741). The lifespan, after it stops the conversation sweeper and before it returns,
+  waits at most `SHUTDOWN_DRAIN_SECONDS` (5, under compose's default stop grace period of
+  10 s) for every capped-child start still in progress and every background reap of a
+  child whose request was cancelled during its start (AI-UPLOAD-20); a start that ends
+  during the wait gets its reap, which is waited for too. Then it sends SIGKILL to the
+  process group of every child of the service's event loop that started and is not yet
+  reaped, an in-flight read's included, which that read reports as ended by the kernel.
+  If the bound passes with a start or a reap still pending, it logs one WARNING,
+  `capped child drain: <starts> start(s) and <reaps> reap(s) still pending after 5 s`,
+  and returns. Why: on CPython 3.12, the image's Python, a start still pending when the
+  event loop closes never finishes (the loop's shutdown cancels the transport's pipe
+  connection, and the transport's `_wait()` then waits for pipes that never connected;
+  3.13 added a check for this case), so `asyncio.run` never returned and the container
+  stopped only at the runtime's SIGKILL. A start still pending after the bound can still
+  hang the loop's close on 3.12; the runtime's kill stays the last bound then. \
+  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`drain`, `SHUTDOWN_DRAIN_SECONDS`, `DRAIN_WARNING`, `_track_start`, `_STARTS`, `_CHILDREN`, `_BACKGROUND`, `_kill_and_reap`, `run_capped_child`); `services/ai-orchestrator/app/main.py` (`lifespan`) \
+  Pinned by: `services/ai-orchestrator/tests/test_capped_child_drain.py` (`test_drain_waits_for_a_pending_start_and_its_reap`, `test_a_start_past_the_bound_is_one_warning_and_a_later_drain_ends_it`, `test_a_reap_past_the_bound_is_one_warning_and_the_child_is_killed`, `test_drain_kills_an_in_flight_read`, `test_drain_with_nothing_pending_returns_at_once_without_a_warning`, `test_drain_kills_only_unreaped_children_of_the_running_loop`, `test_the_lifespan_shutdown_drains_a_pending_start`, `test_the_lifespan_drains_with_the_shutdown_bound_after_the_sweeper_stops`)
 
 **Out of scope.** Choosing ports: the proposal never names a port for a device-to-device
 edge (section 8.3). Saving the canvas as the user's own topology, which the topology editor
@@ -2146,7 +2164,7 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 None at this commit. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
-AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
+AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
 
 ### Limits by decision
 
