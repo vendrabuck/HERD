@@ -1,14 +1,22 @@
 """What a stored secret row holds and who writes each of its columns (OPS-SECRET-1,
-OPS-SECRET-11, OPS-SECRET-22, OPS-SECRET-31).
+OPS-SECRET-11, OPS-SECRET-22, OPS-SECRET-26, OPS-SECRET-31).
 
 - The two tables refuse SQL NULL in exactly the columns a secret and a key version
   cannot do without, and take it in every other column, each tried alone on a row
-  that is otherwise complete (the complete row is stored first, beside it).
-- `created_by` and `updated_by` are the admin who created the secret; a PUT sets
-  `updated_by` to its own admin and leaves `created_by`. A secret a service creates
-  through the internal route has neither, and is stored with its manager's type.
-- `updated_at` is set by the database: a PUT moves it, a read (metadata or reveal)
-  leaves it, and `created_at` stays where it was.
+  that is otherwise complete (the complete row is stored first, beside it). The
+  migration chain's nullability is held equal to the models' by the parity suite
+  (OPS-SCHEMA-10).
+- `created_by` and `updated_by` are the admin who created the secret; a PUT by another
+  admin sets `updated_by` to that admin and leaves `created_by`, whichever fields its
+  body gives: only a description, only a type, only data, or none. A secret a service
+  creates through the internal route has neither, and is stored with its manager's
+  type.
+- `updated_at` is set when the row is created and set again by the service's ORM
+  (`onupdate` in the model, not a database trigger) whenever a write through it
+  changes a column of the row: a PUT by another admin moves it, whichever fields its
+  body gives; a PUT with no field by the admin who last updated the secret changes no
+  column and leaves it; a read (metadata or reveal) leaves it; `created_at` stays
+  where it was.
 - A PUT takes a description of up to 1024 characters, as the create does, and refuses
   a longer one with the shared 422 (pydantic's `too_long` item, worded for the
   `ColumnText` type it checks after) and keeps the stored one.
@@ -23,7 +31,6 @@ from datetime import datetime
 
 import jwt
 import pytest
-from app import routers
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
@@ -137,10 +144,6 @@ async def client(factory, monkeypatch):
         async with factory() as session:
             yield session
 
-    async def _no_references(secret_id):
-        return []
-
-    monkeypatch.setattr(routers.secrets, "find_hypervisors_referencing_secret", _no_references)
     app.dependency_overrides[get_db] = _override_get_db
     async with factory() as session:
         monkeypatch.setattr(
@@ -156,22 +159,73 @@ async def client(factory, monkeypatch):
         app.dependency_overrides.clear()
 
 
-async def test_create_records_its_admin_and_a_put_records_its_own(client):
+async def _set_written_long_ago(factory, secret_id: str) -> None:
+    async with factory() as session:
+        await session.execute(
+            update(Secret)
+            .where(Secret.id == uuid.UUID(secret_id))
+            .values(created_at=LONG_AGO, updated_at=LONG_AGO)
+        )
+        await session.commit()
+
+
+# Each body a PUT can carry, by the fields it gives.
+PUT_BODIES = {
+    "description": {"description": "edited"},
+    "type": {"type": "token"},
+    "data": {"data": {"k": "w"}},
+    "none": {},
+}
+
+
+@pytest.mark.parametrize("body", list(PUT_BODIES.values()), ids=list(PUT_BODIES))
+async def test_create_records_its_admin_and_a_put_records_its_own(client, factory, body):
     creator, editor = str(uuid.uuid4()), str(uuid.uuid4())
     resp = await client.post(
         "/secrets", json={"name": "who-wrote-it", "data": {"k": "v"}}, headers=_auth(creator)
     )
     assert resp.status_code == 201, resp.text
-    body = resp.json()
-    assert (body["created_by"], body["updated_by"]) == (creator, creator)
+    created = resp.json()
+    assert (created["created_by"], created["updated_by"]) == (creator, creator)
+    await _set_written_long_ago(factory, created["id"])
 
-    resp = await client.put(
-        f"/secrets/{body['id']}", json={"description": "edited"}, headers=_auth(editor)
-    )
+    resp = await client.put(f"/secrets/{created['id']}", json=body, headers=_auth(editor))
     assert resp.status_code == 200, resp.text
-    assert (resp.json()["created_by"], resp.json()["updated_by"]) == (creator, editor)
-    resp = await client.get(f"/secrets/{body['id']}", headers=_auth(creator))
-    assert (resp.json()["created_by"], resp.json()["updated_by"]) == (creator, editor)
+    for answer in (
+        resp.json(),
+        (await client.get(f"/secrets/{created['id']}", headers=_auth(creator))).json(),
+    ):
+        assert (answer["created_by"], answer["updated_by"]) == (creator, editor)
+        assert answer["created_at"] == LONG_AGO.isoformat()
+        assert datetime.fromisoformat(answer["updated_at"]).year >= 2026
+
+
+@pytest.mark.parametrize("same_admin", [True, False], ids=["same-admin", "other-admin"])
+async def test_a_put_with_no_field_moves_updated_at_only_for_another_admin(
+    client, factory, same_admin
+):
+    """A PUT with no field changes no column when its admin is the last updater, so
+    `updated_at` stays; by another admin it changes `updated_by`, so `updated_at`
+    moves (OPS-SECRET-26, OPS-SECRET-31)."""
+    creator, other = str(uuid.uuid4()), str(uuid.uuid4())
+    editor = creator if same_admin else other
+    resp = await client.post(
+        "/secrets", json={"name": "no-field-put", "data": {"k": "v"}}, headers=_auth(creator)
+    )
+    assert resp.status_code == 201, resp.text
+    secret_id = resp.json()["id"]
+    await _set_written_long_ago(factory, secret_id)
+
+    resp = await client.put(f"/secrets/{secret_id}", json={}, headers=_auth(editor))
+    assert resp.status_code == 200, resp.text
+    resp = await client.get(f"/secrets/{secret_id}", headers=_auth(creator))
+    stored = resp.json()
+    assert (stored["created_by"], stored["updated_by"]) == (creator, editor)
+    assert stored["created_at"] == LONG_AGO.isoformat()
+    if same_admin:
+        assert stored["updated_at"] == LONG_AGO.isoformat()
+    else:
+        assert datetime.fromisoformat(stored["updated_at"]).year >= 2026
 
 
 async def test_a_managed_secret_has_no_acting_user_and_its_managers_type(client):
@@ -200,13 +254,7 @@ async def test_a_put_moves_updated_at_and_a_read_does_not(client, factory):
         "/secrets", json={"name": "when-written", "data": {"k": "v"}}, headers=admin
     )
     secret_id = resp.json()["id"]
-    async with factory() as session:
-        await session.execute(
-            update(Secret)
-            .where(Secret.id == uuid.UUID(secret_id))
-            .values(created_at=LONG_AGO, updated_at=LONG_AGO)
-        )
-        await session.commit()
+    await _set_written_long_ago(factory, secret_id)
 
     for path in (f"/secrets/{secret_id}", f"/secrets/{secret_id}/value"):
         assert (await client.get(path, headers=admin)).status_code == 200

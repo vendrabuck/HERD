@@ -6,16 +6,19 @@
   builds its answer model or its `Response` itself, so the document is where the
   declaration shows. Every internal route documents the `X-Internal-Token` header,
   the two writes through their `require_internal_token` dependency.
-- The admin router builds its token check with the configured `ALGORITHM`
-  (IAM-JWT-5), pinned by loading the router module again under a non-default
-  algorithm.
-- Every route that names a secret by id answers an unknown id, and a caller without a
-  grant on the two reads, with exactly `{"detail": "Secret not found"}` (OPS-SECRET-6,
-  OPS-SECRET-8, OPS-SECRET-9, OPS-SECRET-11, OPS-SECRET-12).
+- The service checks a user token with the configured `ALGORITHM` (IAM-JWT-5): the
+  service is started in a process of its own (`tests/_subprocess_probe.py`) with
+  `ALGORITHM` set, or unset for the default `HS256`, and a SQLite file for its
+  database, and the list route answers a token signed with that algorithm and refuses
+  one signed with another.
+- Every route that names a secret answers an unknown one, and a caller without a grant
+  on the two reads, with exactly `{"detail": "Secret not found"}` (OPS-SECRET-6,
+  OPS-SECRET-8, OPS-SECRET-9, OPS-SECRET-11, OPS-SECRET-12, OPS-SECRET-23).
 """
 
-import importlib.util
+import json
 import uuid
+from secrets import token_hex
 
 import jwt
 import pytest
@@ -26,12 +29,12 @@ from app.main import app
 from app.routers import internal as internal_module
 from app.routers import secrets as secrets_module
 from app.services.keyring import bootstrap_keyring
-from fastapi import HTTPException
 from fastapi.routing import APIRoute
-from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._subprocess_probe import LIFESPAN, run_probe
 
 # --- declared answers ---
 
@@ -126,31 +129,60 @@ def test_each_internal_route_documents_the_token_header(method, path):
 # --- the token check uses the configured algorithm ---
 
 
-def _router_loaded_under(monkeypatch, algorithm: str):
-    """Run `app/routers/secrets.py` again, as a module of its own, with
-    `settings.algorithm` set, so its module-level `make_auth_dependencies` call reads
-    that value. The app's own router module is not touched."""
-    monkeypatch.setattr(settings, "algorithm", algorithm)
-    spec = importlib.util.spec_from_file_location("secrets_router_probe", secrets_module.__file__)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+_ALGORITHM_PROBE = (
+    LIFESPAN
+    + """
+import os
+
+import httpx
+
+import app.main
 
 
-@pytest.mark.parametrize(("configured", "other"), [("HS384", "HS256"), ("HS256", "HS512")])
-def test_token_check_uses_the_configured_algorithm(monkeypatch, configured, other):
-    probe = _router_loaded_under(monkeypatch, configured)
+async def send():
+    transport = httpx.ASGITransport(app=app.main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://probe") as client:
+        answers = []
+        for token in json.loads(os.environ["PROBE_TOKENS"]):
+            resp = await client.get("/secrets", headers={"Authorization": "Bearer " + token})
+            answers.append([resp.status_code, resp.json()])
+        return answers
+
+
+sent, error, answers = asyncio.run(run_lifespan(app.main.app, send))
+report({"sent": sent, "error": error, "answers": answers})
+"""
+)
+
+
+@pytest.mark.parametrize(
+    ("configured", "accepted", "refused"),
+    [("HS384", "HS384", "HS256"), (None, "HS256", "HS512")],
+    ids=["HS384", "default"],
+)
+def test_token_check_uses_the_configured_algorithm(tmp_path, configured, accepted, refused):
+    """An admin token signed with the configured algorithm lists the (empty) store; the
+    same claims signed with another algorithm are the 401 of every refused token."""
+    key = token_hex(32)
     claims = {"sub": str(uuid.uuid4()), "role": "admin"}
-
-    def credentials(algorithm: str) -> HTTPAuthorizationCredentials:
-        token = jwt.encode(claims, settings.secret_key, algorithm=algorithm)
-        return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
-
-    assert probe.get_current_user_payload(credentials(configured)) == claims
-    with pytest.raises(HTTPException) as refused:
-        probe.get_current_user_payload(credentials(other))
-    assert refused.value.status_code == 401
-    assert refused.value.detail == "Could not validate credentials"
+    tokens = [jwt.encode(claims, key, algorithm=alg) for alg in (accepted, refused)]
+    result, _ = run_probe(
+        _ALGORITHM_PROBE,
+        {
+            "ALGORITHM": configured,
+            "SECRET_KEY": key,
+            "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite'}",
+            "DB_SCHEMA": "",
+            "PROBE_TOKENS": json.dumps(tokens),
+        },
+        tmp_path,
+    )
+    assert result["error"] is None
+    assert result["sent"] == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+    assert result["answers"] == [
+        [200, []],
+        [401, {"detail": "Could not validate credentials"}],
+    ]
 
 
 # --- the 404 of a secret the caller may not see ---
@@ -181,10 +213,6 @@ async def client(monkeypatch):
         async with factory() as session:
             yield session
 
-    async def _no_references(secret_id):
-        return []
-
-    monkeypatch.setattr(routers.secrets, "find_hypervisors_referencing_secret", _no_references)
     app.dependency_overrides[get_db] = _override_get_db
     async with factory() as session:
         monkeypatch.setattr(
@@ -258,3 +286,28 @@ async def test_an_unknown_secret_is_the_exact_404_on_both_internal_reveals(clien
         path.format(id=uuid.uuid4(), name=f"absent-{uuid.uuid4().hex[:8]}"), headers=INTERNAL
     )
     assert (resp.status_code, resp.json()) == (404, NOT_FOUND)
+
+
+async def test_an_unknown_id_is_the_exact_404_on_the_internal_delete(client):
+    resp = await client.post(
+        "/internal/secrets",
+        json={
+            "name": f"webhook-signing-key-{uuid.uuid4().hex[:8]}",
+            "type": "token",
+            "data": {"hmac_key": "k"},
+            "managed_by": "integration",
+        },
+        headers=INTERNAL,
+    )
+    assert resp.status_code == 201, resp.text
+    known = resp.json()["id"]
+    resp = await client.delete(
+        f"/internal/secrets/{uuid.uuid4()}",
+        params={"managed_by": "integration"},
+        headers=INTERNAL,
+    )
+    assert (resp.status_code, resp.json()) == (404, NOT_FOUND)
+    # The managed secret, seeded beside it, is kept.
+    resp = await client.get(f"/internal/secrets/{known}/value", headers=INTERNAL)
+    assert resp.status_code == 200
+    assert resp.json()["data"] == {"hmac_key": "k"}

@@ -1876,10 +1876,11 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   `data` key or value holding a lone surrogate is refused as on create (OPS-SECRET-1)
   and the stored data is kept. A description is up to 1024 characters, as on create; a
   longer one is the shared 422, one `too_long` item at `["body", "description"]`, and
-  the stored one is kept. `updated_by` becomes the id of the admin making the PUT and
-  `created_by` stays. An unknown id is 404 `Secret not found`. \
+  the stored one is kept. `updated_by` becomes the id of the admin making the PUT,
+  whichever fields the body gives, none included, and `created_by` stays. An unknown id
+  is 404 `Secret not found`. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`update_secret`); `services/secrets/app/schemas/secret.py` (`SecretUpdate`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_update_data_reencrypts`); `services/secrets/tests/test_routers_direct.py` (`test_update_secret_direct_reencrypts_and_updates_metadata`, `test_update_secret_direct_no_data_leaves_ciphertext_untouched`, `test_update_secret_direct_not_found`); `services/secrets/tests/test_unencodable_data.py` (`test_an_update_holding_a_lone_surrogate_is_422_and_keeps_the_old_data`); `services/secrets/tests/test_secret_row.py` (`test_create_records_its_admin_and_a_put_records_its_own`, `test_a_put_stores_a_description_up_to_1024_characters`, `test_a_put_refuses_a_description_past_1024_characters_and_keeps_the_old`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_update_data_reencrypts`); `services/secrets/tests/test_routers_direct.py` (`test_update_secret_direct_reencrypts_and_updates_metadata`, `test_update_secret_direct_no_data_leaves_ciphertext_untouched`, `test_update_secret_direct_not_found`); `services/secrets/tests/test_unencodable_data.py` (`test_an_update_holding_a_lone_surrogate_is_422_and_keeps_the_old_data`); `services/secrets/tests/test_secret_row.py` (`test_create_records_its_admin_and_a_put_records_its_own`, `test_a_put_with_no_field_moves_updated_at_only_for_another_admin`, `test_a_put_stores_a_description_up_to_1024_characters`, `test_a_put_refuses_a_description_past_1024_characters_and_keeps_the_old`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`)
 - **OPS-SECRET-12.** `DELETE /secrets/{secret_id}` is admin only, answers 204, and 404
   `Secret not found` for an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`delete_secret`) \
@@ -1905,7 +1906,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   refusal never repeats the key. On an empty key table it creates key version 1,
   wrapped under `SECRETS_KEK`. \
   Enforced in: `services/secrets/app/services/crypto.py` (`load_kek`); `services/secrets/app/services/keyring.py` (`bootstrap_keyring`); `services/secrets/app/main.py` (`lifespan`) \
-  Pinned by: `services/secrets/tests/test_crypto.py` (`test_load_kek_empty_is_a_boot_error`, `test_load_kek_invalid_base64`, `test_load_kek_wrong_length`, `test_load_kek_names_the_variable`); `services/secrets/tests/test_keyring.py` (`test_first_boot_creates_version_1`, `test_reboot_recovers_the_same_dek`, `test_missing_kek_refuses_to_boot`); `services/secrets/tests/test_crypto_format.py` (`test_load_kek_refuses_a_character_outside_the_base64_alphabet`); `services/secrets/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_builds_the_schema_and_the_key_ring`)
+  Pinned by: `services/secrets/tests/test_crypto.py` (`test_load_kek_empty_is_a_boot_error`, `test_load_kek_invalid_base64`, `test_load_kek_wrong_length`, `test_load_kek_names_the_variable`, `test_load_kek_refuses_a_32_byte_key_with_its_encoding_bent`); `services/secrets/tests/test_keyring.py` (`test_first_boot_creates_version_1`, `test_reboot_recovers_the_same_dek`, `test_missing_kek_refuses_to_boot`); `services/secrets/tests/test_crypto_format.py` (`test_load_kek_refuses_a_character_outside_the_base64_alphabet`); `services/secrets/tests/test_schema_at_start.py` (`test_a_start_on_an_empty_database_builds_the_schema_and_the_key_ring`)
 - **OPS-SECRET-16.** At start, a key version that does not unwrap under `SECRETS_KEK` is
   unwrapped under `SECRETS_KEK_PREVIOUS` and re-wrapped under the current key; one that
   unwraps under neither refuses the start, and so does one under the previous key while
@@ -2027,7 +2028,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   shared by every service, so the manager name guards against one service removing
   another's secret by mistake; it does not identify the caller. Issue #1650. \
   Enforced in: `services/secrets/app/routers/internal.py` (`internal_delete_managed`); `services/secrets/app/services/managed.py` (`NOT_MANAGED_BY_CALLER_DETAIL`); `services/secrets/app/services/inventory_guard.py` (`secret_in_use_http`) \
-  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_delete_removes_a_secret_its_caller_manages`, `test_internal_delete_refuses_a_secret_its_caller_does_not_manage`, `test_internal_delete_takes_only_a_listed_manager`, `test_internal_delete_of_an_unknown_id_is_404`, `test_internal_delete_keeps_a_secret_a_hypervisor_references`, `test_internal_delete_fails_closed_when_the_reference_check_cannot_answer`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_delete_managed_direct`)
+  Pinned by: `services/secrets/tests/test_managed_secrets.py` (`test_internal_delete_removes_a_secret_its_caller_manages`, `test_internal_delete_refuses_a_secret_its_caller_does_not_manage`, `test_internal_delete_takes_only_a_listed_manager`, `test_internal_delete_of_an_unknown_id_is_404`, `test_internal_delete_keeps_a_secret_a_hypervisor_references`, `test_internal_delete_fails_closed_when_the_reference_check_cannot_answer`); `services/secrets/tests/test_internal_router_direct.py` (`test_internal_delete_managed_direct`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_the_internal_delete`)
 - **OPS-SECRET-24.** Every internal route checks the token before FastAPI reads the
   request body or validates the path, the query, or the body (the router's route
   class), so a missing, empty, or wrong token is 403 `Invalid internal token`
@@ -2087,7 +2088,9 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   the fields the
   admin changed, and only those are judged: an untouched type, even one the service no
   longer accepts, and an untouched description are never sent. Save with nothing
-  changed sends no request (the route would still set `updated_by` and `updated_at`)
+  changed sends no request (the route would still record the admin as `updated_by`,
+  and move `updated_at` when that admin is not the one who last updated the secret,
+  OPS-SECRET-31)
   and closes the dialog with the toast `No changes to save`. Both forms refuse what the
   service refuses: an empty name, a name over 255 code points, a name holding a lone
   surrogate, a control character, U+2028, or U+2029, or starting with
@@ -2220,26 +2223,24 @@ has no one-time display. Its surfaces are `frontend/src/pages/admin/SecretsPage.
   encrypted, so neither needs this one. \
   Enforced in: `services/common/herd_common/column_text.py` (`ColumnText`, `refuse_nul`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`); `services/secrets/app/schemas/secret.py` (`_SecretFields`, `SecretUpdate`) \
   Pinned by: `services/secrets/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_internal_create_with_a_nul_in_its_description_is_a_422_and_stores_nothing`, `test_an_update_with_a_nul_in_its_description_is_a_422_and_changes_nothing`, `test_a_description_with_tabs_and_newlines_is_stored`); `services/secrets/tests/test_request_text_nul_live_pg.py` (`test_a_create_and_an_update_with_a_nul_description_are_a_422_with_no_query`, `test_postgres_refuses_a_nul_in_a_description`)
-- **OPS-SECRET-31.** Both tables live in the schema `DB_SCHEMA` names (`secrets` in
-  compose; the unit suites set it empty, the default schema). `key_versions` refuses
-  SQL NULL in `wrapped_dek` and `created_at` and takes it in `retired_at`; `secrets`
-  refuses it in `name`, `type`, `ciphertext`, `nonce`, `key_version`, `created_at`, and
-  `updated_at` and takes it in `description`, `managed_by`, `created_by`, and
-  `updated_by`. The database sets `created_at` and `updated_at` when a row is created,
-  and `updated_at` again whenever a write changes a column of the row, such as a PUT
-  that changes the description; a read, the metadata read or a reveal, leaves both as
-  they were. The column types and widths
-  match the migration chain (OPS-SCHEMA-10). \
-  Enforced in: `services/secrets/app/models/secret.py` (`KeyVersion`, `Secret`, `_schema`, `_fk_target`) \
-  Pinned by: `services/secrets/tests/test_secret_row.py` (`test_the_tables_name_every_column`, `test_key_versions_refuses_null_exactly_where_it_must`, `test_secrets_refuses_null_exactly_where_it_must`, `test_a_put_moves_updated_at_and_a_read_does_not`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_both_tables_are_built_and_written_in_the_db_schema`)
-- **OPS-SECRET-32.** Every route of the service declares its success answer in the
-  service's OpenAPI document, the status it answers and the schema of its body:
-  `SecretResponse` for the two creates (201), the metadata read, and the PUT (200), a
-  list of them for the list, `SecretValueResponse` for the reveal,
-  `InternalSecretValueResponse` for both internal reveals, `RotateResponse` for the
-  rotation, and 204 with no body for both deletes. Every internal route documents the
-  `X-Internal-Token` header. \
-  Enforced in: `services/secrets/app/routers/secrets.py` (`response_model`, `status_code`); `services/secrets/app/routers/internal.py` (`response_model`, `require_internal_token`, `x_internal_token`) \
+- **OPS-SECRET-31.** Both tables, `key_versions` and `secrets`, live in the schema
+  `DB_SCHEMA` names (`secrets` in compose; the unit suites set it empty, the default
+  schema). A secret's `created_at` and `updated_at` are set by the database when the
+  row is inserted (a server default). The service's ORM sets `updated_at` again
+  whenever a write through it changes a column of the row (`onupdate` in the model):
+  a PUT that changes a field, and a PUT by an admin other than the one who last
+  updated the secret, since it changes `updated_by` (OPS-SECRET-11). A PUT that changes
+  no column, such as one with no field by the admin who last updated the secret,
+  leaves `updated_at` as it was, and so does a read, the metadata read or a reveal.
+  The service never writes `created_at` after the insert. The migration chain gives
+  `updated_at` only the server default and no trigger, so a write made outside the
+  service's ORM leaves it as it was. \
+  Enforced in: `services/secrets/app/models/secret.py` (`KeyVersion`, `Secret`, `_schema`, `_fk_target`); `services/secrets/app/routers/secrets.py` (`update_secret`) \
+  Pinned by: `services/secrets/tests/test_secret_row.py` (`test_a_put_moves_updated_at_and_a_read_does_not`, `test_create_records_its_admin_and_a_put_records_its_own`, `test_a_put_with_no_field_moves_updated_at_only_for_another_admin`); `services/secrets/tests/test_service_wiring_as_deployed.py` (`test_both_tables_are_built_and_written_in_the_db_schema`)
+- **OPS-SECRET-32.** The service's OpenAPI document declares each route's answer as the
+  route tables of sections 5 and 7 give it, and documents the `X-Internal-Token` header
+  on every internal route. \
+  Enforced in: `services/secrets/app/routers/secrets.py` (`create_secret`, `list_secrets`, `get_secret`, `reveal_secret`, `update_secret`, `delete_secret`, `rotate_keys`); `services/secrets/app/routers/internal.py` (`internal_create_managed`, `internal_delete_managed`, `internal_reveal_by_id`, `internal_reveal_by_name`, `require_internal_token`) \
   Pinned by: `services/secrets/tests/test_route_contract.py` (`test_the_expected_table_names_every_route_of_the_routers`, `test_each_route_declares_its_success_status_and_body`, `test_each_declared_body_schema_names_its_fields`, `test_each_internal_route_documents_the_token_header`)
 
 **Out of scope.** Granting `view` and `manage` (`identity-and-access.md`); hypervisor
