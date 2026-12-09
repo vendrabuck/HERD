@@ -2207,6 +2207,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   load failed, no empty message shows. \
   Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`) \
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`)
+- **TOPO-UI-38.** The History panel, a plain topology's and a live edit's fork panel alike,
+  opens inside the canvas area, the positioned box below the toolbar: it spans that box's
+  height at its right edge and covers part of the canvas, but no toolbar control and none
+  of the app header, at any window width. Before this rule the page gave the panel no
+  positioned ancestor, so it covered the right side of the whole window; in a 1280 by 720
+  window that included Save (issue #1908). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`canvasAreaRef`); `frontend/src/components/topology-editor/HistoryPanel.tsx` (`HistoryPanel`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryPanelPlacement.test.tsx` (`a plain topology's History panel is laid out against the canvas area, which holds no toolbar control`, `a live edit's fork History panel is laid out against the canvas area, which holds no toolbar control`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2428,9 +2436,11 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
   canvas, and exit restores the live draft; closing the panel exits the preview, and a
-  failed fetch exits with a toast. \
-  Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
-  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`)
+  failed fetch exits with a toast. The panel's close button and the toolbar's History
+  button close it through the same handler, so closing it either way ends a preview or a
+  diff and leaves the live draft editable (issue #1908). \
+  Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`); `frontend/src/pages/TopologyEditorPage.tsx` (`closeForkHistory`) \
+  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`, `closing the history panel by $route while a $view is up ends it and unlocks the canvas (issue #1908)`)
 - **TOPO-UIFORK-8.** The fork diff matches lines by source node, target node, and both
   port names (not the edge id) with multiset counting, and compares routes as raw text. In
   the diff lists a line's port names (`<layer>: <port> - <port>`, or the one name it has;
