@@ -1,0 +1,388 @@
+"""Issue #1950, unit: how the four structured calls ask for their tool (AI-PROV-21).
+
+propose_topology, suggest_template_identity, draft_recipe, and classify_purpose each
+offer one tool and read its call. AIClient._structured_call is the one place that
+decides how they ask: a forced choice of that tool first, exactly the request every
+endpoint that accepts one got before; when the endpoint refuses it as a bad request
+(the SDKs' 400 and 422 classes, PROVIDER_REFUSED_ERRORS), the same tool under a choice
+of auto with an instruction appended to the user message, and one retry with a reminder
+when that reply holds no call of the tool. Each method then reads the last reply
+exactly as before, so a reply without the call ends in the method's existing AIError.
+
+The provider here is a scripted stand-in for the LLMProvider protocol; the SDK error
+classes are the real ones, built as each SDK builds them for a status. The wire shape
+each provider sends is pinned by test_structured_call_route.py.
+"""
+
+from typing import Any
+
+import anthropic
+import httpx2
+import openai
+import pytest
+from app.services.ai_client import (
+    PROVIDER_REFUSED_ERRORS,
+    STRUCTURED_CALL_INSTRUCTION,
+    STRUCTURED_CALL_REMINDER,
+    AIClient,
+    AIError,
+    AIProviderUnavailableError,
+)
+from app.services.llm_provider import (
+    ProviderResponse,
+    TextBlock,
+    ToolChoiceAuto,
+    ToolChoiceTool,
+    ToolUseBlock,
+    Usage,
+)
+
+# Anthropic's documented message for a model that refuses a forced tool choice.
+REFUSAL = 'tool_choice: type "tool" and "any" are not supported for this model.'
+
+
+def sdk_error(sdk, status: int) -> Exception:
+    """The exception `sdk` raises for an HTTP `status` answer, built as the SDK builds it."""
+    if sdk is anthropic:
+        body = {"type": "error", "error": {"type": "invalid_request_error", "message": REFUSAL}}
+    else:
+        body = {"error": {"message": REFUSAL, "type": "invalid_request_error", "code": None}}
+    response = httpx2.Response(
+        status, json=body, request=httpx2.Request("POST", "http://wire.test/v1/messages")
+    )
+    name = {
+        400: "BadRequestError",
+        401: "AuthenticationError",
+        403: "PermissionDeniedError",
+        404: "NotFoundError",
+        422: "UnprocessableEntityError",
+        429: "RateLimitError",
+        500: "InternalServerError",
+    }[status]
+    return getattr(sdk, name)(f"Error code: {status}", response=response, body=body)
+
+
+class _Provider:
+    """Answers each call with the next scripted item: a ProviderResponse, or an
+    exception to raise. Records every call's keyword arguments."""
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.calls: list[dict[str, Any]] = []
+
+    async def call(self, **kwargs: Any) -> ProviderResponse:
+        self.calls.append(kwargs)
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _reply(content: list, tokens: int) -> ProviderResponse:
+    return ProviderResponse(
+        content=content,
+        stop_reason="tool_use" if any(isinstance(b, ToolUseBlock) for b in content) else "end_turn",
+        usage=Usage(input_tokens=tokens, output_tokens=tokens + 1),
+        raw_model="m",
+    )
+
+
+# Each method: how to call it, its tool, the user text it sends, the input its tool
+# call carries, the result the method returns for that input, and the AIError text
+# of a reply without the call.
+CATEGORIES = ["other", "qa_regression"]
+DISTRIBUTION = {"distribution": [{"category": "other", "probability": 1.0}], "rationale": "r"}
+METHODS = {
+    "propose_topology": (
+        lambda ai: ai.propose_topology(inventory_block="- a: 1", user_prompt="a lab"),
+        "a lab",
+        {"purpose": "p", "devices": [], "edges": []},
+        {"purpose": "p", "devices": [], "edges": []},
+        "AI did not return a tool_use block",
+    ),
+    "suggest_identity": (
+        lambda ai: ai.suggest_template_identity(name="EX4300"),
+        "<template_name>EX4300</template_name>",
+        {"vendor": "v", "model": "m", "confidence": "low", "reasoning": "r"},
+        {"vendor": "v", "model": "m", "confidence": "low", "reasoning": "r", "part_number": None},
+        "AI did not return a suggest_identity tool_use block",
+    ),
+    "draft_recipe": (
+        lambda ai: ai.draft_recipe(prompt="clone a vm"),
+        "=== TASK ===\nclone a vm",
+        {"driver_py": "x", "driver_metadata": {"name": "n", "version": "1"}, "explanation": "e"},
+        {"driver_py": "x", "driver_metadata": {"name": "n", "version": "1"}, "explanation": "e"},
+        "AI did not return a draft_recipe tool_use block",
+    ),
+    "classify_purpose": (
+        lambda ai: ai.classify_purpose(
+            categories=CATEGORIES, signals_block="<purpose_text>x</purpose_text>"
+        ),
+        "<purpose_text>x</purpose_text>",
+        DISTRIBUTION,
+        DISTRIBUTION,
+        "AI did not return a classify_purpose tool_use block",
+    ),
+}
+SDKS = {"anthropic": anthropic, "openai": openai}
+
+
+def _call(name: str) -> ProviderResponse:
+    return _reply(
+        [TextBlock(text="Here it is."), ToolUseBlock(id="t1", name=name, input=METHODS[name][2])], 7
+    )
+
+
+def _text(tokens: int = 3) -> ProviderResponse:
+    return _reply([TextBlock(text="I think the answer is plain.")], tokens)
+
+
+def _texts(call: dict) -> list[str]:
+    [message] = call["messages"]
+    assert message.role == "user"
+    return [b.text for b in message.content]
+
+
+def _assert_forced(call: dict, name: str) -> None:
+    assert call["tool_choice"] == ToolChoiceTool(name=name)
+    assert _texts(call) == [METHODS[name][1]]
+    assert [t.name for t in call["tools"]] == [name]
+
+
+def _assert_auto(call: dict, name: str, retry: bool) -> None:
+    assert call["tool_choice"] == ToolChoiceAuto()
+    expected = [METHODS[name][1], STRUCTURED_CALL_INSTRUCTION.format(tool=name)]
+    if retry:
+        expected.append(STRUCTURED_CALL_REMINDER.format(tool=name))
+    assert _texts(call) == expected
+    assert [t.name for t in call["tools"]] == [name]
+
+
+def _usage(response_tokens: list[int]) -> tuple[int, int]:
+    return (sum(response_tokens), sum(t + 1 for t in response_tokens))
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request(name):
+    """The request every deployment that works today gets, byte for byte: one
+    request, the forced choice, the user text alone."""
+    provider = _Provider([_call(name)])
+    result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    [call] = provider.calls
+    _assert_forced(call, name)
+    assert call["timeout_s"] is None and call["max_tokens"] == 64
+    assert result == METHODS[name][3]
+    assert (usage.input_tokens, usage.output_tokens) == _usage([7])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_forced_reply_without_the_call_is_not_retried(name):
+    """Under a forced choice nothing changed: a reply without the call ends in the
+    method's existing AIError after one request, its tokens attached."""
+    provider = _Provider([_text(4)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 1
+    assert str(raised.value) == METHODS[name][4]
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([4])
+
+
+@pytest.mark.parametrize("sdk", sorted(SDKS))
+@pytest.mark.parametrize("status", [400, 422])
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_refused_forced_choice_is_asked_again_under_auto(name, status, sdk):
+    provider = _Provider([sdk_error(SDKS[sdk], status), _call(name)])
+    result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    forced, auto = provider.calls
+    _assert_forced(forced, name)
+    _assert_auto(auto, name, retry=False)
+    assert {k: v for k, v in auto.items() if k not in ("messages", "tool_choice")} == {
+        k: v for k, v in forced.items() if k not in ("messages", "tool_choice")
+    }
+    assert result == METHODS[name][3]
+    # The refused request reports no tokens.
+    assert (usage.input_tokens, usage.output_tokens) == _usage([7])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder(name):
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), _call(name)])
+    result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    forced, first, retry = provider.calls
+    _assert_auto(first, name, retry=False)
+    _assert_auto(retry, name, retry=True)
+    assert result == METHODS[name][3]
+    assert (usage.input_tokens, usage.output_tokens) == _usage([3, 7])
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _reply([TextBlock(text='{"purpose": "p", "devices": [], "edges": []}')], 3),
+        _reply([], 3),
+        _reply([ToolUseBlock(id="t", name="some_other_tool", input={})], 3),
+    ],
+    ids=["json-text", "empty", "another-tool"],
+)
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_any_auto_reply_without_a_call_of_the_tool_is_retried(name, reply):
+    """Text, even text that parses as the answer, no content, and a call of another
+    tool are each a reply without the call: one retry follows."""
+    provider = _Provider([sdk_error(anthropic, 400), reply, _call(name)])
+    result, _usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 3
+    assert result == METHODS[name][3]
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_two_auto_replies_without_the_call_end_in_the_existing_error(name):
+    """The unusable answer the product already handles: the method's own AIError,
+    after exactly three requests, with the tokens of both answered ones."""
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), _text(5)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 3
+    assert str(raised.value) == METHODS[name][4]
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([3, 5])
+
+
+async def test_the_topology_text_fallback_reads_the_last_reply_after_the_retry():
+    """AI-GEN-8 still holds under auto: with no call in either reply, the first text
+    block of the last reply that parses as JSON is the proposal."""
+    last = {"purpose": "from the retry", "devices": [], "edges": []}
+    provider = _Provider(
+        [
+            sdk_error(anthropic, 400),
+            _reply([TextBlock(text='{"purpose": "first", "devices": [], "edges": []}')], 3),
+            _reply(
+                [TextBlock(text='{"purpose": "from the retry", "devices": [], "edges": []}')], 5
+            ),
+        ]
+    )
+    result, usage = await AIClient(provider=provider, max_tokens=64).propose_topology(
+        inventory_block="", user_prompt="a lab"
+    )
+    assert result == last
+    assert (usage.input_tokens, usage.output_tokens) == _usage([3, 5])
+
+
+class _NotARefusal(Exception):
+    """An error that carries a 400 status but is not one of the SDKs' refusal classes."""
+
+    status_code = 400
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sdk_error(anthropic, 401),
+        sdk_error(anthropic, 403),
+        sdk_error(anthropic, 404),
+        sdk_error(anthropic, 429),
+        sdk_error(anthropic, 500),
+        sdk_error(openai, 401),
+        sdk_error(openai, 429),
+        sdk_error(openai, 500),
+        _NotARefusal("Error code: 400"),
+        AIError("AI call exceeded 20.0s"),
+        AIProviderUnavailableError("AI provider endpoint unreachable: ConnectError"),
+    ],
+    ids=[
+        "anthropic-401",
+        "anthropic-403",
+        "anthropic-404",
+        "anthropic-429",
+        "anthropic-500",
+        "openai-401",
+        "openai-429",
+        "openai-500",
+        "other-class-with-a-400-status",
+        "timeout",
+        "unreachable",
+    ],
+)
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_forced_request_failing_any_other_way_is_not_asked_again(name, failure):
+    provider = _Provider([failure])
+    expected = type(failure) if isinstance(failure, AIError) else AIError
+    with pytest.raises(expected) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 1
+    if not isinstance(failure, AIError):
+        assert raised.value.__cause__ is failure
+    assert raised.value.usage is None
+
+
+def test_the_refusal_classes_are_exactly_each_sdks_400_and_422():
+    assert set(PROVIDER_REFUSED_ERRORS) == {
+        anthropic.BadRequestError,
+        anthropic.UnprocessableEntityError,
+        openai.BadRequestError,
+        openai.UnprocessableEntityError,
+    }
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens(name):
+    """The first auto request failing: nothing was answered, no tokens. The retry
+    failing: the first auto reply's tokens ride on the error, for the route to meter."""
+    provider = _Provider([sdk_error(anthropic, 400), sdk_error(anthropic, 500)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 2
+    assert raised.value.usage is None
+
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), sdk_error(anthropic, 400)])
+    with pytest.raises(AIError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert len(provider.calls) == 3
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([3])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next(name):
+    """The later structured calls of the same client (one route request: repair
+    rounds, the classifier's retry) skip the request that would be refused; a new
+    client starts forced again."""
+    provider = _Provider([sdk_error(anthropic, 400), _call(name), _call(name)])
+    ai = AIClient(provider=provider, max_tokens=64)
+    await METHODS[name][0](ai)
+    await METHODS[name][0](ai)
+    forced, auto, next_call = provider.calls
+    _assert_auto(next_call, name, retry=False)
+
+    provider = _Provider([_call(name)])
+    await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    _assert_forced(provider.calls[0], name)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced(name):
+    """Only a refusal followed by an answered auto request switches the client: an
+    endpoint that refused both (a 400 for another reason) is asked forced again."""
+    provider = _Provider([sdk_error(anthropic, 400), sdk_error(anthropic, 400), _call(name)])
+    ai = AIClient(provider=provider, max_tokens=64)
+    with pytest.raises(AIError):
+        await METHODS[name][0](ai)
+    await METHODS[name][0](ai)
+    _assert_forced(provider.calls[2], name)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text(name, caplog):
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+    provider = _Provider([sdk_error(openai, 422), _text(3), _call(name)])
+    await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    records = [r for r in caplog.records if r.name == "app.services.ai_client"]
+    assert [r.getMessage() for r in records] == [
+        "ai_structured_call_forced_choice_refused",
+        "ai_structured_call_retry",
+    ]
+    refused, retry = records
+    assert (refused.tool, refused.error_class, refused.status_code) == (
+        name,
+        "UnprocessableEntityError",
+        422,
+    )
+    assert retry.tool == name
+    assert all(REFUSAL not in str(r.__dict__) for r in records)

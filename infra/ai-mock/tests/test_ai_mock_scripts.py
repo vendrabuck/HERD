@@ -1179,3 +1179,187 @@ def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
     conversation = _anthropic([_user(message)], tools=[tool], choice=tool["name"], system=INVENTORY)
     assert conversation.unpaired is False
     assert ai_mock.reply_for(conversation)[0] == tool["name"]
+
+
+# --- Issue #1950: a structured call asked under auto, and a refused forced choice ---
+
+_CLASSIFY_TOOL = _tool(
+    "classify_purpose",
+    {
+        "type": "object",
+        "properties": {
+            "distribution": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"category": {"type": "string", "enum": CATEGORIES}},
+                },
+            }
+        },
+    },
+)
+# Each tool with a builder, and a user message its builder reads.
+STRUCTURED = {
+    "propose_topology": (_topology_tool(["a-firewall", "c-router"]), "two routers HERDMARK-X"),
+    "classify_purpose": (_CLASSIFY_TOOL, "<purpose_text>weekly qa_regression</purpose_text>"),
+    "suggest_identity": (_tool("suggest_identity"), "<template_name>EX4300</template_name>"),
+}
+# The tool choices that do not force a call by name, in each wire format; None means
+# no tool_choice field at all.
+UNFORCED = {
+    "anthropic": [None, {"type": "auto"}],
+    "openai": [None, "auto"],
+}
+
+
+def _openai(messages, tools=(), choice=None, system="") -> ai_mock.Conversation:
+    body = {
+        "model": "m",
+        "messages": [{"role": "system", "content": system}, *messages],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": t["name"], "parameters": t["input_schema"]},
+            }
+            for t in tools
+        ],
+    }
+    if choice is not None:
+        body["tool_choice"] = choice
+    return ai_mock.read_openai(body)
+
+
+def _structured(wire: str, name: str, choice, extra_text: str = "") -> ai_mock.Conversation:
+    """The request a structured call sends in `wire`: one user message (the product's
+    text, then `extra_text` as a second text block, as the product adds its
+    instruction), the one tool, and `choice` as that wire spells it."""
+    tool, text = STRUCTURED[name]
+    parts = [{"type": "text", "text": text}]
+    if extra_text:
+        parts.append({"type": "text", "text": extra_text})
+    message = {"role": "user", "content": parts}
+    if wire == "anthropic":
+        body = {
+            "model": "m",
+            "max_tokens": 10,
+            "system": [{"type": "text", "text": INVENTORY}],
+            "messages": [message],
+            "tools": [tool],
+        }
+        if choice is not None:
+            body["tool_choice"] = choice
+        return ai_mock.read_anthropic(body)
+    return _openai([message], tools=[tool], choice=choice, system=INVENTORY)
+
+
+def _forced(wire: str, name: str) -> dict | str:
+    if wire == "anthropic":
+        return {"type": "tool", "name": name}
+    return {"type": "function", "function": {"name": name}}
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("name", sorted(STRUCTURED))
+def test_one_builder_tool_not_forced_is_answered_by_its_builder(wire, name):
+    """The shape the product sends after a refused forced choice: the same builder,
+    the same call, as the forced shape gets, whether the choice is auto or absent, and
+    whatever instruction text follows the product's own."""
+    forced_script, forced_reply = ai_mock.reply_for(_structured(wire, name, _forced(wire, name)))
+    assert forced_script == name
+    for choice in UNFORCED[wire]:
+        script, reply = ai_mock.reply_for(
+            _structured(wire, name, choice, "Answer by calling the tool exactly once.")
+        )
+        assert (script, _calls_of(reply), reply.text) == (
+            name,
+            _calls_of(forced_reply),
+            None,
+        )
+        assert reply.ends_turn is False
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        # One tool, but no builder for it: the assistant, which answers its default.
+        ([_tool("draft_recipe")], "assistant"),
+        # A builder tool among others: the assistant, never the builder.
+        ([_tool("suggest_identity"), _tool("get_device")], "assistant"),
+    ],
+    ids=["one-tool-without-a-builder", "a-builder-tool-among-others"],
+)
+def test_only_a_lone_builder_tool_is_answered_by_its_builder(wire, tools, expected):
+    message = _user("<template_name>EX4300</template_name>")
+    if wire == "anthropic":
+        conversation = _anthropic([message], tools=tools)
+    else:
+        conversation = _openai([message], tools=tools)
+    script, reply = ai_mock.reply_for(conversation)
+    assert (script, reply.text, reply.calls) == (expected, ai_mock.DEFAULT_ANSWER, [])
+
+
+@pytest.mark.parametrize(
+    ("wire", "choice"),
+    [("anthropic", {"type": "none"}), ("openai", "none")],
+)
+def test_one_builder_tool_under_a_choice_of_none_gets_the_plain_answer(wire, choice):
+    script, reply = ai_mock.reply_for(_structured(wire, "suggest_identity", choice))
+    assert (script, reply.text, reply.calls) == ("plain", ai_mock.PLAIN_ANSWER, [])
+
+
+@pytest.mark.parametrize("name", sorted(STRUCTURED))
+@pytest.mark.parametrize(
+    "choice",
+    [{"type": "tool", "name": "NAME"}, {"type": "any"}],
+    ids=["tool", "any"],
+)
+def test_an_anthropic_forced_choice_is_refused_when_the_question_asks(name, choice):
+    choice = {k: (name if v == "NAME" else v) for k, v in choice.items()}
+    conversation = _structured("anthropic", name, choice, ai_mock.REFUSE_FORCED_DIRECTIVE)
+    assert conversation.refuse_forced_choice is True
+    with pytest.raises(ai_mock.ForcedChoiceRefused):
+        ai_mock.reply_for(conversation)
+
+
+@pytest.mark.parametrize("name", sorted(STRUCTURED))
+def test_the_refusal_needs_both_a_forced_choice_and_the_directive(name):
+    """Unforced with the directive: the builder answers (the product's fallback
+    request). Forced without it: the builder answers (every existing stack test).
+    OpenAI forced with it: never refused, the documented refusal is Anthropic's."""
+    directive = ai_mock.REFUSE_FORCED_DIRECTIVE
+    cases = [
+        _structured("anthropic", name, {"type": "auto"}, directive),
+        _structured("anthropic", name, None, directive),
+        _structured("anthropic", name, _forced("anthropic", name)),
+        _structured("openai", name, _forced("openai", name), directive),
+        _structured("openai", name, "auto", directive),
+    ]
+    for conversation in cases:
+        assert conversation.refuse_forced_choice is False
+        assert ai_mock.reply_for(conversation)[0] == name
+
+
+def test_the_pairing_check_runs_before_the_forced_choice_refusal():
+    body = {
+        "messages": [
+            {"role": "assistant", "content": [_A_CALL]},
+            _user(ai_mock.REFUSE_FORCED_DIRECTIVE),
+        ],
+        "tools": [_tool("suggest_identity")],
+        "tool_choice": {"type": "tool", "name": "suggest_identity"},
+    }
+    conversation = ai_mock.read_anthropic(body)
+    assert conversation.refuse_forced_choice is True
+    with pytest.raises(ai_mock.UnpairedHistory):
+        ai_mock.reply_for(conversation)
+
+
+def test_the_refusal_directive_is_no_assistant_script():
+    """In an assistant request (many tools, none forced) the directive is an unknown
+    script, unscripted as before; it never refuses there."""
+    conversation = _anthropic([_user(ai_mock.REFUSE_FORCED_DIRECTIVE)], tools=ASSISTANT_TOOLS)
+    assert conversation.refuse_forced_choice is False
+    assert "refuse-forced" not in ai_mock.ASSISTANT_SCRIPTS
+    with pytest.raises(ai_mock.Unscripted):
+        ai_mock.reply_for(conversation)

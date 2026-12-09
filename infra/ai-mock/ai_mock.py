@@ -28,8 +28,17 @@ The scripts, chosen from the request:
   `<purpose_text>` element, or in the whole message when it has none, else on
   `other`, else on the first category; 0.2 on the first other category), and
   `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
-  confidence `low`). Any other forced tool is unscripted.
-- A request that offers tools without forcing one is the reservation assistant. The
+  confidence `low`). Any other forced tool is unscripted. An Anthropic forced choice
+  (`tool_choice` of type `tool` or `any`) whose current question holds
+  `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
+  the error Anthropic documents for a model that does not support forced tool use
+  (issue #1950); OpenAI requests are never refused this way.
+- A request that offers exactly one tool, whose name has one of those builders,
+  without naming it in a forced choice (for example Anthropic `tool_choice` of type
+  `auto`, or none sent; OpenAI `"auto"`, or none sent) is answered by that builder too: the
+  shape the product's structured calls send after a forced choice is refused (issue
+  #1950). A tool choice of none still gets PLAIN_ANSWER, below.
+- Any other request that offers tools without forcing one is the reservation assistant. The
   last line of the current question that holds `herd-ai-mock:<script> <arguments>`
   picks the script; with none, the answer is DEFAULT_ANSWER and no tool is called.
   `read <device uuid>` calls get_device, then answers with the name the result
@@ -62,7 +71,8 @@ message among the ones right after it, and every `tool` message answering a call
 the assistant message those tool messages follow. A history that breaks it is HTTP
 400 with UNPAIRED_DETAIL in the provider's error shape, the status and error type
 both real APIs answer an invalid request with, so a stored conversation that would
-not replay to a real provider does not replay here either.
+not replay to a real provider does not replay here either. The forced-choice refusal
+comes next, before any builder.
 
 Unscripted means HTTP 400 with UNSCRIPTED_DETAIL in the provider's error shape: a
 fixed, recognizable refusal, never a guess and never a hang. A body that is not a
@@ -103,6 +113,13 @@ DEFAULT_ANSWER = "herd-ai-mock answer: this reply is scripted and makes no tool 
 PLAIN_ANSWER = "herd-ai-mock answer: no tools were offered, so this is the fixed text reply."
 END_WITH_CALL_ANSWER = "herd-ai-mock answer: this reply ends the turn and still holds a call."
 UNSCRIPTED_DETAIL = "herd-ai-mock has no script for this request"
+# Anthropic's documented 400 message for a forced tool choice on a model that does not
+# support one (https://platform.claude.com/docs/en/api/errors, "Forced tool use not
+# supported").
+FORCED_CHOICE_REFUSED_DETAIL = (
+    'tool_choice: type "tool" and "any" are not supported for this model.'
+)
+REFUSE_FORCED_DIRECTIVE = "herd-ai-mock:refuse-forced"
 UNPAIRED_DETAIL = (
     "herd-ai-mock refuses this history: a tool call is not answered by its result in "
     "the next message, or a tool result answers no call of the message before it"
@@ -127,6 +144,11 @@ class BadRequest(Exception):
 class UnpairedHistory(Exception):
     """The history breaks its wire format's tool pairing rule; answered with
     UNPAIRED_DETAIL."""
+
+
+class ForcedChoiceRefused(Exception):
+    """An Anthropic forced tool choice the question asks to refuse; answered with
+    FORCED_CHOICE_REFUSED_DETAIL."""
 
 
 @dataclass
@@ -163,6 +185,9 @@ class Conversation:
     tool_use_refused: bool = False
     # The history breaks the wire format's tool pairing rule.
     unpaired: bool = False
+    # An Anthropic request whose tool choice forces a call (type `tool` or `any`) and
+    # whose current question asks the mock to refuse that (REFUSE_FORCED_DIRECTIVE).
+    refuse_forced_choice: bool = False
 
 
 @dataclass
@@ -178,9 +203,12 @@ class Reply:
 
 def reply_for(conversation: Conversation) -> tuple[str, Reply]:
     """(script name, reply) for a request; raises UnpairedHistory for a history that
-    breaks the tool pairing rule, and Unscripted when no script applies."""
+    breaks the tool pairing rule, ForcedChoiceRefused for a forced choice the question
+    asks to refuse, and Unscripted when no script applies."""
     if conversation.unpaired:
         raise UnpairedHistory
+    if conversation.refuse_forced_choice:
+        raise ForcedChoiceRefused
     if conversation.forced_tool is not None:
         builder = FORCED_TOOL_BUILDERS.get(conversation.forced_tool)
         if builder is None or conversation.forced_tool not in conversation.tools:
@@ -191,6 +219,11 @@ def reply_for(conversation: Conversation) -> tuple[str, Reply]:
         )
     if not conversation.tools or conversation.tool_use_refused:
         return "plain", Reply(text=PLAIN_ANSWER)
+    if len(conversation.tools) == 1:
+        [name] = conversation.tools
+        builder = FORCED_TOOL_BUILDERS.get(name)
+        if builder is not None:
+            return name, Reply(calls=[ToolCall(name, builder(conversation))])
     return assistant_reply(conversation)
 
 
@@ -613,6 +646,7 @@ def read_anthropic(body: dict[str, Any]) -> Conversation:
         if not results:
             turns.append(("question", _text_of(parts)))
     question, start = _current_turn(turns)
+    forcing = isinstance(choice, dict) and choice.get("type") in ("tool", "any")
     return Conversation(
         system=system_text,
         tools=tools,
@@ -622,6 +656,7 @@ def read_anthropic(body: dict[str, Any]) -> Conversation:
         assistant_turns=assistant_turns,
         tool_use_refused=refused,
         unpaired=anthropic_unpaired(body.get("messages") or []),
+        refuse_forced_choice=forcing and REFUSE_FORCED_DIRECTIVE in question,
     )
 
 
@@ -907,6 +942,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         except UnpairedHistory:
             self._send_json(400, error(UNPAIRED_DETAIL), "unpaired")
+            return
+        except ForcedChoiceRefused:
+            self._send_json(400, error(FORCED_CHOICE_REFUSED_DETAIL), "refuse-forced")
             return
         input_tokens = _tokens(raw.decode("utf-8", "replace"))
         if reader is read_openai:

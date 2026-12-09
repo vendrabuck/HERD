@@ -110,7 +110,7 @@ Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `
 
 The provider you pick determines the model identifier format, but the choice of model size matters across all providers:
 
-- **Topology generation (`/api/ai/generate`)**: a single tool-use turn against the inventory. Mid-size models in the 14B-class can serve this well.
+- **Topology generation (`/api/ai/generate`)**: a single tool-use turn against the inventory (one more request on a Claude model that refuses a forced tool choice, see [Anthropic](#anthropic)). Mid-size models in the 14B-class can serve this well.
 - **Template identity (`/api/ai/templates/suggest-identity`)**: a single tool-use turn, narrow output. Small models in the 7B-class can serve this.
 - **Reservation assistant (`/api/ai/reservations/{id}/assistant`)**: multi-turn tool-use loop, the hardest surface. Realistic floor is the 30B+ class (Qwen 3 family, Llama 3.3 70B, etc.). Smaller models tend to get confused after two or three tool calls.
 
@@ -185,6 +185,8 @@ AI_TLS_VERIFY=true
 ```
 
 `AI_TLS_VERIFY` (and `AI_CA_CERT`) are honored by both providers whenever `AI_BASE_URL` is set: each builds its HTTP client with the configured TLS verification and CA bundle and hands it to the SDK, including the keyless local `anthropic` endpoint.
+
+Which Claude models work: all of them, for every AI feature. The four structured calls (topology generation, template identity, recipe drafting, purpose classification) each ask the model to call one tool, and they first force that tool with `tool_choice` `{"type": "tool", "name": ...}`. Anthropic documents that Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and Mythos 5.1 and 5.2 refuse a forced tool choice with a 400 (`tool_choice: type "tool" and "any" are not supported for this model.`); on that refusal, or any other 400 or 422 to the forced request, the orchestrator asks for the same tool under a tool choice of auto with an instruction in the user message to call it, and retries once with a reminder if the reply does not call it. A reply that still does not call it answers the route's usual 502. On those six models each route request therefore makes one refused request (it reports no tokens, so none are metered) before its first structured call, and the orchestrator remembers the refusal for the rest of that route request; the model's answer is validated exactly as before. Every Claude model not in that list (for example Claude Sonnet 4.6, Opus 4.8, Opus 5, Sonnet 5, Haiku 5.5, and Fable 5) accepts a forced choice and gets exactly the request it got before. HERD keeps no list of models: it follows the endpoint's answer, so a model released later works the same way. The same fallback applies to the `openai_compat` provider, whose forced choice is `{"type": "function", ...}`, if its endpoint refuses that with a 400 or 422. The reservation assistant never forces a tool and is not affected.
 
 ## Troubleshooting
 
