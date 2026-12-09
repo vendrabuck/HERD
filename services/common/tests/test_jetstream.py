@@ -244,6 +244,46 @@ def test_parse_nak_backoff_schedule_rejects_negative_entry():
         parse_nak_backoff_schedule("1,-5,15")
 
 
+@pytest.mark.parametrize(
+    "value",
+    [5, 5.0, True, [1, 5, 15], ("1", "5"), {"1": 5}, None, b"1,5,15"],
+    ids=["int", "float", "bool", "list", "tuple", "dict", "none", "bytes"],
+)
+def test_parse_nak_backoff_schedule_refuses_a_value_that_is_not_text(value):
+    """Issue #1872: anything but a str is a ValueError naming the type, never an
+    AttributeError or TypeError from a string method, so a Settings validator that
+    hands the parser its raw input still refuses with a ValidationError."""
+    with pytest.raises(ValueError) as exc:
+        parse_nak_backoff_schedule(value)
+
+    assert type(exc.value) is ValueError
+    assert str(exc.value) == (
+        "NATS NAK backoff schedule must be text, a comma-separated list of "
+        f"non-negative integers such as '1,5,15,60,120', not {type(value).__name__}"
+    )
+
+
+def test_parse_nak_backoff_schedule_refusal_inside_a_before_validator_names_the_field():
+    """The parser's refusal is what a fourth consumer would get if it ran the parser
+    on the raw input (`mode="before"`): a ValidationError located at its field."""
+    from pydantic import BaseModel, ValidationError, field_validator
+
+    class Consumer(BaseModel):
+        nats_nak_backoff_seconds: str = "1,5,15,60,120"
+
+        @field_validator("nats_nak_backoff_seconds", mode="before")
+        @classmethod
+        def _check(cls, v: object) -> str:
+            return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
+
+    with pytest.raises(ValidationError) as exc:
+        Consumer(nats_nak_backoff_seconds=5)
+
+    assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [
+        (("nats_nak_backoff_seconds",), "value_error")
+    ]
+
+
 @pytest.mark.asyncio
 async def test_ensure_consumer_sets_name_durable_name_filter_subject_and_calls_add_consumer():
     js = AsyncMock()
