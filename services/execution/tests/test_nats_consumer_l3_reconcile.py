@@ -16,6 +16,7 @@ gate, the X-B trunk-override (explicit intent beats the inter-switch "assumed
 provisioned" skip), and the X-F VRF-route refusal.
 """
 
+import logging
 import uuid
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
@@ -49,10 +50,12 @@ from tests._driver_audit import (
     NIL_USER,
     SECRET_VALUE,
     TEMPLATE_WITH_SECRET,
+    FirstAttemptFails,
     SandboxRecorder,
     assert_runs_audit_calls,
     assert_sandbox_call,
     assert_text_stored_nowhere,
+    failed_attempt_lines,
     no_retry_backoff,
     read_runs,
     run_input_params,
@@ -428,6 +431,33 @@ async def test_reconcile_reuses_pinned_set_not_edited_config_on_reprovision():
 
 
 # --- result gating ---
+
+
+async def test_each_failed_l3_attempt_line_names_the_switch_the_call_ran_on(caplog):
+    """WIRE-DRIVER-10 through the L3 path: an adjacency on each of two switches, every
+    driver call failing once and succeeding on its retry. Each failed attempt (login,
+    each configure_route, and logout on each switch) logs one
+    `wiring_driver_call_failed` line whose device id is the id of the switch the call
+    ran on, and both switches' routes are provisioned."""
+    inner, _calls = _l3_recorder()
+    sandbox = FirstAttemptFails(inner)
+    wires = [_wire(DUT1, "eth0", SW_L3, "ge-0/0/1"), _wire(DUT2, "eth0", SW_L3_B, "ge-0/0/1")]
+    with (
+        no_retry_backoff(),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        await _reconcile(wires, execute_fn=sandbox, calls=[])
+
+    expected = [
+        (action, switch)
+        for switch, routes in ((SW_L3, ROUTES), (SW_L3_B, ROUTES_B))
+        for action in ["login", *["configure_route"] * len(routes), "logout"]
+    ]
+    assert sorted(sandbox.failed) == sorted(expected)
+    assert failed_attempt_lines(caplog.records) == [
+        (action, switch, 1) for action, switch in sandbox.failed
+    ]
+    assert await _active_switches() == {SW_L3, SW_L3_B}
 
 
 async def test_reconcile_failed_provision_lands_failed_intended_active():

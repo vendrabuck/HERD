@@ -398,7 +398,7 @@ Same shape, different `AI_BASE_URL`:
 | `EXECUTION_TIMEOUT_SECONDS` | `30` | Subprocess timeout for a driver method call (non-status). |
 | `STATUS_CHECK_TIMEOUT_SECONDS` | `10` | Shorter timeout for the `status` method. |
 | `RECIPE_TIMEOUT_SECONDS` | `300` | Wall-clock subprocess timeout for a `Hypervisor`-connection-type recipe's `login`/`create_instance`/`destroy_instance`/`logout` calls, run by the NATS consumer's dynamic-resources create and teardown flows (ADR 0004, issue #32), not `POST /execution/execute`. Longer than `EXECUTION_TIMEOUT_SECONDS` because a hypervisor create or destroy can take minutes; `DRIVER_RLIMIT_CPU_SECONDS` still applies unchanged, since waiting on a remote API is not CPU time. |
-  | `VALIDATE_PACKAGE_MAX_BYTES` | `10485760` | Size cap on the decoded archive accepted by the internal `POST /internal/validate-package` endpoint (ADR 0005, issue #28), which validates unapproved AI-drafted recipe packages without loading them as drivers. Matches inventory's `DRIVER_MAX_SIZE_BYTES` default. |
+| `VALIDATE_PACKAGE_MAX_BYTES` | `10485760` | Size cap on the decoded archive accepted by the internal `POST /internal/validate-package` endpoint (ADR 0005, issue #28), which validates unapproved AI-drafted recipe packages without loading them as drivers. Matches inventory's `DRIVER_MAX_SIZE_BYTES` default. |
 | `VALIDATE_DRY_RUN_TIMEOUT_SECONDS` | `10` | Per-method wall-clock timeout for the validate-package endpoint's sandboxed dry-run lifecycle. Dry-run methods simulate and return without wire I/O, so they get a status-check-style timeout, not `RECIPE_TIMEOUT_SECONDS`. |
 | `DRIVER_CACHE_PATH` | `/data/driver-cache` | Local driver cache path. Volume-backed. |
 | `DRIVER_RLIMIT_AS_BYTES` | `268435456` | POSIX `RLIMIT_AS` (address space) for the driver subprocess, in bytes; 256 MB default. `0` disables. Raise or disable for numpy/pandas/BLAS drivers, which reserve large virtual address space. |
@@ -477,17 +477,17 @@ Transport config for the email, chat, and webhook dispatchers. All are instance-
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SMTP_HOST` | empty | SMTP server host. Email channel is configured only when `SMTP_HOST` and `EMAIL_FROM` are both set. |
+| `SMTP_HOST` | (empty) | SMTP server host. Email channel is configured only when `SMTP_HOST` and `EMAIL_FROM` are both set. |
 | `SMTP_PORT` | `587` | SMTP server port. |
-| `SMTP_USERNAME` | empty | SMTP auth username. When empty, no login is attempted (open relay or IP-allowlisted server). |
-| `SMTP_PASSWORD` | empty | SMTP auth password. Use a secrets mechanism, not a plaintext `.env`, in production. |
+| `SMTP_USERNAME` | (empty) | SMTP auth username. When empty, no login is attempted (open relay or IP-allowlisted server). |
+| `SMTP_PASSWORD` | (empty) | SMTP auth password. Use a secrets mechanism, not a plaintext `.env`, in production. |
 | `SMTP_USE_TLS` | `true` | Issue STARTTLS before sending. |
 | `SMTP_TIMEOUT_SECONDS` | `10` | Socket timeout for the SMTP send. |
-| `EMAIL_FROM` | empty | From-address on outbound email. Required (with `SMTP_HOST`) to enable the email channel. |
-| `CHAT_WEBHOOK_URL` | empty | Slack-style incoming-webhook URL. The chat message is POSTed as `{"text": ...}`, which Slack, Mattermost, and Rocket.Chat all accept. Setting this enables the chat channel. |
+| `EMAIL_FROM` | (empty) | From-address on outbound email. Required (with `SMTP_HOST`) to enable the email channel. |
+| `CHAT_WEBHOOK_URL` | (empty) | Slack-style incoming-webhook URL. The chat message is POSTed as `{"text": ...}`, which Slack, Mattermost, and Rocket.Chat all accept. Setting this enables the chat channel. |
 | `CHAT_TIMEOUT_SECONDS` | `10` | HTTP timeout for the chat POST. |
-| `OUTBOUND_WEBHOOK_URL` | empty | Destination for the outbound webhook. Webhook channel is configured only when this and `WEBHOOK_SIGNING_SECRET` are both set. |
-| `WEBHOOK_SIGNING_SECRET` | empty | HMAC-SHA256 key. The notification body is signed and sent as `X-HERD-Signature: sha256=<hex>`; the receiver recomputes the HMAC over the received bytes to authenticate the payload. An unsigned outbound webhook is never sent. |
+| `OUTBOUND_WEBHOOK_URL` | (empty) | Destination for the outbound webhook. Webhook channel is configured only when this and `WEBHOOK_SIGNING_SECRET` are both set. |
+| `WEBHOOK_SIGNING_SECRET` | (empty) | HMAC-SHA256 key. The notification body is signed and sent as `X-HERD-Signature: sha256=<hex>`; the receiver recomputes the HMAC over the received bytes to authenticate the payload. An unsigned outbound webhook is never sent. |
 | `WEBHOOK_TIMEOUT_SECONDS` | `10` | HTTP timeout for the webhook POST. |
 
 `AUTH_SERVICE_URL` (above) also backs the email and chat dispatchers' recipient lookup via auth's `/internal/users/{id}/contact` endpoint, so `INTERNAL_API_TOKEN` must match on auth and notifications for outbound email and chat to resolve an address.
@@ -532,7 +532,7 @@ outbound webhooks, consumed via its own two NATS durable consumers (one on
 | `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10.0` | HTTP timeout for a single outbound webhook delivery attempt. |
 | `WEBHOOK_DELIVERY_ATTEMPTS` | `4` | Maximum delivery attempts (including the first) before a webhook delivery is recorded as dead-lettered. |
 | `WEBHOOK_TEST_SINK_ENABLED` | `false` | When true, registers the test-only sink (`POST /webhooks/echo` and `GET /webhooks/echo/hits`) used to assert webhook deliveries in integration tests. The POST answers only callers inside the stack network: a request carrying `X-Forwarded-For` or `X-Real-Ip`, which Traefik adds to everything it forwards, is refused with 403. The hit count requires an admin token (issue #1107). Only `docker-compose.override.yml` sets it; leave it off outside test environments. |
-| `WEBHOOK_ALLOWED_HOSTS` | empty | Comma-separated hostnames or CIDRs that a webhook `target_url` may use even though they resolve to non-public addresses. A hostname matches the URL host exactly (case-insensitive) and is admitted without resolving it; a CIDR (or a single address) admits any resolved address inside it. With it empty, every destination host must resolve to public addresses only, checked at registration (422 `target_url must resolve to a public address`) and again before each delivery (a `failed` ledger row with `destination not allowed`). A malformed CIDR refuses to start the service. `docker-compose.override.yml` sets `integration,reservations` for the live tests; `make prod` leaves it empty. |
+| `WEBHOOK_ALLOWED_HOSTS` | (empty) | Comma-separated hostnames or CIDRs that a webhook `target_url` may use even though they resolve to non-public addresses. A hostname matches the URL host exactly (case-insensitive) and is admitted without resolving it; a CIDR (or a single address) admits any resolved address inside it. With it empty, every destination host must resolve to public addresses only, checked at registration (422 `target_url must resolve to a public address`) and again before each delivery (a `failed` ledger row with `destination not allowed`). A malformed CIDR refuses to start the service. `docker-compose.override.yml` sets `integration,reservations` for the live tests; `make prod` leaves it empty. |
 
 ## Build identifier (issue #846)
 
@@ -596,7 +596,7 @@ Every DB-backed service also reads `DB_SCHEMA`, the Postgres schema it owns, def
 
 1. Add the field to the service's `app/config.py` Settings class (Pydantic).
 2. Add it to `config_schema.py` in the config service so it appears on the config page.
-3. Add it here with name, default, and purpose.
+3. Add it here with name, default, and purpose, in a table whose header cells are exactly `Variable` and `Default`, not indented. Write the default as a code span at the start of the `Default` cell (`` `30` ``, `` `true` ``); a list default as its items joined by commas with no spaces (`` `a,b,c` ``); an empty default as `(empty)`, not as `""`. A note may follow the span. `tests/unit/test_env_vars_default_column.py` compares the cell with the Settings default for every Settings field that has a default and is set through one variable (a required field and `DATABASE_URL` are not compared). Such a field's variable must have a row; a variable listed in the guard's `DEFAULT_CELL_EXEMPTIONS` with a reason is held to nothing more. Otherwise the guard fails when every row of the variable is in a table without a `Default` column (unless it is listed in `NO_DEFAULT_CELL` with a reason) and when a `Default` cell of it does not state the default.
 4. Add an example to `.env.example`.
 
 Secrets (API keys, passwords) should use Pydantic's `SecretStr` in `app/config.py` and be marked as password-type in `config_schema.py` so the config UI masks the input and redacts in GET responses.
