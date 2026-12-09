@@ -713,7 +713,7 @@ OLD_TEXT = "an earlier reason"
 
 
 def _l3_vrf_fork():
-    from app.services.nats_consumer import ForkIntent
+    from app.services.wiring.upstream import ForkIntent
 
     wire = {
         "device_a_id": str(uuid.uuid4()),
@@ -862,7 +862,8 @@ async def test_the_reconcile_records_a_vrf_gate_refusal_over_the_sha256_with_no_
 
 
 async def test_an_outage_in_the_vrf_gate_still_nacks_the_reconcile():
-    from app.services.nats_consumer import TransientUpstreamError, handle_wiring_changed
+    from app.services.nats_consumer import handle_wiring_changed
+    from app.services.wiring.upstream import TransientUpstreamError
 
     execute_fn, calls = _recorder()
     with (

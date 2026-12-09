@@ -42,7 +42,7 @@ each route.
 | Connection | One physical cable or link between `device_a_id`/`port_a` and `device_b_id`/`port_b`. Device ids are bare inventory ids, no foreign key; port names are free text, not checked against inventory | cabling | `connections` (`Connection` in `services/cabling/app/models/connection.py`) |
 | Path | A sequence of devices joined by connections between two devices, with the port each cable leaves and enters on | cabling (computed) | not stored |
 | Fabric | The connected component of the cabling graph a device belongs to, named by a deterministic id | cabling (computed) | not stored |
-| Topology | A named diagram: `canvas_data` holds React Flow `nodes` and `edges`. `created_by` is a bare auth user id | cabling | `topologies` (`Topology` in `services/cabling/app/models/topology.py`) |
+| Topology | A named diagram: `canvas_data` holds React Flow `nodes` and `edges`. `created_by` is a bare auth user id. `revision` counts the writes to the row, the precondition a canvas save names (TOPO-EDIT-7) | cabling | `topologies` (`Topology` in `services/cabling/app/models/topology.py`) |
 | Topology version | An immutable snapshot of a topology's canvas, numbered per topology | cabling | `topology_versions` (`TopologyVersion`) |
 | Device node | A canvas node whose `data.device` is an object; `data.device.id` is a bare inventory id | cabling (canvas content) | inside `canvas_data` |
 | Network element | A canvas node of type `networkElementNode` standing for a VLAN segment, subnet, external cloud, or patch trunk; it has no device and no ports | cabling (canvas content) | inside `canvas_data` |
@@ -84,7 +84,9 @@ staged by reservations (`reservations.md`, RES-FORK-8).
 fork row `FOR UPDATE` from its load to its commit (TOPO-MARKER-3). Version numbers are
 allocated as `max + 1` under a unique constraint with a bounded retry (TOPO-FVER-5,
 TOPO-TVER-4). Archive takes no explicit lock: on Postgres its update waits on a
-writer's row lock.
+writer's row lock. A topology save is one compare-and-swap UPDATE on the topology row
+naming the revision the caller read, so of two saves naming one revision exactly one is
+written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDIT-8).
 
 **Rules.**
 
@@ -165,8 +167,11 @@ writer's row lock.
   Enforced in: `services/cabling/app/routes/versions.py` (`restore_version`) \
   Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_applies_snapshot_and_creates_new_version`); `services/cabling/tests/test_route_handlers_direct.py` (`test_versions_restore_default_description`)
 - **TOPO-TVER-4.** A topology version number is `max + 1` for that topology under the
-  unique `(topology_id, version_number)`, with the same 5-attempt retry as forks. \
-  Enforced in: `services/cabling/app/services/version_service.py` (`commit_with_new_version`, `_commit_with_new_version`) \
+  unique `(topology_id, version_number)`, with the same 5-attempt retry as forks: for a
+  save through `commit_topology_save`, whose retry runs its compare-and-swap again before
+  it renumbers (TOPO-EDIT-7), and for a restore and an import through
+  `commit_with_new_version`. \
+  Enforced in: `services/cabling/app/services/version_service.py` (`_commit_with_new_version`, `commit_topology_save`, `commit_with_new_version`) \
   Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_update_topology_retries_on_version_number_conflict`, `test_restore_retries_on_version_number_conflict`, `test_commit_with_new_version_exhausts_retries_and_raises`)
 - **TOPO-TVER-5.** Deleting a topology deletes its versions. \
   Enforced in: `services/cabling/app/models/topology.py` (`TopologyVersion`) \
@@ -186,7 +191,7 @@ writer's row lock.
 | GET | `/topologies` | any signed-in user | 200 | TOPO-LIST-1 to TOPO-LIST-6 |
 | POST | `/topologies` | any signed-in user | 201 | TOPO-CRUD-1, TOPO-TVER-2 |
 | GET | `/topologies/{id}` | any signed-in user | 200 | TOPO-CRUD-2, TOPO-STRIP-3, TOPO-SHAPE-6 |
-| PUT | `/topologies/{id}` | creator, or any admin | 200 | TOPO-EDIT-1 to TOPO-EDIT-6, TOPO-TVER-1, TOPO-STRIP-2, TOPO-STRIP-4, TOPO-SHAPE-5, TOPO-SHAPE-6 |
+| PUT | `/topologies/{id}` | creator, or any admin | 200 | TOPO-EDIT-1 to TOPO-EDIT-8, TOPO-TVER-1, TOPO-STRIP-2, TOPO-STRIP-4, TOPO-SHAPE-5, TOPO-SHAPE-6 |
 | DELETE | `/topologies/{id}` | creator, or any admin | 204 | TOPO-DEL-1, TOPO-DEL-2, TOPO-DEL-3, TOPO-TVER-5 |
 | POST | `/topologies/{id}/clone` | any signed-in user | 201 | TOPO-CLONE-1, TOPO-TVER-2, TOPO-SHAPE-6 |
 | POST | `/topologies/{id}/validate` | creator, or any admin | 200 | TOPO-VAL-1 to TOPO-VAL-11, TOPO-VAL-13, TOPO-SHAPE-6 |
@@ -551,6 +556,53 @@ anyone but that reservation's owner or an admin.
   Delete a topology). \
   Enforced in: `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_reservation_guard_unreachable_fails_open`, `test_reservation_guard_bad_response_returns_empty`); `services/cabling/tests/test_failure_wording.py` (`test_a_body_fault_in_either_lookup_logs_its_traceback`); `services/cabling/tests/test_topology_delete_guard.py` (`test_edit_lock_lookup_still_fails_open_on_the_same_answers`, `test_edit_lock_lookup_still_skips_other_topology_rows`)
+
+- **TOPO-EDIT-7.** Every topology answer carries `revision`, the count of writes to the
+  topology (0 at create). An update naming `expected_revision` is written only while the
+  stored topology still holds that revision; otherwise it is refused with 409
+  `{"error": "topology_changed", "message": "The topology was changed after this canvas
+  was read; read it again, or save again naming the current revision to replace it",
+  "current_revision": <the stored revision>}` and nothing is written: no canvas, no name,
+  no version, no `modified_by`. An update that sends `canvas_data` and names no revision
+  is written only while the topology has no stored canvas (null, as `POST /topologies`
+  leaves it; a stored `{"nodes": [], "edges": []}` is a canvas); otherwise it is refused
+  with 428 `{"error": "revision_required", "message": "This topology already has a
+  canvas; send expected_revision, the revision the canvas was read at, to replace it"}`
+  and nothing is written. A rename or description sent with no canvas and no revision
+  has no precondition. `expected_revision` is a whole number from 0 to 2147483647 (422
+  otherwise; an explicit null is the field left out). The precondition is checked after
+  the 404, the 403, and the stored canvas's shape check (TOPO-SHAPE-6), and before the
+  edit lock asks reservations (TOPO-EDIT-4); the same condition is judged again by the
+  write itself, one `UPDATE ... SET revision = revision + 1 WHERE id = :id AND revision =
+  :expected` (or `AND` no stored canvas), so a writer that commits between the check and
+  the write still refuses the update, and a row deleted in between answers 404. Of two
+  updates naming one revision, exactly one is written: on Postgres the second UPDATE
+  waits on the first one's row lock and then matches no row. A version-number collision
+  (TOPO-TVER-4) rolls the UPDATE back and runs it again before it renumbers. This route
+  answers three 409s, told apart by `detail`: the precondition's is an object carrying
+  `"error": "topology_changed"`; the edit lock's (TOPO-EDIT-4) is an object carrying
+  `message` and `reservations` and no `error`; the unreadable stored canvas's
+  (TOPO-SHAPE-6, a PUT that carries no canvas) is a string, with `current_revision`
+  beside it. No refusal carries canvas content. By decision (issue
+  #1813, owner's option 3 of 2026-12-08). \
+  Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`, `_topology_changed`, `_revision_required`, `TOPOLOGY_CHANGED_MESSAGE`, `REVISION_REQUIRED_MESSAGE`); `services/cabling/app/services/version_service.py` (`commit_topology_save`, `TopologySaveRefused`, `no_stored_canvas`); `services/cabling/app/schemas/topology.py` (`TopologyUpdate`, `TopologyResponse`); `services/cabling/app/models/topology.py` (`Topology`) \
+  Pinned by: `services/cabling/tests/test_topology_save_precondition.py` (`test_a_save_naming_the_stored_revision_is_written_once_and_moves_it`, `test_a_revision_ahead_of_the_stored_one_is_409_too`, `test_a_no_op_save_naming_the_stored_revision_appends_no_version_and_moves_it`, `test_a_canvas_naming_no_revision_is_the_first_write_onto_a_new_topology`, `test_a_canvas_naming_no_revision_over_a_stored_canvas_is_428`, `test_a_rename_naming_no_revision_is_written_and_one_naming_a_stale_revision_is_409`, `test_an_expected_revision_outside_a_whole_number_from_0_is_422`, `test_the_404_and_the_403_come_before_the_precondition`, `test_a_write_committed_after_the_check_still_refuses_the_save`, `test_a_canvas_stored_after_the_check_refuses_a_first_write_naming_no_revision`, `test_a_topology_deleted_after_the_check_is_404`, `test_the_precondition_409_and_the_edit_lock_409_are_told_apart`); `services/cabling/tests/test_topology_versions.py` (`test_update_topology_retries_on_version_number_conflict`); `services/cabling/tests/test_topology_save_precondition_live_pg.py` (`test_of_two_saves_naming_one_precondition_the_second_waits_then_is_refused`, `test_a_rename_naming_no_revision_waits_then_is_written_after_the_save`); `tests/integration/test_topology_save_precondition.py` (`test_two_saves_from_one_stale_read_store_the_first_and_refuse_the_second`, `test_two_saves_sent_at_once_from_one_read_take_exactly_one`, `test_a_canvas_naming_no_revision_over_a_stored_canvas_is_428`)
+- **TOPO-EDIT-8.** Every write of a topology row moves its revision by one: a save
+  (TOPO-EDIT-7), a rename, a version restore that changes the row, and an import that
+  updates it (TOPO-BULK-14), through the column's `onupdate` for the ORM writers. A
+  restore that leaves every column as it was (the version's canvas and name already
+  stored, by the user who last wrote it) appends its version (TOPO-TVER-3) and leaves
+  the revision. So a save built from a canvas read before any of them is refused. The
+  writers and their preconditions, by decision (issue #1813): the editor's Save names
+  the revision its canvas was read at (TOPO-UI-37); the AI commit names none, since it
+  writes the first canvas of the topology it just created, which TOPO-EDIT-7 accepts
+  only while no canvas is stored; the seed tools name the revision their read or create
+  answered; version restore (TOPO-VER-4) and import (TOPO-BULK-14) take no precondition,
+  since they write a stored version or a file's canvas by name rather than a canvas the
+  caller read, and both move the revision; the integration facade (`/api/v1`) writes no
+  topology. \
+  Enforced in: `services/cabling/app/models/topology.py` (`Topology`, `revision`); `services/cabling/app/services/version_service.py` (`commit_topology_save`); `services/ai-orchestrator/app/services/committer.py` (`_update_topology_canvas`); `seedtools/topologies.py` (`get_or_create_topology`); `seedtools/frr_demo.py` (`expected_revision`) \
+  Pinned by: `services/cabling/tests/test_topology_save_precondition.py` (`test_every_read_answers_the_revision_and_every_write_adds_one`, `test_a_save_built_before_another_write_is_409_and_writes_nothing`, `test_a_restore_that_changes_nothing_on_the_row_leaves_the_revision`); `tests/integration/test_topology_save_precondition.py` (`test_a_restore_from_another_tab_refuses_a_save_built_before_it`); `tests/unit/test_seed_failures.py` (`test_a_topology_without_a_canvas_gets_one_and_one_with_a_canvas_is_kept`); `tests/unit/test_seed_frr_driver.py` (`test_seed_frr_topology_builds_two_node_chain`)
 
 **Out of scope.** A live reservation's own wiring is edited through its fork (section
 8.12), not the parent topology; the fork pins the parent version at activation.
@@ -1570,7 +1622,9 @@ reserves it. Every step works from the keyboard alone (issue #1323).
 `frontend/src/lib/canvasConnect.ts`, `frontend/src/lib/deviceEmptyState.ts`,
 `frontend/src/lib/canvasRenderTypes.ts`, `frontend/src/lib/networkElements.ts`,
 `frontend/src/lib/canvasValues.ts`,
-`frontend/src/components/topology-editor/canvasTypes.ts`, `frontend/src/index.css`;
+`frontend/src/components/topology-editor/canvasTypes.ts`, `frontend/src/index.css`,
+`frontend/src/components/topology-editor/TopologyChangedDialog.tsx`,
+`frontend/src/lib/topologySaveConflict.ts`;
 routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 `POST /topologies/{id}/validate`, `POST /templates/from-topology/{id}`.
 
@@ -1803,12 +1857,77 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   canvas on screen is not the restored one` (it names the click, as a View whose version
   fetch then fails supersedes it too and opens nothing), and one whose answer carries no canvas loads nothing, ends no
   preview, keeps the canvas kept for Exit, and says `Restored vN, which has no canvas; the
-  canvas on screen was not changed`. The dialog's offer to restore the topology's name too
+  canvas on screen was not changed`. A restore with no usable answer (no answer, an
+  unreadable one, a JSON answer that is not a topology: no string `id`, no whole-number
+  `revision`, or a `canvas_data` missing or neither an object nor null; a 5xx, a gateway 502 or 504; the
+  route refuses only with a 4xx before it writes) may have been stored, so the editor
+  reads the topology and the restored version again, the dialog reading `Restoring...`
+  until both reads are done, and the version list is read again too (issue #1813). When
+  the stored canvas is the version's, both null included, it is handled as a restore's
+  answer would be, with the toasts above. When it is not, the restore was not stored
+  when the topology was read, but it may still be: the read can land before cabling
+  commits a restore it is still working on, or after another writer replaced the
+  restored canvas. A toast that stays until dismissed (CONVENTIONS, Toasts; issue
+  #1887) says only that, `Restore of vN was not stored when the
+  topology was read again, and it may still be applied. The canvas on screen was not
+  changed; if the restore is applied, Save will say the topology changed instead of
+  replacing it. Open History again to check the version list before restoring vN
+  again.`, the canvas and the dialog stay, and the dialog offers Restore again (a
+  second Restore of a restore that was applied after all appends a second version).
+  When either read fails, a toast
+  that stays until dismissed reads `No usable answer came back, so vN may have been
+  restored, and the topology could not be read again. The canvas on screen was not
+  changed; if the restore went through, Save will say the topology changed.`, and the
+  next Save names the revision the canvas on screen was read at, which cabling refuses if
+  the restore was stored (TOPO-UI-37). A restored canvas that lands sets that revision to
+  the stored one; one that does not land leaves it. The dialog's offer to restore the topology's name too
   names the stored name in a `<bdi>` holding `containedText` of it and broken anywhere
   (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); that label still names the checkbox
   (issue #1854). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `restoreLoading`, `restoreLoadingRef`, `restoreDialogRef`, `openRestoreDialog`, `closeRestoreDialog`); `frontend/src/api/inventory.ts` (`HYDRATION_TIMEOUT_MS`); `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (`RestoreConfirmDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `a refusal that answers after the editor unmounted, with its dialog still open, is one toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`offers to restore the stored name, quoted, as the checkbox's name`, `holds a stored name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`)
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `landRestoredTopology`, `recheckLostRestore`, `toastRestoreLanding`, `restoreLoading`, `restoreLoadingRef`, `restoreDialogRef`, `openRestoreDialog`, `closeRestoreDialog`); `frontend/src/api/topologies.ts` (`useRestoreVersion`, `isTopologyAnswer`); `frontend/src/lib/topologySaveConflict.ts` (`restoreNotTakenText`, `restoreAnswerLostText`, `sameJson`); `frontend/src/lib/toastUntilDismissed.ts` (`toastErrorUntilDismissed`); `frontend/src/api/inventory.ts` (`HYDRATION_TIMEOUT_MS`); `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (`RestoreConfirmDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`Restore blocked by active reservations (409) surfaces the blocking list instead of restoring`, `Restore succeeds: loads the returned canvas, shows a success toast, and clears the restore target`, `a refusal with no dialog open is one toast naming the version and the reservation count`, `a refusal with the dialog opened again for the same version is a toast too, and that dialog lists nothing it was not refused`, `a refusal with a dialog open for another version is a toast, and that dialog stays as it was`, `a success with a dialog open for another version leaves that dialog open, now offering Restore`, `a success with the dialog opened again for the same version leaves that dialog open, now offering Restore`, `a success with no dialog open restores and toasts, and opens no dialog`, `a refusal in the dialog it was confirmed in lists the reservations there and shows no toast`, `a refusal that answers after the editor unmounted, with its dialog still open, is one toast`, `keeps the preview on screen and its Exit puts back the live canvas, and the toast says nothing was loaded`, `after %s, a stored restore goes on screen as a success would, and the next Save names its revision`, `after %s, a restore that was not stored says so, keeps the canvas, and the next Save names the revision read before`, `until the reads after a lost answer are done, the dialog reads Restoring... and sends no second restore`, `when the reads after a lost answer fail too, it says the restore may have happened, until dismissed, and keeps the canvas`, `a refusal with no text of its own (a 4xx before the write) shows the fallback and reads nothing again`, `after a lost answer the version list is read again`, `after a lost answer, a restore of a version with no canvas is judged by the stored canvas (%s)`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`until the restored canvas is on screen the dialog reads Restoring... and is disabled, and no second click sends a second restore`, `Cancel or Escape in the window closes the dialog, a dialog opened again still reads Restoring..., and once the canvas lands Restore is offered again`, `an editor unmounted in the window writes nothing when the load lands and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled, with its dialog opened again, lands at the bound and leaves that dialog open offering Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`, `test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it`, `test_a_restore_lost_before_cabling_says_it_was_not_stored_when_read_again_and_keeps_the_canvas`); `frontend/src/test/lib/topologySaveConflict.test.ts` (`sameJson`, `the lost-answer texts`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`offers to restore the stored name, quoted, as the checkbox's name`, `holds a stored name with a stray U+2069, an open isolate, and a separator contained in its <bdi>, the sentence around it exact (issue #1854)`)
+- **TOPO-UI-37.** A plain Save names, as `expected_revision` (TOPO-EDIT-7), the revision
+  the canvas on screen was read at: the topology's revision when the editor's load landed,
+  then the revision each taken Save answered, a landed Restore's (TOPO-UI-11), or
+  Reload's. A Save's answer, taken or refused, changes the editor and the cached
+  topology only when no landing (the load, a landed Restore, a Reload; counted by
+  `canvasLandingRef`) happened while that Save was out (issue #1887): a Save cabling took
+  before a restore whose canvas then landed answers a revision older than the canvas on
+  screen. After a landing, a taken Save's answer sets neither that revision nor the
+  topology's cached entry (`useUpdateTopology` asks the Save's `adoptsAnswer` before it
+  writes the answer there; the topologies are still read again), nor the stored canvas
+  compared while another Restore is out (TOPO-UI-24), and runs no routing check (ADR 0014).
+  The Save is still reported with the Save's
+  usual success toast (`Topology saved`, or `Topology saved. Dynamic placeholders are not
+  saved; reserve to keep them` with dynamic placeholders on the canvas). After any taken
+  Save, on time or late, the description field stays editable while the Save is out and is
+  cleared only while it still holds the text the Save sent; text typed since then stays.
+  After a landing, a 409 `topology_changed`
+  opens no dialog and is the toast `That Save stored nothing; the canvas on screen was
+  replaced before its answer came back.`; every other failure is the toast any failed
+  Save shows. A later read of the topology that leaves the screen as it was (a refetch on
+  window focus) does not change it. When cabling answers 409 `topology_changed`, nothing
+  was stored: no toast is shown and a dialog titled `Topology changed` reads `This
+  topology was saved, restored, renamed, or imported after this canvas was loaded, so
+  Save stored nothing. Reload shows the stored canvas and drops the changes on this
+  screen. Overwrite saves this canvas in place of the stored one.`, with `Keep editing`,
+  `Reload`, and `Overwrite`. Keep editing (or Escape) closes it and sends nothing; the
+  canvas and what the unsaved-changes guard compares it with stay as they were
+  (TOPO-UI-24). Overwrite sends the same Save naming the `current_revision` the 409
+  answered; when that one is refused again the dialog stays and the next Overwrite names
+  the newer revision; when it fails otherwise, the failure is the toast any failed Save
+  shows (the server's text, `Failed to save topology` when it has none), the dialog
+  stays, and the next Overwrite names the same revision; when it is taken the dialog closes and the page reads clean, as
+  after any Save. Reload reads the topology, puts its stored canvas on screen in place
+  of the screen's, and closes the dialog; the read replaces the topology the guard
+  compares with, so the page reads clean once the canvas lands, and the next Save names
+  the revision read. A failed Reload read is a toast with the server's text (`Could not
+  read the topology again` when it has none) and keeps the dialog and the edits. While
+  Overwrite or Reload is out, every button of the dialog is disabled and Escape does
+  nothing. The edit lock's 409 (TOPO-EDIT-4) and every other refusal stay a toast and
+  open no dialog. By decision (issue #1813, owner's option 3 of 2026-12-08). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleSave`, `saveNaming`, `baseRevisionRef`, `canvasLandingRef`, `topologyChanged`, `handleConflictReload`, `handleConflictOverwrite`); `frontend/src/components/topology-editor/TopologyChangedDialog.tsx` (`TopologyChangedDialog`); `frontend/src/lib/topologySaveConflict.ts` (`TOPOLOGY_CHANGED_TITLE`, `TOPOLOGY_CHANGED_TEXT`, `RELOAD_LABEL`, `OVERWRITE_LABEL`, `KEEP_EDITING_LABEL`, `RELOAD_FAILED_FALLBACK`, `SAVE_REFUSED_AFTER_LANDING_TEXT`); `frontend/src/lib/errors.ts` (`topologyChangedDetail`); `frontend/src/api/topologies.ts` (`useUpdateTopology`, `TopologySaveRequest`); `frontend/src/types/topology.types.ts` (`TopologySave`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`a Save names the revision the canvas was loaded at, then the revision each Save answered`, `a read of the topology that brings a newer revision does not change what the next Save names`, `a 409 topology_changed opens the dialog with no toast and keeps the canvas and its unsaved edits`, `Keep editing closes the dialog, sends nothing, and the edits stay unsaved`, `Overwrite saves the same canvas naming the revision the 409 answered, closes the dialog, and reads clean`, `an Overwrite refused again keeps the dialog open, and the next Overwrite names the newer revision`, `Reload puts the stored canvas on screen, drops the edits, reads clean, and the next Save names its revision`, `a Reload whose read fails says so and keeps the dialog and the edits`, `the edit lock's 409 is still a toast, never the dialog`, `a Restore answered 200 sets what the next Save names to the answer's revision`, `a Save answered after a Restore landed leaves what the next Save names at the restore's revision`, `an Overwrite that fails otherwise is the failure's toast, keeps the dialog open, and the next Overwrite names the same revision`, `while %s is out, Keep editing is disabled and Escape leaves the dialog open`, `after %s, a Save answered %s leaves the cache, the page's clean reading, and the next Save's revision to the landing, and opens no dialog`, `a Save answered 200 after a Restore landed, with a second Restore out, leaves what the page compares with to the landing`, `a Save answered 200 after a Restore landed does not validate the routing of the canvas it sent`, `a Save answered 200 %s clears the description field that still holds the text it sent`, `a Save answered 200 %s keeps the text typed into the description field while it was out`); `frontend/src/test/api/topologies.test.tsx` (`useUpdateTopology with adoptsAnswer %s writes the answer into the cache only when adopted`); `frontend/src/test/lib/topologySaveConflict.test.ts` (`says the Save stored nothing and the canvas was replaced`); `frontend/src/test/components/dialogCentring.test.tsx` (`TopologyChangedDialog carries the centring class (issue #1813)`); `tests/e2e/test_topology_save_conflict_playwright.py` (`test_a_stale_save_is_refused_and_reload_shows_the_stored_canvas`, `test_a_stale_save_is_refused_and_overwrite_stores_this_canvas`)
 - **TOPO-UI-33.** A plain version preview keeps the canvas Exit puts back only once the
   version's canvas lands on screen, and keeps the live canvas as the canvas store holds it
   at that moment: the canvas stays editable while the version loads, so an edit made after
@@ -1900,12 +2019,15 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   its answer has already put in the page (`storedBeforeRestore`): the canvas on screen is
   still the one it replaces. A Save that succeeds in that time replaces that baseline
   with the canvas its PUT answers, as a Save outside a Restore replaces the stored
-  canvas compared. A canvas swap that is not an edit (a version preview
+  canvas compared, unless a canvas landed while that Save was out (TOPO-UI-37). A canvas swap that is not an edit (a version preview
   landing, Exit preview, a Restore landing) commits in one render with the state that
   says what to compare it with, so no render reads it as unsaved (issues #1342 and
-  #1653). Nothing counts before the editor's own load lands (TOPO-UI-13), in
+  #1653). A Save refused because the topology changed (TOPO-UI-37) stores nothing, so the
+  canvas and its baseline stay as they were while the dialog is open and after Keep
+  editing; Reload replaces both with the stored topology it read. Nothing counts before the editor's own load lands (TOPO-UI-13), in
   live edit (TOPO-UI-29), or while signed out (TOPO-UI-28). A successful Save leaves
-  nothing unsaved: the stored canvas the PUT answers is the one compared. \
+  nothing unsaved: the stored canvas the PUT answers is the one compared, or, when a
+  canvas landed while the Save was out, the landed one stays compared (TOPO-UI-37). \
   Enforced in: `frontend/src/lib/forkDiff.ts` (`canvasHasUnsavedEdits`, `POSITION_TOLERANCE`, `canvasHasChanges`); `frontend/src/lib/canvasNodes.ts` (`isDeviceShapedNode`); `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `canvasAtStake`, `hasUnsavedRoutingChanges`, `storedBeforeRestore`, `handleSave`, `handlePreviewVersion`, `handleExitPreview`, `handleRestoreConfirm`); `frontend/src/lib/canvasPersist.ts` (`persistableCanvasOf`) \
   Pinned by: `frontend/src/test/lib/forkDiff.test.ts` (`canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue #1342)`, `a stored switch with no type reads the same before and after the load types it`, `a route edited on an untyped stored switch is still a routing change`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`, `React Flow's own view changes (select, measure, a drag that ends where it began) are not edits`, `a Save sends no React Flow view field on any node or line, and the saved canvas reads clean when opened again (issue #1655)`, `a node moved with the arrow keys is unsaved; moved back it is clean; moved and saved it is clean`, `a network element renamed on the canvas is unsaved; renamed back it is clean; renamed and saved it is clean`, `a line deleted and redrawn on the same ports with another layer is unsaved; redrawn with its old layer it is clean`, `Reserve on an untouched canvas with an untyped switch that carries routes does not warn; after a route edit it does`, `a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning`); `frontend/src/test/lib/canvasLoadComparisons.test.ts` (`a stored canvas and its loaded form read as the same canvas (issue #1653)`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`diff against 'current' lists no routing change for a stored untyped switch and its loaded, typed twin`); `tests/e2e/test_l3_routing_playwright.py` (`test_reserve_on_an_untouched_canvas_with_an_untyped_switch_does_not_warn`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`a freshly loaded canvas is clean: Back goes to the list at once`, `a node added and removed again is clean`, `before its canvas has loaded the editor never asks (the empty store is not an edit)`, `is dirty after a node add (beforeunload asks) and clean again after Save`, `a removed node counts as an unsaved edit too`, `previewing a version of an unedited topology is not an edit`, `a Back clicked as the version lands goes to the list without asking`, `Exit from a preview of an unedited topology is not an edit either`, `edits made before a preview are still at stake while it shows`, `a Restore of an unedited topology is never an edit, from its answer until its canvas lands`, `a Restore made while a version preview shows is never an edit either`, `edits made before a Restore stay at stake until the restored canvas lands, and not after`, `a Save made while a Restore is in flight reads clean once it is stored: Back leaves without asking`, `a Save that answers before a Restore confirmed during it: Back leaves at once without asking`, `after a failed Restore the stored canvas is compared again: an edit then saved reads clean`)
 - **TOPO-UI-25.** While the canvas is unsaved, the editor registers a `beforeunload`
@@ -2085,6 +2207,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   load failed, no empty message shows. \
   Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`) \
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`)
+- **TOPO-UI-38.** The History panel, a plain topology's and a live edit's fork panel alike,
+  opens inside the canvas area, the positioned box below the toolbar: it spans that box's
+  height at its right edge and covers part of the canvas, but no toolbar control and none
+  of the app header, at any window width. Before this rule the page gave the panel no
+  positioned ancestor, so it covered the right side of the whole window; in a 1280 by 720
+  window that included Save (issue #1908). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`canvasAreaRef`); `frontend/src/components/topology-editor/HistoryPanel.tsx` (`HistoryPanel`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryPanelPlacement.test.tsx` (`a plain topology's History panel is laid out against the canvas area, which holds no toolbar control`, `a live edit's fork History panel is laid out against the canvas area, which holds no toolbar control`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2306,9 +2436,11 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
   canvas, and exit restores the live draft; closing the panel exits the preview, and a
-  failed fetch exits with a toast. \
-  Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
-  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`)
+  failed fetch exits with a toast. The panel's close button and the toolbar's History
+  button close it through the same handler, so closing it either way ends a preview or a
+  diff and leaves the live draft editable (issue #1908). \
+  Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`); `frontend/src/pages/TopologyEditorPage.tsx` (`closeForkHistory`) \
+  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`, `closing the history panel by $route while a $view is up ends it and unlocks the canvas (issue #1908)`)
 - **TOPO-UIFORK-8.** The fork diff matches lines by source node, target node, and both
   port names (not the edge id) with multiset counting, and compares routes as raw text. In
   the diff lists a line's port names (`<layer>: <port> - <port>`, or the one name it has;
@@ -2496,9 +2628,13 @@ sections 8.4 to 8.14.
   replace it, or delete it` on every route that reads it: the topology GET, clone, both
   validate routes, from-topology, the version GET, diff, and restore, the template GET
   and instantiate, and a topology or template PUT that carries no canvas (its answer
-  would carry the stored one). Nothing is written. The lists, the version list,
-  delete, and a PUT that carries a canvas work as for any row, after their own 404 and
-  403, so the owner replaces it or deletes it. By decision (the module docstring of
+  would carry the stored one). Nothing is written. The topology GET's and the topology
+  PUT's 409 also carry the row's revision beside `detail`, `{"detail": "Stored canvas
+  cannot be read; ...", "current_revision": <the stored revision>}`, since that GET
+  answers the 409 instead of the topology and the owner's repairing save names the
+  revision (TOPO-EDIT-7, issue #1813); every other route's 409 is `detail` alone. The
+  lists, the version list, delete, and a PUT that carries a canvas work as for any row,
+  after their own 404 and 403, so the owner replaces it or deletes it. By decision (the module docstring of
   `canvas_shape.py`), as stored data no reader can render is answered elsewhere
   (OPS-SECRET-19 in `operations-and-observability.md`), and so the editor never opens a
   drawing it could not load as an empty one. No stored row is rewritten. Every read of
@@ -2527,8 +2663,8 @@ sections 8.4 to 8.14.
   core took about 1.5 s at most for a 10 MiB canvas (the most an import file holds) of
   the costliest shape measured, garbage collection included. An editor canvas of more
   than about 250 devices with two links each is judged on a worker thread. \
-  Enforced in: `services/cabling/app/services/canvas_shape.py` (`require_readable_canvas`, `stored_canvas_problem`, `INLINE_CHECK_VALUES`, `TEXT_CHARS_PER_VALUE`, `STORED_CHECK_THREADS`, `stored_check_limiter`, `STORED_CANVAS_UNREADABLE_DETAIL`); `services/common/herd_common/bulk_work.py` (`run_limited_work`); `services/cabling/app/routes/topologies.py` (`get_topology`, `update_topology`, `clone_topology`, `validate_topology`, `validate_topology_internal`); `services/cabling/app/routes/versions.py` (`get_version`, `diff_versions`, `restore_version`); `services/cabling/app/routes/templates.py` (`get_template`, `update_template`, `create_template_from_topology`, `instantiate_template`) \
-  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_every_reader_of_a_bad_topology_answers_409`, `test_a_diff_or_restore_of_a_bad_version_answers_409`, `test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it`, `test_the_topology_list_still_lists_a_bad_row`, `test_a_bad_template_answers_409_and_its_owner_can_replace_it`, `test_a_stored_canvas_past_the_inline_budget_is_judged_on_a_worker_thread`); `services/cabling/tests/test_canvas_shape.py` (`test_a_stored_canvas_within_the_budget_is_judged_on_the_loop`, `test_a_stored_canvas_past_the_budget_is_judged_on_a_worker_thread`, `test_a_wide_top_level_is_judged_on_a_worker_thread`, `test_a_long_string_is_charged_by_its_length`, `test_at_most_two_checks_run_at_once_on_their_own_slots`, `test_a_check_never_waits_behind_bulk_work`, `test_a_check_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`, `test_a_cancelled_check_keeps_its_slot_until_its_thread_ends`, `test_a_check_raising_on_its_thread_gives_its_slot_back`); `services/common/tests/test_bulk_work.py` (`test_limited_work_takes_the_callers_limiters_never_the_bulk_ones`)
+  Enforced in: `services/cabling/app/services/canvas_shape.py` (`require_readable_canvas`, `stored_canvas_problem`, `INLINE_CHECK_VALUES`, `TEXT_CHARS_PER_VALUE`, `STORED_CHECK_THREADS`, `stored_check_limiter`, `STORED_CANVAS_UNREADABLE_DETAIL`); `services/common/herd_common/bulk_work.py` (`run_limited_work`); `services/cabling/app/routes/topologies.py` (`get_topology`, `update_topology`, `_unreadable_topology_answer`, `clone_topology`, `validate_topology`, `validate_topology_internal`); `services/cabling/app/routes/versions.py` (`get_version`, `diff_versions`, `restore_version`); `services/cabling/app/routes/templates.py` (`get_template`, `update_template`, `create_template_from_topology`, `instantiate_template`) \
+  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_every_reader_of_a_bad_topology_answers_409`, `test_a_diff_or_restore_of_a_bad_version_answers_409`, `test_the_owner_repairs_a_bad_topology_with_a_put_or_deletes_it`, `test_the_unreadable_409_names_the_revision_a_repairing_save_must_name`, `test_the_topology_list_still_lists_a_bad_row`, `test_a_bad_template_answers_409_and_its_owner_can_replace_it`, `test_a_stored_canvas_past_the_inline_budget_is_judged_on_a_worker_thread`); `services/cabling/tests/test_canvas_shape.py` (`test_a_stored_canvas_within_the_budget_is_judged_on_the_loop`, `test_a_stored_canvas_past_the_budget_is_judged_on_a_worker_thread`, `test_a_wide_top_level_is_judged_on_a_worker_thread`, `test_a_long_string_is_charged_by_its_length`, `test_at_most_two_checks_run_at_once_on_their_own_slots`, `test_a_check_never_waits_behind_bulk_work`, `test_a_check_cancelled_while_it_waits_takes_no_slot_and_runs_nothing`, `test_a_cancelled_check_keeps_its_slot_until_its_thread_ends`, `test_a_check_raising_on_its_thread_gives_its_slot_back`); `services/common/tests/test_bulk_work.py` (`test_limited_work_takes_the_callers_limiters_never_the_bulk_ones`)
 - **TOPO-SHAPE-7.** Each stored canvas found without the shape is logged once per
   read, at warning: `stored_canvas_unreadable kind=<kind> id=<row id>
   problem=canvas_data.<path>: <message>`, and nothing of the canvas. \
@@ -2633,6 +2769,7 @@ other error carries `detail` as a string or the object shown.
 | 404 | `Template not found` | any template route on an unknown template | TOPO-TMPL-1, TOPO-TMPL-4, TOPO-TMPL-8 |
 | 404 | `Fork not found` | any fork route but create, archive, listing, by-device, and batch, on a reservation with no fork | TOPO-FORK-9 |
 | 409 | `{message, reservations: [{id, status, end_time}]}` | topology PUT blocked by another user's live reservation | TOPO-EDIT-4 |
+| 409 | `{"error": "topology_changed", "message", "current_revision"}` | topology PUT naming a revision the topology no longer holds | TOPO-EDIT-7 |
 | 409 | `{message, reservations: [...]}` with message `Topology has active reservations; restore blocked` | topology version restore while any live reservation references it | TOPO-VER-5 |
 | 409 | `{"error": "topology_in_use", "reservation_ids": [...]}` | delete while a live reservation references the topology | TOPO-DEL-2 |
 | 409 | `Template name '<name>' already exists` | template create, update, or from-topology with a taken name | TOPO-TMPL-2, TOPO-TMPL-4, TOPO-TMPL-7 |
@@ -2640,7 +2777,7 @@ other error carries `detail` as a string or the object shown.
 | 409 | `{"error": "fork_device_not_member", "device_ids": [...]}` | fork create or save naming a device outside the reservation | TOPO-FORK-3, TOPO-FORK-13 |
 | 409 | `{message, conflicts: [{reservation_id, device_id, port}]}` | fork create or save claiming a port another active fork holds | TOPO-CLAIM-1 |
 | 409 | `{"error": "l3_intent_invalid", "invalid_routes": [...]}` | fork save whose changed routing intent fails validation | TOPO-FORK-21 |
-| 409 | `Stored canvas cannot be read; save a new canvas to replace it, or delete it` | a route that reads a stored canvas without the shape | TOPO-SHAPE-6, TOPO-SHAPE-8 |
+| 409 | `Stored canvas cannot be read; save a new canvas to replace it, or delete it` (the topology GET and PUT add `current_revision` beside `detail`) | a route that reads a stored canvas without the shape | TOPO-SHAPE-6, TOPO-SHAPE-8 |
 | 409 | `The stored draft cannot be read and this fork holds wiring; restore a saved version, or rebuild the canvas, before saving a canvas with no nodes` | a fork save or canvas PUT of a canvas with no nodes over such a draft | TOPO-SHAPE-8 |
 | 422 | `Cannot connect a port to itself` | a connection from a port to itself; per row in bulk | TOPO-CONN-3 |
 | 422 | `Device <id> does not exist` | inventory answers 404 for a device being cabled; per row in bulk | TOPO-BOUND-2 |
@@ -2655,6 +2792,7 @@ other error carries `detail` as a string or the object shown.
 | 422 | validation list, one item of type `text_holds_nul` | a name or description holding a NUL character | TOPO-SHAPE-9 |
 | 422 | validation list, one item of type `string_too_long` | a fork create or save whose `created_by` is past 150 characters | TOPO-SHAPE-11 |
 | 422 | validation list | a schema bound: name lengths, bulk item count, pair count, unknown sort or owner value, missing `member_device_ids`, missing internal token header, devices batch size | TOPO-CONN-2, TOPO-CONN-12, TOPO-PATH-7, TOPO-LIST-4, TOPO-CRUD-1, TOPO-FORK-3, TOPO-FORK-13, TOPO-DEVB-1 |
+| 428 | `{"error": "revision_required", "message"}` | topology PUT sending a canvas and naming no revision over a stored canvas | TOPO-EDIT-7 |
 | 500 | `internal: missing Authorization header while resolving device visibility` | a non-admin request reaching a visibility-filtered route with no header (only a test harness does this) | TOPO-VIS-1 |
 | 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11 |
 | 503 | `Could not verify device-group membership for one or more devices in this batch; no connections were created. Retry the request.` | bulk create with an unverifiable device | TOPO-BOUND-4 |
@@ -2804,14 +2942,42 @@ None at present.
   lists them in its comments (TOPO-UI-11). An edit made on the canvas after the Restore
   dialog is closed, while the restore is still in flight, is replaced with no question
   when the restored canvas lands, and the `Restored vN` toast is the only signal. A Save
-  whose PUT answers after a Restore's POST puts the saved topology in the query cache, and
-  the page compares the restored canvas with it: when the server handled the PUT last, the
-  page reads unsaved, which is the stored state, and when it handled the restore last, the
-  page can read unsaved until the topology is fetched again. A restore answer that carries
+  and a Restore in flight together are ordered by the save precondition since issue
+  #1813: a Save cabling handles after the restore names the revision from before it and
+  is refused (TOPO-UI-37), and a Save it handles first is taken and the restore then
+  replaces it; that Save's answer, arriving after the restored canvas landed, leaves the
+  restore's revision as the one the next Save names and the restored topology in the
+  cache, and a refusal arriving then opens no dialog (TOPO-UI-37). A Save answered while
+  a restore's answer is in but its canvas has not landed yet (the inventory batch is
+  still out) counts as answered before the landing: its answer replaces the restored
+  topology in the cache until the topologies the Save reads again land. The Save's
+  `adoptsAnswer` is asked twice, by `useUpdateTopology` before its cache write and by the
+  editor once the Save resolves. A landing that falls between the two makes the editor
+  leave the answer alone and keep the landing's revision; when that landing wrote the
+  cache before the hook did, the Save's answer stays in the cache until the topologies
+  the Save reads again land. A restore answer that carries
   no canvas (cabling answers one in practice) keeps the canvas on screen, and the
   unsaved-changes guard then compares the canvas a Save would send (during a preview, the
   canvas kept for Exit; TOPO-UI-24) with a null stored canvas, so the page reads unsaved
   whenever that canvas holds a node or a line.
+- The save precondition is a breaking change for a `PUT /topologies/{id}` caller outside
+  this repository: one that sends a canvas with no `expected_revision` onto a topology
+  that already has a canvas is refused with 428 (TOPO-EDIT-7), by decision (issue
+  #1813). A rename naming no revision, a version restore, and an import take no
+  precondition and are last-writer-wins on the name, the restored version, and the
+  imported canvas; each moves the revision, so an editor's next Save is refused rather
+  than replacing them (TOPO-EDIT-8). The editor reads the revision once per load: a
+  refetch on window focus that shows another tab's save changes what the unsaved-changes
+  guard compares with (the page then reads unsaved) but not the canvas on screen, and the
+  next Save opens the `Topology changed` dialog (TOPO-UI-37). The version list's
+  `Restore` after a lost answer compares the stored canvas with the version's as JSON
+  values, so a topology whose stored canvas already equalled the version's reads as
+  restored either way (TOPO-UI-11). That comparison is one read: it can land before
+  cabling commits a restore it is still working on, or after another writer replaced
+  the restored canvas, so a restore read as not stored may still be applied. The toast
+  says only what the read showed, and the dialog offers Restore again, which then
+  appends a second version; nothing is lost, since the next Save names the revision the
+  screen was read at and is refused if the restore was stored (TOPO-UI-37).
 - CSV import and export do not carry nodes with no edge or network elements; JSON is the
   lossless format (TOPO-BULK-3). Recorded in [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
 - A canvas node with a label but no `data.device` object is not a topology-template role

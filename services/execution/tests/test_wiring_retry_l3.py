@@ -18,7 +18,8 @@ from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
-from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON, ForkIntent
+from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
+from app.services.wiring.upstream import ForkIntent
 from app.services.wiring_retry_service import (
     WiringReservationFrozen,
     reattempt_reservation,
@@ -439,7 +440,7 @@ async def test_l3_parked_stale_provision_settles_through_remove_on_next_pass():
 
 
 async def test_l3_fetch_failure_leaves_build_row_untouched():
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     rid = await _seed_l3_failed("ACTIVE", attempts=3)
     execute_fn, calls = _recorder()
@@ -668,7 +669,7 @@ async def test_l3_build_retry_gate_transient_failure_isolated_per_row(monkeypatc
     ]
 
     async def _config_raising_for_sw_l3(device_id, client=None):
-        from app.services.nats_consumer import TransientUpstreamError
+        from app.services.wiring.upstream import TransientUpstreamError
 
         if str(device_id) == SW_L3:
             raise TransientUpstreamError("inventory hiccup")

@@ -4,7 +4,7 @@ import type {
   TopologyDetail,
   TopologyListItem,
   TopologyCreate,
-  TopologyUpdate,
+  TopologySave,
   TopologyVersion,
   TopologyVersionDetail,
   TopologyDiff,
@@ -16,7 +16,14 @@ import type { TopologyOwnerFilter, TopologySortField } from "@/lib/topologyFilte
 import apiClient from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
-import { errorDetail, formatTopologyInUse, topologyInUseDetail } from "@/lib/errors";
+import {
+  errorDetail,
+  formatTopologyInUse,
+  topologyChangedDetail,
+  topologyInUseDetail,
+} from "@/lib/errors";
+import { AxiosError } from "axios";
+import { UNREADABLE_ANSWER_CODE, UNREADABLE_ANSWER_MESSAGE } from "./answerGuard";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 
 // The list controls the Topologies page sends (issue #958). Every field is
@@ -53,7 +60,7 @@ async function fetchPaginatedTopologies(
   return resp.data;
 }
 
-async function fetchTopology(id: string): Promise<TopologyDetail> {
+export async function fetchTopology(id: string): Promise<TopologyDetail> {
   const resp = await apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`);
   return resp.data;
 }
@@ -63,7 +70,23 @@ async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
   return resp.data;
 }
 
-async function updateTopology({ id, ...data }: TopologyUpdate & { id: string }): Promise<TopologyDetail> {
+/**
+ * A Save as `useUpdateTopology` takes it: the body, the topology's id, and,
+ * from the editor, `adoptsAnswer`. The hook asks it in `onSuccess`, before its
+ * cache write; when it answers false (a canvas landed on screen while the Save
+ * was out, TOPO-UI-37), the answer is kept out of the topology's cached entry.
+ * The editor asks it again once the Save resolves, so the two answers differ
+ * only when a landing falls between them; the cache entry is then repaired by
+ * the topologies the Save reads again. Neither the id nor `adoptsAnswer` is
+ * sent.
+ */
+export type TopologySaveRequest = TopologySave & { id: string; adoptsAnswer?: () => boolean };
+
+async function updateTopology({
+  id,
+  adoptsAnswer: _adoptsAnswer,
+  ...data
+}: TopologySaveRequest): Promise<TopologyDetail> {
   const resp = await apiClient.put<TopologyDetail>(`/cabling/topologies/${id}`, data);
   return resp.data;
 }
@@ -125,11 +148,20 @@ export function useUpdateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateTopology,
-    onSuccess: (data) => {
+    // The answer is the stored topology, written into the cache before the Save
+    // settles, unless the caller no longer adopts it (issue #1887): the cached
+    // entry then keeps what the landing put there. The topologies are read
+    // again either way, since the Save was stored.
+    onSuccess: (data, { adoptsAnswer }) => {
       queryClient.invalidateQueries({ queryKey: ["topologies"] });
-      queryClient.setQueryData(["topologies", data.id], data);
+      if (adoptsAnswer?.() ?? true) queryClient.setQueryData(["topologies", data.id], data);
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to save topology")),
+    // The precondition's 409 (topology_changed, TOPO-EDIT-7) is the editor's to
+    // show: it opens the dialog that offers Reload or Overwrite, so no toast.
+    onError: (err) => {
+      if (topologyChangedDetail(err)) return;
+      toast.error(errorDetail(err, "Failed to save topology"));
+    },
   });
 }
 
@@ -198,7 +230,7 @@ async function fetchVersions(
   return resp.data;
 }
 
-async function fetchVersion(
+export async function fetchVersion(
   topologyId: string,
   versionId: string,
 ): Promise<TopologyVersionDetail> {
@@ -229,7 +261,26 @@ async function restoreVersion(
     `/cabling/topologies/${topologyId}/versions/${versionId}/restore`,
     body,
   );
+  // A JSON answer that is not a topology is no usable answer either (issue
+  // #1813): the editor reads the topology again, as after a lost answer.
+  if (!isTopologyAnswer(resp.data)) {
+    throw new AxiosError(UNREADABLE_ANSWER_MESSAGE, UNREADABLE_ANSWER_CODE, resp.config, resp.request);
+  }
   return resp.data;
+}
+
+/** A restore answer the editor can load: a revision and a canvas or null. */
+function isTopologyAnswer(data: unknown): data is TopologyDetail {
+  if (typeof data !== "object" || data === null) return false;
+  const record = data as Record<string, unknown>;
+  const canvas = record.canvas_data;
+  return (
+    typeof record.id === "string" &&
+    typeof record.revision === "number" &&
+    Number.isInteger(record.revision) &&
+    "canvas_data" in record &&
+    (canvas === null || (typeof canvas === "object" && !Array.isArray(canvas)))
+  );
 }
 
 export function useTopologyVersions(topologyId: string | undefined, skip = 0, limit = 50) {
@@ -289,6 +340,12 @@ export function useRestoreVersion(topologyId: string | undefined) {
       queryClient.invalidateQueries({ queryKey: ["topologies", topologyId, "versions"] });
       queryClient.setQueryData(["topologies", data.id], data);
       queryClient.invalidateQueries({ queryKey: ["topologies"] });
+    },
+    // A failure with no usable answer may follow a stored restore (issue #1813),
+    // so the version list is read again whatever the failure, without making
+    // the editor wait; the editor reads the topology itself (TOPO-UI-11).
+    onError: () => {
+      readAgainWithoutWaiting(queryClient, { queryKey: ["topologies", topologyId, "versions"] });
     },
   });
 }

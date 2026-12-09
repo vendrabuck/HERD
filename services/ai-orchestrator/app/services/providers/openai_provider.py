@@ -264,7 +264,9 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
     model echoed back or hallucinated (e.g. a truncated {"password": "...").
     Only the SHAPE of the failure is logged: the argument string's length,
     the decoder's error position (JSONDecodeError only; other decode
-    failures have none), the exception class, and the tool name. The tool
+    failures have none), the exception class, and the tool name. Arguments
+    nested past the JSON parser's own limit (about 10000 levels) raise
+    RecursionError, which is handled the same way (issue #1914). The tool
     name is the function name from the provider response, logged before any
     check against the advertised tools, so it is model output too.
     """
@@ -272,7 +274,7 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
         return {}
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError) as exc:
+    except (json.JSONDecodeError, TypeError, RecursionError) as exc:
         # TypeError (a non-str/bytes argument, the SDK misbehaving) has no
         # meaningful length; guard with getattr rather than assuming raw
         # supports len().

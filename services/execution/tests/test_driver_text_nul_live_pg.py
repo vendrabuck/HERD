@@ -21,7 +21,12 @@ Here each column's real verdict is shown on PostgreSQL:
   `execution_runs.error`; a transcript of every value class (an object response, a
   lone surrogate, a float duration, a duration past `integer`, a byte that is not
   UTF-8) keeps every row; and a row PostgreSQL refuses anyway (a trigger stands in)
-  is the only row lost, the run still ending SUCCESS.
+  is the only row lost, the run still ending SUCCESS;
+- a run whose `input_params` the real `json` column stores 2000 levels deep, as a run
+  stored before its arguments were masked can be, is answered by `GET /runs/{run_id}`
+  and `GET /runs` without the keys that nest past the bound, `input_params_withheld`
+  true and one warning per answer, beside a shallow run answered as stored, never a
+  500, and neither stored value changes (CFG-RUN-9, issue #1861).
 
 Used ledger (docs/specs/TESTING.md): each test seeds a FOREIGN run with two transcript
 rows under another random device, snapshots every `execution_runs` and
@@ -40,6 +45,7 @@ Env contract identical to the other execution live-pg suites:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import uuid
@@ -539,3 +545,58 @@ async def test_a_256_character_instance_ref_is_refused_by_its_column_and_is_no_r
     assert await _verdict(session_factory, column, "x" * 256) == "22001"
     result = {"success": True, "output": {"success": True, "instance_ref": "x" * 256}}
     assert created_instance_ref(result) is None
+
+
+async def test_a_run_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one(
+    client, ledger, caplog
+):
+    """CFG-RUN-9 on the real json column: both runs are this test's (its device), the
+    deep one seeded in the database past the interpreter's recursion limit."""
+    caplog.set_level(logging.INFO)
+    marker = f"depth-{uuid.uuid4().hex}"
+    deep: object = marker
+    for level in range(1999, 0, -1):
+        deep = {"k": deep} if level % 2 else [deep]
+    stored = {"dry_run": False, "method_kwargs": deep}
+    async with ledger.session_factory() as session:
+        runs = [
+            ExecutionRun(
+                device_id=uuid.UUID(ledger.device),
+                driver_id=uuid.uuid4(),
+                driver_sha256="sha",
+                action="configure",
+                status="FAILED",
+                user_id=uuid.uuid4(),
+                input_params=params,
+            )
+            for params in (stored, {"dry_run": True})
+        ]
+        session.add_all(runs)
+        await session.commit()
+    deep_id, shallow_id = (str(run.id) for run in runs)
+
+    detail = await client.get(f"/runs/{deep_id}")
+    assert detail.status_code == 200, detail.text
+    assert (detail.json()["input_params"], detail.json()["input_params_withheld"]) == (
+        {"dry_run": False},
+        True,
+    )
+    listed = await client.get("/runs", params={"device_id": ledger.device})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["total"] == 2
+    answers = {
+        item["id"]: (item["input_params"], item["input_params_withheld"])
+        for item in listed.json()["items"]
+    }
+    assert answers == {deep_id: ({"dry_run": False}, True), shallow_id: ({"dry_run": True}, False)}
+    assert marker not in detail.text + listed.text
+    warnings = [
+        (r.levelno, r.run_id)
+        for r in caplog.records
+        if getattr(r, "action", None) == "run_input_params_withheld"
+    ]
+    assert warnings == [(logging.WARNING, deep_id)] * 2
+    for record in caplog.records:
+        assert marker not in repr(vars(record))
+    async with ledger.session_factory() as session:
+        assert (await session.get(ExecutionRun, uuid.UUID(deep_id))).input_params == stored

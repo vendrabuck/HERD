@@ -348,6 +348,10 @@ async def _update_topology_canvas(
     canvas_data: dict[str, Any],
 ) -> None:
     url = f"{settings.cabling_service_url.rstrip('/')}/topologies/{topology_id}"
+    # Names no `expected_revision` (TOPO-EDIT-8, issue #1813): this writes the first
+    # canvas of the topology `_create_topology` just made, which cabling accepts only
+    # while no canvas is stored there, and refuses with 428 (raised as a CommitError
+    # like any other refusal) once one is.
     resp = await client.put(url, json={"canvas_data": canvas_data}, headers=headers)
     if resp.status_code >= 400:
         raise CommitError(resp.status_code, f"Failed to save canvas: {_detail(resp)}")

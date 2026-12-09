@@ -35,7 +35,8 @@ def get_or_create_topology(
     complete when it exists with a canvas that has nodes (issue #1753): one that
     exists without one, as a run stopped between the create and the canvas save
     leaves it, gets `canvas_data` saved now, one read of the topology to find
-    out. A canvas with nodes is never overwritten. Any answer but 201 to the
+    out, naming the revision that read answered (TOPO-EDIT-7). A canvas with nodes
+    is never overwritten. Any answer but 201 to the
     create or 200 to the read or the save raises SeedRequestError. Adds a freshly
     created name to existing_names.
     """
@@ -49,12 +50,16 @@ def get_or_create_topology(
         if _has_canvas(current.get("canvas_data")):
             print(f"  Exists topology: {name}")
         else:
+            # Names the revision just read (TOPO-EDIT-7): a canvas with no nodes is
+            # still a stored canvas, which a save naming no revision cannot replace.
+            put_body["expected_revision"] = current["revision"]
             expect(client.put(f"{BASE}/cabling/topologies/{tid}", json=put_body), {200})
             print(f"  Exists topology: {name}; saved its missing canvas")
         return None
 
     resp = expect(client.post(f"{BASE}/cabling/topologies", json={"name": name}), {201})
     tid = resp.json()["id"]
+    put_body["expected_revision"] = resp.json()["revision"]
     expect(client.put(f"{BASE}/cabling/topologies/{tid}", json=put_body), {200})
     print(f"  Created topology: {name}")
     existing_names[name] = tid

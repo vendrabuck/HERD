@@ -1574,7 +1574,11 @@ connection type's allowlist is a one-file change there. Drivers can also publish
 their own config schema: a `config_schema()` classmethod on the `Driver` class
 returning a JSON Schema dict is extracted (without instantiating the driver) via
 the execution service and used to validate device configs, falling back to this
-registry when a driver omits it or ships an unusable schema (issue #23). This
+registry when a driver omits it or ships an unusable schema (issue #23): one that is
+not a valid draft 2020-12 schema, uses a non-local `$ref`, cannot be read (a `pattern`
+whose repetition count is past the regex engine's limit), or that the schema library
+cannot judge a config with, such as a `$ref` that points back at itself; the last is
+decided per config (issue #1923). This
 preference is not limited to the AI commit path: the execution service's
 `configure` action validates the call's kwargs against the driver-published
 schema first and only falls back to the registry on a `PublishedSchemaError`, so
@@ -1583,7 +1587,10 @@ runs after the driver is loaded, so the published schema is cached for the
 current SHA. The checked-in `drivers/frr_mgmt/driver.py` is the worked example:
 its `config_schema()` returns an object schema for `{commands, command}` (raw
 vtysh config lines), which the registry's `additionalProperties: false`
-Management schema would otherwise reject.
+Management schema would otherwise reject. A schema may nest at most 64 levels, the
+schema object itself being level 1: a deeper one is not used, the load stores no
+schema and logs one warning naming the driver, and the registry applies (issue #1905);
+the package validation report leaves such a schema out the same way.
 
 A config your schema refuses is answered (and, for a `configure` run, stored on the
 run) as `device '<name>': config failed schema validation at <path>: <rule>`, for

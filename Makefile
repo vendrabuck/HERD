@@ -281,7 +281,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _everything-seed _clean-images _test-e2e-run \
 	_assert-gateway-ports-free _assert-gate-ports-free \
-	_collect-stack-diagnostics
+	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
 
@@ -1065,19 +1065,21 @@ test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
 # target, and coverage and coverage-parallel (CI's backend job) on
 # coverage-restarter below, as they do on test-root.
 test-restarter:  ## Run the restarter's suite (infra/restarter/tests, no stack needed)
-	uv run pytest infra/restarter/tests/ -v
+	$(SUITE_BOUND)uv run pytest infra/restarter/tests/ -v
 
 # The AI mock (infra/ai-mock/, issue #1408) is test infrastructure outside services/,
 # wired the same way as the restarter: test depends on test-ai-mock, and coverage
 # and coverage-parallel on coverage-ai-mock.
 test-ai-mock:  ## Run the AI mock's suite (infra/ai-mock/tests, no stack needed)
-	uv run pytest infra/ai-mock/tests/ -v
+	$(SUITE_BOUND)uv run pytest infra/ai-mock/tests/ -v
 
+# The loop runs as a shell of its own under scripts/run_bounded.py (SUITE_LOOP, see
+# SUITE_BOUND below), and each suite through the script too.
 test: test-root test-restarter test-ai-mock  ## Run every backend service's unit suite (plus tests/unit, the restarter, and the AI mock)
-	@for svc in $(SERVICES); do \
+	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		echo ">>> test $$svc"; \
-		(cd services/$$svc && uv run pytest tests/ -v) || exit $$?; \
-	done
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,test-$$svc))uv run pytest tests/ -v) || exit $$?; \
+	done'
 
 # The generated per-service pattern must not emit test-integration: that name
 # belongs to the cross-service suite below, and make would let the later
@@ -1085,10 +1087,10 @@ test: test-root test-restarter test-ai-mock  ## Run every backend service's unit
 # `make test-integration` could never reach the integration service's unit
 # suite). The service's own suite gets an unambiguous name instead.
 $(addprefix test-,$(filter-out integration,$(SERVICES))):
-	cd services/$(@:test-%=%) && uv run pytest tests/ -v
+	cd services/$(@:test-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v
 
 test-integration-service:  ## Run the integration service's unit suite (test-<svc> for the others)
-	cd services/integration && uv run pytest tests/ -v
+	cd services/integration && $(SUITE_BOUND)uv run pytest tests/ -v
 
 test-frontend:  ## Run the frontend vitest suite
 	cd frontend && npm test
@@ -1454,6 +1456,30 @@ nos-reset:  ## Recreate the NOS test lab from scratch (discards all node state)
 	$(NOS_COMPOSE) down -v
 	$(MAKE) nos-up
 
+# NOS lab failure diagnostics (issue #1837), shared by ci.yml's nos-dialect job
+# and nightly.yml's full-stack job so the two cannot drift apart. Writes to
+# DIAG_DIR (defined with _collect-stack-diagnostics above): both nodes' container
+# logs, the FRR node's process list, the zebra and staticd log files the FRR
+# image's daemon options name (infra/nos-test/frr/Dockerfile), and the last 200
+# lines of the host's kernel log. A daemon's own log is where the reason it
+# exited is; the container log holds only watchfrr's "state -> down" line. The
+# daemon logs are read with `docker cp`, which also reaches a stopped
+# container, the case where they matter most; the process list needs a running
+# node, so a failed `docker exec ... ps` writes a line saying so instead of
+# leaving an empty file. The kernel log needs root: `sudo -n` never prompts,
+# so on a host without passwordless sudo the file is empty. Every collector
+# ends in `|| true` for the same reason _collect-stack-diagnostics' do: a lab
+# that is gone must not skip the rest. tests/unit/test_nos_lab_frr_health.py
+# pins each collector's line, that every log file the Dockerfile names is
+# collected here, and that both workflows upload what this writes.
+_collect-nos-lab-diagnostics:
+	mkdir -p $(DIAG_DIR)
+	$(NOS_COMPOSE) logs --tail 400 > $(DIAG_DIR)/nos-lab-logs.txt 2>&1 || true
+	docker exec nos-test-frr ps > $(DIAG_DIR)/nos-frr-ps.txt 2>&1 || echo "docker exec nos-test-frr ps failed: the node was not running, or docker could not reach it" >> $(DIAG_DIR)/nos-frr-ps.txt || true
+	docker cp nos-test-frr:/var/log/frr/zebra.log $(DIAG_DIR)/nos-frr-zebra-log.txt || true
+	docker cp nos-test-frr:/var/log/frr/staticd.log $(DIAG_DIR)/nos-frr-staticd-log.txt || true
+	sudo -n dmesg -T 2>/dev/null | tail -200 > $(DIAG_DIR)/nos-host-kernel.txt || true
+
 # Attach/detach the NOS test lab containers to the DEV stack's Docker network,
 # so HERD's own execution service can reach them by CONTAINER NAME over
 # Docker DNS (proven live 2026-09-11: netmiko from inside the execution
@@ -1622,7 +1648,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-two today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-three today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -1769,6 +1795,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_connection_list_order_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_author_bound_live_pg.py -v -p no:randomly) && \
+	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_topology_save_precondition_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_wiring_retry_claim_race_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -2091,12 +2119,12 @@ _gate-oidc-stack-tests:
 # root for each service (used by CI as both the test gate and artifact source).
 
 coverage: test-root coverage-restarter coverage-ai-mock  ## Run every backend suite under coverage (COV_XML=1 emits xml)
-	@for svc in $(SERVICES); do \
+	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		pkg=app; [ "$$svc" = "common" ] && pkg=herd_common; \
 		echo ">>> coverage $$svc ($$pkg)"; \
-		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(CURDIR)/coverage-$$svc.xml"; \
-		(cd services/$$svc && uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
-	done
+		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(subst ','\'',$(CURDIR))/coverage-$$svc.xml"; \
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,coverage-$$svc))uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
+	done'
 
 # Parallel-friendly aggregator: each service is its own make target, so
 # `make -j4 coverage-parallel COV_XML=1` runs four suites at once (each suite
@@ -2139,22 +2167,14 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 #
 # GATE_JOBS defaults to the host's core count, capped at the number of suites (more
 # jobs start nothing). SUITE_SECONDS, set here to GATE_SUITE_SECONDS on the parallel
-# make's command line, makes every recipe of the phase start its suite through
-# scripts/run_bounded.py (SUITE_BOUND): a suite still running after that many seconds
-# is stopped, a line naming it is printed, and its target fails with `Error 124`, so a
-# hung suite fails the phase instead of stalling it silently behind -Otarget. 1800 s
-# is about four times the slowest suite (execution, about 7 minutes). The script also
-# sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it gets on to its suite's process group
-# and ends what the suite left in that group (`exec` puts the script where the
-# recipe's shell was, which is where make sends a SIGTERM on to). SUITE_BOUND reads
-# SUITE_SECONDS only when it comes from make's command line (its origin is `command
-# line`, which a parent make passes on to its sub-makes): one in the environment, a
-# developer's or CI's, is ignored, so `make test`, `make coverage`, and CI's
-# `coverage-parallel` run each suite as they did before the bound existed unless
-# SUITE_SECONDS is given on their own command line. The phase's first line stops it,
-# before any suite starts, when GATE_SUITE_SECONDS is empty or anything but a whole
-# number of seconds above 0 with no leading zero (an empty value would otherwise give
-# every suite no bound at all).
+# make's command line, gives every suite of the phase a bound (SUITE_BOUND, below): a
+# suite still running after that many seconds is stopped, a line naming it is printed,
+# and its target fails with `Error 124`, so a hung suite fails the phase instead of
+# stalling it silently behind -Otarget. 1800 s is about four times the slowest suite
+# (execution, about 7 minutes). The phase's first line stops it, before any suite
+# starts, when GATE_SUITE_SECONDS is empty or anything but a whole number of seconds
+# above 0 with no leading zero (an empty value would otherwise give every suite no
+# bound at all).
 #
 # The parallel make itself runs through the same script, with no bound. A parallel GNU
 # make that a SIGINT or SIGTERM ends does not always wait for all its running recipes
@@ -2166,7 +2186,43 @@ coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xm
 SUITE_PARALLEL_TARGETS = test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))
 GATE_JOBS ?= $(shell n=$$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); m=$(words $(SUITE_PARALLEL_TARGETS)); if [ "$$n" -lt "$$m" ]; then echo "$$n"; else echo "$$m"; fi)
 GATE_SUITE_SECONDS ?= 1800
-SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))
+
+# Every backend suite runs through scripts/run_bounded.py (issue #1742): the recipe of
+# test-root, test-restarter, test-ai-mock, each test-<svc> (test-integration-service
+# for integration), coverage-restarter, coverage-ai-mock, and each coverage-<svc> starts
+# its suite with $(SUITE_BOUND), and each suite of the `test` and `coverage` loops
+# starts with $(call suite_bound,<target>-<svc>). Make sends a SIGTERM it gets on to
+# the shell of the recipe it is running and to nothing below it; `exec` puts the script
+# where that shell was, and the script sends a SIGINT, SIGTERM, SIGHUP, or SIGQUIT it
+# gets on to its suite's process group and ends what the suite left in that group, so
+# a SIGTERM to make alone leaves no pytest running. Two things it cannot reach, as
+# before: a child the suite's code under test starts in a session of its own (the
+# execution driver sandbox's child, ai-orchestrator's capped child), which can run on
+# until it ends by itself or by a resource limit it runs under, and anything after a
+# SIGKILL to make, which make cannot pass on, so the script and its suite run on. A
+# suite that dies by signal N that the script did not send it (a crash, a kill of the
+# suite alone) makes make print `Error 128+N` (137 for SIGKILL, 143 for SIGTERM): the
+# script reports it as a shell does. A loop cannot `exec` (it has more suites to
+# start), so SUITE_LOOP runs the whole loop as a shell of its own under the script,
+# which sends the signal on to that shell and to each suite's own script; `|| exit
+# $$?` still ends the loop with the failing suite's status, which the script passes
+# on, so make's `Error N` line is unchanged. Without SUITE_SECONDS on make's
+# command line no suite has a bound: SUITE_SECONDS is read only when its origin is
+# `command line` (a parent make passes that on to its sub-makes), so one in the
+# environment, a developer's or CI's, adds nothing; given there, it bounds each suite,
+# never a loop as a whole. Suites run in a session of their own, so Ctrl-C reaches a
+# suite only through the script, once, and Ctrl-Z stops make and the script but not
+# the suite. The recipes need `python3` on PATH (FRESH_SETUP.md lists it). The
+# script's path is single-quoted, each `'` in the checkout's path written `'\''`, and a
+# loop's suites quote it once more with `$(subst ...)` for the loop's own single
+# quotes (the `coverage` loop's COV_XML report path too), so a checkout path that holds
+# a space, a quote, a `$`, or a backquote reaches python3 as one word. Only the COV_XML
+# report paths are written as before: unquoted in the suite targets (a space splits
+# one, a quote breaks it), and double-quoted in the `coverage` loop's `xml=` line (a
+# double quote or a backquote breaks the line, and a `$` is expanded).
+suite_bound = $(if $(1),exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),--seconds $(SUITE_SECONDS) ))--name $(1) -- )
+SUITE_BOUND = $(call suite_bound,$@)
+SUITE_LOOP = exec python3 -I '$(subst ','\'',$(CURDIR))/scripts/run_bounded.py' --grace 60 --name $@ -- $(SHELL) $(.SHELLFLAGS)
 _gate-backend-coverage:
 	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
 	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \

@@ -2,14 +2,22 @@
 
 Usage: python3 -I scripts/run_bounded.py [--seconds N] [--grace G] --name NAME -- COMMAND...
 
-The release gate (`make everything`) runs its backend suites at once through
-`_gate-backend-coverage`, which runs `make -jN -Otarget coverage-parallel` through this
-script, and that make starts each suite through it too (the Makefile's SUITE_BOUND,
-set by SUITE_SECONDS). Two things need it. Under `-Otarget` make prints a suite's output
-only when the suite ends, so a suite that hung would stall the whole phase with nothing
-in the log. And a parallel GNU make (`-jN`) that a SIGINT or SIGTERM ends does not
-always wait for all its running recipes, so without this script around it suites could
-still run after the gate's make had exited. The script:
+Every backend suite target of the Makefile starts its suite through this script (issue
+#1742): test-root, test-restarter, test-ai-mock, each test-<svc> (test-integration-service
+for integration) and coverage-<svc>, coverage-restarter, and coverage-ai-mock `exec` it
+in front of the suite's command (the Makefile's SUITE_BOUND, which adds `--seconds` only
+when SUITE_SECONDS is on make's command line), and the `test` and `coverage` loops run
+as a shell of their own under it (SUITE_LOOP), each of their suites started through it
+too. The release gate (`make everything`) runs its backend suites at once through
+`_gate-backend-coverage`, which runs `make -jN -Otarget coverage-parallel
+SUITE_SECONDS=N` through this script, so there every suite has a bound. Three things
+need it. GNU make sends a SIGTERM it gets on to the shell of the recipe it is running
+and to nothing below it, so a suite that shell started would run on after make had
+exited. Under `-Otarget` make prints a suite's output only when the suite ends, so a
+suite that hung would stall the whole phase with nothing in the log. And a parallel GNU
+make (`-jN`) that a SIGINT or SIGTERM ends does not always wait for all its running
+recipes, so without this script around it suites could still run after the gate's make
+had exited. The script:
 
 - starts COMMAND in a session, and so a process group, of its own, and waits for it;
 - with `--seconds N`, when COMMAND is still running after N seconds, prints one line
@@ -193,7 +201,10 @@ def run(args: argparse.Namespace) -> int:
         first = received[0]
         signal.signal(first, signal.SIG_DFL)
         os.kill(os.getpid(), first)
-        # Not reached for the four signals sent on: their default action ends the process.
+        # The default action of each of the four signals sent on ends the process here,
+        # unless that signal is blocked in the mask the script inherited (its handler
+        # then ran only by a direct call, as in the forwarding test's driver): the kill
+        # stays pending and this returns the status a shell reports for that signal.
         return 128 + first
     return 128 - status if status < 0 else status
 

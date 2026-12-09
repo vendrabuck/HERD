@@ -5,11 +5,8 @@ No stack, no Docker, no network: this parses `.github/workflows/ci.yml` and
 `scripts/change_scope.py` by path (its `is_document` is the allowlist), lists the
 tracked files with `git ls-files` (and the tracked symlinks with `git ls-files -s`
 and `git cat-file`), reads the compose builds and Dockerfile COPY
-sources with the helpers of tests/unit/test_dockerignore.py, parses the tracked
-Python with `ast`, and runs `make -n` on `test-root`, `coverage-parallel`, `coverage`,
-and `test` (make prints their recipes without running them, as none holds a `$(MAKE)`
-or `+` line; it still runs the Makefile's read-only `$(shell ...)` assignments, such
-as `git describe`).
+sources with the helpers of tests/unit/test_dockerignore.py, and parses the tracked
+Python with `ast`.
 
 Why: a change that touches only documents used to run every suite, the image build,
 and a full stack boot. Now each ci.yml job classifies the change first (the
@@ -38,28 +35,6 @@ What it pins:
 - The backend docs-only step runs exactly `make test-root`, and `coverage-parallel`
   (the full-mode step) depends on `test-root`, so the repo-root guards run with the
   same command in both modes.
-- The release gate's per-suite bound (`$(SUITE_BOUND)`, in front of the command of
-  test-root, coverage-restarter, coverage-ai-mock, and each coverage-<svc>) adds
-  nothing outside the gate. `make -n` is run from the repository root with every
-  variable the Makefile expands (`$(NAME)` or `${NAME}`, so COV_XML, COV_HTML,
-  SUITE_SECONDS, and GATE_SUITE_SECONDS among them) and MAKEFLAGS, MFLAGS,
-  GNUMAKEFLAGS, MAKELEVEL, MAKEFILES, and MAKEOVERRIDES removed from the environment
-  this suite inherits (in CI it runs under `make ... COV_XML=1`, which exports
-  COV_XML to it), then three environments added: none, CI's (`CI=true`,
-  `GITHUB_ACTIONS=true`, `COV_XML=1`), and a gate suite's (`COV_HTML=0`,
-  `SUITE_SECONDS=1800`, `GATE_SUITE_SECONDS=1800`). Every run names `COV_XML` and
-  `COV_HTML` on make's command line. Each time `make -n test-root` must print
-  exactly `uv run pytest tests/unit/ -v`, `make -n coverage-parallel` (with
-  `COV_XML=` and with `COV_XML=1`, as CI's backend job runs it) exactly the sixteen commands the
-  targets ran before the bound existed, in make's order (the services read from the
-  Makefile's `SERVICES`), and `make -n coverage` and `make -n test` must start with
-  the commands of their bounded prerequisites and name `run_bounded` nowhere. The
-  Makefile must hold exactly one line, outside comments, that names SUITE_BOUND
-  other than as a `$(SUITE_BOUND)` or `${SUITE_BOUND}` reference (so a second,
-  `override`, `export`, target-specific, pattern-specific, `define`, `undefine`, or
-  `$(eval ...)` definition fails), and it must equal `SUITE_BOUND_LINE`, which reads
-  SUITE_SECONDS only when its origin is make's command line. No file under `.github/`
-  may contain the text `SUITE_SECONDS`.
 - The composite action: one bash step `classify` whose output is the action's
   `mode`; its environment is exactly the event, the pull request head, and the job
   (it maps no push payload field: a push to main always runs in full, which
@@ -130,17 +105,7 @@ Limits:
   is proven by tests/unit/test_change_scope_action.py, which runs it.
 - The workflow and the composite action come from the tree under test, so a change
   can still edit them; such a change is never docs-only, and review is the control.
-- codeql.yml and nightly.yml are not read: they take no fast path (the
-  `SUITE_SECONDS` text scan is the one check that reads every file under `.github/`).
-- The bound pins see what make prints in the two environments named, not every
-  environment: a definition whose name is built at run time (say from
-  `$(addprefix ...)`), which the line scan cannot see, and which is conditioned on an
-  environment variable the Makefile never names as `$(NAME)` other than CI and
-  GITHUB_ACTIONS, would be missed. A SUITE_SECONDS that
-  arrives in an exported MAKEFLAGS has make's command line as its origin, as the
-  gate's own sub-make passes it on, so it does bound the suites; the workflow scan
-  covers CI's files, and a developer's shell is not read. The pins compare make's
-  printed text, not what the shell then runs.
+- codeql.yml and nightly.yml are not read: they take no fast path.
 """
 
 from __future__ import annotations
@@ -148,7 +113,6 @@ from __future__ import annotations
 import ast
 import fnmatch
 import importlib.util
-import os
 import posixpath
 import re
 import subprocess
@@ -644,167 +608,7 @@ def test_the_docs_only_step_runs_the_guards_coverage_parallel_runs():
     prerequisites = re.search(r"^coverage-parallel:([^#\n]*)", MAKEFILE_PATH.read_text(), re.M)
     assert prerequisites is not None and "test-root" in prerequisites.group(1).split()
     # What `make test-root` runs, in CI's environment and a developer's, is pinned by
-    # test_every_suite_target_runs_its_own_command_with_nothing_in_front below.
-
-
-# The release gate's per-suite bound (Makefile SUITE_BOUND, set only by the gate's
-# `_gate-backend-coverage` sub-make) stands in front of the command of every suite
-# target. Outside the gate it must expand to nothing, so each suite runs the command it
-# ran before the bound existed, byte for byte. These pins read what make itself prints
-# under `-n`. The environment make gets is controlled: every variable the Makefile
-# expands (`$(NAME)` or `${NAME}` anywhere in it, so COV_XML, COV_HTML, SUITE_SECONDS,
-# and GATE_SUITE_SECONDS among them) and every variable a parent make passes on is
-# removed from the test's own environment, which is not the same in CI (where this
-# suite runs under `make ... coverage-parallel COV_XML=1`, which exports COV_XML=1 to
-# it, and under the gate, which exports COV_HTML=0 and SUITE_SECONDS) as on a
-# developer's machine. Then each environment below is added, and each run names
-# COV_XML and COV_HTML on make's command line, the two variables that legitimately
-# change the coverage commands.
-SUITE_BOUND_LINE = (
-    "SUITE_BOUND = $(if $(filter command line,$(origin SUITE_SECONDS)),$(if $(SUITE_SECONDS),"
-    "exec python3 -I $(CURDIR)/scripts/run_bounded.py --seconds $(SUITE_SECONDS) --name $@ -- ))"
-)
-_PARENT_MAKE = {"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEFILES", "MAKEOVERRIDES"}
-# What a suite's process gets in each place: nothing of make's; CI's runner (the job
-# sets no `env:`; COV_XML=1 comes from its make command line); and a suite of the gate's
-# own phase (COV_HTML=0 and SUITE_SECONDS from the phase's sub-make, which make exports
-# to its recipes). Each exported value, a SUITE_SECONDS above all, must change nothing.
-ENVIRONMENTS = {
-    "developer": {},
-    "CI": {"CI": "true", "GITHUB_ACTIONS": "true", "COV_XML": "1"},
-    "gate suite": {"COV_HTML": "0", "SUITE_SECONDS": "1800", "GATE_SUITE_SECONDS": "1800"},
-}
-WITHOUT_XML = ("COV_XML=", "COV_HTML=1")
-WITH_XML = ("COV_XML=1", "COV_HTML=1")
-
-
-def make_variable_names(makefile: str) -> set[str]:
-    """Every name the Makefile expands as `$(NAME)` or `${NAME}` (a shell's `$${NAME}`
-    in a recipe is not make's)."""
-    return set(re.findall(r"(?<!\$)\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", makefile))
-
-
-def make_dry_run(*args: str, extra: dict[str, str]) -> str:
-    """What `make -n ARGS` prints from the repository root, with every variable the
-    Makefile expands and every variable of a parent make removed from the environment
-    and `extra` added."""
-    scrubbed = make_variable_names(MAKEFILE_PATH.read_text()) | _PARENT_MAKE
-    env = {k: v for k, v in os.environ.items() if k not in scrubbed}
-    env.update(extra)
-    done = subprocess.run(
-        ["make", "--no-print-directory", "-C", str(REPO_ROOT), "-n", *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert done.returncode == 0, done.stderr
-    return done.stdout
-
-
-def suite_commands(makefile: str, cov_xml: bool) -> list[str]:
-    """The command of each suite `coverage-parallel` runs, in its order, as make prints
-    it under `-n` (a continued line keeps its backslash and newline and one tab): the
-    commands the targets ran before the bound existed. The services come from the
-    Makefile's SERVICES, read the way tests/unit/test_gate_summary.py reads them."""
-    services = re.search(r"^SERVICES := (.+)$", makefile, re.M)[1].split()
-    root = os.path.realpath(REPO_ROOT)
-
-    def report(name: str) -> str:
-        return f"--cov-report=xml:{root}/coverage-{name}.xml" if cov_xml else "--cov-report=html"
-
-    commands = ["uv run pytest tests/unit/ -v"]
-    for directory, package, name in (
-        ("infra/restarter", "restarter", "restarter"),
-        ("infra/ai-mock", "ai_mock", "ai-mock"),
-    ):
-        commands.append(
-            f"cd {directory} && uv run pytest tests/ -v --cov={package} --cov-report=term "
-            f"\\\n\t{report(name)}"
-        )
-    for service in services:
-        package = "herd_common" if service == "common" else "app"
-        commands.append(
-            f"cd services/{service} && uv run pytest tests/ -v \\\n\t--cov={package} "
-            f"--cov-report=term \\\n\t{report(service)}"
-        )
-    return commands
-
-
-def suite_bound_definitions(makefile: str) -> list[str]:
-    """Every line outside a comment that names SUITE_BOUND other than as a `$(...)` or
-    `${...}` reference: a plain, `override`, `export`, target-specific, or
-    pattern-specific assignment, a `define` or `undefine`, or an `$(eval ...)`."""
-    found = []
-    for line in makefile.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        rest = re.sub(r"\$[({]SUITE_BOUND[)}]", "", line)
-        if re.search(r"\bSUITE_BOUND\b", rest):
-            found.append(line)
-    return found
-
-
-@pytest.mark.parametrize("where", list(ENVIRONMENTS))
-def test_every_suite_target_runs_its_own_command_with_nothing_in_front(where):
-    # The docs-only step's `make test-root`, CI's `coverage-parallel` (with and without
-    # COV_XML=1), and the first suites of `make test` and `make coverage`: each command
-    # is exactly the one the target ran before the gate's bound existed. A Makefile edit
-    # that puts anything in front of a suite outside the gate (an else branch of the
-    # bound, a second or target-specific definition, a condition on CI's environment)
-    # changes what make prints here.
-    extra = ENVIRONMENTS[where]
-    makefile = MAKEFILE_PATH.read_text()
-    # The recipes' own variables are among those the environment loses.
-    assert {"COV_XML", "COV_HTML", "SUITE_SECONDS", "CURDIR"} <= make_variable_names(makefile)
-    html, xml = suite_commands(makefile, False), suite_commands(makefile, True)
-    printed = make_dry_run("test-root", *WITHOUT_XML, extra=extra)
-    assert printed == "uv run pytest tests/unit/ -v\n"
-    printed = make_dry_run("coverage-parallel", *WITHOUT_XML, extra=extra)
-    assert printed == "\n".join(html) + "\n"
-    printed = make_dry_run("coverage-parallel", *WITH_XML, extra=extra)
-    assert printed == "\n".join(xml) + "\n"
-    printed = make_dry_run("coverage", *WITHOUT_XML, extra=extra)
-    assert printed.startswith("\n".join(html[:3]) + "\n"), printed
-    assert "run_bounded" not in printed
-    printed = make_dry_run("test", *WITHOUT_XML, extra=extra)
-    assert printed.startswith(html[0] + "\n"), printed
-    assert "run_bounded" not in printed
-
-
-def test_suite_bound_has_one_definition_and_no_workflow_sets_suite_seconds():
-    # The text behind the pin above: one definition, which reads SUITE_SECONDS only from
-    # make's command line (an exported one is ignored) and adds nothing when it is
-    # empty; and no workflow or action under .github/ names SUITE_SECONDS at all (an
-    # `env:` entry, a `MAKEFLAGS`, a command-line `SUITE_SECONDS=`), so no CI step
-    # bounds a suite.
-    assert suite_bound_definitions(MAKEFILE_PATH.read_text()) == [SUITE_BOUND_LINE]
-    named = [
-        str(path.relative_to(REPO_ROOT))
-        for path in sorted((REPO_ROOT / ".github").rglob("*"))
-        if path.is_file() and "SUITE_SECONDS" in path.read_text(errors="replace")
-    ]
-    assert named == [], named
-
-
-@pytest.mark.parametrize(
-    "line",
-    [
-        "SUITE_BOUND := exit 0;",
-        "override SUITE_BOUND = exit 0;",
-        "export SUITE_BOUND",
-        "test-root: SUITE_BOUND = exit 0;",
-        "coverage-%: SUITE_BOUND += exit 0;",
-        "define SUITE_BOUND",
-        "undefine SUITE_BOUND",
-        "\t$(eval SUITE_BOUND = exit 0;)",
-        "SUITE_BOUND=exit 0;",
-    ],
-)
-def test_the_definition_scan_sees_every_way_to_set_suite_bound(line):
-    assert suite_bound_definitions(
-        f"# SUITE_BOUND = a comment\n\tcd x && $(SUITE_BOUND)uv\n{line}\n"
-    ) == [line]
+    # tests/unit/test_suite_bound_wiring.py.
 
 
 def test_the_change_scope_action_runs_the_base_commits_classifier():

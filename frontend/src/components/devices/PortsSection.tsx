@@ -6,6 +6,7 @@ import { useTemplates } from "@/api/templates";
 import { useDeviceConnections } from "@/api/connections";
 import { useAllDeviceNames } from "@/api/inventory";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
+import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
@@ -261,6 +262,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                         `${k}: ${fieldValueText(portFieldTypes.get(p.template_id) ?? null, k, v)}`,
                     )
                     .join(", ") || "-"}
+                  {p.field_data_withheld === true && <ValuesWithheldBadge />}
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">
                   {connectionMap.get(p.name) ? (

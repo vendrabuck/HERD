@@ -18,6 +18,7 @@ that lies consistently pass its own test.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import ipaddress
 import os
@@ -71,18 +72,25 @@ def _reachable(host: str, port: int) -> bool:
 _FRR_REACHABLE = _reachable(FRR_HOST, FRR_PORT)
 _NOS_REQUIRED = os.getenv("HERD_TEST_NOS_REQUIRED", "") not in ("", "0")
 
-pytestmark = pytest.mark.skipif(
-    not _NOS_REQUIRED and not _FRR_REACHABLE,
-    reason=(
-        f"NOS test lab FRR node not reachable ({FRR_HOST}:{FRR_PORT}); "
-        "start it with `make nos-up` to run."
+# frr_zebra_up (tests/nos_lab/conftest.py, issue #1837) fails every test here
+# with "lab zebra is down" when the node answers but its zebra does not.
+pytestmark = [
+    pytest.mark.skipif(
+        not _NOS_REQUIRED and not _FRR_REACHABLE,
+        reason=(
+            f"NOS test lab FRR node not reachable ({FRR_HOST}:{FRR_PORT}); "
+            "start it with `make nos-up` to run."
+        ),
     ),
-)
+    pytest.mark.usefixtures("frr_zebra_up"),
+]
 
 
+@functools.cache
 def _vrf_fixture_reason() -> str:
     """Empty when the lab node carries the VRF fixture; otherwise the reason,
-    naming the remedy.
+    naming the remedy. Asked once, by the first test that needs it
+    (`_vrf_fixture_present`), never at import.
 
     The fixture depends on the DOCKER HOST's kernel: `ip link add ... type vrf`
     needs the host's `vrf` module (and `dummy` for the member interface), which a
@@ -116,14 +124,6 @@ def _vrf_fixture_reason() -> str:
     return ""
 
 
-_VRF_FIXTURE_REASON = _vrf_fixture_reason()
-
-# Applied to every test that needs the VRF fixture. Note this is a SKIP even
-# under HERD_TEST_NOS_REQUIRED=1, which is about the lab being REACHABLE, not
-# about the host kernel's feature set.
-needs_vrf_fixture = pytest.mark.skipif(bool(_VRF_FIXTURE_REASON), reason=_VRF_FIXTURE_REASON)
-
-
 @pytest.fixture(autouse=True)
 def _fail_when_required_but_unreachable():
     if _NOS_REQUIRED and not _FRR_REACHABLE:
@@ -132,6 +132,21 @@ def _fail_when_required_but_unreachable():
             f"reachable ({FRR_HOST}:{FRR_PORT}); run `make nos-up` (infra/nos-test) "
             "or unset HERD_TEST_NOS_REQUIRED."
         )
+
+
+@pytest.fixture
+def _vrf_fixture_present(_fail_when_required_but_unreachable: None) -> None:
+    """Skip the test when the lab node carries no VRF fixture. A SKIP even under
+    HERD_TEST_NOS_REQUIRED=1, which is about the lab being REACHABLE, not about
+    the host kernel's feature set. It runs after the reachability gate, so an
+    unreachable lab under that variable gets the gate's failure."""
+    reason = _vrf_fixture_reason()
+    if reason:
+        pytest.skip(reason)
+
+
+# Applied to every test that needs the VRF fixture.
+needs_vrf_fixture = pytest.mark.usefixtures("_vrf_fixture_present")
 
 
 def _docker_exec(container: str, *args: str) -> str:

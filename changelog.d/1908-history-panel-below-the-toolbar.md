@@ -1,0 +1,2 @@
+- Fixed: the topology editor's History panel, plain and live edit alike, opens inside the canvas area below the toolbar instead of over the right side of the whole window, so Save, History, Save as Template, Clear canvas, and the app header's right end are no longer hidden behind it while it is open (in a 1280 by 720 window Save was covered, which failed the nightly e2e run 48210241436) (#1908).
+- Fixed: in live edit, the toolbar's History button closes the fork History panel as its close button does, ending a version Preview or Diff and unlocking the canvas (#1908).

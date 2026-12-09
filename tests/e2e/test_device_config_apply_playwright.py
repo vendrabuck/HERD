@@ -598,7 +598,10 @@ def test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply(p
         pw_page.goto(f"{HOST_BASE_URL}/reservations")
         row = pw_page.locator("table tbody tr", has_text=reservation["purpose"])
         expect(row).to_be_visible(timeout=WAIT_MS)
-        row.get_by_text(reservation["purpose"], exact=True).click()
+        # The purpose cell, by its title: the row's closed cancel confirm also
+        # holds the purpose as exact text, in a <bdi> (issue #1854), so an exact
+        # text match in the row finds two elements.
+        row.get_by_title(reservation["purpose"], exact=True).click()
         pw_page.get_by_role("button", name="AI Assistant", exact=True).click()
         _ask_the_assistant(pw_page)
 

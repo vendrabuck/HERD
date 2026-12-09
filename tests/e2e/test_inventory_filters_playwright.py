@@ -31,6 +31,7 @@ from .conftest import (
     pw_api,
     pw_login,
     pw_prefs_patch_carries,
+    pw_refuse_preference_writes,
 )
 
 
@@ -247,6 +248,8 @@ def test_inventory_status_and_template_filters(pw_page):
         expect(pw_page.get_by_label("Status", exact=True)).to_have_value("AVAILABLE")
         expect(pw_page.get_by_label("Template", exact=True)).to_have_value("")
     finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
         # Dependency order: devices, then templates, then the driver.
         for device_id in device_ids:
             log_cleanup_failure(

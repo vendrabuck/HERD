@@ -227,11 +227,21 @@ def test_a_few_wheel_steps_that_scroll_nothing_do_not_stop_the_wheel(pw_page):
     _serve(pw_page, _swallowing("Infinity") + COUNT_WHEELS)
     problems = _check(pw_page)
     assert len(problems) == 1, problems
-    assert problems[0].startswith(
-        'the last control, button "Save", cannot be reached with the mouse wheel: '
-    ), problems
-    assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
     assert _wheels(pw_page) == smoke_checks.STILL_STEPS
+    # The problem says so (issue #1899): the still steps stopped the wheel,
+    # and the trace is the load and one run of six steps at the same place.
+    stuck = _wheel_problem(problems[0], _wheels(pw_page))
+    assert stuck["label"] == 'button "Save"', problems
+    assert stuck["verdict"] == "cannot be reached with the mouse wheel", problems
+    assert stuck["hit"] == "outside the viewport", problems
+    assert stuck["scrollers"] == 'div "SettingsSave"', problems
+    assert stuck["turned"] == str(smoke_checks.STILL_STEPS), problems
+    assert stuck["grew"] is None, problems
+    assert re.fullmatch(
+        rf"load: -, top (\d+), offset 0; 1 to {smoke_checks.STILL_STEPS}: \d+ px, top \1, "
+        r"offset 0",
+        stuck["trace"],
+    ), problems
 
 
 # Counts the wheel events the page receives, in window.wheels: the number of
@@ -244,6 +254,57 @@ COUNT_WHEELS = (
 
 def _wheels(page) -> int:
     return page.evaluate("window.wheels")
+
+
+# The whole problem the wheel loop returns (issue #1899): its verdict, where
+# the control ends, why the wheel stopped, the bound in force, and the trace.
+_WHEEL_PROBLEM = re.compile(
+    r"the last control, (?P<label>.+?), (?P<verdict>cannot be reached with the mouse wheel"
+    r"|is covered where a user points at it): it ends at y=(?P<y>-?\d+) in a 720 px viewport "
+    r"\(y=-?\d+ at load\), the point under its centre is (?P<hit>.+?), and its scroll "
+    r"containers are: (?P<scrollers>.*?); (?P<grew>the scrollable distance grew from \d+ px "
+    r"to \d+ px while the wheel turned, and )?the wheel stopped (?P<stop>after (?P<turned>\d+) "
+    rf"steps, the last {smoke_checks.STILL_STEPS} of them scrolling nothing|after "
+    r"(?P<bound_turned>\d+) steps, the bound for (?P<bound_distance>\d+) px of scrollable "
+    rf"distance|at the backstop of {smoke_checks.MAX_WHEEL_STEPS} steps); the bound in force "
+    rf"was (?P<bound>\d+) steps \({smoke_checks.BOUND_FACTOR} times the (?P<steps>\d+) steps "
+    rf"of {smoke_checks.WHEEL_DELTA_PX} px that (?P<distance>\d+) px of scrollable distance "
+    rf"needs, plus {smoke_checks.STILL_STEPS}\) and the backstop "
+    rf"{smoke_checks.MAX_WHEEL_STEPS} steps; the wheel's steps \(steps: wheel delta, control "
+    r"top, summed scroll offset\): (?P<trace>.+)"
+)
+
+_TRACE_ENTRY = re.compile(
+    r"(?P<steps>load|\d+|\d+ to \d+): (?P<delta>-|\d+ px), top (?P<top>-?\d+), "
+    r"offset (?P<offset>\d+)(?: \((?P<note>[^)]*)\))?"
+)
+
+
+def _wheel_problem(problem: str, wheels: int) -> re.Match[str]:
+    """The problem parsed by _WHEEL_PROBLEM, after checking what holds for
+    every wheel failure: the steps a still or bound stop names are the
+    `wheels` the page received, the bound in force is BOUND_FACTOR times its
+    steps plus STILL_STEPS, and the trace names every step from load to the
+    last of those `wheels`, each once and in order."""
+    match = _WHEEL_PROBLEM.fullmatch(problem)
+    assert match, problem
+    named = match["turned"] or match["bound_turned"]
+    assert named is None or int(named) == wheels, (problem, wheels)
+    bound = smoke_checks.BOUND_FACTOR * int(match["steps"]) + smoke_checks.STILL_STEPS
+    assert int(match["bound"]) == bound, problem
+    covered: list[int] = []
+    for entry in match["trace"].split("; "):
+        parsed = _TRACE_ENTRY.fullmatch(entry)
+        assert parsed, entry
+        steps = parsed["steps"]
+        if steps == "load":
+            assert parsed["delta"] == "-", entry
+            covered.append(0)
+        else:
+            first, _, last = steps.partition(" to ")
+            covered.extend(range(int(first), int(last or first) + 1))
+    assert covered == list(range(wheels + 1)), (covered, wheels)
+    return match
 
 
 def _long_page(height: int) -> str:
@@ -334,17 +395,18 @@ def test_a_page_that_scrolls_forever_without_growing_stops_at_its_derived_bound(
     _serve(pw_page, _wheel_trap())
     problems = _check(pw_page)
     assert len(problems) == 1, problems
-    stopped = re.fullmatch(
-        r'the last control, button "Save", cannot be reached with the mouse wheel: it ends at '
-        r"y=\d+ in a 720 px viewport \(y=\d+ at load\), the point under its centre is outside "
-        r"the viewport, and its scroll containers are: div \"Settings.*\"; the wheel stopped "
-        r"after (\d+) steps, the bound for \d+ px of scrollable distance",
-        problems[0],
-    )
-    assert stopped, problems
+    stopped = _wheel_problem(problems[0], _wheels(pw_page))
+    assert stopped["label"] == 'button "Save"', problems
+    assert stopped["verdict"] == "cannot be reached with the mouse wheel", problems
+    assert stopped["hit"] == "outside the viewport", problems
+    assert stopped["scrollers"].startswith('div "Settings'), problems
+    assert stopped["bound_turned"] is not None and stopped["grew"] is None, problems
     # The steps the problem names are the steps turned, about 30 (the list's
-    # 3,584 px range is 9 steps), far below the backstop.
-    assert int(stopped.group(1)) == _wheels(pw_page) < 100
+    # 3,584 px range is 9 steps), far below the backstop, and they are the
+    # bound in force, for the distance the stop names.
+    assert int(stopped["bound_turned"]) == _wheels(pw_page) < 100
+    assert stopped["bound"] == stopped["bound_turned"], problems
+    assert stopped["bound_distance"] == stopped["distance"], problems
 
 
 def _feed(pages: str) -> str:
@@ -415,13 +477,14 @@ def test_a_page_that_keeps_growing_fails_at_the_backstop(pw_page):
     _serve(pw_page, _feed("Infinity"))
     problems = _check(pw_page)
     assert len(problems) == 1, problems
-    assert re.fullmatch(
-        r'the last control, button "Load more", cannot be reached with the mouse wheel: .*; '
-        r"the scrollable distance grew from \d+ px to \d+ px while the wheel turned, and the "
-        rf"wheel stopped at the backstop of {smoke_checks.MAX_WHEEL_STEPS} steps",
-        problems[0],
-    ), problems
     assert _wheels(pw_page) == smoke_checks.MAX_WHEEL_STEPS
+    stopped = _wheel_problem(problems[0], _wheels(pw_page))
+    assert stopped["label"] == 'button "Load more"', problems
+    assert stopped["verdict"] == "cannot be reached with the mouse wheel", problems
+    assert stopped["stop"] == f"at the backstop of {smoke_checks.MAX_WHEEL_STEPS} steps"
+    assert stopped["grew"] is not None, problems
+    # The bound in force at the backstop is above it: the page grew past it.
+    assert int(stopped["bound"]) > smoke_checks.MAX_WHEEL_STEPS, problems
 
 
 def _covered(overlay_height: int) -> str:
@@ -441,14 +504,210 @@ def test_a_last_control_covered_at_its_final_position_fails(pw_page):
     _serve(pw_page, _covered(120) + COUNT_WHEELS)
     problems = _check(pw_page)
     assert len(problems) == 1, problems
-    assert 'the point under its centre is div "Footer"' in problems[0], problems
-    assert problems[0].endswith('its scroll containers are: div "SettingsSave"'), problems
     # Promptly: a long step brings Save's centre to the viewport's bottom edge,
     # a WHEEL_DELTA_PX step takes the wrapper to its end with Save under the
     # footer, then STILL_STEPS steps scroll nothing.
     assert _wheels(pw_page) == 2 + smoke_checks.STILL_STEPS
+    # Save is in view, so the verdict is that it is covered, by the footer
+    # (issue #1899), not that the wheel cannot reach it.
+    covered = _wheel_problem(problems[0], _wheels(pw_page))
+    assert covered["verdict"] == "is covered where a user points at it", problems
+    assert covered["hit"] == 'div "Footer", another element', problems
+    assert covered["scrollers"] == 'div "SettingsSave"', problems
+    assert int(covered["y"]) <= 720, problems
     # The same page with the overlay too short to reach Save passes.
     _serve(pw_page, _covered(10))
+    assert _check(pw_page) == []
+
+
+# A reservation block of ReservationCalendarPage.tsx as issue #1903 draws it:
+# a button with no padding and `overflow-hidden`, the owner's name in an inner
+# span with `block truncate px-1`, at `left` % of its row and as wide as the
+# 0.5 % minimum of a week (0.595238 % in the failed run's page.html, issue
+# #1899). In a row of one lane it is inset 4 px top and bottom (`top-1
+# h-[calc(100%-8px)]`); in a row of N lanes it is 36 px tall at 4 + 40k px.
+_BLOCK = (
+    "<button style='position:absolute;top:{top};height:{height};left:{left}%;"
+    "width:0.595238%;font-size:10px;padding:0;overflow:hidden;border:0'>"
+    "<span style='display:block;padding:0 4px;overflow:hidden;white-space:nowrap;"
+    "text-overflow:ellipsis'>admin</span></button>"
+)
+_ONE_LANE = ("4px", "calc(100% - 8px)")
+
+
+def _calendar(rows: int, last_row: tuple[tuple[float, str, str], ...], track: int = 40) -> str:
+    """The calendar's week view: the page's `h-full overflow-y-auto` wrapper,
+    its controls, and an `overflow-x-auto` timeline of `rows` device rows, one
+    block each, the last row holding a block at each `(left, top, height)` of
+    `last_row` on a track at least `track` px tall. 290 rows are about
+    12,600 px, the failed run's page."""
+
+    def row(i: int, blocks: tuple[tuple[float, str, str], ...], min_height: int) -> str:
+        drawn = "".join(
+            _BLOCK.format(left=left, top=top, height=height) for left, top, height in blocks
+        )
+        return (
+            "<div style='display:flex;border-bottom:1px solid #eee'>"
+            f"<div style='width:160px;flex:none;padding:12px'>dev{i:04d}</div>"
+            f"<div style='flex:1;position:relative;min-height:{min_height}px'>{drawn}</div></div>"
+        )
+
+    body = "".join(row(i, ((43.7328, *_ONE_LANE),), 40) for i in range(rows - 1))
+    body += row(rows - 1, last_row, track)
+    return _layout(
+        f"<div style='{SCROLLS}'><div style='padding:24px'><h1>Settings</h1>"
+        "<div><button>Prev</button><button>Today</button><button>Next</button></div>"
+        "<div style='overflow-x:auto'><div style='min-width:800px'>"
+        f"{body}</div></div></div></div>" + COUNT_WHEELS
+    )
+
+
+@pytest.mark.parametrize("rows", [290, 1200])
+def test_a_control_drawn_under_its_twin_is_covered_not_out_of_the_wheels_reach(pw_page, rows):
+    # Two controls drawn on top of each other, the shape the calendar had
+    # before issue #1903: the failed run's last device row held two blocks of
+    # the same owner in one lane at 43.721 % and 43.7212 %, and the later one
+    # paints over the earlier one, which is the last control (the first of the
+    # tied bottoms). The wheel brings it into view in two steps on a page of
+    # 12,600 or 51,700 px, far inside the bound in force, and the page then
+    # fails as covered, by the other block's label.
+    _serve(pw_page, _calendar(rows, ((43.721, *_ONE_LANE), (43.7212, *_ONE_LANE))))
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    covered = _wheel_problem(problems[0], _wheels(pw_page))
+    assert covered["label"] == 'button "admin"', problems
+    assert covered["verdict"] == "is covered where a user points at it", problems
+    assert covered["hit"] == 'span "admin", another element', problems
+    assert 0 < int(covered["y"]) <= 720, problems
+    # Two steps that move it and six still ones: the stop names all eight.
+    assert int(covered["turned"]) == 2 + smoke_checks.STILL_STEPS, problems
+    assert _wheels(pw_page) == 2 + smoke_checks.STILL_STEPS < int(covered["bound"]), problems
+    # The bound in force is a function of the page's height: its scrollable
+    # distance in steps of WHEEL_DELTA_PX.
+    assert int(covered["steps"]) == -(-int(covered["distance"]) // smoke_checks.WHEEL_DELTA_PX)
+    assert int(covered["distance"]) > (rows - 10) * 40, problems
+    # One block in the last row: the same page, the same height, passes.
+    _serve(pw_page, _calendar(rows, ((43.721, *_ONE_LANE),)))
+    assert _check(pw_page) == []
+
+
+@pytest.mark.parametrize("rows", [290, 1200])
+def test_a_calendar_row_with_overlapping_blocks_in_two_lanes_passes(pw_page, rows):
+    # Issue #1903's acceptance: the same two blocks in the last row of the
+    # same tall page, now in two lanes of a row grown to 84 px (36 px blocks
+    # at 4 px and 44 px), pass the last-control check: the lower block, the
+    # last control, is the element under its own centre once the wheel has
+    # brought it into view.
+    lanes = ((43.721, "4px", "36px"), (43.7212, "44px", "36px"))
+    _serve(pw_page, _calendar(rows, lanes, track=84))
+    assert _check(pw_page) == []
+
+
+# Boxes that clip Save away, 300 px down a 100 px box no wheel scrolls. Save
+# sits inside an `overflow-x: auto` box within the clipping one, the
+# calendar's shape (the nearest ancestor of a block whose overflow is not
+# visible is the timeline's sideways scroller, which clips nothing here), so
+# the clip is not the control's nearest such ancestor.
+_CLIPS = {
+    "overflow-hidden": "overflow:hidden",
+    "clip-path": "clip-path:inset(0)",
+    "contain-paint": "contain:paint",
+}
+
+
+@pytest.mark.parametrize("clip", list(_CLIPS))
+def test_a_control_clipped_by_a_box_inside_the_viewport_is_out_of_reach_not_covered(pw_page, clip):
+    # Once the page is at its end, the point at Save's centre is in the
+    # viewport but below the clipping box, where the browser hit-tests the
+    # next element and no part of Save. That is a control the wheel cannot
+    # bring into view, not a covered one.
+    tail = (
+        f"<div style='height:100px;{_CLIPS[clip]}'><div style='overflow-x:auto'>"
+        "<div style='height:300px'></div><button>Save</button></div></div>"
+        "<div style='height:600px'>after</div>"
+    )
+    _serve(pw_page, _settings(SCROLLS, tail=tail) + COUNT_WHEELS)
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    clipped = _wheel_problem(problems[0], _wheels(pw_page))
+    assert clipped["label"] == 'button "Save"', problems
+    assert clipped["verdict"] == "cannot be reached with the mouse wheel", problems
+    assert clipped["hit"] == 'div "after"', problems
+    assert 0 < int(clipped["y"]) <= 720, problems
+
+
+FIXED_FOOTER = (
+    "<div style='position:fixed;left:0;right:0;bottom:0;height:120px;background:#ccc'>Footer</div>"
+)
+_OVERLAY = "<div style='position:absolute;inset:0'>overlay</div>"
+
+
+def _in_view_under(kind: str, cover: bool) -> str:
+    """A page whose last control the wheel brings into view where the
+    browser paints it but where something lies over it when `cover`; the
+    same page without the cover passes. Each shape is one a box walk misreads:
+    a zoomed or scaled box (its clientWidth is not scaled, the control's box
+    is), a control absolutely positioned outside an `overflow: hidden` box
+    that is not its containing block (the box does not clip it), and an SVG
+    link, which the browser never hit-tests itself, only the shapes inside it."""
+    overlay = _OVERLAY if cover else ""
+    footer = FIXED_FOOTER if cover else ""
+    if kind == "zoom":
+        return _settings(
+            SCROLLS,
+            tail="<div style='zoom:2;overflow:hidden;width:300px;height:60px;"
+            "position:relative'><button style='position:absolute;left:200px;top:10px'>"
+            f"Save</button>{overlay}</div>",
+        )
+    if kind == "scale":
+        return _settings(
+            SCROLLS,
+            tail="<div style='transform:scale(2);transform-origin:0 0;overflow:hidden;"
+            "width:300px;height:60px;position:relative;margin-bottom:80px'>"
+            "<button style='position:absolute;left:200px;top:10px'>Save</button>"
+            f"{overlay}</div>",
+        )
+    if kind == "absolute-escape":
+        return _layout(
+            f"<div style='{SCROLLS}'><div style='padding:24px;position:relative'>"
+            "<h1>Settings</h1><div style='height:1500px'></div>"
+            "<div style='height:20px;overflow:hidden'>"
+            "<button style='position:absolute;bottom:10px;left:24px'>Save</button>"
+            f"</div></div></div>{footer}"
+        )
+    assert kind == "svg-link", kind
+    return _settings(
+        SCROLLS,
+        tail="<svg width='200' height='60' style='display:block'><a href='/save'>"
+        "<rect width='200' height='60' fill='#ccc'/><text x='10' y='35'>Save</text></a>"
+        f"</svg>{footer}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "label", "under"),
+    [
+        ("zoom", 'button "Save"', 'div "overlay"'),
+        ("scale", 'button "Save"', 'div "overlay"'),
+        ("absolute-escape", 'button "Save"', 'div "Footer"'),
+        ("svg-link", 'a "Save"', 'div "Footer"'),
+    ],
+)
+def test_a_control_in_view_under_another_element_is_covered_whatever_its_geometry(
+    pw_page, kind, label, under
+):
+    # The verdict reads the browser's own hit test at the point: the control,
+    # or a shape inside it (the SVG link's rect), is there under the cover.
+    _serve(pw_page, _in_view_under(kind, cover=True) + COUNT_WHEELS)
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    covered = _wheel_problem(problems[0], _wheels(pw_page))
+    assert covered["label"] == label, problems
+    assert covered["verdict"] == "is covered where a user points at it", problems
+    assert covered["hit"] == f"{under}, another element", problems
+    assert 0 < int(covered["y"]) <= 720, problems
+    # Without the cover the same control is hit where it is painted: it passes.
+    _serve(pw_page, _in_view_under(kind, cover=False))
     assert _check(pw_page) == []
 
 
@@ -505,6 +764,24 @@ def test_a_last_control_replaced_while_scrolling_is_marked_again(pw_page):
     )
     _serve(pw_page, _swapped_on_scroll(replace))
     assert _check(pw_page) == []
+    # Replaced by a control the wheel then cannot move (the wrapper cancels
+    # every later wheel event): the trace names the step at which it was
+    # marked again.
+    freeze = replace + (
+        "w.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });"
+    )
+    _serve(pw_page, _swapped_on_scroll(freeze) + COUNT_WHEELS)
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    again = _wheel_problem(problems[0], _wheels(pw_page))
+    assert again["verdict"] == "cannot be reached with the mouse wheel", problems
+    assert re.fullmatch(
+        r"load: -, top \d+, offset 0; 1: \d+ px, top (\d+), offset (\d+) "
+        r'\(button "Save" left the page, button "Save" marked\); '
+        rf"2 to {1 + smoke_checks.STILL_STEPS}: {smoke_checks.WHEEL_DELTA_PX} px, top \1, "
+        r"offset \2",
+        again["trace"],
+    ), problems
     # Removed with no control left to mark: the page fails.
     _serve(pw_page, _swapped_on_scroll("save.remove();"))
     assert _check(pw_page) == [

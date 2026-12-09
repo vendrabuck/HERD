@@ -37,9 +37,14 @@ What it pins:
   with what remains: an unlisted suite's invocation carries none of `-p no:randomly`,
   `--randomly-dont-reorganize`, and `--randomly-seed` (a fixed seed would replay one
   order forever), and a listed suite's invocation carries `-p no:randomly`. A suite
-  path whose service name is a variable (the `for svc in $(SERVICES)` loops, the
+  path whose service name is a variable (a `for svc in $(SERVICES)` loop, the
   generated `test-<svc>` and `coverage-<svc>` targets) stands for every service in
   the Makefile's `SERVICES` list, and fails when those services' decisions differ.
+  The Makefile's own `test` and `coverage` loops are not seen (since issue #1742 each
+  runs as the quoted script of a shell under scripts/run_bounded.py; see Limits):
+  tests/unit/test_suite_bound_wiring.py pins that the `test` loop runs each
+  `test-<svc>` target's command, and tests/unit/test_gate_summary.py that `make
+  coverage` starts every suite `coverage-parallel` starts with the same arguments.
 - `PYTEST_ADDOPTS` is assigned, exported, or written to `$GITHUB_ENV` by no command of
   any recipe or step, is in no workflow, job, or step `env:` block, and is on no
   make-level line of the Makefile: it would reach every pytest run after it.

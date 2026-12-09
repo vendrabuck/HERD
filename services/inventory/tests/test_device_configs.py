@@ -1,6 +1,7 @@
 """Tests for /devices/{id}/config-versions router (roadmap item #9 iter 1)."""
 
 import io
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -1844,3 +1845,249 @@ async def test_a_version_of_another_device_answers_as_an_unknown_version(
 
         answered = await call(sibling, foreign, foreign)
     assert answered.status_code == own_status, answered.text
+
+
+# --- A published schema the library cannot judge with (CFG-SCHEMA-5, issue #1923) ---
+#
+# Execution's config-schema answer is served through the real
+# `published_schema_for_device` (its httpx client routed through a MockTransport,
+# the idiom of test_published_schema.py), so the whole create path runs: the fetch,
+# the validator, the fallback. The client answers a raised error as the 500 a real
+# server would, which is what a cyclic `$ref` (RecursionError) or a pattern the schema
+# check cannot compile (OverflowError) answered before the fix.
+
+_UNJUDGEABLE_MARKER = "drv-marker-71aa"
+
+_UNJUDGEABLE_SCHEMAS = {
+    "ref-to-root": {"title": _UNJUDGEABLE_MARKER, "$ref": "#"},
+    "allof-ref-to-root": {"title": _UNJUDGEABLE_MARKER, "allOf": [{"$ref": "#"}]},
+    "defs-a-to-b-to-a": {
+        "title": _UNJUDGEABLE_MARKER,
+        "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+        "$ref": "#/$defs/a",
+    },
+    "ref-to-a-missing-target": {"title": _UNJUDGEABLE_MARKER, "$ref": "#/$defs/missing"},
+    "ref-to-a-list": {"title": _UNJUDGEABLE_MARKER, "required": ["x"], "$ref": "#/required"},
+    "uncompilable-pattern": {
+        "title": _UNJUDGEABLE_MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}},
+    },
+    "uncompilable-pattern-property": {
+        "title": _UNJUDGEABLE_MARKER,
+        "patternProperties": {"a{4294967296}": {}},
+    },
+}
+# The fixed text each shape falls back with. The class is pinned only where HERD's own
+# rule names it (CFG-SCHEMA-5): a RecursionError for a cyclic `$ref`, an OverflowError
+# for a pattern the check cannot compile. Elsewhere the library picks the class, so
+# None means "a bare class name", whichever.
+_UNJUDGEABLE_TEXT = {
+    "ref-to-root": "published schema could not judge the config (RecursionError)",
+    "allof-ref-to-root": "published schema could not judge the config (RecursionError)",
+    "defs-a-to-b-to-a": "published schema could not judge the config (RecursionError)",
+    "ref-to-a-missing-target": None,
+    "ref-to-a-list": None,
+    "uncompilable-pattern": "published schema could not be read (OverflowError)",
+    "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
+}
+_COULD_NOT_JUDGE_A_CLASS = re.compile(
+    r"published schema could not judge the config \([A-Za-z_][A-Za-z0-9_]*\)"
+)
+_FALLBACK_LINE = re.compile(
+    r"Driver-published schema for device (?P<name>.+) is unusable "
+    r"\((?P<text>.*)\); falling back to the registry"
+)
+
+
+def _fallback_texts(records, name: str) -> list[str]:
+    """The PublishedSchemaError text of each fallback WARNING for device `name`."""
+    texts = []
+    for record in records:
+        match = _FALLBACK_LINE.fullmatch(record.getMessage())
+        if match is not None:
+            assert (record.levelname, match["name"]) == ("WARNING", name)
+            texts.append(match["text"])
+    return texts
+
+
+def _assert_fallback_text(text: str, shape: str) -> None:
+    exact = _UNJUDGEABLE_TEXT[shape]
+    if exact is not None:
+        assert text == exact
+    else:
+        assert _COULD_NOT_JUDGE_A_CLASS.fullmatch(text), text
+    assert _UNJUDGEABLE_MARKER not in text
+
+
+@pytest.fixture
+async def answering_client():
+    """The admin client, but a raised error is answered as a 500, as a server would."""
+    from app.services import published_schema
+
+    published_schema._invalidate_memo()
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user_payload] = override_admin
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
+    published_schema._invalidate_memo()
+
+
+def _execution_publishes(monkeypatch, schema: dict) -> list[str]:
+    """Execution's internal config-schema route answers `schema` for every driver."""
+    import httpx
+
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json={"has_schema": True, "schema": schema})
+
+    real_client = httpx.AsyncClient
+
+    class Routed(real_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr("app.services.published_schema.httpx.AsyncClient", Routed)
+    return asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(_UNJUDGEABLE_SCHEMAS))
+async def test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog, shape
+):
+    """The write answers what the registry answers: 201 for a config the registry
+    takes, its 422 for one it refuses, never a 500. One WARNING names the failure's
+    class only; nothing the driver wrote reaches an answer or a log line."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    asked = _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS[shape])
+
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"bogus": 1}}
+        )
+
+    assert asked, "the published schema was never read"
+    assert taken.status_code == 201, taken.text
+    assert taken.json()["config"] == {"vlan": 10}
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": f"device '{name}': config failed schema validation at the top level: "
+            "does not allow the field 'bogus'"
+        },
+    )
+    fallbacks = _fallback_texts(caplog.records, name)
+    assert len(fallbacks) == 2, fallbacks
+    for text in fallbacks:
+        _assert_fallback_text(text, shape)
+    assert _UNJUDGEABLE_MARKER not in taken.text + refused.text
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
+    versions = await client.get(f"/devices/{device_id}/config-versions")
+    assert versions.json()["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """The restore re-validates through the same helper, so it falls back the same way:
+    its own fallback WARNING, logged by the restore itself, proves it re-validated."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS["ref-to-root"])
+    created = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+    )
+    assert created.status_code == 201, created.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        restored = await client.post(
+            f"/devices/{device_id}/config-versions/{created.json()['id']}/restore", json={}
+        )
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["config"] == {"vlan": 10}
+    assert _fallback_texts(caplog.records, name) == [
+        "published schema could not judge the config (RecursionError)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_self_referencing_published_schema_judges_a_config_at_the_bound(
+    answering_client, monkeypatch
+):
+    """A healthy recursive schema still judges, through the route, a config as deep as
+    the route takes (63 levels), and it is the published schema that judged: the
+    registry refuses the field `a`."""
+    client = answering_client
+    device_id = await _create_device(client)
+    _execution_publishes(
+        monkeypatch,
+        {"type": "object", "properties": {"a": {"$ref": "#"}}, "additionalProperties": False},
+    )
+    config: dict = {}
+    for _ in range(62):
+        config = {"a": config}
+    taken = await client.post(f"/devices/{device_id}/config-versions", json={"config": config})
+    assert taken.status_code == 201, taken.text
+    refused = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"a": {"b": 1}}}
+    )
+    assert refused.status_code == 422
+    assert refused.json()["detail"].endswith("at a: does not allow the field 'b'")
+
+
+@pytest.mark.asyncio
+async def test_the_published_schema_fallback_is_decided_per_config(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-5: the library runs only what a config reaches. A config holding only
+    the healthy property is judged by the published schema (its pattern refuses it,
+    which the registry would not); the same config plus the property behind a `$ref`
+    to a missing target is judged by the registry, which takes it."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(
+        monkeypatch,
+        {
+            "title": _UNJUDGEABLE_MARKER,
+            "properties": {
+                "hostname": {"type": "string", "pattern": "^[a-z]+$"},
+                "description": {"$ref": "#/$defs/missing"},
+            },
+        },
+    )
+
+    with caplog.at_level("WARNING"):
+        judged_by_published = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"hostname": "R1"}}
+        )
+        assert _fallback_texts(caplog.records, name) == []
+        judged_by_registry = await client.post(
+            f"/devices/{device_id}/config-versions",
+            json={"config": {"hostname": "R1", "description": "edge"}},
+        )
+
+    assert (judged_by_published.status_code, judged_by_published.json()) == (
+        422,
+        {
+            "detail": f"device '{name}': config failed schema validation at hostname: "
+            "must match the schema's pattern"
+        },
+    )
+    assert judged_by_registry.status_code == 201, judged_by_registry.text
+    assert judged_by_registry.json()["config"] == {"hostname": "R1", "description": "edge"}
+    fallbacks = _fallback_texts(caplog.records, name)
+    assert len(fallbacks) == 1, fallbacks
+    assert _COULD_NOT_JUDGE_A_CLASS.fullmatch(fallbacks[0]), fallbacks[0]

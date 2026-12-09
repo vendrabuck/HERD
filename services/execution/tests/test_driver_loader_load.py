@@ -607,7 +607,7 @@ def test_extract_config_schema_json_wrapper_exception_returns_none(caplog):
         "app.services.driver_sandbox.extract_config_schema",
         side_effect=RuntimeError("sandbox spawn failed"),
     ):
-        assert extract_config_schema_json(Path("/tmp/whatever")) is None
+        assert extract_config_schema_json(Path("/tmp/whatever"), driver_id=uuid.uuid4()) is None
     assert any("Config-schema extraction raised" in rec.message for rec in caplog.records)
 
 
@@ -617,7 +617,7 @@ def test_extract_config_schema_json_failed_run_returns_none(caplog):
         "app.services.driver_sandbox.extract_config_schema",
         return_value={"success": False, "error": "timed out", "output": None},
     ):
-        assert extract_config_schema_json(Path("/tmp/whatever")) is None
+        assert extract_config_schema_json(Path("/tmp/whatever"), driver_id=uuid.uuid4()) is None
     assert any("Config-schema extraction failed" in rec.message for rec in caplog.records)
 
 
@@ -627,7 +627,7 @@ def test_extract_config_schema_json_no_schema_returns_none():
         "app.services.driver_sandbox.extract_config_schema",
         return_value={"success": True, "output": {"has_schema": False, "schema": None}},
     ):
-        assert extract_config_schema_json(Path("/tmp/whatever")) is None
+        assert extract_config_schema_json(Path("/tmp/whatever"), driver_id=uuid.uuid4()) is None
 
 
 def test_extract_config_schema_json_non_dict_schema_returns_none(caplog):
@@ -639,7 +639,7 @@ def test_extract_config_schema_json_non_dict_schema_returns_none(caplog):
             "output": {"has_schema": True, "schema": ["not", "a", "dict"]},
         },
     ):
-        assert extract_config_schema_json(Path("/tmp/whatever")) is None
+        assert extract_config_schema_json(Path("/tmp/whatever"), driver_id=uuid.uuid4()) is None
     assert any("non-dict config schema" in rec.message for rec in caplog.records)
 
 
@@ -650,7 +650,7 @@ def test_extract_config_schema_json_dict_schema_is_json_encoded():
         "app.services.driver_sandbox.extract_config_schema",
         return_value={"success": True, "output": {"has_schema": True, "schema": schema}},
     ):
-        out = extract_config_schema_json(Path("/tmp/whatever"))
+        out = extract_config_schema_json(Path("/tmp/whatever"), driver_id=uuid.uuid4())
     import json as _json
 
     assert _json.loads(out) == schema
@@ -1335,7 +1335,7 @@ async def _file_engine(tmp_path):
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
-def _schema_by_version(driver_dir) -> str | None:
+def _schema_by_version(driver_dir, *, driver_id) -> str | None:
     """The schema step, patched: version X publishes a schema, every other none."""
     if "VERSION = 'x'" in (Path(driver_dir) / "driver.py").read_text():
         return json.dumps({"fields": {"x": {"type": "string"}}})

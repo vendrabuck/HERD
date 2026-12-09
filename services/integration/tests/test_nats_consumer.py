@@ -15,6 +15,7 @@ poison message on the health subject routes to the health DLQ subject.
 """
 
 import json
+import logging
 import uuid
 from unittest.mock import AsyncMock
 
@@ -233,10 +234,12 @@ async def test_handle_event_missing_event_field_is_noop(monkeypatch):
     assert called["load"] is False
 
 
-async def test_handle_event_swallows_unexpected_delivery_exception(monkeypatch):
+async def test_handle_event_swallows_unexpected_delivery_exception(monkeypatch, caplog):
     """One target's delivery raising an unexpected error is logged and
     swallowed; the other targets still get delivered to, and the event as a
-    whole never NAKs the NATS message over one bad ledger write."""
+    whole never NAKs the NATS message over one bad ledger write. Exactly one error
+    record is written, naming the failing target and carrying its exception; a
+    delivery that returned an outcome is not logged as an error."""
     target_ok = Target(
         id=uuid.uuid4(), target_url="https://ok.example", signing_key_id=uuid.uuid4()
     )
@@ -261,11 +264,49 @@ async def test_handle_event_swallows_unexpected_delivery_exception(monkeypatch):
     monkeypatch.setattr(nats_consumer, "deliver_one", _deliver_one)
 
     # Must not raise despite target_bad's exception.
+    caplog.set_level(logging.ERROR, logger=nats_consumer.logger.name)
     await nats_consumer.handle_event(
         {"event": "reservation.created"}, b"{}", session_factory=object(), dedupe_key="k1"
     )
 
     assert delivered_to == [target_ok.id]
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in errors] == [
+        f"Unexpected error delivering to webhook {target_bad.id}"
+    ]
+    assert isinstance(errors[0].exc_info[1], RuntimeError)
+    assert str(errors[0].exc_info[1]) == "db unreachable mid-delivery"
+
+
+@pytest.mark.parametrize(
+    "outcomes", [["delivered"], ["delivered", "dead", "failed", "skipped"]], ids=["one", "four"]
+)
+async def test_handle_event_logs_no_error_when_every_delivery_returns_an_outcome(
+    monkeypatch, caplog, outcomes
+):
+    targets = [
+        Target(id=uuid.uuid4(), target_url=f"https://t{i}.example", signing_key_id=uuid.uuid4())
+        for i in range(len(outcomes))
+    ]
+    results = dict(zip((t.id for t in targets), outcomes))
+
+    async def _load(session_factory, event_name):
+        return targets
+
+    async def _deliver_one(
+        session_factory, target, body, event_id, event_type, *, timeout, attempts
+    ):
+        return results[target.id]
+
+    monkeypatch.setattr(nats_consumer, "load_matching_targets", _load)
+    monkeypatch.setattr(nats_consumer, "deliver_one", _deliver_one)
+    caplog.set_level(logging.DEBUG, logger=nats_consumer.logger.name)
+
+    await nats_consumer.handle_event(
+        {"event": "reservation.created"}, b"{}", session_factory=object(), dedupe_key="k1"
+    )
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 async def test_handle_event_calls_deliver_one_with_expected_args(monkeypatch):
