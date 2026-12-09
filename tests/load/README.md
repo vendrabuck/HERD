@@ -33,9 +33,10 @@ budget passes with a `p95 no budget` line. It writes locust's `--csv` files
 (`load_stats.csv` and the rest) and the verdict `load_p95_budgets.txt` to
 `HERD_LOAD_RESULTS_DIR` (default `$TMPDIR/herd-load-results`) whether it passes or
 fails; the nightly uploads them as the `nightly-load-stats` artifact on every run.
-`p95_budgets.py` derives the table from five green nightlies; how, and why the
-250 ms floor and the 21-request minimum, is in docs/LOAD_TESTING.md, "p95 latency
-budgets".
+`p95_budgets.py` derives the table from every green main nightly that carries the
+artifact (a budget is 1.5 times the row's worst green p95, never under 250 ms,
+rounded up to the step to which locust records a time of that size); how, why, and how
+to refresh the data is in docs/LOAD_TESTING.md, "p95 latency budgets".
 
 ### Custom parameters
 
