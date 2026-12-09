@@ -84,8 +84,15 @@ ignore it, a WARNING line says so (git missing or no repository: no line); the
 script never creates or edits an ignore file. Errors go to standard error and name
 only paths and the system's reason, never file data. No value is ever passed on a
 command line. The exit status is 0 when the run ended normally (whether or not it
-changed the file), 1 on an error (nothing is written then), 2 on a usage error, and
-128 plus the signal number when SIGINT, SIGTERM, or SIGHUP stopped it.
+changed the file), 1 on an error (an existing `.env` is unchanged then, and every file
+the run created is removed but one the system refuses to remove, which it names), 2
+on a usage error, and 128 plus the signal number when SIGINT, SIGTERM, SIGHUP, or
+SIGQUIT stopped it (a SIGQUIT ends the run like the other three, with status 131 and
+no core dump, which this script has no use for; see Signals, below). A file the run
+could not remove, on any path, is named on standard error once the run is over, one
+line each: `make init: could not remove <path>: <reason>; delete it, it holds
+credentials`; it does not change the status, so a run that ended normally with such a
+line exits 0, and the line is the only sign.
 
 The file is replaced, not rewritten in place, so a failure part way (a full disk)
 leaves the old file whole; the replacement keeps the old file's mode, all of its
@@ -93,10 +100,59 @@ permission bits, but belongs to the user who ran `make init`. A symbolic link is
 followed and its target replaced. The new content is first written to a temporary
 file `.env.init-<random>` in the same directory, mode 0600 while it is written and
 the final mode (0600, or the old file's) once it is (a write would clear set-ID
-bits set before it); an error, SIGINT, SIGTERM, or SIGHUP removes it before the
-script exits. Only SIGKILL (or a crash of the machine) can leave one behind: it
-holds a complete or partial copy of the new file, credentials included, and is safe
-to delete.
+bits set before it). Where the file system has no hard links, the new `.env` is
+created with O_EXCL and written in place.
+
+Signals. SIGINT, SIGTERM, SIGHUP, and SIGQUIT, the stop signals, each stop the run,
+except one the script was started with ignored: that one stays ignored, as GNU make
+keeps it (a command a shell without job control runs with `&` starts with SIGINT and
+SIGQUIT ignored, and `nohup` ignores SIGHUP), stops nothing, removes nothing, and the
+run ends as it would have without it. One the script was started with blocked stays
+blocked: the script ends with the signal mask it started with. The design:
+
+- `_OWNED` is the set of files the run would remove if it stopped now. The script
+  holds (blocks) the stop signals from just before it creates a file until the file's
+  path is in the set, so a signal sent in between waits and is acted on once the path
+  is there. A path leaves the set once its file is no longer the run's to remove: the
+  temporary file once `os.replace` has made it the `.env`, or once it is unlinked
+  after the new `.env` was linked into place or written; the `.env` created with
+  O_EXCL once it is written, synced, and closed. A `.env` that is whole therefore
+  stays, whatever stop signal arrives after that.
+- One handler, `_stop`, for every stop signal the script handles. Its first statement
+  switches every stop signal whose handler is `_stop` to `_nothing`, a Python function
+  that does nothing; it then unlinks every path in the set and raises `Interrupted`,
+  which ends the run with 128 plus that signal's number. A second stop signal,
+  already pending or new, therefore cannot interrupt the removal. One that lands while
+  the handlers are still being switched, before its own is, runs `_stop` in place of
+  the first, and the run ends with that signal's status. Otherwise the status is that
+  of the first stop signal acted on: when several are pending at once (sent while
+  they are held), CPython runs their handlers in signal-number order, so the
+  lowest-numbered one is acted on (SIGHUP 129, SIGINT 130, SIGQUIT 131, SIGTERM 143)
+  and the others run `_nothing`. Such a run prints `make init: interrupted` on
+  standard error, once, never a traceback, and never exits with 1. Before `main`
+  installs `_stop` (while it reads its arguments) a stop signal acts as the script
+  found it; no file exists then. `main` holds the stop signals while it installs
+  `_stop`, so it knows every handler it replaced before `_stop` can run.
+- An error removes every path in the set before the script exits with 1; a stop
+  signal that lands during that removal removes the rest and ends the run with its
+  own status, after the error's message. Once the run has ended, normally or on an
+  error, `main` switches the stop signals to `_nothing`, and from then on a stop
+  signal does nothing. One that lands before that switch, after the run's files are
+  settled, ends the run with its status and `make init: interrupted`, after any
+  output of the run, and removes nothing, so a `.env` the run completed stays whole.
+  Last, the script names any file it could not remove and puts back every handler it
+  found.
+
+Where Python has signal masks (every Unix), what can still leave the temporary file
+behind, or, where the file system has no hard links, an empty or partly written
+`.env`, is exactly: SIGKILL, a crash of the machine or of the interpreter, a signal
+the script neither handles nor ignores whose default action ends the process (SIGUSR1
+and SIGALRM are two), and a file the system refuses to remove, which the script names
+on standard error. A temporary file left behind holds a complete or partial copy of
+the new file, credentials included, and is safe to delete. Python has
+`signal.pthread_sigmask` on every Unix and not on Windows; without it there is no
+hold, and a stop signal that arrives between a file's creation and its entry in the
+set leaves that file.
 
 CONFIG_ADMIN_PASSWORD, the only other value the dev override supplies a default for,
 is deliberately not filled (NOT_FILLED). tests/unit/test_make_init.py reads
@@ -122,6 +178,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 PREFIX = "make init:"
+# The signals the run stops on (each only when the script was not started with it
+# ignored) and that `_hold_signals` holds.
+STOP_SIGNALS = tuple(
+    getattr(signal, name)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT")
+    if hasattr(signal, name)
+)
 NEW_FILE_MODE = 0o600
 TEMP_PREFIX = ".env.init-"
 BOM = "﻿"
@@ -197,7 +260,7 @@ class InitError(Exception):
 
 
 class Interrupted(BaseException):
-    """SIGTERM or SIGHUP, raised so every cleanup block runs as for SIGINT."""
+    """One of STOP_SIGNALS, raised by `_stop` once it has removed the run's files."""
 
     def __init__(self, signum: int):
         super().__init__(signum)
@@ -379,36 +442,83 @@ def _read(path: Path) -> str:
         raise InitError(f"cannot read {path}: {exc.strerror or exc}") from None
 
 
-def _write_temp(directory: Path, data: bytes, mode: int) -> str:
+# The files this run has created and would remove if it stopped now: a path is added
+# while the stop signals are held, right after its file is created, and discarded once
+# the file is no longer the run's to remove (see the module docstring, "Signals").
+_OWNED: set = set()
+
+
+def _hold_signals() -> Optional[set]:
+    """Block STOP_SIGNALS and return the mask to restore with `_release` (None where the
+    platform has no signal masks). Held, a signal sent between a file's creation and
+    its entry in `_OWNED` waits, and `_release` acts on it once the entry is made. A
+    handler already due when this is called raises here, before anything exists, with
+    the mask as it was."""
+    if not hasattr(signal, "pthread_sigmask"):
+        return None
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=directory)
-    except OSError as exc:
-        raise InitError(
-            f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
-        ) from None
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            # After the write: a write clears the set-user-ID and set-group-ID bits.
-            os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        _remove(temp)
-        raise InitError(
-            f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
-        ) from None
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     except BaseException:
-        _remove(temp)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         raise
-    return temp
+    return previous
 
 
-def _remove(path: str) -> None:
+def _release(previous: Optional[set]) -> None:
+    """Restore the mask `_hold_signals` returned; a held signal is acted on here."""
+    if previous is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+# The files `_remove_owned` could not remove, each with the system's reason, which
+# `main` names on standard error once the run is over. Keyed by path, so a file the
+# signal handler tries again after an interrupted removal is named once.
+_UNREMOVED: Dict[str, str] = {}
+
+
+def _remove_owned() -> None:
+    """Remove every file in `_OWNED` and empty it. A file already gone is passed over;
+    one the system refuses to remove is recorded in `_UNREMOVED` and the rest are still
+    removed. It prints nothing: it can run inside `_stop`, and a handler that writes to
+    standard error while the code it interrupted is writing there raises an error."""
+    for path in list(_OWNED):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _UNREMOVED[path] = exc.strerror or type(exc).__name__
+    _OWNED.clear()
+
+
+def _write_temp(directory: Path, data: bytes, mode: int) -> str:
+    """Write `data` to a new temporary file in `directory`; the file is in `_OWNED`
+    from its creation on, and stays there for the caller to discard."""
+    held = _hold_signals()
     try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
+        try:
+            fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=directory)
+        except OSError as exc:
+            raise InitError(
+                f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
+            ) from None
+        _OWNED.add(temp)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                _release(held)
+                handle.write(data)
+                handle.flush()
+                # After the write: a write clears the set-user-ID and set-group-ID bits.
+                os.fchmod(handle.fileno(), mode)
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise InitError(
+                f"cannot write in {directory}: {exc.strerror or exc}; nothing was changed"
+            ) from None
+    finally:
+        _release(held)
+    return temp
 
 
 def _appeared(target: Path) -> InitError:
@@ -426,29 +536,36 @@ def _create(target: Path, data: bytes) -> None:
         # No hard links here (some shared or network file systems): create it
         # exclusively instead.
         _create_exclusive(target, data)
-    finally:
-        _remove(temp)
+    # `target` is whole (linked into place, or written, synced, and closed, and out of
+    # `_OWNED`), so the temporary file is all the run still owns.
+    _remove_owned()
 
 
 def _create_exclusive(target: Path, data: bytes) -> None:
+    """Create `target` with O_EXCL and write `data` to it. The file is in `_OWNED` from
+    its creation until it is written, synced, and closed, so an error or a stop signal
+    before then removes it, and no empty or partial `.env` stays."""
+    held = _hold_signals()
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, NEW_FILE_MODE)
-    except FileExistsError:
-        raise _appeared(target) from None
-    except OSError as exc:
-        raise InitError(f"cannot create {target}: {exc.strerror or exc}") from None
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), NEW_FILE_MODE)
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError as exc:
-        _remove(str(target))
-        raise InitError(f"cannot write {target}: {exc.strerror or exc}") from None
-    except BaseException:
-        _remove(str(target))
-        raise
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, NEW_FILE_MODE)
+        except FileExistsError:
+            raise _appeared(target) from None
+        except OSError as exc:
+            raise InitError(f"cannot create {target}: {exc.strerror or exc}") from None
+        _OWNED.add(str(target))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                _release(held)
+                os.fchmod(handle.fileno(), NEW_FILE_MODE)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise InitError(f"cannot write {target}: {exc.strerror or exc}") from None
+        _OWNED.discard(str(target))
+    finally:
+        _release(held)
 
 
 def _replace(target: Path, data: bytes, mode: int) -> None:
@@ -456,11 +573,9 @@ def _replace(target: Path, data: bytes, mode: int) -> None:
     try:
         os.replace(temp, target)
     except OSError as exc:
-        _remove(temp)
         raise InitError(f"cannot replace {target}: {exc.strerror or exc}") from None
-    except BaseException:
-        _remove(temp)
-        raise
+    # The temporary name is gone: it is `target` now.
+    _OWNED.discard(temp)
 
 
 def _git_would_stage(path: Path) -> bool:
@@ -563,7 +678,26 @@ def _print_sign_in(result: Plan, slots: Dict[str, Slot], env_file: Path, out) ->
     )
 
 
+def _nothing(signum, frame) -> None:
+    """The handler of every stop signal once the run has acted on one: it does nothing.
+    A Python function, not SIG_IGN: CPython reports a signal that is already pending
+    when its handler becomes SIG_IGN on standard error ("Signal N ignored due to race
+    condition")."""
+
+
+def _disarm() -> None:
+    """Switch every stop signal whose handler is `_stop` to `_nothing`."""
+    for signum in STOP_SIGNALS:
+        if signal.getsignal(signum) is _stop:
+            signal.signal(signum, _nothing)
+
+
 def _stop(signum, frame) -> None:
+    # First, so a second stop signal, pending or new, cannot interrupt the removal that
+    # follows (one landing during this switch, before its own handler is switched, runs
+    # `_stop` in this one's place).
+    _disarm()
+    _remove_owned()
     raise Interrupted(signum)
 
 
@@ -575,29 +709,51 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--env-file", required=True, type=Path)
     parser.add_argument("--example", required=True, type=Path)
     args = parser.parse_args(argv)
-    previous = {}
-    for signame in ("SIGTERM", "SIGHUP"):
-        signum = getattr(signal, signame, None)
-        if signum is None:
-            continue
-        try:
-            previous[signum] = signal.signal(signum, _stop)
-        except (ValueError, OSError):
-            pass
+    # A stop signal the script was started with ignored stays ignored (Python itself
+    # keeps such a SIGINT ignored), so a `nohup` run is not stopped by SIGHUP, nor a
+    # command a shell without job control runs with `&` by SIGINT or SIGQUIT. Every
+    # other one gets `_stop`; `found` keeps what it had, put back at the end. Held
+    # while they are installed, so `found` is whole before any `_stop` can run.
+    found = {}
     try:
-        return run(args.env_file, args.example, sys.stdout)
-    except InitError as exc:
-        print(f"{PREFIX} {exc}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print(f"{PREFIX} interrupted", file=sys.stderr)
-        return 128 + signal.SIGINT
-    except Interrupted as stop:
-        print(f"{PREFIX} interrupted", file=sys.stderr)
-        return 128 + stop.signum
+        try:
+            held = _hold_signals()
+            try:
+                for signum in STOP_SIGNALS:
+                    if signal.getsignal(signum) == signal.SIG_IGN:
+                        continue
+                    try:
+                        found[signum] = signal.signal(signum, _stop)
+                    except (ValueError, OSError):
+                        pass
+            finally:
+                _release(held)
+            try:
+                status = run(args.env_file, args.example, sys.stdout)
+            except InitError as exc:
+                print(f"{PREFIX} {exc}", file=sys.stderr)
+                status = 1
+            finally:
+                _remove_owned()
+            # The run's files are settled. A stop signal before the switch below ends
+            # the run with its status, removing nothing; from the switch on, it does
+            # nothing.
+            _disarm()
+        except Interrupted as stop:
+            print(f"{PREFIX} interrupted", file=sys.stderr)
+            status = 128 + stop.signum
+        # Every stop signal the script handles runs `_nothing` by now, so these lines
+        # cannot be cut short by one.
+        for path, reason in _UNREMOVED.items():
+            print(
+                f"{PREFIX} could not remove {path}: {reason}; delete it, it holds credentials",
+                file=sys.stderr,
+            )
+        _UNREMOVED.clear()
     finally:
-        for signum, handler in previous.items():
+        for signum, handler in found.items():
             signal.signal(signum, handler)
+    return status
 
 
 if __name__ == "__main__":

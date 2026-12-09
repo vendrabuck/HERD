@@ -85,6 +85,7 @@ from pathlib import Path
 import pytest
 
 from tests.e2e.conftest import format_exempt_block, format_sessionfinish_report, format_skip_block
+from tests.unit._signals import _default_signals
 from tests.unit.test_pg_live_gate_wiring import recipe_lines
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1715,25 +1716,6 @@ class Started:
             return self.proc.wait(timeout=DEADLINE)
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still running after {DEADLINE:g} s") from None
-
-
-# The signals the gate's traps, GNU make, and the runner act on.
-_GATE_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
-
-
-def _default_signals() -> None:
-    """Runs in a started process before it execs: the gate's four signals start at
-    their default action and unblocked, as they do for a command typed at a terminal.
-    A process inherits ignored signals and its signal mask through fork and exec, and
-    a shell without job control starts a command run with `&` with SIGINT and SIGQUIT
-    ignored, so a pytest started that way (several sessions started at once from a
-    script, say) passed them on ignored: GNU make keeps a signal ignored that it started with
-    ignored, a recipe shell cannot trap it, and a group SIGINT or SIGQUIT then
-    stopped nothing (the plain gate of the SIGQUIT test ran until the test's deadline,
-    and the outer make of the Ctrl-C test exited 2 after the runner, not by SIGINT)."""
-    for signum in _GATE_SIGNALS:
-        signal.signal(signum, signal.SIG_DFL)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, _GATE_SIGNALS)
 
 
 class Processes:

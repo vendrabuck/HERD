@@ -18,6 +18,8 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 
+from tests._harness import sync_sqlite_engine
+
 _AUTH_DIR = Path(__file__).resolve().parent.parent
 _MIGRATION_PATH = _AUTH_DIR / "migrations" / "versions" / "0009_user_profile.py"
 
@@ -31,7 +33,7 @@ _PROFILE_COLUMNS = {"full_name", "contact_email", "phone"}
 def _pre_0009_engine() -> sa.Engine:
     """A users table shaped as revision 0008 left it (the columns this test
     needs), holding two rows."""
-    engine = sa.create_engine("sqlite://")
+    engine = sync_sqlite_engine()
     with engine.begin() as conn:
         conn.execute(
             sa.text(

@@ -561,12 +561,16 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   cap is passed, or the awaiting request is cancelled) it sends SIGKILL to the child's
   whole process group, so a process the child started dies with the read, and it reaps
   the child, so no zombie or pipe is left. It learns that the child exited from a pidfd,
-  not from `Process.wait()`, which asyncio wakes only once every pipe is closed, so a
-  grandchild holding a pipe cannot hold the read to the deadline. A process that leaves
+  or, on an interpreter built without `os.pidfd_open` (uv's python-build-standalone
+  builds, issue #1807), from `os.waitid` with `WNOWAIT` on a thread of its own, not from
+  `Process.wait()`, which asyncio wakes only once every pipe is closed, so a grandchild
+  holding a pipe cannot hold the read to the deadline. A pidfd the kernel refuses, a
+  watcher thread that cannot start, or a wait that fails ends the read as the reader
+  failure 500, after the child is killed and reaped. A process that leaves
   the group by starting its own session is not covered; pdfplumber starts processes only
   in its `repair` mode, which the reader does not use. \
-  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`, `_read_bounded`, `_exited`, `_killpg`, `MAX_STDERR_BYTES`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `PDF_WALL_SECONDS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_a_child_that_writes_without_end_is_killed_at_the_cap`, `test_a_child_that_ignores_sigterm_is_killed_at_the_deadline`, `test_a_grandchild_that_outlives_the_child_is_killed_with_its_group`, `test_cancelling_the_read_kills_and_reaps_the_child`, `test_the_reader_runs_under_uvloop`, `test_hostile_pdf_ends_inside_the_limits`)
+  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`run_capped_child`, `_read_bounded`, `_exited`, `_pidfd_open`, `_exited_on_thread`, `_watch_exit`, `_killpg`, `MAX_STDERR_BYTES`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `PDF_WALL_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_extractor_pdf.py` (`test_a_child_that_writes_without_end_is_killed_at_the_cap`, `test_a_child_that_ignores_sigterm_is_killed_at_the_deadline`, `test_a_grandchild_that_outlives_the_child_is_killed_with_its_group`, `test_cancelling_the_read_kills_and_reaps_the_child`, `test_the_reader_runs_under_uvloop`, `test_hostile_pdf_ends_inside_the_limits`, `test_without_pidfd_open_the_exit_is_watched_on_a_thread`, `test_the_pidfd_lookup_answers_what_the_interpreter_has`, `test_the_exit_watch_thread_sees_the_exit_and_leaves_the_child_unreaped`, `test_the_exit_watch_thread_takes_a_child_already_reaped_as_exited`, `test_an_exit_that_cannot_be_watched_is_a_start_failure_and_the_child_is_reaped`)
 - **AI-UPLOAD-21.** How the child ended is read only from its exit status, the signal that
   ended it, and its last stderr line, which must match `HERD-PDF-STATUS <word>` exactly,
   with the word from a fixed set and an exit code that agrees with it; a parse error adds
@@ -724,6 +728,35 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   child and through the same walk in the test process and asserts the two agree. \
   Enforced in: `services/ai-orchestrator/app/services/_tgz_child.py` (`main`, `read_tgz_text`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_tgz`, `extract_files`) \
   Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_one_character_past_it`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
+- **AI-UPLOAD-29.** The service's shutdown is bounded around the capped children (issue
+  #1741). The lifespan, after it stops the conversation sweeper and before it returns,
+  waits at most `SHUTDOWN_DRAIN_SECONDS` (5, under compose's default stop grace period of
+  10 s) for every capped-child start still in progress and every background reap of a
+  child whose request was cancelled during its start (AI-UPLOAD-20); a start that ends
+  during the wait gets its reap, which is waited for too. The bound is one wall-clock
+  bound from the call, however many waits it takes. Then it sends SIGKILL to the
+  process group of every child of the service's event loop that started and whose reap
+  asyncio has not recorded (`returncode` is None), an in-flight read's included, which
+  that read reports as ended by the kernel. A start that ended in the very loop step of
+  drain's last check has not yet recorded its child; its child is killed too, and it
+  counts as a start still pending. If a start or a reap is still pending then, it logs
+  one WARNING, `capped child drain: <starts> start(s) and <reaps> reap(s) still pending
+  after 5 s`, and returns. Why: on CPython 3.12, the image's Python, a start still pending when the
+  event loop closes never finishes (the loop's shutdown cancels the transport's pipe
+  connection, and the transport's `_wait()` then waits for pipes that never connected;
+  3.13 added a check for this case), so `asyncio.run` never returned and the container
+  stopped only at the runtime's SIGKILL. A start still pending after the bound can still
+  hang the loop's close on 3.12; the runtime's kill stays the last bound then. What
+  ends the children then: compose gives ai-orchestrator `init: true` and no
+  `stop_grace_period`, so Docker's default of 10 s applies, after which Docker sends
+  SIGKILL to the container's PID 1 (the init); the kernel then tears down the
+  container's PID namespace and kills every process in it, every reader child
+  included, whatever its process group. The 5 s are not all the grace: the image runs
+  uvicorn with no `--timeout-graceful-shutdown`, so on SIGTERM uvicorn first waits,
+  with no bound of its own, for every in-flight request to finish before it runs the
+  lifespan's shutdown, and a long request can use up the 10 s before drain starts. \
+  Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`drain`, `SHUTDOWN_DRAIN_SECONDS`, `DRAIN_WARNING`, `_track_start`, `_STARTS`, `_CHILDREN`, `_BACKGROUND`, `_kill_and_reap`, `run_capped_child`); `services/ai-orchestrator/app/main.py` (`lifespan`) \
+  Pinned by: `services/ai-orchestrator/tests/test_capped_child_drain.py` (`test_drain_waits_for_a_pending_start_and_its_reap`, `test_a_start_past_the_bound_is_one_warning_and_a_later_drain_ends_it`, `test_a_reap_past_the_bound_is_one_warning_and_the_child_is_killed`, `test_drain_kills_an_in_flight_read`, `test_drain_with_nothing_pending_returns_at_once_without_a_warning`, `test_drain_kills_only_unreaped_children_of_the_running_loop`, `test_the_bound_is_one_wall_clock_bound_across_the_waits`, `test_a_start_that_ends_in_the_step_drain_checks_is_killed_and_counted`, `test_a_start_that_ends_without_a_child_in_that_step_is_not_counted`, `test_drain_kills_the_whole_group_of_every_child_of_the_running_loop`, `test_the_lifespan_shutdown_drains_a_pending_start`, `test_the_lifespan_drains_with_the_shutdown_bound_after_the_sweeper_stops`)
 
 **Out of scope.** Choosing ports: the proposal never names a port for a device-to-device
 edge (section 8.3). Saving the canvas as the user's own topology, which the topology editor
@@ -2156,7 +2189,7 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 None at this commit. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
-AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18.)
+AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
 
 ### Limits by decision
 

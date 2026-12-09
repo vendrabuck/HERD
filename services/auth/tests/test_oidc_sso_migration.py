@@ -37,6 +37,8 @@ from app.models.user import User
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from tests._harness import sync_sqlite_engine
+
 _AUTH_DIR = Path(__file__).resolve().parent.parent
 _MIGRATION_PATH = _AUTH_DIR / "migrations" / "versions" / "0010_oidc_sso.py"
 
@@ -52,7 +54,7 @@ _USER_ROWS = [
 
 
 def _engine_with_users() -> sa.Engine:
-    engine = sa.create_engine("sqlite://")
+    engine = sync_sqlite_engine()
     User.__table__.create(engine)
     with engine.begin() as conn:
         for uid, email, username, source in _USER_ROWS:
@@ -224,7 +226,7 @@ def test_downgrade_drops_both_tables_and_keeps_users_rows():
 def test_create_all_and_the_migration_build_the_same_table(table):
     migrated = _engine_with_users()
     _run(migrated, _migration.upgrade)
-    fresh = sa.create_engine("sqlite://")
+    fresh = sync_sqlite_engine()
     Base.metadata.create_all(
         fresh, tables=[User.__table__, OidcLoginFlow.__table__, FederatedIdentity.__table__]
     )
