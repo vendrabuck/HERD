@@ -40,11 +40,29 @@ The scripts, chosen from the request:
   uuid>` (issue #1914) calls get_device with an input nested `levels` deep (2 to
   DEEP_MAX_LEVELS, the input itself level 1, the chain of objects under `nest`), then
   answers with the `message` of the error result it got back, or says the call ran.
-  A script answers in
+  `end-with-call <device uuid>` (issue #1929) answers END_WITH_CALL_ANSWER together
+  with a get_device call, under the stop reason that ends a turn (`end_turn`, OpenAI
+  `stop`), not the one that asks for a tool round: the reply a model can send that
+  ends the tool loop while still holding a call; when the current turn already holds
+  a call, it answers that the call was dispatched. A script answers in
   text, never calls a tool, as soon as a step it needs failed or a tool it needs is
   not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
   unknown script name is unscripted.
-- A request that offers no tools is answered with PLAIN_ANSWER.
+- A request that offers no tools, or offers them with a tool choice of none
+  (Anthropic `tool_choice` of type `none`, OpenAI `tool_choice` `"none"`, which the
+  assistant's closing call after its iteration cap sends), is answered with
+  PLAIN_ANSWER.
+
+Before any script, the history must pair every tool call with its result as the
+real API of its wire format requires (issue #1929): Anthropic, every tool_use block
+answered by a tool_result of its id in the very next message, a user message, and
+every tool_result answering a tool_use of the message right before it, an assistant
+message; OpenAI, every `tool_calls` id of an assistant message answered by a `tool`
+message among the ones right after it, and every `tool` message answering a call of
+the assistant message those tool messages follow. A history that breaks it is HTTP
+400 with UNPAIRED_DETAIL in the provider's error shape, the status and error type
+both real APIs answer an invalid request with, so a stored conversation that would
+not replay to a real provider does not replay here either.
 
 Unscripted means HTTP 400 with UNSCRIPTED_DETAIL in the provider's error shape: a
 fixed, recognizable refusal, never a guess and never a hang. A body that is not a
@@ -83,7 +101,12 @@ STREAM_DELTA_SECONDS = 0.1
 
 DEFAULT_ANSWER = "herd-ai-mock answer: this reply is scripted and makes no tool call."
 PLAIN_ANSWER = "herd-ai-mock answer: no tools were offered, so this is the fixed text reply."
+END_WITH_CALL_ANSWER = "herd-ai-mock answer: this reply ends the turn and still holds a call."
 UNSCRIPTED_DETAIL = "herd-ai-mock has no script for this request"
+UNPAIRED_DETAIL = (
+    "herd-ai-mock refuses this history: a tool call is not answered by its result in "
+    "the next message, or a tool result answers no call of the message before it"
+)
 DIRECTIVE = re.compile(r"herd-ai-mock:([a-z-]+)[ \t]*([^\n]*)")
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 MARKER = re.compile(r"HERDMARK-[A-Za-z0-9-]+")
@@ -99,6 +122,11 @@ class Unscripted(Exception):
 
 class BadRequest(Exception):
     """The request is not a well-formed provider request; the message is fixed text."""
+
+
+class UnpairedHistory(Exception):
+    """The history breaks its wire format's tool pairing rule; answered with
+    UNPAIRED_DETAIL."""
 
 
 @dataclass
@@ -131,19 +159,28 @@ class Conversation:
     question: str
     exchanges: list[Exchange] = field(default_factory=list)
     assistant_turns: int = 0
+    # The request's tool choice is none: its tools may not be called.
+    tool_use_refused: bool = False
+    # The history breaks the wire format's tool pairing rule.
+    unpaired: bool = False
 
 
 @dataclass
 class Reply:
     text: str | None = None
     calls: list[ToolCall] = field(default_factory=list)
+    # Sent under the stop reason that ends a turn even when it holds calls.
+    ends_turn: bool = False
 
 
 # --- The scripts ----------------------------------------------------------------
 
 
 def reply_for(conversation: Conversation) -> tuple[str, Reply]:
-    """(script name, reply) for a request; raises Unscripted when none applies."""
+    """(script name, reply) for a request; raises UnpairedHistory for a history that
+    breaks the tool pairing rule, and Unscripted when no script applies."""
+    if conversation.unpaired:
+        raise UnpairedHistory
     if conversation.forced_tool is not None:
         builder = FORCED_TOOL_BUILDERS.get(conversation.forced_tool)
         if builder is None or conversation.forced_tool not in conversation.tools:
@@ -152,7 +189,7 @@ def reply_for(conversation: Conversation) -> tuple[str, Reply]:
         return conversation.forced_tool, Reply(
             calls=[ToolCall(conversation.forced_tool, tool_input)]
         )
-    if not conversation.tools:
+    if not conversation.tools or conversation.tool_use_refused:
         return "plain", Reply(text=PLAIN_ANSWER)
     return assistant_reply(conversation)
 
@@ -394,11 +431,27 @@ def deep_script(conversation: Conversation, arguments: str) -> Reply:
     return _answer(f"get_device refused the call: {message}")
 
 
+def end_with_call_script(conversation: Conversation, arguments: str) -> Reply:
+    device = UUID.search(arguments)
+    if device is None:
+        return _answer("end-with-call needs a device id")
+    if conversation.exchanges:
+        return _answer("the get_device call of end-with-call was dispatched")
+    if "get_device" not in conversation.tools:
+        return _answer("the tool get_device is not offered")
+    return Reply(
+        text=END_WITH_CALL_ANSWER,
+        calls=[ToolCall("get_device", {"device_id": device.group(0)})],
+        ends_turn=True,
+    )
+
+
 ASSISTANT_SCRIPTS = {
     "read": read_script,
     "write": write_script,
     "docs": docs_script,
     "deep": deep_script,
+    "end-with-call": end_with_call_script,
 }
 
 
@@ -449,6 +502,73 @@ def _require_list(value: Any, what: str) -> list[Any]:
     return value
 
 
+def _block_ids(message: Any, block_type: str, key: str) -> set[str]:
+    """The `key` of every `block_type` block of an Anthropic message's content."""
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return set()
+    return {
+        str(part.get(key))
+        for part in content
+        if isinstance(part, dict) and part.get("type") == block_type
+    }
+
+
+def anthropic_unpaired(messages: list[Any]) -> bool:
+    """Whether an Anthropic history breaks the pairing rule: a tool_use block not
+    answered by a tool_result of its id in the very next message, a user message, or
+    a tool_result that answers no tool_use of the message right before it, an
+    assistant message."""
+    for index, message in enumerate(messages):
+        calls = _block_ids(message, "tool_use", "id")
+        if calls:
+            following = messages[index + 1] if index + 1 < len(messages) else None
+            answered = (
+                _block_ids(following, "tool_result", "tool_use_id")
+                if isinstance(following, dict) and following.get("role") == "user"
+                else set()
+            )
+            if calls - answered:
+                return True
+        results = _block_ids(message, "tool_result", "tool_use_id")
+        if results:
+            before = messages[index - 1] if index > 0 else None
+            asked = (
+                _block_ids(before, "tool_use", "id")
+                if isinstance(before, dict) and before.get("role") == "assistant"
+                else set()
+            )
+            if results - asked:
+                return True
+    return False
+
+
+def openai_unpaired(messages: list[Any]) -> bool:
+    """Whether an OpenAI history breaks the pairing rule: a `tool_calls` id of an
+    assistant message not answered by a `tool` message among the ones right after it,
+    or a `tool` message that answers no open call of the assistant message those
+    tool messages follow (a second answer to one call included)."""
+    open_calls: set[str] = set()
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool":
+            call_id = str(message.get("tool_call_id"))
+            if call_id not in open_calls:
+                return True
+            open_calls.discard(call_id)
+            continue
+        if open_calls:
+            return True
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        open_calls = {
+            str(c.get("id"))
+            for c in (calls if isinstance(calls, list) else [])
+            if isinstance(c, dict)
+        }
+    return bool(open_calls)
+
+
 def read_anthropic(body: dict[str, Any]) -> Conversation:
     system = body.get("system")
     system_text = _text_of(system)
@@ -461,6 +581,7 @@ def read_anthropic(body: dict[str, Any]) -> Conversation:
     forced = None
     if isinstance(choice, dict) and choice.get("type") == "tool":
         forced = str(choice.get("name"))
+    refused = isinstance(choice, dict) and choice.get("type") == "none"
     turns: list[tuple[str, Any]] = []
     assistant_turns = 0
     for message in _require_list(body.get("messages"), "messages"):
@@ -499,6 +620,8 @@ def read_anthropic(body: dict[str, Any]) -> Conversation:
         question=question,
         exchanges=_exchanges(turns[start:]),
         assistant_turns=assistant_turns,
+        tool_use_refused=refused,
+        unpaired=anthropic_unpaired(body.get("messages") or []),
     )
 
 
@@ -552,6 +675,8 @@ def read_openai(body: dict[str, Any]) -> Conversation:
         question=question,
         exchanges=_exchanges(turns[start:]),
         assistant_turns=assistant_turns,
+        tool_use_refused=choice == "none",
+        unpaired=openai_unpaired(body.get("messages") or []),
     )
 
 
@@ -585,7 +710,7 @@ def anthropic_message(conversation: Conversation, reply: Reply, input_tokens: in
         "role": "assistant",
         "model": MODEL,
         "content": content,
-        "stop_reason": "tool_use" if reply.calls else "end_turn",
+        "stop_reason": "tool_use" if reply.calls and not reply.ends_turn else "end_turn",
         "stop_sequence": None,
         "usage": {
             "input_tokens": input_tokens,
@@ -666,7 +791,7 @@ def openai_completion(conversation: Conversation, reply: Reply, input_tokens: in
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": "tool_calls" if reply.calls else "stop",
+                "finish_reason": "tool_calls" if reply.calls and not reply.ends_turn else "stop",
                 "logprobs": None,
             }
         ],
@@ -779,6 +904,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Unscripted:
             self._send_json(400, error(UNSCRIPTED_DETAIL), "unscripted")
+            return
+        except UnpairedHistory:
+            self._send_json(400, error(UNPAIRED_DETAIL), "unpaired")
             return
         input_tokens = _tokens(raw.decode("utf-8", "replace"))
         if reader is read_openai:

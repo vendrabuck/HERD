@@ -42,13 +42,20 @@ from app.services.llm_provider import (
     ProviderResponse,
     TextBlock,
     ToolChoiceAuto,
+    ToolChoiceNone,
     ToolChoiceTool,
     ToolResultBlock,
     ToolSchema,
     ToolUseBlock,
     Usage,
 )
+from app.services.providers.anthropic_provider import (
+    REQUEST_REFUSED_ERRORS as ANTHROPIC_REQUEST_REFUSED_ERRORS,
+)
 from app.services.providers.anthropic_provider import AnthropicProvider
+from app.services.providers.openai_provider import (
+    REQUEST_REFUSED_ERRORS as OPENAI_REQUEST_REFUSED_ERRORS,
+)
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.tools import (
     docs_tools_enabled,
@@ -110,6 +117,24 @@ NO_SUMMARY_FALLBACK_ANSWER = (
 INCOMPLETE_AFTER_TOOLS_ANSWER = (
     "The steps above ran, but the assistant could not finish this reply. "
     "Review the results before continuing."
+)
+
+
+# The user message the assistant's closing call adds after the tool iteration cap
+# (AI-LOOP-3).
+CLOSING_CALL_NUDGE = (
+    "You have exhausted your tool budget. Answer the question now "
+    "with what you already know, or explain plainly what could not "
+    "be determined."
+)
+
+# The errors with which an endpoint refuses the closing call's request as a bad
+# request (HTTP 400 or 422, from either provider's SDK), answered by one more request
+# with no tools (AI-LOOP-3). AIClient imports no SDK: each provider module names its
+# own SDK's classes.
+CLOSING_CALL_REFUSED_ERRORS: tuple[type[Exception], ...] = (
+    *ANTHROPIC_REQUEST_REFUSED_ERRORS,
+    *OPENAI_REQUEST_REFUSED_ERRORS,
 )
 
 
@@ -558,6 +583,66 @@ class AIClient:
         except Exception as exc:
             raise AIError(f"LLM provider call failed: {type(exc).__name__}: {exc}") from exc
 
+    async def _closing_call(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        usage: Usage,
+        per_call_timeout_s: float,
+    ) -> tuple[ProviderResponse, int]:
+        """The assistant's closing call after its tool iteration cap (AI-LOOP-3), for
+        both loops: the reply that ends the turn, and how many requests it took.
+
+        `messages` gains the "exhausted your tool budget" nudge. The first request
+        sends the loop's `tools` with a tool choice of none: the history holds this
+        turn's tool calls and results, so the tools they name stay defined, and the
+        choice forbids another call. One second request, with no tools and so
+        neither field on the wire (the shape this call had before issue #1929), is
+        made when the endpoint refused the first as a bad request
+        (`CLOSING_CALL_REFUSED_ERRORS`, HTTP 400 or 422 from either SDK), or
+        answered it with tool calls and no text, which an endpoint that ignores the
+        none choice does. Any other failure of the first request (auth, rate limit,
+        5xx, timeout, transport) raises as it did, and so does any failure of the
+        second; there is never a third request. A reply with text keeps its text
+        and is returned whatever calls it holds (AI-LOOP-9 drops them).
+
+        Each answered request's tokens are added to `usage` as it returns, the
+        discarded first reply's included, since they were spent; a refused request
+        reports none.
+        """
+        messages.append(Message(role="user", content=[TextBlock(text=CLOSING_CALL_NUDGE)]))
+        request: dict[str, Any] = {
+            "system": RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+            "messages": messages,
+            "max_tokens": self._max_tokens,
+            "timeout_s": per_call_timeout_s,
+        }
+        try:
+            first = await self._call_provider(**request, tools=tools, tool_choice=ToolChoiceNone())
+        except AIError as exc:
+            refusal = exc.__cause__
+            if not isinstance(refusal, CLOSING_CALL_REFUSED_ERRORS):
+                raise
+            reason = "refused"
+            error_class: str | None = type(refusal).__name__
+            status_code: int | None = getattr(refusal, "status_code", None)
+        else:
+            usage.add(first.usage)
+            calls = [b for b in first.content if isinstance(b, ToolUseBlock)]
+            if _extract_text(first.content) or not calls:
+                return first, 1
+            reason = "tool_calls_without_text"
+            error_class = None
+            status_code = None
+        logger.warning(
+            "ai_assistant_closing_call_fallback",
+            extra={"reason": reason, "error_class": error_class, "status_code": status_code},
+        )
+        second = await self._call_provider(**request, tools=None, tool_choice=ToolChoiceAuto())
+        usage.add(second.usage)
+        return second, 2
+
     async def propose_topology(
         self,
         *,
@@ -929,44 +1014,29 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit; force a final answer with tools disabled.
-        working_messages.append(
-            Message(
-                role="user",
-                content=[
-                    TextBlock(
-                        text=(
-                            "You have exhausted your tool budget. Answer the question now "
-                            "with what you already know, or explain plainly what could not "
-                            "be determined."
-                        )
-                    )
-                ],
-            )
-        )
-        final = await self._call_provider(
-            system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+        # Iteration cap hit; force a final answer through the closing call (AI-LOOP-3).
+        final, closing_requests = await self._closing_call(
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
-            max_tokens=self._max_tokens,
-            timeout_s=per_call_timeout_s,
+            tools=neutral_tools,
+            usage=aggregated,
+            per_call_timeout_s=per_call_timeout_s,
         )
-        aggregated.add(final.usage)
         final_stop_reason = final.stop_reason or final_stop_reason
         logger.info(
             "ai_assistant_iteration_cap",
             extra={
                 "iteration": iteration,
                 "max_iterations": max_iterations,
+                "closing_requests": closing_requests,
                 "final_stop_reason": final_stop_reason,
             },
         )
         answer = _extract_text(final.content)
         if not answer:
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
-        # The closing call offers no tools, but a reply may still hold a call; like
-        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        # The closing call forbids tool use or offers no tools, but a reply may still
+        # hold a call; like any reply that ends the loop it is kept without it
+        # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         return AssistantTurnResult(
             answer=answer,
@@ -1150,31 +1220,16 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit: force a final answer with tools disabled (buffered,
-        # the forced close is short and not worth streaming).
-        working_messages.append(
-            Message(
-                role="user",
-                content=[
-                    TextBlock(
-                        text=(
-                            "You have exhausted your tool budget. Answer the question now "
-                            "with what you already know, or explain plainly what could not "
-                            "be determined."
-                        )
-                    )
-                ],
-            )
-        )
-        final = await self._call_provider(
-            system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+        # Iteration cap hit: force a final answer through the closing call, as the
+        # buffered loop does (AI-LOOP-3). It is buffered, since the forced close is
+        # short and not worth streaming, so no frame is sent before it has settled
+        # on the reply it keeps: nothing from an attempt it refused or discarded.
+        final, _closing_requests = await self._closing_call(
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
-            max_tokens=self._max_tokens,
-            timeout_s=per_call_timeout_s,
+            tools=neutral_tools,
+            usage=aggregated,
+            per_call_timeout_s=per_call_timeout_s,
         )
-        aggregated.add(final.usage)
         final_stop_reason = final.stop_reason or final_stop_reason
         answer = _extract_text(final.content)
         if not answer:
@@ -1185,8 +1240,9 @@ class AIClient:
         for block in final.content:
             if isinstance(block, TextBlock) and block.text:
                 yield AssistantToken(text=block.text)
-        # The closing call offers no tools, but a reply may still hold a call; like
-        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        # The closing call forbids tool use or offers no tools, but a reply may still
+        # hold a call; like any reply that ends the loop it is kept without it
+        # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         yield AssistantDone(
             result=AssistantTurnResult(
