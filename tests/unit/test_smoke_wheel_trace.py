@@ -3,9 +3,10 @@
 `trace_text` in `tests/e2e/smoke_checks.py` writes every measurement of the
 last-control wheel loop into the failure message. A run of steps is written
 once only when the steps follow each other and agree on the wheel delta, the
-control's top, and the summed scroll offset, and neither carries a note; any
-difference starts a new entry, so no step is hidden and none is counted
-twice. The browser proofs of the whole message are in
+control's top, and the summed scroll offset as measured (not rounded, the
+values the still stop compares), and neither carries a note; any difference
+starts a new entry, so no step is hidden and none is counted twice. The top
+and the offset are printed rounded to a pixel. The browser proofs of the whole message are in
 `tests/e2e/test_smoke_checks_playwright.py`.
 """
 
@@ -50,6 +51,25 @@ def test_any_difference_starts_a_new_entry(second):
     entries = text.removeprefix(PREFIX).split("; ")
     assert len(entries) == 2, text
     assert entries[0] == "1: 400 px, top 656, offset 11887", text
+
+
+def test_steps_less_than_a_pixel_apart_are_two_entries_printed_alike():
+    # The still stop compares the raw values, so the trace does too: these two
+    # steps moved, by a fifth of a pixel, and both print as 656.
+    trace = [(1, 400, 656.2, 11887, ""), (2, 400, 656.4, 11887, "")]
+    assert trace_text(trace) == PREFIX + (
+        "1: 400 px, top 656, offset 11887; 2: 400 px, top 656, offset 11887"
+    )
+    trace = [(1, 400, 656, 11886.6, ""), (2, 400, 656, 11886.8, "")]
+    assert trace_text(trace).removeprefix(PREFIX).split("; ") == [
+        "1: 400 px, top 656, offset 11887",
+        "2: 400 px, top 656, offset 11887",
+    ]
+
+
+def test_equal_fractional_measurements_merge_and_print_rounded():
+    trace = [(step, 400, 655.7, 11886.6, "") for step in range(3, 9)]
+    assert trace_text(trace) == PREFIX + "3 to 8: 400 px, top 656, offset 11887"
 
 
 def test_a_noted_step_is_not_extended_by_the_steps_after_it():

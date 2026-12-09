@@ -282,11 +282,14 @@ _TRACE_ENTRY = re.compile(
 
 def _wheel_problem(problem: str, wheels: int) -> re.Match[str]:
     """The problem parsed by _WHEEL_PROBLEM, after checking what holds for
-    every wheel failure: the bound in force is BOUND_FACTOR times its steps
-    plus STILL_STEPS, and the trace names every step from load to the last of
-    the `wheels` the page received, each once and in order."""
+    every wheel failure: the steps a still or bound stop names are the
+    `wheels` the page received, the bound in force is BOUND_FACTOR times its
+    steps plus STILL_STEPS, and the trace names every step from load to the
+    last of those `wheels`, each once and in order."""
     match = _WHEEL_PROBLEM.fullmatch(problem)
     assert match, problem
+    named = match["turned"] or match["bound_turned"]
+    assert named is None or int(named) == wheels, (problem, wheels)
     bound = smoke_checks.BOUND_FACTOR * int(match["steps"]) + smoke_checks.STILL_STEPS
     assert int(match["bound"]) == bound, problem
     covered: list[int] = []
@@ -566,7 +569,8 @@ def test_a_calendar_block_under_its_twin_is_covered_not_out_of_the_wheels_reach(
     assert covered["verdict"] == "is covered where a user points at it", problems
     assert covered["hit"] == 'button "admin", another element', problems
     assert 0 < int(covered["y"]) <= 720, problems
-    assert covered["turned"] is not None, problems
+    # Two steps that move it and six still ones: the stop names all eight.
+    assert int(covered["turned"]) == 2 + smoke_checks.STILL_STEPS, problems
     assert _wheels(pw_page) == 2 + smoke_checks.STILL_STEPS < int(covered["bound"]), problems
     # The bound in force is a function of the page's height: its scrollable
     # distance in steps of WHEEL_DELTA_PX.
@@ -577,22 +581,112 @@ def test_a_calendar_block_under_its_twin_is_covered_not_out_of_the_wheels_reach(
     assert _check(pw_page) == []
 
 
-def test_a_control_clipped_by_a_box_inside_the_viewport_is_out_of_reach_not_covered(pw_page):
-    # Save sits 300 px down a 100 px `overflow: hidden` box, which no wheel
-    # scrolls: once the page is at its end, the point at Save's centre is in
-    # the viewport but below the box, where another element is hit. That is
-    # a control the wheel cannot bring into view, not a covered one.
+# Boxes that clip Save away, 300 px down a 100 px box no wheel scrolls. Save
+# sits inside an `overflow-x: auto` box within the clipping one, the
+# calendar's shape (the nearest ancestor of a block whose overflow is not
+# visible is the timeline's sideways scroller, which clips nothing here), so
+# the clip is not the control's nearest such ancestor.
+_CLIPS = {
+    "overflow-hidden": "overflow:hidden",
+    "clip-path": "clip-path:inset(0)",
+    "contain-paint": "contain:paint",
+}
+
+
+@pytest.mark.parametrize("clip", list(_CLIPS))
+def test_a_control_clipped_by_a_box_inside_the_viewport_is_out_of_reach_not_covered(pw_page, clip):
+    # Once the page is at its end, the point at Save's centre is in the
+    # viewport but below the clipping box, where the browser hit-tests the
+    # next element and no part of Save. That is a control the wheel cannot
+    # bring into view, not a covered one.
     tail = (
-        "<div style='height:100px;overflow:hidden'><div style='height:300px'></div>"
-        "<button>Save</button></div><div style='height:600px'>after</div>"
+        f"<div style='height:100px;{_CLIPS[clip]}'><div style='overflow-x:auto'>"
+        "<div style='height:300px'></div><button>Save</button></div></div>"
+        "<div style='height:600px'>after</div>"
     )
     _serve(pw_page, _settings(SCROLLS, tail=tail) + COUNT_WHEELS)
     problems = _check(pw_page)
     assert len(problems) == 1, problems
     clipped = _wheel_problem(problems[0], _wheels(pw_page))
+    assert clipped["label"] == 'button "Save"', problems
     assert clipped["verdict"] == "cannot be reached with the mouse wheel", problems
     assert clipped["hit"] == 'div "after"', problems
     assert 0 < int(clipped["y"]) <= 720, problems
+
+
+FIXED_FOOTER = (
+    "<div style='position:fixed;left:0;right:0;bottom:0;height:120px;background:#ccc'>Footer</div>"
+)
+_OVERLAY = "<div style='position:absolute;inset:0'>overlay</div>"
+
+
+def _in_view_under(kind: str, cover: bool) -> str:
+    """A page whose last control the wheel brings into view where the
+    browser paints it but where something lies over it when `cover`; the
+    same page without the cover passes. Each shape is one a box walk misreads:
+    a zoomed or scaled box (its clientWidth is not scaled, the control's box
+    is), a control absolutely positioned outside an `overflow: hidden` box
+    that is not its containing block (the box does not clip it), and an SVG
+    link, which the browser never hit-tests itself, only the shapes inside it."""
+    overlay = _OVERLAY if cover else ""
+    footer = FIXED_FOOTER if cover else ""
+    if kind == "zoom":
+        return _settings(
+            SCROLLS,
+            tail="<div style='zoom:2;overflow:hidden;width:300px;height:60px;"
+            "position:relative'><button style='position:absolute;left:200px;top:10px'>"
+            f"Save</button>{overlay}</div>",
+        )
+    if kind == "scale":
+        return _settings(
+            SCROLLS,
+            tail="<div style='transform:scale(2);transform-origin:0 0;overflow:hidden;"
+            "width:300px;height:60px;position:relative;margin-bottom:80px'>"
+            "<button style='position:absolute;left:200px;top:10px'>Save</button>"
+            f"{overlay}</div>",
+        )
+    if kind == "absolute-escape":
+        return _layout(
+            f"<div style='{SCROLLS}'><div style='padding:24px;position:relative'>"
+            "<h1>Settings</h1><div style='height:1500px'></div>"
+            "<div style='height:20px;overflow:hidden'>"
+            "<button style='position:absolute;bottom:10px;left:24px'>Save</button>"
+            f"</div></div></div>{footer}"
+        )
+    assert kind == "svg-link", kind
+    return _settings(
+        SCROLLS,
+        tail="<svg width='200' height='60' style='display:block'><a href='/save'>"
+        "<rect width='200' height='60' fill='#ccc'/><text x='10' y='35'>Save</text></a>"
+        f"</svg>{footer}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "label", "under"),
+    [
+        ("zoom", 'button "Save"', 'div "overlay"'),
+        ("scale", 'button "Save"', 'div "overlay"'),
+        ("absolute-escape", 'button "Save"', 'div "Footer"'),
+        ("svg-link", 'a "Save"', 'div "Footer"'),
+    ],
+)
+def test_a_control_in_view_under_another_element_is_covered_whatever_its_geometry(
+    pw_page, kind, label, under
+):
+    # The verdict reads the browser's own hit test at the point: the control,
+    # or a shape inside it (the SVG link's rect), is there under the cover.
+    _serve(pw_page, _in_view_under(kind, cover=True) + COUNT_WHEELS)
+    problems = _check(pw_page)
+    assert len(problems) == 1, problems
+    covered = _wheel_problem(problems[0], _wheels(pw_page))
+    assert covered["label"] == label, problems
+    assert covered["verdict"] == "is covered where a user points at it", problems
+    assert covered["hit"] == f"{under}, another element", problems
+    assert 0 < int(covered["y"]) <= 720, problems
+    # Without the cover the same control is hit where it is painted: it passes.
+    _serve(pw_page, _in_view_under(kind, cover=False))
+    assert _check(pw_page) == []
 
 
 def test_a_control_only_a_scroll_container_outside_the_root_holds_is_not_stranded(pw_page):

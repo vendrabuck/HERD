@@ -402,12 +402,17 @@ _MARK_LAST_CONTROL_JS = r"""
 # measures, it scrolls each overflow-x auto or scroll ancestor sideways so the
 # control is horizontally inside it (a wide table's last column); it never
 # scrolls vertically. It also returns `inView`, whether that point is inside
-# the viewport and inside the padding box of every ancestor below <body> whose
-# overflow is not visible (only the wording of a failure depends on it);
-# `scrolled`, the summed vertical scroll
-# offset the wheel loop compares; `below`, how far the point it measures sits
-# below the viewport's bottom edge; and `distance` and `steps`, the scrollable
-# distance seen so far and the wheel steps of `delta` px it needs.
+# the viewport and the control or an element inside it is among the elements
+# `elementsFromPoint` returns there with the control's pointer-events forced
+# on the same way: the browser's own hit test, so a point that an ancestor's
+# overflow, clip-path, or contain: paint clips away is not in view, a point
+# under another element is, and zoom, transforms, and an absolutely
+# positioned control outside a box that does not contain it are measured as
+# the browser paints them (only the wording of a failure depends on it);
+# `scrolled`, the summed vertical scroll offset the wheel loop compares;
+# `below`, how far the point it measures sits below the viewport's bottom
+# edge; and `distance` and `steps`, the scrollable distance seen so far and
+# the wheel steps of `delta` px it needs.
 #
 # The scrollable distance counts every scroll container (overflow-y auto or
 # scroll, content taller than its box) among the control's ancestors or among
@@ -474,23 +479,19 @@ _REACH_JS = r"""
   const y = el.getAttribute('data-smoke-last') === 'scroller'
     ? box.bottom - Math.min(4, box.height / 2)
     : box.top + box.height / 2;
-  // In view: the point is inside the viewport and inside the padding box of
-  // every ancestor below <body> whose overflow is not visible (a box that
-  // clips or scrolls), so a point under the fold of an inner box is not.
-  let inView = x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight;
-  for (let a = el.parentElement; inView && a && a !== document.body; a = a.parentElement) {
-    const style = getComputedStyle(a);
-    if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
-    const outer = a.getBoundingClientRect();
-    const left = outer.left + a.clientLeft;
-    const top = outer.top + a.clientTop;
-    inView = x >= left && x < left + a.clientWidth && y >= top && y < top + a.clientHeight;
-  }
+  // `hit` is the topmost element at the point; `inView` says whether the
+  // control, or an element inside it, is anywhere in the browser's hit test
+  // there (elementsFromPoint lists every element the browser hit-tests at
+  // the point, covered ones included, and none that a clip such as overflow,
+  // clip-path, or contain: paint cuts away there). Both read the point only
+  // inside the viewport.
   let hit = null;
+  let inView = false;
   if (x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight) {
     const before = el.style.pointerEvents;
     el.style.pointerEvents = 'auto';
     hit = document.elementFromPoint(x, y);
+    inView = document.elementsFromPoint(x, y).some((e) => e === el || el.contains(e));
     el.style.pointerEvents = before;
   }
   const label = hit
@@ -540,17 +541,28 @@ def _wheel_point(page, root_selector: str | None) -> tuple[float, float]:
 
 # One measurement of the wheel loop: the steps turned so far, the wheel delta
 # of the last step in px (None before the first), the control's top and the
-# summed scroll offset, both rounded to a pixel, and a note (a re-marked
-# control), empty when there is none.
-TraceEntry = tuple[int, int | None, int, int, str]
+# summed scroll offset as _REACH_JS measured them (not rounded), and a note (a
+# re-marked control), empty when there is none.
+TraceEntry = tuple[int, int | None, float, float, str]
 
 
 def trace_text(trace: list[TraceEntry]) -> str:
     """The wheel loop's measurements as text, every step accounted for.
 
-    A run of consecutive steps with the same delta, top, and offset and no
-    note is written once as `a to b`, so a page stuck for its last steps adds
-    one entry, not one per step; the measurement at load is `load`.
+    A run of consecutive steps with the same delta and the same top and
+    offset as measured (the values the still stop compares, not rounded) and
+    no note is written once as `a to b`, so a page stuck for its last steps
+    adds one entry, not one per step; the measurement at load is `load`. The
+    top and the offset are printed rounded to a pixel, so two neighbouring
+    entries can print alike when they differ by less than a pixel.
+
+    A run written once is shorter than its steps written one by one, so the
+    longest trace has an entry per measurement: at most MAX_WHEEL_STEPS + 1
+    of them, each at most 47 characters with its separator while every delta,
+    top, and offset has at most seven digits (about 23.5 KB), plus one note
+    when the control was marked again. The backstop failure of the infinite
+    feed in tests/e2e/test_smoke_checks_playwright.py is 19,964 characters
+    whole.
     """
     groups: list[list] = []
     for step, delta, top, scrolled, note in trace:
@@ -569,7 +581,7 @@ def trace_text(trace: list[TraceEntry]) -> str:
     for first, final, delta, top, note, scrolled in groups:
         steps = "load" if first == 0 else str(first) if first == final else f"{first} to {final}"
         wheel = "-" if delta is None else f"{delta} px"
-        part = f"{steps}: {wheel}, top {top}, offset {scrolled}"
+        part = f"{steps}: {wheel}, top {round(top)}, offset {round(scrolled)}"
         parts.append(f"{part} ({note})" if note else part)
     return (
         "the wheel's steps (steps: wheel delta, control top, summed scroll offset): "
@@ -614,12 +626,15 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
     The problem says which of the last three stopped the wheel, by how much
     the scrollable distance grew while the wheel turned when it grew, the
     derived bound in force at the last measurement and the backstop, and every
-    measurement the loop took (trace_text). Its verdict is `cannot be reached
-    with the mouse wheel` when the point _REACH_JS measures is outside the
-    viewport or outside an ancestor box that clips or scrolls (`inView`), and
-    `is covered where a user points at it` when the point is in view and
-    another element lies over it (issue #1899: a calendar row's reservation
-    block under its twin was reported as out of the wheel's reach at y=691).
+    measurement the loop took (trace_text). Its verdict is `is covered where
+    a user points at it` when the point _REACH_JS measures is inside the
+    viewport and the control, or an element inside it, is among the elements
+    the browser hit-tests there (`inView`, read with `elementsFromPoint`) while
+    another element is the topmost one, and `cannot be reached with the mouse
+    wheel` otherwise: the point is outside the viewport, or a box clips it away
+    from the control (overflow, clip-path, contain: paint), so no element of
+    the control is there (issue #1899: a calendar row's reservation block
+    under its twin was reported as out of the wheel's reach at y=691).
     `root_selector` None measures the whole document.
 
     A control no scroll container holds and whose centre is below the viewport
@@ -660,7 +675,7 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
             continue
         if state["reachable"]:
             return None
-        trace.append((turned, delta, round(state["top"]), round(state["scrolled"]), note))
+        trace.append((turned, delta, state["top"], state["scrolled"], note))
         note = ""
         if first_distance is None:
             first_distance = state["distance"]
@@ -691,9 +706,11 @@ def last_control_problem(page, root_selector: str | None) -> str | None:
         page.evaluate(_TWO_FRAMES_JS)
         turned += 1
     scrollers = ", ".join(info["scrollers"]) or "none"
-    # In view but not hit: something else lies over the point, so the wheel
-    # did its part and the verdict says what covers the control instead.
-    covered = bool(state["inView"] and state["hit"])
+    # In the hit test but not on top of it: something else lies over the
+    # point, so the wheel did its part and the verdict says what covers the
+    # control instead (`inView` is true only when the hit test found elements
+    # at the point, so `hit`, the topmost of them, is set).
+    covered = bool(state["inView"])
     verdict = (
         "is covered where a user points at it"
         if covered
