@@ -1524,8 +1524,18 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 - **OPS-NATS-9.** `NATS_NAK_BACKOFF_SECONDS` is a comma-separated list of non-negative
   integers (default `1,5,15,60,120`); an empty list, an empty entry, a non-integer, or a
   negative entry refuses to load, naming the entry. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`) \
-  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`)
+- **OPS-NATS-17.** A `NATS_NAK_BACKOFF_SECONDS` value that is not text (a number, list,
+  object, boolean, or null handed to Settings; in `config.json` a null is unset) refuses
+  to load with one pydantic `ValidationError` located at `nats_nak_backoff_seconds`,
+  `Input should be a valid string [type=string_type]`, in execution, notifications, and
+  integration, because their validators run after pydantic's own type check. The shared
+  parser refuses any value that is not a `str` with a `ValueError` naming only its type,
+  so a validator that hands it raw input still gives a `ValidationError` at its field
+  (issue #1872). \
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_refuses_a_value_that_is_not_text`, `test_parse_nak_backoff_schedule_refusal_inside_a_before_validator_names_the_field`); `services/execution/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/notifications/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/integration/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`, `test_a_config_file_value_that_is_not_text_stops_the_service_naming_the_setting`, `test_a_config_file_text_value_loads_and_null_leaves_the_default`)
 - **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, and the in-progress
   heartbeat runs at exactly half of it, by true division. \
   Enforced in: `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`, `MIN_ACK_WAIT_SECONDS`, `heartbeat_interval`) \
@@ -3534,7 +3544,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
 | a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
-| a service refuses to load its settings, naming the value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings, naming the setting and the bad entry, or the value below 2 | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings with `Input should be a valid string` at `nats_nak_backoff_seconds` | a `NATS_NAK_BACKOFF_SECONDS` in `config.json` that is a number, list, object, or boolean | OPS-NATS-17 |
 
 ## 10. Interactions with other services
 
