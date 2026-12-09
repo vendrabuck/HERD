@@ -188,6 +188,11 @@ class ReservationUser(HerdUser):
             self._device_ids = [
                 d["id"] for d in devices if d["status"] == "AVAILABLE" and d.get("exclusive", True)
             ]
+            # Every listed device, whatever its status, for the availability task; the
+            # route takes at most 200 ids.
+            self._listed_device_ids = [d["id"] for d in devices][:200]
+        else:
+            self._listed_device_ids = []
 
     @task(3)
     def list_reservations(self):
@@ -204,6 +209,24 @@ class ReservationUser(HerdUser):
             },
             # One stats row, not one per time window (issue #1305).
             name="/api/reservations/calendar",
+        )
+
+    @task(2)
+    def check_availability(self):
+        """Ask whether every listed device is free over the coming week (issue #1939):
+        one indexed query for the whole set, whatever the number of devices."""
+        if not self._listed_device_ids:
+            return
+        now = datetime.now(timezone.utc)
+        self._auth_post(
+            "/api/reservations/availability",
+            json={
+                "device_ids": self._listed_device_ids,
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(days=7)).isoformat(),
+            },
+            # One stats row, not one per time window (issue #1305).
+            name="/api/reservations/availability",
         )
 
     @task(1)

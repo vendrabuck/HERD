@@ -242,6 +242,99 @@ class ReservationUpdate(BaseModel):
         return _dedupe_preserve_order(v)
 
 
+class AvailabilityRequest(BaseModel):
+    """Body of POST /availability (issue #1939): may these devices be booked over the
+    half-open window [start_time, end_time)?
+
+    device_ids takes 1 to 200 ids, create's bound, and is deduped in order. Both
+    times are converted to the UTC instant they name, a naive value taken as UTC, as
+    on create (RES-CREATE-20). exclude_reservation_id names a reservation whose own
+    windows do not count, the one an edit would change; it must be the caller's own,
+    or any for an admin.
+    """
+
+    device_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+    start_time: datetime
+    end_time: datetime
+    exclude_reservation_id: uuid.UUID | None = None
+
+    @field_validator("device_ids")
+    @classmethod
+    def dedupe_device_ids(cls, v: list[uuid.UUID]) -> list[uuid.UUID]:
+        return _dedupe_preserve_order(v)
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def as_utc_instant(cls, v: datetime, info: Any) -> datetime:
+        return request_utc_instant(v, info.field_name)
+
+    @field_validator("end_time")
+    @classmethod
+    def end_after_start(cls, v: datetime, info: Any) -> datetime:
+        start = info.data.get("start_time")
+        if start and v <= start:
+            raise ValueError("end_time must be after start_time")
+        return v
+
+
+class BusyRun(BaseModel):
+    """One span a device is held: overlapping or back-to-back holding windows joined,
+    unclipped by the requested window."""
+
+    start_time: datetime
+    end_time: datetime
+
+
+class BusyRunWithHolders(BusyRun):
+    """A BusyRun as an admin sees it: with the ids of the reservations that hold it."""
+
+    reservation_ids: list[uuid.UUID]
+
+
+class DeviceAvailability(BaseModel):
+    """One device of an availability answer (issue #1939).
+
+    free is false exactly when a booking of the window would be refused for this
+    device; free_at is then the end of its last run (it may be after the window's
+    end), else null. A non-exclusive device is always free.
+    """
+
+    device_id: uuid.UUID
+    exclusive: bool
+    free: bool
+    free_at: datetime | None
+    busy: list[BusyRun]
+
+
+class DeviceAvailabilityWithHolders(DeviceAvailability):
+    busy: list[BusyRunWithHolders]
+
+
+class AvailabilityResponse(BaseModel):
+    """Body of POST /availability for a non-admin: no holder of another booking is
+    named (no reservation id, user, owner name, or purpose)."""
+
+    start_time: datetime
+    end_time: datetime
+    devices: list[DeviceAvailability]
+
+
+class AvailabilityResponseWithHolders(AvailabilityResponse):
+    """Body of POST /availability for an admin: every run names its reservations."""
+
+    devices: list[DeviceAvailabilityWithHolders]
+
+
+class ConflictingDevice(BaseModel):
+    """One entry of a window-conflict 409's `conflicts` list (issue #1939): the refused
+    device, when it is free again, and the runs that hold it. No holder identity, for
+    any caller."""
+
+    device_id: uuid.UUID
+    free_at: datetime
+    busy: list[BusyRun]
+
+
 class PurposeCategoryUpdate(BaseModel):
     """Body of PATCH /{reservation_id}/purpose-category (issue #646 phase 1).
 

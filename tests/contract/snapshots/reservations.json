@@ -29,6 +29,10 @@
       "/admin/purpose/backfill"
     ],
     [
+      "POST",
+      "/availability"
+    ],
+    [
       "GET",
       "/calendar"
     ],
@@ -130,6 +134,70 @@
     ]
   ],
   "schemas": {
+    "AvailabilityRequest": {
+      "properties": {
+        "device_ids": "array",
+        "end_time": "string",
+        "exclude_reservation_id": "anyOf",
+        "start_time": "string"
+      },
+      "required": [
+        "device_ids",
+        "end_time",
+        "start_time"
+      ],
+      "type": "object"
+    },
+    "AvailabilityResponse": {
+      "properties": {
+        "devices": "array",
+        "end_time": "string",
+        "start_time": "string"
+      },
+      "required": [
+        "devices",
+        "end_time",
+        "start_time"
+      ],
+      "type": "object"
+    },
+    "AvailabilityResponseWithHolders": {
+      "properties": {
+        "devices": "array",
+        "end_time": "string",
+        "start_time": "string"
+      },
+      "required": [
+        "devices",
+        "end_time",
+        "start_time"
+      ],
+      "type": "object"
+    },
+    "BusyRun": {
+      "properties": {
+        "end_time": "string",
+        "start_time": "string"
+      },
+      "required": [
+        "end_time",
+        "start_time"
+      ],
+      "type": "object"
+    },
+    "BusyRunWithHolders": {
+      "properties": {
+        "end_time": "string",
+        "reservation_ids": "array",
+        "start_time": "string"
+      },
+      "required": [
+        "end_time",
+        "reservation_ids",
+        "start_time"
+      ],
+      "type": "object"
+    },
     "DayBucket": {
       "properties": {
         "day": "string",
@@ -140,6 +208,40 @@
         "day",
         "hours",
         "reservation_count"
+      ],
+      "type": "object"
+    },
+    "DeviceAvailability": {
+      "properties": {
+        "busy": "array",
+        "device_id": "string",
+        "exclusive": "boolean",
+        "free": "boolean",
+        "free_at": "anyOf"
+      },
+      "required": [
+        "busy",
+        "device_id",
+        "exclusive",
+        "free",
+        "free_at"
+      ],
+      "type": "object"
+    },
+    "DeviceAvailabilityWithHolders": {
+      "properties": {
+        "busy": "array",
+        "device_id": "string",
+        "exclusive": "boolean",
+        "free": "boolean",
+        "free_at": "anyOf"
+      },
+      "required": [
+        "busy",
+        "device_id",
+        "exclusive",
+        "free",
+        "free_at"
       ],
       "type": "object"
     },

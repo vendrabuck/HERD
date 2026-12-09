@@ -421,9 +421,23 @@ async def _insert_other(start: datetime, end: datetime) -> uuid.UUID:
     return rid
 
 
-CONFLICT = {
-    "detail": f"Time conflict: devices ['{DEVICE}'] already reserved in the requested window"
-}
+def _conflict(held_start: datetime, held_end: datetime) -> dict:
+    """The 409 body: the refusal sentence unchanged, and beside it (issue #1939) the
+    device's run, in UTC whatever form the request was written in."""
+
+    def z(dt: datetime) -> str:
+        return dt.isoformat().replace("+00:00", "Z")
+
+    return {
+        "detail": f"Time conflict: devices ['{DEVICE}'] already reserved in the requested window",
+        "conflicts": [
+            {
+                "device_id": str(DEVICE),
+                "free_at": z(held_end),
+                "busy": [{"start_time": z(held_start), "end_time": z(held_end)}],
+            }
+        ],
+    }
 
 
 @pytest.mark.parametrize("form", list(FORMS))
@@ -438,7 +452,10 @@ async def test_the_conflict_check_is_judged_by_the_instant_in_every_form(route, 
     adjacent = await client.post("/", json=_body(b - timedelta(hours=1), b, form))
     after = await client.post("/", json=_body(b + timedelta(hours=2), b + timedelta(hours=3), form))
 
-    assert (overlapping.status_code, overlapping.json()) == (409, CONFLICT)
+    assert (overlapping.status_code, overlapping.json()) == (
+        409,
+        _conflict(b, b + timedelta(hours=2)),
+    )
     assert adjacent.status_code == 201, adjacent.text
     assert after.status_code == 201, after.text
 

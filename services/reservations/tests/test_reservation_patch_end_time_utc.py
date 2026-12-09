@@ -554,7 +554,19 @@ async def test_route_refuses_the_overlapping_extension_in_every_form(form):
     resp = await _route_patch(mine, render(other + timedelta(hours=2), form))
 
     assert resp.status_code == 409, resp.text
-    assert resp.json() == {"detail": _conflict()}
+    held_end = other + timedelta(hours=2)
+    z = lambda dt: dt.isoformat().replace("+00:00", "Z")  # noqa: E731
+    # The sentence unchanged, and beside it (issue #1939) the run that holds the device.
+    assert resp.json() == {
+        "detail": _conflict(),
+        "conflicts": [
+            {
+                "device_id": str(DEVICE),
+                "free_at": z(held_end),
+                "busy": [{"start_time": z(other), "end_time": z(held_end)}],
+            }
+        ],
+    }
     assert _utc((await _row(mine)).end_time) == end
     assert _utc((await _row(theirs)).end_time) == other + timedelta(hours=2)
     assert await _updated_events(mine) == []

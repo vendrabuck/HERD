@@ -30,6 +30,7 @@ is issued with the lower role.
 | List every user's reservations (`GET /reservations/?all=true`) | | yes | yes |
 | Cancel any user's reservation | | yes | yes |
 | View reservation calendar | yes | yes | yes |
+| Ask whether devices are free over a window (`POST /reservations/availability`) | yes | yes | yes |
 | View backend connections | yes | yes | yes |
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
@@ -1382,6 +1383,30 @@ When that visibility cannot be verified (inventory unreachable, a non-200, or a
 malformed answer), a non-admin's calendar fails closed: 503 with the detail
 `Could not verify device visibility; reservations were not returned. Retry the request.`
 and no rows (issue #1000). Admins are unfiltered and are never refused for this.
+
+---
+
+## Device Availability over a Window
+
+Before booking, any authenticated user can ask whether devices are free over a window
+and, for each busy one, when it is free again (issue #1939). The answer is the one a
+booking of that window would get.
+
+```
+POST /api/reservations/availability
+Authorization: Bearer <any-authenticated-token>
+{"device_ids": ["<id>", ...], "start_time": "...", "end_time": "...", "exclude_reservation_id": null}
+```
+
+A non-admin must be able to see every named device: an id outside their device group
+visibility, or one no device has, is 403 `You do not have access to one or more
+requested devices`, and when visibility cannot be verified the request fails closed
+with 503 and no device facts. `exclude_reservation_id` must be the caller's own
+reservation (any reservation for an admin), else 404 `Reservation not found`. Only an
+admin's answer names the reservations that hold a busy span (`reservation_ids`); a
+non-admin's names no reservation, user, owner, or purpose. A booking refused for a
+time conflict (409) carries the same per-device facts as `conflicts`, beside the
+unchanged `detail` sentence, with no holder named for anyone.
 
 ---
 

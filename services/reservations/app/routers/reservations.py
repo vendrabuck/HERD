@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
@@ -26,6 +26,14 @@ from app.dependencies.auth import get_current_user_payload, require_admin
 from app.models.reservation import Reservation, ReservationDevice, ReservationStatus
 from app.schemas.reservation import (
     UTC_RANGE_TEXT,
+    AvailabilityRequest,
+    AvailabilityResponse,
+    AvailabilityResponseWithHolders,
+    BusyRun,
+    BusyRunWithHolders,
+    ConflictingDevice,
+    DeviceAvailability,
+    DeviceAvailabilityWithHolders,
     HeldDevicesResponse,
     OwnsActiveResponse,
     PaginatedReservationResponse,
@@ -55,12 +63,15 @@ from app.services.reservation_service import (
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
+    WindowConflict,
     _cabling_fork_call,
     _execution_wiring_call,
     _lazy_create_reservation_fork,
     apply_provision_result,
     cancel_reservation,
     create_reservation,
+    device_holds,
+    exclusive_device_ids_or_all,
     get_reservation,
     list_all_reservations,
     list_calendar_reservations,
@@ -167,6 +178,8 @@ async def create_new_reservation(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except WindowConflict as exc:
+        return _window_conflict_response(exc)
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
@@ -330,6 +343,120 @@ async def get_calendar_reservations(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
+    """The 409 of a window conflict on create, PATCH-add, or the PATCH extension
+    (RES-CONFLICT-6, issue #1939).
+
+    `detail` is the refusal sentence, a string byte for byte as before, because the
+    frontend's `detailText`, the v1 facade, and the AI commit read it as text;
+    `conflicts` beside it says, per refused device, when it is free again and the runs
+    that hold it, with no holder identity for any caller.
+    """
+    conflicts = [
+        ConflictingDevice(
+            device_id=h.device_id,
+            free_at=h.free_at,
+            busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+        ).model_dump(mode="json")
+        for h in exc.conflicts
+    ]
+    return JSONResponse(status_code=409, content={"detail": str(exc), "conflicts": conflicts})
+
+
+AVAILABILITY_VISIBILITY_UNAVAILABLE = (
+    "Could not verify device visibility; availability was not checked. Retry the request."
+)
+
+
+@router.post(
+    "/availability",
+    response_model=AvailabilityResponse | AvailabilityResponseWithHolders,
+)
+async def get_availability(
+    body: AvailabilityRequest,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    """May these devices be booked over [start_time, end_time)? (issue #1939, RES-AVAIL)
+
+    For each device: `free`, false exactly when a create of the window would be
+    refused for it, since both read `device_holds`; `busy`, the runs that hold it;
+    and `free_at`, when the last run ends. A non-admin must see every named device
+    (403 otherwise, through the strict lookup, 503 when it cannot be answered) and
+    never sees who holds a run; an admin sees each run's reservation ids. Reads only.
+    """
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    is_admin = role in ("admin", "superadmin")
+    if not is_admin:
+        try:
+            visible = await _fetch_visible_device_ids_strict(user_id, credentials.credentials)
+        except VisibleDevicesUnavailable:
+            raise HTTPException(
+                status_code=503, detail=AVAILABILITY_VISIBILITY_UNAVAILABLE
+            ) from None
+        if any(str(d) not in visible for d in body.device_ids):
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have access to one or more requested devices",
+            )
+    if body.exclude_reservation_id is not None:
+        excluded = await _load_owned_or_admin(db, body.exclude_reservation_id, user_id, role)
+        if excluded is None:
+            raise HTTPException(status_code=404, detail="Reservation not found")
+    exclusive_ids = await exclusive_device_ids_or_all(body.device_ids, credentials.credentials)
+    holds = await device_holds(
+        db,
+        body.device_ids,
+        body.start_time,
+        body.end_time,
+        exclusive_device_ids=exclusive_ids,
+        exclude_id=body.exclude_reservation_id,
+    )
+    if is_admin:
+        answer: AvailabilityResponse = AvailabilityResponseWithHolders(
+            start_time=body.start_time,
+            end_time=body.end_time,
+            devices=[
+                DeviceAvailabilityWithHolders(
+                    device_id=h.device_id,
+                    exclusive=h.exclusive,
+                    free=h.free,
+                    free_at=h.free_at,
+                    busy=[
+                        BusyRunWithHolders(
+                            start_time=r.start_time,
+                            end_time=r.end_time,
+                            reservation_ids=list(r.reservation_ids),
+                        )
+                        for r in h.busy
+                    ],
+                )
+                for h in holds
+            ],
+        )
+    else:
+        answer = AvailabilityResponse(
+            start_time=body.start_time,
+            end_time=body.end_time,
+            devices=[
+                DeviceAvailability(
+                    device_id=h.device_id,
+                    exclusive=h.exclusive,
+                    free=h.free,
+                    free_at=h.free_at,
+                    busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+                )
+                for h in holds
+            ],
+        )
+    # Returned as built: the two shapes are distinct models, so a non-admin's answer
+    # has no field a holder could be written into, and no union validation can pick
+    # the other shape for it.
+    return JSONResponse(content=answer.model_dump(mode="json"))
 
 
 @router.get("/reports/utilization", response_model=UtilizationReport)
@@ -775,6 +902,8 @@ async def update_reservation_by_id(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except WindowConflict as exc:
+        return _window_conflict_response(exc)
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
@@ -1391,7 +1520,8 @@ async def _fetch_visible_device_ids_strict(user_id: uuid.UUID, token: str) -> se
     authenticates this call and lets inventory resolve the user's groups as the
     real user. A transport error, a non-200, and a body that is not
     `{"device_ids": [<str>, ...]}` all raise: none of them is an answer. The
-    calendar route uses this directly and fails closed (issue #1000).
+    calendar route and POST /availability use this directly and fail closed
+    (issues #1000, #1939).
     """
     try:
         async with httpx.AsyncClient() as client:
@@ -1427,9 +1557,9 @@ async def _fetch_visible_device_ids(user_id: uuid.UUID, token: str) -> set[str] 
     fetch that follows goes through inventory's POST /devices/batch with the
     caller's token, which omits every device outside a non-admin's visibility and
     fails closed, so an invisible device is still refused as not found
-    (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations may use this
-    lenient form: the calendar uses `_fetch_visible_device_ids_strict` and fails
-    closed (issue #1000).
+    (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations, or facts about
+    them, may use this lenient form: the calendar and POST /availability use
+    `_fetch_visible_device_ids_strict` and fail closed (issues #1000, #1939).
     """
     try:
         return await _fetch_visible_device_ids_strict(user_id, token)
