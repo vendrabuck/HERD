@@ -6,10 +6,12 @@
  * A block is drawn from `left` to `left + width`, both in percent of the row's
  * time track. `left` is the block's start, clamped to the range; `width` is its
  * clamped duration, but never less than `MIN_BLOCK_WIDTH_PCT`, so a very short
- * reservation still draws a sliver. The page draws the button with exactly
- * that width (it has no padding or border of its own, which would otherwise
- * floor its width at the padding and make it wider on screen than these
- * numbers say).
+ * reservation still draws a sliver. A block that the minimum width would
+ * carry past the right edge is moved left to end at it (issue #1919), so every
+ * block whose times parse lies inside the track: `left >= 0` and
+ * `left + width <= 100`. The page draws the button with exactly that width
+ * (it has no padding or border of its own, which would otherwise floor its
+ * width at the padding and make it wider on screen than these numbers say).
  */
 
 /** The narrowest a block is drawn, in percent of the row's time track. */
@@ -34,11 +36,16 @@ export interface CalendarBlockExtent {
   leftPct: number;
   /** CSS `width`, percent of the track, at least `MIN_BLOCK_WIDTH_PCT`. */
   widthPct: number;
-  /** The drawn left edge as an instant: the start clamped to the range. */
+  /**
+   * The drawn left edge as an instant: the start clamped to the range, or the
+   * range end less the minimum width's share of the range when that is
+   * earlier (a block the minimum width would carry past the range end).
+   */
   startMs: number;
   /**
    * The drawn right edge as an instant: the end clamped to the range, or the
-   * start plus the minimum width's share of the range when that is later.
+   * start plus the minimum width's share of the range when that is later,
+   * never past the range end.
    */
   endMs: number;
 }
@@ -48,10 +55,11 @@ export interface CalendarBlockExtent {
  * `[rangeStartMs, rangeEndMs)`. `leftPct` and `widthPct` are what the page puts
  * in the block's style; `startMs` and `endMs` are the same two edges as
  * instants (percent times the range over 100, plus the range start), which
- * `assignLanes` compares. Comparing instants rather than percents keeps two
- * blocks whose times touch exactly (one ends at the instant the next starts)
- * touching, where a sum of two rounded percents could cross by a rounding
- * error.
+ * `assignLanes` compares, so the packer judges a block by where it is drawn,
+ * the move to the right edge included. Comparing instants rather than
+ * percents keeps two blocks whose times touch exactly (one ends at the instant
+ * the next starts) touching, where a sum of two rounded percents could cross
+ * by a rounding error.
  */
 export function calendarBlockExtent(
   startTime: string,
@@ -62,14 +70,23 @@ export function calendarBlockExtent(
   const rangeMs = rangeEndMs - rangeStartMs;
   const clampedStart = Math.max(new Date(startTime).getTime(), rangeStartMs);
   const clampedEnd = Math.min(new Date(endTime).getTime(), rangeEndMs);
-  const leftPct = ((clampedStart - rangeStartMs) / rangeMs) * 100;
+  const startPct = ((clampedStart - rangeStartMs) / rangeMs) * 100;
   const widthPct = Math.max(((clampedEnd - clampedStart) / rangeMs) * 100, MIN_BLOCK_WIDTH_PCT);
   const minWidthMs = (rangeMs * MIN_BLOCK_WIDTH_PCT) / 100;
+  // A block the minimum width would carry past the end of the range is moved
+  // left to end at the track's right edge (issue #1919), here and in the
+  // instants below alike. Capping at `100 - widthPct` also makes
+  // `leftPct + widthPct <= 100` hold exactly in floating point, not just up to
+  // a rounding error. Written as a comparison rather than `Math.min` so a
+  // block whose end does not parse (`widthPct` is NaN) keeps its start as its
+  // `left`, as it did before.
+  const maxLeftPct = 100 - widthPct;
+  const leftPct = startPct > maxLeftPct ? maxLeftPct : startPct;
   return {
     leftPct,
     widthPct,
-    startMs: clampedStart,
-    endMs: Math.max(clampedEnd, clampedStart + minWidthMs),
+    startMs: Math.min(clampedStart, rangeEndMs - minWidthMs),
+    endMs: Math.min(Math.max(clampedEnd, clampedStart + minWidthMs), rangeEndMs),
   };
 }
 

@@ -47,7 +47,7 @@ AI-PURPOSE-1).
 | Proposal | A model's topology suggestion: roles over template names, edges between roles, optional network elements, each role resolved to a concrete inventory device | ai-orchestrator | not stored; returned to the browser |
 | Commit | Turning an accepted proposal into a cabling topology and a reservation | cabling and reservations | their own tables; `topology_id` and `reservation_id` are bare ids |
 | Conversation | One multi-turn assistant thread, scoped to one user and one reservation. `reservation_id` and `user_id` are bare ids with no foreign key | ai-orchestrator | `assistant_conversations` (`AssistantConversation` in `services/ai-orchestrator/app/models/conversation.py`) |
-| Message | One stored turn part: `USER`, `ASSISTANT`, or `TOOL` content blocks, replayed verbatim to the provider | ai-orchestrator | `assistant_messages` (`AssistantMessage`) |
+| Message | One stored turn part: `USER`, `ASSISTANT`, or `TOOL` content blocks, replayed to the provider as AI-CONV-7 says | ai-orchestrator | `assistant_messages` (`AssistantMessage`) |
 | Side effect | A durable write a write tool made during a turn (`config_version_created` or `scheduled_apply`) | ai-orchestrator (in memory per turn); the write itself is inventory's | `ToolDispatcher.side_effects`, not persisted |
 | Daily usage | Input and output tokens one user spent on one UTC day, plus cache counters | ai-orchestrator | `ai_usage` (`AIUsage` in `services/ai-orchestrator/app/models/ai_usage.py`) |
 | Recipe draft | An AI-drafted hypervisor driver package awaiting admin review, with its validation report | ai-orchestrator | `recipe_drafts` (`RecipeDraft` in `services/ai-orchestrator/app/models/recipe_draft.py`) |
@@ -71,8 +71,8 @@ to `reservations.md`.
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-17, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-15, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-19 |
-| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-8, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
-| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-8, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
 | GET | `/quota` | any signed-in user (own usage) | 200 | AI-QUOTA-7 |
 | GET | `/usage` | admin or superadmin | 200 | AI-QUOTA-8 |
@@ -1047,8 +1047,11 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_persist_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_no_answer_leaves_no_orphan`)
 - **AI-CONV-7.** Each loop iteration is stored as an `ASSISTANT` message with every block
-  the model returned and, when tools ran, one `TOOL` message with their results; the next
-  turn replays them unchanged, and an unknown stored block type raises. \
+  the model returned (save the tool calls of a reply that ends the loop, AI-LOOP-9, and a
+  too-deep input, kept as a placeholder, AI-TOOL-14) and, when tools ran, one `TOOL`
+  message with their results; the next turn replays them as stored, save an unanswered
+  tool call (AI-LOOP-9) and the masking of tool results (AI-TOOL-13), and an unknown
+  stored block type raises. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`append_assistant_turn`, `load_messages`, `_json_to_block`) \
   Pinned by: `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_append_assistant_turn_stores_assistant_and_tool_result_in_order`, `test_load_messages_rehydrates_all_block_types`, `test_json_to_block_raises_on_unknown_type`)
 - **AI-CONV-8.** After each stored turn, while the conversation holds more than
@@ -1122,6 +1125,26 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   passed in, so a later failure still sees what completed. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_with_tools_segments_and_usage_reflect_partial_progress_on_raise`, `test_streaming_segments_and_usage_reflect_partial_progress_on_raise`)
+- **AI-LOOP-9.** A reply that ends the loop, whatever its stop reason (`end_turn`,
+  `max_tokens`, or another, such as an OpenAI-compatible reply with `finish_reason`
+  `stop` that also holds `tool_calls`), and the closing reply after the iteration cap
+  are stored without their tool calls: the loop dispatches none of them, so none has a
+  result, and both providers refuse a history that holds a tool call with no result, so
+  keeping one would make every later turn of the conversation fail. The reply's text is
+  stored as it came and is the answer. No result is written for a dropped call, since
+  no handler ran and a result would read as if dispatch had (a call refused at dispatch
+  is stored with the refusal dispatch returned, AI-TOOL-14), and the turn's `tool_calls`
+  (AI-TURN-2) never listed it. A conversation stored before this rule (issue #1929) can
+  hold such a call: each time a conversation is loaded for a provider call, a tool_use
+  block that the message right after it does not answer with a tool_result of the same
+  id is left out, before the masking of AI-TOOL-13; every answered call, the only kind
+  the loop stores, and every other block are resent as stored, and the stored rows are
+  never changed. One helper, `without_unanswered_tool_calls`, decides both, so a stored
+  turn replays to either provider. A stored assistant message holding nothing but such
+  calls would be resent empty; the loop stores none, since a reply that ends it with no
+  text becomes the fallback of AI-LOOP-5 or raises `AIError`. \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/tools.py` (`without_unanswered_tool_calls`); `services/ai-orchestrator/app/services/conversation_repo.py` (`load_messages`, `_drop_unanswered_replayed_calls`) \
+  Pinned by: `services/ai-orchestrator/tests/test_unanswered_tool_calls.py` (`test_with_no_answered_ids_every_call_is_left_out`, `test_exactly_the_answered_calls_are_kept_in_order`, `test_blocks_other_than_calls_are_kept_as_they_are`, `test_an_anthropic_reply_holding_calls_keeps_only_its_text_on_the_wire`, `test_an_openai_reply_holding_calls_keeps_only_its_text_on_the_wire`, `test_a_paired_history_is_resent_as_stored`, `test_only_the_unanswered_calls_of_a_mixed_history_are_left_out`, `test_a_result_two_messages_later_does_not_answer_a_call`, `test_a_result_in_an_assistant_message_does_not_answer_a_call`, `test_the_repair_leaves_user_messages_and_results_alone`, `test_an_unanswered_call_reusing_an_answered_id_leaves_the_result_masked`, `test_a_reply_that_ends_the_loop_is_kept_without_its_calls`); `services/ai-orchestrator/tests/test_assistant_loop_ending_tool_call_route.py` (`test_the_checkers_hold_each_rule`, `test_a_turn_ended_by_a_reply_holding_tool_calls_replays`, `test_a_conversation_stored_with_an_unanswered_call_replays`); `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_a_final_reply_holding_a_deep_tool_call_keeps_no_call`, `test_the_forced_closing_reply_holding_a_deep_tool_call_keeps_no_call`)
 - **AI-TURN-1.** A finished buffered turn answers 200 with `answer`, `model` (the
   configured `AI_MODEL`), `input_tokens`, `output_tokens`, `stop_reason`, `tool_calls`,
   `tool_iterations`, `conversation_id`, `pending_apply`, and `incomplete: null`. \
@@ -1330,8 +1353,10 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   conversation is loaded for a provider call, so a conversation stored before
   AI-TOOL-12 never resends an unmasked configuration or run output (issue #1464). Each
   stored `tool_result` block is matched to its tool by the `tool_use` block of the same
-  id; its content (a serialized tool result) goes through `redact_config`, which masks
-  JSON as a structure and other text, such as a result the char cap cut, line by line;
+  id in the assistant message right before the result's message, the call it answers
+  (a provider can reuse a call id in a later reply, and that later call names no
+  earlier result's tool); its content (a serialized tool result) goes through
+  `redact_config`, which masks JSON as a structure and other text, such as a result the char cap cut, line by line;
   content that is not text, or whose masking raises, is replaced by
   `{"withheld": true, "note": REPLAY_WITHHELD_NOTE}`. A result of `search_docs` or
   `read_doc` is resent as stored (operator-approved reference text, never device data;
@@ -1341,7 +1366,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   an assistant turn written before issue #1464 that quoted a credential is resent
   (section 13). The stored rows are never changed. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`load_messages`, `_mask_replayed_tool_results`); `services/ai-orchestrator/app/services/tools.py` (`mask_replayed_tool_result`, `REPLAY_WITHHELD_NOTE`) \
-  Pinned by: `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_a_conversation_stored_before_masking_is_masked_when_it_is_resent`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_a_replayed_result_is_masked_as_a_structure_or_as_text`, `test_a_cut_replayed_result_is_masked_through_its_escapes`, `test_a_replayed_documentation_result_is_resent_as_stored`, `test_a_replayed_result_that_is_not_text_is_withheld`, `test_a_replayed_result_whose_masking_fails_is_withheld`)
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_a_conversation_stored_before_masking_is_masked_when_it_is_resent`, `test_a_reused_call_id_does_not_resend_an_earlier_config_unmasked`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_a_replayed_result_is_masked_as_a_structure_or_as_text`, `test_a_cut_replayed_result_is_masked_through_its_escapes`, `test_a_replayed_documentation_result_is_resent_as_stored`, `test_a_replayed_result_that_is_not_text_is_withheld`, `test_a_replayed_result_whose_masking_fails_is_withheld`, `test_a_reused_call_id_matches_each_result_to_the_call_right_before_it`, `test_a_history_without_reused_ids_replays_as_each_result_is_masked_alone`, `test_a_call_that_is_not_right_before_its_result_does_not_match_it`)
 - **AI-TOOL-14.** A tool call with an argument nested deeper than `JSON_OBJECT_MAX_DEPTH`
   (63) levels, the argument itself level 1 and objects and arrays alike counted (the
   input holding the arguments nested deeper than 64 levels), is refused at dispatch,
@@ -1357,11 +1382,10 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `{"withheld": true, "note": TOOL_INPUT_WITHHELD_NOTE}` with its id and name kept; one
   test, `tool_input_too_deep`, decides both the refusal and the placeholder, so a call
   that ran is never kept withheld and a refused one never kept whole. The placeholder
-  holds for a call in every reply the loop keeps, a reply that ends the loop and the
-  closing reply after the iteration cap included. A call that has a result still pairs
-  with it under the placeholder, so for such calls the stored turn replays to either
-  provider; a tool call in a reply that ends the loop gets no result, at any depth, and
-  this rule claims no replay for it. The turn is stored and answers as any other (issue
+  holds for a call in every reply the loop dispatches; a reply that ends the loop, the
+  closing reply after the iteration cap included, keeps no tool call at any depth
+  (AI-LOOP-9). A call kept under the placeholder still pairs with its result, so the
+  stored turn replays to either provider. The turn is stored and answers as any other (issue
   #1914; before, a call past about 490 levels made saving the turn raise, the buffered
   route answered 500 and the streaming route an `error` frame, and the turn, with the
   record of any write that had landed, was lost). The write itself never fails on
@@ -1377,7 +1401,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (`{}`, logged as `openai_tool_arguments_malformed` with `error_kind`
   `RecursionError`) and dispatched as such. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `tool_input_too_deep`, `TOOL_INPUT_MAX_DEPTH`, `tool_input_too_deep_refusal`, `withhold_deep_tool_inputs`, `TOOL_INPUT_WITHHELD_NOTE`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`); `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/conversation_repo.py` (`_blocks_to_json`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_the_dispatcher_refuses_exactly_the_calls_kept_withheld`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`, `test_the_forced_closing_reply_holding_a_deep_tool_call_is_kept_with_the_placeholder`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_a_config_payload_at_the_bound_reaches_inventory_whole`, `test_a_config_payload_past_the_bound_is_refused_with_no_request`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_at_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
+  Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_the_dispatcher_refuses_exactly_the_calls_kept_withheld`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_keeps_no_call`, `test_the_forced_closing_reply_holding_a_deep_tool_call_keeps_no_call`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_a_config_payload_at_the_bound_reaches_inventory_whole`, `test_a_config_payload_past_the_bound_is_refused_with_no_request`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_at_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are
@@ -2210,7 +2234,7 @@ the upload read chunk (64 KiB).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | None | No locust task calls an AI route or uploads an archive. The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |

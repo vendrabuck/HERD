@@ -143,6 +143,135 @@ describe("calendarBlockExtent", () => {
     expect(y.endMs).toBe(s + 2 * HOUR);
   });
 
+  it("a block starting in the last 0.25% of the week is drawn ending at the track's right edge", () => {
+    // 0.5% of a week is 50.4 minutes; a one-minute block 10 minutes before the
+    // end would start at 99.9008% and, at the minimum width, end past 100%.
+    const s = VIEWS.week - 10 * MIN;
+    const x = calendarBlockExtent(iso(s), iso(s + MIN), RANGE_START, VIEWS.week);
+    expect(x.widthPct).toBe(0.5);
+    expect(x.leftPct).toBe(99.5);
+    expect(x.leftPct + x.widthPct).toBe(100);
+    expect(x.startMs).toBe(VIEWS.week - 3_024_000);
+    expect(x.endMs).toBe(VIEWS.week);
+  });
+
+  // The minimum width's share of each view, in ms (0.5% is 1/200 of the range):
+  // 7.2 minutes of a day, 50.4 of a week, 223.2 of a 31-day month.
+  const FLOOR_MS = { day: 432_000, week: 3_024_000, month: 13_392_000 } as const;
+
+  it("a block the minimum width would carry past the end is drawn ending at it, in every view", () => {
+    for (const view of ["day", "week", "month"] as const) {
+      const rangeEnd = VIEWS[view];
+      const floor = FLOOR_MS[view];
+      // Starts in the last 0.25%, the last 0.5%, exactly at the end, and after it;
+      // short, zero-length, and running past the end.
+      const cases: Array<[label: string, s: number, e: number]> = [
+        ["last quarter percent", rangeEnd - floor / 4, rangeEnd - floor / 8],
+        ["last half percent", rangeEnd - floor / 2 - 1, rangeEnd - floor / 2],
+        ["zero-length near the end", rangeEnd - floor / 3, rangeEnd - floor / 3],
+        ["runs past the end", rangeEnd - floor / 4, rangeEnd + DAY],
+        ["starts exactly at the end", rangeEnd, rangeEnd + HOUR],
+        ["starts after the end", rangeEnd + HOUR, rangeEnd + 2 * HOUR],
+        ["starts exactly one floor before the end", rangeEnd - floor, rangeEnd - floor + MIN / 60],
+      ];
+      for (const [label, s, e] of cases) {
+        const x = calendarBlockExtent(iso(s), iso(e), RANGE_START, rangeEnd);
+        expect([label, view, x]).toEqual([
+          label,
+          view,
+          { leftPct: 99.5, widthPct: 0.5, startMs: rangeEnd - floor, endMs: rangeEnd },
+        ]);
+      }
+    }
+  });
+
+  it("a short block one millisecond clear of the last floor width keeps its own start", () => {
+    const s = VIEWS.week - FLOOR_MS.week - 1;
+    const x = calendarBlockExtent(iso(s), iso(s + MIN), RANGE_START, VIEWS.week);
+    expect(x.startMs).toBe(s);
+    expect(x.endMs).toBe(VIEWS.week - 1);
+    expect(x.widthPct).toBe(0.5);
+    expect(x.leftPct).toBeCloseTo(99.5 - 100 / (7 * DAY), 12);
+    expect(x.leftPct).toBeLessThan(99.5);
+  });
+
+  it("a block that starts before the range and ends inside it, short or zero-length, is drawn from the left edge", () => {
+    for (const view of ["day", "week", "month"] as const) {
+      const floor = FLOOR_MS[view];
+      for (const e of [RANGE_START + MIN / 60, RANGE_START, RANGE_START - HOUR]) {
+        const x = calendarBlockExtent(iso(RANGE_START - DAY), iso(e), RANGE_START, VIEWS[view]);
+        expect(x).toEqual({ leftPct: 0, widthPct: 0.5, startMs: RANGE_START, endMs: RANGE_START + floor });
+      }
+    }
+  });
+
+  it("a block whose end does not parse keeps its start as its left, as before the move to the edge", () => {
+    for (const s of [RANGE_START + DAY, VIEWS.week - MIN]) {
+      const x = calendarBlockExtent(iso(s), "not a time", RANGE_START, VIEWS.week);
+      expect(x.leftPct).toBe(((s - RANGE_START) / (7 * DAY)) * 100);
+      expect(Number.isNaN(x.widthPct)).toBe(true);
+      expect(Number.isNaN(x.endMs)).toBe(true);
+    }
+  });
+
+  it("a zero-length block inside the range is drawn at the minimum width from its start", () => {
+    const s = RANGE_START + 2 * DAY;
+    const x = calendarBlockExtent(iso(s), iso(s), RANGE_START, VIEWS.week);
+    expect(x).toEqual({ leftPct: (2 / 7) * 100, widthPct: 0.5, startMs: s, endMs: s + FLOOR_MS.week });
+  });
+
+  it("a long block that runs past the end keeps its start and ends exactly at the right edge", () => {
+    const s = VIEWS.week - 2 * HOUR;
+    const x = calendarBlockExtent(iso(s), iso(VIEWS.week + DAY), RANGE_START, VIEWS.week);
+    expect(x.startMs).toBe(s);
+    expect(x.endMs).toBe(VIEWS.week);
+    expect(x.leftPct).toBeCloseTo((166 / 168) * 100, 12);
+    expect(x.widthPct).toBeCloseTo((2 / 168) * 100, 12);
+    expect(x.leftPct + x.widthPct).toBeLessThanOrEqual(100);
+  });
+
+  it("every block lies inside the track and its instants are its percents, over a grid of starts and lengths in every view", () => {
+    for (const view of ["day", "week", "month"] as const) {
+      const rangeEnd = VIEWS[view];
+      const rangeMs = rangeEnd - RANGE_START;
+      const floor = FLOOR_MS[view];
+      const lengths = [0, 1, MIN, floor / 2, floor - 1, floor, floor + 1, rangeMs / 7, rangeMs / 2, rangeMs * 2];
+      // Starts across the whole range and a little either side, densely in the
+      // first and last two floor widths; some an odd millisecond off the grid.
+      const starts: number[] = [];
+      for (let k = -20; k <= 220; k++) starts.push(RANGE_START + Math.round((rangeMs * k) / 200) + (k % 3));
+      for (let k = -40; k <= 40; k++) {
+        starts.push(rangeEnd + Math.round((floor * k) / 20), RANGE_START + Math.round((floor * k) / 20));
+      }
+      for (const s of starts) {
+        for (const len of lengths) {
+          const e = s + len;
+          const x = calendarBlockExtent(iso(s), iso(e), RANGE_START, rangeEnd);
+          const where = `${view} start ${s - RANGE_START} length ${len}`;
+          // Inside the track, at least the minimum width, at most the whole track.
+          expect(x.leftPct, where).toBeGreaterThanOrEqual(0);
+          expect(x.leftPct + x.widthPct, where).toBeLessThanOrEqual(100);
+          expect(x.widthPct, where).toBeGreaterThanOrEqual(MIN_BLOCK_WIDTH_PCT);
+          expect(x.widthPct, where).toBeLessThanOrEqual(100);
+          // The instants the packer compares are the drawn percents.
+          expect(x.startMs, where).toBeGreaterThanOrEqual(RANGE_START);
+          expect(x.endMs, where).toBeLessThanOrEqual(rangeEnd);
+          expect(((x.startMs - RANGE_START) / rangeMs) * 100, where).toBeCloseTo(x.leftPct, 9);
+          expect(((x.endMs - x.startMs) / rangeMs) * 100, where).toBeCloseTo(x.widthPct, 9);
+          // A block moves only when the minimum width would carry it past the end,
+          // and then it ends at the end.
+          const drawnStart = Math.max(s, RANGE_START);
+          if (drawnStart + floor > rangeEnd) {
+            expect(x.endMs, where).toBe(rangeEnd);
+            expect(x.leftPct, where).toBe(99.5);
+          } else {
+            expect(x.startMs, where).toBe(drawnStart);
+          }
+        }
+      }
+    }
+  });
+
   it("the extent in ms is the drawn percent scaled by the range, in every view", () => {
     const rand = mulberry32(1903);
     for (const rangeEnd of Object.values(VIEWS)) {
@@ -289,7 +418,8 @@ describe("assignLanes", () => {
   it("two short blocks that miss in time but meet at the minimum width take two lanes", () => {
     // 0.5% of a week is 50.4 minutes: one-minute blocks 30 minutes apart meet on
     // screen in the week view, and lie apart in the day view (0.5% is 7.2 minutes).
-    const s = RANGE_START + DAY;
+    // Both start inside the day view, so neither is moved in from its end (#1919).
+    const s = RANGE_START + 6 * HOUR;
     const blocks: Array<[string, number, number]> = [
       ["a", s, s + MIN],
       ["b", s + 30 * MIN, s + 31 * MIN],
@@ -302,6 +432,63 @@ describe("assignLanes", () => {
       ["b", s + (7 * DAY * 0.5) / 100, s + (7 * DAY * 0.5) / 100 + MIN],
     ];
     expect(assignLanes(itemsFor(apart, VIEWS.week)).laneCount).toBe(1);
+  });
+
+  it("two short blocks both in the last 0.5% are drawn at one place and take two lanes, in every view", () => {
+    for (const rangeEnd of Object.values(VIEWS)) {
+      const floor = (rangeEnd - RANGE_START) / 200;
+      const blocks: Array<[string, number, number]> = [
+        ["a", rangeEnd - floor / 2, rangeEnd - floor / 2 + 1],
+        ["b", rangeEnd - floor / 8, rangeEnd - floor / 8],
+      ];
+      const pct = blocks.map(([, s, e]) => {
+        const x = calendarBlockExtent(iso(s), iso(e), RANGE_START, rangeEnd);
+        return [x.leftPct, x.widthPct];
+      });
+      expect(pct).toEqual([
+        [99.5, 0.5],
+        [99.5, 0.5],
+      ]);
+      expect(assignLanes(itemsFor(blocks, rangeEnd))).toEqual({ lanes: [0, 1], laneCount: 2 });
+    }
+  });
+
+  it("a block near the end meets what it is drawn over, not what its own times cover", () => {
+    // The tail is a minute long, 10 minutes before the end of the week: drawn
+    // over the last 50.4 minutes. A block ending 40 minutes before the end
+    // misses its times but meets its drawn extent; one ending exactly 50.4
+    // minutes before the end only touches it.
+    const end = VIEWS.week;
+    const tail: [string, number, number] = ["tail", end - 10 * MIN, end - 9 * MIN];
+    expect(assignLanes(itemsFor([["before", end - 3 * HOUR, end - 40 * MIN], tail]))).toEqual({
+      lanes: [0, 1],
+      laneCount: 2,
+    });
+    expect(assignLanes(itemsFor([["before", end - 3 * HOUR, end - 3_024_000], tail]))).toEqual({
+      lanes: [0, 0],
+      laneCount: 1,
+    });
+  });
+
+  it("rows crowded into the last two floor widths keep the invariant as drawn, in every view", () => {
+    const rand = mulberry32(1919);
+    for (const rangeEnd of Object.values(VIEWS)) {
+      const floor = (rangeEnd - RANGE_START) / 200;
+      for (let trial = 0; trial < 150; trial++) {
+        const raw: Array<[string, number, number]> = [];
+        const n = 1 + Math.floor(rand() * 12);
+        for (let k = 0; k < n; k++) {
+          const s = rangeEnd - Math.floor(rand() * 2 * floor);
+          raw.push([`r${k}`, s, s + Math.floor(rand() * rand() * floor * 3)]);
+        }
+        const pct = raw.map(([, s, e]) => {
+          const x = calendarBlockExtent(iso(s), iso(e), RANGE_START, rangeEnd);
+          expect(x.leftPct + x.widthPct).toBeLessThanOrEqual(100);
+          return [x.leftPct, x.widthPct] as [number, number];
+        });
+        checkLayout(itemsFor(raw, rangeEnd), pct);
+      }
+    }
   });
 
   it("a freed lane is reused lowest first, not the one freed first", () => {
