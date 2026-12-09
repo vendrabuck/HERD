@@ -17,7 +17,6 @@ import pytest
 from app.database import Base
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.nats_consumer import PermanentEventError, TransientUpstreamError
 from app.services.vlan_service import (
     VLAN_MAX,
     VLAN_MIN,
@@ -26,6 +25,7 @@ from app.services.vlan_service import (
     fetch_fabric_id,
     find_or_assign_vlan,
 )
+from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)

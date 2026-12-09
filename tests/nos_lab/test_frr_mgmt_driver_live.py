@@ -61,13 +61,18 @@ def _reachable(host: str, port: int) -> bool:
 _FRR_REACHABLE = _reachable(FRR_HOST, FRR_PORT)
 _NOS_REQUIRED = os.getenv("HERD_TEST_NOS_REQUIRED", "") not in ("", "0")
 
-pytestmark = pytest.mark.skipif(
-    not _NOS_REQUIRED and not _FRR_REACHABLE,
-    reason=(
-        f"NOS test lab FRR node not reachable ({FRR_HOST}:{FRR_PORT}); "
-        "start it with `make nos-up` to run."
+# frr_zebra_up (tests/nos_lab/conftest.py, issue #1837) fails every test here
+# with "lab zebra is down" when the node answers but its zebra does not.
+pytestmark = [
+    pytest.mark.skipif(
+        not _NOS_REQUIRED and not _FRR_REACHABLE,
+        reason=(
+            f"NOS test lab FRR node not reachable ({FRR_HOST}:{FRR_PORT}); "
+            "start it with `make nos-up` to run."
+        ),
     ),
-)
+    pytest.mark.usefixtures("frr_zebra_up"),
+]
 
 
 @pytest.fixture(autouse=True)

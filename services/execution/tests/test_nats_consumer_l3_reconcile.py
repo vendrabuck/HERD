@@ -26,16 +26,18 @@ from app.database import Base
 from app.models.execution_run import ExecutionRun
 from app.models.route_assignment import RouteAssignment
 from app.services.nats_consumer import (
-    ForkIntent,
-    TransientUpstreamError,
     _apply_l3_adjacency,
     _derive_l3_adjacency,
-    _fetch_latest_config,
     _route_run_identity,
     handle_wiring_changed,
 )
 from app.services.route_service import record_route_active, record_route_failed
-from app.services.wiring.upstream import UpstreamReader
+from app.services.wiring.upstream import (
+    ForkIntent,
+    TransientUpstreamError,
+    UpstreamReader,
+    _fetch_latest_config,
+)
 from herd_common.l3_route_identity import route_identity_key
 from herd_common.l3_route_limit import MAX_ROUTES_PER_SWITCH
 from sqlalchemy import delete, select

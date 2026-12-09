@@ -452,7 +452,7 @@ async def test_nil_allocation_build_retry_fabric_outage_fails_closed():
     On the manual channel the error propagates (the route maps it to 503). The tick
     catches it for this reservation alone (issue #1204): the row reads back
     still_failed, counted in skipped_upstream, and stays FAILED with its attempts."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=2)
     execute_fn, calls = _vlan_recorder()
@@ -548,7 +548,7 @@ async def test_l2_fetch_failure_blocks_builds_but_releases_still_run():
     """An intended-set fetch failure fails closed for the build direction only: the
     build row is left untouched and reports still_failed, while the same reservation's
     release-direction row is still driven (issue #460 philosophy)."""
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     va = await _seed_alloc()
     build_id = await _seed_l2_failed("0/0/1", "ACTIVE", va)

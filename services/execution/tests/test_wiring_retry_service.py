@@ -25,8 +25,8 @@ from app.services.nats_consumer import (
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_STALE_BUILD_REASON,
     WIRING_UNRESOLVABLE_REASON,
-    TransientUpstreamError,
 )
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import (
     WiringReservationFrozen,
     is_retryable_failure,

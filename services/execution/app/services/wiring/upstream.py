@@ -4,13 +4,17 @@ The errors that classify an inventory, cabling, reservations, or secrets answer
 (TransientUpstreamError NAKs the message, PermanentEventError dead-letters it), the
 one internal GET helper and its status judges, the inventory, cabling, hypervisor, and
 secret fetchers, ForkIntent, the UpstreamReader every layer reads through with its
-release-pass view _ReleasePassReads, and open_reader, which the entry points open a
+release-pass view ReleasePassReads, and open_reader, which the entry points open a
 reader with. Moved here from `app.services.nats_consumer`, which re-exports the moved
-names for one release; the reader was the private _FetchContext until step 1b.
+names for one release; the reader was the private _FetchContext until step 1b. The
+names another app module uses are public (get_internal, internal_record_found, and
+ReleasePassReads were private until the end of step 1); the fetchers and the helpers
+only this module calls stay private. Every module imports these names from here,
+never through nats_consumer.
 
 The dynamic-instance and wiring layers call no fetcher: they read through the
 UpstreamReader they were given (the event corroboration check in nats_consumer still
-calls _get_internal itself), so a test hands the code it calls a stub reader
+calls get_internal itself), so a test hands the code it calls a stub reader
 (tests/_upstream_stub.py) instead of patching a fetcher. A test that pins a fetcher
 itself, or the reader's own memoization, patches the fetcher here, where
 UpstreamReader's read_* methods look it up. `tests/unit/test_patch_targets_are_live.py`
@@ -71,7 +75,7 @@ class StoredConfigRefused(RuntimeError):
     """
 
 
-# The total time one _get_internal read may take, connect to last byte (issue #1498).
+# The total time one get_internal read may take, connect to last byte (issue #1498).
 # Its callers pass httpx's per-phase timeout (10 seconds for each of connect, each
 # read, write, and pool), which a response that drips a byte at least every 10 seconds
 # never trips. A constant by decision, beside the per-phase literals it bounds, not a
@@ -79,7 +83,7 @@ class StoredConfigRefused(RuntimeError):
 INTERNAL_READ_DEADLINE_SECONDS = 20.0
 
 
-async def _get_internal(client, url, *, what, **kwargs):
+async def get_internal(client, url, *, what, **kwargs):
     """GET an internal service URL, raising TransientUpstreamError on a failure
     that retry might fix (5xx or transport error). Returns the httpx.Response
     so the caller can handle 404 / other non-200 statuses itself.
@@ -101,10 +105,10 @@ async def _get_internal(client, url, *, what, **kwargs):
     return resp
 
 
-def _internal_record_found(resp, *, what: str) -> bool:
+def internal_record_found(resp, *, what: str) -> bool:
     """Judge an internal read's status: True on a 200, False on a 404, the ONLY
     answer that means the record is absent; every other status raises
-    TransientUpstreamError with the "<what>: upstream <status>" text _get_internal
+    TransientUpstreamError with the "<what>: upstream <status>" text get_internal
     uses for a 5xx. The rule of the switch device and template reads (issue #1203,
     through _inventory_record_or_none) and of the event corroboration check (issue
     #1215), whose answer decides a whole switch's rows or a whole event.
@@ -113,7 +117,7 @@ def _internal_record_found(resp, *, what: str) -> bool:
     so a 401 or 403 (an INTERNAL_API_TOKEN rotation), a 409, or a 422 says nothing
     about whether the record exists. Raising NAKs the message so it is retried once
     the peer answers, and a persistent answer is dead-lettered after the normal
-    backoff and can be replayed. Every caller passes the response _get_internal
+    backoff and can be replayed. Every caller passes the response get_internal
     returned, so a 5xx never reaches here.
     """
     if resp.status_code == 404:
@@ -137,7 +141,7 @@ def _raise_if_token_refused(resp, *, what: str) -> None:
     reading every other answer below 500 that is not a 200 as absent (but for the
     latest-config read's 409, StoredConfigRefused, issue #1842): a misread
     there degrades one connection, not a whole desired set, so they are not moved
-    to the 404-only rule of _internal_record_found. A token refusal is the one
+    to the 404-only rule of internal_record_found. A token refusal is the one
     answer that is common (every rotation) and stranding: read as absent it
     leaves a dynamic instance running after teardown, dead-letters a create as a
     missing config, or leaves an L3 switch's routes uninstalled while the fork
@@ -187,7 +191,7 @@ def _inventory_record_or_none(resp, *, what: str) -> dict | None:
     A 200 whose body is a JSON object returns that object; a 404 returns None,
     the ONLY answer that means "not in inventory". Every other status raises
     TransientUpstreamError with the same "<what>: upstream <status>" text
-    _get_internal uses for a 5xx (_internal_record_found), and a 200 whose body is not a JSON object
+    get_internal uses for a 5xx (internal_record_found), and a 200 whose body is not a JSON object
     (`null`, a list, unparseable text) raises it with "<what>: upstream answered
     with a malformed body", the rule execution_service._fetch_inventory_internal
     applies to the same routes. A None here makes the wiring layers pin the
@@ -197,7 +201,7 @@ def _inventory_record_or_none(resp, *, what: str) -> dict | None:
     _fetch_device and _fetch_template both judge through this one function so
     the two cannot drift.
     """
-    if not _internal_record_found(resp, what=what):
+    if not internal_record_found(resp, what=what):
         return None
     try:
         body = resp.json()
@@ -221,7 +225,7 @@ async def _fetch_device(device_id: str, client=None) -> dict | None:
     """
     url = f"{settings.inventory_service_url}/devices/{device_id}/internal"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch device {device_id}",
@@ -244,7 +248,7 @@ async def _fetch_template(template_id: str, client=None) -> dict | None:
     """
     url = f"{settings.inventory_service_url}/templates/{template_id}/internal"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch template {template_id}",
@@ -272,7 +276,7 @@ async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
     """
     url = f"{settings.inventory_service_url}/devices/{device_id}/config-versions/latest/internal"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch latest config for device {device_id}",
@@ -300,7 +304,7 @@ async def _fetch_hypervisor(hypervisor_id: str, client=None) -> dict | None:
     """
     url = f"{settings.inventory_service_url}/hypervisors/{hypervisor_id}/internal"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch hypervisor {hypervisor_id}",
@@ -326,7 +330,7 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
     """
     url = f"{settings.secrets_service_url}/internal/secrets/{secret_id}/value"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch secret {secret_id}",
@@ -395,7 +399,7 @@ async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIn
     """
     url = f"{settings.cabling_service_url}/internal/forks/{reservation_id}"
     async with _client_ctx(client) as c:
-        resp = await _get_internal(
+        resp = await get_internal(
             c,
             url,
             what=f"fetch fork wiring for reservation {reservation_id}",
@@ -454,7 +458,7 @@ class UpstreamReader:
     every reservation of a layer and the release of superseded rows), and a failure
     remembered across those would turn one reservation's retryable blip into another
     allocation's permanent skip. The one place that remembers failures is a release
-    pass, through its own _ReleasePassReads view (issue #1358).
+    pass, through its own ReleasePassReads view (issue #1358).
     """
 
     def __init__(self, client):
@@ -543,7 +547,7 @@ async def open_reader(reader: UpstreamReader | None = None):
         yield UpstreamReader(client)
 
 
-class _ReleasePassReads:
+class ReleasePassReads:
     """One allocation release pass's view of an UpstreamReader (issue #1358).
 
     _release_orphaned_allocations builds a new one on every call. Reads go through

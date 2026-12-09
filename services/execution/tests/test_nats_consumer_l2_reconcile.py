@@ -395,7 +395,7 @@ async def test_allocation_fails_closed_when_fabric_lookup_fails():
     from contextlib import ExitStack
     from unittest.mock import MagicMock
 
-    from app.services.nats_consumer import TransientUpstreamError
+    from app.services.wiring.upstream import TransientUpstreamError
 
     class _Cabling503:
         async def __aenter__(self):
