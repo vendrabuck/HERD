@@ -352,17 +352,19 @@ async def test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_t
     assert raised.value.__cause__ is retry_refused
 
 
-@pytest.mark.parametrize(
-    ("auto_sdk", "auto_status"),
-    [("anthropic", 400), ("anthropic", 422), ("openai", 400), ("openai", 422)],
-)
+REFUSED = [("anthropic", 400), ("anthropic", 422), ("openai", 400), ("openai", 422)]
+
+
+@pytest.mark.parametrize(("auto_sdk", "auto_status"), REFUSED)
+@pytest.mark.parametrize(("forced_sdk", "forced_status"), REFUSED)
 @pytest.mark.parametrize("name", sorted(METHODS))
 async def test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error(
-    name, auto_sdk, auto_status
+    name, forced_sdk, forced_status, auto_sdk, auto_status
 ):
-    """The forced request refused, then the auto request refused too: the error raised
-    is the forced request's, so the route's log names the first cause."""
-    forced_refused = sdk_error(anthropic, 400)
+    """The forced request refused, then the first auto request refused too, each with
+    either SDK's 400 or 422: the error raised is the forced request's, so the route's
+    log names the first cause."""
+    forced_refused = sdk_error(SDKS[forced_sdk], forced_status)
     auto_refused = sdk_error(SDKS[auto_sdk], auto_status)
     provider = _Provider([forced_refused, auto_refused])
     with pytest.raises(AIError) as raised:
@@ -504,6 +506,52 @@ async def test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name(name, caplo
     ]
     assert records[1].tool == name
     assert "cut short" not in str(records[1].__dict__)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop(name, caplog):
+    """The max_tokens rule is for a reply without the call: a reply that holds the call
+    is read as it is, whatever its stop reason, and logs no stop."""
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+    call = _call(name)
+    cut_call = ProviderResponse(
+        content=call.content, stop_reason="max_tokens", usage=call.usage, raw_model="m"
+    )
+    provider = _Provider([sdk_error(anthropic, 400), cut_call])
+    result, _usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert result == METHODS[name][3]
+    records = [r for r in caplog.records if r.name == "app.services.ai_client"]
+    assert [r.getMessage() for r in records] == ["ai_structured_call_forced_choice_refused"]
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_retry_stopped_at_max_tokens_is_logged_by_name(name, caplog):
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+    provider = _Provider([sdk_error(anthropic, 400), _text(3), _stopped("max_tokens", 5)])
+    with pytest.raises(AIError):
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    records = [r for r in caplog.records if r.name == "app.services.ai_client"]
+    assert [r.getMessage() for r in records] == [
+        "ai_structured_call_forced_choice_refused",
+        "ai_structured_call_retry",
+        "ai_structured_call_stopped_at_max_tokens",
+    ]
+    assert records[2].tool == name
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto(name):
+    """An auto request answered after a refusal sets the client's memory, even when its
+    reply stopped on max_tokens: the next structured call of the same client starts
+    under auto, with no forced request."""
+    provider = _Provider([sdk_error(anthropic, 400), _stopped("max_tokens"), _call(name)])
+    ai = AIClient(provider=provider, max_tokens=64)
+    with pytest.raises(AIError):
+        await METHODS[name][0](ai)
+    result, _usage = await METHODS[name][0](ai)
+    assert len(provider.calls) == 3
+    _assert_auto(provider.calls[2], name, retry=False)
+    assert result == METHODS[name][3]
 
 
 def test_the_reminder_stands_alone():
