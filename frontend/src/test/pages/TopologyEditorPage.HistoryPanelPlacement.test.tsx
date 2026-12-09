@@ -11,11 +11,23 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 // page gave them none, so in a browser they took the viewport: the panel covered
 // the right end of the editor toolbar (Save, History, Save as Template, Clear
 // canvas) and the app header. jsdom lays nothing out and applies no stylesheet,
-// so these tests read the DOM fact the layout follows from: the panel's nearest
-// ancestor with a Tailwind position class (or an inline position) is the canvas
-// area, which holds the React Flow canvas and no toolbar control. The geometry
-// itself is checked by the browser journey that clicks Save with the panel open
-// (tests/e2e/test_topology_version_restore_playwright.py).
+// so these tests read the DOM facts the layout follows from: the panel itself is
+// `absolute right-0 top-0 h-full` and not `fixed` (a fixed or `h-screen` panel
+// takes the viewport whatever its ancestors are), its nearest ancestor with a
+// Tailwind position class (`relative`, `absolute`, `fixed`, `sticky`) or an inline
+// `position` is the canvas area, which holds the React Flow canvas and no toolbar
+// control, and the panel is not inside the React Flow element.
+//
+// Two limits of the reading. The React Flow mock below renders a bare div and
+// leaves out React Flow's real wrapper, which has an inline `position: relative;
+// z-index: 0`: a panel moved inside <ReactFlow> would stack under the z-10 bars in
+// a browser, so the test refuses that placement by name rather than through the
+// ancestor walk. And the walk recognises only the four position classes and an
+// inline `position`: an honest refactor that positions the canvas area through an
+// arbitrary-value class (`[position:relative]`) or a CSS module, or that puts the
+// panels in an overlay wrapper of their own, needs this test updated with it.
+// The geometry itself is checked by the browser journey that clicks Save with the
+// panel open (tests/e2e/test_topology_version_restore_playwright.py).
 
 vi.mock("react-hot-toast", () => ({
   default: Object.assign(vi.fn(), {
@@ -172,6 +184,18 @@ function toolbar(): HTMLElement {
 }
 
 function expectPanelInsideTheCanvasArea(panel: HTMLElement) {
+  // The panel's own classes: laid out against its positioned ancestor, at its
+  // right edge, its full height. `fixed` or `h-screen` would take the viewport.
+  for (const cls of ["absolute", "right-0", "top-0", "h-full"]) {
+    expect(panel.classList.contains(cls), cls).toBe(true);
+  }
+  for (const cls of ["fixed", "h-screen"]) {
+    expect(panel.classList.contains(cls), cls).toBe(false);
+  }
+  // Not inside React Flow, whose real wrapper (left out by the mock) is a
+  // positioned box at z-index 0 that the canvas bars stack above.
+  expect(screen.getByTestId("react-flow").contains(panel)).toBe(false);
+
   const box = positionedAncestor(panel);
   // A panel with no positioned ancestor covers the viewport's right side.
   expect(box).not.toBeNull();

@@ -2128,6 +2128,15 @@ function TopologyEditorInner() {
     );
   }
 
+  // Closes the live edit's fork History panel, from its own close button or
+  // the toolbar's History button alike (TOPO-UIFORK-7, issue #1908). Without
+  // also exiting here, a preview or diff left active keeps the canvas locked
+  // with the panel gone.
+  const closeForkHistory = () => {
+    forkPreview.exit();
+    setShowHistory(false);
+  };
+
   return (
     <div className="flex h-full overflow-hidden">
       {/* Main canvas area (full width) */}
@@ -2273,7 +2282,10 @@ function TopologyEditorInner() {
               </button>
             )}
             <button
-              onClick={() => setShowHistory((v) => !v)}
+              onClick={() => {
+                if (showHistory && isLiveEdit) closeForkHistory();
+                else setShowHistory((v) => !v);
+              }}
               disabled={!canvasReady}
               className="text-sm text-gray-700 hover:text-gray-900 px-2 py-1 rounded hover:bg-gray-100"
             >
@@ -2429,14 +2441,7 @@ function TopologyEditorInner() {
               isActiveReservation={liveReservation?.status === "ACTIVE"}
               draftRestoredFromId={fork?.draft_restored_from_id ?? null}
               preview={forkPreview}
-              onClose={() => {
-                // Closing the panel is the only other way out besides the
-                // banner's own Exit button; without also exiting here, a
-                // preview/diff left active keeps the canvas locked with the
-                // panel gone and no visible way back in.
-                forkPreview.exit();
-                setShowHistory(false);
-              }}
+              onClose={closeForkHistory}
             />
           )}
 
