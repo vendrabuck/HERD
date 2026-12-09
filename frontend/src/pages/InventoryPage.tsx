@@ -46,6 +46,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { EmptyRow } from "@/components/ui/EmptyState";
 import { NoDevicesMessage } from "@/components/devices/NoDevicesMessage";
+import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmptyState";
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -237,9 +238,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
         </Link>
         {device.field_data_withheld === true && (
           // INV-DEV-20: the device page says what this means and how Save repairs it.
-          <span className="ml-2 text-xs font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
-            Values withheld
-          </span>
+          <ValuesWithheldBadge />
         )}
       </td>
       <td className="px-4 py-2 text-sm text-gray-600">
@@ -607,10 +606,11 @@ export function InventoryPage() {
     }
 
     // Port names, keys, and the server's reasons, which may hold keys, are
-    // isolated in the text (CONVENTIONS, Toasts). A source answered with
-    // field_data_withheld true was copied from the answered field_data, which
-    // lacks the withheld keys (INV-DEV-19), and the toast says so.
-    const sourceWithheld = device.field_data_withheld === true;
+    // isolated in the text (CONVENTIONS, Toasts). A source device or port answered
+    // with field_data_withheld true was copied from the answered field_data, which
+    // lacks the withheld keys (INV-DEV-19, INV-PORT-12), and the toast says so.
+    const sourceWithheld =
+      device.field_data_withheld === true || ports.some((port) => port.field_data_withheld === true);
     const text = copyOutcomeText({ portCount: ports.length, failures, dropped, sourceWithheld });
     if (failures.length > 0) toastErrorUntilDismissed(text, { className: BREAK_ANYWHERE_CLASS });
     else if (dropped.length > 0 || sourceWithheld) {
