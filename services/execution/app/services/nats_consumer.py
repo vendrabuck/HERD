@@ -49,12 +49,14 @@ from app.services.recipe_result import (
 )
 
 # The upstream reads moved to app.services.wiring.upstream (issue #1341 step 1). This
-# module re-exports the moved names for one release, so an old import path keeps
-# working; the names written `X as X` are the ones this module does not use itself.
+# module re-exports the moved names until the release after 0.8.0, so an old import
+# path keeps working; that release removes the names written `X as X`, the ones this
+# module does not use itself, and a later step of #1341 owns the removal.
 # No module in this service, product or test, reads a moved name through this module
 # any more: each imports it from app.services.wiring.upstream, and
-# tests/unit/test_patch_targets_are_live.py refuses a new read through here, so
-# dropping these re-exports breaks nothing in the repository. Since step 1b every read
+# tests/unit/test_patch_targets_are_live.py refuses a new read through here and a
+# patch here of a name this module's own code does not load, so dropping these
+# re-exports breaks nothing in the repository. Since step 1b every read
 # here goes through the UpstreamReader a layer is given, so a test hands its stub
 # reader to the function it calls instead of patching a fetcher
 # (tests/_upstream_stub.py).

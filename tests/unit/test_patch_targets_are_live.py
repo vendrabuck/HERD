@@ -9,7 +9,8 @@ nats_consumer when it runs. Once `_fetch_device` moved to
 to re-export it: the patch still succeeds, nothing calls the patched name, and the
 test passes while the real function runs. The same holds on the module that DEFINES a
 name when its own code never calls it and every caller holds a copy taken by a
-module-level `from <module> import <name>`. This guard refuses such a patch.
+`from <module> import <name>` written outside any def. This guard refuses such a
+patch.
 
 Pure AST, no imports of the scanned code. Scanned: for each service directory
 `services/<svc>/` that has both `app/` and `tests/`, every `*.py` under `tests/`,
@@ -32,9 +33,11 @@ forms:
 - `patch.object(<module>, "<name>", ...)` (`mocker.patch.object` too), positional or
   with the keywords `target=` and `attribute=`, where `"<name>"` is a string literal
   or a module-level string constant of the test file;
-- `<anything>.setattr(<module>, "<name>", ...)` (pytest's `monkeypatch`, a
-  `MonkeyPatch.context()`), positional or with the keywords `target=` and `name=`,
-  and the builtin `setattr(<module>, "<name>", value)`.
+- `<anything>.setattr(<module>, "<name>", ...)` and `<anything>.delattr(<module>,
+  "<name>")` (pytest's `monkeypatch`, a `MonkeyPatch.context()`), positional or with
+  the keywords `target=` and `name=`, and the builtins `setattr(<module>, "<name>",
+  value)` and `delattr(<module>, "<name>")`, with `"<name>"` read as for
+  `patch.object`.
 
 `<module>` is a module expression: a name the file binds to an indexed module with
 `from x import y`, `from x import y as z`, or `import x.y as z`, anywhere in the file;
@@ -45,49 +48,70 @@ at the longest prefix that is an indexed module; a string with more than one par
 after that prefix (`app.services.nats_consumer.httpx.AsyncClient`, which patches an
 attribute of the shared httpx module) is not judged.
 
-A target `<module>.<name>` is refused when `<module>` binds `<name>` in its module
-body (an import, a def, a class, or an assignment; the last binding in source order
-wins) and none of these looks it up there:
+A module binds a name at run time when its module body binds it (an import, a def, a
+class, or an assignment) or a statement nested under a module-level `if`, `try`,
+`with`, or loop does, never inside a def or a class, and never in the body of an
+`if TYPE_CHECKING:` (`TYPE_CHECKING` or `<anything>.TYPE_CHECKING`; its `else`
+counts), which does not run.
+
+A target `<module>.<name>` is refused when `<module>` binds `<name>` at run time and
+none of these looks it up there:
 
 - the module's own code: any `Name` load of `<name>` anywhere in the module;
-- a `from <module> import <name>` in any indexed module that is not written directly
-  in its module body: one inside a function reads the attribute each time it runs,
-  while one in the module body takes a copy once, which the patch never reaches;
+- a `from <module> import <name>` written inside a def (at any depth) of any indexed
+  module: it reads the attribute each time the def runs. One written anywhere else
+  (the module body, under a module-level `if`, `try`, `with`, or loop, or in a class
+  body) runs once and takes a copy, which the patch never reaches;
 - in any indexed module, an attribute read `<module expression>.<name>`, a
   `getattr(<module expression>, "<name>")` with a string literal name, or
   `importlib.import_module("<module>").<name>` (`import_module` imported bare too)
   with a string literal module, the module expressions read as above (relative
   imports resolved).
 
-A name the module does not bind in its module body is not judged by that rule. The
-failure message says, for each refused target, where the module's binding of the name
-comes from and which targets the scan finds looked up for the same object (each
-module that binds it and looks it up there).
+So a patch on the module that defines a name is refused when its own code never loads
+the name and every other module that reads it holds a copy. A name the module does not
+bind at run time is not judged by that rule. The failure message says, for each
+refused target, where the module's binding of the name comes from (the last binding
+in its module body in source order, or that it binds the name only under a
+module-level `if`, `try`, `with`, or loop) and which targets the scan finds looked up
+for the same object: each module that binds it in its module body and looks it up
+there, except a target the re-export rule below refuses. It never names a target the
+scan judges dead.
 
 Two more rules, over the same targets and indexes:
 
-- Every patch target names something: a name its module binds at module scope (also
-  under a module-level `if`, `try`, `with`, or loop, such as `if TYPE_CHECKING:`;
-  never a name bound only inside a def or a class), a submodule, or any name of a
-  module with a module-level `__getattr__`. A target whose name moved or was renamed
-  fails when it runs, but with `create=True` or `raising=False` it stands in for
-  nothing, and in a suite that skips here (the live-Postgres suites) it fails nowhere
-  until a gate runs it; this rule fails on every such target in every run.
-- No module reads a name moved into `app.services.wiring` (SPLIT_PACKAGE, the #1341
-  split) through a module outside the package that imports it from there to
-  re-export it (nats_consumer, for one release): no from-import of it from that
-  module, anywhere in a file; no attribute read or `getattr` of it on that module;
-  and no patch target naming it there. Read in the indexed modules and in the tests.
-  Each importer names the defining module, so a move step repoints every importer in
-  the same change, and dropping the re-exports breaks nothing. A submodule of the
-  package imported into that module is not a moved name.
+- Every patch target names something: a name its module binds at run time, a
+  submodule, or any name of a module with a module-level `__getattr__`. A target
+  whose name moved or was renamed fails when it runs, but with `create=True` or
+  `raising=False` it stands in for nothing, and in a suite that skips here (the
+  live-Postgres suites) it fails nowhere until a gate runs it; this rule fails on
+  every such target in every run. A name bound only under `if TYPE_CHECKING:`
+  (nats_consumer's `ParkHolds`) names nothing at run time, so it fails here too.
+- The re-export rule. A moved name of a module M is a name that M, a module outside
+  `app.services.wiring` (SPLIT_PACKAGE, the #1341 split), binds in its module body
+  with a from-import from a module of the package, and that is not a submodule
+  (nats_consumer's re-exports of the names moved to `app.services.wiring.upstream`
+  in step 1, and the names it imports from there and calls itself). In the indexed
+  modules and in the tests, the rule refuses every read of a moved name through M: a
+  from-import of it from M, anywhere in a file, and an attribute read of it on M or a
+  `getattr` of it there with a string literal name; read it from the module that
+  defines it, which names the same object. It refuses a patch target `M.<name>` of a
+  moved name only when no code of M itself loads the name: when M's own code loads
+  its copy (nats_consumer's `_verify_reservation_event` calls `get_internal`,
+  wiring_retry_service calls `open_reader`), a patch of `M.<name>` is the one patch
+  that reaches that code, while a patch on the module the name was copied from
+  stands in for nothing there, so the patch on M is allowed. The failure message for
+  a refused patch target names the targets the scan finds looked up, as the first
+  rule's does. So each move step repoints every importer in the same change, and
+  dropping the names M only re-exports (binds and never loads) breaks nothing.
 
 Limits. The scan reads the source; it does not run it:
 
 - A name loaded anywhere in the module counts as looked up, even when the load is a
   local variable of the same name or sits in code no test reaches, and a module
   alias counts in the whole file whatever scope binds it, so a dead patch can be
-  missed but a live one is never refused by these.
+  missed but a live one is never refused by these. The same holds for the re-export
+  rule's allowance: a load of the name anywhere in M allows a patch of it on M.
 - A name looked up in more than one module (from #1341 step 1 until step 1b,
   `_fetch_template` was called both from nats_consumer and from
   `_FetchContext.get_template` in `app.services.wiring.upstream`): a patch on either
@@ -104,19 +128,30 @@ Limits. The scan reads the source; it does not run it:
   `vars(module)` or `module.__dict__`, `getattr` or `import_module` with a name built
   at run time, a relative name in `import_module`, `__import__`.
 - Test spellings not read: a target built at run time (an f-string, `%` or `.format`,
-  a concatenation, a name from a table such as `NAMES[layer]`); an owner that is
-  `sys.modules[...]`, a fixture parameter, or any variable not bound by an import; the
-  keyword attributes of `patch.multiple`; an attribute assigned directly
-  (`nats_consumer._fetch_device = fake`); `monkeypatch.delattr` with an owner object;
-  a module bound by `importlib`, a relative import, or a star import in the test file.
+  a concatenation); `patch.object`, `setattr`, or `delattr` whose name is neither a
+  string literal nor a module-level string constant, such as a name from a table
+  (`patch.object(nats_consumer, APPLY_NAMES[layer], ...)` in
+  services/execution/tests/test_wiring_retry_upstream_isolation.py) or a loop
+  variable (`patch.object(module, reader_name, ...)` in
+  services/execution/tests/test_wiring_pass_park_holds.py, whose owner is a variable
+  too); an owner that is `sys.modules[...]`, a fixture parameter, or any variable not
+  bound by an import, such as a module held in a variable
+  (`mod = importlib.import_module(...)`), whose attribute reads are not read either;
+  the keyword attributes of `patch.multiple`; an attribute assigned directly
+  (`nats_consumer._fetch_device = fake`); a `getattr` with a name held in a variable,
+  and `hasattr`; a module bound by `importlib`, a relative import, or a star import in
+  the test file.
+- A star import in an indexed module (`from app.models import *` in the cabling and
+  execution `app.main`) binds no name the scan reads, so a patch of a name it brings
+  in is refused by the names-something rule and not judged by the first.
 - A string literal that is exactly a refused `<module>.<name>` is refused even when
   the test does not patch with it (a log assertion, a docstring of only that text).
-- A binding nested under a module-level `if`, `try`, `with`, or loop
-  (`if TYPE_CHECKING:`) is not read as a binding by the first rule, so a patch of that
-  name on that module is not judged there; an import nested that way is read as a
-  lookup of the module it imports from, which can only let a patch pass. The
-  names-something rule does read it as a binding; it does not read a name bound only
-  by a module-level `match` statement or a walrus, which can only refuse.
+- A name bound only by a module-level `match` statement or a walrus is not read as a
+  binding: the first rule does not judge it, which can only let a patch pass, and the
+  names-something rule refuses it, which can only refuse. A copy taken by a
+  from-import nested under a module-level `if`, `try`, `with`, or loop, or in a class
+  body, is not listed among the targets of a failure message (only module-body
+  bindings are), so a message can leave out a live target.
 - The re-export rule judges only the spellings it lists, with the module expressions
   and the test spellings read as above; it does not read
   `importlib.import_module("<module>").<name>`, a module held in a variable, or
@@ -244,11 +279,23 @@ _COMPOUND = (
 )
 
 
+def _is_type_checking(test: ast.expr) -> bool:
+    """`TYPE_CHECKING` or `<anything>.TYPE_CHECKING`: a test false at run time."""
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return isinstance(test, ast.Name) and test.id == "TYPE_CHECKING"
+
+
 def _scope_bound(body: list[ast.stmt]) -> set[str]:
-    """Every name a module binds at module scope, also under a module-level `if`,
-    `try`, `with`, or loop (`if TYPE_CHECKING:`), never inside a def or a class."""
+    """Every name a module binds at module scope when it runs, also under a
+    module-level `if`, `try`, `with`, or loop, never inside a def or a class, and
+    never in the body of an `if TYPE_CHECKING:` (its `else` counts), which does not
+    run."""
     names: set[str] = set()
     for node in body:
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            names |= _scope_bound(node.orelse)
+            continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 names.add(alias.asname or alias.name.split(".")[0])
@@ -336,7 +383,16 @@ class AppIndex:
                     bound[name] = None
         self.bound[module] = bound
         self.scope_bound[module] = _scope_bound(tree.body)
-        top_level = set(map(id, tree.body))
+        # A from-import inside a def reads the attribute each time the def runs; one
+        # anywhere else (the module body, under a module-level `if`, `try`, `with`, or
+        # loop, or in a class body) runs once and takes a copy.
+        in_function = {
+            id(sub)
+            for func in ast.walk(tree)
+            if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for sub in ast.walk(func)
+            if isinstance(sub, ast.ImportFrom)
+        }
         aliases = _module_aliases(
             tree, self.trees, lambda node: _from_source(module, is_package, node)
         )
@@ -351,7 +407,7 @@ class AppIndex:
                     if f"{source}.{alias.name}" in self.trees:
                         continue  # a submodule: reads of its attributes count below
                     self.reads.append((module, node.lineno, source, alias.name))
-                    if id(node) not in top_level:
+                    if id(node) in in_function:
                         reads.add((source, alias.name))
             elif isinstance(node, ast.Attribute):
                 base = _module_path(node.value, aliases)
@@ -384,8 +440,12 @@ class AppIndex:
         return name in self.loaded[module] or (module, name) in self.read_at_run_time
 
     def is_dead(self, module: str, name: str) -> bool:
-        """True when `module` binds `name` and nothing looks it up there."""
-        if name not in self.bound.get(module, {}):
+        """True when `module` binds `name` at module scope when it runs (in its module
+        body, or only under a module-level `if`, `try`, `with`, or loop) and nothing
+        looks it up there."""
+        if name not in self.bound.get(module, {}) and name not in self.scope_bound.get(
+            module, set()
+        ):
             return False
         return not self.looked_up(module, name)
 
@@ -412,6 +472,14 @@ class AppIndex:
             return source
         return None
 
+    def refuses_patch(self, module: str, name: str) -> str | None:
+        """The module of SPLIT_PACKAGE named by `re_exported_from_split` when a patch
+        of `module.name` is refused for it: when no code of `module` itself loads
+        `name`. A module whose own code loads its copy is the one place a patch
+        reaches that code, so that patch is allowed."""
+        source = self.re_exported_from_split(module, name)
+        return source if source and name not in self.loaded[module] else None
+
     def origin(self, module: str, name: str) -> tuple[str, str]:
         """Where `module.name` comes from, following module-body from-imports."""
         for _ in range(len(self.trees)):
@@ -422,19 +490,40 @@ class AppIndex:
         return module, name
 
     def lookups(self, module: str, name: str) -> list[str]:
-        """Every live target `<module>.<name>` bound to the same object."""
+        """Every live target `<module>.<name>` bound to the same object in a module
+        body that the re-export rule does not refuse as a patch target."""
         source = self.origin(module, name)
         return sorted(
             f"{other}.{local}"
             for other, names in self.bound.items()
             for local in names
-            if self.origin(other, local) == source and self.looked_up(other, local)
+            if self.origin(other, local) == source
+            and self.looked_up(other, local)
+            and not self.refuses_patch(other, local)
+        )
+
+    def where_to_patch(self, module: str, name: str) -> str:
+        """The live targets for the object `module.name` names, for a message."""
+        targets = self.lookups(module, name)
+        if targets:
+            return (
+                "the scan finds it looked up as " + ", ".join(targets) + "; patch each "
+                "of these that the code under test reaches"
+            )
+        return (
+            "the scan finds no module that looks it up (see Limits in the docstring); "
+            "patch it where the code the test reaches looks it up"
         )
 
     def explain(self, module: str, name: str) -> str:
         """Why `module.name` is refused, and where to patch instead."""
-        binding = self.bound[module][name]
-        if binding is None:
+        binding = self.bound[module].get(name, False)
+        if binding is False:
+            why = (
+                f"{module} binds {name} only under a module-level if, try, with, or "
+                "loop, and no code looks it up there"
+            )
+        elif binding is None:
             why = (
                 f"{module} defines {name}, but no code looks it up there: its own code "
                 "never reads it, and any other module that reads it took a copy with a "
@@ -449,15 +538,7 @@ class AppIndex:
             )
         else:
             why = f"{module} imports the module {binding[0]}, and no code looks it up there"
-        targets = self.lookups(module, name)
-        where = (
-            "the scan finds it looked up as " + ", ".join(targets) + "; patch each of "
-            "these that the code under test reaches"
-            if targets
-            else "the scan finds no module that looks it up (see Limits in the "
-            "docstring); patch it where the code the test reaches looks it up"
-        )
-        return f"{why}; {where}"
+        return f"{why}; {self.where_to_patch(module, name)}"
 
     def split(self, dotted: str) -> tuple[str, str] | None:
         """`(module, name)` for `<indexed module>.<name>`; None for anything else."""
@@ -533,7 +614,7 @@ def patch_targets(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
             )
             if owner_name == "patch":
                 add_object(node.lineno, argument(node, 0, "target"), argument(node, 1, "attribute"))
-        elif called == "setattr":
+        elif called in ("setattr", "delattr"):
             add_object(node.lineno, argument(node, 0, "target"), argument(node, 1, "name"))
         elif _is_patch_of_contents(node):
             for keyword in ("in_dict", "target"):
@@ -549,8 +630,9 @@ def patch_targets(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
 
 def module_reads(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
     """Every `(line, module, name)` read of an indexed module's name the test source
-    writes besides its patch targets: a from-import (not of a submodule) and an
-    attribute read through a module expression."""
+    writes besides its patch targets: a from-import (not of a submodule), an
+    attribute read through a module expression, and `getattr(<module expression>,
+    "<name>")` with a string literal name."""
     tree = ast.parse(source)
     aliases = _module_aliases(tree, index.trees, lambda node: node.level == 0 and node.module)
     found: list[tuple[int, str, str]] = []
@@ -563,6 +645,17 @@ def module_reads(source: str, index: AppIndex) -> list[tuple[int, str, str]]:
             base = _module_path(node.value, aliases)
             if base in index.trees:
                 found.append((node.lineno, base, node.attr))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            base = _module_path(node.args[0], aliases)
+            if base in index.trees:
+                found.append((node.lineno, base, node.args[1].value))
     return found
 
 
@@ -641,13 +734,30 @@ def test_every_patch_target_names_something_its_module_binds():
 
 
 def _re_export_problems(where: str, reads, index: AppIndex) -> list[str]:
+    """A read of a moved name through a module outside SPLIT_PACKAGE that imports it
+    from the package: refused, with the defining module to read it from."""
     problems = []
     for line, module, name in reads:
         source = index.re_exported_from_split(module, name)
         if source:
             problems.append(
-                f"{where}:{line}: reads {name} through {module}, which only imports it "
-                f"from {source} to re-export it; read it from {source}"
+                f"{where}:{line}: reads {name} through {module}, which is outside "
+                f"{SPLIT_PACKAGE} and imports it from {source}; read it from {source}"
+            )
+    return problems
+
+
+def _re_export_patch_problems(where: str, targets, index: AppIndex) -> list[str]:
+    """A patch target `<module>.<name>` of such a moved name: refused unless the
+    module's own code loads the name, with the targets where code looks it up."""
+    problems = []
+    for line, module, name in targets:
+        source = index.refuses_patch(module, name)
+        if source:
+            problems.append(
+                f"{where}:{line}: patches {name} on {module}, which is outside "
+                f"{SPLIT_PACKAGE}, imports it from {source}, and whose own code never "
+                f"loads it; {index.where_to_patch(module, name)}"
             )
     return problems
 
@@ -662,16 +772,19 @@ def test_no_module_reads_a_moved_name_through_a_module_that_re_exports_it():
             problems += _re_export_problems(where, [(line, module, name)], index)
     for index, path, targets, reads in _test_files():
         judged += len(targets) + len(reads)
-        problems += _re_export_problems(path, targets + reads, index)
+        problems += _re_export_problems(path, reads, index)
+        problems += _re_export_patch_problems(path, targets, index)
     assert judged >= MIN_READS, (
         f"the scan judged {judged} reads, fewer than {MIN_READS}: it has stopped "
         "reading them; see AppIndex.reads and module_reads"
     )
     assert not problems, (
-        f"{len(problems)} read(s) of a name moved into {SPLIT_PACKAGE} go through a "
-        "module that re-exports it for one release (issue #1341): import each from the "
-        "module that defines it, so the re-export can be dropped and a later move "
-        "repoints every importer in the same change:\n" + "\n".join(sorted(set(problems)))
+        f"{len(problems)} read(s) or patch target(s) of a name moved into "
+        f"{SPLIT_PACKAGE} go through a module outside the package that imports it from "
+        "there (issue #1341): import each from the module that defines it, and patch it "
+        "where the code under test loads it, so the names that module only re-exports "
+        "can be dropped and a later move repoints every importer in the same change:\n"
+        + "\n".join(sorted(set(problems)))
     )
 
 
@@ -682,7 +795,8 @@ def _split_index() -> AppIndex:
             "app.services": "",
             "app.services.wiring": "",
             "app.services.wiring.upstream": (
-                "class Err(Exception):\n    pass\n\ndef fetch():\n    return 1\n"
+                "class Err(Exception):\n    pass\n\ndef fetch():\n    return 1\n\n"
+                "def check():\n    raise Err\n"
             ),
             "app.services.consumer": (
                 "from app.services.wiring.upstream import Err\n"
@@ -701,12 +815,32 @@ def _split_index() -> AppIndex:
                 "from app.services.wiring import upstream\n"
                 "from app.services.consumer import upstream as via_consumer\n"
             ),
+            "app.services.caller": (
+                "from app.services.wiring.upstream import fetch\n\ndef go():\n    return fetch()\n"
+            ),
         },
         frozenset({"app", "app.services", "app.services.wiring"}),
     )
 
 
-def test_a_moved_name_read_through_the_re_exporting_module_is_refused():
+SPLIT_TEST_SOURCE = (
+    "from unittest.mock import patch\n"
+    "from app.services import consumer\n"
+    "from app.services.consumer import Err, own\n"
+    "from app.services.wiring.upstream import fetch\n"
+    'patch("app.services.consumer.fetch")\n'
+    'patch.object(consumer, "Err")\n'
+    "consumer.fetch\n"
+    'patch("app.services.wiring.upstream.fetch")\n'
+    "consumer.own\n"
+    'getattr(consumer, "fetch")\n'
+    "getattr(consumer, NAME)\n"
+    'patch("app.services.caller.fetch")\n'
+    'patch("app.services.direct.fetch")\n'
+)
+
+
+def test_a_moved_name_read_through_a_module_outside_the_package_is_refused():
     index = _split_index()
     assert index.re_exported_from_split("app.services.consumer", "Err") == (
         "app.services.wiring.upstream"
@@ -732,25 +866,153 @@ def test_a_moved_name_read_through_the_re_exporting_module_is_refused():
         ("app.services.retry", "fetch"),
         ("app.services.vlan", "Err"),
     ]
-    test_source = (
-        "from unittest.mock import patch\n"
-        "from app.services import consumer\n"
-        "from app.services.consumer import Err, own\n"
-        "from app.services.wiring.upstream import fetch\n"
-        'patch("app.services.consumer.fetch")\n'
-        'patch.object(consumer, "Err")\n'
-        "consumer.fetch\n"
-        'patch("app.services.wiring.upstream.fetch")\n'
-        "consumer.own\n"
-    )
-    reads = module_reads(test_source, index) + patch_targets(test_source, index)
-    problems = _re_export_problems("t.py", reads, index)
+    # In a test: a from-import, an attribute read, and a getattr with a literal name
+    # (consumer's own code loading Err changes nothing for a read); a getattr with a
+    # name held in a variable is not read.
+    problems = _re_export_problems("t.py", module_reads(SPLIT_TEST_SOURCE, index), index)
     assert sorted(problems) == sorted(
-        f"t.py:{line}: reads {name} through app.services.consumer, which only imports "
-        f"it from app.services.wiring.upstream to re-export it; read it from "
-        "app.services.wiring.upstream"
-        for line, name in [(3, "Err"), (5, "fetch"), (6, "Err"), (7, "fetch")]
+        f"t.py:{line}: reads {name} through app.services.consumer, which is outside "
+        "app.services.wiring and imports it from app.services.wiring.upstream; read it "
+        "from app.services.wiring.upstream"
+        for line, name in [(3, "Err"), (7, "fetch"), (10, "fetch")]
     )
+
+
+def test_a_moved_name_is_patched_where_code_loads_it_never_where_it_is_only_copied():
+    index = _split_index()
+    targets = patch_targets(SPLIT_TEST_SOURCE, index)
+    assert sorted(line for line, *_ in targets) == [5, 6, 8, 12, 13]
+    # Refused: a module outside the package whose own code never loads the name.
+    # Allowed: consumer.Err (consumer's own `own` raises it, so this patch is the only
+    # one that reaches that code) and caller.fetch (caller's `go` calls its copy).
+    live = (
+        "the scan finds it looked up as app.services.caller.fetch; patch each of these "
+        "that the code under test reaches"
+    )
+    assert _re_export_patch_problems("t.py", targets, index) == [
+        f"t.py:{line}: patches fetch on {module}, which is outside app.services.wiring, "
+        "imports it from app.services.wiring.upstream, and whose own code never loads "
+        f"it; {live}"
+        for line, module in [(5, "app.services.consumer"), (13, "app.services.direct")]
+    ]
+    assert index.refuses_patch("app.services.consumer", "Err") is None
+    assert index.refuses_patch("app.services.caller", "fetch") is None
+    # The other direction: upstream defines fetch and never loads it, and every caller
+    # holds a copy, so a patch there stands in for nothing; rule 1 refuses it and names
+    # the live target, never consumer.fetch (read at run time only through refused
+    # reads, and refused as a patch target) and never itself.
+    assert index.is_dead("app.services.wiring.upstream", "fetch")
+    assert index.explain("app.services.wiring.upstream", "fetch") == (
+        "app.services.wiring.upstream defines fetch, but no code looks it up there: its "
+        "own code never reads it, and any other module that reads it took a copy with a "
+        f"module-level from-import; {live}"
+    )
+    assert not any(
+        index.is_dead(module, name)
+        for _, module, name in targets
+        if (module, name) in {("app.services.consumer", "Err"), ("app.services.caller", "fetch")}
+    )
+    # Loaded both by its own module and through a copy elsewhere: each patch reaches
+    # the calls written in its module, so both pass (a stated limit), and the message
+    # for a refused target names both.
+    assert not index.is_dead("app.services.wiring.upstream", "Err")
+    assert index.where_to_patch("app.services.vlan", "Err") == (
+        "the scan finds it looked up as app.services.consumer.Err, "
+        "app.services.wiring.upstream.Err; patch each of these that the code under "
+        "test reaches"
+    )
+
+
+def test_a_copy_taken_once_is_not_a_lookup_of_the_module_copied_from():
+    index = AppIndex(
+        {
+            "app": "",
+            "app.lib": (
+                "try:\n    from fastlib import thing\nexcept ImportError:\n"
+                "    def thing():\n        return 0\n\n"
+                "def helper():\n    return 1\n\ndef shared():\n    return 2\n\n"
+                "def in_class():\n    return 3\n"
+            ),
+            "app.user": (
+                "try:\n    from app.lib import helper\nexcept ImportError:\n"
+                "    helper = None\n"
+                "from app.lib import thing\n\n"
+                "def run():\n    return helper(), thing()\n"
+            ),
+            "app.klass": "class K:\n    from app.lib import in_class\n",
+            "app.late": "def run():\n    from app.lib import shared\n    return shared()\n",
+        },
+        frozenset({"app"}),
+    )
+    # A from-import under a module-level `try` or in a class body runs once: a copy.
+    assert index.is_dead("app.lib", "helper")
+    assert index.is_dead("app.lib", "in_class")
+    # One inside a def reads the attribute each time it runs.
+    assert not index.is_dead("app.lib", "shared")
+    # A name the defining module binds only under a module-level `try` is judged too.
+    assert "thing" not in index.bound["app.lib"]
+    assert index.is_dead("app.lib", "thing")
+    assert index.explain("app.lib", "thing") == (
+        "app.lib binds thing only under a module-level if, try, with, or loop, and no "
+        "code looks it up there; the scan finds it looked up as app.user.thing; patch "
+        "each of these that the code under test reaches"
+    )
+    # The copies their own code loads are live.
+    assert not index.is_dead("app.user", "helper")
+    assert not index.is_dead("app.user", "thing")
+
+
+def _execution_index() -> AppIndex:
+    return next(index for tests, index in _suites() if tests == SERVICES / "execution" / "tests")
+
+
+def test_the_real_tree_allows_a_patch_where_the_code_loads_its_copy():
+    """The two cases the step 1 review proved at run time: patching get_internal on
+    nats_consumer reaches `_verify_reservation_event` (it calls nats_consumer's copy),
+    patching it on wiring.upstream does not; the same for open_reader on
+    wiring_retry_service."""
+    index = _execution_index()
+    nc, up = "app.services.nats_consumer", "app.services.wiring.upstream"
+    retry = "app.services.wiring_retry_service"
+    source = (
+        f'patch("{nc}.get_internal")\n'
+        f'patch("{retry}.open_reader")\n'
+        f'patch("{nc}.open_reader")\n'
+        f'patch("{nc}.ParkHolds", create=True)\n'
+        f'patch("{nc}._fetch_device")\n'
+        f'patch("{up}.open_reader")\n'
+        f"from {nc} import get_internal\n"
+    )
+    targets = patch_targets(source, index)
+    assert len(targets) == 6
+    live = targets[:3]
+    for _, module, name in live:
+        assert index.re_exported_from_split(module, name) == up, (module, name)
+        assert not index.is_dead(module, name), (module, name)
+        assert index.resolves(module, name), (module, name)
+    assert _re_export_patch_problems("t.py", live, index) == []
+    # A name nats_consumer binds only under `if TYPE_CHECKING:` names nothing at run
+    # time, even with create=True.
+    assert not index.resolves(nc, "ParkHolds")
+    # A name nats_consumer only re-exports: refused, pointing at upstream, which loads
+    # it in its own code.
+    assert _re_export_patch_problems("t.py", [targets[4]], index) == [
+        f"t.py:5: patches _fetch_device on {nc}, which is outside app.services.wiring, "
+        f"imports it from {up}, and whose own code never loads it; the scan finds it "
+        f"looked up as {up}._fetch_device; patch each of these that the code under "
+        "test reaches"
+    ]
+    # open_reader on upstream: no upstream code loads it and every caller holds a copy.
+    assert index.is_dead(up, "open_reader")
+    where = index.explain(up, "open_reader").split("; ", 1)[1]
+    assert f"{nc}.open_reader" in where
+    assert f"{retry}.open_reader" in where
+    assert f"{up}.open_reader" not in where
+    # The read stays refused: a test imports get_internal from upstream.
+    assert _re_export_problems("t.py", module_reads(source, index), index) == [
+        f"t.py:7: reads get_internal through {nc}, which is outside app.services.wiring "
+        f"and imports it from {up}; read it from {up}"
+    ]
 
 
 def test_a_patch_target_resolves_only_to_what_its_module_binds():
@@ -758,8 +1020,11 @@ def test_a_patch_target_resolves_only_to_what_its_module_binds():
         {
             "app": "",
             "app.mod": (
-                "import os\nfrom typing import TYPE_CHECKING\n"
-                "if TYPE_CHECKING:\n    from app.other import Hint\n"
+                "import os\nimport typing\nfrom typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n    from app.other import Hint, Twice\n"
+                "else:\n    Alt = object\n"
+                "if typing.TYPE_CHECKING:\n    from app.other import Typed\n"
+                "Twice = int\n"
                 "try:\n    import fast as speedy\nexcept ImportError:\n    speedy = None\n"
                 "for LOOP in ():\n    pass\n"
                 "with open(os.devnull) as HANDLE:\n    pass\n"
@@ -768,21 +1033,39 @@ def test_a_patch_target_resolves_only_to_what_its_module_binds():
                 "class C:\n    attr = 3\n"
             ),
             "app.lazy": "def __getattr__(name):\n    return name\n",
-            "app.other": "Hint = int\n",
+            "app.other": "Hint = Twice = Typed = int\n",
         },
         frozenset({"app"}),
     )
-    for name in ("os", "TYPE_CHECKING", "Hint", "speedy", "LOOP", "HANDLE", "CONST", "f", "C"):
+    # Twice is also bound at run time outside the `if TYPE_CHECKING:`, and Alt in its
+    # `else`, which runs.
+    for name in (
+        "os",
+        "TYPE_CHECKING",
+        "Twice",
+        "Alt",
+        "speedy",
+        "LOOP",
+        "HANDLE",
+        "CONST",
+        "f",
+        "C",
+    ):
         assert index.resolves("app.mod", name), name
-    # Bound only inside a def or a class, or nowhere: the patch names nothing.
-    for name in ("inner", "attr", "gone", "fast"):
+    # Bound only inside a def or a class, only in the body of an `if TYPE_CHECKING:`
+    # (either spelling), which never runs, or nowhere: the patch names nothing.
+    for name in ("inner", "attr", "Hint", "Typed", "gone", "fast"):
         assert not index.resolves("app.mod", name), name
     # A submodule, and any name of a module with a module-level __getattr__.
     assert index.resolves("app", "mod")
     assert index.resolves("app.lazy", "anything")
-    found = patch_targets('patch("app.mod.gone")\npatch("app.mod.f")\n', index)
+    found = patch_targets(
+        'patch("app.mod.gone")\npatch("app.mod.f")\npatch("app.mod.Hint", create=True)\n',
+        index,
+    )
     assert [(line, name) for line, _, name in found if not index.resolves("app.mod", name)] == [
-        (1, "gone")
+        (1, "gone"),
+        (3, "Hint"),
     ]
 
 
@@ -949,9 +1232,12 @@ def test_the_scan_reads_each_patch_spelling():
         "import app.consumer\n"
         'monkeypatch.setattr(app.consumer, "fetch", value=None)\n'
         'monkeypatch.setattr(target=nc, name="fetch", value=None)\n'
+        'monkeypatch.delattr(nc, "fetch")\n'
+        'delattr(consumer, "fetch")\n'
+        'monkeypatch.delattr(target=nc, name="fetch")\n'
     )
     found = patch_targets(source, index)
-    assert sorted(line for line, *_ in found) == [*range(6, 15), 16, 17]
+    assert sorted(line for line, *_ in found) == [*range(6, 15), *range(16, 21)]
     assert {(module, name) for _, module, name in found} == {("app.consumer", "fetch")}
     # Refused, then, for the module that only re-exports `fetch`.
     assert all(index.is_dead(module, name) for _, module, name in found)
