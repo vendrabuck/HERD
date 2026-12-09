@@ -233,8 +233,20 @@ async def test_the_shipped_address_space_reads_the_widest_honest_walk():
 async def test_a_child_killed_mid_read_is_the_fixed_refusal(tmp_path, monkeypatch, sig):
     """The child is killed while it reads a member (the kernel's out-of-memory killer
     or the hard CPU limit sends SIGKILL; C code whose allocation failed may end with
-    SIGSEGV): the read is the fixed "ended by the kernel" 400, and the child is gone."""
-    prelude = f"def die(*a, **k):\n    os.kill(os.getpid(), {int(sig)})\nchild._read_member = die\n"
+    SIGSEGV): the read is the fixed "ended by the kernel" 400, and the child is gone.
+    The child sets the signal to its default action and unblocks it before sending it
+    (SIGKILL cannot be caught, ignored, or blocked), so the result does not depend on
+    the disposition or the signal mask the test process passed on."""
+    reset = (
+        ""
+        if sig == signal.SIGKILL
+        else f"    signal.signal({int(sig)}, signal.SIG_DFL)\n"
+        f"    signal.pthread_sigmask(signal.SIG_UNBLOCK, [{int(sig)}])\n"
+    )
+    prelude = (
+        f"def die(*a, **k):\n{reset}    os.kill(os.getpid(), {int(sig)})\n"
+        "child._read_member = die\n"
+    )
     monkeypatch.setattr(extractor, "_TGZ_CHILD_PATH", child_wrapper(tmp_path, prelude))
     children = live_children()
     with pytest.raises(TgzLimitRefusal) as exc:

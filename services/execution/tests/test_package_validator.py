@@ -251,7 +251,9 @@ def test_metadata_the_json_parser_refuses_reports_the_parser_message():
 # A metadata file that is not UTF-8, one nested deeper than the JSON parser allows
 # (built as a string, so the test never builds the deep object), and a directory in
 # the file's place: each is reported by class name, with the exception's text in the
-# log message and not in the report.
+# log message and not in the report. The deep case's text is the part every supported
+# interpreter shares: 3.12 says `maximum recursion depth exceeded while decoding a JSON
+# array ...`, 3.14 says `Stack overflow (used <n> kB) while decoding a JSON array ...`.
 _UNREADABLE_METADATA = [
     pytest.param(
         {"driver_metadata.json": b"\xff\xfe{}"},
@@ -262,7 +264,7 @@ _UNREADABLE_METADATA = [
     pytest.param(
         {"driver_metadata.json": "[" * 100_000 + "]" * 100_000},
         "RecursionError",
-        "maximum recursion depth",
+        "while decoding a JSON array",
         id="nested_too_deep",
     ),
     pytest.param(
