@@ -1594,7 +1594,9 @@ the package validation report leaves such a schema out the same way.
 
 What a published schema may be (CFG-SCHEMA-16). A schema past any of these bounds is
 not stored when your driver is loaded (one WARNING naming the driver and the bound),
-and a schema past one is never used to judge a config: the registry judges instead.
+the package validation report leaves it out of its schema section with the bound's
+text as the error, and a schema past one is never used to judge a config: the
+registry judges instead.
 
 | Bound | Limit |
 |---|---|
@@ -1613,25 +1615,33 @@ largest registry schema is 1,216 bytes with 23 objects and 79 values.
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):
 
-- Judging one config with your schema is held to a fixed budget of 100,000 steps of
-  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`); a step is roughly one
-  keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
-  one more per 64 characters of the reference), or one error it reports, which also
-  costs the size of the config value and of the keyword's value it can show
-  (`herd_common.device_config` has the exact count). A config that needs more is
-  judged by the registry instead, with the WARNING
-  `published schema could not judge the config within 100000 steps`; other configs
-  are still judged by your schema. The FRR management driver's largest config costs
-  under 2,100 steps. Combinators that each try several subschemas (`anyOf`, `oneOf`)
-  nested through `$ref`s multiply their cost per level.
+- Judging one config with your schema is held to a fixed budget of 200,000 steps of
+  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`) and to one second of
+  processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one keyword
+  evaluated, one entry of a list or object it walks, one `$ref` followed (and more
+  for a long reference or one with many `/` segments), one `false` subschema entered,
+  or one error it reports, which also costs the size of the config value and of the
+  keyword's value it can show (`herd_common.device_config` has the exact count). A
+  config whose judgment passes the step budget or the time bound is judged by the
+  registry instead, with the WARNING
+  `published schema could not judge the config within 200000 steps` or
+  `published schema could not judge the config within 1000 milliseconds of processor
+  time`; other configs are still judged by your schema. The FRR management driver's
+  largest config costs under 2,100 steps; switch schemas of a few kilobytes judged
+  configs of about 250 KB in 130,000 to 203,000 steps, so a config that large may be
+  judged by the registry.
+  Each subschema a combinator tries costs its own steps, so combinators that try
+  several subschemas (`anyOf`, `oneOf`) nested through `$ref`s multiply their cost per
+  level: two branches at each of 13 levels already cost about 180,000 steps.
 - `pattern` values and `patternProperties` names are regular expressions in the RE2
-  syntax (https://github.com/google/re2/wiki/Syntax), matched by RE2 in time linear
-  in the text, and they must also compile in Python's `re`, which the schema check
-  uses. Not supported: backreferences (`\1`, `(?P=name)`), lookahead and lookbehind
-  (`(?=`, `(?!`, `(?<=`, `(?<!`), atomic groups (`(?>`), possessive quantifiers
-  (`a++`, `a*+`), `\Z` (use `$`), comments (`(?#...)`), `\uXXXX` escapes (write the
-  character itself), and a repetition count above 1000. A schema holding such a
-  pattern is unusable for every config
+  syntax (https://github.com/google/re2/wiki/Syntax), compiled and matched by RE2 in
+  time linear in the text; Python's `re` never reads them, so a pattern only it
+  refuses, such as `\p{Greek}`, is fine. Not supported: backreferences (`\1`,
+  `(?P=name)`), lookahead and lookbehind (`(?=`, `(?!`, `(?<=`, `(?<!`), atomic groups
+  (`(?>`), possessive quantifiers (`a++`, `a*+`), `\Z` (use `$`), comments
+  (`(?#...)`), `\uXXXX` escapes (write the character itself), and a repetition count
+  above 1000. A schema holding such a pattern anywhere the schema check reads one
+  (also under `dependencies`) is unusable for every config
   (`published schema uses a pattern outside the supported syntax`), and so is one whose
   patterns compile to more than 20,000 RE2 instructions together (a counted
   repetition such as `.{200}` costs about 8 instructions per count).
@@ -1654,8 +1664,8 @@ What a published schema may use, and what judging a config with it may cost
 - A match costs steps in proportion to (1 + the text's length in bytes) times the
   pattern's compiled size, so bound a string's length with `maxLength` rather than
   with a counted repetition: `^(ip|ipv6) route .{1,200}$` over 100 lines of 199
-  characters is judged (about 71,500 steps), while `.{1,500}` over 100 lines of 512
-  characters costs about 454,000 and is judged by the registry.
+  characters is judged (about 142,000 steps), while `.{1,500}` over 100 lines of 512
+  characters costs about 906,000 and is judged by the registry.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
   kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key

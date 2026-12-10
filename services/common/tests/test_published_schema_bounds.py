@@ -259,8 +259,8 @@ def test_the_real_schemas_are_far_inside_every_bound():
 
 @pytest.fixture
 def nothing_else_runs(monkeypatch):
-    """The cleaning, RE2's compile, and the schema check (which compiles patterns with
-    Python's `re`) raise if anything calls them."""
+    """The cleaning, RE2's compile, and the schema check raise if anything calls
+    them."""
 
     def _forbidden(*args, **kwargs):
         raise AssertionError("work was done on a schema past a bound")
@@ -288,6 +288,36 @@ def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_run
     _assert_refused(schema, text)
 
 
+@pytest.mark.parametrize(
+    ("schema", "text"),
+    [
+        (_with_objects(MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS),
+        (_with_values(MAX_VALUES + 1), SCHEMA_TOO_MANY_VALUES),
+        ({"title": "a" * (MAX_STRING + 1)}, SCHEMA_STRING_TOO_LONG),
+        ({"x-big": 2**MAX_INTEGER_BITS}, SCHEMA_INTEGER_TOO_LARGE),
+        (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),
+        ({"x-big": "a" * 900, "x-more": ["a" * 900] * 80}, SCHEMA_TOO_LARGE),
+    ],
+    ids=["objects", "values", "string", "integer", "patterns", "size-past-the-lower-bound"],
+)
+def test_the_json_text_is_written_only_for_a_schema_the_walk_passed(monkeypatch, schema, text):
+    """The walk runs first: a schema it refuses is never written as JSON text, and one
+    it passes is written once."""
+    written: list[Any] = []
+    real = json.dumps
+
+    def _recording(value: Any, *args: Any, **kwargs: Any) -> str:
+        written.append(value)
+        return real(value, *args, **kwargs)
+
+    monkeypatch.setattr(device_config.json, "dumps", _recording)
+    assert published_schema_text(schema) == (None, text)
+    assert written == []
+    passing = {"title": MARKER}
+    assert published_schema_text(passing) == (real(passing), None)
+    assert written == [passing]
+
+
 # --- Reading is memoized by the schema's JSON text ----------------------------------
 
 
@@ -297,9 +327,9 @@ def checks(monkeypatch):
     calls: list[int] = []
     real = jsonschema.Draft202012Validator.check_schema
 
-    def _counting(schema):
+    def _counting(schema, **kwargs):
         calls.append(1)
-        return real(schema)
+        return real(schema, **kwargs)
 
     monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", _counting)
     return calls

@@ -51,9 +51,11 @@ logger = logging.getLogger(__name__)
 
 # How deep a driver's published config schema may nest, the schema itself being level
 # 1 (CFG-SCHEMA-14, issue #1905). The package validation report shows a published
-# schema as present up to `recipe_result.REPORT_MAX_DEPTH` levels and leaves out a
-# deeper one (CFG-VAL-9), so the load captures exactly the schemas that report shows:
-# this is that bound, one level over a stored JSON object's, and
+# schema as present up to `recipe_result.REPORT_MAX_DEPTH` levels and within the
+# structural bounds of a published schema (`published_schema_text`, CFG-SCHEMA-16),
+# and leaves out any other (CFG-VAL-9); the load applies the same two checks, so it
+# captures exactly the schemas that report shows. This is that depth bound, one level
+# over a stored JSON object's, and
 # `test_config_schema_depth.py` holds the two equal (recipe_result imports
 # execution_service, which imports this module, so it cannot be imported here). The
 # deepest schema HERD ships nests 7 levels (the Layer 3 registry entry), and the one

@@ -236,32 +236,48 @@ def test_a_pointer_to_a_boolean_schema_is_followed():
         _judge(schema, {"hostname": "r1"})
 
 
-# A repetition count past the regex engine's limit: Python's `re.compile` raises
-# OverflowError for it, not the `re.error` the library's regex format check catches.
-# RE2 reads a count too large to hold as literal text and compiles the pattern, so the
-# schema check meets it, as a `pattern`, as a `patternProperties` key, and under
-# `dependencies`, a place only the schema check reads in a draft 2020-12 schema.
-COULD_NOT_READ_OVERFLOW = COULD_NOT_READ.format("OverflowError")
-UNCOMPILABLE = {
-    "pattern": (
-        {"properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}}},
-        COULD_NOT_READ_OVERFLOW,
-    ),
-    "pattern-property": ({"patternProperties": {"a{4294967296}": {}}}, COULD_NOT_READ_OVERFLOW),
-    "pattern-under-dependencies": (
-        {"dependencies": {"hostname": {"pattern": "a{4294967296}"}}},
-        COULD_NOT_READ_OVERFLOW,
-    ),
+# Patterns RE2 compiles and Python's `re` does not: a repetition count too large to
+# hold, which RE2 reads as literal text (Python's `re` raises OverflowError for it), and
+# a Unicode class, which Python's `re` refuses. No published pattern is compiled by
+# Python's `re` (CFG-SCHEMA-5, CFG-SCHEMA-15), so each is read, as a `pattern`, as a
+# `patternProperties` key, and under `dependencies`, a place only the schema check
+# reads in a draft 2020-12 schema, and judged with RE2's meaning where the config
+# reaches it.
+RE2_ONLY = {
+    "count-past-the-engines-limit": ("a{4294967296}", "a{4294967296}", "a"),
+    "unicode-class": ("^\\p{Greek}+$", "\u03b1\u03b2", "ab"),
 }
 
 
-@pytest.mark.parametrize(("schema", "text"), list(UNCOMPILABLE.values()), ids=list(UNCOMPILABLE))
-@pytest.mark.parametrize("config", [{"hostname": "r1"}, {"vlan": 1}], ids=["reaches", "misses"])
-def test_a_pattern_the_check_cannot_compile_is_unusable(schema, text, config):
-    """Read before any config is judged, so it is unusable whatever the config holds."""
-    with pytest.raises(PublishedSchemaError) as exc:
-        _judge(_titled(schema), config)
-    _assert_fixed(exc, text)
+def _placed_pattern(where: str, pattern: str) -> dict:
+    if where == "pattern":
+        return {"properties": {"hostname": {"type": "string", "pattern": pattern}}}
+    if where == "pattern-property":
+        return {"patternProperties": {pattern: {"type": "integer"}}, "additionalProperties": False}
+    return {"dependencies": {"hostname": {"pattern": pattern}}}
+
+
+@pytest.mark.parametrize(
+    ("pattern", "taken", "refused"), list(RE2_ONLY.values()), ids=list(RE2_ONLY)
+)
+@pytest.mark.parametrize("where", ["pattern", "pattern-property", "under-dependencies"])
+def test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2(
+    pattern, taken, refused, where
+):
+    with pytest.raises(re.error if "p{" in pattern else OverflowError):
+        re.compile(pattern)
+    schema = _titled(_placed_pattern(where, pattern))
+    if where == "pattern":
+        _judge(schema, {"hostname": taken})
+        with pytest.raises(ConfigValidationError):
+            _judge(schema, {"hostname": refused})
+    elif where == "pattern-property":
+        _judge(schema, {taken: 1})
+        with pytest.raises(ConfigValidationError):
+            _judge(schema, {refused: 1})
+    else:
+        # Never entered by the judgment: the schema reads and judges any config.
+        _judge(schema, {"hostname": refused})
 
 
 def test_the_fallback_is_decided_per_config():
@@ -340,9 +356,9 @@ def test_judging_a_local_ref_fetches_nothing(schema, monkeypatch):
 INVALID_SCHEMA = "published schema is not a valid JSON Schema (draft 2020-12)"
 
 
-# A pattern the judgment can use is compiled by RE2 before the schema check, so an
-# invalid one there is refused as outside the supported syntax; under `dependencies`,
-# which only the schema check reads, the check refuses it.
+# A pattern the judgment can use is compiled by RE2 before the schema check, and the
+# check tests every pattern it reads with RE2, so an invalid one is refused as outside
+# the supported syntax there and under `dependencies`, which only the check reads.
 @pytest.mark.parametrize(
     ("schema", "text"),
     [
@@ -351,7 +367,10 @@ INVALID_SCHEMA = "published schema is not a valid JSON Schema (draft 2020-12)"
             PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
         ),
         ({"patternProperties": {f"({MARKER}": {}}}, PATTERN_OUTSIDE_SUPPORTED_SYNTAX),
-        ({"dependencies": {"hostname": {"pattern": f"({MARKER}"}}}, INVALID_SCHEMA),
+        (
+            {"dependencies": {"hostname": {"pattern": f"({MARKER}"}}},
+            PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
+        ),
         ({"type": f"{MARKER}"}, INVALID_SCHEMA),
     ],
     ids=[

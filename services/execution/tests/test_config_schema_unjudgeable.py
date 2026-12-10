@@ -7,7 +7,8 @@ Before issue #1923 a cyclic `$ref` in the stored schema made the validator raise
 the arguments. A `$ref` the library cannot follow ended it the same way with the
 library's own class, and a `pattern` or `patternProperties` key whose repetition count
 is past the regex engine's limit with `OverflowError`, which the schema check let
-through. The validator now raises `PublishedSchemaError` for each, so the
+through. The validator now raises `PublishedSchemaError` for each schema it cannot
+read or judge with (and reads those patterns with RE2, CFG-SCHEMA-15), so the
 configure falls back to the registry: arguments the registry takes reach the driver,
 arguments it refuses answer its 422.
 
@@ -51,13 +52,11 @@ SCHEMAS = {
     },
     "ref-to-a-missing-target": {"title": MARKER, "$ref": "#/$defs/missing"},
     "ref-to-a-number": {"title": MARKER, "minimum": 1, "$ref": "#/minimum"},
-    "uncompilable-pattern": {
+    # Under `dependencies`, which only the schema check reads; it tests the pattern
+    # with RE2.
+    "pattern-outside-the-syntax-under-dependencies": {
         "title": MARKER,
-        "properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}},
-    },
-    "uncompilable-pattern-property": {
-        "title": MARKER,
-        "patternProperties": {"a{4294967296}": {}},
+        "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
     # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 14 levels
     # of `anyOf` over two `$ref`s to the next level.
@@ -82,18 +81,18 @@ SCHEMAS = {
     },
 }
 # The fixed text each shape falls back with. The class is pinned only where HERD's own
-# rule names it (CFG-SCHEMA-5): RecursionError for a cyclic `$ref`, OverflowError for a
-# pattern the check cannot compile. Elsewhere the library picks the class, so None
-# means "a bare class name", whichever.
+# rule names it (CFG-SCHEMA-5): RecursionError for a cyclic `$ref`. Elsewhere the
+# library picks the class, so None means "a bare class name", whichever.
 FAILURE_TEXT = {
     "ref-to-root": "published schema could not judge the config (RecursionError)",
     "allof-ref-to-root": "published schema could not judge the config (RecursionError)",
     "defs-a-to-b-to-a": "published schema could not judge the config (RecursionError)",
     "ref-to-a-missing-target": None,
     "ref-to-a-number": None,
-    "uncompilable-pattern": "published schema could not be read (OverflowError)",
-    "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
-    "past-the-step-budget": "published schema could not judge the config within 100000 steps",
+    "pattern-outside-the-syntax-under-dependencies": (
+        "published schema uses a pattern outside the supported syntax"
+    ),
+    "past-the-step-budget": "published schema could not judge the config within 200000 steps",
     "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
     "patterns-past-the-limit": (
         "published schema's patterns compile to more than 20000 instructions"
@@ -234,6 +233,51 @@ async def test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_r
     assert "execution failed" not in _log_text(caplog)
     assert MARKER not in taken.text + refused.text
     assert MARKER not in _log_text(caplog)
+
+
+class _JumpingClock:
+    """A processor-time clock two seconds later at each read: every judgment that
+    reads it after its deadline is past the one-second ceiling."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def __call__(self) -> float:
+        self.reads += 1
+        return 2.0 * self.reads
+
+
+async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_registry(
+    client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's ceiling, through the route: the judgment ends as a spent budget
+    does, with its own fixed text, and the registry judges the arguments."""
+    from herd_common import device_config
+
+    # 301 steps for any arguments: the clock is read once past 256.
+    driver_id = await _seed({"title": MARKER, "not": {"enum": list(range(300))}})
+    sandbox = _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    clock = _JumpingClock()
+    monkeypatch.setattr(device_config, "_cpu_clock", clock)
+    caplog.set_level(logging.INFO)
+
+    taken = await _configure(client, device_id, {"hostname": "mgmt"})
+    refused = await _configure(client, device_id, {"bogus": 1})
+
+    assert taken.status_code == 201, taken.text
+    assert sandbox.call_count == 1
+    assert refused.status_code == 422, refused.text
+    assert clock.reads >= 4
+    texts = [
+        r.getMessage()[len(FALLBACK_PREFIX) :]
+        for r in caplog.records
+        if r.getMessage().startswith(FALLBACK_PREFIX) and r.levelno == logging.WARNING
+    ]
+    assert texts == 2 * [
+        "published schema could not judge the config within 1000 milliseconds of processor time"
+    ]
+    assert MARKER not in taken.text + refused.text + _log_text(caplog)
 
 
 async def test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it(

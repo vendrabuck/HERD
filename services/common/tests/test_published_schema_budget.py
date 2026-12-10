@@ -30,6 +30,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import jsonschema
 import pytest
@@ -37,12 +38,15 @@ from herd_common import device_config
 from herd_common.device_config import (
     BUDGET_SPENT_TEXT,
     CONFIG_SCHEMAS,
+    CPU_CEILING_TEXT,
     PATTERN_INSTRUCTION_LIMIT,
     PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
     PATTERNS_PAST_THE_LIMIT,
+    PUBLISHED_SCHEMA_CPU_SECONDS,
     PUBLISHED_SCHEMA_STEP_BUDGET,
     ConfigValidationError,
     PublishedSchemaError,
+    _CpuCeilingPassed,
     _published_best_match,
     _published_judgment,
     _PublishedValidator,
@@ -56,8 +60,10 @@ from herd_common.device_config import (
 MARKER = "drv-marker-b7d3"
 
 # The numbers as literals, not read from the module, so a change of one fails here.
-BUDGET = 100_000
+BUDGET = 200_000
 INSTRUCTIONS = 20_000
+CPU_SECONDS = 1.0
+CLOCK_CHECK_STEPS = 256
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -82,13 +88,20 @@ def _assert_fixed(exc: pytest.ExceptionInfo, text: str) -> None:
 def test_the_budget_and_its_texts_are_the_documented_ones():
     assert PUBLISHED_SCHEMA_STEP_BUDGET == BUDGET
     assert PATTERN_INSTRUCTION_LIMIT == INSTRUCTIONS
-    assert BUDGET_SPENT_TEXT == ("published schema could not judge the config within 100000 steps")
+    assert BUDGET_SPENT_TEXT == ("published schema could not judge the config within 200000 steps")
     assert PATTERN_OUTSIDE_SUPPORTED_SYNTAX == (
         "published schema uses a pattern outside the supported syntax"
     )
     assert PATTERNS_PAST_THE_LIMIT == (
         "published schema's patterns compile to more than 20000 instructions"
     )
+    assert PUBLISHED_SCHEMA_CPU_SECONDS == CPU_SECONDS
+    assert CPU_CEILING_TEXT == (
+        "published schema could not judge the config within 1000 milliseconds of processor time"
+    )
+    assert device_config._CLOCK_CHECK_STEPS == CLOCK_CHECK_STEPS
+    # The thread's processor time: a busy host adds nothing to it.
+    assert device_config._cpu_clock is time.thread_time
 
 
 # --- The budget, on both sides ----------------------------------------------------
@@ -170,6 +183,91 @@ def test_a_schema_past_the_budget_for_one_config_still_judges_another():
     _assert_fixed(exc, BUDGET_SPENT_TEXT)
 
 
+# --- The processor-time ceiling ------------------------------------------------------
+
+
+class _Clock:
+    """A processor-time clock the test drives: each read returns the next tick, and
+    records the steps the judgment had spent when it was read."""
+
+    def __init__(self, tick: float) -> None:
+        self.tick = tick
+        self.reads = 0
+        self.spent_at_reads: list[int] = []
+
+    def __call__(self) -> float:
+        judgment = device_config._JUDGMENT.get()
+        self.spent_at_reads.append(0 if judgment is None else judgment.spent)
+        value = self.reads * self.tick
+        self.reads += 1
+        return value
+
+
+def _checks(steps_schema: dict, config: dict[str, Any], tick: float) -> _Clock:
+    clock = _Clock(tick)
+    _published_judgment(config, _sanitize_published_schema(steps_schema), budget=10**9, clock=clock)
+    return clock
+
+
+def test_the_clock_is_read_every_256_steps():
+    """The deadline is read when the judgment begins, then the clock at the first
+    charge that brings the steps to 256 past the last read: no charge of the fan-out
+    family is larger than 7 steps, so each read comes 256 to 262 steps after the one
+    before, and the judgment never runs 263 steps without one."""
+    schema, config = _fan_out(8), {"vlan": 5}
+    total = _steps(schema, config)
+    clock = _checks(schema, config, 0.0)
+    marks = clock.spent_at_reads
+    assert marks[0] == 0
+    gaps = [later - earlier for earlier, later in zip(marks, marks[1:], strict=False)]
+    assert gaps
+    assert all(CLOCK_CHECK_STEPS <= gap < CLOCK_CHECK_STEPS + 7 for gap in gaps), gaps
+    assert total - marks[-1] < CLOCK_CHECK_STEPS + 7
+    assert len(marks) - 1 >= total // (CLOCK_CHECK_STEPS + 7)
+
+
+def test_a_judgment_judges_until_the_clock_passes_the_ceiling_and_stops_after():
+    """The same judgment reads its clock the same number of times whatever the clock
+    says. With a ceiling equal to the last reading it judges (the clock must pass the
+    ceiling, not reach it); with a ceiling one tick lower it stops with
+    _CpuCeilingPassed. The tick is a power of two, so every reading is exact."""
+    tick = 2.0**-10
+    schema = _sanitize_published_schema(_fan_out(8))
+    reads = _checks(_fan_out(8), {"vlan": 5}, tick).reads
+    assert reads > 2
+    last = (reads - 1) * tick
+    clock = _Clock(tick)
+    _published_judgment({"vlan": 5}, schema, budget=10**9, cpu_seconds=last, clock=clock)
+    assert clock.reads == reads
+    with pytest.raises(_CpuCeilingPassed):
+        _published_judgment(
+            {"vlan": 5}, schema, budget=10**9, cpu_seconds=last - tick, clock=_Clock(tick)
+        )
+
+
+def test_a_judgment_past_the_ceiling_is_unusable_and_one_under_it_judges(monkeypatch):
+    """Through `validate_device_config_with_schema`, with the module's clock replaced:
+    a clock that never advances judges; one that jumps two seconds at each read
+    makes the schema unusable for the config with the ceiling's own fixed text,
+    which differs from the budget's."""
+    schema = _fan_out(8)
+    monkeypatch.setattr(device_config, "_cpu_clock", _Clock(0.0))
+    with pytest.raises(ConfigValidationError):
+        _judge(schema, {"vlan": 5})
+    _judge(schema, {"vlan": "a"})
+    monkeypatch.setattr(device_config, "_cpu_clock", _Clock(2.0))
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"vlan": 5})
+    _assert_fixed(exc, CPU_CEILING_TEXT)
+    assert CPU_CEILING_TEXT != BUDGET_SPENT_TEXT
+
+
+def test_a_judgment_shorter_than_one_check_never_reads_the_clock_again():
+    """Fewer than 256 steps: the clock is read once, for the deadline."""
+    clock = _checks({"properties": {"vlan": {"type": "integer"}}}, {"vlan": 5}, 5.0)
+    assert clock.reads == 1
+
+
 # --- The fan-out family, by step count ---------------------------------------------
 
 
@@ -193,31 +291,32 @@ def _fan_out_steps(levels: int) -> int:
     """The count, derived from the rules, for the config {"vlan": 5}.
 
     The leaf costs 4: `type` 1, its error 1 plus the weight of 5 (1) plus the weight
-    of `"string"` (1). A level costs 14 plus twice the level below: `anyOf` 1 plus its
-    2 subschemas; each branch's `$ref` 1 (a reference under 64 characters), plus the
-    error that comes up through it 1; `anyOf`'s own error 1 plus the weight of 5 (1)
-    plus the weight of its value (5: the list, its two objects, their two strings).
-    So f(levels) = 18 * 2**levels - 14. The root adds 9: `type` 1 plus the config's 1
-    entry, `properties` 1 plus its 2 names plus the config's 1 entry, the `$ref` 1,
-    and the error passing that `$ref` and `properties`, 1 each.
+    of `"string"` (1). A level costs 18 plus twice the level below: `anyOf` 1 plus its
+    2 subschemas; each branch's `$ref` 3 (1, plus its 2 pointer segments, `$defs` and
+    the name, in a reference under 64 characters), plus the error that comes up
+    through it 1; `anyOf`'s own error 1 plus the weight of 5 (1) plus the weight of its
+    value (5: the list, its two objects, their two strings). So f(levels) =
+    22 * 2**levels - 18. The root adds 11: `type` 1 plus the config's 1 entry,
+    `properties` 1 plus its 2 names plus the config's 1 entry, the `$ref` 3, and the
+    error passing that `$ref` and `properties`, 1 each.
     """
-    return 18 * 2**levels - 5
+    return 22 * 2**levels - 7
 
 
-@pytest.mark.parametrize("levels", [1, 2, 5, 10, 12])
+@pytest.mark.parametrize("levels", [1, 2, 5, 10, 13])
 def test_the_fan_out_family_costs_its_derived_step_count(levels):
     assert _steps(_fan_out(levels), {"vlan": 5}) == _fan_out_steps(levels)
 
 
 def test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it():
-    assert _fan_out_steps(12) <= BUDGET < _fan_out_steps(13)
+    assert _fan_out_steps(13) <= BUDGET < _fan_out_steps(14)
     with pytest.raises(ConfigValidationError) as refused:
-        _judge(_fan_out(12), {"vlan": 5})
+        _judge(_fan_out(13), {"vlan": 5})
     assert str(refused.value) == (
         "device 'r1': config failed schema validation at vlan: "
         "must match at least one of the shapes the schema allows"
     )
-    for levels in (13, 18, 22, 40):
+    for levels in (14, 18, 22, 40):
         with pytest.raises(PublishedSchemaError) as exc:
             _judge(_fan_out(levels), {"vlan": 5})
         _assert_fixed(exc, BUDGET_SPENT_TEXT)
@@ -234,8 +333,8 @@ def python_re_forbidden(monkeypatch):
     def _forbidden(*args, **kwargs):
         raise AssertionError("Python's re was asked to match a published pattern")
 
-    # Not `compile`: the schema check compiles each pattern it sees with Python's
-    # `re` to test that it is a valid regex (it never matches with it).
+    # Not `compile`, which other code calls for its own patterns:
+    # `test_no_published_pattern_is_compiled_by_python_re` covers compiling.
     for name in ("search", "match", "fullmatch", "findall", "finditer", "sub"):
         monkeypatch.setattr(re, name, _forbidden)
 
@@ -247,10 +346,10 @@ def _pattern_schema(pattern: str) -> dict:
     return {"title": MARKER, "properties": {"hostname": {"type": "string", "pattern": pattern}}}
 
 
-# The documented charge of one match, as literals: 1 step, plus 1 per 512 units, a
+# The documented charge of one match, as literals: 1 step, plus 1 per 256 units, a
 # match being (1 + the text's UTF-8 bytes) times the program's instructions units.
 def _match_steps(text_bytes: int, program: int) -> int:
-    return 1 + ((1 + text_bytes) * program) // 512
+    return 1 + ((1 + text_bytes) * program) // 256
 
 
 # A refusal by `pattern` also costs its error: 1, plus the weight of the string (1, plus
@@ -404,6 +503,54 @@ def test_python_re_answers_those_cases_differently():
     assert validator.is_valid({"hostname": "abc\n"})
 
 
+def test_no_published_pattern_is_compiled_by_python_re(monkeypatch):
+    """Reading and judging a schema compiles none of its patterns with Python's `re`:
+    not a `pattern`, not a `patternProperties` name, and not a pattern under
+    `dependencies`, which only the schema check reads (its `regex` format is RE2's)."""
+    compiled: list[Any] = []
+    real = re.compile
+
+    def _recording(pattern: Any, flags: int = 0) -> Any:
+        compiled.append(pattern)
+        return real(pattern, flags)
+
+    monkeypatch.setattr(re, "compile", _recording)
+    patterns = ["^[a-z]{1,8}$ ", "^ge-[0-9]+ $", "^dependency $"]
+    schema = {
+        "title": MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": patterns[0]}},
+        "patternProperties": {patterns[1]: {"type": "integer"}},
+        "dependencies": {"hostname": {"pattern": patterns[2]}},
+    }
+    device_config._READ_MEMO.clear()
+    with pytest.raises(ConfigValidationError):
+        _judge(schema, {"hostname": "abc", "ge-1 ": "x"})
+    assert not set(compiled) & set(patterns)
+
+
+def test_every_pattern_a_key_matches_applies_and_any_one_covers_it():
+    """Two `patternProperties` names that both match a key each judge its value, and
+    a key either one matches is not an additional field."""
+    schema = {
+        "title": MARKER,
+        "type": "object",
+        "patternProperties": {"^a": {"type": "integer"}, "b$": {"minimum": 5}},
+        "additionalProperties": False,
+    }
+    _judge(schema, {"ab": 7, "xb": 9, "ax": 1})
+    cases = {
+        "ab": (3, "at ab: must be at least 5"),
+        "ax": ("x", "at ax: must be of type integer"),
+        "xc": (1, "at the top level: does not allow the field 'xc'"),
+    }
+    for key, (value, rule) in cases.items():
+        with pytest.raises(ConfigValidationError) as refused:
+            _judge(schema, {"ab": 7, key: value})
+        assert str(refused.value) == f"device 'r1': config failed schema validation {rule}"
+    assert _published_verdict(schema, {"ab": 3}) == _library_verdict(schema, {"ab": 3})
+    assert _published_verdict(schema, {"xb": 9}) == _library_verdict(schema, {"xb": 9}) is None
+
+
 def test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re():
     """`_disallowed_keys` matches with the engine that judged: RE2 for a published
     schema (both keys refused), Python's `re` for the registry's (only `b`)."""
@@ -440,7 +587,9 @@ OUTSIDE_THE_SYNTAX = {
 
 
 @pytest.mark.parametrize("pattern", list(OUTSIDE_THE_SYNTAX.values()), ids=list(OUTSIDE_THE_SYNTAX))
-@pytest.mark.parametrize("where", ["pattern", "pattern-property", "behind-a-ref"])
+@pytest.mark.parametrize(
+    "where", ["pattern", "pattern-property", "behind-a-ref", "under-dependencies"]
+)
 @pytest.mark.parametrize("config", [{"hostname": "a"}, {"vlan": 1}], ids=["reaches", "misses"])
 def test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable(pattern, where, config):
     re.compile(pattern)  # Python's re takes it: the refusal is RE2's.
@@ -448,6 +597,10 @@ def test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable(patter
         schema = _pattern_schema(pattern)
     elif where == "pattern-property":
         schema = {"title": MARKER, "patternProperties": {pattern: {}}}
+    elif where == "under-dependencies":
+        # A place only the schema check reads, never the judgment: the check tests
+        # each pattern it reads with RE2.
+        schema = {"title": MARKER, "dependencies": {"hostname": {"pattern": pattern}}}
     else:
         # Under a key HERD does not know, which the schema check never reads: a
         # `$ref` makes it a schema the library can enter, so it is compiled too.
@@ -465,12 +618,28 @@ def test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable(patter
 def test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax():
     """Each program may use at most 1 MiB: `(?:\\pL){100}0` (a hundred Unicode letters)
     needs more, so RE2 does not compile it, and the schema is unusable for that reason,
-    before its size is weighed against the instruction limit. The compiled-pattern
-    cache keeps 64 programs."""
+    before its size is weighed against the instruction limit."""
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(_pattern_schema("(?:\\pL){100}0"), {"hostname": "a"})
     _assert_fixed(exc, PATTERN_OUTSIDE_SUPPORTED_SYNTAX)
-    assert device_config._published_pattern.cache_info().maxsize == 64
+
+
+def test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns():
+    """After 65 distinct patterns, the 65th and the 2nd are still held and the 1st is
+    compiled again."""
+    cache = device_config._published_pattern
+    cache.cache_clear()
+    patterns = [f"^cached-{i}$" for i in range(65)]
+    for pattern in patterns:
+        cache(pattern)
+    start = cache.cache_info()
+    cache(patterns[64])
+    cache(patterns[1])
+    held = cache.cache_info()
+    assert (held.hits - start.hits, held.misses - start.misses) == (2, 0)
+    cache(patterns[0])
+    dropped = cache.cache_info()
+    assert (dropped.hits - held.hits, dropped.misses - held.misses) == (0, 1)
 
 
 def _patterns_of(instructions: list[int]) -> dict:
@@ -517,7 +686,7 @@ def test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_conf
     ("schema", "config"),
     [
         ({"properties": {"x": {"uniqueItems": True}}}, {"x": [{"a": i} for i in range(400)]}),
-        ({"properties": {"x": {"items": {"allOf": [{}] * 190}}}}, {"x": [0] * 1000}),
+        ({"properties": {"x": {"items": {"allOf": [{}] * 190}}}}, {"x": [0] * 2000}),
         ({"properties": {"x": {"items": True, "contains": False}}}, {"x": [0] * 100_001}),
         ({"properties": {"x": {"items": {"const": ["A" * 1000] * 60}}}}, {"x": [0] * 1000}),
         ({"properties": {"x": {"type": "integer"}}}, {"x": "A" * 64 * BUDGET}),
@@ -576,6 +745,27 @@ def _key_case(t: str) -> tuple[dict, dict]:
     return {"properties": {"x": {"type": "string"}}}, {"x": {t: 1}}
 
 
+def _const_case(t: str) -> tuple[dict, dict]:
+    # `const` costs the weight of its value; the config equals it, so no error.
+    return {"properties": {"vlan": {"const": t}}}, {"vlan": t}
+
+
+def _enum_case(t: str) -> tuple[dict, dict]:
+    # `enum` costs the weight of its value; the config is one of its items.
+    return {"properties": {"vlan": {"enum": [t, 1]}}}, {"vlan": 1}
+
+
+def _dependent_required_case(t: str) -> tuple[dict, dict]:
+    # `dependentRequired` costs the weight of its value, the names it lists included.
+    return {"properties": {"x": {"dependentRequired": {"a": [t]}}}}, {"x": {"b": 1}}
+
+
+def _member_key_case(t: str) -> tuple[dict, dict]:
+    # `type` refuses the member: the error comes up through `properties` under the
+    # member's key, 1 step per 64 characters of it; the error itself weighs 1.
+    return {"properties": {t: {"type": "string"}}}, {t: 1}
+
+
 @pytest.mark.parametrize(
     ("build", "counted_places"),
     [
@@ -584,6 +774,10 @@ def _key_case(t: str) -> tuple[dict, dict]:
         (_ref_walk_case("unevaluatedItems"), 2),
         (_not_case, 1),
         (_key_case, 1),
+        (_const_case, 1),
+        (_enum_case, 1),
+        (_dependent_required_case, 1),
+        (_member_key_case, 1),
     ],
     ids=[
         "ref-followed",
@@ -591,6 +785,10 @@ def _key_case(t: str) -> tuple[dict, dict]:
         "ref-in-the-items-walk",
         "error-weighs-the-keywords-value",
         "error-weighs-the-configs-keys",
+        "a-long-const",
+        "a-long-enum-item",
+        "a-long-dependent-required-name",
+        "an-error-under-a-long-key",
     ],
 )
 def test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted(build, counted_places):
@@ -599,16 +797,79 @@ def test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted(buil
     assert long - short == counted_places * LONG // 64
 
 
+# Every way the library enters a `false` subschema, and how many times it enters one
+# with the config's long value: the keyword itself (a kept error, or one `if`, `not`,
+# `contains`, or a passing `anyOf` branch throws away), a `$ref` to `false`, and the
+# `unevaluated*` walks. `additionalProperties: false` (property walk) is not entered by
+# the keyword, which makes its own error instead, weighing the object: that adds one
+# more value's worth.
+FALSE_ENTRIES = {
+    "kept-error": ({"properties": {"x": False}}, 1),
+    "if": ({"properties": {"x": {"if": False}}}, 1),
+    "not": ({"properties": {"x": {"not": False}}}, 1),
+    "passing-anyof-branch": ({"properties": {"x": {"anyOf": [False, True]}}}, 1),
+    "ref-to-false": ({"$defs": {"no": False}, "properties": {"x": {"$ref": "#/$defs/no"}}}, 1),
+    "contains-and-the-items-walk": (
+        {"properties": {"y": {"contains": False, "minContains": 0, "unevaluatedItems": True}}},
+        2,
+    ),
+    "the-property-walk": (
+        {"properties": {"z": {"additionalProperties": False, "unevaluatedProperties": True}}},
+        2,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("schema", "entries"), list(FALSE_ENTRIES.values()), ids=list(FALSE_ENTRIES)
+)
+def test_entering_a_false_subschema_costs_the_value_wherever_the_library_enters_it(schema, entries):
+    """A value 640 characters longer costs 10 more steps per entry (1 per 64
+    characters of the value the library writes into the `false` subschema's message),
+    whether the error is kept or thrown away."""
+
+    def config(t: str) -> dict:
+        return {"x": t, "y": [t], "z": {"k": t}}
+
+    short = _steps(schema, config("v"))
+    long = _steps(schema, config("v" * (1 + LONG)))
+    assert long - short == entries * LONG // 64
+
+
+def _chain(levels: int) -> dict:
+    node: dict = {}
+    for _ in range(levels):
+        node = {"if": node}
+    return node
+
+
+@pytest.mark.parametrize("segments", [4, 16, 62, 90])
+@pytest.mark.parametrize("separator", ["/", "%2F"], ids=["slash", "percent-encoded"])
+def test_a_ref_costs_its_pointer_segments_and_their_square(segments, separator):
+    """A `$ref` to the end of a chain of `if`s, whose target has no keyword: the
+    judgment is `properties` (3 steps) and the reference, 1 + 1 per 64 characters + 1
+    per segment once percent-decoded + 1 per 128 of the segments squared."""
+    ref = "#/$defs/c/if" + (separator + "if") * (segments - 3)
+    schema = {"$defs": {"c": _chain(segments - 2)}, "properties": {"x": {"$ref": ref}}}
+    assert unquote(ref).count("/") == segments
+    expected = 1 + len(ref) // 64 + segments + segments * segments // 128
+    assert _steps(schema, {"x": 1}) == 3 + expected
+
+
 @pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
-def test_an_integer_in_the_config_weighs_one_step_per_256_bits(sign):
-    """`type` refuses the integer: its error weighs the value, 1 plus 1 per 256 bits, so
-    2**1023 (1,024 bits) weighs 5 and 1 weighs 1."""
+def test_an_integer_in_the_config_weighs_by_its_bit_length_and_its_square(sign):
+    """`type` refuses the integer: its error weighs the value, 1 plus 1 per 256 bits
+    plus 1 per 2**20 of the bit length squared. So 1 weighs 1, 2**1023 - 1 (1,023
+    bits) 4, 2**1023 (1,024 bits) 6, and 10**4299, the largest integer a route reads
+    (4,300 digits, 14,281 bits), 1 + 55 + 194 = 250."""
     schema = {"properties": {"vlan": {"type": "string"}}}
     small = _steps(schema, {"vlan": sign})
-    assert _steps(schema, {"vlan": sign * 2**1023}) - small == 4
     assert _steps(schema, {"vlan": sign * (2**1023 - 1)}) - small == 3
+    assert _steps(schema, {"vlan": sign * 2**1023}) - small == 5
+    assert (10**4299).bit_length() == 14_281
+    assert _steps(schema, {"vlan": sign * 10**4299}) - small == 249
     with pytest.raises(ConfigValidationError):
-        _judge(schema, {"vlan": sign * 10**4000})
+        _judge(schema, {"vlan": sign * 10**4299})
 
 
 # Ordinary patterns over the largest configs the registry's own bounds allow: they are
@@ -672,20 +933,22 @@ def _doubling_walk(keyword: str, levels: int) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("evaluating", "keyword", "value"),
+    ("evaluating", "keyword", "value", "cost"),
     [
-        ({"properties": {"a": {}}}, "unevaluatedProperties", {"a": 1}),
-        ({"prefixItems": [{}]}, "unevaluatedItems", [1]),
+        ({"properties": {"a": {}}}, "unevaluatedProperties", {"a": 1}, 6),
+        ({"prefixItems": [{}]}, "unevaluatedItems", [1], 7),
     ],
     ids=["properties", "items"],
 )
-def test_each_schema_the_unevaluated_walks_visit_costs_steps(evaluating, keyword, value):
+def test_each_schema_the_unevaluated_walks_visit_costs_steps(evaluating, keyword, value, cost):
     """Adding `<keyword>: false` to a schema whose other keyword already evaluates
-    the config's one member costs exactly 4 steps: the keyword 2 (1, plus the
-    config's 1 entry), and the walk's one visit 2 (1, plus the config's 1 entry)."""
+    the config's one member costs exactly 6 steps: the keyword 2 (1, plus the
+    config's 1 entry), the walk's one visit 2 (1, plus the config's 1 entry), and the
+    walk entering the `false` subschema with the member's value 2 (1, plus its
+    weight, 1). The items walk's visit also counts the 1 entry of `prefixItems`."""
     without = _steps({"properties": {"x": evaluating}}, {"x": value})
     with_keyword = _steps({"properties": {"x": {**evaluating, keyword: False}}}, {"x": value})
-    assert with_keyword - without == 4
+    assert with_keyword - without == cost
 
 
 @pytest.mark.parametrize(
@@ -1068,10 +1331,10 @@ def test_judging_retrieves_nothing_even_for_a_ref_cleaning_never_saw(monkeypatch
 # --- One coarse line against the clock ---------------------------------------------
 
 
-def test_the_costliest_shapes_measured_finish_judging_within_two_seconds():
-    """The only test here that reads a clock (CPU time of this process, as `_cost.py`
-    measures): the fan-out at 22 levels and the nested quantifier on 40 characters,
-    each judged in under two seconds. It holds pinned to one core."""
+def test_two_reference_shapes_judge_within_two_seconds():
+    """The only test here that reads a real clock (CPU time of this process): the
+    fan-out at 22 levels and the nested quantifier on 40 characters, each judged in
+    under two seconds. It holds pinned to one core."""
     shapes = [
         (_fan_out(22), {"vlan": 5}),
         (_pattern_schema(NESTED_QUANTIFIER), {"hostname": "a" * 40 + "!"}),

@@ -571,14 +571,14 @@ both services.
   from there; a key that is a property name (a property called `$id` or `$ref`) and a
   value that is data (`const`, `enum`, `default`, `examples`) are kept as they are.
   Every pattern of those schemas is then compiled with RE2 (CFG-SCHEMA-15), and only
-  after that is the validity check run, which compiles each pattern it meets with
-  Python's `re`: a pattern RE2 refuses is refused as outside the supported syntax,
-  never by the check. A schema
-  that cannot be read at all is unusable for every config: one nested too deeply to clean (`RecursionError`), and one
-  whose validity check raises anything but the library's own refusal, such as a
-  `pattern` or a `patternProperties` key whose repetition count is past the regex
-  engine's limit (`a{4294967296}` raises `OverflowError`, which the check's regex test,
-  catching only `re.error`, lets through). A schema the schema library cannot judge a
+  after that is the validity check run, which tests every pattern it reads (also under
+  `dependencies`, which the judgment never enters) with RE2, never with Python's `re`:
+  a pattern RE2 refuses, wherever either reads it, is refused as outside the supported
+  syntax, and a pattern only Python's `re` refuses is read with RE2's meaning
+  (`a{4294967296}`, a count too large to hold, is literal text to RE2). A schema that
+  cannot be read at all is unusable for every config: one nested too deeply to clean
+  or check (`RecursionError`), and one whose validity check raises anything but the
+  library's own refusal. A schema the schema library cannot judge a
   config with is unusable for that config: one whose `$ref`s recurse without end (a
   `$ref` to `#` at the top or under `allOf`, `anyOf`, `oneOf`, `not`, `if`, `then`,
   `else`, or `dependentSchemas`, a `$defs` cycle) or through a chain long enough to
@@ -616,7 +616,7 @@ both services.
   pattern the same with `OverflowError`), and the error's text
   quoted the refused `$ref` or the library's message about the schema. \
   Enforced in: `services/common/herd_common/device_config.py` (`_sanitize_published_schema`, `_clean_published_schema`, `_is_local_ref`, `_published_best_match`, `validate_device_config_with_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_budget.py` (`test_a_property_named_like_a_keyword_is_kept_and_judged`, `test_keywords_inside_data_are_kept_as_data`, `test_the_subschema_keywords_are_the_ones_referencing_walks`, `test_a_remote_ref_in_every_subschema_position_is_refused`, `test_a_base_uri_keyword_in_every_subschema_position_is_dropped`, `test_a_ref_target_outside_the_subschema_positions_is_cleaned_as_a_schema`, `test_a_pointer_is_read_the_way_the_referencing_library_reads_it`, `test_judging_retrieves_nothing_even_for_a_ref_cleaning_never_saw`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_the_check_cannot_compile_is_unusable`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`, `test_the_registry_judges_a_fallback_outside_the_published_schema_error`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
+  Pinned by: `services/common/tests/test_device_config.py` (`test_published_schema_with_remote_ref_is_rejected`, `test_published_schema_local_ref_is_allowed`, `test_published_schema_id_is_stripped`, `test_published_schema_invalid_schema_is_rejected`); `services/common/tests/test_published_schema_budget.py` (`test_a_property_named_like_a_keyword_is_kept_and_judged`, `test_keywords_inside_data_are_kept_as_data`, `test_the_subschema_keywords_are_the_ones_referencing_walks`, `test_a_remote_ref_in_every_subschema_position_is_refused`, `test_a_base_uri_keyword_in_every_subschema_position_is_dropped`, `test_a_ref_target_outside_the_subschema_positions_is_cleaned_as_a_schema`, `test_a_pointer_is_read_the_way_the_referencing_library_reads_it`, `test_judging_retrieves_nothing_even_for_a_ref_cleaning_never_saw`); `services/common/tests/test_published_schema_unusable.py` (`test_a_cyclic_published_schema_is_unusable`, `test_every_other_schema_that_recurses_without_the_config_is_unusable`, `test_an_acyclic_chain_the_library_can_follow_is_judged`, `test_a_self_reference_under_properties_still_judges_both_ways`, `test_a_self_reference_judges_a_config_at_the_bound`, `test_a_config_past_the_bound_keeps_its_recursion_error_against_a_healthy_schema`, `test_the_bound_decides_whose_recursion_it_is_on_both_sides`, `test_a_ref_the_library_cannot_follow_is_unusable`, `test_a_number_the_library_cannot_divide_is_an_unusable_schema`, `test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`, `test_the_fallback_is_decided_per_config`, `test_a_pointer_to_a_boolean_schema_is_followed`, `test_a_schema_too_deep_to_read_is_unusable`, `test_a_remote_ref_is_refused_with_fixed_text_and_nothing_is_fetched`, `test_judging_a_local_ref_fetches_nothing`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_an_unknown_dialect_is_stripped_and_the_schema_judges`, `test_a_schema_that_is_not_an_object_is_refused_with_fixed_text`); `services/inventory/tests/test_device_configs.py` (`test_create_unsafe_published_schema_falls_back_to_registry`, `test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry`, `test_a_self_referencing_published_schema_judges_a_config_at_the_bound`, `test_the_published_schema_fallback_is_decided_per_config`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_unsafe_published_schema_falls_back_to_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_on_a_self_referencing_published_schema_is_judged_by_it`, `test_the_registry_judges_a_fallback_outside_the_published_schema_error`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-6.** A usable published schema replaces the registry entirely: it can
   accept a config the registry refuses and refuse one the registry accepts. \
   Enforced in: `services/common/herd_common/device_config.py` (`validate_device_config_with_schema`) \
@@ -713,58 +713,87 @@ both services.
   Enforced in: `services/execution/app/services/driver_loader.py` (`CONFIG_SCHEMA_MAX_DEPTH`, `extract_config_schema_json`, `get_driver_config_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
   Pinned by: `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to`, `test_a_schema_at_the_bound_is_captured_whole`, `test_a_schema_past_the_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bound_whole`, `test_the_reader_answers_a_stored_schema_past_the_bound_as_none_with_one_warning`, `test_the_route_answers_a_stored_schema_at_the_bound`, `test_the_route_answers_a_stored_schema_past_the_bound_as_no_schema`, `test_a_load_through_the_real_sandbox_captures_a_schema_only_within_the_bound`, `test_a_configure_on_a_driver_whose_stored_schema_is_too_deep_is_judged_by_the_registry`); `tests/integration/test_deep_values.py` (`test_a_driver_publishing_a_schema_past_the_bound_is_answered_the_registry`)
 - **CFG-SCHEMA-15.** Judging one config with a published schema is held to a bounded
-  amount of work by two lines: the schema is read only when it is within the
+  amount of work by three lines: the schema is read only when it is within the
   structural bounds of CFG-SCHEMA-16, so every keyword value, pattern, reference,
-  number, and string in it is small; and the judgment is counted in steps and stops
-  at `PUBLISHED_SCHEMA_STEP_BUDGET` (100,000 steps). Reading is not counted in steps:
-  it is done once per schema text and memoized (CFG-SCHEMA-16), and the bounds keep it
-  to a walk over at most 2,000 JSON values, the RE2 compile of at most 64 patterns
-  whose programs come to at most 20,000 instructions together, and the library's
-  schema check of at most 65,536 bytes of JSON. The count is deterministic (the same
+  number, and string in it is small; the judgment is counted in steps and stops at
+  `PUBLISHED_SCHEMA_STEP_BUDGET` (200,000 steps); and, whatever the count, it reads
+  the processor time of its own thread every 256 steps and stops once
+  `PUBLISHED_SCHEMA_CPU_SECONDS` (1 second) has passed since it began. That ceiling is
+  the bound on one judgment's processor time, except that it is read only between
+  charges, so it cannot stop one library call already running (one pattern match,
+  one message the library writes); the charges below are what keep each such call
+  small. A config that needs more than the budget or the ceiling makes the schema
+  unusable for that config (CFG-SCHEMA-5's per-config rule), with
+  `published schema could not judge the config within 200000 steps` or
+  `published schema could not judge the config within 1000 milliseconds of processor
+  time`, and the registry judges it. Reading is not counted in steps: it is done once
+  per schema text and memoized (CFG-SCHEMA-16), and the bounds keep it to a walk over
+  at most 2,000 JSON values, the RE2 compile of at most 64 patterns, and the library's
+  schema check of at most 65,536 bytes of JSON, which costs about the same for each
+  subschema, `true` and `false` included. The step count is deterministic (the same
   schema and config spend the same steps on any host): every keyword the library
   evaluates costs 1 step plus 1 per entry of its value and of the config value it
-  judges when either is a list or an object (`const` and `enum` the weight of their
-  value instead, and `uniqueItems` the list's length times its weight); a `$ref` costs
-  1 step plus 1 per 64 characters of the reference, where the validator follows it
-  and where the `unevaluated*` walks do; every error costs 1 step each time it passes
-  a keyword on its way up, and where a keyword makes it, the weight of the config
-  value it judged plus the weight of the keyword's value in the schema (where a
-  `false` subschema makes it, the weight of the config value); each pattern match
-  costs 1 step plus 1 per 512 units, a match being (1 + the text's UTF-8 bytes) times
-  the pattern's RE2 program size units, so an empty text still pays for its program;
-  and the `unevaluatedProperties` and `unevaluatedItems` walks cost 1 step per schema
-  they visit plus the entries they iterate there. A value's weight is 1 per JSON
-  value in it, plus 1 per 64 characters of each string and each object key in it,
-  plus 1 per 256 bits of each integer. Not counted: reading the schema (above), the
-  scan of a schema's keys once per schema per judgment, compiling a pattern again in
-  a judgment when the compiled-pattern cache (64 patterns) has dropped it, at most
-  once per pattern per judgment, and the refusal text built after the judgment, which
-  repeats at most the pattern matches the judgment counted. A config that needs more
-  than the budget makes the schema unusable for that config (CFG-SCHEMA-5's per-config
-  rule) with `published schema could not judge the config within 100000 steps`, and
-  the registry judges it. Measured on 2026-12-09 (single runs on the development
-  host, not guarantees): the FRR management driver's largest config costs 717 steps
-  (its refusal of 100 lines all too long, 2,017); the registry's own schemas judged as
-  published ones cost at most 3,225, on a 50-interface, 50-route Layer 3 config; a
-  `pattern` `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters costs 71,513
-  and is judged, while `^(ip|ipv6) route .{1,500}$` over 100 lines of 512 characters
-  costs 454,111 and falls back, so a long line is better bounded by `maxLength` than
-  by a counted repetition; and the costliest RE2 match measured, about 9 nanoseconds
-  per unit, makes a step of matching cost at most about 4.6 microseconds, against
-  about 2.5 for a step of the costliest combinator schema measured, so a judgment
-  that spends the whole budget took about half a second at most. Patterns of a published schema (`pattern` values,
-  `patternProperties` names) are compiled with RE2 when the schema is read and
-  matched with RE2, never with Python's `re`, including where a refusal names the
-  fields `additionalProperties` refused; the registry's own patterns stay on Python's
+  judges when either is a list or an object (`const`, `enum`, and `dependentRequired`
+  the weight of their value instead, and `uniqueItems` the list's length times its
+  weight); a `$ref` costs 1 step, plus 1 per 64 characters of the reference, plus 1
+  per pointer segment once percent-decoded (`%2F` separates segments too), plus 1 per
+  128 of the segment count squared, where the validator follows it and where the
+  `unevaluated*` walks do; the library entering a `false` subschema costs 1 step plus
+  the weight of the config value there, wherever it enters it (a kept error, a
+  discarded one under `if`, `not`, `contains`, or a passing `anyOf` branch, a `$ref`
+  to `false`, the walks); every error costs 1 step each time it passes a keyword on
+  its way up, and where a keyword makes it, the weight of the config value it judged
+  plus the weight of the keyword's value in the schema, and where `properties`,
+  `patternProperties`, or `additionalProperties` passes it up from a member of the
+  config object, 1 more per 64 characters of that member's key; each pattern match
+  costs 1 step plus 1 per 256 units, a match being (1 + the text's UTF-8 bytes) times
+  the pattern's RE2 program size units, so an empty text still pays for its program,
+  and it is charged before it runs; and the `unevaluatedProperties` and
+  `unevaluatedItems` walks cost 1 step per schema they visit plus the entries they
+  iterate there, `prefixItems` included. A value's weight is 1 per JSON value in it,
+  plus 1 per 64 characters of each string and each object key in it, plus, for each
+  integer, 1 per 256 bits and 1 per 1,048,576 of its bit length squared (a message
+  writes an integer in decimal). Not counted: reading the schema (above), the scan of
+  a schema's keys once per schema per judgment, compiling a pattern again in a
+  judgment when the compiled-pattern cache (64 patterns) has dropped it, at most once
+  per pattern per judgment, the message a keyword writes before its error is charged
+  (one config value at most, which the route bounds), and the refusal text built after
+  the judgment, which repeats at most the pattern matches the judgment counted and
+  masks at most the path and the field names it shows. Measured on 2026-12-09 (single
+  runs on the development host, processor time of the judging thread; measurements
+  with their conditions, not guarantees): the FRR management driver's largest config
+  costs 717 steps (its refusal of 100 lines all too long, 2,017); the registry's own
+  schemas judged as published ones cost at most 3,225, on a 50-interface, 50-route
+  Layer 3 config; three vendor-style switch schemas of 3 to 7 KB judged configs of up
+  to 256 KiB that they accept in 130,087 to 202,803 steps at 0.8 to 1.05 microseconds
+  a step, so the budget's 200,000 steps of such work take about 0.2 seconds, a fifth
+  of the ceiling, and the largest of those configs (202,803 steps) is judged by the
+  registry; a `pattern` `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters
+  costs 142,313 steps and is judged, while `^(ip|ipv6) route .{1,500}$` over 100 lines
+  of 512 characters costs 906,313 and falls back, so a long line is better bounded by
+  `maxLength` than by a counted repetition; the costliest work per step found within
+  the structural bounds was one RE2 match at about 9 nanoseconds per unit (2.3
+  microseconds a step) and combinator fan-outs over `$ref`s at about 2.2, and no
+  judgment built within the bounds took more than about 0.47 seconds; the costliest
+  read found, a schema of 1,990 `true` subschemas, about 0.3 seconds, once per schema
+  text. Patterns of a published schema (`pattern` values, `patternProperties` names)
+  are compiled with RE2 when the schema is read and matched with RE2, never with
+  Python's `re`, including where a refusal names the fields `additionalProperties`
+  refused; the schema check tests every pattern it reads with RE2 too, so Python's
+  `re` compiles no published pattern; the registry's own patterns stay on Python's
   `re`. RE2 is asked only whether a pattern matches (no capture groups), and each
   compiled program may use at most 1 MiB. A pattern RE2 cannot compile (a
   backreference, lookahead or lookbehind, an atomic group, a possessive quantifier,
-  `\Z`, a `(?#...)` comment, a `\uXXXX` escape, a repetition count above 1000) makes
-  the schema unusable for every config with
-  `published schema uses a pattern outside the supported syntax`, and so do patterns
-  whose RE2 programs come to more than `PATTERN_INSTRUCTION_LIMIT` (20,000)
-  instructions together, with `published schema's patterns compile to more than 20000
-  instructions`. Where both engines accept a pattern, RE2's meaning applies, and it
+  `\Z`, a `(?#...)` comment, a `\uXXXX` escape, a repetition count above 1000),
+  wherever the judgment or the schema check reads it, makes the schema unusable for
+  every config with `published schema uses a pattern outside the supported syntax`,
+  and so do patterns of the schemas the library can enter whose RE2 programs come to
+  more than `PATTERN_INSTRUCTION_LIMIT` (20,000) instructions together, with
+  `published schema's patterns compile to more than 20000 instructions`. A pattern
+  under a key HERD does not know is data: nothing compiles it unless a `$ref` points
+  at the schema holding it. RE2 takes some patterns Python's `re` refuses
+  (`\p{Greek}`; a repetition count too large to hold, which RE2 reads as literal
+  text), and where both engines accept a pattern, RE2's meaning applies, and it
   differs from Python's `re` and from the ECMA-262 regular expressions JSON Schema is
   written for: `$` matches only at the end of the text; `\d`, `\w`, and `\b` are ASCII
   only (as in ECMA-262, not as in Python's `re`); `\s` is only tab, newline, form
@@ -772,12 +801,12 @@ both services.
   tab, the no-break space, and the other Unicode spaces), so a negated class such as
   `\S` or `[^\s]` matches more text than in either; `[[:alnum:]]` is a POSIX class in
   RE2 and in Python's `re` a set of literal characters followed by a literal `]`; and
-  `{,n}` is literal text in RE2 and a repetition in Python's `re`. A config
-  string holding a lone surrogate cannot be matched by RE2, so the schema cannot judge
-  that config (`... (UnicodeEncodeError)`). Which schemas a load stores is decided by
+  `{,n}` is literal text in RE2 and a repetition in Python's `re`. A config string
+  holding a lone surrogate cannot be matched by RE2, so the schema cannot judge that
+  config (`... (UnicodeEncodeError)`). Which schemas a load stores is decided by
   CFG-SCHEMA-11, CFG-SCHEMA-14, and CFG-SCHEMA-16. \
-  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_STEP_BUDGET`, `PATTERN_INSTRUCTION_LIMIT`, `_MATCH_UNITS_PER_STEP`, `_RE2_OPTIONS`, `_published_judgment`, `_published_best_match`, `_PublishedValidator`, `_counted_match`, `_weight`, `_errors_counted`, `_ref_steps`, `_published_pattern`, `_sanitize_published_schema`, `_disallowed_keys`); `services/common/pyproject.toml` (`google-re2`, `jsonschema`) \
-  Pinned by: `services/common/tests/test_published_schema_budget.py` (`test_the_budget_and_its_texts_are_the_documented_ones`, `test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable`, `test_the_judgment_stops_at_its_budget_on_both_sides`, `test_the_published_validator_refuses_to_run_outside_a_judgment`, `test_a_schema_past_the_budget_for_one_config_still_judges_another`, `test_the_fan_out_family_costs_its_derived_step_count`, `test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it`, `test_a_match_costs_steps_linear_in_the_text_and_the_program`, `test_the_match_charge_grows_with_the_program_on_the_same_text`, `test_a_match_is_charged_by_the_texts_utf8_bytes`, `test_an_empty_text_pays_for_the_program`, `test_capture_groups_add_nothing_to_a_program`, `test_a_nested_quantifier_judges_long_texts_both_ways`, `test_every_pattern_keyword_matches_with_re2_and_never_with_python_re`, `test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re`, `test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable`, `test_patterns_up_to_the_instruction_limit_judge_and_one_more_is_unusable`, `test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax`, `test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config`, `test_work_that_grows_with_a_value_is_counted`, `test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted`, `test_an_integer_in_the_config_weighs_one_step_per_256_bits`, `test_an_ordinary_line_pattern_judges_100_lines_of_199_characters`, `test_a_counted_repetition_judges_a_field_at_the_registrys_length`, `test_each_schema_the_unevaluated_walks_visit_costs_steps`, `test_the_unevaluated_walks_are_counted`, `test_the_counted_unevaluated_walks_answer_as_the_library_does`, `test_ordinary_schemas_judge_exactly_as_the_library_does`, `test_the_costliest_shapes_measured_finish_judging_within_two_seconds`); `services/common/tests/test_published_schema_bounds.py` (`test_the_installed_jsonschema_is_the_minor_the_copied_walks_follow`); `services/inventory/tests/test_device_configs.py` (`test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
+  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_STEP_BUDGET`, `PATTERN_INSTRUCTION_LIMIT`, `_MATCH_UNITS_PER_STEP`, `_RE2_OPTIONS`, `PUBLISHED_SCHEMA_CPU_SECONDS`, `_CLOCK_CHECK_STEPS`, `_cpu_clock`, `_spend`, `_published_judgment`, `_published_best_match`, `_PublishedValidator`, `_enter_false`, `_counted_match`, `_weight`, `_errors_counted`, `_ref_steps`, `_SCHEMA_CHECK_FORMATS`, `_published_pattern`, `_sanitize_published_schema`, `_disallowed_keys`); `services/common/pyproject.toml` (`google-re2`, `jsonschema`) \
+  Pinned by: `services/common/tests/test_published_schema_budget.py` (`test_the_budget_and_its_texts_are_the_documented_ones`, `test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable`, `test_the_judgment_stops_at_its_budget_on_both_sides`, `test_the_published_validator_refuses_to_run_outside_a_judgment`, `test_the_clock_is_read_every_256_steps`, `test_a_judgment_judges_until_the_clock_passes_the_ceiling_and_stops_after`, `test_a_judgment_past_the_ceiling_is_unusable_and_one_under_it_judges`, `test_a_judgment_shorter_than_one_check_never_reads_the_clock_again`, `test_a_schema_past_the_budget_for_one_config_still_judges_another`, `test_the_fan_out_family_costs_its_derived_step_count`, `test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it`, `test_entering_a_false_subschema_costs_the_value_wherever_the_library_enters_it`, `test_a_ref_costs_its_pointer_segments_and_their_square`, `test_a_match_costs_steps_linear_in_the_text_and_the_program`, `test_the_match_charge_grows_with_the_program_on_the_same_text`, `test_a_match_is_charged_by_the_texts_utf8_bytes`, `test_an_empty_text_pays_for_the_program`, `test_capture_groups_add_nothing_to_a_program`, `test_a_nested_quantifier_judges_long_texts_both_ways`, `test_every_pattern_keyword_matches_with_re2_and_never_with_python_re`, `test_no_published_pattern_is_compiled_by_python_re`, `test_every_pattern_a_key_matches_applies_and_any_one_covers_it`, `test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re`, `test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable`, `test_patterns_up_to_the_instruction_limit_judge_and_one_more_is_unusable`, `test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax`, `test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns`, `test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config`, `test_work_that_grows_with_a_value_is_counted`, `test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted`, `test_an_integer_in_the_config_weighs_by_its_bit_length_and_its_square`, `test_an_ordinary_line_pattern_judges_100_lines_of_199_characters`, `test_a_counted_repetition_judges_a_field_at_the_registrys_length`, `test_each_schema_the_unevaluated_walks_visit_costs_steps`, `test_the_unevaluated_walks_are_counted`, `test_the_counted_unevaluated_walks_answer_as_the_library_does`, `test_ordinary_schemas_judge_exactly_as_the_library_does`, `test_two_reference_shapes_judge_within_two_seconds`); `services/common/tests/test_published_schema_bounds.py` (`test_the_installed_jsonschema_is_the_minor_the_copied_walks_follow`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`); `services/inventory/tests/test_device_configs.py` (`test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry`, `test_create_past_the_processor_time_ceiling_is_judged_by_the_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_registry`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-16.** A published schema is within its structural bounds when its JSON
   text, as `json.dumps` writes it (the form execution stores), is at most 65,536 bytes
   (`PUBLISHED_SCHEMA_MAX_BYTES`); it holds at most 200 JSON objects
@@ -818,13 +847,15 @@ both services.
   row as it is, so the config-schema route answers `has_schema` false; and inventory,
   receiving a schema past one from that route, logs one WARNING `published schema for
   driver <id> is past a published schema's bounds (<bound's text>); using registry`
-  and uses the registry, remembering that answer as CFG-SCHEMA-8 says. No record
-  carries the schema. On 2026-12-09 the FRR management driver's schema was 424 bytes
+  and uses the registry, remembering that answer as CFG-SCHEMA-8 says. The package
+  validation report leaves a schema past one out of its schema section (`present`
+  false), with that bound's fixed text as the error (CFG-VAL-9), so the report shows
+  exactly the schemas a load stores. No record carries the schema. On 2026-12-09 the FRR management driver's schema was 424 bytes
   with 5 objects and 19 values, and the registry's largest (`Layer 3 Switch`) 1,216
   bytes with 23 objects and 79 values, more than fifty times inside the size bound;
   the longest string in any of them is 64 characters and the one pattern 4. \
-  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_MAX_BYTES`, `PUBLISHED_SCHEMA_MAX_OBJECTS`, `PUBLISHED_SCHEMA_MAX_VALUES`, `PUBLISHED_SCHEMA_MAX_STRING_CHARS`, `PUBLISHED_SCHEMA_MAX_INTEGER_BITS`, `PUBLISHED_SCHEMA_MAX_PATTERNS`, `PUBLISHED_SCHEMA_MAX_PATTERN_CHARS`, `_structural_problem`, `published_schema_text`, `_read_published_text`, `_read_published_uncached`, `_sanitize_published_schema`); `services/execution/app/services/driver_loader.py` (`extract_config_schema_json`, `get_driver_config_schema`); `services/inventory/app/services/published_schema.py` (`_fetch_published_schema`) \
-  Pinned by: `services/common/tests/test_published_schema_bounds.py` (`test_the_bounds_and_their_texts_are_the_documented_ones`, `test_a_schema_of_the_largest_size_reads_and_one_byte_more_is_unusable`, `test_the_size_counts_the_json_text_with_its_escapes`, `test_the_most_objects_read_and_one_more_is_unusable`, `test_every_object_counts_wherever_it_sits`, `test_the_most_values_read_and_one_more_is_unusable`, `test_the_walk_stops_at_a_container_past_the_bound_without_reading_it`, `test_the_longest_string_reads_and_one_character_more_is_unusable`, `test_the_largest_integer_reads_and_one_bit_more_is_unusable`, `test_a_number_that_is_not_finite_is_unusable`, `test_the_most_patterns_read_and_one_more_is_unusable`, `test_the_longest_pattern_reads_and_one_character_more_is_unusable`, `test_the_real_schemas_are_far_inside_every_bound`, `test_a_schema_past_a_bound_is_refused_before_any_other_work`, `test_a_schema_text_is_read_once`, `test_texts_of_the_same_length_are_read_apart`, `test_a_refusal_is_read_once`, `test_the_memo_holds_the_most_recent_texts`, `test_each_read_returns_a_schema_of_its_own`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_the_check_cannot_compile_is_unusable`, `test_an_invalid_schema_is_refused_with_fixed_text`); `services/execution/tests/test_config_schema_bounds.py` (`test_a_schema_at_the_bounds_is_captured_whole`, `test_a_schema_past_a_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bounds_whole`, `test_the_reader_answers_a_stored_schema_past_a_bound_as_none_with_one_warning`, `test_a_stored_text_past_the_size_bound_is_not_parsed`, `test_the_route_answers_a_stored_schema_past_a_bound_as_no_schema`); `services/inventory/tests/test_published_schema.py` (`test_a_schema_past_a_bound_is_refused_once_where_it_is_received`, `test_a_schema_at_the_bounds_is_received_whole`)
+  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_MAX_BYTES`, `PUBLISHED_SCHEMA_MAX_OBJECTS`, `PUBLISHED_SCHEMA_MAX_VALUES`, `PUBLISHED_SCHEMA_MAX_STRING_CHARS`, `PUBLISHED_SCHEMA_MAX_INTEGER_BITS`, `PUBLISHED_SCHEMA_MAX_PATTERNS`, `PUBLISHED_SCHEMA_MAX_PATTERN_CHARS`, `_structural_problem`, `published_schema_text`, `_read_published_text`, `_read_published_uncached`, `_sanitize_published_schema`); `services/execution/app/services/driver_loader.py` (`extract_config_schema_json`, `get_driver_config_schema`); `services/execution/app/services/package_validator.py` (`_extract_schema_section`); `services/inventory/app/services/published_schema.py` (`_fetch_published_schema`) \
+  Pinned by: `services/common/tests/test_published_schema_bounds.py` (`test_the_bounds_and_their_texts_are_the_documented_ones`, `test_a_schema_of_the_largest_size_reads_and_one_byte_more_is_unusable`, `test_the_size_counts_the_json_text_with_its_escapes`, `test_the_most_objects_read_and_one_more_is_unusable`, `test_every_object_counts_wherever_it_sits`, `test_the_most_values_read_and_one_more_is_unusable`, `test_the_walk_stops_at_a_container_past_the_bound_without_reading_it`, `test_the_longest_string_reads_and_one_character_more_is_unusable`, `test_the_largest_integer_reads_and_one_bit_more_is_unusable`, `test_a_number_that_is_not_finite_is_unusable`, `test_the_most_patterns_read_and_one_more_is_unusable`, `test_the_longest_pattern_reads_and_one_character_more_is_unusable`, `test_the_real_schemas_are_far_inside_every_bound`, `test_a_schema_past_a_bound_is_refused_before_any_other_work`, `test_the_json_text_is_written_only_for_a_schema_the_walk_passed`, `test_a_schema_text_is_read_once`, `test_texts_of_the_same_length_are_read_apart`, `test_a_refusal_is_read_once`, `test_the_memo_holds_the_most_recent_texts`, `test_each_read_returns_a_schema_of_its_own`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`, `test_an_invalid_schema_is_refused_with_fixed_text`); `services/execution/tests/test_config_schema_bounds.py` (`test_a_schema_at_the_bounds_is_captured_whole`, `test_a_schema_past_a_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bounds_whole`, `test_the_reader_answers_a_stored_schema_past_a_bound_as_none_with_one_warning`, `test_a_stored_text_past_the_size_bound_is_not_parsed`, `test_the_route_answers_a_stored_schema_past_a_bound_as_no_schema`); `services/execution/tests/test_package_validator.py` (`test_a_config_schema_is_reported_only_within_the_structural_bounds`); `services/inventory/tests/test_published_schema.py` (`test_a_schema_past_a_bound_is_refused_once_where_it_is_received`, `test_a_schema_at_the_bounds_is_received_whole`)
 
 **Out of scope.** The assistant's schema tool (`ai-features.md`, AI-TOOL-7) and the AI
 commit's own config check (AI-COMMIT-3), both built on the registry here. What the
@@ -2480,13 +2511,16 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   step's own error with `; `, the value named by its JSON type only
   (`recipe_result.output_shape_problem`, `recipe_result.transcript_object_rows`). A
   published schema nested deeper than 64 levels is left out (`present` false) with the
-  error `config_schema() returned a value nested deeper than 64 levels`, and still does
-  not gate validity. Before issue #1836 each of them answered 500, and so, until its
+  error `config_schema() returned a value nested deeper than 64 levels`, and one within
+  that depth but past a structural bound of CFG-SCHEMA-16 is left out the same way with
+  that bound's fixed text as the error (`published schema holds more than 200 JSON
+  objects`), so the report shows exactly the schemas a load stores; neither gates
+  validity. Before issue #1836 each of them answered 500, and so, until its
   review, did any of these values nested deeper than 255 levels. A method that returns nothing (null) keeps
   the step's own verdict. An answer the service cannot read (CFG-SBX-7) is the step's
   failure with `driver process exited 0 with an answer that is not JSON`. \
-  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`, `_sendable_errors`, `validate_package`); `services/execution/app/services/recipe_result.py` (`output_shape_problem`, `transcript_object_rows`, `json_type_name`, `REPORT_MAX_DEPTH`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`, `execute_driver_method`) \
-  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`, `test_an_output_that_is_not_an_object_is_named_by_its_json_type`, `test_a_transcript_row_that_is_not_an_object_is_left_out_and_named`, `test_every_row_that_is_not_an_object_is_counted`, `test_any_value_a_method_returns_answers_a_report`, `test_a_create_that_is_not_an_object_reports_both_rules`, `test_any_transcript_row_a_driver_writes_answers_a_report`, `test_a_raise_and_a_row_that_is_not_an_object_report_both`, `test_a_package_file_name_that_is_not_utf8_answers_a_report`, `test_an_output_is_reported_up_to_the_depth_bound`, `test_a_transcript_row_is_reported_up_to_the_depth_bound`, `test_an_output_of_any_depth_answers_a_report`, `test_a_transcript_row_of_any_depth_answers_a_report`, `test_a_config_schema_of_any_depth_answers_a_report`, `test_an_integer_the_parent_cannot_read_answers_a_report`); `services/execution/tests/test_recipe_field_data.py` (`test_the_depth_bound_is_under_what_a_dict_field_can_serialize`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`, `test_wrong_shaped_answers_return_red_report_live`)
+  Enforced in: `services/execution/app/routers/validation.py` (`validate_package_endpoint`, `ValidationReport`); `services/execution/app/services/package_validator.py` (`_validation_error_text`, `_run_dry_run_lifecycle`, `_extract_schema_section`, `_sendable_errors`, `validate_package`); `services/execution/app/services/recipe_result.py` (`output_shape_problem`, `transcript_object_rows`, `json_type_name`, `REPORT_MAX_DEPTH`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`); `services/common/herd_common/device_config.py` (`published_schema_text`); `services/execution/app/services/driver_sandbox.py` (`driver_value_text`, `sendable_driver_value`, `execute_driver_method`) \
+  Pinned by: `services/execution/tests/test_package_validator.py` (`test_route_happy_path_report_shape`, `test_route_returns_red_report_not_error_for_broken_package`, `test_route_returns_red_report_for_metadata_that_cannot_be_decoded`, `test_driver_text_in_the_report_carries_the_escapes_a_run_stores`, `test_a_schema_error_carries_the_escapes_a_run_stores`, `test_a_driver_exit_reports_its_stderr_with_the_escapes_a_run_stores`, `test_an_output_that_is_not_an_object_is_named_by_its_json_type`, `test_a_transcript_row_that_is_not_an_object_is_left_out_and_named`, `test_every_row_that_is_not_an_object_is_counted`, `test_any_value_a_method_returns_answers_a_report`, `test_a_create_that_is_not_an_object_reports_both_rules`, `test_any_transcript_row_a_driver_writes_answers_a_report`, `test_a_raise_and_a_row_that_is_not_an_object_report_both`, `test_a_package_file_name_that_is_not_utf8_answers_a_report`, `test_an_output_is_reported_up_to_the_depth_bound`, `test_a_transcript_row_is_reported_up_to_the_depth_bound`, `test_an_output_of_any_depth_answers_a_report`, `test_a_transcript_row_of_any_depth_answers_a_report`, `test_a_config_schema_of_any_depth_answers_a_report`, `test_a_config_schema_is_reported_only_within_the_structural_bounds`, `test_an_integer_the_parent_cannot_read_answers_a_report`); `services/execution/tests/test_recipe_field_data.py` (`test_the_depth_bound_is_under_what_a_dict_field_can_serialize`); `services/execution/tests/test_driver_values_storable.py` (`test_a_sendable_value_keeps_its_structure_at_any_depth`); `tests/integration/test_package_validation.py` (`test_mock_hypervisor_package_validates_live`, `test_recipe_that_needs_instance_ref_to_destroy_fails_live`, `test_broken_package_returns_red_report_live`, `test_wrong_shaped_answers_return_red_report_live`)
 
 **Out of scope.** Uploading a validated draft, which goes through inventory's ordinary
 driver upload (`inventory.md`); validating any connection type other than Hypervisor.
