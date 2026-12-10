@@ -1874,16 +1874,16 @@ _UNJUDGEABLE_SCHEMAS = {
         "title": _UNJUDGEABLE_MARKER,
         "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
-    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 14 levels
+    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 15 levels
     # of `anyOf` over two `$ref`s to the next level.
     "past-the-step-budget": {
         "title": _UNJUDGEABLE_MARKER,
         "$defs": {
             **{
                 f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
-                for i in range(14)
+                for i in range(15)
             },
-            "d14": {"type": "string"},
+            "d15": {"type": "string"},
         },
         "$ref": "#/$defs/d0",
     },
@@ -1908,7 +1908,7 @@ _UNJUDGEABLE_TEXT = {
     "pattern-outside-the-syntax-under-dependencies": (
         "published schema uses a pattern outside the supported syntax"
     ),
-    "past-the-step-budget": "published schema could not judge the config within 200000 steps",
+    "past-the-step-budget": "published schema could not judge the config within 400000 steps",
     "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
     "patterns-past-the-limit": (
         "published schema's patterns compile to more than 20000 instructions"
@@ -2068,21 +2068,21 @@ async def test_restore_with_a_published_schema_past_the_step_budget_is_judged_by
     assert restored.status_code == 201, restored.text
     assert restored.json()["config"] == {"vlan": 10}
     assert _fallback_texts(caplog.records, name) == [
-        "published schema could not judge the config within 200000 steps"
+        "published schema could not judge the config within 400000 steps"
     ]
     assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
 
 
 class _JumpingClock:
-    """A processor-time clock two seconds later at each read: every judgment that
-    reads it after its deadline is past the one-second ceiling."""
+    """A processor-time clock three seconds later at each read: every judgment that
+    reads it after its deadline is past the two-second ceiling."""
 
     def __init__(self) -> None:
         self.reads = 0
 
     def __call__(self) -> float:
         self.reads += 1
-        return 2.0 * self.reads
+        return 3.0 * self.reads
 
 
 @pytest.mark.asyncio
@@ -2097,9 +2097,13 @@ async def test_create_past_the_processor_time_ceiling_is_judged_by_the_registry(
     client = answering_client
     device_id = await _create_device(client)
     name = (await client.get(f"/devices/{device_id}")).json()["name"]
-    # 301 steps for any config: the clock is read once past 256.
+    # More than 256 steps for any config: the clock is read again past 256.
     _execution_publishes(
-        monkeypatch, {"title": _UNJUDGEABLE_MARKER, "not": {"enum": list(range(300))}}
+        monkeypatch,
+        {
+            "title": _UNJUDGEABLE_MARKER,
+            "not": {"anyOf": [{"enum": list(range(200))}, {"enum": list(range(200, 400))}]},
+        },
     )
     clock = _JumpingClock()
     monkeypatch.setattr(device_config, "_cpu_clock", clock)
@@ -2114,9 +2118,43 @@ async def test_create_past_the_processor_time_ceiling_is_judged_by_the_registry(
     assert refused.status_code == 422, refused.text
     assert clock.reads >= 4
     assert _fallback_texts(caplog.records, name) == 2 * [
-        "published schema could not judge the config within 1000 milliseconds of processor time"
+        "published schema could not judge the config within 2000 milliseconds of processor time"
     ]
     assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + taken.text + refused.text
+
+
+@pytest.mark.asyncio
+async def test_create_with_a_match_past_the_cap_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's per-match cap, through the route: a `hostname` whose one match
+    would cost more than 32,768 steps ends the judgment before the match runs, and the
+    registry judges the config (it refuses a hostname past 128 characters); a short
+    hostname is judged by the published schema."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(
+        monkeypatch,
+        {
+            "title": _UNJUDGEABLE_MARKER,
+            "properties": {"hostname": {"type": "string", "pattern": "^[a-z]{0,1000}$"}},
+        },
+    )
+    with caplog.at_level("WARNING"):
+        judged = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"hostname": "abc"}}
+        )
+        assert _fallback_texts(caplog.records, name) == []
+        long = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"hostname": "a" * 5000}}
+        )
+    assert judged.status_code == 201, judged.text
+    assert long.status_code == 422, long.text
+    assert _fallback_texts(caplog.records, name) == [
+        "published schema could not judge the config within 32768 steps for one pattern match"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + long.text
 
 
 @pytest.mark.asyncio

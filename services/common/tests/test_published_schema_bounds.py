@@ -3,7 +3,8 @@ memoized (CFG-SCHEMA-16).
 
 `validate_device_config_with_schema` reads a driver's published schema only when it is
 within the structural bounds of `herd_common.device_config` (its JSON text, its
-objects, its JSON values, its strings, its integers and floats, its patterns), checked
+objects, its JSON values, its arrays, its strings, its integers and floats, its
+patterns), checked
 in one walk before the schema is cleaned, before any pattern is compiled by any engine,
 and before the schema check. A schema past a bound is unusable for every config with
 that bound's fixed text, and the caller falls back to the registry. What reading a
@@ -14,7 +15,9 @@ refusal) is memoized per process by the schema's JSON text, at most 64 texts.
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -22,6 +25,7 @@ import pytest
 import re2
 from herd_common import device_config
 from herd_common.device_config import (
+    SCHEMA_ARRAY_TOO_LONG,
     SCHEMA_INTEGER_TOO_LARGE,
     SCHEMA_NUMBER_NOT_FINITE,
     SCHEMA_PATTERN_TOO_LONG,
@@ -44,6 +48,7 @@ MARKER = "drv-marker-41a9"
 MAX_BYTES = 65_536
 MAX_OBJECTS = 200
 MAX_VALUES = 2_000
+MAX_ARRAY = 256
 MAX_STRING = 1_024
 MAX_INTEGER_BITS = 64
 MAX_PATTERNS = 64
@@ -79,6 +84,7 @@ def test_the_bounds_and_their_texts_are_the_documented_ones():
     assert device_config.PUBLISHED_SCHEMA_MAX_BYTES == MAX_BYTES
     assert device_config.PUBLISHED_SCHEMA_MAX_OBJECTS == MAX_OBJECTS
     assert device_config.PUBLISHED_SCHEMA_MAX_VALUES == MAX_VALUES
+    assert device_config.PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS == MAX_ARRAY
     assert device_config.PUBLISHED_SCHEMA_MAX_STRING_CHARS == MAX_STRING
     assert device_config.PUBLISHED_SCHEMA_MAX_INTEGER_BITS == MAX_INTEGER_BITS
     assert device_config.PUBLISHED_SCHEMA_MAX_PATTERNS == MAX_PATTERNS
@@ -87,6 +93,7 @@ def test_the_bounds_and_their_texts_are_the_documented_ones():
     assert SCHEMA_TOO_LARGE == "published schema is larger than 65536 bytes of JSON"
     assert SCHEMA_TOO_MANY_OBJECTS == "published schema holds more than 200 JSON objects"
     assert SCHEMA_TOO_MANY_VALUES == "published schema holds more than 2000 JSON values"
+    assert SCHEMA_ARRAY_TOO_LONG == "published schema holds an array of more than 256 items"
     assert SCHEMA_STRING_TOO_LONG == ("published schema holds a string longer than 1024 characters")
     assert SCHEMA_INTEGER_TOO_LARGE == "published schema holds an integer of more than 64 bits"
     assert SCHEMA_NUMBER_NOT_FINITE == "published schema holds a number that is not finite"
@@ -151,8 +158,9 @@ def test_every_object_counts_wherever_it_sits():
 
 
 def _with_values(count: int) -> dict:
-    """`count` JSON values in all: the schema, its two members, and the list's items."""
-    return {"title": MARKER, "x-values": [0] * (count - 3)}
+    """`count` JSON values in all: the schema, its two members, and the object's
+    members (an object, since no array may hold that many)."""
+    return {"title": MARKER, "x-values": {f"v{i}": 0 for i in range(count - 3)}}
 
 
 def test_the_most_values_read_and_one_more_is_unusable():
@@ -174,10 +182,61 @@ class _UnreadableDict(dict):
 
 def test_the_walk_stops_at_a_container_past_the_bound_without_reading_it():
     _assert_refused(
-        {"title": MARKER, "x-values": _UnreadableList([0] * MAX_VALUES)}, SCHEMA_TOO_MANY_VALUES
+        {"title": MARKER, "x-values": _UnreadableList([0] * (MAX_ARRAY + 1))},
+        SCHEMA_ARRAY_TOO_LONG,
     )
     members = _UnreadableDict({f"k{i}": 0 for i in range(MAX_VALUES)})
     _assert_refused({"title": MARKER, "x-values": members}, SCHEMA_TOO_MANY_VALUES)
+
+
+# Every place an array sits: the keywords whose value is one (`type`, `enum`,
+# `required`, `examples`, the combinators, `prefixItems`), data, a key HERD does not
+# know, and inside `dependencies` and `dependentRequired`.
+def _array_at(where: str, items: list) -> dict:
+    places = {
+        "type": {"type": items},
+        "enum": {"enum": items},
+        "required": {"required": items},
+        "examples": {"examples": items},
+        "all-of": {"allOf": items},
+        "prefix-items": {"prefixItems": items},
+        "const-data": {"const": {"nested": [items]}},
+        "unknown-key": {"x-list": items},
+        "dependencies": {"dependencies": {"hostname": items}},
+        "dependent-required": {"dependentRequired": {"hostname": items}},
+    }
+    return {"title": MARKER, "properties": {"vlan": places[where]}}
+
+
+ARRAY_PLACES = [
+    "type",
+    "enum",
+    "required",
+    "examples",
+    "all-of",
+    "prefix-items",
+    "const-data",
+    "unknown-key",
+    "dependencies",
+    "dependent-required",
+]
+
+
+@pytest.mark.parametrize("where", ARRAY_PLACES)
+def test_the_longest_array_reads_and_one_item_more_is_unusable(where):
+    """An array of 256 items is within the bounds (and, where the meta-schema takes
+    it, the schema reads); one of 257, anywhere, is unusable before any other work."""
+
+    def items(count: int) -> list:
+        if where in ("all-of", "prefix-items"):
+            return [True] * count
+        return [f"n{i}" for i in range(count)]
+
+    at_bound = _array_at(where, items(MAX_ARRAY))
+    assert published_schema_text(at_bound)[1] is None
+    if where != "type":  # 256 distinct names are not type names: not a valid schema
+        assert _sanitize_published_schema(at_bound) == at_bound
+    _assert_refused(_array_at(where, items(MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG)
 
 
 @pytest.mark.parametrize("where", ["value", "key", "pattern-key-data"])
@@ -245,13 +304,30 @@ def test_the_longest_pattern_reads_and_one_character_more_is_unusable(where):
     _assert_refused(schema(MAX_PATTERN + 1), SCHEMA_PATTERN_TOO_LONG)
 
 
+def _longest_array(value: Any) -> int:
+    if isinstance(value, dict):
+        return max((_longest_array(member) for member in value.values()), default=0)
+    if isinstance(value, list):
+        return max([len(value), *(_longest_array(item) for item in value)])
+    return 0
+
+
 def test_the_real_schemas_are_far_inside_every_bound():
     """The registry's schemas and the FRR driver's (read from its source in the budget
     tests) are inside every bound with room; this pins the room the spec states for the
-    registry's largest."""
+    registry's largest, and the array bound's room: more than eight times the longest
+    array of any of them, and of a 30-value `enum` a vendor schema needs."""
     text, problem = published_schema_text(device_config.CONFIG_SCHEMAS["Layer 3 Switch"])
     assert problem is None
     assert len(text) * 50 < MAX_BYTES
+    path = Path(__file__).resolve().parents[3] / "drivers" / "frr_mgmt" / "driver.py"
+    spec = importlib.util.spec_from_file_location("frr_mgmt_bounds_source", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    schemas = [module.Driver.config_schema(), *device_config.CONFIG_SCHEMAS.values()]
+    longest = max(_longest_array(schema) for schema in schemas)
+    assert longest == 3
+    assert max(longest, 30) * 8 < MAX_ARRAY
 
 
 # --- Bounds first, before any other work ----------------------------------------------
@@ -276,13 +352,14 @@ def nothing_else_runs(monkeypatch):
         (_sized(MAX_BYTES + 1), SCHEMA_TOO_LARGE),
         (_with_objects(MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS),
         (_with_values(MAX_VALUES + 1), SCHEMA_TOO_MANY_VALUES),
+        (_array_at("type", [True] * (MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG),
         (
             {"properties": {"hostname": {"pattern": "(" * (MAX_PATTERN + 1)}}},
             SCHEMA_PATTERN_TOO_LONG,
         ),
         (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),
     ],
-    ids=["size", "objects", "values", "pattern-length", "patterns"],
+    ids=["size", "objects", "values", "array", "pattern-length", "patterns"],
 )
 def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_runs, schema, text):
     _assert_refused(schema, text)
@@ -293,12 +370,21 @@ def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_run
     [
         (_with_objects(MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS),
         (_with_values(MAX_VALUES + 1), SCHEMA_TOO_MANY_VALUES),
+        (_array_at("enum", [0] * (MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG),
         ({"title": "a" * (MAX_STRING + 1)}, SCHEMA_STRING_TOO_LONG),
         ({"x-big": 2**MAX_INTEGER_BITS}, SCHEMA_INTEGER_TOO_LARGE),
         (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),
         ({"x-big": "a" * 900, "x-more": ["a" * 900] * 80}, SCHEMA_TOO_LARGE),
     ],
-    ids=["objects", "values", "string", "integer", "patterns", "size-past-the-lower-bound"],
+    ids=[
+        "objects",
+        "values",
+        "array",
+        "string",
+        "integer",
+        "patterns",
+        "size-past-the-lower-bound",
+    ],
 )
 def test_the_json_text_is_written_only_for_a_schema_the_walk_passed(monkeypatch, schema, text):
     """The walk runs first: a schema it refuses is never written as JSON text, and one

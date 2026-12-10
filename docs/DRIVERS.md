@@ -1603,6 +1603,7 @@ registry judges instead.
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
 | JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included) | at most 200 |
 | JSON values in all, data included | at most 2,000 |
+| Items of every array, data included | at most 256 |
 | Length of every string, object keys included | at most 1,024 characters |
 | Integers | at most 64 bits in magnitude |
 | Floats | finite |
@@ -1610,29 +1611,34 @@ registry judges instead.
 | Length of each pattern | at most 256 characters |
 
 The FRR management driver's schema is 424 bytes with 5 objects and 19 values; the
-largest registry schema is 1,216 bytes with 23 objects and 79 values.
+largest registry schema is 1,216 bytes with 23 objects and 79 values; the longest
+array in either holds 3 items.
 
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):
 
-- Judging one config with your schema is held to a fixed budget of 200,000 steps of
-  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`) and to one second of
-  processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one keyword
-  evaluated, one entry of a list or object it walks, one `$ref` followed (and more
-  for a long reference or one with many `/` segments), one `false` subschema entered,
-  or one error it reports, which also costs the size of the config value and of the
-  keyword's value it can show (`herd_common.device_config` has the exact count). A
-  config whose judgment passes the step budget or the time bound is judged by the
+- Judging one config with your schema is held to a fixed budget of 400,000 steps of
+  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`), to 32,768 steps for any
+  one pattern match (`PATTERN_MATCH_STEP_CAP`), and to two seconds of processor time
+  (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one subschema entered, one
+  keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
+  more for a long reference or one with many `/` segments), or one error it reports,
+  which also costs the size of the config value and of the keyword's value it can
+  show (`herd_common.device_config` has the exact count). A config whose judgment
+  passes the step budget, the cap on one match, or the time bound is judged by the
   registry instead, with the WARNING
-  `published schema could not judge the config within 200000 steps` or
-  `published schema could not judge the config within 1000 milliseconds of processor
-  time`; other configs are still judged by your schema. The FRR management driver's
-  largest config costs under 2,100 steps; switch schemas of a few kilobytes judged
-  configs of about 250 KB in 130,000 to 203,000 steps, so a config that large may be
-  judged by the registry.
+  `published schema could not judge the config within 400000 steps`,
+  `published schema could not judge the config within 32768 steps for one pattern
+  match`, or `published schema could not judge the config within 2000 milliseconds
+  of processor time`; other configs are still judged by your schema. The FRR
+  management driver's largest config costs under 2,200 steps; switch schemas of a
+  few kilobytes judged their largest configs of about 256 KB in 211,000 to 254,000
+  steps, while a schema matching a pattern on every line of a long command list, or
+  choosing among several shapes with `oneOf` for every item, can pass the budget
+  near that size, and such a config is judged by the registry.
   Each subschema a combinator tries costs its own steps, so combinators that try
   several subschemas (`anyOf`, `oneOf`) nested through `$ref`s multiply their cost per
-  level: two branches at each of 13 levels already cost about 180,000 steps.
+  level: two branches at each of 13 levels already cost about 213,000 steps.
 - `pattern` values and `patternProperties` names are regular expressions in the RE2
   syntax (https://github.com/google/re2/wiki/Syntax), compiled and matched by RE2 in
   time linear in the text; Python's `re` never reads them, so a pattern only it
@@ -1643,8 +1649,10 @@ What a published schema may use, and what judging a config with it may cost
   above 1000. A schema holding such a pattern anywhere the schema check reads one
   (also under `dependencies`) is unusable for every config
   (`published schema uses a pattern outside the supported syntax`), and so is one whose
-  patterns compile to more than 20,000 RE2 instructions together (a counted
-  repetition such as `.{200}` costs about 8 instructions per count).
+  patterns compile to more than 20,000 RE2 instructions together, counting every
+  pattern the schema is read with, wherever it sits (also under `dependencies`), each
+  distinct pattern once (a counted repetition such as `.{200}` costs about 8
+  instructions per count).
 - Where both engines accept a pattern, RE2's meaning applies, and it is not always the
   meaning of Python's `re` or of the ECMA-262 regular expressions JSON Schema is
   written for:
@@ -1662,10 +1670,12 @@ What a published schema may use, and what judging a config with it may cost
     `]`. Write `[A-Za-z0-9]`.
   - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
 - A match costs steps in proportion to (1 + the text's length in bytes) times the
-  pattern's compiled size, so bound a string's length with `maxLength` rather than
-  with a counted repetition: `^(ip|ipv6) route .{1,200}$` over 100 lines of 199
-  characters is judged (about 142,000 steps), while `.{1,500}` over 100 lines of 512
-  characters costs about 906,000 and is judged by the registry.
+  pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
+  string's length with `maxLength` rather than with a counted repetition:
+  `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters is judged (about
+  142,000 steps), while `.{1,500}` over 100 lines of 512 characters costs about
+  906,000 and is judged by the registry. A command-line pattern with `[ -~]{0,480}`
+  costs about 2,200 steps on a line of 512 characters.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
   kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key

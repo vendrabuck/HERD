@@ -10,7 +10,7 @@ and applied, one it refuses answers the registry's 422. Before the fix inventory
 answered 500 and the configure ended FAILED with `execution failed: RecursionError`.
 
 A second driver publishes a schema the schema check accepts and that judges no config
-within the step budget (PUBLISHED_SCHEMA_STEP_BUDGET, CFG-SCHEMA-15): fourteen levels of
+within the step budget (PUBLISHED_SCHEMA_STEP_BUDGET, CFG-SCHEMA-15): fifteen levels of
 `anyOf` over two `$ref`s to the next level. Both services read it as unusable for the
 config at hand and judge with the registry the same way.
 """
@@ -34,9 +34,9 @@ PAST_THE_BUDGET_SCHEMA = {
     "$defs": {
         **{
             f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
-            for i in range(14)
+            for i in range(15)
         },
-        "d14": {"type": "string"},
+        "d15": {"type": "string"},
     },
     "$ref": "#/$defs/d0",
 }

@@ -58,16 +58,16 @@ SCHEMAS = {
         "title": MARKER,
         "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
-    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 14 levels
+    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 15 levels
     # of `anyOf` over two `$ref`s to the next level.
     "past-the-step-budget": {
         "title": MARKER,
         "$defs": {
             **{
                 f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
-                for i in range(14)
+                for i in range(15)
             },
-            "d14": {"type": "string"},
+            "d15": {"type": "string"},
         },
         "$ref": "#/$defs/d0",
     },
@@ -92,7 +92,7 @@ FAILURE_TEXT = {
     "pattern-outside-the-syntax-under-dependencies": (
         "published schema uses a pattern outside the supported syntax"
     ),
-    "past-the-step-budget": "published schema could not judge the config within 200000 steps",
+    "past-the-step-budget": "published schema could not judge the config within 400000 steps",
     "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
     "patterns-past-the-limit": (
         "published schema's patterns compile to more than 20000 instructions"
@@ -236,15 +236,15 @@ async def test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_r
 
 
 class _JumpingClock:
-    """A processor-time clock two seconds later at each read: every judgment that
-    reads it after its deadline is past the one-second ceiling."""
+    """A processor-time clock three seconds later at each read: every judgment that
+    reads it after its deadline is past the two-second ceiling."""
 
     def __init__(self) -> None:
         self.reads = 0
 
     def __call__(self) -> float:
         self.reads += 1
-        return 2.0 * self.reads
+        return 3.0 * self.reads
 
 
 async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_registry(
@@ -254,8 +254,13 @@ async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_regi
     does, with its own fixed text, and the registry judges the arguments."""
     from herd_common import device_config
 
-    # 301 steps for any arguments: the clock is read once past 256.
-    driver_id = await _seed({"title": MARKER, "not": {"enum": list(range(300))}})
+    # More than 256 steps for any arguments: the clock is read again past 256.
+    driver_id = await _seed(
+        {
+            "title": MARKER,
+            "not": {"anyOf": [{"enum": list(range(200))}, {"enum": list(range(200, 400))}]},
+        }
+    )
     sandbox = _wire(monkeypatch, driver_id)
     device_id = ex_router.fetch_device.return_value["id"]
     clock = _JumpingClock()
@@ -275,7 +280,7 @@ async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_regi
         if r.getMessage().startswith(FALLBACK_PREFIX) and r.levelno == logging.WARNING
     ]
     assert texts == 2 * [
-        "published schema could not judge the config within 1000 milliseconds of processor time"
+        "published schema could not judge the config within 2000 milliseconds of processor time"
     ]
     assert MARKER not in taken.text + refused.text + _log_text(caplog)
 
