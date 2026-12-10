@@ -406,6 +406,10 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "reservations.BusyRunWithHolders",
       "reservations.DeviceAvailabilityWithHolders",
     ],
+    "The activity answer of one reservation (GET /reservations/{id}/activity, issue #1944): no page reads it yet; the surfaces that show reserved against active device-hours are issue #1946": [
+      "reservations.DeviceActivity",
+      "reservations.ReservationActivity",
+    ],
     "Read outside the scanned folders: src/lib/sso.ts parses POST /auth/oidc/exchange from an unknown body, field by field": [
       "auth.OidcExchangeResponse",
     ],
