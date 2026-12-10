@@ -11,10 +11,12 @@ commit; and two edits of one reservation (one adding a device, one extending) ea
 judged only its own half of the final hold.
 
 Every case here drives the real service functions over SEPARATE Postgres sessions with
-the interleaving FORCED, not left to timing: the first writer is held inside
-`_assert_no_window_conflicts`, after its conflict read passed and before its commit,
-until the second writer has either finished or is seen waiting on a lock in
-`pg_stat_activity` (under its own application name). Then the first is released. Cases:
+the interleaving FORCED, not left to timing: the first writer is held at a named point
+(right after a PATCH's first read of its row, before any lock; inside
+`_assert_no_window_conflicts` after its conflict read passed, its device locks held; or
+at its outbox write, its row locked, before its commit) until each later writer has
+either finished or is seen waiting on a lock in `pg_stat_activity` (under its own
+application name). Then the first is released. Cases:
 
   - extension against create, extension against device add, and extension against the
     extension of a neighbouring booking of the same device, each in both orders, plus
@@ -26,6 +28,15 @@ until the second writer has either finished or is seen waiting on a lock in
     either inside its conflict check (before it re-reads its row) or at its outbox
     write (after its status guard locked the row, before its commit): exactly one is
     kept and the other is refused as changed by another edit, nothing of it written;
+  - an edit that extends AND adds, held after both its checks, against a create of the
+    added device or of the extended one: the create waits on the lock of the device it
+    names, so the PATCH locked both claims' devices;
+  - edits judged against a stale read (RES-PATCH-15): a shortening (alone, or with a
+    removal) read before another edit shortened the row further and a create booked the
+    freed span, which must not lengthen the committed row; a purpose-only edit read the
+    same way, which is kept and leaves the end alone; an extension read before a
+    shortening and a create in the freed span; two removals of one device. The stale
+    edit is refused as changed by another edit;
   - many-task random runs of creates, adds, extensions, and combined add-and-extend
     edits over a few devices, each writer pausing a random moment between its conflict
     read and its commit, with no deadlock and no other error.
@@ -42,6 +53,7 @@ in a finally. Rows start 30 hours ahead so a live sweeper never activates them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import random
 import uuid
@@ -58,6 +70,7 @@ from app.models.reservation import (
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
 from app.services import reservation_service as svc
 from app.services.reservation_service import (
+    ReservationChangedDuringEdit,
     ReservationStatusChanged,
     WindowConflict,
     create_reservation,
@@ -287,24 +300,31 @@ def _inventory(ids, token):
 
 
 class Gate:
-    """Where the held writer stops: "check", inside its conflict check once the read
-    passed; "commit", at its outbox write, after its status guard locked the row and
-    before its commit (a PATCH only)."""
+    """Where the held writer stops: "read", right after a PATCH's first read of its
+    row, before any lock; "check", inside its `nth` conflict check once that read
+    passed, its device locks held; "commit", at its outbox write, after its status
+    guard locked the row and before its commit (a PATCH only)."""
 
-    def __init__(self, where="check"):
+    def __init__(self, where="check", nth=1):
         self.where = where
+        self.nth = nth
+        self.seen = 0
         self.reached = asyncio.Event()
         self.release = asyncio.Event()
 
     async def hold(self, where):
-        if where == self.where:
+        if where != self.where:
+            return
+        self.seen += 1
+        if self.seen == self.nth:
             self.reached.set()
             await asyncio.wait_for(self.release.wait(), WAIT_SECONDS)
 
 
 # The writer held at its gate, set inside the held writer's own task only.
 _HELD: contextvars.ContextVar[Gate | None] = contextvars.ContextVar("held", default=None)
-# A pause between a writer's conflict read and its commit, for the random runs.
+# A pause after a PATCH's first read and again between a writer's conflict read and its
+# commit, for the random runs.
 _PAUSE: contextvars.ContextVar[float] = contextvars.ContextVar("pause", default=0.0)
 
 
@@ -337,14 +357,35 @@ def _gated_outbox(real):
     return enqueue
 
 
+def _gated_read(real):
+    """The PATCH's first read of its row that holds the writer whose gate is set to
+    "read", and pauses any writer for its _PAUSE: the edit has read the row and taken
+    no lock."""
+
+    async def read(*args, **kwargs):
+        found = await real(*args, **kwargs)
+        gate = _HELD.get()
+        if gate is not None:
+            await gate.hold("read")
+        pause = _PAUSE.get()
+        if pause:
+            await asyncio.sleep(pause)
+        return found
+
+    return read
+
+
+@contextlib.contextmanager
 def _patched():
-    return (
+    with (
         patch(f"{SVC}._fetch_devices", new=_inventory),
         patch(f"{SVC}._assert_no_window_conflicts", new=_gated(svc._assert_no_window_conflicts)),
         patch(f"{SVC}.enqueue_event", new=_gated_outbox(svc.enqueue_event)),
+        patch(f"{SVC}.get_reservation", new=_gated_read(svc.get_reservation)),
         # Every row is PENDING, so no path writes inventory; a call would be a defect.
         patch(f"{SVC}._update_device_statuses", new=AsyncMock(side_effect=AssertionError)),
-    )
+    ):
+        yield
 
 
 # The three writers, each in its own session; a refusal is returned, not raised.
@@ -363,8 +404,10 @@ def create(sc, owner, devices, start, end):
     return lambda s: create_reservation(s, body, sc.owners[owner], "t")
 
 
-def edit(sc, owner, rid, *, end=None, devices=None):
-    body = ReservationUpdate(end_time=end, device_ids=None if devices is None else list(devices))
+def edit(sc, owner, rid, *, end=None, devices=None, purpose=None):
+    body = ReservationUpdate(
+        end_time=end, device_ids=None if devices is None else list(devices), purpose=purpose
+    )
     return lambda s: update_reservation(s, rid, sc.owners[owner], body, token="t")
 
 
@@ -382,42 +425,58 @@ async def _second_is_waiting(sessions, app_name) -> bool:
     return n > 0
 
 
+async def _staged_many(sc, first, others, gate):
+    """Run `first` until it reaches its hold point (`gate`), then each of `others` in
+    turn, each in its own session, until it has either finished or is waiting on a
+    lock; then release `first`. Returns the outcome of `first`, the outcomes of
+    `others`, and for each of `others` whether it was seen waiting."""
+    engines = []
+    first_task = asyncio.create_task(_held_run(sc, first, gate))
+    tasks: list[asyncio.Task] = []
+    waited: list[bool] = []
+    try:
+        await asyncio.wait_for(gate.reached.wait(), WAIT_SECONDS)
+        for call in others:
+            tag = f"booking-race-second-{uuid.uuid4().hex}"
+            engine = _make_engine(application_name=tag)
+            engines.append(engine)
+            task = asyncio.create_task(
+                _run(async_sessionmaker(engine, expire_on_commit=False), call)
+            )
+            tasks.append(task)
+            deadline = asyncio.get_running_loop().time() + WAIT_SECONDS
+            seen_waiting = False
+            while not task.done():
+                if await _second_is_waiting(sc.sessions, tag):
+                    seen_waiting = True
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("a second writer neither finished nor waited on a lock")
+                await asyncio.sleep(0.02)
+            waited.append(seen_waiting)
+        gate.release.set()
+        one = await asyncio.wait_for(first_task, WAIT_SECONDS)
+        rest = [await asyncio.wait_for(t, WAIT_SECONDS) for t in tasks]
+    finally:
+        gate.release.set()
+        for t in (first_task, *tasks):
+            if not t.done():
+                t.cancel()
+        for engine in engines:
+            await engine.dispose()
+    return one, rest, waited
+
+
+async def _held_run(sc, call, gate):
+    _HELD.set(gate)
+    return await _run(sc.sessions, call)
+
+
 async def _staged(sc, first, second, where="check"):
     """Run `first` until it reaches its hold point (`Gate`), then `second`, until it has
     either finished or is waiting on a lock; then release `first`. Returns the two
     outcomes and whether `second` was seen waiting."""
-    tag = f"booking-race-second-{uuid.uuid4().hex}"
-    second_engine = _make_engine(application_name=tag)
-    second_sessions = async_sessionmaker(second_engine, expire_on_commit=False)
-    gate = Gate(where)
-
-    async def held():
-        _HELD.set(gate)
-        return await _run(sc.sessions, first)
-
-    first_task = asyncio.create_task(held())
-    second_task = None
-    try:
-        await asyncio.wait_for(gate.reached.wait(), WAIT_SECONDS)
-        second_task = asyncio.create_task(_run(second_sessions, second))
-        deadline = asyncio.get_running_loop().time() + WAIT_SECONDS
-        waited = False
-        while not second_task.done():
-            if await _second_is_waiting(sc.sessions, tag):
-                waited = True
-                break
-            if asyncio.get_running_loop().time() > deadline:
-                pytest.fail("the second writer neither finished nor waited on a lock")
-            await asyncio.sleep(0.02)
-        gate.release.set()
-        one = await asyncio.wait_for(first_task, WAIT_SECONDS)
-        two = await asyncio.wait_for(second_task, WAIT_SECONDS)
-    finally:
-        gate.release.set()
-        for t in (first_task, second_task):
-            if t is not None and not t.done():
-                t.cancel()
-        await second_engine.dispose()
+    one, [two], [waited] = await _staged_many(sc, first, [second], Gate(where))
     return one, two, waited
 
 
@@ -463,8 +522,7 @@ async def test_two_booking_writers_of_one_device_never_both_hold_it(scope, case)
         "add_to_c": (edit(sc, 2, c, devices=[e, d]), CREATE_REFUSAL),
         "add_to_c2": (edit(sc, 4, c2, devices=[f, d]), CREATE_REFUSAL),
     }
-    p1, p2, p3, p4 = _patched()
-    with p1, p2, p3, p4:
+    with _patched():
         one, two, waited = await _staged(sc, writers[first][0], writers[second][0])
 
     assert await sc.overlapping_pairs() == []
@@ -505,8 +563,7 @@ async def test_an_add_and_an_extension_of_one_reservation_never_both_stand(scope
         "extend": edit(sc, 0, a, end=b + 4 * H),
     }
     first, second = SAME_ROW[case]
-    p1, p2, p3, p4 = _patched()
-    with p1, p2, p3, p4:
+    with _patched():
         one, two, waited = await _staged(sc, writers[first], writers[second], where)
 
     assert await sc.overlapping_pairs() == []
@@ -524,9 +581,145 @@ async def test_an_add_and_an_extension_of_one_reservation_never_both_stand(scope
     assert (await sc.row(x)) == (b + 4 * H, {e})
 
 
+# One PATCH that extends AND adds, against a create of the added device or of the
+# extended one. The PATCH locks both claims' devices in its one pass and is held after
+# its second check, both claims judged; the create must wait on the device it names.
+
+
+@pytest.mark.parametrize("booked", ["added-device", "extended-device"])
+async def test_an_extend_and_add_edit_holds_both_claims_devices_against_a_create(scope, booked):
+    """A holds D over [b, b + 2h) and is PATCHed to end at b + 4h holding D and F. A
+    create of F over [b + 1h, b + 3h) meets the added device's claim, one of D over
+    [b + 3h, b + 5h) only the extension's: either way the create waits on the lock of
+    the device it names and is refused once the PATCH commits."""
+    sc, b = scope, scope.base
+    d, _, f = sc.devices
+    a = await sc.insert(sc.owners[0], [d], b, b + 2 * H)
+    patch_a = edit(sc, 0, a, end=b + 4 * H, devices=[d, f])
+    if booked == "added-device":
+        target, window = f, (b + H, b + 3 * H)
+    else:
+        target, window = d, (b + 3 * H, b + 5 * H)
+    with _patched():
+        one, [two], [waited] = await _staged_many(
+            sc, patch_a, [create(sc, 1, [target], *window)], Gate("check", nth=2)
+        )
+
+    assert await sc.overlapping_pairs() == []
+    assert isinstance(one, Reservation), one
+    assert isinstance(two, WindowConflict), two
+    assert two.detail == CREATE_REFUSAL.format(d=target)
+    assert waited is True
+    assert await sc.row(a) == (b + 4 * H, {d, f})
+
+
+# Edits that narrow, judged against a stale read. A holds D (and E) over [b, b + 4h).
+# Y reads A and is held before any lock; X shortens A to b + 2h and commits; Z books D
+# over [b + 3h, b + 5h), legal once X committed. Y then writes an end of b + 3.5h:
+# shorter than the end Y read, longer than the committed one, over Z.
+
+STALE = {
+    "shorten": ({"end": 3.5}, ReservationChangedDuringEdit),
+    "shorten-and-remove": ({"end": 3.5, "devices": "d"}, ReservationChangedDuringEdit),
+    # A purpose-only edit writes neither the end nor the devices: it is kept and the
+    # committed end stays X's.
+    "purpose-only": ({"purpose": "renamed"}, Reservation),
+}
+
+
+@pytest.mark.parametrize("case", list(STALE))
+async def test_an_edit_judged_against_a_stale_read_never_lengthens_the_committed_row(scope, case):
+    sc, b = scope, scope.base
+    d, e, _ = sc.devices
+    spec, expected = STALE[case]
+    devices = [d, e] if spec.get("devices") else [d]
+    a = await sc.insert(sc.owners[0], devices, b, b + 4 * H)
+    y = edit(
+        sc,
+        0,
+        a,
+        end=b + spec["end"] * H if "end" in spec else None,
+        devices=[d] if spec.get("devices") else None,
+        purpose=spec.get("purpose"),
+    )
+    x = edit(sc, 0, a, end=b + 2 * H)
+    z = create(sc, 1, [d], b + 3 * H, b + 5 * H)
+    with _patched():
+        one, (x_result, z_result), waited = await _staged_many(sc, y, [x, z], Gate("read"))
+
+    assert await sc.overlapping_pairs() == []
+    assert isinstance(x_result, Reservation), x_result
+    assert isinstance(z_result, Reservation), z_result
+    assert waited == [False, False]
+    assert isinstance(one, expected), one
+    if expected is ReservationChangedDuringEdit:
+        assert str(one) == EDITED_REFUSAL
+    # The row is exactly what X left, whatever Y asked for.
+    assert await sc.row(a) == (b + 2 * H, set(devices))
+    async with sc.sessions() as s:
+        purpose = (
+            await s.execute(select(Reservation.purpose).where(Reservation.id == a))
+        ).scalar_one()
+    assert purpose == ("renamed" if case == "purpose-only" else "live booking race")
+
+
+@pytest.mark.parametrize("where", ["read", "check"])
+async def test_an_extension_read_before_a_shortening_committed_is_refused(scope, where):
+    """A holds D over [b, b + 4h). Y extends A to b + 6h and judges [b + 4h, b + 6h),
+    the span past the end it read. X shortens A to b + 2h and commits; Z books D over
+    [b + 2h, b + 3h), in the span X freed. Y's claim never covered that span, so Y may
+    not stand on the shortened row: it is refused as changed by another edit and Z is
+    kept.
+
+    Held at its read, Y holds nothing and Z commits before Y locks; held in its check,
+    Y holds D's lock, so Z waits on it and commits after Y's refusal."""
+    sc, b = scope, scope.base
+    d, _, _ = sc.devices
+    a = await sc.insert(sc.owners[0], [d], b, b + 4 * H)
+    y = edit(sc, 0, a, end=b + 6 * H)
+    x = edit(sc, 0, a, end=b + 2 * H)
+    z = create(sc, 1, [d], b + 2 * H, b + 3 * H)
+    with _patched():
+        one, (x_result, z_result), waited = await _staged_many(sc, y, [x, z], Gate(where))
+
+    assert await sc.overlapping_pairs() == []
+    assert isinstance(x_result, Reservation), x_result
+    assert isinstance(one, ReservationChangedDuringEdit), one
+    assert str(one) == EDITED_REFUSAL
+    assert isinstance(z_result, Reservation), z_result
+    assert waited == [False, where == "check"]
+    assert await sc.row(a) == (b + 2 * H, {d})
+
+
+@pytest.mark.parametrize("where", ["read", "commit"])
+async def test_two_removals_of_one_device_from_one_reservation(scope, where):
+    """A holds D and E; two PATCHes each remove E. Held at its read, the first finds at
+    its re-read that the second removed E already; held at its outbox write, it holds
+    the row lock and the second waits on it at its re-read, then finds E gone. Either
+    way the later one is refused as changed by another edit, cleanly: no membership
+    row is deleted twice (an ORM delete that matches no row would warn, and every
+    warning fails this suite)."""
+    sc, b = scope, scope.base
+    d, e, _ = sc.devices
+    a = await sc.insert(sc.owners[0], [d, e], b, b + 2 * H)
+    first = edit(sc, 0, a, devices=[d])
+    second = edit(sc, 0, a, devices=[d])
+    with _patched():
+        one, two, waited = await _staged(sc, first, second, where)
+
+    loser, winner = (one, two) if where == "read" else (two, one)
+    assert isinstance(winner, Reservation), winner
+    assert isinstance(loser, ReservationChangedDuringEdit), loser
+    assert str(loser) == EDITED_REFUSAL
+    assert waited is (where == "commit")
+    assert await sc.row(a) == (b + 2 * H, {d})
+
+
 async def test_random_booking_writers_never_overlap(scope):
     """Seeded runs of eight writers started together over three devices, each pausing
-    up to 40 ms between its conflict read and its commit."""
+    up to 40 ms after a PATCH's first read of its row and again between its conflict
+    read and its commit: creates, extensions, adds, combined add and extend edits,
+    shortenings, and removals, so edits judged against a stale read race the rest."""
     sc = scope
     d_all = sc.devices
     kinds_seen: dict[str, int] = {}
@@ -548,8 +741,16 @@ async def test_random_booking_writers_never_overlap(scope):
         assert await sc.overlapping_pairs() == []
         calls = []
         for _ in range(8):
-            kind = rng.choice(["create", "extend", "add", "add_extend"])
-            if kind == "create":
+            kind = rng.choice(["create", "extend", "add", "add_extend", "shorten", "remove"])
+            if kind in ("shorten", "remove"):
+                owner, rid, devs, end, start = rng.choice(rows)
+                if kind == "shorten" and end - start > H:
+                    call = edit(sc, owner, rid, end=end - H)
+                elif kind == "remove" and len(devs) > 1:
+                    call = edit(sc, owner, rid, devices=devs[:1])
+                else:
+                    kind, call = "extend", edit(sc, owner, rid, end=end + H)
+            elif kind == "create":
                 start = b + rng.randint(0, 12) * H
                 devs = rng.sample(d_all, rng.randint(1, 2))
                 call = create(sc, 5, devs, start, start + rng.randint(1, 4) * H)
@@ -567,8 +768,7 @@ async def test_random_booking_writers_never_overlap(scope):
             await start_line.wait()
             return await _run(sc.sessions, call)
 
-        p1, p2, p3, p4 = _patched()
-        with p1, p2, p3, p4:
+        with _patched():
             tasks = [asyncio.create_task(go(call, pause)) for _, call, pause in calls]
             start_line.set()
             results = await asyncio.wait_for(asyncio.gather(*tasks), 6 * WAIT_SECONDS)
@@ -580,7 +780,10 @@ async def test_random_booking_writers_never_overlap(scope):
             outcome = "kept" if isinstance(result, Reservation) else "refused"
             kinds_seen[f"{kind}:{outcome}"] = kinds_seen.get(f"{kind}:{outcome}", 0) + 1
         assert await sc.overlapping_pairs() == [], (seed, calls, results)
-    # Not vacuous: a create, an add, and an extension were each kept and refused.
+    # Not vacuous: a create, an add, and an extension were each kept and refused, and
+    # a shortening and a removal were each kept.
     for kind in ("create", "extend", "add"):
         assert kinds_seen.get(f"{kind}:kept"), kinds_seen
         assert kinds_seen.get(f"{kind}:refused"), kinds_seen
+    for kind in ("shorten", "remove"):
+        assert kinds_seen.get(f"{kind}:kept"), kinds_seen

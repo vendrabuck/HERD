@@ -95,11 +95,15 @@ These seven rows are every transition into a terminal status, and the only write
 
 **Concurrency.** Every transition except the sweep's `PENDING` to `PENDING_PROVISION`
 claim is a compare-and-swap through `_claim_status_transition` (RES-STATUS-1). The
-sweep's claim relies on a row lock instead (RES-STATUS-3). Every writer that creates or
-widens a reservation's hold on a device (a create, a PATCH that adds a device, a PATCH
-that extends the end time) takes the devices' advisory locks in one sorted pass before
-its conflict check and holds them to its commit (RES-CONFLICT-4); such a PATCH then
-locks its own row and re-reads it (RES-PATCH-15).
+sweep's claim relies on a row lock instead (RES-STATUS-3). The three booking writers (a
+create, a PATCH that adds a device, a PATCH that extends the end time) take the devices'
+advisory locks in one sorted pass before their conflict check and hold them to their
+commit (RES-CONFLICT-4). One writer widens a hold outside them: the provision result of
+a dynamic booking attaches its materialized instance devices to the row with no device
+lock and no window check (section 8.4). Every PATCH that sets the end time or changes
+the device set, widening or not, locks its own row (`FOR UPDATE`) and re-reads it before
+it writes, so every write of `end_time` or of the device set is made against the row
+as confirmed under its lock (RES-PATCH-15).
 
 **Rules.**
 
@@ -545,12 +549,15 @@ check ahead of a booking (section 8.18).
   earlier in the order, and takes no row lock until it holds all of them; after that
   a create writes only rows of its own new reservation, which no other transaction
   can see, and a PATCH locks only its own reservation's row (RES-PATCH-15), which no
-  writer waiting on a device lock holds. A PATCH that only changes the
-  purpose, shortens or keeps the end, or removes devices takes no lock. A create's
+  writer waiting on a device lock holds: a PATCH takes its row lock only after every
+  device lock it takes, and no transaction that holds a reservation row's lock (a
+  PATCH, a status transition) takes a device lock after it. A PATCH that only changes
+  the purpose, shortens or keeps the end, or removes devices takes no device lock. A
+  create's
   locks release at its first commit, which writes the row. On SQLite the lock is a
   no-op. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_device_windows`, `WindowClaim`, `_acquire_device_locks`, `create_reservation`, `update_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_locks_once_after_its_http_calls_and_before_its_checks`, `test_a_create_locks_its_devices_once_after_its_http_call_and_before_its_check`, `test_a_request_refused_twice_answers_the_device_set_refusal_before_the_extension`, `test_an_edit_that_widens_no_hold_takes_no_lock`, `test_only_the_gate_takes_device_locks_or_judges_a_window_for_a_write`, `test_the_scan_sees_a_direct_call_inside_a_writer`); `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`, `test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`)
+  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_an_extend_and_add_edit_holds_both_claims_devices_against_a_create`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_locks_once_after_its_http_calls_and_before_its_checks`, `test_a_create_locks_its_devices_once_after_its_http_call_and_before_its_check`, `test_a_request_refused_twice_answers_the_device_set_refusal_before_the_extension`, `test_an_edit_that_widens_no_hold_takes_no_lock`, `test_a_writer_locks_every_device_it_claims_exclusive_or_not`, `test_only_the_gate_takes_device_locks_or_judges_a_window_for_a_write`, `test_the_scan_fails_each_bypass_by_the_place_it_names`, `test_an_honest_extraction_of_the_gate_call_fails_only_as_the_guard_says`); `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`, `test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`)
 - **RES-CONFLICT-5.** A committed `PENDING_PROVISION` row blocks a second create for the
   same exclusive device while the first is still flipping inventory. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_check_conflicts`) \
@@ -1095,19 +1102,30 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Retry above the list, with no alert (issue #1590). \
   Enforced in: `frontend/src/components/reservations/EditDevicesModal.tsx` (`EditDevicesModal`, `EDIT_DEVICES_PAGE_SIZE`); `frontend/src/components/ui/MoreMatchesNotice.tsx` (`MoreMatchesNotice`) \
   Pinned by: `frontend/src/test/components/EditDevicesModal.test.tsx` (`lists the page and says how many more match, asking for one page of 50`, `counts past the page the server returned, not the rows left after hiding selected ones`, `while a new search is on its way, the previous rows stay and the notice is hidden`, `says nothing more when the page holds every match`, `a failed read shows the load error and no notice`, `a failed refresh keeps the rows under a refresh notice, with no alert`, `shows an empty state when no available devices are returned`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`)
-- **RES-PATCH-15.** A PATCH that extends the end time or adds a device, once its
-  conflict checks under the device locks passed (RES-CONFLICT-4), locks its own
-  reservation row (`FOR UPDATE`) and reads it again: unless its status, end time, and
-  device set are still those the PATCH read, nothing of the edit is kept. A moved status
-  answers RES-PATCH-10's 409 (log action `reservation_update_lost_race`), whatever else
-  moved with it; otherwise a moved end time or device set, which only another edit of the same reservation commits, answers
+- **RES-PATCH-15.** Every PATCH that sets the end time or changes the device set,
+  widening or not, after every inventory and cabling call and, when it extends or adds,
+  once its conflict checks under the device locks passed (RES-CONFLICT-4), locks its own
+  reservation row with a `SELECT ... FOR UPDATE` and reads it again before it changes
+  anything: unless its status, end time, and device set are still those the PATCH read,
+  nothing of the edit is kept. A moved status answers RES-PATCH-10's 409 (log action
+  `reservation_update_lost_race`), whatever else moved with it; otherwise a moved end
+  time or device set, which only another edit of the same reservation commits, answers
   409 `Reservation was changed by another edit during the update; nothing was changed`
-  (log action `reservation_update_concurrent_edit`), so two edits of one reservation
-  (one adding a device, one extending) can never both stand when each judged only its
-  own half of the final hold. The row lock is held to the commit. A PATCH that widens
-  no hold does not take it. \
+  (log action `reservation_update_concurrent_edit`). So every write of `end_time` or of
+  the device set is made against the row as confirmed under its lock, and whether the
+  edit widens a hold is judged against that row: two edits of one reservation (one
+  adding a device, one extending) can never both stand when each judged only its own
+  half of the final hold; a shortening judged against a stale end cannot lengthen a row
+  another edit shortened further, over a booking made in the span that edit freed; an
+  extension that judged only the span past the end it read cannot stand on a row
+  shortened since; and two removals of one device cannot both delete its membership.
+  The row lock is the one RES-PATCH-10's compare-and-swap UPDATE takes on every PATCH,
+  held to the commit; the re-read takes it before the edit writes, and after every
+  device lock. A PATCH that sets no end time and leaves the device set as it is (a
+  purpose-only edit) does not re-read: it writes only the purpose and `modified_by`,
+  under that compare-and-swap. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_assert_row_as_read`, `ReservationChangedDuringEdit`, `RESERVATION_CHANGED_DURING_EDIT`) \
-  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_an_add_and_an_extension_of_one_reservation_never_both_stand`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_refuses_a_row_another_edit_changed_since_it_read_it`, `test_a_widening_edit_of_an_unchanged_row_passes_the_re_read`, `test_the_route_answers_the_concurrent_edit_refusal_as_a_plain_409`, `test_an_edit_that_widens_no_hold_takes_no_lock`)
+  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_an_add_and_an_extension_of_one_reservation_never_both_stand`, `test_an_edit_judged_against_a_stale_read_never_lengthens_the_committed_row`, `test_an_extension_read_before_a_shortening_committed_is_refused`, `test_two_removals_of_one_device_from_one_reservation`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_refuses_a_row_another_edit_changed_since_it_read_it`, `test_a_narrowing_edit_refuses_a_row_another_edit_changed_since_it_read_it`, `test_a_widening_edit_of_an_unchanged_row_passes_the_re_read`, `test_the_route_answers_the_concurrent_edit_refusal_as_a_plain_409`, `test_an_edit_that_widens_no_hold_takes_no_lock`)
 
 **Out of scope.** The fork prune itself and the wiring release are cabling's and
 execution's (`provisioning-and-wiring.md`).
@@ -2173,7 +2191,7 @@ sweep, and event delivery never return an error to a caller.
 | 409 | `Time conflict: devices [<ids>] already reserved in the extended window`, with `conflicts` beside it | PATCH extension overlaps another live booking | RES-PATCH-4, RES-CONFLICT-6 |
 | 409 | `Time conflict: devices [<ids>] already reserved in the requested window`, with `conflicts` beside it | PATCH-add overlaps another live booking (create's wording) | RES-PATCH-9, RES-CONFLICT-6 |
 | 409 | `Reservation changed status during the update (<read> to <now>); nothing was changed` | PATCH lost its status guard to a concurrent transition | RES-PATCH-10, RES-PATCH-15 |
-| 409 | `Reservation was changed by another edit during the update; nothing was changed` | a PATCH that extends or adds found its row's end time or device set changed by another edit since it read it | RES-PATCH-15 |
+| 409 | `Reservation was changed by another edit during the update; nothing was changed` | a PATCH that sets the end time or changes the device set found its row's end time or device set changed by another edit since it read it | RES-PATCH-15 |
 | 409 | `Only a pending or active reservation can declare a long-running test` | either long-running route by the owner on a reservation that is not `PENDING` or `ACTIVE` when the write runs | RES-LONGRUN-2 |
 | 409 | `Reservation has no suggestion to accept` | accept or dismiss with no suggestion (same text on dismiss) | RES-PURPOSE-10, RES-PURPOSE-11 |
 | 409 | `{"error": "not_eligible"}` | Classify now on a row not yet stamped | RES-PURPOSE-13 |
@@ -2336,7 +2354,11 @@ so RES-PURPOSE-5 to RES-PURPOSE-8 are proven by unit tests only.
 
 ### Open defects
 
-None.
+- Not yet filed, found in the review of #1952 (RES-CONFLICT-4): every booking writer
+  reads which of its devices are exclusive from inventory before it takes their locks,
+  so a device that becomes exclusive between one writer's read and its lock can be
+  judged shared by that writer and end up held by two reservations over overlapping
+  windows.
 
 ### Limits by decision
 

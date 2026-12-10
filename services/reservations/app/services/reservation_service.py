@@ -1898,9 +1898,11 @@ async def device_holds(
 
     It can: each statement sees what was committed when it began (READ COMMITTED). On
     create, PATCH-add, and the PATCH extension the caller holds the devices' advisory
-    locks (`_claim_device_windows`), so no other booking writer books or widens a hold
-    on them in between, but nothing stops a holding reservation from being cancelled
-    or ending meanwhile, and `POST /availability` holds no device lock at all. A named
+    locks (`_claim_device_windows`), so no other of those three writers books or
+    widens a hold on them in between, but nothing stops a holding reservation from
+    being cancelled or ending meanwhile, or a provision result from attaching an
+    instance device (it takes no lock), and `POST /availability` holds no device lock
+    at all. A named
     device whose second read finds no window that meets the window is answered free,
     with no runs, as a single read after the change would answer it. A device the
     first read did not name is answered free whatever was committed after it.
@@ -2163,9 +2165,10 @@ class WindowClaim:
 
 
 async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> None:
-    """The ONE gate of every writer that creates or widens a reservation's hold on a
-    device (RES-CONFLICT-4, issue #1952): create, PATCH-add, and the PATCH end-time
-    extension.
+    """The ONE gate of the booking writers (RES-CONFLICT-4, issue #1952): create,
+    PATCH-add, and the PATCH end-time extension. One writer widens a hold outside it:
+    `apply_provision_result`, attaching a dynamic booking's materialized instance
+    devices to its row, takes no device lock and judges no window.
 
     First the advisory lock of every device any claim names, in ONE sorted pass
     (`_acquire_device_locks`); then each claim is judged in order by
@@ -3298,13 +3301,14 @@ RESERVATION_CHANGED_DURING_EDIT = (
 
 
 class ReservationChangedDuringEdit(LookupError):
-    """A PATCH that creates or widens a hold found, under its device locks and the row's
+    """A PATCH that sets the end time or changes the device set found, under the row's
     lock, that another edit of the same reservation had committed a different end time
     or device set since this one read it (issue #1952).
 
-    Its own conflict checks judged the row it read, so they do not cover the row as
-    it now stands; nothing of the edit is kept. A LookupError, so the router answers
-    409 like every other "the state moved under you" refusal.
+    The edit was judged against the row it read (its conflict checks, and whether it
+    widens at all), so that judgement does not cover the row as it now stands;
+    nothing of the edit is kept. A LookupError, so the router answers 409 like every
+    other "the state moved under you" refusal.
     """
 
     def __init__(self) -> None:
@@ -3497,15 +3501,18 @@ async def _assert_row_as_read(
     """Lock the reservation's row (`FOR UPDATE`) and refuse unless it still has the
     status, end time, and device set this PATCH read (issue #1952).
 
-    Called by a PATCH that creates or widens a hold, after `_claim_device_windows`.
-    Its checks judged the row as read, under the locks of the devices that row and
-    the request name; another edit of the same row (one adding a device while this
-    one extends) can have committed since, and the checks do not cover the row as it
-    now stands. Every such edit takes this row lock and keeps it to its commit, so
-    the edit that waits here reads the other's committed result. A moved status is
-    the lost race of RES-PATCH-10 (ReservationStatusChanged), a moved end or device
-    set is ReservationChangedDuringEdit; either way nothing is kept. On SQLite the
-    row lock is a no-op and the comparison still runs.
+    Called by every PATCH that sets the end time or changes the device set, after
+    `_claim_device_windows` when the edit widens a hold, before anything on the row
+    changes. The edit judged the row as read; another edit of the same row can have
+    committed since (one adding a device while this one extends, or one shortening
+    further while this one shortens less), and what this edit writes is then not
+    what it judged: a shortening of a stale end can lengthen the committed row. The
+    row lock is the one every PATCH's status compare-and-swap UPDATE takes and keeps
+    to its commit, so the edit that waits here reads the other's committed result,
+    and under it a shortening judged against the confirmed row is truly a narrowing.
+    A moved status is the lost race of RES-PATCH-10 (ReservationStatusChanged), a
+    moved end or device set is ReservationChangedDuringEdit; either way nothing is
+    kept. On SQLite the row lock is a no-op and the comparison still runs.
     """
     row = (
         await db.execute(
@@ -3558,13 +3565,16 @@ async def update_reservation(
     released through the holder-aware filter (three attempts). An inventory
     failure after the commit is logged and the edit stands.
 
-    Window rule (issue #1952): an edit that extends the end time or adds a device
-    makes every inventory and cabling call first, then passes the one booking gate,
+    Window rule (issue #1952): an edit makes every inventory and cabling call first.
+    One that extends the end time or adds a device then passes the one booking gate,
     `_claim_device_windows`, with both of its claims at once (one sorted lock pass
-    over the reservation's devices when it extends and the added ones), then locks
-    the row and re-reads it (`_assert_row_as_read`), and only then changes the row;
-    the locks hold to the commit. An edit that creates or widens no hold takes no
-    lock.
+    over the reservation's devices when it extends and the added ones). Every edit
+    that sets the end time or changes the device set, widening or not, then locks
+    the row and re-reads it (`_assert_row_as_read`), so it writes against the row as
+    confirmed under that lock, not as first read; only then does the row change.
+    Every lock holds to the commit. An edit that widens no hold takes no device
+    lock; a purpose-only edit also skips the re-read (its status compare-and-swap
+    still takes the row lock).
     """
     reservation = await get_reservation(db, reservation_id, user_id)
     if not reservation:
@@ -3726,9 +3736,16 @@ async def update_reservation(
 
     if claims:
         # The extension's devices and the added ones, locked in one sorted pass, then
-        # the extension judged first and the added devices second; then the row, as
-        # read, under its own lock. Held to the commit below.
+        # the extension judged first and the added devices second. Held to the commit
+        # below.
         await _claim_device_windows(db, claims)
+    if data.end_time is not None or device_set_changed:
+        # Every write of the end time or the device set is made against the row as
+        # confirmed under its own lock, widening or not: a shortening judged against
+        # an earlier read can lengthen the committed row when another edit shortened
+        # it further meanwhile, and a removal can remove a membership another edit
+        # already removed. Held to the commit below. A purpose-only edit writes
+        # neither and needs no confirmation.
         await _assert_row_as_read(
             db, reservation_id, user_id, observed_status, observed_end, observed_device_ids
         )
