@@ -30,6 +30,7 @@ is issued with the lower role.
 | List every user's reservations (`GET /reservations/?all=true`) | | yes | yes |
 | Cancel any user's reservation | | yes | yes |
 | View reservation calendar | yes | yes | yes |
+| Ask whether devices are free over a window (`POST /reservations/availability`) | yes | yes | yes |
 | View backend connections | yes | yes | yes |
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
@@ -1382,6 +1383,40 @@ When that visibility cannot be verified (inventory unreachable, a non-200, or a
 malformed answer), a non-admin's calendar fails closed: 503 with the detail
 `Could not verify device visibility; reservations were not returned. Retry the request.`
 and no rows (issue #1000). Admins are unfiltered and are never refused for this.
+
+---
+
+## Device Availability over a Window
+
+Before booking, any authenticated user can ask whether devices are free over a window
+and, for each busy one, when it is free again (issue #1939). A device answered busy is
+one a booking's time-conflict check would refuse for that window. It is not a
+booking's only check: a start-now booking of a device that is not `AVAILABLE` is
+refused before it, so a free answer does not promise the booking succeeds. A window
+longer than `RESERVATION_MAX_DURATION_SECONDS` is refused with 422, as on create: the
+cap bounds the cost of the read, which looks that far past each side of the window.
+It does not bound every window a booking is judged over. Adding a device to an
+existing reservation judges its whole remaining window without the cap, so for a
+reservation booked under a larger cap, previewing that edit here gets the 422 while
+the edit itself is answered. When a device's bookings run on to the end of what was
+read, `free_at_is_lower_bound` is true and the device may stay held after `free_at`;
+when it is false, `free_at` is exact.
+
+```
+POST /api/reservations/availability
+Authorization: Bearer <any-authenticated-token>
+{"device_ids": ["<id>", ...], "start_time": "...", "end_time": "...", "exclude_reservation_id": null}
+```
+
+A non-admin must be able to see every named device: an id outside their device group
+visibility, or one no device has, is 403 `You do not have access to one or more
+requested devices`, and when visibility cannot be verified the request fails closed
+with 503 and no device facts. `exclude_reservation_id` must be the caller's own
+reservation (any reservation for an admin), else 404 `Reservation not found`. Only an
+admin's answer names the reservations that hold a busy span (`reservation_ids`); a
+non-admin's names no reservation, user, owner, or purpose. A booking refused for a
+time conflict (409) carries the same per-device facts as `conflicts`, beside the
+unchanged `detail` sentence, with no holder named for anyone.
 
 ---
 

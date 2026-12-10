@@ -18,10 +18,11 @@ Shared behavior for every virtual user:
 
 Exercises the reservation flow as an admin.
 
-- `on_start`: logs in, caches IDs of devices that are `AVAILABLE` and `exclusive=True`.
+- `on_start`: logs in, caches IDs of devices that are `AVAILABLE` and `exclusive=True`, and the IDs of every listed device (at most 200).
 - Tasks:
   - `list_reservations` (weight 3): `GET /api/reservations/`
   - `query_calendar` (weight 2): `GET /api/reservations/calendar` with a 24-hour window
+  - `check_availability` (weight 2, issue #1939): `POST /api/reservations/availability` for every listed device over the coming week
   - `create_and_release` (weight 1): `POST /api/reservations/` then `PUT /api/reservations/{id}/release`
 - Think time: 1 to 3 seconds between tasks.
 

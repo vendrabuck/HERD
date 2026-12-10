@@ -73,8 +73,9 @@ def check_max_duration(start: datetime, end: datetime) -> None:
     """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS (0 disables the cap).
 
     The ONE implementation of the duration cap (issue #995): create's schema
-    validator and the PATCH path in update_reservation both call it, so the two
-    cannot drift. A window of exactly the cap passes; one second more fails.
+    validator, the PATCH path in update_reservation, and POST /availability's body
+    (issue #1939) all call it, so they cannot drift. A window of exactly the cap
+    passes; one second more fails.
     Naive datetimes are treated as UTC (SQLite drops tzinfo on read).
     """
     max_duration = settings.reservation_max_duration_seconds
@@ -240,6 +241,124 @@ class ReservationUpdate(BaseModel):
         if len(v) == 0:
             raise ValueError("device_ids cannot be empty")
         return _dedupe_preserve_order(v)
+
+
+class AvailabilityRequest(BaseModel):
+    """Body of POST /availability (issue #1939): may these devices be booked over the
+    half-open window [start_time, end_time)?
+
+    device_ids takes 1 to 200 ids, create's bound, and is deduped in order. Both
+    times are converted to the UTC instant they name, a naive value taken as UTC, as
+    on create (RES-CREATE-20). exclude_reservation_id names a reservation whose own
+    windows do not count, the one an edit would change; it must be the caller's own,
+    or any for an admin.
+    """
+
+    device_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+    start_time: datetime
+    end_time: datetime
+    exclude_reservation_id: uuid.UUID | None = None
+
+    @field_validator("device_ids")
+    @classmethod
+    def dedupe_device_ids(cls, v: list[uuid.UUID]) -> list[uuid.UUID]:
+        return _dedupe_preserve_order(v)
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def as_utc_instant(cls, v: datetime, info: Any) -> datetime:
+        return request_utc_instant(v, info.field_name)
+
+    @field_validator("end_time")
+    @classmethod
+    def end_after_start(cls, v: datetime, info: Any) -> datetime:
+        start = info.data.get("start_time")
+        if start and v <= start:
+            raise ValueError("end_time must be after start_time")
+        return v
+
+    @model_validator(mode="after")
+    def window_within_the_duration_cap(self) -> "AvailabilityRequest":
+        """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS with create's
+        sentence (issue #1939). The cap bounds the cost of the read behind the answer,
+        which reaches that far past each side of the window. It does not bound every
+        window a booking is judged over: a PATCH that only adds a device judges the
+        reservation's remaining window without the cap, so a client previewing that
+        edit of a reservation booked under a larger cap gets this 422 where the PATCH
+        itself would be answered."""
+        check_max_duration(self.start_time, self.end_time)
+        return self
+
+
+class BusyRun(BaseModel):
+    """One span a device is held: overlapping or back-to-back holding windows joined,
+    unclipped by the requested window. Windows are read up to the duration cap past
+    each side of the requested window (RES-CONFLICT-7), so a first run whose
+    start_time is that far or farther before the window may have begun earlier."""
+
+    start_time: datetime
+    end_time: datetime
+
+
+class BusyRunWithHolders(BusyRun):
+    """A BusyRun as an admin sees it: with the ids of the reservations that hold it."""
+
+    reservation_ids: list[uuid.UUID]
+
+
+class DeviceAvailability(BaseModel):
+    """One device of an availability answer (issue #1939).
+
+    free is false exactly when a booking's time-conflict check would refuse this
+    device over the window; that is not a booking's only check (a start-now booking
+    of a device that is not AVAILABLE is refused before it), so free promises nothing
+    about the others. free_at is the end of its last run when it is busy (it may be
+    after the window's end), else null. free_at_is_lower_bound is true when that run
+    reaches the end of what was read, so the device may or may not stay held past
+    free_at; when it is false, free_at is exact. A read with no end (the duration cap
+    disabled or too large, or the window's end within the cap of the largest datetime)
+    never sets it, and a free device never has it. A non-exclusive device is always
+    free.
+    """
+
+    device_id: uuid.UUID
+    exclusive: bool
+    free: bool
+    free_at: datetime | None
+    free_at_is_lower_bound: bool
+    busy: list[BusyRun]
+
+
+class DeviceAvailabilityWithHolders(DeviceAvailability):
+    busy: list[BusyRunWithHolders]
+
+
+class AvailabilityResponse(BaseModel):
+    """Body of POST /availability for a non-admin: no holder of another booking is
+    named (no reservation id, user, owner name, or purpose)."""
+
+    start_time: datetime
+    end_time: datetime
+    devices: list[DeviceAvailability]
+
+
+class AvailabilityResponseWithHolders(AvailabilityResponse):
+    """Body of POST /availability for an admin: every run names its reservations."""
+
+    devices: list[DeviceAvailabilityWithHolders]
+
+
+class ConflictingDevice(BaseModel):
+    """One entry of a window-conflict 409's `conflicts` list (issue #1939): the refused
+    device, when it is free again, and the runs that hold it. free_at is exact when
+    free_at_is_lower_bound is false; when it is true the last run reaches the end of
+    what was read and the device may stay held past free_at. No holder identity, for
+    any caller."""
+
+    device_id: uuid.UUID
+    free_at: datetime
+    free_at_is_lower_bound: bool
+    busy: list[BusyRun]
 
 
 class PurposeCategoryUpdate(BaseModel):
