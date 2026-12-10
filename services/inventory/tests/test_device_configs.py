@@ -1875,8 +1875,21 @@ _UNJUDGEABLE_SCHEMAS = {
         "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
     # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 15 levels
-    # of `anyOf` over two `$ref`s to the next level.
+    # of `allOf` over two `$ref`s to the next level, which makes no error.
     "past-the-step-budget": {
+        "title": _UNJUDGEABLE_MARKER,
+        "$defs": {
+            **{
+                f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(15)
+            },
+            "d15": {},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    # Past the cap on errors for every config (PUBLISHED_SCHEMA_MAX_ERRORS): 15 levels
+    # of `anyOf` over two `$ref`s to the next level, each leaf refusing the config.
+    "past-the-error-cap": {
         "title": _UNJUDGEABLE_MARKER,
         "$defs": {
             **{
@@ -1909,6 +1922,7 @@ _UNJUDGEABLE_TEXT = {
         "published schema uses a pattern outside the supported syntax"
     ),
     "past-the-step-budget": "published schema could not judge the config within 400000 steps",
+    "past-the-error-cap": "published schema could not judge the config within 16384 errors",
     "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
     "patterns-past-the-limit": (
         "published schema's patterns compile to more than 20000 instructions"

@@ -225,18 +225,92 @@ ARRAY_PLACES = [
 @pytest.mark.parametrize("where", ARRAY_PLACES)
 def test_the_longest_array_reads_and_one_item_more_is_unusable(where):
     """An array of 256 items is within the bounds (and, where the meta-schema takes
-    it, the schema reads); one of 257, anywhere, is unusable before any other work."""
-
-    def items(count: int) -> list:
-        if where in ("all-of", "prefix-items"):
-            return [True] * count
-        return [f"n{i}" for i in range(count)]
-
-    at_bound = _array_at(where, items(MAX_ARRAY))
+    it, the schema reads); one of 257, anywhere, is unusable before any other work.
+    Under `allOf` and `prefixItems` the items are names, which are not schemas (each
+    subschema there counts toward the object bound, so 256 of them are past it)."""
+    items = [f"n{i}" for i in range(MAX_ARRAY + 1)]
+    at_bound = _array_at(where, items[:MAX_ARRAY])
     assert published_schema_text(at_bound)[1] is None
-    if where != "type":  # 256 distinct names are not type names: not a valid schema
+    if where not in ("type", "all-of", "prefix-items"):  # names: not a valid schema there
         assert _sanitize_published_schema(at_bound) == at_bound
-    _assert_refused(_array_at(where, items(MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG)
+    _assert_refused(_array_at(where, items), SCHEMA_ARRAY_TOO_LONG)
+
+
+def test_an_array_past_its_bound_is_refused_for_its_length_whatever_it_holds():
+    """An `enum` of 2,001 values is past the array bound and, with the schema around
+    it, past the values bound too: the array's own bound is the one named."""
+    schema = {"title": MARKER, "properties": {"vlan": {"enum": list(range(MAX_VALUES + 1))}}}
+    _assert_refused(schema, SCHEMA_ARRAY_TOO_LONG)
+
+
+# Every place a `true` or `false` is a subschema the schema check reads: the value of
+# a keyword holding one subschema, an item of a keyword holding a list of them, and a
+# member value of a keyword holding a map of them (`dependencies` included). Each
+# builder holds BOOLEANS of them.
+BOOLEANS = 50
+BOOLEAN_SUBSCHEMA_PLACES = {
+    "not": lambda: {"allOf": [{"not": True} for _ in range(BOOLEANS)]},
+    "items": lambda: {"allOf": [{"items": False} for _ in range(BOOLEANS)]},
+    "additional-properties": lambda: {
+        "allOf": [{"additionalProperties": False} for _ in range(BOOLEANS)]
+    },
+    "any-of": lambda: {"anyOf": [True] * BOOLEANS},
+    "prefix-items": lambda: {"prefixItems": [True] * BOOLEANS},
+    "defs": lambda: {"$defs": {f"d{i}": True for i in range(BOOLEANS)}},
+    "properties": lambda: {"properties": {f"p{i}": False for i in range(BOOLEANS)}},
+    "pattern-properties": lambda: {"patternProperties": {f"^p{i}": True for i in range(BOOLEANS)}},
+    "dependent-schemas": lambda: {"dependentSchemas": {f"p{i}": True for i in range(BOOLEANS)}},
+    "dependencies": lambda: {"dependencies": {f"p{i}": True for i in range(BOOLEANS)}},
+}
+
+
+def _dicts_in(value: Any) -> int:
+    if isinstance(value, dict):
+        return 1 + sum(_dicts_in(member) for member in value.values())
+    if isinstance(value, list):
+        return sum(_dicts_in(item) for item in value)
+    return 0
+
+
+def _objects_and_booleans(where: str, total: int) -> dict:
+    """A schema whose objects and `true`/`false` subschemas come to `total`: BOOLEANS
+    of them placed by `where`, and empty objects under a key HERD does not know for
+    the rest."""
+    schema = {"title": MARKER, "properties": {"vlan": BOOLEAN_SUBSCHEMA_PLACES[where]()}}
+    schema["x-objects"] = []
+    schema["x-objects"] = [{} for _ in range(total - _dicts_in(schema) - BOOLEANS)]
+    return schema
+
+
+@pytest.mark.parametrize("where", list(BOOLEAN_SUBSCHEMA_PLACES))
+def test_a_boolean_subschema_counts_as_an_object(where):
+    """A `true` or `false` where a subschema sits counts toward the object bound as
+    an object does: 200 read, 201 are unusable with the object bound's text."""
+    at_bound = _objects_and_booleans(where, MAX_OBJECTS)
+    assert published_schema_text(at_bound)[1] is None
+    _sanitize_published_schema(at_bound)
+    _assert_refused(_objects_and_booleans(where, MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS)
+
+
+def test_a_boolean_that_is_data_is_not_a_subschema():
+    """`true` and `false` as data (a `const`, an `enum` item, a `default`, an
+    `examples` item, an `x-` key's value) count as values only: with 197 objects
+    besides, a schema holding 200 of them reads."""
+    schema = {
+        "title": MARKER,
+        "properties": {
+            "vlan": {
+                "const": True,
+                "default": False,
+                "enum": [True, False] * 49,
+                "examples": [True] * 98,
+                "x-flag": True,
+            }
+        },
+        "x-objects": [{} for _ in range(MAX_OBJECTS - 3)],
+    }
+    assert published_schema_text(schema)[1] is None
+    _sanitize_published_schema(schema)
 
 
 @pytest.mark.parametrize("where", ["value", "key", "pattern-key-data"])
@@ -312,6 +386,35 @@ def _longest_array(value: Any) -> int:
     return 0
 
 
+def _objects_and_boolean_subschemas(value: Any, holds_subschemas: bool = False) -> int:
+    """The objects of `value` and the `true`/`false` subschemas it holds, counted the
+    way CFG-SCHEMA-16 states."""
+    value_keywords = {"not", "items", "additionalProperties", "contains", "if", "then"}
+    value_keywords |= {"else", "propertyNames", "unevaluatedItems", "unevaluatedProperties"}
+    value_keywords |= {"contentSchema"}
+    lists = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    maps = {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+    maps |= {"dependencies"}
+    if isinstance(value, list):
+        return sum(
+            1
+            if holds_subschemas and isinstance(item, bool)
+            else _objects_and_boolean_subschemas(item)
+            for item in value
+        )
+    if not isinstance(value, dict):
+        return 0
+    total = 1
+    for key, member in value.items():
+        if isinstance(member, bool):
+            total += holds_subschemas or key in value_keywords
+        else:
+            total += _objects_and_boolean_subschemas(
+                member, key in (lists if isinstance(member, list) else maps)
+            )
+    return total
+
+
 def test_the_real_schemas_are_far_inside_every_bound():
     """The registry's schemas and the FRR driver's (read from its source in the budget
     tests) are inside every bound with room; this pins the room the spec states for the
@@ -328,6 +431,11 @@ def test_the_real_schemas_are_far_inside_every_bound():
     longest = max(_longest_array(schema) for schema in schemas)
     assert longest == 3
     assert max(longest, 30) * 8 < MAX_ARRAY
+    # Objects and `false` subschemas together: 6 for the FRR driver's, 27 at most for
+    # the registry's (Layer 3).
+    counted = [_objects_and_boolean_subschemas(schema) for schema in schemas]
+    assert counted == [6, 7, 8, 27]
+    assert max(counted) * 7 < MAX_OBJECTS
 
 
 # --- Bounds first, before any other work ----------------------------------------------
@@ -343,6 +451,7 @@ def nothing_else_runs(monkeypatch):
 
     monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", _forbidden)
     monkeypatch.setattr(re2, "compile", _forbidden)
+    monkeypatch.setattr(device_config, "_RE2_PATTERN_CLASS", _forbidden)
     monkeypatch.setattr(device_config, "_clean_published_schema", _forbidden)
 
 
@@ -409,7 +518,7 @@ def test_the_json_text_is_written_only_for_a_schema_the_walk_passed(monkeypatch,
 
 @pytest.fixture
 def checks(monkeypatch):
-    """Counts the schema checks run, the costly step of a read."""
+    """Counts the schema checks run."""
     calls: list[int] = []
     real = jsonschema.Draft202012Validator.check_schema
 
@@ -473,6 +582,29 @@ def test_each_read_returns_a_schema_of_its_own():
 
 
 # --- The schema library the copied walks were read against --------------------------
+
+
+def test_the_installed_google_re2_is_the_minor_herd_reads_its_pattern_class_from():
+    """`herd_common.device_config` compiles with google-re2's `_Regexp`, outside its
+    public API; `services/common/pyproject.toml` holds the library below 1.2. A new
+    minor must be checked for that class before this is changed."""
+    version = importlib.metadata.version("google-re2")
+    major, minor = (int(part) for part in version.split(".")[:2])
+    assert (major, minor) == (1, 1), version
+
+
+def test_a_google_re2_without_its_pattern_class_fails_at_import(monkeypatch):
+    """The pattern class is read when `herd_common.device_config` is imported, so a
+    google-re2 without it fails there, not as a schema outside the supported syntax.
+    A copy of the module is executed under another name; the module in use is left as
+    it is."""
+    monkeypatch.delattr(re2, "_Regexp")
+    spec = importlib.util.spec_from_file_location(
+        "device_config_import_check", device_config.__file__
+    )
+    module = importlib.util.module_from_spec(spec)
+    with pytest.raises(AttributeError, match="_Regexp"):
+        spec.loader.exec_module(module)
 
 
 def test_the_installed_jsonschema_is_the_minor_the_copied_walks_follow():

@@ -1344,7 +1344,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.1.0" },
     { name = "asyncpg", specifier = ">=0.29.0" },
     { name = "fastapi", specifier = ">=0.165.0" },
-    { name = "google-re2", specifier = ">=1.1.20251105" },
+    { name = "google-re2", specifier = ">=1.1.20251105,<1.2" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "jsonschema", specifier = ">=4.26.0,<4.27" },
     { name = "nats-py", marker = "extra == 'nats'", specifier = ">=2.6.0" },

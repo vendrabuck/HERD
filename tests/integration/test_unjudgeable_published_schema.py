@@ -11,7 +11,7 @@ answered 500 and the configure ended FAILED with `execution failed: RecursionErr
 
 A second driver publishes a schema the schema check accepts and that judges no config
 within the step budget (PUBLISHED_SCHEMA_STEP_BUDGET, CFG-SCHEMA-15): fifteen levels of
-`anyOf` over two `$ref`s to the next level. Both services read it as unusable for the
+`allOf` over two `$ref`s to the next level. Both services read it as unusable for the
 config at hand and judge with the registry the same way.
 """
 
@@ -33,10 +33,10 @@ PAST_THE_BUDGET_SCHEMA = {
     "title": "past the step budget",
     "$defs": {
         **{
-            f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+            f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
             for i in range(15)
         },
-        "d15": {"type": "string"},
+        "d15": {},
     },
     "$ref": "#/$defs/d0",
 }

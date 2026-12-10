@@ -21,7 +21,7 @@ import math
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
@@ -222,9 +222,11 @@ PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the 
 # ceiling (PUBLISHED_SCHEMA_CPU_SECONDS), which does not rely on that count.
 #
 # The bounds were set on 2026-12-09 against the schemas HERD knows: the FRR
-# management driver's (`drivers/frr_mgmt`) is 424 bytes of JSON with 5 objects, 19
-# JSON values, and no pattern; the registry's largest (`Layer 3 Switch`) is 1,216
-# bytes with 23 objects and 79 values; the longest string in any of them is 64
+# management driver's (`drivers/frr_mgmt`) is 424 bytes of JSON with 5 objects (6
+# with its one `false` subschema, which the object bound counts too), 19 JSON values,
+# and no pattern; the registry's largest (`Layer 3 Switch`) is 1,216 bytes with 23
+# objects (27 with its `false` subschemas) and 79 values; the longest string in any
+# of them is 64
 # characters, the largest integer 4094, and the one pattern (`^.+$`, Layer 2) is 4
 # characters. The longest array in any of them holds 3 items (the Layer 3 `zone`
 # `enum`; the FRR driver's schema holds none), and a vendor-style switch schema
@@ -274,7 +276,9 @@ def _structural_problem(schema: Any) -> str | None:
     quotes), so it stops early on a schema far past PUBLISHED_SCHEMA_MAX_BYTES; the
     exact length is checked by the caller once the walk has passed. Every object is
     counted toward PUBLISHED_SCHEMA_MAX_OBJECTS, wherever it sits, since a `$ref`
-    can make any of them a schema, and every array, data included, is held to
+    can make any of them a schema, and so is every `true` or `false` in a place
+    that holds a subschema (`_holds_boolean_subschemas`), which the schema check
+    reads as a schema too; every array, data included, is held to
     PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted. A
     pattern is every string value of a `pattern` key and every key of an object
     under a `patternProperties` key, in any object of the schema, so the count and
@@ -285,9 +289,11 @@ def _structural_problem(schema: Any) -> str | None:
     patterns = 0
     values = 1
     size = 0
-    stack: list[Any] = [schema]
+    # Each entry: a value, and whether it is a list or an object whose items or
+    # member values sit where subschemas sit.
+    stack: list[tuple[Any, bool]] = [(schema, False)]
     while stack:
-        node = stack.pop()
+        node, holds_subschemas = stack.pop()
         if isinstance(node, str):
             if len(node) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                 return SCHEMA_STRING_TOO_LONG
@@ -315,6 +321,12 @@ def _structural_problem(schema: Any) -> str | None:
                     if len(key) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                         return SCHEMA_STRING_TOO_LONG
                     size += len(key) + 4
+                if isinstance(value, bool) and (
+                    holds_subschemas or key in _SUBSCHEMA_VALUE_KEYWORDS
+                ):
+                    objects += 1
+                    if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
+                        return SCHEMA_TOO_MANY_OBJECTS
                 if key == "pattern" and isinstance(value, str):
                     names: Iterable[Any] = (value,)
                     found = 1
@@ -330,7 +342,7 @@ def _structural_problem(schema: Any) -> str | None:
                     for name in names:
                         if isinstance(name, str) and len(name) > PUBLISHED_SCHEMA_MAX_PATTERN_CHARS:
                             return SCHEMA_PATTERN_TOO_LONG
-                stack.append(value)
+                stack.append((value, _holds_boolean_subschemas(key, value)))
         elif isinstance(node, (list, tuple)):
             if len(node) > PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS:
                 return SCHEMA_ARRAY_TOO_LONG
@@ -338,7 +350,12 @@ def _structural_problem(schema: Any) -> str | None:
             if values > PUBLISHED_SCHEMA_MAX_VALUES:
                 return SCHEMA_TOO_MANY_VALUES
             size += 2
-            stack.extend(node)
+            for item in node:
+                if holds_subschemas and isinstance(item, bool):
+                    objects += 1
+                    if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
+                        return SCHEMA_TOO_MANY_OBJECTS
+                stack.append((item, False))
         else:
             size += 1
         if size > PUBLISHED_SCHEMA_MAX_BYTES:
@@ -579,6 +596,23 @@ _SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
 _SUBSCHEMA_MAP_KEYWORDS = frozenset(
     {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
 )
+# The objects whose member values the schema check reads as subschemas: the maps
+# above, and `dependencies`, which the draft 2020-12 meta-schema also checks (the
+# judgment never enters it).
+_CHECKED_SUBSCHEMA_MAP_KEYWORDS = _SUBSCHEMA_MAP_KEYWORDS | {"dependencies"}
+
+
+def _holds_boolean_subschemas(key: Any, value: Any) -> bool:
+    """Whether `value`, found under `key`, is a list or an object whose items or
+    member values sit where subschemas sit, so that a `true` or `false` among them
+    is a subschema the schema check reads (`_structural_problem` counts each)."""
+    if isinstance(value, (list, tuple)):
+        return key in _SUBSCHEMA_LIST_KEYWORDS
+    if isinstance(value, dict):
+        return key in _CHECKED_SUBSCHEMA_MAP_KEYWORDS
+    return False
+
+
 # The keywords that can establish a base URI or switch the dialect, dropped from
 # every schema the library can enter, so no remote base can be resolved against a
 # local `$ref` or by a `$dynamicRef`, and every schema is judged as draft 2020-12.
@@ -684,10 +718,12 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # budget: the published path runs the schema with `_PublishedValidator`, a draft
 # 2020-12 validator that counts its work in steps and stops at
 # PUBLISHED_SCHEMA_STEP_BUDGET; a pattern match is priced before it runs, and one
-# priced over PATTERN_MATCH_STEP_CAP ends the judgment unrun. The count is
-# deterministic: the same schema and config spend the same steps on any host. The
-# third does not depend on the count being complete: every _CLOCK_CHECK_STEPS steps
-# the judgment reads the processor time of its thread (`_cpu_clock`) and stops once
+# priced over PATTERN_MATCH_STEP_CAP ends the judgment unrun; the errors the
+# judgment makes are counted too, and it stops past PUBLISHED_SCHEMA_MAX_ERRORS of
+# them (`_made`). The count is deterministic: the same schema and config spend the
+# same steps on any host. The third does not depend on the count being complete:
+# every _CLOCK_CHECK_STEPS steps the judgment reads the processor time of its thread
+# (`_cpu_clock`) and stops once
 # PUBLISHED_SCHEMA_CPU_SECONDS have passed since it began. It is read only between
 # charges, so it cannot stop one library call that is already running; that is why
 # the charges below must still cover every call, and why one match is capped. What a
@@ -714,12 +750,12 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #   `patternProperties`, or `additionalProperties` passes it up from a member of the
 #   config object, 1 more per _CHARS_PER_STEP characters of that member's key, which
 #   starts the error's path (`best_match` compares paths);
-# - every pattern match costs 1 step plus 1 per _MATCH_UNITS_PER_STEP units of
-#   work, a match being (1 + the text's UTF-8 bytes) times the instructions of the
-#   pattern's compiled RE2 program (`programsize`) units, the bound on RE2's work
-#   for that match, so an empty text still pays for the program; a match is
-#   priced and charged before it runs, and one priced over PATTERN_MATCH_STEP_CAP
-#   never runs;
+# - every pattern match costs _MATCH_BASE_STEPS (4) steps plus 1 per
+#   _MATCH_UNITS_PER_STEP units of work, a match being (1 + the text's UTF-8 bytes)
+#   times the instructions of the pattern's compiled RE2 program (`programsize`)
+#   units, the bound on RE2's work for that match, so an empty text still pays for
+#   the program; a match is priced and charged before it runs, and one priced over
+#   PATTERN_MATCH_STEP_CAP never runs;
 # - the walks `unevaluatedProperties` and `unevaluatedItems` make cost 1 step per
 #   schema they visit, plus the entries of the config value and of the lists they
 #   iterate there (`prefixItems` included).
@@ -731,8 +767,14 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # grows with the square of its length).
 #
 # Each error's message and arguments are dropped as the error is counted
-# (`_errors_counted`), so what a judgment keeps is its error objects, at most one
-# per step of the budget, and no written-out config value.
+# (`_errors_counted`), so what a judgment keeps is its error objects, at most
+# PUBLISHED_SCHEMA_MAX_ERRORS of them, and no written-out config value. An error
+# made by a keyword, a `false` subschema's error, and each error `contains` yields
+# count toward that cap, those dropped at once included (`_made`). The links
+# between an `anyOf` or `oneOf` error and the errors it holds are undone before the
+# call returns or raises (`_release_errors`; the error the refusal text reads is
+# first given its whole path, `_detached`), so nothing the judgment made is held
+# after the call.
 #
 # Work not counted in steps: the read, once per schema text and memoized
 # (`_sanitize_published_schema`); the scan of a schema's keys, once per schema per
@@ -772,23 +814,24 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # FRR management driver's schema (`drivers/frr_mgmt`) judges its largest config (100
 # commands of 512 characters) in 819 steps and refuses 100 commands that are all too
 # long in 2,119; the registry's schemas, judged as published ones, take 35 steps
-# (Management, every field at its longest), 1,820 (Layer 2, 200 assignments), and
+# (Management, every field at its longest), 3,020 (Layer 2, 200 assignments), and
 # 4,778 (Layer 3, 50 interfaces and 50 routes). Five vendor-style switch schemas of
-# under 1 to 7 KB judged configs near the 256 KiB body at 0.8 to 1.0 microseconds a
-# step: three judge their largest configs in 211,237 to 253,317 steps, at least 1.58
-# times inside the budget; a command-list schema judges a 56 KB config in 245,086
-# steps and sends its configs past about 90 KB to the registry, and so does a schema
-# choosing among three interface kinds with `oneOf` for its largest config (501,037
-# steps). Within the structural bounds: the longest read took about 0.31 seconds;
-# the longest judgment about 0.9 seconds; the longest single library call the count
-# does not interrupt, one pattern match priced at PATTERN_MATCH_STEP_CAP, about 75
-# milliseconds; the longest refusal text about 50 milliseconds; so one call is
-# bounded by about 1.26 seconds (the slowest call measured took 1.21). The most
-# processor time per step measured was about 2.3 microseconds. One judgment's peak
-# memory was at most about 140 MiB, the error objects it keeps; the compiled-pattern
-# cache took about 15 MiB with 64 programs each searched over 256 KiB, and the read
-# memo holds at most 64 schema texts of at most PUBLISHED_SCHEMA_MAX_BYTES each with
-# their cleaned forms.
+# under 1 to 7 KB judged configs near the 256 KiB body at 0.7 to 1.0 microseconds a
+# step: three judge their largest configs in 227,617 to 308,571 steps, at least 1.29
+# times inside the budget, making at most 3,834 errors; a command-list schema judges a
+# 56 KB config in 247,966 steps and sends its configs past about 90 KB to the
+# registry, and so does a schema choosing among three interface kinds with `oneOf`
+# for its largest config (527,419 steps). Within the structural bounds: the longest
+# read took about 0.05 seconds; the longest judgment about 0.87 seconds; the longest
+# single library call the count does not interrupt, one pattern match priced at
+# PATTERN_MATCH_STEP_CAP, about 75 milliseconds (inside the judgment's time); the
+# longest refusal text about 45 milliseconds; so one call is bounded by about 0.97
+# seconds (the slowest call measured took 0.90). The most processor time per step
+# measured was about 2.2 microseconds. One judgment's peak memory was at most about
+# 43 MiB, the error objects it keeps, and none of it was held after the call; the
+# compiled-pattern cache took about 15 MiB with 64 programs each searched over 256
+# KiB, and the read memo holds at most 64 schema texts of at most
+# PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
 PUBLISHED_SCHEMA_STEP_BUDGET = 400_000
 PUBLISHED_SCHEMA_CPU_SECONDS = 2.0
 PATTERN_MATCH_STEP_CAP = 32_768
@@ -798,10 +841,15 @@ _CHARS_PER_STEP = 64
 _SEGMENT_PAIRS_PER_STEP = 128
 _INTEGER_BITS_PER_STEP = 256
 _INTEGER_BITS_SQUARED_PER_STEP = 1 << 20
+_MATCH_BASE_STEPS = 4
 _MATCH_UNITS_PER_STEP = 256
+PUBLISHED_SCHEMA_MAX_ERRORS = 16_384
 _RE2_MAX_MEM = 1 << 20
 _PATTERN_CACHE_ENTRIES = 64
 
+# The RE2 module's pattern class, which `re2.compile` builds through the module's own
+# cache. Read here, so an installed google-re2 without it fails at import.
+_RE2_PATTERN_CLASS: Callable[[str, Any], Any] = re2._Regexp
 _RE2_OPTIONS = re2.Options()
 _RE2_OPTIONS.log_errors = False
 _RE2_OPTIONS.never_capture = True
@@ -820,7 +868,7 @@ def _published_pattern(pattern: str) -> Any:
     cache would keep up to 128 more programs: this cache, at most
     _PATTERN_CACHE_ENTRIES programs, is the only one that holds a published
     pattern."""
-    return re2._Regexp(pattern, _RE2_OPTIONS)
+    return _RE2_PATTERN_CLASS(pattern, _RE2_OPTIONS)
 
 
 class _StepBudgetSpent(Exception):
@@ -833,6 +881,10 @@ class _CpuCeilingPassed(_StepBudgetSpent):
 
 class _MatchPastTheCap(_StepBudgetSpent):
     """One pattern match would cost more than PATTERN_MATCH_STEP_CAP steps."""
+
+
+class _ErrorsPastTheCap(_StepBudgetSpent):
+    """A judgment made more than PUBLISHED_SCHEMA_MAX_ERRORS errors."""
 
 
 def _published_search(pattern: str, text: str) -> bool:
@@ -848,11 +900,29 @@ _cpu_clock: Callable[[], float] = time.thread_time
 
 class _Judgment:
     """The steps one judgment may spend and has spent, when it next reads its clock,
-    the clock reading past which it stops, and its memo of each schema's keywords."""
+    the clock reading past which it stops, its memo of each schema's keywords, the
+    errors it has made, and those of them that hold other errors (`parents`, whose
+    links `_release_errors` undoes once the call is done with them)."""
 
-    __slots__ = ("clock", "deadline", "keywords", "limit", "next_check", "patterns", "spent")
+    __slots__ = (
+        "clock",
+        "deadline",
+        "errors",
+        "keywords",
+        "limit",
+        "next_check",
+        "parents",
+        "patterns",
+        "spent",
+    )
 
-    def __init__(self, limit: int, clock: Callable[[], float], cpu_seconds: float) -> None:
+    def __init__(
+        self,
+        limit: int,
+        clock: Callable[[], float],
+        cpu_seconds: float,
+        parents: list[Any],
+    ) -> None:
         self.limit = limit
         self.spent = 0
         self.clock = clock
@@ -860,6 +930,8 @@ class _Judgment:
         self.next_check = _CLOCK_CHECK_STEPS
         self.keywords: dict[int, tuple[Any, list[tuple[str, Any]]]] = {}
         self.patterns: dict[str, Any] = {}
+        self.errors = 0
+        self.parents = parents
 
 
 _JUDGMENT: contextvars.ContextVar[_Judgment | None] = contextvars.ContextVar(
@@ -883,6 +955,42 @@ def _spend(steps: int) -> None:
             raise _CpuCeilingPassed
 
 
+def _made(error: Any) -> None:
+    """Count an error the judgment has made; past PUBLISHED_SCHEMA_MAX_ERRORS the
+    judgment stops. An error that holds others (an `anyOf` or `oneOf` error, whose
+    held errors point back at it) is kept on the judgment's `parents`."""
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        raise _StepBudgetSpent
+    judgment.errors += 1
+    if judgment.errors > PUBLISHED_SCHEMA_MAX_ERRORS:
+        raise _ErrorsPastTheCap
+    if error.context:
+        judgment.parents.append(error)
+
+
+def _release_errors(parents: list[Any]) -> None:
+    """Undo the links between the errors a judgment made that hold others and the
+    errors they hold, so none of them is kept past the call by those links."""
+    for parent in parents:
+        for held in parent.context:
+            held.parent = None
+        parent.context = []
+    parents.clear()
+
+
+def _detached(error: Any) -> Any:
+    """`error` standing alone: its paths from the top of the config and the schema
+    in place of its paths from the error holding it, and no link to that error, so
+    the refusal text reads the same paths after `_release_errors`."""
+    path = deque(error.absolute_path)
+    schema_path = deque(error.absolute_schema_path)
+    error.path = error.relative_path = path
+    error.schema_path = error.relative_schema_path = schema_path
+    error.parent = None
+    return error
+
+
 def _counted_match(pattern: str, text: str) -> bool:
     judgment = _JUDGMENT.get()
     if judgment is None:
@@ -893,7 +1001,7 @@ def _counted_match(pattern: str, text: str) -> bool:
     if compiled is None:
         compiled = judgment.patterns[pattern] = _published_pattern(pattern)
     units = (1 + len(text.encode("utf-8", "surrogatepass"))) * compiled.programsize
-    steps = 1 + units // _MATCH_UNITS_PER_STEP
+    steps = _MATCH_BASE_STEPS + units // _MATCH_UNITS_PER_STEP
     # Priced and charged before RE2 runs: a match past the cap ends the judgment
     # unrun, as a spent budget does.
     if steps > PATTERN_MATCH_STEP_CAP:
@@ -957,21 +1065,30 @@ _UNSET = jsonschema.ValidationError("").validator
 # the key at the front of the path of each error that comes up from the member, and
 # `best_match` compares those paths.
 _KEYED_KEYWORDS = frozenset({"additionalProperties", "patternProperties", "properties"})
+# The keywords that yield only errors they make themselves, some of them naming
+# another keyword (`contains` judges its items with `is_valid`, and its errors for
+# `minContains` and `maxContains` name those): each such error counts as made.
+_KEYWORDS_MAKING_EVERY_ERROR = frozenset({"contains"})
 
 
 def _errors_counted(
-    errors: Iterable[Any], value: Any, instance: Any, *, keyed: bool
+    errors: Iterable[Any], value: Any, instance: Any, *, keyed: bool, makes_all: bool
 ) -> Iterator[Any]:
     for error in errors:
         if error.validator is _UNSET:
             # Made by this keyword: its message can show the config value and the
             # keyword's value in the schema.
+            _made(error)
             _spend(1 + _weight(instance) + _weight(value))
         elif keyed and error.path and isinstance(error.path[0], str):
             # Made below, under a member's key, which its path now starts with.
             _spend(1 + len(error.path[0]) // _CHARS_PER_STEP)
         else:
-            # Made below this keyword, or a `false` subschema's (`_false_error`).
+            # Made below this keyword, or a `false` subschema's (`_false_error`), or,
+            # for a keyword that makes every error it yields (`contains`, whose
+            # `minContains` and `maxContains` errors name those keywords), made here.
+            if makes_all:
+                _made(error)
             _spend(1)
         # The message, which can hold a written-out config value, is dropped as soon
         # as the error is counted: nothing HERD builds reads it (the refusal text is
@@ -984,11 +1101,16 @@ def _errors_counted(
 
 def _counted(keyword: str, implementation: Callable[..., Any]) -> Callable[..., Any]:
     keyed = keyword in _KEYED_KEYWORDS
+    makes_all = keyword in _KEYWORDS_MAKING_EVERY_ERROR
 
     def evaluate(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
         _spend(_keyword_steps(keyword, value, instance))
         return _errors_counted(
-            implementation(validator, value, instance, schema), value, instance, keyed=keyed
+            implementation(validator, value, instance, schema),
+            value,
+            instance,
+            keyed=keyed,
+            makes_all=makes_all,
         )
 
     evaluate.__name__ = f"counted_{implementation.__name__}"
@@ -1291,19 +1413,18 @@ def _false_error(instance: Any) -> Iterator[Any]:
     yield there, with the same keyword (none), value, and schema, but a fixed message
     in place of the library's, which writes the config value out. The ONE place a
     `false` subschema is entered, by both ways the library enters a subschema
-    (`iter_errors`, `descend`); like the library's, the error carries no path step."""
+    (`iter_errors`, `descend`); like the library's, the error carries no path step.
+    The error counts as one the judgment made (`_made`)."""
     _spend(1)
-    return iter(
-        (
-            jsonschema.ValidationError(
-                _FALSE_SCHEMA_TEXT,
-                validator=None,
-                validator_value=None,
-                instance=instance,
-                schema=False,
-            ),
-        )
+    error = jsonschema.ValidationError(
+        _FALSE_SCHEMA_TEXT,
+        validator=None,
+        validator_value=None,
+        instance=instance,
+        schema=False,
     )
+    _made(error)
+    return iter((error,))
 
 
 _library_iter_errors = _PublishedValidator.iter_errors
@@ -1353,15 +1474,20 @@ def _published_judgment(
     budget: int,
     cpu_seconds: float = PUBLISHED_SCHEMA_CPU_SECONDS,
     clock: Callable[[], float] | None = None,
+    parents: list[Any] | None = None,
 ) -> tuple[jsonschema.ValidationError | None, int]:
     """The library's best match for `config` against a cleaned published schema,
-    and the steps it spent; raises _StepBudgetSpent past `budget`, and
+    and the steps it spent; raises _StepBudgetSpent past `budget`,
+    _ErrorsPastTheCap past PUBLISHED_SCHEMA_MAX_ERRORS errors made, and
     _CpuCeilingPassed once `clock` (the thread's processor time, `_cpu_clock`, unless
     given) has passed `cpu_seconds` since the judgment began, read every
     _CLOCK_CHECK_STEPS steps. Both the library's walk (`iter_errors`) and the choice
     among its errors (`best_match`, which drives the walk) run inside the one
-    judgment."""
-    judgment = _Judgment(budget, clock or _cpu_clock, cpu_seconds)
+    judgment. The errors made that hold others are appended to `parents` when it is
+    given, for the caller to release (`_release_errors`)."""
+    judgment = _Judgment(
+        budget, clock or _cpu_clock, cpu_seconds, [] if parents is None else parents
+    )
     token = _JUDGMENT.set(judgment)
     try:
         validator = _PublishedValidator(schema, registry=_NO_RETRIEVAL)
@@ -1537,7 +1663,8 @@ def _disallowed_keys(error: jsonschema.ValidationError, *, published: bool) -> l
     computed the way a validator judges: not in `properties`, matching no
     `patternProperties`, each pattern matched by the engine of its path (RE2 when
     `published`, uncounted, which only an error made outside the published validator
-    reaches; Python's `re` for the registry's)."""
+    reaches, such as the library's own validator's error a test reads with
+    `show_schema_values` false; Python's `re` for the registry's)."""
     if isinstance(error, _FieldsRefused):
         return error.fields
     instance = error.instance
@@ -1755,19 +1882,29 @@ def _published_best_match(
     hidden behind a fallback.
 
     The judgment is held to PUBLISHED_SCHEMA_STEP_BUDGET steps, to
-    PUBLISHED_SCHEMA_CPU_SECONDS of the thread's processor time, and each pattern
-    match to PATTERN_MATCH_STEP_CAP steps (`_published_judgment`); a config that
-    needs more makes the schema unusable for that config, with the fixed text
-    BUDGET_SPENT_TEXT, CPU_CEILING_TEXT, or MATCH_PAST_THE_CAP_TEXT.
+    PUBLISHED_SCHEMA_MAX_ERRORS errors made, to PUBLISHED_SCHEMA_CPU_SECONDS of the
+    thread's processor time, and each pattern match to PATTERN_MATCH_STEP_CAP steps
+    (`_published_judgment`); a config that needs more makes the schema unusable for
+    that config, with the fixed text BUDGET_SPENT_TEXT, ERRORS_PAST_THE_CAP_TEXT,
+    CPU_CEILING_TEXT, or MATCH_PAST_THE_CAP_TEXT.
+
+    The error returned stands alone (`_detached`), and every link between the errors
+    the judgment made is undone before this returns or raises (`_release_errors`), so
+    no error of the judgment outlives the call but the one returned.
     """
     text: str
+    parents: list[Any] = []
     try:
-        error, _ = _published_judgment(config, schema, budget=PUBLISHED_SCHEMA_STEP_BUDGET)
-        return error
+        error, _ = _published_judgment(
+            config, schema, budget=PUBLISHED_SCHEMA_STEP_BUDGET, parents=parents
+        )
+        return None if error is None else _detached(error)
     except _CpuCeilingPassed:
         text = CPU_CEILING_TEXT
     except _MatchPastTheCap:
         text = MATCH_PAST_THE_CAP_TEXT
+    except _ErrorsPastTheCap:
+        text = ERRORS_PAST_THE_CAP_TEXT
     except _StepBudgetSpent:
         text = BUDGET_SPENT_TEXT
     except RecursionError:
@@ -1776,6 +1913,8 @@ def _published_best_match(
         text = "published schema could not judge the config (RecursionError)"
     except Exception as exc:
         text = f"published schema could not judge the config ({type(exc).__name__})"
+    finally:
+        _release_errors(parents)
     # Raised here, after the `except` blocks, so the error has no context that
     # could carry the library's message, which quotes the schema.
     raise PublishedSchemaError(text)
@@ -1783,6 +1922,9 @@ def _published_best_match(
 
 BUDGET_SPENT_TEXT = (
     f"published schema could not judge the config within {PUBLISHED_SCHEMA_STEP_BUDGET} steps"
+)
+ERRORS_PAST_THE_CAP_TEXT = (
+    f"published schema could not judge the config within {PUBLISHED_SCHEMA_MAX_ERRORS} errors"
 )
 CPU_CEILING_TEXT = (
     "published schema could not judge the config within "
@@ -1885,4 +2027,10 @@ def validate_device_config_with_schema(
 
     refusal = _refusal(prefix, config, cleaned, published=True)
     if refusal is not None:
-        raise refusal
+        # Unbound as it leaves: the error's traceback holds this frame, so a frame
+        # still holding the error would make a reference cycle that keeps the
+        # frame's locals (the config, the schema) until the cycle collector runs.
+        try:
+            raise refusal
+        finally:
+            del refusal

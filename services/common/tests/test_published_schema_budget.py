@@ -23,6 +23,7 @@ data.
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import re
@@ -41,12 +42,14 @@ from herd_common.device_config import (
     BUDGET_SPENT_TEXT,
     CONFIG_SCHEMAS,
     CPU_CEILING_TEXT,
+    ERRORS_PAST_THE_CAP_TEXT,
     MATCH_PAST_THE_CAP_TEXT,
     PATTERN_INSTRUCTION_LIMIT,
     PATTERN_MATCH_STEP_CAP,
     PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
     PATTERNS_PAST_THE_LIMIT,
     PUBLISHED_SCHEMA_CPU_SECONDS,
+    PUBLISHED_SCHEMA_MAX_ERRORS,
     PUBLISHED_SCHEMA_STEP_BUDGET,
     ConfigValidationError,
     PublishedSchemaError,
@@ -69,6 +72,7 @@ INSTRUCTIONS = 20_000
 CPU_SECONDS = 2.0
 CLOCK_CHECK_STEPS = 256
 MATCH_CAP = 32_768
+MAX_ERRORS = 16_384
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -107,6 +111,16 @@ def test_the_budget_and_its_texts_are_the_documented_ones():
     assert PATTERN_MATCH_STEP_CAP == MATCH_CAP
     assert MATCH_PAST_THE_CAP_TEXT == (
         "published schema could not judge the config within 32768 steps for one pattern match"
+    )
+    assert PUBLISHED_SCHEMA_MAX_ERRORS == MAX_ERRORS
+    assert ERRORS_PAST_THE_CAP_TEXT == (
+        "published schema could not judge the config within 16384 errors"
+    )
+    assert (
+        len(
+            {BUDGET_SPENT_TEXT, CPU_CEILING_TEXT, MATCH_PAST_THE_CAP_TEXT, ERRORS_PAST_THE_CAP_TEXT}
+        )
+        == 4
     )
     assert device_config._CLOCK_CHECK_STEPS == CLOCK_CHECK_STEPS
     # The thread's processor time: a busy host adds nothing to it.
@@ -180,16 +194,17 @@ def test_the_published_validator_refuses_to_run_outside_a_judgment():
 
 
 def test_a_schema_past_the_budget_for_one_config_still_judges_another():
-    """The per-config rule: the costly part is reached only by a config holding the
-    property that leads to it."""
-    schema = _fan_out(14, under="vlan")
+    """The per-config rule: a schema that cannot judge one config within the budget
+    judges another config that costs less."""
+    schema, config = _costing(BUDGET + 1)
     with pytest.raises(ConfigValidationError) as refused:
-        _judge(schema, {"hostname": 5})
+        _judge(schema, {"vlan": 6})
     assert str(refused.value) == (
-        "device 'r1': config failed schema validation at hostname: must be of type string"
+        "device 'r1': config failed schema validation at vlan: "
+        "must be one of the values the schema allows"
     )
     with pytest.raises(PublishedSchemaError) as exc:
-        _judge(schema, {"vlan": 5})
+        _judge(schema, config)
     _assert_fixed(exc, BUDGET_SPENT_TEXT)
 
 
@@ -286,6 +301,57 @@ def test_a_judgment_shorter_than_one_check_never_reads_the_clock_again():
     assert clock.reads == 1
 
 
+# --- The cap on errors ------------------------------------------------------------
+
+
+# Each shape makes a known number of errors per item of the config's list `x`: `not`
+# makes one, entering `false` makes one for each key `propertyNames` judges, and
+# `contains` makes one for an item its subschema refuses (inside `is_valid`, then
+# dropped) and one for `minContains` or `maxContains`, so two per inner list.
+ERROR_SHAPES = {
+    "a-keyword": ({"items": {"not": {}}}, lambda n: [0] * n, 1),
+    "a-false-subschema": (
+        {"items": {"propertyNames": False}},
+        lambda n: [{f"k{i}": 0 for i in range(n)}],
+        1,
+    ),
+    "min-contains": (
+        {"items": {"contains": {"const": 1}, "minContains": 2}},
+        lambda n: [[1, 0]] * n,
+        2,
+    ),
+    "max-contains": (
+        {"items": {"contains": {"const": 0}, "maxContains": 0}},
+        lambda n: [[1, 0]] * n,
+        2,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(ERROR_SHAPES))
+def test_a_judgment_making_the_most_errors_judges_and_one_more_is_unusable(shape):
+    """Every error a judgment makes counts, those it drops at once included: at
+    PUBLISHED_SCHEMA_MAX_ERRORS the config is judged (and refused), one error more
+    makes the schema unusable for it with the cap's own fixed text."""
+    items, config, per_item = ERROR_SHAPES[shape]
+    schema = {"title": MARKER, "properties": {"x": items}}
+    at_cap = MAX_ERRORS // per_item
+    with pytest.raises(ConfigValidationError):
+        _judge(schema, {"x": config(at_cap)})
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"x": config(at_cap + 1)})
+    _assert_fixed(exc, ERRORS_PAST_THE_CAP_TEXT)
+
+
+def test_the_cap_on_errors_ends_a_judgment_inside_its_budget():
+    """The judgment stops at the error past the cap however many steps it has left."""
+    schema = _sanitize_published_schema({"properties": {"x": {"items": {"not": {}}}}})
+    _, steps = _published_judgment({"x": [0] * MAX_ERRORS}, schema, budget=10**9)
+    assert steps * 2 < BUDGET
+    with pytest.raises(device_config._ErrorsPastTheCap):
+        _published_judgment({"x": [0] * (MAX_ERRORS + 1)}, schema, budget=10**9)
+
+
 # --- The fan-out family, by step count ---------------------------------------------
 
 
@@ -328,8 +394,17 @@ def test_the_fan_out_family_costs_its_derived_step_count(levels):
     assert _steps(_fan_out(levels), {"vlan": 5}) == _fan_out_steps(levels)
 
 
+def _fan_out_errors(levels: int) -> int:
+    """The errors the fan-out family makes for {"vlan": 5}: one at each of its
+    2**levels leaves (`type`) and one at each of its 2**levels - 1 `anyOf`s."""
+    return 2 ** (levels + 1) - 1
+
+
 def test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it():
+    """At 13 levels the family is inside both the budget and the cap on errors; from
+    14 it is past both, and the cap on errors ends the judgment first."""
     assert _fan_out_steps(13) <= BUDGET < _fan_out_steps(14)
+    assert _fan_out_errors(13) <= MAX_ERRORS < _fan_out_errors(14)
     with pytest.raises(ConfigValidationError) as refused:
         _judge(_fan_out(13), {"vlan": 5})
     assert str(refused.value) == (
@@ -339,7 +414,7 @@ def test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it():
     for levels in (14, 18, 22, 40):
         with pytest.raises(PublishedSchemaError) as exc:
             _judge(_fan_out(levels), {"vlan": 5})
-        _assert_fixed(exc, BUDGET_SPENT_TEXT)
+        _assert_fixed(exc, ERRORS_PAST_THE_CAP_TEXT)
 
 
 # --- Patterns: RE2, never Python's re ---------------------------------------------
@@ -366,10 +441,10 @@ def _pattern_schema(pattern: str) -> dict:
     return {"title": MARKER, "properties": {"hostname": {"type": "string", "pattern": pattern}}}
 
 
-# The documented charge of one match, as literals: 1 step, plus 1 per 256 units, a
+# The documented charge of one match, as literals: 4 steps, plus 1 per 256 units, a
 # match being (1 + the text's UTF-8 bytes) times the program's instructions units.
 def _match_steps(text_bytes: int, program: int) -> int:
-    return 1 + ((1 + text_bytes) * program) // 256
+    return 4 + ((1 + text_bytes) * program) // 256
 
 
 # A refusal by `pattern` also costs its error: 1, plus the weight of the string (1, plus
@@ -445,6 +520,19 @@ def test_a_match_is_charged_by_the_texts_utf8_bytes():
     assert _match_steps(10_000, program) > _match_steps(5_000, program)
 
 
+def test_a_match_costs_at_least_four_steps():
+    """A match of a short key against a small program is priced 4 steps: its units,
+    (1 + 4) times a program of at most 51 instructions, come to less than 256. Each
+    key of the config costs `patternProperties` 1 step for its entry and 4 for its
+    match, and the descent into `true` nothing."""
+    pattern = "a*"
+    assert device_config._published_pattern(pattern).programsize * 5 < 256
+    schema = {"patternProperties": {pattern: True}}
+    one = _steps(schema, {"abcd": 0})
+    assert _steps(schema, {"abcd": 0, "efgh": 0}) - one == 1 + 4
+    assert _steps(schema, {f"k{i:03d}": 0 for i in range(100)}) - one == 99 * (1 + 4)
+
+
 def test_an_empty_text_pays_for_the_program():
     pattern = "^[a-z]{0,500}$"
     program = device_config._published_pattern(pattern).programsize
@@ -472,11 +560,11 @@ def test_capture_groups_add_nothing_to_a_program(capturing, plain):
 
 def _text_priced_at(steps: int, program: int) -> int:
     """The longest text length whose match is priced at most `steps` steps."""
-    return ((steps - 1) * 256 + 255) // program - 1
+    return ((steps - 4) * 256 + 255) // program - 1
 
 
 def test_a_match_priced_at_the_cap_runs_and_one_priced_above_it_ends_the_judgment():
-    """A match is priced (1 + bytes) * program // 256 + 1 steps; one at
+    """A match is priced (1 + bytes) * program // 256 + 4 steps; one at
     PATTERN_MATCH_STEP_CAP runs, one a step over it makes the schema unusable for
     that config with its own fixed text."""
     pattern = "^a+$"
@@ -638,8 +726,10 @@ def test_every_pattern_a_key_matches_applies_and_any_one_covers_it():
 
 
 def test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re():
-    """`_disallowed_keys` matches with the engine that judged: RE2 for a published
-    schema (both keys refused), Python's `re` for the registry's (only `b`)."""
+    """The refused fields are found with the engine of the path: RE2 for a published
+    schema (both keys refused; from the judgment's own error, or matched again for an
+    error the published validator did not make), Python's `re` for the registry's
+    (only `b`)."""
     schema = {"type": "object", "patternProperties": {"^a$": {}}, "additionalProperties": False}
     config = {"a\n": 1, "b": 2}
     with pytest.raises(ConfigValidationError) as refused:
@@ -653,6 +743,11 @@ def test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re()
     )
     assert schema_error_text(error, show_schema_values=True) == (
         "at the top level: does not allow the field 'b'"
+    )
+    # The same error, which the published validator did not make, read as a published
+    # schema's: its fields are matched again with RE2.
+    assert schema_error_text(error, show_schema_values=False) == (
+        "at the top level: does not allow the fields 'a\\n', 'b'"
     )
 
 
@@ -751,30 +846,30 @@ def test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_synta
 def compiles(monkeypatch):
     """The patterns RE2 compiles for HERD while the test runs, in order."""
     compiled: list[str] = []
-    real = device_config.re2._Regexp
+    real = device_config._RE2_PATTERN_CLASS
 
     def _recording(pattern: str, options: Any) -> Any:
         compiled.append(pattern)
         return real(pattern, options)
 
-    monkeypatch.setattr(device_config.re2, "_Regexp", _recording)
+    monkeypatch.setattr(device_config, "_RE2_PATTERN_CLASS", _recording)
     device_config._published_pattern.cache_clear()
     yield compiled
     device_config._published_pattern.cache_clear()
 
 
-def test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns(compiles):
-    """After 65 distinct patterns, the 65th and the 2nd are used without compiling
-    them again and the 1st is compiled again."""
+def test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns():
+    """After 65 distinct patterns, the 65th and the 2nd are the programs compiled
+    first, and the 1st is a program compiled again."""
+    device_config._published_pattern.cache_clear()
     patterns = [f"^cached-{i}$" for i in range(65)]
-    for pattern in patterns:
-        device_config._published_pattern(pattern)
-    assert compiles == patterns
-    device_config._published_pattern(patterns[64])
-    device_config._published_pattern(patterns[1])
-    assert compiles == patterns
-    device_config._published_pattern(patterns[0])
-    assert compiles == [*patterns, patterns[0]]
+    programs = [device_config._published_pattern(pattern) for pattern in patterns]
+    assert device_config._published_pattern(patterns[64]) is programs[64]
+    assert device_config._published_pattern(patterns[1]) is programs[1]
+    again = device_config._published_pattern(patterns[0])
+    assert again is not programs[0]
+    assert again.search("cached-0") is not None
+    device_config._published_pattern.cache_clear()
 
 
 def test_no_other_cache_holds_a_published_pattern():
@@ -865,6 +960,44 @@ def test_one_instruction_count_covers_every_pattern_the_read_compiles():
     _assert_fixed(exc, PATTERNS_PAST_THE_LIMIT)
 
 
+def test_one_instruction_count_covers_patterns_behind_a_ref_and_under_dependencies():
+    """Three patterns of about 4,000 instructions under a key HERD does not know,
+    reached by `$ref`s, and three more under `dependencies`, which only the schema
+    check reads: either three read, all six pass the limit in one count."""
+    patterns = [f".{{{500 + i}}}" for i in range(6)]
+    sizes = [device_config._published_pattern(p).programsize for p in patterns]
+    assert sum(sizes[:3]) <= INSTRUCTIONS < sum(sizes)
+    assert sum(sizes[3:]) <= INSTRUCTIONS
+
+    def schema(behind_refs: list[str], under_dependencies: list[str]) -> dict:
+        return {
+            "title": MARKER,
+            "x-lib": {f"l{i}": {"pattern": p} for i, p in enumerate(behind_refs)},
+            "properties": {f"p{i}": {"$ref": f"#/x-lib/l{i}"} for i in range(len(behind_refs))},
+            "dependencies": {f"d{i}": {"pattern": p} for i, p in enumerate(under_dependencies)},
+        }
+
+    device_config._READ_MEMO.clear()
+    _judge(schema(patterns[:3], []), {"vlan": 1})
+    _judge(schema([], patterns[3:]), {"vlan": 1})
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema(patterns[:3], patterns[3:]), {"vlan": 1})
+    _assert_fixed(exc, PATTERNS_PAST_THE_LIMIT)
+
+
+def test_reading_a_pattern_re2_refuses_writes_nothing_to_stderr(capfd):
+    """RE2 is built not to log: a pattern it refuses, which a driver wrote, never
+    reaches the process's standard error (or its standard output)."""
+    device_config._READ_MEMO.clear()
+    device_config._published_pattern.cache_clear()
+    capfd.readouterr()
+    for pattern in ("(?<=" + MARKER + ")x", MARKER + "(", "[" + MARKER):
+        with pytest.raises(PublishedSchemaError) as exc:
+            _judge(_pattern_schema(pattern), {"hostname": "a"})
+        _assert_fixed(exc, PATTERN_OUTSIDE_SUPPORTED_SYNTAX)
+    assert capfd.readouterr() == ("", "")
+
+
 def test_the_read_compiles_nothing_past_the_count(compiles):
     """The schema check stops at the pattern that takes the count past the limit:
     with 23 patterns of 1,000 instructions, whatever order the check reads them in,
@@ -895,7 +1028,7 @@ def test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_conf
     [
         ({"properties": {"x": {"uniqueItems": True}}}, {"x": [{"a": i} for i in range(500)]}),
         ({"properties": {"x": {"items": {"allOf": [{}] * 190}}}}, {"x": [0] * 2000}),
-        ({"properties": {"x": {"items": True, "contains": False}}}, {"x": [0] * 150_000}),
+        ({"properties": {"x": {"items": True, "contains": {}}}}, {"x": [0] * 150_000}),
         ({"properties": {"x": {"items": {"const": ["A" * 1000] * 60}}}}, {"x": [0] * 1000}),
         ({"properties": {"x": {"type": "integer"}}}, {"x": "A" * 64 * BUDGET}),
         ({"properties": {"x": {"items": {}}}}, {"x": [0] * (BUDGET // 2)}),
@@ -1223,6 +1356,22 @@ def test_each_schema_the_unevaluated_walks_visit_costs_steps(evaluating, keyword
     without = _steps({"properties": {"x": evaluating}}, {"x": value})
     with_keyword = _steps({"properties": {"x": {**evaluating, keyword: False}}}, {"x": value})
     assert with_keyword - without == cost
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"), [("unevaluatedProperties", {"a": 1}), ("unevaluatedItems", [1])]
+)
+def test_the_unevaluated_walks_charge_each_boolean_subschema_they_visit(keyword, value):
+    """Each `true` more in an `allOf` beside `<keyword>: false` costs exactly 3 steps:
+    1 for `allOf`'s entry, 1 for the walk's visit of `allOf`'s entry, and 1 for the
+    walk visiting the `true` (entering `true` itself costs nothing)."""
+
+    def steps(count: int) -> int:
+        schema = {"allOf": [True] * count, keyword: False}
+        return _steps({"properties": {"x": schema}}, {"x": value})
+
+    assert steps(2) - steps(1) == 3
+    assert steps(5) - steps(1) == 12
 
 
 @pytest.mark.parametrize(
@@ -1605,8 +1754,7 @@ def test_judging_retrieves_nothing_even_for_a_ref_cleaning_never_saw(monkeypatch
 # --- What a judgment keeps ------------------------------------------------------------
 
 # A config string of 65,000 characters outside the Basic Multilingual Plane (260,000
-# bytes of UTF-8, inside a route's body), which a message would write out as 650,000
-# characters of escapes.
+# bytes of UTF-8, inside a route's body).
 _WIDE_VALUE = "\U000e0001" * 65_000
 
 MEMORY_SHAPES = {
@@ -1621,7 +1769,7 @@ MEMORY_SHAPES = {
 def test_a_judgment_keeps_no_message_that_writes_the_value_out(schema):
     """Each failing branch's error is kept for `best_match`; none keeps a message
     holding the value, so judging and refusing this config allocates under 8 MiB at
-    its peak (with every message kept it was about 120 MiB)."""
+    its peak."""
     _sanitize_published_schema(schema)
     tracemalloc.start()
     try:
@@ -1635,6 +1783,60 @@ def test_a_judgment_keeps_no_message_that_writes_the_value_out(schema):
         "must match at least one of the shapes the schema allows"
     )
     assert peak < 8 * 2**20, peak
+
+
+# Shapes whose errors hold other errors (`anyOf`, `oneOf`): refused, and, over a
+# config of many keys, past the cap on errors.
+_MANY_KEYS = {f"{i:x}": 0 for i in range(29_000)}
+RETAINING_SHAPES = {
+    "one-of-refused": ({"oneOf": [{"propertyNames": False}] * 2}, {"a": 0, "b": 1}),
+    "nested-any-of-refused": (
+        {"properties": {"x": {"anyOf": [{"properties": {"a": {"type": "string"}}}, False]}}},
+        {"x": {"a": 1}},
+    ),
+    "one-of-past-the-cap": ({"oneOf": [{"propertyNames": False}] * 4}, _MANY_KEYS),
+    "any-of-past-the-cap": (
+        {"anyOf": [{"propertyNames": False}] * 3 + [{"type": "string"}]},
+        _MANY_KEYS,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(RETAINING_SHAPES))
+def test_nothing_a_judgment_makes_outlives_the_call(shape):
+    """With the collector of reference cycles off, a whole call leaves nothing for it
+    to collect, and nothing it allocated is still held once it returns: every link
+    between the errors a judgment made is undone before the call returns or raises.
+    Its peak stays under 64 MiB."""
+    schema, config = RETAINING_SHAPES[shape]
+    schema = {"title": MARKER, **schema}
+    _sanitize_published_schema(schema)
+    gc.collect()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        with pytest.raises((ConfigValidationError, PublishedSchemaError)):
+            _judge(schema, config)
+        held, peak = tracemalloc.get_traced_memory()
+        found = gc.collect()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert found == 0
+    assert held < 2**20, held
+    assert peak < 64 * 2**20, peak
+
+
+def test_a_refusal_reads_the_same_path_once_the_errors_are_released():
+    """The error a refusal names keeps its whole path from the top of the config when
+    the links between the judgment's errors are undone (`x.a`, under `x`'s `anyOf`)."""
+    schema, config = RETAINING_SHAPES["nested-any-of-refused"]
+    with pytest.raises(ConfigValidationError) as refused:
+        _judge({"title": MARKER, **schema}, config)
+    assert str(refused.value) == (
+        "device 'r1': config failed schema validation at x.a: must be of type string"
+    )
+    assert _library_verdict(schema, config) == "at x.a: must be of type string"
 
 
 def test_every_error_a_judgment_keeps_has_an_empty_message():

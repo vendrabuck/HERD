@@ -59,8 +59,21 @@ SCHEMAS = {
         "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
     # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 15 levels
-    # of `anyOf` over two `$ref`s to the next level.
+    # of `allOf` over two `$ref`s to the next level, which makes no error.
     "past-the-step-budget": {
+        "title": MARKER,
+        "$defs": {
+            **{
+                f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(15)
+            },
+            "d15": {},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    # Past the cap on errors for every config (PUBLISHED_SCHEMA_MAX_ERRORS): 15 levels
+    # of `anyOf` over two `$ref`s to the next level, each leaf refusing the config.
+    "past-the-error-cap": {
         "title": MARKER,
         "$defs": {
             **{
@@ -93,6 +106,7 @@ FAILURE_TEXT = {
         "published schema uses a pattern outside the supported syntax"
     ),
     "past-the-step-budget": "published schema could not judge the config within 400000 steps",
+    "past-the-error-cap": "published schema could not judge the config within 16384 errors",
     "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
     "patterns-past-the-limit": (
         "published schema's patterns compile to more than 20000 instructions"
@@ -281,6 +295,48 @@ async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_regi
     ]
     assert texts == 2 * [
         "published schema could not judge the config within 2000 milliseconds of processor time"
+    ]
+    assert MARKER not in taken.text + refused.text + _log_text(caplog)
+
+
+async def test_a_configure_with_a_match_past_the_cap_is_judged_by_the_registry(
+    client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's cap on one match, through the route: a `hostname` whose one match
+    would cost more than 32,768 steps ends the judgment before the match runs, and the
+    registry judges the arguments (it refuses a hostname past 128 characters); a short
+    hostname is judged by the published schema and reaches the driver."""
+    driver_id = await _seed(
+        {
+            "title": MARKER,
+            "properties": {"hostname": {"type": "string", "pattern": "^[a-z]{0,1000}$"}},
+        }
+    )
+    sandbox = _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    caplog.set_level(logging.INFO)
+
+    taken = await _configure(client, device_id, {"hostname": "abc"})
+    assert not [r for r in caplog.records if r.getMessage().startswith(FALLBACK_PREFIX)]
+    refused = await _configure(client, device_id, {"hostname": "a" * 5000})
+
+    assert taken.status_code == 201, taken.text
+    assert sandbox.call_count == 1
+    assert sandbox.call_args.kwargs["method_kwargs"] == {"hostname": "abc"}
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": "device 'r1': config failed schema validation at hostname: "
+            "must be at most 128 characters long"
+        },
+    )
+    texts = [
+        r.getMessage()[len(FALLBACK_PREFIX) :]
+        for r in caplog.records
+        if r.getMessage().startswith(FALLBACK_PREFIX) and r.levelno == logging.WARNING
+    ]
+    assert texts == [
+        "published schema could not judge the config within 32768 steps for one pattern match"
     ]
     assert MARKER not in taken.text + refused.text + _log_text(caplog)
 

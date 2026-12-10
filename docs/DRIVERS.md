@@ -1601,7 +1601,7 @@ registry judges instead.
 | Bound | Limit |
 |---|---|
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
-| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included) | at most 200 |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`) | at most 200 |
 | JSON values in all, data included | at most 2,000 |
 | Items of every array, data included | at most 256 |
 | Length of every string, object keys included | at most 1,024 characters |
@@ -1610,29 +1610,32 @@ registry judges instead.
 | Patterns (`pattern` values and `patternProperties` keys, anywhere in the schema) | at most 64 |
 | Length of each pattern | at most 256 characters |
 
-The FRR management driver's schema is 424 bytes with 5 objects and 19 values; the
-largest registry schema is 1,216 bytes with 23 objects and 79 values; the longest
-array in either holds 3 items.
+The FRR management driver's schema is 424 bytes with 5 objects (6 counting its one
+`false` subschema) and 19 values; the largest registry schema is 1,216 bytes with 23
+objects (27 counting its `false` subschemas) and 79 values; the longest array in
+either holds 3 items.
 
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):
 
 - Judging one config with your schema is held to a fixed budget of 400,000 steps of
   the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`), to 32,768 steps for any
-  one pattern match (`PATTERN_MATCH_STEP_CAP`), and to two seconds of processor time
-  (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one subschema entered, one
+  one pattern match (`PATTERN_MATCH_STEP_CAP`), to 16,384 errors made, those the
+  library drops at once included (`PUBLISHED_SCHEMA_MAX_ERRORS`), and to two seconds
+  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one subschema entered, one
   keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
   more for a long reference or one with many `/` segments), or one error it reports,
   which also costs the size of the config value and of the keyword's value it can
   show (`herd_common.device_config` has the exact count). A config whose judgment
-  passes the step budget, the cap on one match, or the time bound is judged by the
-  registry instead, with the WARNING
+  passes the step budget, the cap on one match, the cap on errors, or the time bound
+  is judged by the registry instead, with the WARNING
   `published schema could not judge the config within 400000 steps`,
   `published schema could not judge the config within 32768 steps for one pattern
-  match`, or `published schema could not judge the config within 2000 milliseconds
-  of processor time`; other configs are still judged by your schema. The FRR
+  match`, `published schema could not judge the config within 16384 errors`, or
+  `published schema could not judge the config within 2000 milliseconds of
+  processor time`; other configs are still judged by your schema. The FRR
   management driver's largest config costs under 2,200 steps; switch schemas of a
-  few kilobytes judged their largest configs of about 256 KB in 211,000 to 254,000
+  few kilobytes judged their largest configs of about 256 KB in 228,000 to 309,000
   steps, while a schema matching a pattern on every line of a long command list, or
   choosing among several shapes with `oneOf` for every item, can pass the budget
   near that size, and such a config is judged by the registry.
@@ -1669,12 +1672,12 @@ What a published schema may use, and what judging a config with it may cost
     `[[:alnum:]]` is a set of the literal characters `[:alnum` followed by a literal
     `]`. Write `[A-Za-z0-9]`.
   - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
-- A match costs steps in proportion to (1 + the text's length in bytes) times the
-  pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
+- A match costs 4 steps plus steps in proportion to (1 + the text's length in bytes)
+  times the pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
   string's length with `maxLength` rather than with a counted repetition:
   `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters is judged (about
-  142,000 steps), while `.{1,500}` over 100 lines of 512 characters costs about
-  906,000 and is judged by the registry. A command-line pattern with `[ -~]{0,480}`
+  142,500 steps), while `.{1,500}` over 100 lines of 512 characters costs about
+  906,500 and is judged by the registry. A command-line pattern with `[ -~]{0,480}`
   costs about 2,200 steps on a line of 512 characters.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
