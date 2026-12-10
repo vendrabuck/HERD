@@ -590,6 +590,25 @@ check ahead of a booking (section 8.18).
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_overlapping_device_ids`, `_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
   Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_at_most_two_statements_read_the_devices_however_many_are_asked`, `test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free`, `test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
 
+- **RES-CONFLICT-8.** The user interface reads the window-conflict 409 through ONE
+  narrower, `windowConflictDetail`, which checks every field it types (`detail` a string,
+  `conflicts` a non-empty list whose entries have a string `device_id`, a `free_at` and
+  run times that name instants, and a boolean `free_at_is_lower_bound`) and answers null
+  for anything else, an older server's plain 409 and the v1 facade's relay included, so
+  the caller falls back to `errorDetail`, which shows the sentence. Every surface that
+  can meet the conflict names each refused device and when it is free again, never who
+  holds it: the create dialog lists the refused devices in an alert inside the dialog
+  (`Not created: booked in this window`) and toasts `Reservation refused: <n> devices are
+  booked in this window` (`1 device is` for one); the Edit devices save, the end-time edit, and the topology
+  editor's device add before a live commit toast the sentence followed by one
+  `<device>: busy in this window, free from <time>` line per device, the time in the
+  viewer's zone, `at the earliest` appended when `free_at_is_lower_bound` is true. The AI
+  commit's refusal reaches its dialog as ai-orchestrator's relayed text, the sentence
+  alone (`ai-features.md`), so that dialog shows only the sentence; it asks availability
+  before the commit instead (RES-AVAIL-8). \
+  Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
+  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `is the sentence, then one line per refused device, in the server's order, by name`, `names no holder: nothing but the sentence, names, and times reaches the text`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`)
+
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
 
@@ -2013,8 +2032,13 @@ also sees which reservations hold each busy span; nobody else does.
 
 **Surfaces.** Route `POST /availability` (body `AvailabilityRequest`, answer
 `AvailabilityResponse` for a non-admin and `AvailabilityResponseWithHolders` for an
-admin). No user interface reads it yet (issue #1939 plans the Edit devices and create
-dialogs).
+admin). User interface: the create dialog
+(`frontend/src/components/reservations/CreateReservationModal.tsx`), the Edit devices
+dialog (`frontend/src/components/reservations/EditDevicesModal.tsx`), the end-time edit
+(`frontend/src/components/reservations/ReservationStatusTab.tsx`), and the AI commit
+dialog (`frontend/src/components/topology-editor/AICommitDialog.tsx`), through
+`useAvailability` in `frontend/src/api/reservations.ts` (RES-AVAIL-8). The calendar shows
+booked reservations and books nothing, so it does not ask.
 
 **Rules.**
 
@@ -2099,6 +2123,30 @@ dialogs).
   race with RES-CONFLICT-6's body. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `_overlapping_device_ids`, `_holding_windows`) \
   Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_reads_without_writing`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`)
+
+- **RES-AVAIL-8.** The user interface asks before a booking or an edit is saved, and
+  only as advice. The create dialog asks for its devices over the typed window once both
+  times are set and the end is after the start; the Edit devices dialog asks for the
+  candidates on its page and the devices added so far that the reservation does not hold,
+  over `[max(now, start), end)` (the window RES-PATCH-9 judges, `now` taken when the
+  dialog opens) with `exclude_reservation_id` set to the reservation, and asks nothing
+  once that window is empty; the end-time edit asks for the booked devices over `[old
+  end, new end)` (RES-PATCH-4) with the reservation excluded, and only for a later end;
+  the AI commit dialog asks for the proposed devices over its window. A set larger than
+  200 ids is asked in requests of 200. A busy device is shown with the `Busy` badge and
+  `free from <time>` (`at the earliest` appended when `free_at_is_lower_bound` is true),
+  the time in the viewer's zone, and no holder, whatever the caller's role; the Edit
+  devices dialog shows a busy candidate as a plain row with no Add control, and marks a
+  busy device added before the answer came in its selected list. A free answer is shown
+  as "not booked in this window", not as bookable, since a start-now booking is also
+  refused for a device that is not `AVAILABLE` (RES-CREATE-11). A failed check (any
+  answer of the route's 403, 404, 422, or 503, no answer, or an answer of the wrong
+  shape) is not retried by itself and is shown as `Could not check availability for this
+  window.` with its reason through `loadFailureDetail`, the sentence `You can still save;
+  the server checks the devices when you do.`, and Retry; it never disables Save,
+  Create, or Commit, and marks no device. \
+  Enforced in: `frontend/src/lib/availability.ts` (`createAvailabilityRequest`, `editDevicesAvailabilityRequest`, `extensionAvailabilityRequest`); `frontend/src/api/reservations.ts` (`useAvailability`, `fetchAvailability`, `isAvailabilityResponse`, `AVAILABILITY_MAX_DEVICES`); `frontend/src/components/reservations/WindowAvailability.tsx` (`WindowAvailability`, `BusyDeviceList`, `AvailabilityCheckFailed`, `AVAILABILITY_SAVE_STILL_CHECKED`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`busyAnswer`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`createAvailabilityRequest`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`extensionAvailabilityRequest`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`createAvailabilityRequest`) \
+  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`create: the devices over the typed window, once both times make one`, `edit devices: the devices not held, sorted and deduped, from the later of now and the start, own booking excluded`, `edit devices: nothing to ask with only held devices, or once the end has passed`, `end-time edit: the booked devices over [old end, new end), own booking excluded`, `end-time edit: nothing to ask for an end not later than the stored one, or unreadable`, `says the exact time, or that it is the earliest when the server says it is a lower bound`); `frontend/src/test/api/reservations.test.tsx` (`fetchAvailability and useAvailability (issue #1939)`, `asks in requests of at most 200 ids and answers every device in request order`, `useAvailability does not retry a refusal`, `isAvailabilityResponse accepts an admin's answer without reading its holder ids`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`EditDevicesModal availability over the reservation's window (issue #1939)`, `asks over [start, end) for the candidates the reservation does not hold, excluding itself`, `on an ACTIVE reservation asks from now, not from its start`, `asks nothing once the reservation's end has passed`, `a busy candidate shows Busy and when it is free, and has no Add control`, `says the time is the earliest when the server says the device may stay held past it`, `a device added before the answer came is marked busy in the selected list, and Save stays enabled`, `Retry asks again and shows the answer once it comes`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`asks nothing until both times make a window, then asks for the selected devices over it`, `asks nothing for a dialog with no device (dynamic instances only)`, `lists each busy device by name with when it is free, never who holds it`, `a failed check says so and Create still posts`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`asks over [old end, new end) for the booked devices and lists the busy one`); `frontend/src/test/components/AICommitDialog.test.tsx` (`asks for the proposed devices over the default window and lists the busy one by name`, `a failed check is said and does not block Commit`); `tests/e2e/test_reservation_availability_playwright.py` (`test_edit_devices_shows_a_device_booked_later_in_the_window_as_busy`, `test_the_create_dialog_lists_a_device_booked_in_the_typed_window`)
 
 **Out of scope.** Offering substitute devices, any change to the AI planner, a waitlist,
 and inventory status (`OFFLINE`, `MAINTENANCE`): a device's status now is the create
@@ -2279,11 +2327,11 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
+| Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/windowConflict.test.ts`, `frontend/src/test/api/reservations.test.tsx`, `frontend/src/test/components/EditDevicesModal.test.tsx`, `frontend/src/test/components/CreateReservationModal.test.tsx`, `frontend/src/test/components/ReservationStatusTab.test.tsx`, `frontend/src/test/components/AICommitDialog.test.tsx` (the availability check and the window-conflict 409 in the dialogs, RES-AVAIL-8 and RES-CONFLICT-8), `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
 | Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py` (httpx against the app), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py`, `test_reservation_long_running.py`, `test_reservation_availability.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
 | Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, availability of every listed device over a week, create, release, and a three-device create and release, `create_and_release_several`) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes |
-| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py` | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
+| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py`, `test_reservation_availability_playwright.py` (a device booked later in the window, busy in Edit devices and the create dialog) | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
 
 Not run for this document: nothing here was checked against a running stack. The
 live-Postgres suites, the integration suite, and the browser suite were read, not run.
@@ -2338,6 +2386,10 @@ None.
   unknown outcome too; the call follows no redirect. Recorded in the docstring of
   `_revert_flipped_devices_best_effort`.
 
+- The AI commit's window refusal reaches its dialog as the relayed sentence alone, with
+  no `conflicts`: issue #1939 left the AI commit path unchanged, so that dialog names no
+  free time on a refusal and relies on its availability check before the commit
+  (RES-CONFLICT-8, RES-AVAIL-8).
 - `POST /availability` names the holding reservations to admins only, although the
   calendar shows a non-admin the whole reservation, owner name included, when every
   device of it is visible to them (RES-AVAIL-5, RES-CAL-3). The narrower default is issue

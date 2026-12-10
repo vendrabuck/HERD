@@ -209,11 +209,13 @@ async function fetchAllDeviceNames(): Promise<Map<string, string>> {
   return map;
 }
 
-export function useAllDeviceNames() {
+// `enabled: false` asks nothing (a dialog that is mounted but closed).
+export function useAllDeviceNames(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: deviceKeys.allNames(),
     queryFn: fetchAllDeviceNames,
     staleTime: 5 * 60 * 1000,
+    enabled: options?.enabled ?? true,
   });
 }
 

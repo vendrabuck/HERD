@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import toast from "react-hot-toast";
 
 import { Modal } from "@/components/ui/Modal";
+import { createAvailabilityRequest } from "@/lib/availability";
+import { WindowAvailability } from "@/components/reservations/WindowAvailability";
 import { useAICommit } from "@/api/ai";
 import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
 // Plain-words rendering of cabling's InvalidEdge.reason vocabulary, shared
@@ -57,6 +59,23 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
   const [endTime, setEndTime] = useState(toLocalInputValue(defaultEnd));
   const [purpose, setPurpose] = useState(proposal.purpose ?? "");
   const [applyConfigs, setApplyConfigs] = useState(false);
+
+  // Issue #1939: once both times make a window, say which proposed devices
+  // another booking holds in it and when each is free again. Advice only: a
+  // failed check never blocks Commit, and the commit's own refusal still comes
+  // from the server.
+  const proposedIds = useMemo(
+    () => proposal.devices.filter((d) => d.device).map((d) => d.device!.id),
+    [proposal.devices],
+  );
+  const proposedNames = useMemo(
+    () => new Map(proposal.devices.filter((d) => d.device).map((d) => [d.device!.id, d.device!.name])),
+    [proposal.devices],
+  );
+  const availabilityRequest = useMemo(
+    () => createAvailabilityRequest(true, proposedIds, startTime, endTime),
+    [proposedIds, startTime, endTime],
+  );
 
   const configCount = proposal.devices.filter(
     (d) => d.device && d.config && Object.keys(d.config).length > 0,
@@ -188,6 +207,11 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
           />
         </div>
       </div>
+
+      <WindowAvailability
+        request={availabilityRequest}
+        nameOf={(id) => proposedNames.get(id) ?? id.slice(0, 8) + "..."}
+      />
 
       <div>
         <label

@@ -519,3 +519,311 @@ describe("EditDevicesModal candidate list (issue #999)", () => {
     }
   });
 });
+
+// Issue #1939: a device another booking holds in the reservation's window is
+// shown busy with when it is free again and cannot be added; the check is
+// advice, so a failed one never blocks Save. Times are rendered in the
+// viewer's zone, and every expectation is computed with the same
+// toLocaleString, so the suite passes under any TZ.
+describe("EditDevicesModal availability over the reservation's window (issue #1939)", () => {
+  // A PENDING reservation wholly in the future: the window a device add is
+  // judged in is exactly [start, end) (RES-PATCH-9).
+  const FUTURE: Reservation = {
+    ...RESERVATION,
+    status: "PENDING",
+    start_time: "2030-01-01T00:00:00Z",
+    end_time: "2030-01-08T00:00:00Z",
+  };
+  const FREE_AT = "2030-01-03T06:00:00Z";
+  const FREE_FROM = `free from ${new Date(FREE_AT).toLocaleString()}`;
+
+  const CANDIDATES = [
+    makeDevice("d-3", "switch-gamma", "Cisco 9300"),
+    makeDevice("d-4", "switch-delta", "Cisco 9300"),
+    makeDevice("d-5", "switch-eps", "Cisco 9300"),
+  ];
+  const NAMES = [...NAME_MAP, ...CANDIDATES];
+
+  function devices() {
+    return http.get("/api/inventory/devices", ({ request }) => {
+      if (new URL(request.url).searchParams.get("limit") === "500") {
+        return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+      }
+      return HttpResponse.json({ items: CANDIDATES, total: CANDIDATES.length, skip: 0, limit: 50 });
+    });
+  }
+
+  function entry(id: string, busy: boolean, lowerBound = false) {
+    return {
+      device_id: id,
+      exclusive: true,
+      free: !busy,
+      free_at: busy ? FREE_AT : null,
+      free_at_is_lower_bound: busy && lowerBound,
+      busy: busy ? [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }] : [],
+    };
+  }
+
+  type AvailabilityBody = {
+    device_ids: string[];
+    start_time: string;
+    end_time: string;
+    exclude_reservation_id?: string;
+  };
+
+  function availability(busy: Record<string, boolean>, bodies: AvailabilityBody[] = []) {
+    return http.post("/api/reservations/availability", async ({ request }) => {
+      const body = (await request.json()) as AvailabilityBody;
+      bodies.push(body);
+      return HttpResponse.json({
+        start_time: body.start_time,
+        end_time: body.end_time,
+        devices: body.device_ids.map((id) => entry(id, id in busy, busy[id])),
+      });
+    });
+  }
+
+  it("asks over [start, end) for the candidates the reservation does not hold, excluding itself", async () => {
+    const bodies: AvailabilityBody[] = [];
+    server.use(devices(), availability({}, bodies));
+    renderModal({ reservation: FUTURE });
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
+    expect(bodies[0]).toEqual({
+      device_ids: ["d-3", "d-4", "d-5"],
+      start_time: "2030-01-01T00:00:00.000Z",
+      end_time: "2030-01-08T00:00:00.000Z",
+      exclude_reservation_id: FUTURE.id,
+    });
+  });
+
+  it("on an ACTIVE reservation asks from now, not from its start", async () => {
+    const bodies: AvailabilityBody[] = [];
+    server.use(devices(), availability({}, bodies));
+    const before = Date.now();
+    renderModal({
+      reservation: { ...FUTURE, status: "ACTIVE", start_time: "2020-01-01T00:00:00Z" },
+    });
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
+    const start = Date.parse(bodies[0].start_time);
+    expect(start).toBeGreaterThanOrEqual(before - 1000);
+    expect(start).toBeLessThanOrEqual(Date.now());
+    expect(bodies[0].end_time).toBe("2030-01-08T00:00:00.000Z");
+  });
+
+  it("asks nothing once the reservation's end has passed", async () => {
+    const bodies: AvailabilityBody[] = [];
+    server.use(devices(), availability({}, bodies));
+    renderModal(); // RESERVATION ended in 2026-06
+    await screen.findByRole("button", { name: "Add switch-gamma" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("a busy candidate shows Busy and when it is free, and has no Add control", async () => {
+    server.use(devices(), availability({ "d-4": false }));
+    renderModal({ reservation: FUTURE });
+    await screen.findByText(FREE_FROM);
+    expect(screen.getByText("switch-delta")).toBeInTheDocument();
+    expect(screen.getByText("Busy")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add switch-delta" })).not.toBeInTheDocument();
+    // The free candidates stay addable.
+    expect(screen.getByRole("button", { name: "Add switch-gamma" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add switch-eps" })).toBeInTheDocument();
+    // Clicking the busy row adds nothing.
+    fireEvent.click(screen.getByText("switch-delta"));
+    expect(screen.getByText("Selected Devices (2)")).toBeInTheDocument();
+  });
+
+  it("says the time is the earliest when the server says the device may stay held past it", async () => {
+    server.use(devices(), availability({ "d-4": true }));
+    renderModal({ reservation: FUTURE });
+    expect(await screen.findByText(`${FREE_FROM} at the earliest`)).toBeInTheDocument();
+  });
+
+  it("an Add after a busy row hands focus to the next addable row, counting only Add controls", async () => {
+    // switch-gamma, first in the list, is busy: switch-delta is the first Add
+    // control, so after it is added focus moves to switch-eps, not one row
+    // further (which a count that included the busy row would pick).
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        if (new URL(request.url).searchParams.get("limit") === "500") {
+          return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+        }
+        const four = [...CANDIDATES, makeDevice("d-6", "switch-zeta", "Cisco 9300")];
+        return HttpResponse.json({ items: four, total: four.length, skip: 0, limit: 50 });
+      }),
+      availability({ "d-3": false }),
+    );
+    const user = userEvent.setup();
+    renderModal({ reservation: FUTURE });
+    await screen.findByText(FREE_FROM);
+    const add = screen.getByRole("button", { name: "Add switch-delta" });
+    await tabTo(user, add);
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add switch-eps" }));
+  });
+
+  it("a device added before the answer came is marked busy in the selected list, and Save stays enabled", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      devices(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as AvailabilityBody;
+        await held;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => entry(id, id === "d-3")),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    release();
+    expect(await screen.findByText(FREE_FROM)).toBeInTheDocument();
+    expect(screen.getByText("Selected Devices (3)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
+  });
+
+  // Every failure the route can give (RES-AVAIL-1, -4, -6), no answer at all,
+  // and an answer of the wrong shape: a notice saying the check could not be
+  // made and why, never a blank, a crash, or a device shown free or busy.
+  const FAILURES: [string, () => Response | Promise<Response>, string][] = [
+    [
+      "a 422 for a window longer than the cap",
+      () =>
+        HttpResponse.json(
+          {
+            detail: [
+              {
+                type: "value_error",
+                loc: ["body"],
+                msg: "Value error, reservation duration exceeds the maximum of 604800s",
+                input: {},
+              },
+            ],
+          },
+          { status: 422 },
+        ),
+      "body: Value error, reservation duration exceeds the maximum of 604800s",
+    ],
+    [
+      "a 403 for a device outside the caller's visibility",
+      () =>
+        HttpResponse.json(
+          { detail: "You do not have access to one or more requested devices" },
+          { status: 403 },
+        ),
+      "You do not have access to one or more requested devices",
+    ],
+    [
+      "a 404 for an exclude id the caller may not name",
+      () => HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+      "Reservation not found",
+    ],
+    [
+      "a 503 when visibility cannot be verified",
+      () =>
+        HttpResponse.json(
+          {
+            detail:
+              "Could not verify device visibility; availability was not checked. Retry the request.",
+          },
+          { status: 503 },
+        ),
+      "Could not verify device visibility; availability was not checked. Retry the request.",
+    ],
+    ["no answer at all", () => HttpResponse.error(), "The server did not answer."],
+    [
+      "a 200 of the wrong shape",
+      () => HttpResponse.json({ devices: [{ device_id: "d-3", free: "maybe" }] }),
+      "The server's answer could not be read.",
+    ],
+  ];
+
+  it.each(FAILURES)("%s says the check could not be made, and nothing blocks adding or saving", async (_, reply, reason) => {
+    server.use(devices(), http.post("/api/reservations/availability", reply));
+    renderModal({ reservation: FUTURE });
+    const notice = await screen.findByText(/Could not check availability for this window\./);
+    expect(notice.textContent).toBe(
+      `Could not check availability for this window. ${reason} You can still save; the server checks the devices when you do.`,
+    );
+    expect(screen.queryByText("Busy")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Add switch-delta" }));
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Retry checking availability" })).toBeInTheDocument();
+  });
+
+  it("Retry asks again and shows the answer once it comes", async () => {
+    let calls = 0;
+    server.use(
+      devices(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as AvailabilityBody;
+        if (calls === 1) return HttpResponse.json({ detail: "Reservation not found" }, { status: 404 });
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => entry(id, id === "d-4")),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Retry checking availability" }));
+    expect(await screen.findByText(FREE_FROM)).toBeInTheDocument();
+    expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
+  });
+
+  it("a save refused for the window names each busy device and when it is free", async () => {
+    const sentence = "Time conflict: devices ['d-3'] already reserved in the requested window";
+    server.use(
+      devices(),
+      availability({}),
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          {
+            detail: sentence,
+            conflicts: [
+              {
+                device_id: "d-3",
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    const { onClose } = renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    await screen.findByText("router-alpha");
+    await waitFor(() => expect(screen.getAllByText("switch-gamma").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `${sentence}\n⁨switch-gamma⁩: busy in this window, ${FREE_FROM}`,
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("an older server's plain 409 still shows its sentence", async () => {
+    const sentence = "Time conflict: devices ['d-3'] already reserved in the requested window";
+    server.use(
+      devices(),
+      availability({}),
+      http.patch("/api/reservations/:id", () => HttpResponse.json({ detail: sentence }, { status: 409 })),
+    );
+    renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(sentence));
+  });
+});

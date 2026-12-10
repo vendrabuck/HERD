@@ -584,3 +584,181 @@ describe("CreateReservationModal purpose category", () => {
     expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
   });
 });
+
+// Issue #1939: once both times make a window, the dialog asks whether the
+// selected devices are booked in it and lists each busy one with when it is
+// free again; a failed check never blocks Create; a create still refused for
+// the window lists the refused devices. Expectations use the same
+// toLocaleString and new Date(local) the dialog uses, so any TZ passes.
+describe("CreateReservationModal availability (issue #1939)", () => {
+  const D1 = "11111111-0000-4000-8000-000000000001";
+  const D2 = "11111111-0000-4000-8000-000000000002";
+  const FREE_AT = "2030-03-01T15:00:00Z";
+  const FREE_FROM = `free from ${new Date(FREE_AT).toLocaleString()}`;
+
+  function names() {
+    return http.get("/api/inventory/devices", () =>
+      HttpResponse.json({
+        items: [
+          { id: D1, name: "router-alpha" },
+          { id: D2, name: "switch-beta" },
+        ],
+        total: 2,
+        skip: 0,
+        limit: 500,
+      }),
+    );
+  }
+
+  type Body = { device_ids: string[]; start_time: string; end_time: string };
+
+  // `holders` answers as the route answers an admin: each run names the
+  // reservations that hold it. The dialog must show none of them.
+  function availability(busy: Record<string, boolean>, bodies: Body[] = [], holders = false) {
+    const run = holders
+      ? { start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT, reservation_ids: ["r-held-by-someone"] }
+      : { start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT };
+    return http.post("/api/reservations/availability", async ({ request }) => {
+      const body = (await request.json()) as Body;
+      bodies.push(body);
+      return HttpResponse.json({
+        start_time: body.start_time,
+        end_time: body.end_time,
+        devices: body.device_ids.map((id) => ({
+          device_id: id,
+          exclusive: true,
+          free: !(id in busy),
+          free_at: id in busy ? FREE_AT : null,
+          free_at_is_lower_bound: busy[id] ?? false,
+          busy: id in busy ? [run] : [],
+        })),
+      });
+    });
+  }
+
+  it("asks nothing until both times make a window, then asks for the selected devices over it", async () => {
+    const bodies: Body[] = [];
+    server.use(names(), availability({}, bodies));
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "2030-03-01T10:00" } });
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T09:00" } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(bodies).toHaveLength(0);
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T12:00" } });
+    expect(await screen.findByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+    expect(bodies.at(-1)).toEqual({
+      device_ids: [D1, D2],
+      start_time: new Date("2030-03-01T10:00").toISOString(),
+      end_time: new Date("2030-03-01T12:00").toISOString(),
+    });
+  });
+
+  it("asks nothing for a dialog with no device (dynamic instances only)", async () => {
+    const bodies: Body[] = [];
+    server.use(availability({}, bodies));
+    renderWithProviders(<CreateReservationModal open deviceIds={[]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("lists each busy device by name with when it is free, never who holds it", async () => {
+    // D3 is free and is not listed.
+    const D3 = "11111111-0000-4000-8000-000000000003";
+    server.use(names(), availability({ [D2]: false, [D1]: true }, [], true));
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D3, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() =>
+      expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        `router-alphaBusy${FREE_FROM} at the earliest`,
+        `switch-betaBusy${FREE_FROM}`,
+      ]),
+    );
+    expect(screen.getByText("Busy in this window (2)")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("r-held-by-someone");
+  });
+
+  it("a failed check says so and Create still posts", async () => {
+    let posted = false;
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json(
+          { detail: "You do not have access to one or more requested devices" },
+          { status: 403 },
+        ),
+      ),
+      http.post("/api/reservations/", () => {
+        posted = true;
+        return HttpResponse.json({ id: "r-1" });
+      }),
+    );
+    const onClose = vi.fn();
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1]} onClose={onClose} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    expect(
+      await screen.findByText(
+        "Could not check availability for this window. You do not have access to one or more requested devices You can still save; the server checks the devices when you do.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(posted).toBe(true);
+  });
+
+  it("a create refused for the window lists the refused devices in the dialog", async () => {
+    const sentence = `Time conflict: devices ['${D2}'] already reserved in the requested window`;
+    server.use(
+      names(),
+      availability({}),
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          {
+            detail: sentence,
+            conflicts: [
+              {
+                device_id: D2,
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    const onClose = vi.fn();
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={onClose} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    await screen.findByText("None of the 2 devices is booked in this window.");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    const alert = await screen.findByRole("alert");
+    const list = within(alert).getByRole("list", { name: "Not created: booked in this window" });
+    expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      `switch-betaBusy${FREE_FROM}`,
+    ]);
+    expect(toastError).toHaveBeenCalledWith("Reservation refused: 1 device is booked in this window");
+    expect(onClose).not.toHaveBeenCalled();
+    // The preflight line gives way to the refusal until the window changes.
+    expect(screen.queryByText("None of the 2 devices is booked in this window.")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  it("an older server's plain 409 keeps the sentence toast and lists nothing", async () => {
+    const sentence = `Time conflict: devices ['${D2}'] already reserved in the requested window`;
+    server.use(
+      names(),
+      availability({}),
+      http.post("/api/reservations/", () => HttpResponse.json({ detail: sentence }, { status: 409 })),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(sentence));
+    expect(screen.queryByRole("list", { name: "Not created: booked in this window" })).not.toBeInTheDocument();
+  });
+});

@@ -1418,6 +1418,11 @@ non-admin's names no reservation, user, owner, or purpose. A booking refused for
 time conflict (409) carries the same per-device facts as `conflicts`, beside the
 unchanged `detail` sentence, with no holder named for anyone.
 
+The web UI asks this before saving in the create dialog, the Edit devices dialog, the
+end-time edit, and the AI commit dialog, and shows each busy device with when it is
+free again and never who holds it, for admins too; a check that fails never blocks the
+save.
+
 ---
 
 ## Lab Purpose Classification (ADR 0013, issue #646)

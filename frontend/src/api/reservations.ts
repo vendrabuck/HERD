@@ -2,7 +2,10 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 import type {
+  AvailabilityRequest,
+  AvailabilityResponse,
   CalendarQueryParams,
+  DeviceAvailability,
   ForkCanvasDraftResult,
   ForkConflictDetail,
   ForkDeviceNotMemberDetail,
@@ -44,6 +47,7 @@ import {
 import {
   errorDetail,
   hasFields,
+  isInstantString,
   isInvalidRoute,
   isListOf,
   isOptionalString,
@@ -274,6 +278,81 @@ export function useUpdateReservation() {
       queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
+  });
+}
+
+// --- Availability over a window (issue #1939, RES-AVAIL-1 to RES-AVAIL-7) ----
+
+/** The most `device_ids` one POST /reservations/availability takes (RES-AVAIL-1). */
+export const AVAILABILITY_MAX_DEVICES = 200;
+
+const isRun = (run: unknown) =>
+  hasFields(run, { start_time: isInstantString, end_time: isInstantString });
+
+/**
+ * True for an availability answer the dialogs can render: a `devices` list
+ * whose every entry has a string `device_id`, booleans `exclusive`, `free`,
+ * and `free_at_is_lower_bound`, a `free_at` that is null or names an instant,
+ * and a `busy` list of runs whose times name instants. Extra keys (an admin's
+ * `reservation_ids`) are not looked at and never rendered.
+ */
+export function isAvailabilityResponse(data: unknown): data is AvailabilityResponse {
+  return hasFields(data, {
+    devices: (list) =>
+      isListOf(list, (entry) =>
+        hasFields(entry, {
+          device_id: isString,
+          exclusive: (v) => typeof v === "boolean",
+          free: (v) => typeof v === "boolean",
+          free_at: (v) => v === null || isInstantString(v),
+          free_at_is_lower_bound: (v) => typeof v === "boolean",
+          busy: (runs) => isListOf(runs, isRun),
+        }),
+      ),
+  });
+}
+
+/**
+ * Asks POST /reservations/availability about every device of `request`, in
+ * requests of at most AVAILABILITY_MAX_DEVICES ids each (the route's bound),
+ * and answers one entry per device across them, in request order. An answer
+ * that is not the expected shape fails the read, which the dialogs show as a
+ * check that could not be made, never as a free device.
+ */
+export async function fetchAvailability(request: AvailabilityRequest): Promise<DeviceAvailability[]> {
+  const chunks: string[][] = [];
+  for (let i = 0; i < request.device_ids.length; i += AVAILABILITY_MAX_DEVICES) {
+    chunks.push(request.device_ids.slice(i, i + AVAILABILITY_MAX_DEVICES));
+  }
+  const answers = await Promise.all(
+    chunks.map(async (device_ids) => {
+      const resp = await apiClient.post<unknown>("/reservations/availability", {
+        ...request,
+        device_ids,
+      });
+      if (!isAvailabilityResponse(resp.data)) throw new Error("Unusable availability answer");
+      return resp.data.devices;
+    }),
+  );
+  return answers.flat();
+}
+
+/**
+ * The availability of `request`'s devices over its window, or no request at
+ * all while `request` is null (a dialog with no complete window, or no device
+ * to ask about). Keyed under `["reservations"]`, so every reservation
+ * mutation reads it again. Not retried: every failure it can meet (a 403,
+ * 404, 422, or 503 of RES-AVAIL, or no answer) is the same on a second try,
+ * and the dialog offers Retry. The previous answer stays on screen while the
+ * next window or device set is asked about.
+ */
+export function useAvailability(request: AvailabilityRequest | null) {
+  return useQuery({
+    queryKey: ["reservations", "availability", request],
+    queryFn: () => fetchAvailability(request!),
+    enabled: request !== null && request.device_ids.length > 0,
+    retry: false,
+    placeholderData: keepPreviousData,
   });
 }
 

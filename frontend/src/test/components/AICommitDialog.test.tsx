@@ -332,3 +332,59 @@ describe("AICommitDialog defaults (#1040)", () => {
     expect(checkbox()).toHaveAccessibleName(/Needs admin, or a manage grant on each device/);
   });
 });
+
+// Issue #1939: the commit books a reservation over the typed window, so the
+// dialog says which proposed devices another booking holds in it and when
+// each is free again. The commit's own refusal arrives relayed as a sentence
+// (the AI commit path is unchanged), so this check is what names a time.
+describe("AICommitDialog availability (issue #1939)", () => {
+  type Body = { device_ids: string[]; start_time: string; end_time: string };
+  const FREE_AT = "2030-01-01T09:00:00Z";
+
+  it("asks for the proposed devices over the default window and lists the busy one by name", async () => {
+    const bodies: Body[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: false,
+            free_at: FREE_AT,
+            free_at_is_lower_bound: false,
+            busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
+          })),
+        });
+      }),
+    );
+    renderDialog();
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    expect(list.textContent).toBe(`fw1Busyfree from ${new Date(FREE_AT).toLocaleString()}`);
+    expect(bodies[0].device_ids).toEqual(["d1"]);
+    const start = screen.getByLabelText("Start time") as HTMLInputElement;
+    const end = screen.getByLabelText("End time") as HTMLInputElement;
+    expect(bodies[0].start_time).toBe(new Date(start.value).toISOString());
+    expect(bodies[0].end_time).toBe(new Date(end.value).toISOString());
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  it("a failed check is said and does not block Commit", async () => {
+    server.use(
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json(
+          { detail: "Could not verify device visibility; availability was not checked. Retry the request." },
+          { status: 503 },
+        ),
+      ),
+    );
+    renderDialog();
+    expect(
+      await screen.findByText(/Could not check availability for this window\. Could not verify device visibility/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+});
