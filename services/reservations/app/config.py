@@ -3,7 +3,11 @@ from typing import Annotated
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.internal_client import UpstreamTimeoutSeconds
-from herd_common.jetstream import StreamMaxAgeSeconds
+from herd_common.jetstream import (
+    StreamMaxAgeSeconds,
+    parse_nak_backoff_schedule,
+    validate_ack_wait_seconds,
+)
 from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 from pydantic import Field, field_validator
 from pydantic_settings import NoDecode
@@ -27,6 +31,30 @@ class Settings(HerdBaseSettings):
     # each recreate regardless of this setting. Execution reads the same
     # variable, so the bound is the shared type's (issue #1762).
     nats_stream_max_age_seconds: StreamMaxAgeSeconds = 7 * 24 * 3600
+    # The activity consumer (issue #1944, the durable `reservations-execution-activity`
+    # on HERD_EXECUTION). NAK-delay schedule of its transient-error branch, the shared
+    # NATS_NAK_BACKOFF_SECONDS variable execution, notifications, and integration read
+    # too (issue #895); normalized and re-validated by
+    # herd_common.jetstream.parse_nak_backoff_schedule, refused at startup when
+    # malformed.
+    nats_nak_backoff_seconds: str = "1,5,15,60,120"
+
+    @field_validator("nats_nak_backoff_seconds")
+    @classmethod
+    def _validate_nak_backoff_schedule(cls, v: str) -> str:
+        return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
+
+    # The durable's ack_wait in seconds, the shared NATS_ACK_WAIT_SECONDS (issue #944);
+    # the in-progress heartbeat runs at half of it (herd_common.jetstream
+    # .heartbeat_interval). Below herd_common.jetstream.MIN_ACK_WAIT_SECONDS (2) the
+    # service does not start.
+    nats_ack_wait_seconds: int = 30
+
+    @field_validator("nats_ack_wait_seconds")
+    @classmethod
+    def _validate_ack_wait(cls, v: int) -> int:
+        return validate_ack_wait_seconds(v)
+
     internal_api_token: str = ""
     # Sleep between expiration ticks; at least 1, since asyncio.sleep returns at
     # once for 0 or less and the loop would query the database without pause

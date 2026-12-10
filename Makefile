@@ -1648,7 +1648,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-seven today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-eight today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -1730,6 +1730,18 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # reservations schema. It commits nothing: it inserts its rows, runs the
 # upgrade inside one REPEATABLE READ transaction, and rolls it back; the
 # upgrade row-locks any foreign row holding an unusable suggestion until then.
+# The reservations suite added for issue #1944 (the activity ledger) needs the
+# migrated reservations schema at 0024. Its migration test commits nothing: it
+# drops and re-creates the two ledger tables inside one transaction and rolls it
+# back, holding their ACCESS EXCLUSIVE locks until then (lock_timeout 5 s). Its
+# other tests commit reservations of their own under a random user id, with their
+# ledger rows, compare every foreign ledger row before and after, and delete their
+# reservations (and with them their ledger rows) in a finally (the write-path plan
+# check seeds 3,000 reservations and 30,000 ledger rows of its own and runs ANALYZE
+# on the three tables); the cost test sends 24,000 events through the consumer's
+# write (two probe runs of 1,000, then 1,000 and 10,000 twice each; a bound it
+# exceeds is measured once more), about 70 seconds on one development host against
+# a Postgres 16 with fsync on, the default (35 with fsync off).
 # The inventory suite for the request bounds and the bulk importers' row reasons
 # (INV-COL-1 to INV-COL-3, INV-BULK-28) needs the migrated inventory schema. It
 # calls the real routes with the request session on that database, commits its
@@ -1841,6 +1853,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_reservation_ended_at_migration_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_activity_ledger_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
