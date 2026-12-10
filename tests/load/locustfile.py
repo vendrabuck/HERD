@@ -188,6 +188,16 @@ class ReservationUser(HerdUser):
             self._device_ids = [
                 d["id"] for d in devices if d["status"] == "AVAILABLE" and d.get("exclusive", True)
             ]
+        # Reservations whose activity the read task asks for (issue #1944), from one
+        # admin list at start; the seed's reservations are among them.
+        self._activity_ids = []
+        resp = self._auth_get(
+            "/api/reservations/",
+            params={"all": "true", "limit": 50},
+            name="/api/reservations/ [all, start]",
+        )
+        if resp.status_code == 200:
+            self._activity_ids = [r["id"] for r in resp.json()["items"]]
 
     @task(3)
     def list_reservations(self):
@@ -204,6 +214,17 @@ class ReservationUser(HerdUser):
             },
             # One stats row, not one per time window (issue #1305).
             name="/api/reservations/calendar",
+        )
+
+    @task(1)
+    def read_activity(self):
+        """Read one reservation's activity through HERD (issue #1944): the ledger read
+        is one query for one reservation, under the concurrent load of the others."""
+        if not self._activity_ids:
+            return
+        self._auth_get(
+            f"/api/reservations/{random.choice(self._activity_ids)}/activity",
+            name="/api/reservations/[id]/activity",
         )
 
     @task(1)

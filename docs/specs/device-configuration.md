@@ -273,11 +273,11 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9, CFG-RUN-10 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9 to CFG-RUN-11 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9, CFG-RUN-10 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `initiator` and `exclude_initiator` (each repeatable), `skip`
@@ -294,7 +294,13 @@ and on a create or restore answer.
 
 ## 6. Events
 
-None. Inventory has no NATS connection, and the driver-action routes publish nothing.
+Inventory has no NATS connection. The driver-action routes publish nothing directly: a
+run whose initiator is counted stages one `device.activity` event in execution's outbox,
+in the run row's transaction (CFG-RUN-11).
+
+| Subject | Producer | Staged when | Consumers | Payload keys | Rules |
+|---|---|---|---|---|---|
+| `herd.execution.activity` (stream `HERD_EXECUTION`) | execution | `create_execution_run` writes a run whose initiator is `user`, `api_token`, `scheduled_apply`, or `retry` | reservations, its activity consumer (`reservations.md`, section 8.18) | `event` (`device.activity`), `device_id`, `reservation_id`, `kind`, `occurred_at`, `event_id` | CFG-RUN-11 |
 
 ## 7. Internal API
 
@@ -303,7 +309,7 @@ None. Inventory has no NATS connection, and the driver-action routes publish not
 | GET | `/devices/{id}/config-versions/latest/internal` (inventory) | `X-Internal-Token` | execution's wiring consumer, cabling's routing-intent validation | the highest-numbered version, `config` included | CFG-VER-14 |
 | GET | `/devices/{id}/apply-jobs/internal` (inventory) | `X-Internal-Token` | ai-orchestrator (purpose classification) | `{count, names}` | CFG-JOB-14 |
 | GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10, CFG-SCHEMA-14 |
-| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9 |
+| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9, CFG-RUN-11 |
 | POST | `/internal/validate-package` (execution) | `X-Internal-Token` | ai-orchestrator (recipe drafting) | the validation report | CFG-VAL-1 to CFG-VAL-9 |
 
 Execution's `POST /device-check` (an on-demand login, status, and logout of one device)
@@ -1473,6 +1479,24 @@ reservation can list the runs tagged with it.
   fetched row's `initiator`. \
   Enforced in: `services/execution/app/models/execution_run.py` (`RunInitiator`, `ExecutionRun`); `services/execution/app/services/execution_service.py` (`create_execution_run`, `run_driver_action`); `services/execution/app/routers/executions.py` (`execute_initiator`, `device_check`, `manual_execute`, `internal_execute`, `retry_run`); `services/execution/app/services/health_scheduler.py` (`fire_poll`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`, `WIRING_SYSTEM_USER`); `services/execution/app/schemas/execution.py` (`ExecutionRunResponse`); `services/execution/migrations/versions/0027_execution_run_initiator.py` (`upgrade`, `downgrade`) \
   Pinned by: `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`, `test_the_scan_sees_a_writer_without_an_initiator`, `test_the_scan_takes_every_form_the_app_uses`, `test_the_scan_fails_on_each_way_around_it`, `test_the_enum_holds_exactly_the_nine_values`, `test_the_migration_writes_the_values_of_the_model`, `test_initiator_is_a_required_keyword_with_no_default`, `test_a_run_written_without_an_initiator_is_refused`, `test_an_initiator_outside_the_set_or_unknown_is_refused_before_any_write`, `test_retried_by_goes_with_the_retry_initiator_only`, `test_run_driver_action_passes_retried_by_through`, `test_every_value_a_writer_names_is_stored_and_answered`, `test_the_column_takes_each_of_the_nine_values`, `test_the_column_refuses_a_row_without_a_value_of_the_set`, `test_the_device_check_records_device_check`, `test_an_execute_records_a_user_or_an_api_token`, `test_the_internal_execute_records_a_scheduled_apply`, `test_a_retry_keeps_the_user_and_records_the_admin`, `test_every_run_answer_carries_the_initiator`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_every_l1_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_every_l2_driver_action_writes_one_run_matching_its_sandbox_call`, `test_lost_join_undo_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_vlan_definition_op_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_every_l3_driver_action_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator_migration_live_pg.py` (`test_migration_0027_backfills_every_shape_and_round_trips`); `services/execution/tests/test_router_direct.py` (`test_retry_run_failed_rebuilds`)
+
+- **CFG-RUN-11.** A run whose initiator is counted stages exactly one `device.activity`
+  event, and no other run stages one (issue #1944). `create_execution_run` reads the
+  clock once, writes it as the row's `created_at`, and, before its commit, stages the
+  event through execution's outbox on `herd.execution.activity` in the same transaction
+  as the row, so a commit that fails leaves neither. The one table `INITIATOR_KINDS`
+  classifies every `RunInitiator` value: `user` is counted as `run_user`, `api_token`
+  as `run_api_token`, `scheduled_apply` as `run_scheduled_apply`, and `retry` as
+  `run_retry`; `health_poll`, `device_check`, `wiring`, `dynamic_instance`, and
+  `unknown` are not counted. A value the table does not name raises KeyError in
+  `activity_kind` and so writes no run. A failed run and a dry run count. The payload
+  holds exactly the contract's keys (`herd_common.activity`: `event`, `device_id`,
+  `reservation_id`, `kind`, `occurred_at`) plus the outbox's `event_id`: the device, the
+  run's reservation or null when it names none, the kind, and the row's `created_at` as
+  an ISO 8601 UTC time; never the configuration, the run's arguments, output, or
+  error, a driver's or a model's text, or a user id. \
+  Enforced in: `services/execution/app/services/activity_events.py` (`INITIATOR_KINDS`, `activity_kind`, `stage_run_activity`); `services/execution/app/services/execution_service.py` (`create_execution_run`); `services/common/herd_common/activity.py` (`build_activity_event`, `ActivityKind`, `ACTIVITY_SUBJECT`) \
+  Pinned by: `services/execution/tests/test_run_activity_events.py` (`test_every_initiator_of_the_constraint_is_classified`, `test_an_initiator_the_table_does_not_classify_writes_nothing`, `test_a_run_stages_one_event_exactly_when_its_initiator_is_counted`, `test_unknown_writes_no_run_and_no_event`, `test_a_configure_run_puts_none_of_its_configuration_in_the_event`, `test_occurred_at_is_the_one_clock_read_of_created_at`, `test_a_failed_commit_leaves_neither_the_run_nor_its_event`, `test_an_execute_stages_one_event`, `test_an_internal_execute_stages_one_scheduled_apply_event`, `test_a_retry_stages_one_retry_event_for_its_reservation`, `test_a_device_check_stages_no_event`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`); `services/common/tests/test_activity.py` (`test_the_builder_writes_exactly_the_contract_keys`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).

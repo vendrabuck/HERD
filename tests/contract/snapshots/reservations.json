@@ -94,6 +94,10 @@
     ],
     [
       "GET",
+      "/{reservation_id}/activity"
+    ],
+    [
+      "GET",
       "/{reservation_id}/fork"
     ],
     [
@@ -148,6 +152,21 @@
         "day",
         "hours",
         "reservation_count"
+      ],
+      "type": "object"
+    },
+    "DeviceActivity": {
+      "properties": {
+        "active_hours": "integer",
+        "device_id": "string",
+        "last_activity_at": "anyOf",
+        "reserved_hours": "integer"
+      },
+      "required": [
+        "active_hours",
+        "device_id",
+        "last_activity_at",
+        "reserved_hours"
       ],
       "type": "object"
     },
@@ -435,6 +454,35 @@
         "limit",
         "skip",
         "total"
+      ],
+      "type": "object"
+    },
+    "ReservationActivity": {
+      "properties": {
+        "active_device_hours": "integer",
+        "devices": "array",
+        "long_running_declared_at": "anyOf",
+        "long_running_note": "anyOf",
+        "measured": "boolean",
+        "reservation_id": "string",
+        "reserved_device_hours": "integer",
+        "scope": "string",
+        "since": "anyOf",
+        "window_end": "anyOf",
+        "window_start": "anyOf"
+      },
+      "required": [
+        "active_device_hours",
+        "devices",
+        "long_running_declared_at",
+        "long_running_note",
+        "measured",
+        "reservation_id",
+        "reserved_device_hours",
+        "scope",
+        "since",
+        "window_end",
+        "window_start"
       ],
       "type": "object"
     },

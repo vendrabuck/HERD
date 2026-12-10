@@ -1984,6 +1984,7 @@ Authorization: Bearer <admin-token>
 | `/api/reservations/{id}/release` | PUT | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/long-running` | DELETE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
+| `/api/reservations/{id}/activity` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/fork` | GET | owner only | owner or admin | owner or admin |
 | `/api/reservations/{id}/fork/canvas` | PUT | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
 | `/api/reservations/{id}/fork/save` | POST | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
@@ -2102,6 +2103,10 @@ reservation that is not `PENDING` or `ACTIVE`. Anyone who can read the reservati
 (its owner by id, and everyone a list or the calendar shows it to) reads the declaration;
 the purpose review LIST does not carry it, and only the review's accept and dismiss
 answers do.
+`GET /api/reservations/{id}/activity` (issue #1944) answers reserved and active
+device-hours through HERD to the owner or any admin, the fork routes' rule; anyone else
+gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
+the calendar carries the figures.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

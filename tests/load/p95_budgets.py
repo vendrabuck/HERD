@@ -145,6 +145,12 @@ NOT_IN_THE_DATA = {
         "DeviceConfigUser sends it only when a ReservationUser booked its device before "
         "on_stop, which no green run in the store did"
     ),
+    "GET /api/reservations/ [all, start]": (
+        "ReservationUser's start reads it once since issue #1944, after every run in the store"
+    ),
+    "GET /api/reservations/[id]/activity": (
+        "ReservationUser's activity read, added by issue #1944 after every run in the store"
+    ),
 }
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")

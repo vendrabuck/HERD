@@ -5,6 +5,7 @@ and the outbox table on Base.metadata, so create_all in tests and the lifespan,
 plus Alembic autogenerate, pick them up.
 """
 
+from app.models.activity_ledger import ActivityLedgerStart, DeviceActivityHour
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
 from app.models.reservation import (
@@ -14,6 +15,8 @@ from app.models.reservation import (
 )
 
 __all__ = [
+    "ActivityLedgerStart",
+    "DeviceActivityHour",
     "ForkWiringLedger",
     "OutboxEvent",
     "Reservation",

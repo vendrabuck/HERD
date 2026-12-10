@@ -72,6 +72,40 @@ async def _ensure_health_stream(app: FastAPI) -> None:
         )
 
 
+async def _ensure_execution_stream(app: FastAPI) -> None:
+    """Create or update the HERD_EXECUTION stream (`herd.execution.*`) if NATS is up.
+
+    Execution owns it (issue #1944, OPS-NATS-18): a counted run stages its
+    `device.activity` event on `herd.execution.activity` in the run row's transaction,
+    and the outbox relay publishes it here for reservations' activity consumer. The
+    same max age as HERD_HEALTH. Idempotent and non-fatal exactly as
+    `_ensure_health_stream`: with no connection it returns at once, a failed ensure is
+    logged by class name, and while the stream is missing each publish fails and the
+    event waits in the outbox, retried every relay tick.
+    """
+    nc = getattr(app.state, "nats", None)
+    if nc is None:
+        return
+    try:
+        js = nc.jetstream()
+        await ensure_stream(
+            js,
+            name="HERD_EXECUTION",
+            subjects=["herd.execution.*"],
+            max_age_seconds=settings.nats_stream_max_age_seconds,
+        )
+        logger.info("JetStream stream HERD_EXECUTION ready")
+    except Exception as exc:
+        # Class name only, never the exception text (issue #1418, OPS-NATS-4).
+        logger.warning(
+            "JetStream stream HERD_EXECUTION could not be created or updated (%s); the "
+            "connection is kept, so activity events publish if the stream exists, and "
+            "while it is missing they wait in the outbox and the relay retries them "
+            "every tick",
+            type(exc).__name__,
+        )
+
+
 async def _ensure_dlq_stream(app: FastAPI) -> None:
     """Create the shared HERD_DLQ stream if NATS is up.
 
@@ -185,6 +219,7 @@ async def _start_consumer_and_streams(app: FastAPI) -> bool:
     """
     started = await start_nats_consumer(app)
     await _ensure_health_stream(app)
+    await _ensure_execution_stream(app)
     await _ensure_dlq_stream(app)
     return started
 

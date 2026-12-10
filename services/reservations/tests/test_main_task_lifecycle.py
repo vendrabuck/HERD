@@ -27,6 +27,26 @@ BROKER_USER = "brokeruser-sentinel-7a2c"
 BROKER_URL_WITH_USERINFO = f"nats://{BROKER_USER}:{BROKER_SENTINEL}@127.0.0.1:1"
 
 
+_REAL_CONSUMER_WIRING = "test_the_lifespan_starts_the_activity_consumer"
+
+
+@pytest.fixture(autouse=True)
+def _no_activity_consumer(request):
+    """The activity consumer's start and stop (issue #1944) are replaced in every test
+    here but the ones that pin them, so the loops these tests fake are the only tasks
+    the lifespan starts and no test reaches a broker through the consumer's own
+    connection."""
+    if request.node.name.startswith(_REAL_CONSUMER_WIRING):
+        yield
+        return
+    with (
+        patch("app.main.start_consumer_when_schema_ready", new=AsyncMock()),
+        patch("app.main.stop_consumer_schema_gate", new=AsyncMock()),
+        patch("app.main.stop_activity_consumer", new=AsyncMock()),
+    ):
+        yield
+
+
 def _assert_no_broker_userinfo(caplog) -> None:
     """Neither half of the userinfo, nor the URL, in any record at any level, in its
     message or in any attribute (the JSON formatter emits every `extra=` key)."""
@@ -752,3 +772,67 @@ async def test_each_real_loop_ends_when_cancelled_in_a_step_or_in_its_sleep(
                 task.cancel()
                 await _spin()
             _retrieve(task)
+
+
+# --- the activity consumer (issue #1944, RES-ACTIVITY-6) ------------------------------
+
+
+@pytest.mark.parametrize("missing", [frozenset(), frozenset({"device_activity_hours"})])
+async def test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate(missing):
+    """The consumer starts inline on a ready schema and is deferred behind the gate on
+    a managed schema missing a table; shutdown stops the gate, then the consumer, then
+    closes the relay's own connection, which the consumer never replaced."""
+    from types import SimpleNamespace
+
+    from app.main import lifespan
+    from herd_common.consumer_schema_gate import (
+        start_consumer_when_schema_ready,
+        stop_consumer_schema_gate,
+    )
+    from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
+
+    order: list[str] = []
+    nc = MagicMock()
+    nc.close = AsyncMock(side_effect=lambda: order.append("close relay connection"))
+    start = AsyncMock(return_value=True)
+    outcome = SchemaInitOutcome(SchemaInitResult.ALREADY_MANAGED, missing)
+
+    async def fake_loop(interval_seconds=60):
+        return None
+
+    async def stop_gate(app):
+        order.append("stop gate")
+        await stop_consumer_schema_gate(app)
+
+    async def stop_consumer(app):
+        order.append("stop consumer")
+
+    with (
+        patch("app.main.create_all_and_stamp", new=AsyncMock(return_value=outcome)),
+        patch("app.main.connect_nats", new=AsyncMock(return_value=nc)),
+        patch("app.main.ensure_stream", new=AsyncMock()),
+        patch("app.main.run_outbox_relay", new=AsyncMock()),
+        patch("app.main.start_activity_consumer", new=start),
+        patch("app.main.stop_consumer_schema_gate", new=stop_gate),
+        patch("app.main.stop_activity_consumer", new=stop_consumer),
+        patch("app.tasks.expiration.expiration_loop", new=fake_loop),
+        patch("app.tasks.expiration.purpose_classify_loop", new=fake_loop),
+        patch(
+            "app.main.start_consumer_when_schema_ready", wraps=start_consumer_when_schema_ready
+        ) as gate,
+    ):
+        app = SimpleNamespace(state=SimpleNamespace())
+        async with lifespan(app):
+            kwargs = gate.call_args.kwargs
+            assert gate.call_args.args == (app, outcome)
+            assert (kwargs["service"], kwargs["schema"]) == ("reservations", settings.db_schema)
+            assert kwargs["start_consumer"] is start
+            if missing:
+                start.assert_not_awaited()
+                assert not app.state.consumer_schema_gate_task.done()
+            else:
+                start.assert_awaited_once_with(app)
+            assert app.state.nats is nc
+    assert order == ["stop gate", "stop consumer", "close relay connection"]
+    if missing:
+        assert app.state.consumer_schema_gate_task.cancelled()

@@ -54,7 +54,7 @@ locust -f locustfile.py \
 
 | Class | Weight | Description |
 |-------|--------|-------------|
-| ReservationUser | 3 | Create, list, calendar query, release reservations; one task books and releases three devices at once, so overlapping inventory status batches lock the same rows (issue #1351) |
+| ReservationUser | 3 | Create, list, calendar query, release reservations; one task books and releases three devices at once, so overlapping inventory status batches lock the same rows (issue #1351); one reads a reservation's activity through HERD (`/api/reservations/[id]/activity`, issue #1944) from the admin list it reads at start |
 | InventoryBrowser | 5 | List devices, get device detail, list templates, download one of the driver packages the default seed uploads (`SEEDED_DRIVER_NAMES`) |
 | ACLChecker | 2 | Single and batch permission checks |
 | LoginLimitProbe | exactly 1 user | After 15 s, floods wrong-password logins from this host until auth's per-source attempt limit answers 429; any answer but 401 or 429 fails the run |

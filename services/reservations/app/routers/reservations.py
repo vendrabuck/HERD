@@ -35,12 +35,14 @@ from app.schemas.reservation import (
     ProvisionResultResponse,
     PurposeCategoriesResponse,
     PurposeCategoryUpdate,
+    ReservationActivity,
     ReservationCreate,
     ReservationInternalStatus,
     ReservationResponse,
     ReservationUpdate,
     UtilizationReport,
 )
+from app.services.activity_service import ACTIVITY_SCOPE, reservation_activity
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
@@ -903,6 +905,47 @@ async def clear_reservation_long_running(
     if reservation is None:
         raise HTTPException(status_code=404, detail="Reservation not found")
     return reservation
+
+
+@router.get("/{reservation_id}/activity", response_model=ReservationActivity)
+async def get_reservation_activity(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Reserved and active device-hours through HERD for one reservation (issue
+    #1944, RES-ACTIVITY-7, RES-ACTIVITY-8). The owner or any admin, as the fork
+    routes (`_load_owned_or_admin`); anyone else, and an unknown id, gets 404
+    `Reservation not found`."""
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    reservation = await _load_owned_or_admin(db, reservation_id, user_id, role)
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    since, figures = await reservation_activity(db, reservation, now=datetime.now(timezone.utc))
+    window = figures.window
+    declared = reservation.long_running_declared_at
+    return ReservationActivity(
+        reservation_id=reservation.id,
+        since=since,
+        measured=window is not None,
+        window_start=window.start if window is not None else None,
+        window_end=window.end if window is not None else None,
+        reserved_device_hours=figures.reserved_device_hours,
+        active_device_hours=figures.active_device_hours,
+        devices=[
+            {
+                "device_id": d.device_id,
+                "reserved_hours": d.reserved_hours,
+                "active_hours": d.active_hours,
+                "last_activity_at": d.last_activity_at,
+            }
+            for d in figures.devices
+        ],
+        long_running_declared_at=None if declared is None else to_utc_instant(declared),
+        long_running_note=reservation.long_running_note,
+        scope=ACTIVITY_SCOPE,
+    )
 
 
 # Pinned 409 wordings when a fork mutation targets a non-ACTIVE reservation. A fork

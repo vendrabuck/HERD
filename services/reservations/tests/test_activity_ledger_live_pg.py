@@ -1,0 +1,440 @@
+"""Postgres-live proof of the activity ledger (issue #1944, RES-ACTIVITY-5, RES-ACTIVITY-7).
+
+Against a real Postgres, at the chain's head, with rows the test does not own:
+
+- Migration 0024 on a used database: inside one transaction the test seeds a
+  reservation and ledger rows of its own, runs the downgrade (both tables and their rows
+  are gone, every reservation row unchanged), the upgrade (both tables back, an empty
+  ledger, one start row at the transaction's clock), and the pair again; then it rolls
+  back, and on a new connection the database's own start row and ledger rows are as
+  they were before.
+- The write: the real upsert (`least`/`greatest` on conflict) from many concurrent
+  sessions on one (reservation, device, hour) leaves one row holding the earliest and
+  the latest event; a redelivery changes nothing; a reservation of another user on the
+  same device and every foreign row are untouched.
+- The read: the figures for one reservation on the real `timestamptz` and native
+  status enum, and its ledger read served by the primary key with sequential scans off.
+- The cost (the issue's Load line): the consumer's per-event write (`handle_event`:
+  the attribution read, one upsert, one commit) costs CPU time linear in the number of
+  events, measured with the project's `growth_ratios` at 1,000 and 10,000 events and a
+  bound of 20 for that tenfold step (linear work about 10, a quadratic part dominant at
+  10,000 about 100). It is CPU time of this process (`time.process_time`): the
+  client's work per event, not the server's, so a server-side cost that grows with the
+  ledger (a lost primary key) is not what it sees; the plan check above covers that.
+
+Env contract identical to test_reservation_status_cas_live_pg.py:
+    HERD_TEST_PG_DSN        SQLAlchemy asyncpg DSN of the database to use. Unset or
+                            empty, the suite is skipped and connects to nothing; a
+                            named database that does not answer skips it too.
+    HERD_TEST_PG_REQUIRED   "1" (or any value not in ("", "0")) turns either skip
+                            into an error at setup (herd_common.pg_live_suite).
+
+Gate-ledger scoping (issue #819): every row the write tests commit belongs to
+reservations under a random user id and is deleted in a `finally` (the ledger rows go
+with them by the foreign key); foreign rows are snapshotted before and compared after.
+The migration test commits nothing. The engine pins search_path to the reservations
+schema.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from app.models.reservation import Reservation, ReservationStatus, TopologyType
+from app.services.activity_consumer import handle_event
+from app.services.activity_service import hour_bucket, record_activity, reservation_activity
+from herd_common.activity import ActivityEvent, ActivityKind, build_activity_event
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from sqlalchemy import delete, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+_PG = pg_live_target()
+PG_DSN = _PG.dsn
+
+_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
+_SERVICES = Path(__file__).resolve().parents[2]
+
+_MIGRATION_PATH = _SERVICES / "reservations" / "migrations" / "versions" / "0024_activity_ledger.py"
+_spec = importlib.util.spec_from_file_location("activity_ledger_0024", _MIGRATION_PATH)
+_migration = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_migration)
+
+# The project's cost helper, loaded by its file path (each service's own `tests`
+# package shadows common's), registered under the name its dataclasses look up.
+_COST_PATH = _SERVICES / "common" / "tests" / "_cost.py"
+if "herd_common_tests_cost" not in sys.modules:
+    _cost_spec = importlib.util.spec_from_file_location("herd_common_tests_cost", _COST_PATH)
+    _cost_module = importlib.util.module_from_spec(_cost_spec)
+    sys.modules["herd_common_tests_cost"] = _cost_module
+    _cost_spec.loader.exec_module(_cost_module)
+growth_ratios = sys.modules["herd_common_tests_cost"].growth_ratios
+
+UTC = timezone.utc
+
+
+def _make_engine(**kwargs):
+    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS, **kwargs)
+
+
+pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
+
+
+@pytest.fixture(autouse=True)
+def _fail_when_pg_live_cannot_run():
+    if _PG.failure is not None:
+        pytest.fail(_PG.failure)
+
+
+@pytest.fixture
+async def pg_engine():
+    engine = _make_engine()
+    await assert_connected_schema(engine, "reservations")
+    yield engine
+    await engine.dispose()
+
+
+async def _tables(conn) -> set[str]:
+    rows = await conn.execute(
+        text(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema ="
+            " 'reservations' AND table_name IN ('device_activity_hours',"
+            " 'activity_ledger_start')"
+        )
+    )
+    return {r[0] for r in rows}
+
+
+async def _all(conn, query: str) -> list[tuple]:
+    return sorted(tuple(r) for r in await conn.execute(text(query)))
+
+
+def _run(step):
+    def _sync(sync_conn) -> None:
+        with Operations.context(MigrationContext.configure(sync_conn)):
+            step()
+
+    return _sync
+
+
+async def test_migration_0024_on_a_used_database(pg_engine, monkeypatch):
+    monkeypatch.setattr(_migration, "_schema", "reservations")
+    user_id = uuid.uuid4()
+    rid, device = uuid.uuid4(), uuid.uuid4()
+    async with pg_engine.connect() as conn:
+        before_start = await _all(conn, "SELECT id, started_at FROM activity_ledger_start")
+        before_ledger = await _all(conn, "SELECT * FROM device_activity_hours")
+        assert [row[0] for row in before_start] == [1]
+
+    async with pg_engine.connect() as conn:
+        trans = await conn.begin()
+        try:
+            await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await conn.execute(
+                text(
+                    "INSERT INTO reservations (id, user_id, topology_type, start_time, end_time,"
+                    " status, purpose_classify_attempts) VALUES (:id, :u, 'PHYSICAL', now(),"
+                    " now() + interval '1 hour', 'ACTIVE', 0)"
+                ),
+                {"id": rid, "u": user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO reservation_devices (reservation_id, device_id) VALUES (:r, :d)"),
+                {"r": rid, "d": device},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO device_activity_hours VALUES (:r, :d,"
+                    " date_trunc('hour', now()), now(), now())"
+                ),
+                {"r": rid, "d": device},
+            )
+            reservations = await _all(conn, "SELECT * FROM reservations")
+            devices = await _all(conn, "SELECT * FROM reservation_devices")
+            clock = (await conn.execute(text("SELECT now()"))).scalar_one()
+            for _ in range(2):
+                await conn.run_sync(_run(_migration.downgrade))
+                assert await _tables(conn) == set()
+                assert await _all(conn, "SELECT * FROM reservations") == reservations
+                assert await _all(conn, "SELECT * FROM reservation_devices") == devices
+                await conn.run_sync(_run(_migration.upgrade))
+                assert await _tables(conn) == {"device_activity_hours", "activity_ledger_start"}
+                assert await _all(conn, "SELECT * FROM device_activity_hours") == []
+                assert await _all(conn, "SELECT id, started_at FROM activity_ledger_start") == [
+                    (1, clock)
+                ]
+                assert await _all(conn, "SELECT * FROM reservations") == reservations
+                # The one-row rule and the cascade, on the tables the chain built.
+                with pytest.raises(Exception, match="ck_activity_ledger_start_one_row"):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text("INSERT INTO activity_ledger_start VALUES (2, now())")
+                        )
+                await conn.execute(
+                    text(
+                        "INSERT INTO device_activity_hours VALUES (:r, :d,"
+                        " date_trunc('hour', now()), now(), now())"
+                    ),
+                    {"r": rid, "d": device},
+                )
+                await conn.execute(text("DELETE FROM reservations WHERE id = :r"), {"r": rid})
+                assert await _all(conn, "SELECT * FROM device_activity_hours") == []
+                await conn.execute(
+                    text(
+                        "INSERT INTO reservations (id, user_id, topology_type, start_time,"
+                        " end_time, status, purpose_classify_attempts) VALUES (:id, :u,"
+                        " 'PHYSICAL', now(), now() + interval '1 hour', 'ACTIVE', 0)"
+                    ),
+                    {"id": rid, "u": user_id},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO reservation_devices (reservation_id, device_id)"
+                        " VALUES (:r, :d)"
+                    ),
+                    {"r": rid, "d": device},
+                )
+                reservations = await _all(conn, "SELECT * FROM reservations")
+                devices = await _all(conn, "SELECT * FROM reservation_devices")
+        finally:
+            await trans.rollback()
+
+    async with pg_engine.connect() as conn:
+        assert await _all(conn, "SELECT id, started_at FROM activity_ledger_start") == before_start
+        assert await _all(conn, "SELECT * FROM device_activity_hours") == before_ledger
+        assert await _all(conn, f"SELECT id FROM reservations WHERE user_id = '{user_id}'") == []
+
+
+async def _seed(session_factory, user_id, devices, start, end, status) -> uuid.UUID:
+    rid = uuid.uuid4()
+    async with session_factory() as s:
+        s.add(
+            Reservation(
+                id=rid,
+                user_id=user_id,
+                owner_name="live",
+                device_ids=devices,
+                topology_type=TopologyType.PHYSICAL,
+                purpose="activity live",
+                start_time=start,
+                end_time=end,
+                status=status,
+            )
+        )
+        await s.commit()
+    return rid
+
+
+async def _cleanup(session_factory, user_id) -> None:
+    async with session_factory() as s:
+        await s.execute(delete(Reservation).where(Reservation.user_id == user_id))
+        await s.commit()
+
+
+def _event(device, at, rid=None) -> ActivityEvent:
+    return ActivityEvent(
+        event_id=uuid.uuid4(),
+        device_id=device,
+        reservation_id=rid,
+        kind=ActivityKind.RUN_USER,
+        occurred_at=at,
+    )
+
+
+async def test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row(pg_engine):
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    device = uuid.uuid4()
+    # Starts after the ledger did (the migration ran before this test), so the whole
+    # booked window is measured.
+    start = datetime.now(UTC).replace(microsecond=0)
+    hour = hour_bucket(start)
+    async with pg_engine.connect() as conn:
+        foreign = await _all(conn, "SELECT * FROM device_activity_hours")
+    try:
+        mine = await _seed(
+            sessions, user_id, [device], start, start + timedelta(hours=2), ReservationStatus.ACTIVE
+        )
+        # Another reservation on the same device, after mine: never written by my events.
+        theirs = await _seed(
+            sessions,
+            user_id,
+            [device],
+            start + timedelta(hours=2),
+            start + timedelta(hours=4),
+            ReservationStatus.COMPLETED,
+        )
+        seeded_at = start + timedelta(hours=3)
+        async with sessions() as s:
+            assert await record_activity(s, _event(device, seeded_at, theirs)) == [theirs]
+            await s.commit()
+        # Thirty instants in the reservation's first hour bucket, each sent twice at once
+        # from its own session.
+        times = [hour + timedelta(minutes=m, seconds=7) for m in range(0, 60, 2)]
+        times = [t for t in times if t >= start] or [start]
+
+        async def one(at):
+            async with sessions() as s:
+                written = await record_activity(s, _event(device, at, mine))
+                await s.commit()
+                return written
+
+        results = await asyncio.gather(*(one(at) for at in times * 2))
+        assert all(r == [mine] for r in results)
+        async with pg_engine.connect() as conn:
+            rows = await _all(
+                conn,
+                "SELECT reservation_id, device_id, hour_start, first_at, last_at FROM"
+                f" device_activity_hours WHERE reservation_id IN ('{mine}', '{theirs}')",
+            )
+            others = await _all(
+                conn,
+                "SELECT * FROM device_activity_hours WHERE reservation_id NOT IN"
+                f" ('{mine}', '{theirs}')",
+            )
+        assert sorted(rows) == sorted(
+            [
+                (mine, device, hour, min(times), max(times)),
+                (theirs, device, hour_bucket(seeded_at), seeded_at, seeded_at),
+            ]
+        )
+        assert others == foreign
+
+        # The figures on the real columns: W = [start, start + 2h), so the hours that
+        # meet it are the start's hour and the next two when the start is past the hour.
+        async with sessions() as s:
+            reservation = await s.get(Reservation, mine)
+            since, figures = await reservation_activity(
+                s, reservation, now=start + timedelta(days=1)
+            )
+        assert since is not None and since <= start
+        expected_hours = 2 if start == hour else 3
+        assert (figures.reserved_device_hours, figures.active_device_hours) == (
+            expected_hours,
+            1,
+        )
+        (device_figures,) = figures.devices
+        assert device_figures.last_activity_at == max(times)
+    finally:
+        await _cleanup(sessions, user_id)
+
+
+async def test_the_ledger_read_is_served_by_the_primary_key(pg_engine):
+    """The primary key leads with `reservation_id`, so one reservation's rows are a
+    range of it, and the read's statement, explained with sequential scans off, scans
+    the ledger through an index, never the whole table. Which index the planner takes
+    for a given row count is its choice; that one leads with the reservation is the
+    catalog's."""
+    rid = uuid.uuid4()
+    async with pg_engine.connect() as conn:
+        key = (
+            await conn.execute(
+                text(
+                    "SELECT array_agg(a.attname ORDER BY k.ord) FROM pg_index i"
+                    " JOIN pg_class c ON c.oid = i.indexrelid"
+                    " CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)"
+                    " JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum"
+                    " WHERE c.relname = 'device_activity_hours_pkey' AND i.indisprimary"
+                )
+            )
+        ).scalar_one()
+        assert key == ["reservation_id", "device_id", "hour_start"]
+        await conn.rollback()
+        trans = await conn.begin()
+        try:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = "\n".join(
+                r[0]
+                for r in await conn.execute(
+                    text(
+                        "EXPLAIN SELECT device_id, count(*), max(last_at) FROM"
+                        " device_activity_hours WHERE reservation_id = :r AND device_id ="
+                        " ANY(:d) AND hour_start >= :a AND hour_start < :b GROUP BY device_id"
+                    ),
+                    {
+                        "r": rid,
+                        "d": [uuid.uuid4() for _ in range(50)],
+                        "a": datetime(2026, 1, 1, tzinfo=UTC),
+                        "b": datetime(2027, 1, 1, tzinfo=UTC),
+                    },
+                )
+            )
+        finally:
+            await trans.rollback()
+    assert "Index" in plan, plan
+    assert "Seq Scan on device_activity_hours" not in plan, plan
+
+
+def test_the_per_event_write_costs_cpu_time_linear_in_the_events():
+    """The issue's Load line: 1,000 then 10,000 events through `handle_event`."""
+    user_id = uuid.uuid4()
+    devices = [uuid.uuid4() for _ in range(50)]
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=365)
+
+    async def _setup() -> uuid.UUID:
+        engine = _make_engine(poolclass=NullPool)
+        try:
+            return await _seed(
+                async_sessionmaker(engine, expire_on_commit=False),
+                user_id,
+                devices,
+                start,
+                end,
+                ReservationStatus.COMPLETED,
+            )
+        finally:
+            await engine.dispose()
+
+    rid = asyncio.run(_setup())
+
+    def make(n: int) -> list[dict]:
+        return [
+            {
+                **build_activity_event(
+                    device_id=devices[i % len(devices)],
+                    reservation_id=rid if i % 2 else None,
+                    kind="run_user",
+                    occurred_at=start + timedelta(minutes=7 * i),
+                ),
+                "event_id": str(uuid.uuid4()),
+            }
+            for i in range(n)
+        ]
+
+    def run(events: list[dict]) -> None:
+        async def _all_events() -> None:
+            engine = _make_engine(pool_size=1, max_overflow=0)
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            try:
+                for event in events:
+                    await handle_event(event, sessions)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_all_events())
+
+    try:
+        n, times, ratios = growth_ratios(
+            make, run, bound=20, start=1000, factor=10, steps=1, repeats=2
+        )
+    finally:
+
+        async def _teardown() -> None:
+            engine = _make_engine(poolclass=NullPool)
+            try:
+                await _cleanup(async_sessionmaker(engine), user_id)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_teardown())
+    assert n == 1000
+    assert max(ratios) <= 20, (times, ratios)
