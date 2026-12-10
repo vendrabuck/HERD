@@ -237,6 +237,101 @@ export function structuredDetail<T>(
 }
 
 /**
+ * One refused device of a reservation window conflict (issue #1939,
+ * RES-CONFLICT-6): when it is free again and the runs that hold it. No holder
+ * is named, for any caller. `free_at` is exact unless `free_at_is_lower_bound`
+ * says the device may stay held past it.
+ */
+export interface WindowConflictDevice {
+  device_id: string;
+  free_at: string;
+  free_at_is_lower_bound: boolean;
+  busy: { start_time: string; end_time: string }[];
+}
+
+/** The window-conflict 409 of create and both PATCH paths, read by `windowConflictDetail`. */
+export interface WindowConflictDetail {
+  /** The server's sentence, the same string an older server sent alone. */
+  detail: string;
+  conflicts: WindowConflictDevice[];
+}
+
+/** A string that names an instant `Date` can read, so rendering it never shows "Invalid Date". */
+export const isInstantString: FieldCheck = (value) =>
+  typeof value === "string" && !Number.isNaN(Date.parse(value));
+
+const isBoolean: FieldCheck = (value) => typeof value === "boolean";
+
+/**
+ * Narrows a failed create or PATCH to the window-conflict 409 (issue #1939,
+ * RES-CONFLICT-6): `{detail: "<sentence>", conflicts: [{device_id, free_at,
+ * free_at_is_lower_bound, busy: [{start_time, end_time}]}]}`, `conflicts`
+ * beside `detail`, not inside it. Every field it types is checked (the issue
+ * #1406 rule): `detail` a string, `conflicts` a non-empty list whose every
+ * entry has a string `device_id`, `free_at` a string naming an instant,
+ * `free_at_is_lower_bound` a boolean, and `busy` a list of runs whose two
+ * times name instants. Anything else, an older server's plain 409, the v1
+ * facade, any other status, is null, so the caller falls back to
+ * `errorDetail`, which still shows the sentence.
+ */
+export function windowConflictDetail(err: unknown): WindowConflictDetail | null {
+  const response = (err as { response?: { status?: unknown; data?: unknown } } | null | undefined)
+    ?.response;
+  if (response?.status !== 409) return null;
+  const body = response.data;
+  const matches =
+    hasFields(body, {
+      detail: isString,
+      conflicts: (list) =>
+        isListOf(list, (entry) =>
+          hasFields(entry, {
+            device_id: isString,
+            free_at: isInstantString,
+            free_at_is_lower_bound: isBoolean,
+            busy: (runs) =>
+              isListOf(runs, (run) =>
+                hasFields(run, { start_time: isInstantString, end_time: isInstantString }),
+              ),
+          }),
+        ) && list.length > 0,
+    });
+  return matches ? (body as WindowConflictDetail) : null;
+}
+
+/**
+ * When a busy device is free again, as the dialogs and toasts say it (issue
+ * #1939): "free from <time>", or "free from <time> at the earliest" when the
+ * server says the device may stay held past that time. The time is rendered in
+ * the viewer's zone, as every reservation time in the UI is.
+ */
+export function freeFromText(freeAt: string, isLowerBound: boolean): string {
+  const time = new Date(freeAt).toLocaleString();
+  return isLowerBound ? `free from ${time} at the earliest` : `free from ${time}`;
+}
+
+/**
+ * The toast text for a failed create or PATCH (issue #1939). For the window
+ * conflict 409: the server's sentence, then one "<device>: busy in this
+ * window, free from <time>" line per refused device, in the server's order,
+ * each name from `nameOf` through `isolated`. Any other failure, the plain
+ * 409 of an older server included, is `errorDetail(err, fallback)`. The toast
+ * that shows it takes `BREAK_ANYWHERE_CLASS`.
+ */
+export function windowConflictErrorText(
+  err: unknown,
+  fallback: string,
+  nameOf: (deviceId: string) => string,
+): string {
+  const conflict = windowConflictDetail(err);
+  if (!conflict) return errorDetail(err, fallback);
+  const lines = conflict.conflicts.map(
+    (c) =>
+      `${isolated(nameOf(c.device_id))}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`,
+  );
+  return `${detailText(conflict.detail, fallback)}\n${lines.join("\n")}`;
+}
+
+/**
  * Narrows an axios error's response detail to the structured commit-time
  * wireability 422 (commit-side fail-fast hardening): an AI proposal whose
  * canvas save succeeded but has an edge with no physical cable path between
