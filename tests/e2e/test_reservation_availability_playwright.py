@@ -123,6 +123,10 @@ def test_edit_devices_shows_a_device_booked_later_in_the_window_as_busy(pw_page,
     expect(row).to_be_visible(timeout=WAIT_MS)
     expect(row.get_by_text("Busy", exact=True)).to_be_visible()
     expect(dialog.get_by_role("button", name=f"Add {lab.b.name}", exact=True)).to_have_count(0)
+    # The busy row is a disabled control named for the device, busy, and its free time.
+    busy_name = f"{lab.b.name}: busy in this window, {free_from}"
+    busy_row = dialog.get_by_role("button", name=busy_name, exact=True)
+    expect(busy_row).to_have_attribute("aria-disabled", "true")
 
     # Read-back: the window the dialog asks about is [now, the active end).
     entry = _availability(

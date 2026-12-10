@@ -9,6 +9,7 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
 import { editDevicesAvailabilityRequest } from "@/lib/availability";
+import { freeFromText } from "@/lib/errors";
 import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
 import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
 
@@ -21,6 +22,16 @@ interface Props {
 
 /** Candidates the Add Devices list asks for in one request. */
 export const EDIT_DEVICES_PAGE_SIZE = 50;
+
+/**
+ * The accessible name of a busy candidate's row (issue #1939): the device's
+ * name, that it is busy, and when it is free, the same words the row shows.
+ */
+function busyRowLabel(name: string, busy: DeviceAvailability): string {
+  return busy.free_at === null
+    ? `${name}: busy in this window`
+    : `${name}: busy in this window, ${freeFromText(busy.free_at, busy.free_at_is_lower_bound)}`;
+}
 
 export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Props) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(
@@ -259,6 +270,10 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
             {(() => {
               // A busy candidate is a plain row, not a button, so it cannot be
               // added; the focus hand-on after an Add counts only the buttons.
+              // Like a port that cannot be picked (PortColumn), it is exposed
+              // as a disabled button out of the Tab order, named for the
+              // device, that it is busy, and when it is free, with its
+              // template as the description, as the Add rows are.
               let addIndex = 0;
               return availableDevices
                 .filter((d) => !selectedIds.has(d.id))
@@ -268,11 +283,18 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                     return (
                       <div
                         key={d.id}
+                        role="button"
+                        aria-disabled="true"
+                        tabIndex={-1}
+                        aria-label={busyRowLabel(d.name, busy)}
+                        aria-describedby={d.template_name ? `${rowIdBase}-template-${d.id}` : undefined}
                         className="w-full flex items-center justify-between gap-2 px-3 py-1.5 border-b border-gray-100 last:border-b-0"
                       >
                         <span>
                           <span className="text-sm text-gray-500">{d.name}</span>
-                          <span className="text-xs text-gray-400 ml-2">{d.template_name}</span>
+                          <span id={`${rowIdBase}-template-${d.id}`} className="text-xs text-gray-400 ml-2">
+                            {d.template_name}
+                          </span>
                         </span>
                         <span className="flex flex-wrap items-center justify-end gap-2">
                           <BusyBadge />

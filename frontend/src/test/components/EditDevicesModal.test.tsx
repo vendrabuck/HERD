@@ -1,10 +1,10 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({
   toastError: vi.fn(),
@@ -526,6 +526,18 @@ describe("EditDevicesModal candidate list (issue #999)", () => {
 // viewer's zone, and every expectation is computed with the same
 // toLocaleString, so the suite passes under any TZ.
 describe("EditDevicesModal availability over the reservation's window (issue #1939)", () => {
+  // The clock is fixed before FUTURE starts, so the fixture stays in the
+  // future whatever day the suite runs. Only Date is faked: the request mocks
+  // and waitFor keep real timers.
+  const NOW = "2029-06-01T00:00:00.000Z";
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   // A PENDING reservation wholly in the future: the window a device add is
   // judged in is exactly [start, end) (RES-PATCH-9).
   const FUTURE: Reservation = {
@@ -536,6 +548,12 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
   };
   const FREE_AT = "2030-01-03T06:00:00Z";
   const FREE_FROM = `free from ${new Date(FREE_AT).toLocaleString()}`;
+  // Matches the innermost element whose whole text is `text`, so the phrase is
+  // found however the markup wraps its time.
+  const wholeText = (text: string) => (_: string, el: Element | null) =>
+    el !== null &&
+    el.textContent === text &&
+    Array.from(el.children).every((child) => child.textContent !== text);
 
   const CANDIDATES = [
     makeDevice("d-3", "switch-gamma", "Cisco 9300"),
@@ -599,14 +617,11 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
   it("on an ACTIVE reservation asks from now, not from its start", async () => {
     const bodies: AvailabilityBody[] = [];
     server.use(devices(), availability({}, bodies));
-    const before = Date.now();
     renderModal({
       reservation: { ...FUTURE, status: "ACTIVE", start_time: "2020-01-01T00:00:00Z" },
     });
     await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
-    const start = Date.parse(bodies[0].start_time);
-    expect(start).toBeGreaterThanOrEqual(before - 1000);
-    expect(start).toBeLessThanOrEqual(Date.now());
+    expect(bodies[0].start_time).toBe(NOW);
     expect(bodies[0].end_time).toBe("2030-01-08T00:00:00.000Z");
   });
 
@@ -622,7 +637,7 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
   it("a busy candidate shows Busy and when it is free, and has no Add control", async () => {
     server.use(devices(), availability({ "d-4": false }));
     renderModal({ reservation: FUTURE });
-    await screen.findByText(FREE_FROM);
+    await screen.findByText(wholeText(FREE_FROM));
     expect(screen.getByText("switch-delta")).toBeInTheDocument();
     expect(screen.getByText("Busy")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add switch-delta" })).not.toBeInTheDocument();
@@ -637,7 +652,7 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
   it("says the time is the earliest when the server says the device may stay held past it", async () => {
     server.use(devices(), availability({ "d-4": true }));
     renderModal({ reservation: FUTURE });
-    expect(await screen.findByText(`${FREE_FROM} at the earliest`)).toBeInTheDocument();
+    expect(await screen.findByText(wholeText(`${FREE_FROM} at the earliest`))).toBeInTheDocument();
   });
 
   it("an Add after a busy row hands focus to the next addable row, counting only Add controls", async () => {
@@ -656,7 +671,7 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     );
     const user = userEvent.setup();
     renderModal({ reservation: FUTURE });
-    await screen.findByText(FREE_FROM);
+    await screen.findByText(wholeText(FREE_FROM));
     const add = screen.getByRole("button", { name: "Add switch-delta" });
     await tabTo(user, add);
     await user.keyboard("{Enter}");
@@ -683,9 +698,128 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     renderModal({ reservation: FUTURE });
     fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
     release();
-    expect(await screen.findByText(FREE_FROM)).toBeInTheDocument();
+    expect(await screen.findByText(wholeText(FREE_FROM))).toBeInTheDocument();
     expect(screen.getByText("Selected Devices (3)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
+  });
+
+  it("names a busy candidate's row for the device, that it is busy, and when it is free", async () => {
+    server.use(devices(), availability({ "d-4": true }));
+    renderModal({ reservation: FUTURE });
+    const row = await screen.findByRole("button", {
+      name: `switch-delta: busy in this window, ${FREE_FROM} at the earliest`,
+    });
+    // A disabled row out of the Tab order, described by its template as the
+    // Add rows are.
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row).toHaveAttribute("tabindex", "-1");
+    expect(row).toHaveAccessibleDescription("Cisco 9300");
+    expect(screen.getByRole("button", { name: "Add switch-gamma" })).toHaveAccessibleDescription("Cisco 9300");
+  });
+
+  it("puts no holder of an admin's answer anywhere in the markup", async () => {
+    // The route answers an admin with the holding reservations on each run
+    // (RES-AVAIL-5); the dialog shows a busy candidate and a busy added device
+    // and none of the ids, in text or in any attribute.
+    server.use(
+      devices(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as AvailabilityBody;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => {
+            const e = entry(id, id === "d-3" || id === "d-4");
+            return {
+              ...e,
+              busy: e.busy.map((run) => ({ ...run, reservation_ids: [`holder-of-${id}`] })),
+            };
+          }),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    await waitFor(() => expect(screen.getAllByText(wholeText(FREE_FROM))).toHaveLength(2));
+    expect(screen.getByRole("button", { name: `switch-delta: busy in this window, ${FREE_FROM}` })).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain("holder-of-");
+  });
+
+  it("keeps asking about a device added under an earlier search after it leaves the page", async () => {
+    // switch-gamma is added, then a search brings a page without it; the next
+    // question still names it, and its selected row shows the answer.
+    const bodies: AvailabilityBody[] = [];
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get("limit") === "500") {
+          return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+        }
+        const page = url.searchParams.get("search")
+          ? [CANDIDATES[1], CANDIDATES[2], makeDevice("d-6", "switch-zeta", "Cisco 9300")]
+          : CANDIDATES;
+        return HttpResponse.json({ items: page, total: page.length, skip: 0, limit: 50 });
+      }),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as AvailabilityBody;
+        bodies.push(body);
+        // Free at first; switch-gamma is booked by the time the search runs.
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => entry(id, bodies.length > 1 && id === "d-3")),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    fireEvent.change(screen.getByLabelText("Search available devices"), { target: { value: "switch" } });
+    await screen.findByRole("button", { name: "Add switch-zeta" });
+    await waitFor(() => expect(bodies.at(-1)?.device_ids).toContain("d-6"));
+    expect(bodies.at(-1)?.device_ids).toEqual(["d-3", "d-4", "d-5", "d-6"]);
+    const selected = (await screen.findByText(wholeText(FREE_FROM))).closest("div");
+    expect(selected).toHaveTextContent("switch-gamma");
+    expect(within(selected!).getByText("Busy")).toBeInTheDocument();
+  });
+
+  it("while a new search's devices are checked, a candidate still busy keeps no Add control", async () => {
+    const bodies: AvailabilityBody[] = [];
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get("limit") === "500") {
+          return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+        }
+        const page = url.searchParams.get("search")
+          ? [CANDIDATES[1], makeDevice("d-6", "switch-zeta", "Cisco 9300")]
+          : CANDIDATES;
+        return HttpResponse.json({ items: page, total: page.length, skip: 0, limit: 50 });
+      }),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as AvailabilityBody;
+        bodies.push(body);
+        if (bodies.length > 1) await held;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => entry(id, id === "d-4")),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    await screen.findByText(wholeText(FREE_FROM));
+    fireEvent.change(screen.getByLabelText("Search available devices"), { target: { value: "switch" } });
+    await screen.findByRole("button", { name: "Add switch-zeta" });
+    await waitFor(() => expect(bodies).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: "Add switch-delta" })).not.toBeInTheDocument();
+    expect(screen.getByText(wholeText(FREE_FROM))).toBeInTheDocument();
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add switch-zeta" })).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Add switch-delta" })).not.toBeInTheDocument();
   });
 
   // Every failure the route can give (RES-AVAIL-1, -4, -6), no answer at all,
@@ -774,7 +908,7 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     );
     renderModal({ reservation: FUTURE });
     fireEvent.click(await screen.findByRole("button", { name: "Retry checking availability" }));
-    expect(await screen.findByText(FREE_FROM)).toBeInTheDocument();
+    expect(await screen.findByText(wholeText(FREE_FROM))).toBeInTheDocument();
     expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
   });
 

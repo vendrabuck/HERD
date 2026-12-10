@@ -246,22 +246,26 @@ describe("the availability questions (issue #1939)", () => {
     expect(editDevicesAvailabilityRequest(RES, ["a-1"], new Date("2030-03-03T00:00:00Z"))).toBeNull();
   });
 
+  // The datetime-local value the end-time field shows for an instant, in the
+  // viewer's zone, so each test reads the same instant back in every zone.
+  const local = (d: Date) => {
+    const shifted = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+    return shifted.toISOString().slice(0, 16);
+  };
+
   it("end-time edit: the booked devices over [old end, new end), own booking excluded", () => {
-    const newEnd = "2030-03-02T05:00";
+    const stored = new Date(RES.end_time);
+    const newEnd = local(new Date(stored.getTime() + 5 * 3600000));
     expect(extensionAvailabilityRequest(RES, newEnd)).toEqual({
       device_ids: ["held-1", "held-2"],
       start_time: "2030-03-02T00:00:00.000Z",
-      end_time: new Date(newEnd).toISOString(),
+      end_time: "2030-03-02T05:00:00.000Z",
       exclude_reservation_id: "r-1",
     });
   });
 
   it("end-time edit: nothing to ask for an end not later than the stored one, or unreadable", () => {
     const stored = new Date(RES.end_time);
-    const local = (d: Date) => {
-      const shifted = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
-      return shifted.toISOString().slice(0, 16);
-    };
     expect(extensionAvailabilityRequest(RES, local(stored))).toBeNull();
     expect(extensionAvailabilityRequest(RES, local(new Date(stored.getTime() - 3600000)))).toBeNull();
     expect(extensionAvailabilityRequest(RES, "")).toBeNull();

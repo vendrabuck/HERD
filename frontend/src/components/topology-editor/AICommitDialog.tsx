@@ -39,12 +39,13 @@ function toLocalInputValue(d: Date): string {
 }
 
 interface FormProps {
+  open: boolean;
   proposal: AIGenerateResponse;
   onClose: () => void;
   onCommitted: (result: AICommitResponse) => void;
 }
 
-function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
+function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
   const commit = useAICommit();
   const now = new Date();
   const defaultStart = new Date(now.getTime() + 60 * 60 * 1000);
@@ -63,7 +64,8 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
   // Issue #1939: once both times make a window, say which proposed devices
   // another booking holds in it and when each is free again. Advice only: a
   // failed check never blocks Commit, and the commit's own refusal still comes
-  // from the server.
+  // from the server. Nothing is asked while the dialog is closed: the form
+  // stays mounted under a closed dialog while a proposal is held.
   const proposedIds = useMemo(
     () => proposal.devices.filter((d) => d.device).map((d) => d.device!.id),
     [proposal.devices],
@@ -73,8 +75,8 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
     [proposal.devices],
   );
   const availabilityRequest = useMemo(
-    () => createAvailabilityRequest(true, proposedIds, startTime, endTime),
-    [proposedIds, startTime, endTime],
+    () => createAvailabilityRequest(open, proposedIds, startTime, endTime),
+    [open, proposedIds, startTime, endTime],
   );
 
   const configCount = proposal.devices.filter(
@@ -270,7 +272,9 @@ function CommitForm({ proposal, onClose, onCommitted }: FormProps) {
 export function AICommitDialog({ open, proposal, onClose, onCommitted }: AICommitDialogProps) {
   return (
     <Modal open={open} onClose={onClose} title="Commit AI proposal" className="max-w-xl">
-      {proposal && <CommitForm proposal={proposal} onClose={onClose} onCommitted={onCommitted} />}
+      {proposal && (
+        <CommitForm open={open} proposal={proposal} onClose={onClose} onCommitted={onCommitted} />
+      )}
     </Modal>
   );
 }

@@ -614,25 +614,29 @@ describe("CreateReservationModal availability (issue #1939)", () => {
 
   // `holders` answers as the route answers an admin: each run names the
   // reservations that hold it. The dialog must show none of them.
-  function availability(busy: Record<string, boolean>, bodies: Body[] = [], holders = false) {
+  function answerBody(body: Body, busy: Record<string, boolean>, holders = false) {
     const run = holders
       ? { start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT, reservation_ids: ["r-held-by-someone"] }
       : { start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT };
+    return {
+      start_time: body.start_time,
+      end_time: body.end_time,
+      devices: body.device_ids.map((id) => ({
+        device_id: id,
+        exclusive: true,
+        free: !(id in busy),
+        free_at: id in busy ? FREE_AT : null,
+        free_at_is_lower_bound: busy[id] ?? false,
+        busy: id in busy ? [run] : [],
+      })),
+    };
+  }
+
+  function availability(busy: Record<string, boolean>, bodies: Body[] = [], holders = false) {
     return http.post("/api/reservations/availability", async ({ request }) => {
       const body = (await request.json()) as Body;
       bodies.push(body);
-      return HttpResponse.json({
-        start_time: body.start_time,
-        end_time: body.end_time,
-        devices: body.device_ids.map((id) => ({
-          device_id: id,
-          exclusive: true,
-          free: !(id in busy),
-          free_at: id in busy ? FREE_AT : null,
-          free_at_is_lower_bound: busy[id] ?? false,
-          busy: id in busy ? [run] : [],
-        })),
-      });
+      return HttpResponse.json(answerBody(body, busy, holders));
     });
   }
 
@@ -676,7 +680,87 @@ describe("CreateReservationModal availability (issue #1939)", () => {
       ]),
     );
     expect(screen.getByText("Busy in this window (2)")).toBeInTheDocument();
+    // The markup, attributes included, not only the visible text.
     expect(document.body.textContent).not.toContain("r-held-by-someone");
+    expect(document.body.innerHTML).not.toContain("r-held-by-someone");
+  });
+
+  // A screen reader hears the answer whichever it is: the busy list takes the
+  // checking line's place inside the same polite status region.
+  it("puts the busy list in the status region that said it was checking", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        await held;
+        return HttpResponse.json(answerBody(body, { [D2]: false }));
+      }),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    const region = (await screen.findByText("Checking availability...")).closest('[role="status"]');
+    expect(region).not.toBeNull();
+    release();
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    expect(region!.isConnected).toBe(true);
+    expect(region).toContainElement(list);
+    expect(region).not.toHaveTextContent("Checking availability...");
+  });
+
+  it("shows no busy list from the previous window while the next window is checked", async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as Body;
+        if (calls > 1) await held;
+        return HttpResponse.json(answerBody(body, { [D2]: false }));
+      }),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    await screen.findByRole("list", { name: "Busy in this window" });
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
+    await waitFor(() => expect(calls).toBe(2));
+    expect(await screen.findByText("Checking availability...")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Busy in this window" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Busy")).not.toBeInTheDocument();
+    release();
+    expect(await screen.findByRole("list", { name: "Busy in this window" })).toBeInTheDocument();
+  });
+
+  it("an answer that leaves a selected device out is a failed check, never not booked", async () => {
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: [
+            { device_id: D1, exclusive: true, free: true, free_at: null, free_at_is_lower_bound: false, busy: [] },
+          ],
+        });
+      }),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    expect(
+      await screen.findByText(
+        "Could not check availability for this window. The server's answer could not be read. You can still save; the server checks the devices when you do.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is not booked in this window|is booked in this window\./)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry checking availability" })).toBeInTheDocument();
   });
 
   it("a failed check says so and Create still posts", async () => {
@@ -708,7 +792,7 @@ describe("CreateReservationModal availability (issue #1939)", () => {
   });
 
   it("a create refused for the window lists the refused devices in the dialog", async () => {
-    const sentence = `Time conflict: devices ['${D2}'] already reserved in the requested window`;
+    const sentence = `Time conflict: devices ['${D2}', '${D1}'] already reserved in the requested window`;
     server.use(
       names(),
       availability({}),
@@ -721,6 +805,12 @@ describe("CreateReservationModal availability (issue #1939)", () => {
                 device_id: D2,
                 free_at: FREE_AT,
                 free_at_is_lower_bound: false,
+                busy: [{ start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT }],
+              },
+              {
+                device_id: D1,
+                free_at: FREE_AT,
+                free_at_is_lower_bound: true,
                 busy: [{ start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT }],
               },
             ],
@@ -737,10 +827,12 @@ describe("CreateReservationModal availability (issue #1939)", () => {
 
     const alert = await screen.findByRole("alert");
     const list = within(alert).getByRole("list", { name: "Not created: booked in this window" });
+    // In the server's order; the lower bound is said as "at the earliest".
     expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       `switch-betaBusy${FREE_FROM}`,
+      `router-alphaBusy${FREE_FROM} at the earliest`,
     ]);
-    expect(toastError).toHaveBeenCalledWith("Reservation refused: 1 device is booked in this window");
+    expect(toastError).toHaveBeenCalledWith("Reservation refused: 2 devices are booked in this window");
     expect(onClose).not.toHaveBeenCalled();
     // The preflight line gives way to the refusal until the window changes.
     expect(screen.queryByText("None of the 2 devices is booked in this window.")).not.toBeInTheDocument();

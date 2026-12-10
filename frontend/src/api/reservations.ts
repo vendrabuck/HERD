@@ -290,14 +290,17 @@ const isRun = (run: unknown) =>
   hasFields(run, { start_time: isInstantString, end_time: isInstantString });
 
 /**
- * True for an availability answer the dialogs can render: a `devices` list
- * whose every entry has a string `device_id`, booleans `exclusive`, `free`,
- * and `free_at_is_lower_bound`, a `free_at` that is null or names an instant,
- * and a `busy` list of runs whose times name instants. Extra keys (an admin's
+ * True for an availability answer the dialogs can render: a `start_time` and
+ * an `end_time` that name instants, and a `devices` list whose every entry has
+ * a string `device_id`, booleans `exclusive`, `free`, and
+ * `free_at_is_lower_bound`, a `free_at` that is null or names an instant, and
+ * a `busy` list of runs whose times name instants. Extra keys (an admin's
  * `reservation_ids`) are not looked at and never rendered.
  */
 export function isAvailabilityResponse(data: unknown): data is AvailabilityResponse {
   return hasFields(data, {
+    start_time: isInstantString,
+    end_time: isInstantString,
     devices: (list) =>
       isListOf(list, (entry) =>
         hasFields(entry, {
@@ -313,16 +316,31 @@ export function isAvailabilityResponse(data: unknown): data is AvailabilityRespo
 }
 
 /**
- * Asks POST /reservations/availability about every device of `request`, in
- * requests of at most AVAILABILITY_MAX_DEVICES ids each (the route's bound),
- * and answers one entry per device across them, in request order. An answer
- * that is not the expected shape fails the read, which the dialogs show as a
- * check that could not be made, never as a free device.
+ * True when `devices` holds exactly one entry for each id of `asked` (whose
+ * ids are distinct): none left out, none added, none twice.
+ */
+export function answersEachAskedDevice(devices: DeviceAvailability[], asked: string[]): boolean {
+  // As many entries as ids, and every id among them: so none is left out,
+  // none is added, and none is named twice.
+  const answered = new Set(devices.map((d) => d.device_id));
+  return devices.length === asked.length && asked.every((id) => answered.has(id));
+}
+
+/**
+ * Asks POST /reservations/availability about every distinct device of
+ * `request`, in requests of at most AVAILABILITY_MAX_DEVICES ids each (the
+ * route's bound), and answers one entry per device across them, in request
+ * order. Every request must answer: one that fails fails the read, so part of
+ * an answer is never shown as the whole. An answer that is not the expected
+ * shape, or that does not hold exactly one entry per device it was asked
+ * about, fails the read too, which the dialogs show as a check that could not
+ * be made, never as a free device.
  */
 export async function fetchAvailability(request: AvailabilityRequest): Promise<DeviceAvailability[]> {
+  const ids = [...new Set(request.device_ids)];
   const chunks: string[][] = [];
-  for (let i = 0; i < request.device_ids.length; i += AVAILABILITY_MAX_DEVICES) {
-    chunks.push(request.device_ids.slice(i, i + AVAILABILITY_MAX_DEVICES));
+  for (let i = 0; i < ids.length; i += AVAILABILITY_MAX_DEVICES) {
+    chunks.push(ids.slice(i, i + AVAILABILITY_MAX_DEVICES));
   }
   const answers = await Promise.all(
     chunks.map(async (device_ids) => {
@@ -330,7 +348,12 @@ export async function fetchAvailability(request: AvailabilityRequest): Promise<D
         ...request,
         device_ids,
       });
-      if (!isAvailabilityResponse(resp.data)) throw new Error("Unusable availability answer");
+      if (
+        !isAvailabilityResponse(resp.data) ||
+        !answersEachAskedDevice(resp.data.devices, device_ids)
+      ) {
+        throw new Error("Unusable availability answer");
+      }
       return resp.data.devices;
     }),
   );
@@ -343,8 +366,9 @@ export async function fetchAvailability(request: AvailabilityRequest): Promise<D
  * to ask about). Keyed under `["reservations"]`, so every reservation
  * mutation reads it again. Not retried: every failure it can meet (a 403,
  * 404, 422, or 503 of RES-AVAIL, or no answer) is the same on a second try,
- * and the dialog offers Retry. The previous answer stays on screen while the
- * next window or device set is asked about.
+ * and the dialog offers Retry. The previous answer is kept as placeholder
+ * data while the next window or device set is asked about: Edit devices keeps
+ * it on its rows, and `WindowAvailability` shows its checking line instead.
  */
 export function useAvailability(request: AvailabilityRequest | null) {
   return useQuery({

@@ -364,12 +364,51 @@ describe("AICommitDialog availability (issue #1939)", () => {
     renderDialog();
     const list = await screen.findByRole("list", { name: "Busy in this window" });
     expect(list.textContent).toBe(`fw1Busyfree from ${new Date(FREE_AT).toLocaleString()}`);
+    // Announced: the list is inside the polite status region.
+    expect(list.closest('[role="status"]')).not.toBeNull();
     expect(bodies[0].device_ids).toEqual(["d1"]);
     const start = screen.getByLabelText("Start time") as HTMLInputElement;
     const end = screen.getByLabelText("End time") as HTMLInputElement;
     expect(bodies[0].start_time).toBe(new Date(start.value).toISOString());
     expect(bodies[0].end_time).toBe(new Date(end.value).toISOString());
     expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  it("asks nothing while the dialog is closed, and asks once it opens", async () => {
+    // The page keeps the proposal, and so the form, mounted under a closed
+    // dialog after Cancel.
+    let calls = 0;
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as Body;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: true,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [],
+          })),
+        });
+      }),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <AICommitDialog open={open} proposal={PROPOSAL} onClose={vi.fn()} onCommitted={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(false));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls).toBe(0);
+    rerender(dialog(true));
+    await waitFor(() => expect(calls).toBe(1));
   });
 
   it("a failed check is said and does not block Commit", async () => {

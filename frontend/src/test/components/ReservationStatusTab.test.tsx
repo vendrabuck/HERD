@@ -288,6 +288,8 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
 
     const list = await screen.findByRole("list", { name: "Busy in this window" });
     await waitFor(() => expect(list.textContent).toBe(`router-betaBusy${FREE_FROM}`));
+    // Announced: the list is inside the polite status region.
+    expect(list.closest('[role="status"]')).not.toBeNull();
     expect(bodies.at(-1)).toEqual({
       device_ids: ["d-1", "d-2"],
       start_time: "2026-06-02T00:00:00.000Z",

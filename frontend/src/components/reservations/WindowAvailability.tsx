@@ -118,6 +118,9 @@ export function BusyDeviceList({
  * no device is booked, or shows `AvailabilityCheckFailed`. "Not booked" is all
  * a free answer says: a booking that starts now is also refused for a device
  * that is not AVAILABLE (RES-CREATE-11), which this check does not read.
+ * Checking, the free answer, and the busy list share one `role="status"`
+ * region that stays in place while one replaces another, so the answer is
+ * announced whichever it is.
  */
 export function WindowAvailability({
   request,
@@ -140,21 +143,23 @@ export function WindowAvailability({
       />
     );
   }
+  let answer;
   if (!query.data || query.isPlaceholderData) {
-    return (
-      <p role="status" className={cn("text-xs text-gray-500", className)}>
-        Checking availability...
-      </p>
-    );
-  }
-  if (query.data.every((d) => d.free)) {
-    return (
-      <p role="status" className={cn("text-xs text-gray-500", className)}>
+    answer = <p className="text-xs text-gray-500">Checking availability...</p>;
+  } else if (query.data.every((d) => d.free)) {
+    answer = (
+      <p className="text-xs text-gray-500">
         {query.data.length === 1
           ? "The device is not booked in this window."
           : `None of the ${query.data.length} devices is booked in this window.`}
       </p>
     );
+  } else {
+    answer = <BusyDeviceList devices={query.data} nameOf={nameOf} />;
   }
-  return <BusyDeviceList devices={query.data} nameOf={nameOf} className={className} />;
+  return (
+    <div role="status" className={className}>
+      {answer}
+    </div>
+  );
 }
