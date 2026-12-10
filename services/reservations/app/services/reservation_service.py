@@ -1897,13 +1897,15 @@ async def device_holds(
     changed between the two statements.
 
     It can: each statement sees what was committed when it began (READ COMMITTED). On
-    create and PATCH-add the caller holds the devices' advisory locks, so no other
-    create or device-add books them in between, but nothing stops a holding
-    reservation from being cancelled or ending meanwhile, and the PATCH extension and
-    `POST /availability` hold no device lock at all. A named device whose second read
-    finds no window that meets the window is answered free, with no runs, as a single
-    read after the change would answer it. A device the first read did not name is
-    answered free whatever was committed after it.
+    create, PATCH-add, and the PATCH extension the caller holds the devices' advisory
+    locks (`_claim_device_windows`), so no other of those three writers books or
+    widens a hold on them in between, but nothing stops a holding reservation from
+    being cancelled or ending meanwhile, or a provision result from attaching an
+    instance device (it takes no lock), and `POST /availability` holds no device lock
+    at all. A named
+    device whose second read finds no window that meets the window is answered free,
+    with no runs, as a single read after the change would answer it. A device the
+    first read did not name is answered free whatever was committed after it.
 
     Inside the span the runs are exact: a run that meets the window ends where it ends
     in truth when that is before the span's end (a window that continued it would
@@ -2132,21 +2134,63 @@ async def _reserve_attempt(device_ids: list[uuid.UUID], outcome: _ReserveOutcome
 async def _acquire_device_locks(db: AsyncSession, device_ids: list[uuid.UUID]) -> None:
     """Acquire PostgreSQL advisory locks for each device before conflict checking.
 
-    Serializes concurrent creates on the same device set to prevent the
-    create-window race: both threads fetch AVAILABLE status, both see no
-    conflicts (the first reservation row is not yet committed), and both
-    commit. Advisory locks are sorted by stringified device_id (stable
-    ordering) to prevent deadlocks between concurrent different device sets.
-    Locks auto-release on transaction commit. No-op on SQLite (integration
-    tests run in-memory without advisory lock support): xact_lock's own
-    dialect gate covers it, so this loop needs no gate of its own (issue
-    #513 item 5, ported onto the herd_common.advisory_lock helper shared
-    with auth's session-scoped lock; key derivation is byte-identical to
-    the formula this replaces).
+    Called only by `_claim_device_windows` (issue #1952), the gate every booking
+    writer passes. Serializes concurrent writers of the same device to prevent the
+    window race: both see no conflict (the other's row is not yet committed), and
+    both commit. One lock per distinct device, taken in ascending order of the id's
+    string form, so two callers whose device sets cross cannot deadlock. Locks
+    auto-release when the transaction ends. No-op on SQLite (integration tests run
+    in-memory without advisory lock support): xact_lock's own dialect gate covers
+    it, so this loop needs no gate of its own (issue #513 item 5, ported onto the
+    herd_common.advisory_lock helper shared with auth's session-scoped lock; key
+    derivation is byte-identical to the formula this replaces).
     """
-    for device_id_str in sorted(str(d) for d in device_ids):
+    for device_id_str in sorted({str(d) for d in device_ids}):
         lock_key = advisory_lock.advisory_key_from_string(device_id_str)
         await advisory_lock.xact_lock(db, lock_key)
+
+
+@dataclass(frozen=True)
+class WindowClaim:
+    """One hold a booking writer is about to create or widen: `device_ids` over the
+    half-open [start_time, end_time), judged as `_assert_no_window_conflicts` judges
+    it (issue #1952)."""
+
+    device_ids: list[uuid.UUID]
+    start_time: datetime
+    end_time: datetime
+    exclusive_device_ids: set[str] | None
+    exclude_id: uuid.UUID | None = None
+    window_label: str = "requested window"
+
+
+async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> None:
+    """The ONE gate of the booking writers (RES-CONFLICT-4, issue #1952): create,
+    PATCH-add, and the PATCH end-time extension. One writer widens a hold outside it:
+    `apply_provision_result`, attaching a dynamic booking's materialized instance
+    devices to its row, takes no device lock and judges no window.
+
+    First the advisory lock of every device any claim names, in ONE sorted pass
+    (`_acquire_device_locks`); then each claim is judged in order by
+    `_assert_no_window_conflicts`, the first refusal raising `WindowConflict`. The
+    locks are held until the caller's transaction ends, so the caller makes every
+    HTTP call before this and commits the rows it judged in the same transaction:
+    no other writer of those devices reads the ledger between this check and that
+    commit. One pass over the union keeps the order global: two passes (an
+    extension's devices, then an add's) could each wait on a device the other pass
+    of a crossing writer holds.
+    """
+    await _acquire_device_locks(db, [d for claim in claims for d in claim.device_ids])
+    for claim in claims:
+        await _assert_no_window_conflicts(
+            db,
+            claim.device_ids,
+            claim.start_time,
+            claim.end_time,
+            exclusive_device_ids=claim.exclusive_device_ids,
+            exclude_id=claim.exclude_id,
+            window_label=claim.window_label,
+        )
 
 
 def _reservation_created_event(reservation: Reservation) -> dict:
@@ -2540,16 +2584,11 @@ async def create_reservation(
         if unavailable:
             raise ValueError(f"The following devices are not available: {', '.join(unavailable)}")
 
-    # 4. Acquire advisory locks to prevent concurrent conflicting reservations
-    await _acquire_device_locks(db, data.device_ids)
-
-    # 5. Check time-window conflicts (only for exclusive devices)
-    await _assert_no_window_conflicts(
+    # 4 and 5. Lock every requested device, then check time-window conflicts (only
+    # for exclusive devices), through the one gate every booking writer passes.
+    await _claim_device_windows(
         db,
-        data.device_ids,
-        data.start_time,
-        data.end_time,
-        exclusive_device_ids=exclusive_ids,
+        [WindowClaim(data.device_ids, data.start_time, data.end_time, exclusive_ids)],
     )
 
     # 6. Create reservation as PENDING_PROVISION and commit. The row is visible to
@@ -3256,6 +3295,26 @@ class ReservationStatusChanged(LookupError):
         )
 
 
+RESERVATION_CHANGED_DURING_EDIT = (
+    "Reservation was changed by another edit during the update; nothing was changed"
+)
+
+
+class ReservationChangedDuringEdit(LookupError):
+    """A PATCH that sets the end time or changes the device set found, under the row's
+    lock, that another edit of the same reservation had committed a different end time
+    or device set since this one read it (issue #1952).
+
+    The edit was judged against the row it read (its conflict checks, and whether it
+    widens at all), so that judgement does not cover the row as it now stands;
+    nothing of the edit is kept. A LookupError, so the router answers 409 like every
+    other "the state moved under you" refusal.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(RESERVATION_CHANGED_DURING_EDIT)
+
+
 class WindowConflict(LookupError):
     """A booking or an edit refused because an exclusive device is held over its window
     (RES-CONFLICT-1, issue #1939).
@@ -3292,7 +3351,9 @@ async def _assert_no_window_conflicts(
     The ONE window-conflict refusal shared by create, PATCH-add, and the PATCH
     end-time extension (issue #999): the edit of a device set applies exactly the
     rule a new booking applies, with the same wording. It reads `device_holds`, the
-    answer `POST /availability` gives, so the two cannot disagree (issue #1939).
+    answer `POST /availability` gives, so the two cannot disagree (issue #1939). Every
+    booking writer reaches it only through `_claim_device_windows`, under the devices'
+    advisory locks (issue #1952).
     """
     holds = await device_holds(
         db,
@@ -3403,6 +3464,90 @@ def _held_instance_device_ids(
     }
 
 
+async def _lose_edit_race(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    observed_status: ReservationStatus,
+) -> ReservationStatusChanged:
+    """Roll the edit back and build the refusal for a row whose status moved during
+    the PATCH (issue #994): logged as `reservation_update_lost_race`."""
+    # rollback() expires the instance, so only the plain reservation_id is
+    # read from here on.
+    await db.rollback()
+    current = (
+        await db.execute(select(Reservation.status).where(Reservation.id == reservation_id))
+    ).scalar_one_or_none()
+    logger.warning(
+        "Reservation %s changed status during the update; edit discarded",
+        reservation_id,
+        extra={
+            "action": "reservation_update_lost_race",
+            "reservation_id": str(reservation_id),
+            "user_id": str(user_id),
+        },
+    )
+    return ReservationStatusChanged(observed_status, current)
+
+
+async def _assert_row_as_read(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    observed_status: ReservationStatus,
+    observed_end: datetime,
+    observed_device_ids: set[uuid.UUID],
+) -> None:
+    """Lock the reservation's row (`FOR UPDATE`) and refuse unless it still has the
+    status, end time, and device set this PATCH read (issue #1952).
+
+    Called by every PATCH that sets the end time or changes the device set, after
+    `_claim_device_windows` when the edit widens a hold, before anything on the row
+    changes. The edit judged the row as read; another edit of the same row can have
+    committed since (one adding a device while this one extends, or one shortening
+    further while this one shortens less), and what this edit writes is then not
+    what it judged: a shortening of a stale end can lengthen the committed row. The
+    row lock is the one every PATCH's status compare-and-swap UPDATE takes and keeps
+    to its commit, so the edit that waits here reads the other's committed result,
+    and under it a shortening judged against the confirmed row is truly a narrowing.
+    A moved status is the lost race of RES-PATCH-10 (ReservationStatusChanged), a
+    moved end or device set is ReservationChangedDuringEdit; either way nothing is
+    kept. On SQLite the row lock is a no-op and the comparison still runs.
+    """
+    row = (
+        await db.execute(
+            select(Reservation.status, Reservation.end_time)
+            .where(Reservation.id == reservation_id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if row is None or row.status != observed_status:
+        raise await _lose_edit_race(db, reservation_id, user_id, observed_status)
+    held = {
+        uuid.UUID(str(d))
+        for d in (
+            await db.execute(
+                select(ReservationDevice.device_id).where(
+                    ReservationDevice.reservation_id == reservation_id
+                )
+            )
+        ).scalars()
+    }
+    if to_utc_instant(row.end_time) == observed_end and held == observed_device_ids:
+        return
+    await db.rollback()
+    logger.warning(
+        "Reservation %s was changed by another edit during the update; edit discarded",
+        reservation_id,
+        extra={
+            "action": "reservation_update_concurrent_edit",
+            "reservation_id": str(reservation_id),
+            "user_id": str(user_id),
+        },
+    )
+    raise ReservationChangedDuringEdit()
+
+
 async def update_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -3419,6 +3564,17 @@ async def update_reservation(
     added exclusive devices set RESERVED (three attempts) and the removed ones
     released through the holder-aware filter (three attempts). An inventory
     failure after the commit is logged and the edit stands.
+
+    Window rule (issue #1952): an edit makes every inventory and cabling call first.
+    One that extends the end time or adds a device then passes the one booking gate,
+    `_claim_device_windows`, with both of its claims at once (one sorted lock pass
+    over the reservation's devices when it extends and the added ones). Every edit
+    that sets the end time or changes the device set, widening or not, then locks
+    the row and re-reads it (`_assert_row_as_read`), so it writes against the row as
+    confirmed under that lock, not as first read; only then does the row change.
+    Every lock holds to the commit. An edit that widens no hold takes no device
+    lock; a purpose-only edit also skips the re-read (its status compare-and-swap
+    still takes the row lock).
     """
     reservation = await get_reservation(db, reservation_id, user_id)
     if not reservation:
@@ -3427,6 +3583,12 @@ async def update_reservation(
     if reservation.status not in (ReservationStatus.ACTIVE, ReservationStatus.PENDING):
         raise ValueError(f"Cannot update a {reservation.status.value} reservation")
     observed_status = reservation.status
+    observed_end = to_utc_instant(reservation.end_time)
+    observed_device_ids = {uuid.UUID(str(d)) for d in reservation.device_ids}
+
+    # Every hold this edit creates or widens, judged together under the device locks
+    # once every HTTP call below is done. Nothing on the row changes before then.
+    claims: list[WindowClaim] = []
 
     end_time_changed = False
     if data.end_time is not None:
@@ -3436,7 +3598,7 @@ async def update_reservation(
         # naive). The bounds are compared as instants.
         new_end = data.end_time
         start = to_utc_instant(reservation.start_time)
-        old_end = to_utc_instant(reservation.end_time)
+        old_end = observed_end
 
         if new_end <= start:
             raise ValueError("end_time must be after start_time")
@@ -3450,30 +3612,27 @@ async def update_reservation(
         # in its other fields.
         check_max_duration(start, new_end)
 
-        # If extending, check for conflicts in the extended window
+        # If extending, the extended window is claimed for the booked devices
         if new_end > old_end:
             device_ids = [uuid.UUID(str(d)) for d in reservation.device_ids]
             exclusive_ids = await exclusive_device_ids_or_all(device_ids, token)
-
-            await _assert_no_window_conflicts(
-                db,
-                device_ids,
-                old_end,
-                new_end,
-                exclude_id=reservation.id,
-                exclusive_device_ids=exclusive_ids,
-                window_label="extended window",
+            claims.append(
+                WindowClaim(
+                    device_ids,
+                    old_end,
+                    new_end,
+                    exclusive_ids,
+                    exclude_id=reservation.id,
+                    window_label="extended window",
+                )
             )
 
         end_time_changed = new_end != old_end
-        reservation.end_time = new_end
-
-    if data.purpose is not None:
-        reservation.purpose = data.purpose
 
     added_ids: list[uuid.UUID] = []
     removed_ids: list[uuid.UUID] = []
     added_exclusive_uuids: list[uuid.UUID] = []
+    device_set_changed = False
 
     if data.device_ids is not None:
         old_set = {str(d) for d in reservation.device_ids}
@@ -3483,6 +3642,7 @@ async def update_reservation(
         removed_ids = [uuid.UUID(d) for d in old_set if d not in new_set]
 
         if added_ids or removed_ids:
+            device_set_changed = True
             # Fetch all new devices to validate
             try:
                 new_devices = await _fetch_devices(data.device_ids, token)
@@ -3552,32 +3712,54 @@ async def update_reservation(
                             f"The following devices are not available: {', '.join(bad)}"
                         )
 
-                await _acquire_device_locks(db, added_ids)
-
                 # The window [max(now, start), end) as aware UTC instants, the end
-                # possibly updated above. A naive value bound to a timestamptz is
-                # read in the process's local zone, so none is bound here.
+                # the new one when this edit sets it. A naive value bound to a
+                # timestamptz is read in the process's local zone, so none is bound
+                # here.
                 check_end = to_utc_instant(
                     data.end_time if data.end_time is not None else reservation.end_time
                 )
                 check_start = max(
                     datetime.now(timezone.utc), to_utc_instant(reservation.start_time)
                 )
-
-                await _assert_no_window_conflicts(
-                    db,
-                    added_ids,
-                    check_start,
-                    check_end,
-                    exclude_id=reservation.id,
-                    exclusive_device_ids=added_exclusive,
+                claims.append(
+                    WindowClaim(
+                        added_ids,
+                        check_start,
+                        check_end,
+                        added_exclusive,
+                        exclude_id=reservation.id,
+                    )
                 )
 
                 added_exclusive_uuids = [d for d in added_ids if str(d) in added_exclusive]
 
-            # Proxy diffs the membership: delete-orphan removes departed devices,
-            # new ones are inserted; all flushed in the single commit below.
-            reservation.device_ids = list(data.device_ids)
+    if claims:
+        # The extension's devices and the added ones, locked in one sorted pass, then
+        # the extension judged first and the added devices second. Held to the commit
+        # below.
+        await _claim_device_windows(db, claims)
+    if data.end_time is not None or device_set_changed:
+        # Every write of the end time or the device set is made against the row as
+        # confirmed under its own lock, widening or not: a shortening judged against
+        # an earlier read can lengthen the committed row when another edit shortened
+        # it further meanwhile, and a removal can remove a membership another edit
+        # already removed. Held to the commit below. A purpose-only edit writes
+        # neither and needs no confirmation.
+        await _assert_row_as_read(
+            db, reservation_id, user_id, observed_status, observed_end, observed_device_ids
+        )
+
+    if data.end_time is not None:
+        reservation.end_time = data.end_time
+
+    if data.purpose is not None:
+        reservation.purpose = data.purpose
+
+    if device_set_changed:
+        # Proxy diffs the membership: delete-orphan removes departed devices,
+        # new ones are inserted; all flushed in the single commit below.
+        reservation.device_ids = list(data.device_ids)
 
     # Durable prune marker (issue #462): record the removed devices whose fork wiring
     # must release in the SAME transaction as the edit, so a failed or crashed prune
@@ -3603,22 +3785,7 @@ async def update_reservation(
     # ONE status helper; a cancel, release, auto-complete, or activation claim
     # that committed during the checks above wins, and this call keeps nothing.
     if not await _claim_status_transition(db, reservation.id, (observed_status,), observed_status):
-        # rollback() expires the instance, so only the plain reservation_id is
-        # read from here on.
-        await db.rollback()
-        current = (
-            await db.execute(select(Reservation.status).where(Reservation.id == reservation_id))
-        ).scalar_one_or_none()
-        logger.warning(
-            "Reservation %s changed status during the update; edit discarded",
-            reservation_id,
-            extra={
-                "action": "reservation_update_lost_race",
-                "reservation_id": str(reservation_id),
-                "user_id": str(user_id),
-            },
-        )
-        raise ReservationStatusChanged(observed_status, current)
+        raise await _lose_edit_race(db, reservation_id, user_id, observed_status)
 
     # Stage reservation.updated in the same transaction as the edit (issue #21),
     # atomically with the device membership diff. Inventory is written only after

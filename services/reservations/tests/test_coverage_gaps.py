@@ -569,14 +569,20 @@ async def test_validate_topology_connectivity_missing_device_ids_field_is_no_vio
 
 @pytest.mark.asyncio
 async def test_acquire_device_locks_postgres_issues_advisory_locks():
-    """On Postgres the helper issues one pg_advisory_xact_lock per device, in
-    sorted order to avoid deadlocks."""
+    """On Postgres the helper issues one pg_advisory_xact_lock per distinct device, in
+    ascending order of the id's string form, whatever order and repeats it is given,
+    so two writers whose device sets cross cannot deadlock (issue #1952)."""
+    from herd_common.advisory_lock import advisory_key_from_string
+
     db = MagicMock()
     db.bind = MagicMock()
     db.bind.dialect.name = "postgresql"
     db.execute = AsyncMock()
-    await _acquire_device_locks(db, [DEVICE_A, DEVICE_B])
+    low, high = sorted((DEVICE_A, DEVICE_B), key=str)
+    await _acquire_device_locks(db, [high, low, high])
     assert db.execute.await_count == 2
+    keys = [c.args[1]["key"] for c in db.execute.await_args_list]
+    assert keys == [advisory_key_from_string(str(low)), advisory_key_from_string(str(high))]
 
 
 # --- update_reservation gaps ---

@@ -4,6 +4,7 @@ Each test uses the fresh_devices factory fixture to provision its own exclusive
 DUT devices, creates a reservation, and cleans up after itself.
 """
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -268,3 +269,58 @@ async def test_patch_extension_into_another_booking_is_refused_in_every_offset_f
     finally:
         await _cancel(admin_client, mine["id"])
         await _cancel(admin_client, theirs["id"])
+
+
+async def test_concurrent_extension_and_create_of_one_device_never_both_hold_it(
+    admin_client, fresh_devices
+):
+    """Issue #1952 (RES-CONFLICT-4): an extension of one booking and a create of the
+    same device over only the extended span, sent together, never both stand.
+
+    The stack cannot stage the interleaving (test_reservation_booking_race_live_pg.py
+    does, on Postgres); this repeats the pair and checks the invariant over the two
+    answers and the bookings as the API lists them.
+    """
+    duts = await fresh_devices(1)
+    device = duts[0]["id"]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    for i in range(10):
+        start = now + timedelta(hours=30 + 10 * i)
+        mine = await _create_window(admin_client, [device], start, start + timedelta(hours=2))
+        created = None
+        try:
+            extend, create = await asyncio.gather(
+                admin_client.patch(
+                    f"/reservations/{mine['id']}",
+                    json={"end_time": (start + timedelta(hours=4)).isoformat()},
+                ),
+                admin_client.post(
+                    "/reservations/",
+                    json={
+                        "device_ids": [device],
+                        "purpose": "patch integration race",
+                        "start_time": (start + timedelta(hours=3)).isoformat(),
+                        "end_time": (start + timedelta(hours=5)).isoformat(),
+                    },
+                ),
+            )
+            if create.status_code == 201:
+                created = create.json()
+            answers = sorted([extend.status_code, create.status_code])
+            assert answers in ([200, 409], [201, 409]), (extend.text, create.text)
+            loser = extend if extend.status_code == 409 else create
+            window = "extended window" if loser is extend else "requested window"
+            assert loser.json()["detail"] == (
+                f"Time conflict: devices ['{device}'] already reserved in the {window}"
+            )
+            read = await admin_client.get(f"/reservations/{mine['id']}")
+            read.raise_for_status()
+            mine_end = datetime.fromisoformat(read.json()["end_time"])
+            if created is not None:
+                assert mine_end == start + timedelta(hours=2)
+            else:
+                assert mine_end == start + timedelta(hours=4)
+        finally:
+            if created is not None:
+                await _cancel(admin_client, created["id"])
+            await _cancel(admin_client, mine["id"])
