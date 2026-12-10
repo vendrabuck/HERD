@@ -24,6 +24,10 @@ import {
   useReleaseReservation,
   usePurposeCategories,
   useSetPurposeCategory,
+  AVAILABILITY_MAX_DEVICES,
+  fetchAvailability,
+  isAvailabilityResponse,
+  useAvailability,
 } from "@/api/reservations";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 
@@ -342,5 +346,197 @@ describe("purposeCategoryLabel", () => {
     // here, so an admin-added category still renders as a readable label.
     expect(purposeCategoryLabel("network_debug")).toBe("Network Debug");
     expect(purposeCategoryLabel("chaos_testing")).toBe("Chaos Testing");
+  });
+});
+
+// Issue #1939: POST /reservations/availability takes at most 200 ids
+// (RES-AVAIL-1), so a larger set is asked in requests of 200 and answered as
+// one list in request order; an answer of the wrong shape fails the read.
+describe("fetchAvailability and useAvailability (issue #1939)", () => {
+  function answerFor(ids: string[], busy: Set<string> = new Set()) {
+    return {
+      start_time: "2030-01-01T00:00:00Z",
+      end_time: "2030-01-02T00:00:00Z",
+      devices: ids.map((id) => ({
+        device_id: id,
+        exclusive: true,
+        free: !busy.has(id),
+        free_at: busy.has(id) ? "2030-01-03T00:00:00Z" : null,
+        free_at_is_lower_bound: false,
+        busy: busy.has(id) ? [{ start_time: "2029-12-31T00:00:00Z", end_time: "2030-01-03T00:00:00Z" }] : [],
+      })),
+    };
+  }
+
+  it("asks in requests of at most 200 ids and answers every device in request order", async () => {
+    const bodies: { device_ids: string[]; start_time: string; exclude_reservation_id?: string }[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as { device_ids: string[]; start_time: string };
+        bodies.push(body);
+        return HttpResponse.json(answerFor(body.device_ids));
+      }),
+    );
+    const ids = Array.from({ length: 401 }, (_, i) => `dev-${String(i).padStart(3, "0")}`);
+    const answer = await fetchAvailability({
+      device_ids: ids,
+      start_time: "2030-01-01T00:00:00.000Z",
+      end_time: "2030-01-02T00:00:00.000Z",
+      exclude_reservation_id: "r-1",
+    });
+    expect(bodies.map((b) => b.device_ids.length).sort()).toEqual([1, 200, 200]);
+    for (const b of bodies) {
+      expect(b.start_time).toBe("2030-01-01T00:00:00.000Z");
+      expect(b.exclude_reservation_id).toBe("r-1");
+    }
+    expect(answer.map((d) => d.device_id)).toEqual(ids);
+    expect(AVAILABILITY_MAX_DEVICES).toBe(200);
+  });
+
+  it("asks once for exactly 200 ids", async () => {
+    let calls = 0;
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as { device_ids: string[] };
+        return HttpResponse.json(answerFor(body.device_ids));
+      }),
+    );
+    const ids = Array.from({ length: 200 }, (_, i) => `dev-${i}`);
+    await fetchAvailability({ device_ids: ids, start_time: "a", end_time: "b" });
+    expect(calls).toBe(1);
+  });
+
+  // Each starts from a well-formed answer for ["a"] and breaks one field, so
+  // the read fails for that field and no other.
+  const one = () => answerFor(["a"]);
+  const entryA = () => one().devices[0];
+  const UNUSABLE: [string, Record<string, unknown>][] = [
+    ["no devices list", { ...one(), devices: undefined }],
+    ["no start_time", { ...one(), start_time: undefined }],
+    ["an end_time that is not a time", { ...one(), end_time: "tomorrow" }],
+    ["a device with no id", { ...one(), devices: [{ ...entryA(), device_id: 3 }] }],
+    ["free not a boolean", { ...one(), devices: [{ ...entryA(), free: "yes" }] }],
+    ["exclusive missing", { ...one(), devices: [{ ...entryA(), exclusive: undefined }] }],
+    ["free_at not a time", { ...one(), devices: [{ ...entryA(), free_at: "later" }] }],
+    ["the lower-bound flag missing", { ...one(), devices: [{ ...entryA(), free_at_is_lower_bound: undefined }] }],
+    ["busy not a list", { ...one(), devices: [{ ...entryA(), busy: null }] }],
+    ["a run with a bad time", { ...one(), devices: [{ ...answerFor(["a"], new Set(["a"])).devices[0], busy: [{ start_time: "x", end_time: "y" }] }] }],
+  ];
+
+  it("reads a well-formed answer, the base every unusable case breaks one field of", async () => {
+    server.use(http.post("/api/reservations/availability", () => HttpResponse.json(one())));
+    await expect(
+      fetchAvailability({ device_ids: ["a"], start_time: "s", end_time: "e" }),
+    ).resolves.toEqual(one().devices);
+  });
+
+  it.each(UNUSABLE)("fails the read for an answer with %s", async (_, body) => {
+    server.use(http.post("/api/reservations/availability", () => HttpResponse.json(body)));
+    await expect(
+      fetchAvailability({ device_ids: ["a"], start_time: "s", end_time: "e" }),
+    ).rejects.toThrow("Unusable availability answer");
+  });
+
+  // RES-AVAIL-2 answers one entry per distinct device asked about: an answer
+  // that leaves one out, adds one, or names one twice cannot be read as the
+  // answer for the devices asked, so the read fails.
+  const WRONG_SET: [string, (asked: string[]) => ReturnType<typeof answerFor>][] = [
+    ["leaves a device out", (asked) => answerFor(asked.slice(1))],
+    ["adds a device not asked about", (asked) => answerFor([...asked, "zz-extra"])],
+    ["answers a device not asked about in place of one asked", (asked) => answerFor([...asked.slice(0, -1), "zz-extra"])],
+    ["names a device twice in place of another", (asked) => answerFor([asked[0], asked[0], ...asked.slice(2)])],
+    ["names a device twice beside the rest", (asked) => answerFor([...asked, asked[0]])],
+  ];
+
+  it.each(WRONG_SET)("fails the read for an answer that %s", async (_, reply) => {
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as { device_ids: string[] };
+        return HttpResponse.json(reply(body.device_ids));
+      }),
+    );
+    await expect(
+      fetchAvailability({ device_ids: ["a", "b", "c"], start_time: "s", end_time: "e" }),
+    ).rejects.toThrow("Unusable availability answer");
+  });
+
+  it("asks about each device once when the question names one twice", async () => {
+    const bodies: string[][] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as { device_ids: string[] };
+        bodies.push(body.device_ids);
+        return HttpResponse.json(answerFor(body.device_ids));
+      }),
+    );
+    const answer = await fetchAvailability({ device_ids: ["a", "b", "a"], start_time: "s", end_time: "e" });
+    expect(bodies).toEqual([["a", "b"]]);
+    expect(answer.map((d) => d.device_id)).toEqual(["a", "b"]);
+  });
+
+  it("fails the whole read when one of its requests fails, never showing part of the answer as the whole", async () => {
+    // 201 ids: the first request (200 ids) answers, the second (1 id) is a 503.
+    const asked: number[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as { device_ids: string[] };
+        asked.push(body.device_ids.length);
+        if (body.device_ids.length === 1) {
+          return HttpResponse.json(
+            { detail: "Could not verify device visibility; availability was not checked. Retry the request." },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json(answerFor(body.device_ids));
+      }),
+    );
+    const ids = Array.from({ length: 201 }, (_, i) => `dev-${String(i).padStart(3, "0")}`);
+    await expect(
+      fetchAvailability({ device_ids: ids, start_time: "s", end_time: "e" }),
+    ).rejects.toMatchObject({ response: { status: 503 } });
+    expect(asked.sort((a, b) => a - b)).toEqual([1, 200]);
+  });
+
+  it("isAvailabilityResponse accepts an admin's answer without reading its holder ids", () => {
+    const admin = answerFor(["a"], new Set(["a"]));
+    (admin.devices[0].busy[0] as Record<string, unknown>).reservation_ids = ["r-9"];
+    expect(isAvailabilityResponse(admin)).toBe(true);
+  });
+
+  it("useAvailability sends nothing while the question is null or names no device", async () => {
+    let calls = 0;
+    server.use(
+      http.post("/api/reservations/availability", () => {
+        calls += 1;
+        return HttpResponse.json(answerFor([]));
+      }),
+    );
+    const { result: none } = renderHook(() => useAvailability(null), { wrapper });
+    const { result: empty } = renderHook(
+      () => useAvailability({ device_ids: [], start_time: "s", end_time: "e" }),
+      { wrapper },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(0);
+    expect(none.current.fetchStatus).toBe("idle");
+    expect(empty.current.fetchStatus).toBe("idle");
+  });
+
+  it("useAvailability does not retry a refusal", async () => {
+    let calls = 0;
+    server.use(
+      http.post("/api/reservations/availability", () => {
+        calls += 1;
+        return HttpResponse.json({ detail: "Reservation not found" }, { status: 404 });
+      }),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    const { result } = renderHook(
+      () => useAvailability({ device_ids: ["a"], start_time: "s", end_time: "e" }),
+      { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> },
+    );
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(calls).toBe(1);
   });
 });

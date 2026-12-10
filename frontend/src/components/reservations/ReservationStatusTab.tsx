@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useUpdateReservation } from "@/api/reservations";
+import { useAllDeviceNames } from "@/api/inventory";
 import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
-import { errorDetail } from "@/lib/errors";
+import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { extensionAvailabilityRequest } from "@/lib/availability";
 import type { Reservation } from "@/types/reservation.types";
+import { WindowAvailability } from "./WindowAvailability";
 
 interface Props {
   reservation: Reservation;
@@ -23,6 +26,16 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
   const [editing, setEditing] = useState(false);
   const [endTime, setEndTime] = useState(() => toLocalInput(reservation.end_time));
   const [purpose, setPurpose] = useState(reservation.purpose ?? "");
+
+  // Issue #1939: while a later end is typed, say which devices another booking
+  // holds in the added span and when each is free again. Advice only: Save
+  // stays enabled, the server judges the extension.
+  const { data: deviceNames } = useAllDeviceNames({ enabled: editing });
+  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  const extensionRequest = useMemo(
+    () => (editing ? extensionAvailabilityRequest(reservation, endTime) : null),
+    [editing, reservation, endTime],
+  );
 
   const isOwner = user?.id === reservation.user_id;
   const canEdit = isOwner && (reservation.status === "ACTIVE" || reservation.status === "PENDING");
@@ -46,8 +59,10 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
       setEditing(false);
       onUpdated();
     } catch (err: unknown) {
-      // The server's own refusal text, e.g. the duration cap (issue #995).
-      toast.error(errorDetail(err, "Update failed"));
+      // The server's own refusal text, e.g. the duration cap (issue #995); a
+      // window conflict also names each refused device and when it is free
+      // again (issue #1939).
+      toastReservationSaveFailure(err, "Update failed", nameOf);
     }
   };
 
@@ -85,6 +100,7 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
             )}
           </div>
         </div>
+        <WindowAvailability request={extensionRequest} nameOf={nameOf} className="mt-2" />
       </div>
 
       <div className="border-t border-gray-200 pt-3">

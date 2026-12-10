@@ -158,6 +158,12 @@ export const API_TYPE_MAP: ApiTypeMap = {
     UserPurposeBucket: ["reservations.UserPurposeBucket"],
     DevicePurposeBucket: ["reservations.DevicePurposeBucket"],
     UtilizationReport: ["reservations.UtilizationReport"],
+    // POST /reservations/availability (issue #1939). The UI reads a
+    // non-admin's shape for every caller; an admin's extra holder field is
+    // listed under unmappedSchemas below.
+    AvailabilityResponse: ["reservations.AvailabilityResponse"],
+    DeviceAvailability: ["reservations.DeviceAvailability"],
+    BusyRun: ["reservations.BusyRun"],
     // secrets
     SecretSummary: ["secrets.SecretResponse"],
     SecretRotateResult: ["secrets.RotateResponse"],
@@ -231,6 +237,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     DynamicRequestSpec: ["reservations.DynamicRequestSpec"],
     ReservationCreate: ["reservations.ReservationCreate"],
     ReservationUpdate: ["reservations.ReservationUpdate"],
+    AvailabilityRequest: ["reservations.AvailabilityRequest"],
     LongRunningDeclaration: ["reservations.LongRunningDeclaration"],
     PreferencesPatch: ["user-profile.PreferencesPatchRequest"],
     SecretCreate: ["secrets.SecretCreate"],
@@ -349,7 +356,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "inventory.InternalDeviceBatchRequest",
       "inventory.InternalDeviceCreate",
       "inventory.ResolveByNameRequest",
-      "reservations.AvailabilityRequest",
       "reservations.ProvisionResultRequest",
       "secrets.InternalSecretCreate",
       "user-profile.PreferencesReplaceRequest",
@@ -388,18 +394,17 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "inventory.HypervisorInternalResponse",
       "inventory.HypervisorSecretRefResponse",
       "inventory.ResolveByNameResponse",
-      "reservations.AvailabilityResponse",
-      "reservations.AvailabilityResponseWithHolders",
-      "reservations.BusyRun",
-      "reservations.BusyRunWithHolders",
-      "reservations.DeviceAvailability",
-      "reservations.DeviceAvailabilityWithHolders",
       "reservations.HeldDevicesResponse",
       "reservations.OwnsActiveResponse",
       "reservations.ProvisionResultResponse",
       "reservations.ReservationInternalStatus",
       "secrets.InternalSecretValueResponse",
       "secrets.SecretValueResponse",
+    ],
+    "An admin's availability answer (POST /reservations/availability, issue #1939): the UI reads every answer through the non-admin types and never shows the holding reservation ids an admin's runs carry (RES-AVAIL-5)": [
+      "reservations.AvailabilityResponseWithHolders",
+      "reservations.BusyRunWithHolders",
+      "reservations.DeviceAvailabilityWithHolders",
     ],
     "Read outside the scanned folders: src/lib/sso.ts parses POST /auth/oidc/exchange from an unknown body, field by field": [
       "auth.OidcExchangeResponse",

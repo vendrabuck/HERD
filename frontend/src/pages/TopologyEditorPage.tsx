@@ -49,6 +49,7 @@ import {
   restoreBlockedDetail,
   topologyChangedDetail,
 } from "@/lib/errors";
+import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import {
   RELOAD_FAILED_FALLBACK,
@@ -1694,7 +1695,18 @@ function TopologyEditorInner() {
             data: { device_ids: [...new Set([...currentDeviceIds, ...allDeviceIds])] },
           });
         } catch (err) {
-          toast.error(errorDetail(err, "Failed to update the reservation's device set"));
+          // A window conflict names each refused device, as the canvas draws
+          // it, and when it is free again (issue #1939).
+          const canvasLabels = new Map(
+            persistableCanvas.nodes
+              .filter(isDeviceNode)
+              .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
+          );
+          toastReservationSaveFailure(
+            err,
+            "Failed to update the reservation's device set",
+            (deviceId) => canvasLabels.get(deviceId) ?? deviceId.slice(0, 8) + "...",
+          );
           return;
         }
       }
