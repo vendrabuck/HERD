@@ -1,14 +1,17 @@
 import { useState, useMemo, useRef, useEffect, useId } from "react";
 import type { MouseEvent } from "react";
 import { Modal } from "@/components/ui/Modal";
-import { useUpdateReservation } from "@/api/reservations";
+import { useAvailability, useUpdateReservation } from "@/api/reservations";
 import { usePaginatedDevices, useAllDeviceNames } from "@/api/inventory";
 import toast from "react-hot-toast";
-import { errorDetail } from "@/lib/errors";
+import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
-import type { Reservation } from "@/types/reservation.types";
+import { editDevicesAvailabilityRequest } from "@/lib/availability";
+import { freeFromText } from "@/lib/errors";
+import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
+import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
 
 interface Props {
   reservation: Reservation;
@@ -19,6 +22,16 @@ interface Props {
 
 /** Candidates the Add Devices list asks for in one request. */
 export const EDIT_DEVICES_PAGE_SIZE = 50;
+
+/**
+ * The accessible name of a busy candidate's row (issue #1939): the device's
+ * name, that it is busy, and when it is free, the same words the row shows.
+ */
+function busyRowLabel(name: string, busy: DeviceAvailability): string {
+  return busy.free_at === null
+    ? `${name}: busy in this window`
+    : `${name}: busy in this window, ${freeFromText(busy.free_at, busy.free_at_is_lower_bound)}`;
+}
 
 export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Props) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(
@@ -50,7 +63,34 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
   );
   const availableState = loadState(availableQuery, noItems);
   const availableData = availableState === "loaded" ? availableQuery.data : undefined;
-  const availableDevices = availableData?.items ?? [];
+  const availableDevices = useMemo(() => availableData?.items ?? [], [availableData]);
+
+  // Issue #1939: a device another booking holds in this reservation's window
+  // is shown busy with when it is free again, and cannot be added; nothing
+  // inventory reads now can see a future booking (RES-HOLD-1). Asked for the
+  // candidates on screen and the devices added so far. The answer is advice:
+  // while it is loading or after it failed, every candidate stays addable and
+  // Save stays enabled, since the server judges the save.
+  const [now] = useState(() => new Date());
+  const availabilityRequest = useMemo(
+    () =>
+      editDevicesAvailabilityRequest(
+        reservation,
+        [...availableDevices.map((d) => d.id), ...selectedIds],
+        now,
+      ),
+    [reservation, availableDevices, selectedIds, now],
+  );
+  const availability = useAvailability(availabilityRequest);
+  const answerById = useMemo(() => {
+    const map = new Map<string, DeviceAvailability>();
+    for (const d of availability.data ?? []) map.set(d.device_id, d);
+    return map;
+  }, [availability.data]);
+  const busyAnswer = (id: string): DeviceAvailability | null => {
+    const answer = answerById.get(id);
+    return answer && !answer.free ? answer : null;
+  };
 
   // Merge available devices with currently selected ones for display
   const currentDeviceNames = useMemo(() => {
@@ -60,6 +100,8 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     }
     return map;
   }, [selectedIds, deviceNames]);
+
+  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
 
   const handleToggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -123,7 +165,9 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
       onUpdated();
       onClose();
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to update devices"));
+      // A window conflict names each refused device and when it is free
+      // again (issue #1939); any other refusal is the server's sentence.
+      toastReservationSaveFailure(err, "Failed to update devices", nameOf);
     }
   };
 
@@ -157,8 +201,16 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                   key={id}
                   className="flex items-center justify-between px-3 py-1.5 border-b border-gray-100 last:border-b-0"
                 >
-                  <span className="text-sm text-gray-700">
-                    {currentDeviceNames.get(id) ?? id.slice(0, 8) + "..."}
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm text-gray-700">
+                      {currentDeviceNames.get(id) ?? id.slice(0, 8) + "..."}
+                    </span>
+                    {busyAnswer(id) && (
+                      <>
+                        <BusyBadge />
+                        <BusyFreeFrom device={busyAnswer(id)!} />
+                      </>
+                    )}
                   </span>
                   <button
                     type="button"
@@ -191,6 +243,14 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
             isEmpty={noItems}
             className="mb-2"
           />
+          {availability.isError && (
+            <AvailabilityCheckFailed
+              error={availability.error}
+              onRetry={() => void availability.refetch()}
+              retrying={availability.isFetching}
+              className="mb-2"
+            />
+          )}
           <div ref={addListRef} className="border border-gray-200 rounded max-h-48 overflow-y-auto">
             {availableState === "loading" && (
               <p className="text-sm text-gray-400 text-center py-3">Loading...</p>
@@ -207,31 +267,68 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
             {availableState === "empty" && (
               <p className="text-sm text-gray-400 text-center py-3">No available devices found</p>
             )}
-            {availableDevices
-              .filter((d) => !selectedIds.has(d.id))
-              .map((d, index) => (
-                // The whole row is one native button (issue #1405), so Tab
-                // reaches it and Enter or Space adds the device; there is no
-                // second click handler on a wrapper to fire twice. The name
-                // replaces the visible content, so the template, which sighted
-                // users see, is carried as the description.
-                <button
-                  key={d.id}
-                  type="button"
-                  aria-label={`Add ${d.name}`}
-                  aria-describedby={d.template_name ? `${rowIdBase}-template-${d.id}` : undefined}
-                  className="w-full flex items-center justify-between px-3 py-1.5 text-left border-b border-gray-100 last:border-b-0 hover:bg-gray-50 cursor-pointer focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500"
-                  onClick={(e) => activate(e, d.id, "add", index)}
-                >
-                  <span>
-                    <span className="text-sm text-gray-700">{d.name}</span>
-                    <span id={`${rowIdBase}-template-${d.id}`} className="text-xs text-gray-400 ml-2">
-                      {d.template_name}
-                    </span>
-                  </span>
-                  <span className="text-xs text-blue-600">Add</span>
-                </button>
-              ))}
+            {(() => {
+              // A busy candidate is a plain row, not a button, so it cannot be
+              // added; the focus hand-on after an Add counts only the buttons.
+              // Like a port that cannot be picked (PortColumn), it is exposed
+              // as a disabled button out of the Tab order, named for the
+              // device, that it is busy, and when it is free, with its
+              // template as the description, as the Add rows are.
+              let addIndex = 0;
+              return availableDevices
+                .filter((d) => !selectedIds.has(d.id))
+                .map((d) => {
+                  const busy = busyAnswer(d.id);
+                  if (busy) {
+                    return (
+                      <div
+                        key={d.id}
+                        role="button"
+                        aria-disabled="true"
+                        tabIndex={-1}
+                        aria-label={busyRowLabel(d.name, busy)}
+                        aria-describedby={d.template_name ? `${rowIdBase}-template-${d.id}` : undefined}
+                        className="w-full flex items-center justify-between gap-2 px-3 py-1.5 border-b border-gray-100 last:border-b-0"
+                      >
+                        <span>
+                          <span className="text-sm text-gray-500">{d.name}</span>
+                          <span id={`${rowIdBase}-template-${d.id}`} className="text-xs text-gray-400 ml-2">
+                            {d.template_name}
+                          </span>
+                        </span>
+                        <span className="flex flex-wrap items-center justify-end gap-2">
+                          <BusyBadge />
+                          <BusyFreeFrom device={busy} />
+                        </span>
+                      </div>
+                    );
+                  }
+                  const index = addIndex++;
+                  return (
+                    // The whole row is one native button (issue #1405), so Tab
+                    // reaches it and Enter or Space adds the device; there is no
+                    // second click handler on a wrapper to fire twice. The name
+                    // replaces the visible content, so the template, which sighted
+                    // users see, is carried as the description.
+                    <button
+                      key={d.id}
+                      type="button"
+                      aria-label={`Add ${d.name}`}
+                      aria-describedby={d.template_name ? `${rowIdBase}-template-${d.id}` : undefined}
+                      className="w-full flex items-center justify-between px-3 py-1.5 text-left border-b border-gray-100 last:border-b-0 hover:bg-gray-50 cursor-pointer focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500"
+                      onClick={(e) => activate(e, d.id, "add", index)}
+                    >
+                      <span>
+                        <span className="text-sm text-gray-700">{d.name}</span>
+                        <span id={`${rowIdBase}-template-${d.id}`} className="text-xs text-gray-400 ml-2">
+                          {d.template_name}
+                        </span>
+                      </span>
+                      <span className="text-xs text-blue-600">Add</span>
+                    </button>
+                  );
+                });
+            })()}
           </div>
           {availableData && !availableQuery.isPlaceholderData && (
             <MoreMatchesNotice

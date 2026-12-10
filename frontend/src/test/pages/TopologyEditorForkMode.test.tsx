@@ -551,6 +551,58 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(forkSaveHit).toBe(false);
   });
 
+  it("a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)", async () => {
+    const sentence = "Time conflict: devices ['d-new'] already reserved in the requested window";
+    let forkSaveHit = false;
+    server.use(
+      ...baseHandlers(
+        makeFork({
+          canvas_data: {
+            nodes: [forkNode("fork-node", "d-fork"), forkNode("new-node", "d-new")],
+            edges: [],
+            selectedEdgeLayer: "L2",
+          },
+        }),
+      ),
+      http.patch(`/api/reservations/${RES_ID}`, () =>
+        HttpResponse.json(
+          {
+            detail: sentence,
+            conflicts: [
+              {
+                device_id: "d-new",
+                free_at: "2030-01-07T12:00:00Z",
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2030-01-07T10:00:00Z", end_time: "2030-01-07T12:00:00Z" }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () => {
+        forkSaveHit = true;
+        return HttpResponse.json({});
+      }),
+    );
+
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("new-node"),
+    );
+    await waitForCanvasReady();
+
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `${sentence}\n⁨d-new⁩: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    expect(forkSaveHit).toBe(false);
+  });
+
   it("PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)", async () => {
     // The reservation still holds d-other, but it has been removed from the
     // canvas: the prune semantics require the settle-PATCH to run after the

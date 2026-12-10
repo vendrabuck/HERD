@@ -150,6 +150,41 @@ export interface ReservationUpdate {
   device_ids?: string[];
 }
 
+// POST /reservations/availability (issue #1939, RES-AVAIL-1 to RES-AVAIL-7):
+// may these devices be booked over the half-open window [start_time, end_time)?
+// The answer is advice; a create or PATCH remains the judge.
+export interface AvailabilityRequest {
+  device_ids: string[];
+  start_time: string;
+  end_time: string;
+  exclude_reservation_id?: string;
+}
+
+// One span a device is held, back-to-back bookings joined, not clipped by the
+// window asked about. An admin's answer also names the holding reservations
+// (`reservation_ids`); the UI never reads or shows them (RES-AVAIL-5).
+export interface BusyRun {
+  start_time: string;
+  end_time: string;
+}
+
+export interface DeviceAvailability {
+  device_id: string;
+  exclusive: boolean;
+  free: boolean;
+  // The end of the last run when busy (it may be after the window), else null.
+  free_at: string | null;
+  // True when the device may stay held past free_at (RES-AVAIL-2).
+  free_at_is_lower_bound: boolean;
+  busy: BusyRun[];
+}
+
+export interface AvailabilityResponse {
+  start_time: string;
+  end_time: string;
+  devices: DeviceAvailability[];
+}
+
 // POST /ai/classify-purpose/preview request body (issue #646 phase 2). Sent
 // from the create-reservation modal; every optional signal is null rather
 // than omitted when unavailable, matching the fixed contract.

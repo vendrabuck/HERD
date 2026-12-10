@@ -1,0 +1,182 @@
+"""Playwright e2e test: the reservation dialogs show when a booked device is free (issue #1939).
+
+A device another reservation holds later in an ACTIVE reservation's remaining window
+is free in inventory now (a future booking holds nothing until it starts, RES-HOLD-1),
+so only `POST /reservations/availability` can say it is busy. The test books such a
+device for a future window, then:
+
+- opens the ACTIVE reservation's Edit devices dialog (`Edit Resources`), searches for
+  the device, and sees it marked `Busy`, `free from <the booking's end>`, with no
+  `Add <name>` control (RES-AVAIL-8);
+- opens the create dialog from a topology holding the device (`Reserve Topology`),
+  types a window that overlaps the booking, and sees the device listed under `Busy in
+  this window` with the same free time (RES-AVAIL-8); it creates nothing.
+
+Each UI verdict is read back through the API: the same availability question, asked
+as the admin, answers the device busy with `free_at` equal to the booking's end.
+
+Everything the test reads is created here through the API (`tests/e2e/editor_lab.py`:
+a no-op Management driver, templates, two PHYSICAL devices with no cables), so it
+never depends on, or skips for, what the stack holds. Times are typed and rendered in
+the browser's own zone: the datetime-local values and the expected free time are
+computed in the page (the issue #1100 trap), never on the host. Teardown cancels both
+reservations, deletes the topology through the checked helper, then the lab's devices,
+templates, and driver; a run leaves two CANCELLED reservation rows.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from playwright.sync_api import expect
+
+from .conftest import HOST_BASE_URL, pw_login, pw_token
+from .editor_checks import wait_canvas_ready
+from .editor_lab import Cleanup, Lab, StackApi, device_node
+
+pytestmark = pytest.mark.timeout(180)
+
+WAIT_MS = 15_000
+
+# The ISO instant as the browser renders a reservation time (toLocaleString in its
+# zone), and as a datetime-local value with no seconds part (issue #1100).
+_LOCALE_JS = "(iso) => new Date(iso).toLocaleString()"
+_LOCAL_INPUT_JS = """(iso) => {
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}"""
+
+
+def _book(lab: Lab, cleanup: Cleanup, device_id: str, start: datetime, end: datetime) -> dict:
+    reservation = lab.api.call(
+        "POST",
+        "/reservations/",
+        json={
+            "device_ids": [device_id],
+            "purpose": lab.name(f"res-{uuid.uuid4().hex[:6]}"),
+            "start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+        },
+    ).json()
+    cleanup.reservation_ids.append(reservation["id"])
+    return reservation
+
+
+def _instant(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _availability(lab: Lab, device_id: str, start: str, end: str) -> dict:
+    answer = lab.api.call(
+        "POST",
+        "/reservations/availability",
+        json={"device_ids": [device_id], "start_time": start, "end_time": end},
+    ).json()
+    (entry,) = answer["devices"]
+    return entry
+
+
+@pytest.fixture
+def booked(pw_page):
+    """An ACTIVE reservation of device a for three hours, and a PENDING booking of
+    device b one hour from now for one hour, inside that window."""
+    pw_login(pw_page)
+    token = pw_token(pw_page)
+    assert token, "no access token in localStorage after the sign-in"
+    lab = Lab(StackApi(token), "avail")
+    cleanup = Cleanup(lab.api)
+    try:
+        lab.build(cables=0)
+        now = datetime.now(timezone.utc)
+        active = _book(lab, cleanup, lab.a.id, now, now + timedelta(hours=3))
+        assert active["status"] == "ACTIVE", active["status"]
+        future = _book(lab, cleanup, lab.b.id, now + timedelta(hours=1), now + timedelta(hours=2))
+        assert future["status"] == "PENDING", future["status"]
+        yield lab, cleanup, active, future
+    finally:
+        try:
+            cleanup.close()
+        finally:
+            lab.teardown()
+
+
+def test_edit_devices_shows_a_device_booked_later_in_the_window_as_busy(pw_page, booked):
+    page = pw_page
+    lab, _cleanup, active, future = booked
+    free_from = "free from " + page.evaluate(_LOCALE_JS, future["end_time"])
+
+    page.goto(f"{HOST_BASE_URL}/reservations")
+    open_name = f"{active['id'][:8]}, open reservation: {active['purpose']}"
+    page.get_by_role("button", name=open_name, exact=True).click()
+    detail = page.locator("dialog[open]")
+    expect(detail).to_have_accessible_name("Reservation", timeout=WAIT_MS)
+    detail.get_by_role("button", name="Edit Resources", exact=True).click()
+
+    dialog = page.locator("dialog[open]").filter(has_text="Edit Reservation Devices")
+    expect(dialog).to_have_count(1, timeout=WAIT_MS)
+    dialog.get_by_role("textbox", name="Search available devices", exact=True).fill(lab.b.name)
+    row = dialog.locator("div").filter(has_text=lab.b.name).filter(has_text=free_from).last
+    expect(row).to_be_visible(timeout=WAIT_MS)
+    expect(row.get_by_text("Busy", exact=True)).to_be_visible()
+    expect(dialog.get_by_role("button", name=f"Add {lab.b.name}", exact=True)).to_have_count(0)
+    # The busy row is a disabled control named for the device, busy, and its free time.
+    busy_name = f"{lab.b.name}: busy in this window, {free_from}"
+    busy_row = dialog.get_by_role("button", name=busy_name, exact=True)
+    expect(busy_row).to_have_attribute("aria-disabled", "true")
+
+    # Read-back: the window the dialog asks about is [now, the active end).
+    entry = _availability(
+        lab,
+        lab.b.id,
+        datetime.now(timezone.utc).isoformat(),
+        active["end_time"],
+    )
+    assert entry["free"] is False, entry
+    assert _instant(entry["free_at"]) == _instant(future["end_time"]), (entry, future)
+    assert "reservation_ids" not in entry  # the admin's holders sit on the runs, never here
+
+
+def test_the_create_dialog_lists_a_device_booked_in_the_typed_window(pw_page, booked):
+    page = pw_page
+    lab, cleanup, _active, future = booked
+    free_from = "free from " + page.evaluate(_LOCALE_JS, future["end_time"])
+    topology_id = cleanup.topology(
+        lab.name("topo"), {"nodes": [device_node("n-b", lab.b, 200, 200)], "edges": []}
+    )
+    # A window that starts half an hour into the booking and runs one hour.
+    start_iso = (_instant(future["start_time"]) + timedelta(minutes=30)).isoformat()
+    start_local = page.evaluate(_LOCAL_INPUT_JS, start_iso)
+    end_local = page.evaluate(
+        _LOCAL_INPUT_JS,
+        (datetime.fromisoformat(start_iso) + timedelta(hours=1)).isoformat(),
+    )
+
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+    wait_canvas_ready(page)
+    page.get_by_role("button", name="Reserve Topology (1 device)", exact=True).click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog).to_have_accessible_name("Create Reservation", timeout=WAIT_MS)
+    dialog.locator("#res-start").fill(start_local)
+    dialog.locator("#res-end").fill(end_local)
+
+    busy = dialog.get_by_role("list", name="Busy in this window", exact=True)
+    expect(busy.get_by_role("listitem")).to_have_count(1, timeout=WAIT_MS)
+    item = busy.get_by_role("listitem")
+    expect(item.get_by_text(lab.b.name, exact=True)).to_be_visible()
+    expect(item.get_by_text("Busy", exact=True)).to_be_visible()
+    expect(item.get_by_text(free_from, exact=True)).to_be_visible()
+
+    # Read-back: the same question through the API.
+    window_start = page.evaluate("(v) => new Date(v).toISOString()", start_local)
+    window_end = page.evaluate("(v) => new Date(v).toISOString()", end_local)
+    entry = _availability(lab, lab.b.id, window_start, window_end)
+    assert entry["free"] is False, entry
+    assert _instant(entry["free_at"]) == _instant(future["end_time"]), (entry, future)
+
+    # Nothing is booked from the dialog.
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    expect(page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
