@@ -131,6 +131,20 @@ def test_an_initiator_the_table_does_not_classify_writes_nothing(monkeypatch):
         activity_kind(RunInitiator.WIRING)
 
 
+async def test_an_unclassified_initiator_leaves_no_run_pending_in_the_session(monkeypatch):
+    """`create_execution_run` classifies the initiator before it adds the row, so the
+    KeyError leaves the caller's session without a pending run: a later commit of that
+    session writes no run without its event."""
+    monkeypatch.delitem(INITIATOR_KINDS, RunInitiator.WIRING)
+    async with TestSessionLocal() as session:
+        with pytest.raises(KeyError):
+            await create_execution_run(session, **_write_kwargs(), initiator="wiring")
+        assert [obj for obj in session.new if isinstance(obj, ExecutionRun)] == []
+        await session.commit()
+    assert await _runs() == []
+    assert await _events() == []
+
+
 @pytest.mark.parametrize("value", WRITABLE)
 @pytest.mark.parametrize("with_reservation", [True, False], ids=["reservation", "none"])
 async def test_a_run_stages_one_event_exactly_when_its_initiator_is_counted(
@@ -320,19 +334,26 @@ async def test_an_internal_execute_stages_one_scheduled_apply_event(client):
     assert MARKER not in json.dumps(events[0].payload)
 
 
-async def test_a_retry_stages_one_retry_event_for_its_reservation(client):
+@pytest.mark.parametrize("original_initiator", WRITABLE)
+async def test_a_retry_stages_one_retry_event_for_its_reservation(client, original_initiator):
+    """A retry counts as `run_retry` whatever the retried run's own initiator was: a
+    retried health-poll or wiring run counts, though the run it retries did not."""
     reservation_id = uuid.uuid4()
     async with TestSessionLocal() as session:
         original = await create_execution_run(
             session,
             **_write_kwargs(device_id=DEVICE_ID, reservation_id=reservation_id),
-            initiator=RunInitiator.HEALTH_POLL,
+            initiator=original_initiator,
+            retried_by=uuid.uuid4() if original_initiator == "retry" else None,
         )
         await ex_service.update_execution_run(session, original, "FAILED", error="boom")
-    assert await _events() == []
+    staged = await _events()
+    assert _kinds(staged) == (
+        [EXPECTED[original_initiator]] if EXPECTED[original_initiator] else []
+    )
     resp = await client.post(f"/runs/{original.id}/retry", headers=_bearer())
     assert resp.status_code == 200, resp.text
-    events = await _events()
+    events = [e for e in await _events() if e.id not in {s.id for s in staged}]
     assert _kinds(events) == ["run_retry"]
     assert parse_activity_event(events[0].payload).reservation_id == reservation_id
 

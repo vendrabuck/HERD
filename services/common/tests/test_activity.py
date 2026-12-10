@@ -25,6 +25,9 @@ EVENT_ID = uuid.UUID("6f0e8c7a-3333-4a2b-9c3d-000000000003")
 AT = datetime(2026, 12, 9, 10, 59, 59, 999999, tzinfo=timezone.utc)
 # Text no refusal may ever quote.
 MARKER = "marker-value-0b7e"
+# A JSON number of 32 decimal digits: as text it would read as the 32 hex digits of a
+# UUID, so only the parser's string check refuses it.
+HEX_DIGITS_NUMBER = 12345678901234567890123456789012
 
 
 def _delivered(**overrides) -> dict:
@@ -135,11 +138,20 @@ REFUSALS = {
     "event null": (_delivered(event=None), activity.WRONG_EVENT),
     "bad event_id": (_delivered(event_id=MARKER), activity.BAD_EVENT_ID),
     "event_id null": (_delivered(event_id=None), activity.BAD_EVENT_ID),
+    "event_id 32-digit number": (_delivered(event_id=HEX_DIGITS_NUMBER), activity.BAD_EVENT_ID),
     "bad device_id": (_delivered(device_id=MARKER), activity.BAD_DEVICE_ID),
     "device_id number": (_delivered(device_id=12345), activity.BAD_DEVICE_ID),
     "device_id null": (_delivered(device_id=None), activity.BAD_DEVICE_ID),
+    "device_id 32-digit number": (
+        _delivered(device_id=HEX_DIGITS_NUMBER),
+        activity.BAD_DEVICE_ID,
+    ),
     "bad reservation_id": (_delivered(reservation_id=MARKER), activity.BAD_RESERVATION_ID),
     "reservation_id list": (_delivered(reservation_id=[MARKER]), activity.BAD_RESERVATION_ID),
+    "reservation_id 32-digit number": (
+        _delivered(reservation_id=HEX_DIGITS_NUMBER),
+        activity.BAD_RESERVATION_ID,
+    ),
     "unknown kind": (_delivered(kind=MARKER), activity.BAD_KIND),
     "kind of a poll": (_delivered(kind="health_poll"), activity.BAD_KIND),
     "kind upper case": (_delivered(kind="RUN_USER"), activity.BAD_KIND),

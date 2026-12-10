@@ -4,8 +4,14 @@ RES-ACTIVITY-8, CFG-RUN-11).
 - An execute through the API, naming the caller's reservation, reaches reservations
   through execution's outbox, HERD_EXECUTION, and the activity consumer: the
   reservation's `active_device_hours` becomes at least 1 within a bound.
-- A reservation whose device only the health poll touches stays at 0 after a poll ran.
 - An early release ends the measured window at the release time.
+- Another user reads 404 `Reservation not found`; an admin reads the figures.
+
+That a health poll stages no event is pinned at unit level only (the reservations
+spec's test coverage map names the tests). The scheduler polls only the devices of a
+registry it refreshes every `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (300 s by default)
+and pushes a due device it does not know yet that far ahead, so a new device can wait
+about that long for its first poll, far past any bound this suite can afford.
 
 Teardown contract (docs/specs/TESTING.md): every reservation is cancelled or released
 in a `finally` before its device fixture deletes the device.
@@ -92,38 +98,6 @@ async def test_an_execute_counts_and_an_early_release_ends_the_window(admin_clie
     finally:
         if not released:
             await admin_client.delete(f"/reservations/{reservation['id']}")
-
-
-@pytest.mark.timeout(150)
-async def test_a_device_only_the_health_poll_touches_stays_at_zero(admin_client, fresh_device):
-    reservation = await _book(admin_client, fresh_device["id"])
-    try:
-        update = await admin_client.put(
-            f"/inventory/devices/{fresh_device['id']}", json={"poll_interval_seconds": 30}
-        )
-        assert update.status_code == 200, update.text
-        deadline = time.monotonic() + 100
-        polled = 0
-        while polled == 0 and time.monotonic() < deadline:
-            await asyncio.sleep(2)
-            runs = await admin_client.get(
-                "/execution/runs",
-                params={"device_id": fresh_device["id"], "initiator": "health_poll"},
-            )
-            assert runs.status_code == 200, runs.text
-            polled = runs.json()["total"]
-        assert polled >= 1, "no health poll ran on the device within the bound"
-        # Past the relay and the consumer's wait, so a counted poll would have landed.
-        await asyncio.sleep(12)
-        body = await _activity(admin_client, reservation["id"])
-        assert body["measured"] is True
-        assert body["active_device_hours"] == 0, body
-        assert body["reserved_device_hours"] >= 1
-    finally:
-        await admin_client.put(
-            f"/inventory/devices/{fresh_device['id']}", json={"poll_interval_seconds": None}
-        )
-        await admin_client.delete(f"/reservations/{reservation['id']}")
 
 
 async def test_another_user_reads_404_and_an_admin_reads_it(

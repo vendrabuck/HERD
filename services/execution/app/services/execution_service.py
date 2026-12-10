@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.execution_command import ExecutionCommand
 from app.models.execution_run import ExecutionRun, RunInitiator
-from app.services.activity_events import stage_run_activity
+from app.services.activity_events import activity_kind, stage_run_activity
 from app.services.driver_loader import (
     DriverPackageError,
     driver_load_failure_text,
@@ -69,14 +69,20 @@ async def create_execution_run(
     event in the same transaction, its `occurred_at` the row's `created_at` (issue
     #1944, CFG-RUN-11). A value outside
     `RunInitiator`, and `unknown` (the value only migration 0027 writes), raise
-    ValueError before anything is written. `retried_by` is the retrying admin's id,
-    given exactly when the initiator is `retry`; anything else raises ValueError.
+    ValueError before anything is written; a value `INITIATOR_KINDS` does not classify
+    raises KeyError before the row is added to the session. `retried_by` is the
+    retrying admin's id, given exactly when the initiator is `retry`; anything else
+    raises ValueError.
     """
     initiator = RunInitiator(initiator)
     if initiator is RunInitiator.UNKNOWN:
         raise ValueError("a run's initiator must name what started it, not 'unknown'")
     if (initiator is RunInitiator.RETRY) != (retried_by is not None):
         raise ValueError("retried_by is given exactly when the initiator is 'retry'")
+    # Classified before the row is added to the session: an initiator the table does
+    # not name raises KeyError here and leaves no run pending in the caller's session
+    # (issue #1944, CFG-RUN-11).
+    kind = activity_kind(initiator)
     input_params = dict(input_params)
     # The keyword arguments are kept for queryability in a MASKED form only
     # (herd_common.config_redaction): a `configure` call's arguments are the
@@ -125,7 +131,7 @@ async def create_execution_run(
     # at all; a run whose initiator is not counted stages nothing.
     await stage_run_activity(
         db,
-        initiator=initiator,
+        kind=kind,
         device_id=device_id,
         reservation_id=reservation_id,
         occurred_at=created_at,

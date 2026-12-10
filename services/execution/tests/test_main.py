@@ -176,9 +176,9 @@ async def test_ensure_execution_stream_failure_says_activity_events_wait_in_the_
 
     assert _main_warnings(caplog) == [
         "JetStream stream HERD_EXECUTION could not be created or updated (RuntimeError); "
-        "the connection is kept, so activity events publish if the stream exists, and "
-        "while it is missing they wait in the outbox and the relay retries them every "
-        "tick"
+        "the connection is kept; while the stream is missing, the outbox relay stops at "
+        "the oldest unpublished activity event and retries it every tick, and every "
+        "later execution event waits behind it"
     ]
     assert "tok3n-value" not in caplog.text
     assert app.state.nats is mock_nc

@@ -14,13 +14,18 @@ Against a real Postgres, at the chain's head, with rows the test does not own:
   same device and every foreign row are untouched.
 - The read: the figures for one reservation on the real `timestamptz` and native
   status enum, and its ledger read served by the primary key with sequential scans off.
+- The write's plans: on a dense ledger (3,000 reservations of their own, 30,000
+  ledger rows, fresh statistics, the planner's settings untouched), the statements
+  `record_activity` sends for one event, captured from the cursor and explained with
+  their own parameters: the attribution read reaches `reservation_devices` by its
+  device index and `reservations` by its primary key, the upsert reads no ledger row,
+  and no plan holds a sequential scan.
 - The cost (the issue's Load line): the consumer's per-event write (`handle_event`:
   the attribution read, one upsert, one commit) costs CPU time linear in the number of
   events, measured with the project's `growth_ratios` at 1,000 and 10,000 events and a
   bound of 20 for that tenfold step (linear work about 10, a quadratic part dominant at
-  10,000 about 100). It is CPU time of this process (`time.process_time`): the
-  client's work per event, not the server's, so a server-side cost that grows with the
-  ledger (a lost primary key) is not what it sees; the plan check above covers that.
+  10,000 about 100). See that test's docstring for what the bound does and does not
+  see; the server's side is what the two plan checks cover.
 
 Env contract identical to test_reservation_status_cas_live_pg.py:
     HERD_TEST_PG_DSN        SQLAlchemy asyncpg DSN of the database to use. Unset or
@@ -373,8 +378,114 @@ async def test_the_ledger_read_is_served_by_the_primary_key(pg_engine):
     assert "Seq Scan on device_activity_hours" not in plan, plan
 
 
+# The dense data the write-path plan check seeds under its own user: one device per
+# reservation, each reservation ten hours long, ten ledger rows each.
+_DENSE_RESERVATIONS = 3000
+_DENSE_HOURS = 10
+
+
+async def test_the_write_is_served_by_indexes_on_a_dense_ledger(pg_engine):
+    """The consumer's write path, as the code sends it, on a dense ledger: the
+    statements `record_activity` executes for one event (with a reservation id, and
+    without one) are captured from the cursor and explained with their own parameters,
+    the planner's statistics fresh (ANALYZE) and its settings untouched. No plan holds
+    a sequential scan of any table; the attribution read reaches `reservation_devices`
+    through its device index and `reservations` through its primary key, so it reads
+    the rows of one device and of the reservations holding it, whatever the size of
+    either table; the upsert reads no ledger row, its only index use being its
+    arbiter, the primary key. Then the shape: exactly the attribution read and one
+    upsert per event."""
+    from sqlalchemy import event as sa_event
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2024, 1, 1, tzinfo=UTC)
+    devices = [uuid.uuid4() for _ in range(_DENSE_RESERVATIONS)]
+    rids = [uuid.uuid4() for _ in range(_DENSE_RESERVATIONS)]
+    try:
+        async with sessions() as s:
+            s.add_all(
+                Reservation(
+                    id=rid,
+                    user_id=user_id,
+                    owner_name="live",
+                    device_ids=[device],
+                    topology_type=TopologyType.PHYSICAL,
+                    purpose="activity live dense",
+                    start_time=base + timedelta(hours=_DENSE_HOURS * i),
+                    end_time=base + timedelta(hours=_DENSE_HOURS * (i + 1)),
+                    status=ReservationStatus.COMPLETED,
+                )
+                for i, (rid, device) in enumerate(zip(rids, devices, strict=True))
+            )
+            await s.flush()
+            await s.execute(
+                text(
+                    "INSERT INTO device_activity_hours (reservation_id, device_id,"
+                    " hour_start, first_at, last_at) SELECT r.id, d.device_id, r.start_time"
+                    " + g * interval '1 hour', r.start_time + g * interval '1 hour',"
+                    " r.start_time + g * interval '1 hour' FROM reservations r JOIN"
+                    " reservation_devices d ON d.reservation_id = r.id CROSS JOIN"
+                    " generate_series(0, :last) g WHERE r.user_id = :u"
+                ),
+                {"u": user_id, "last": _DENSE_HOURS - 1},
+            )
+            await s.commit()
+        async with pg_engine.connect() as conn:
+            await conn.execute(
+                text("ANALYZE reservations, reservation_devices, device_activity_hours")
+            )
+            await conn.commit()
+
+        middle = _DENSE_RESERVATIONS // 2
+        at = base + timedelta(hours=_DENSE_HOURS * middle + 3, minutes=30)
+        sent: list[tuple[str, tuple]] = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            sent.append((statement, tuple(parameters)))
+
+        plans: list[list[str]] = []
+        for named in (rids[middle], None):
+            sent.clear()
+            sa_event.listen(pg_engine.sync_engine, "before_cursor_execute", capture)
+            try:
+                async with sessions() as s:
+                    written = await record_activity(s, _event(devices[middle], at, named))
+                    await s.rollback()
+            finally:
+                sa_event.remove(pg_engine.sync_engine, "before_cursor_execute", capture)
+            assert written == [rids[middle]]
+            event_plans = []
+            async with pg_engine.connect() as conn:
+                for statement, parameters in sent:
+                    rows = await conn.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+                    event_plans.append("\n".join(r[0] for r in rows))
+                await conn.rollback()
+            for plan in event_plans:
+                assert "Seq Scan" not in plan, plan
+            plans.append(event_plans)
+        for read, upsert in plans:
+            assert "using ix_reservation_devices_device_id on reservation_devices" in read, read
+            assert "using reservations_pkey on reservations" in read, read
+            assert "Insert on device_activity_hours" in upsert, upsert
+            assert "Conflict Arbiter Indexes: device_activity_hours_pkey" in upsert, upsert
+    finally:
+        await _cleanup(sessions, user_id)
+
+
 def test_the_per_event_write_costs_cpu_time_linear_in_the_events():
-    """The issue's Load line: 1,000 then 10,000 events through `handle_event`."""
+    """The issue's Load line: 1,000 then 10,000 events through `handle_event`.
+
+    What the bound sees: CPU time of this test process (`time.process_time`) for the
+    whole batch, that is the client's work per event (building and compiling the
+    statements, asyncpg's encoding and decoding, the handler's own Python), so a
+    client-side cost that grows with the number of events fails it. What it does not
+    see: anything the Postgres server does (planning, index and heap access, writes,
+    lock waits) and wall-clock time, so a server-side cost that grows with the ledger,
+    a statement that scans it for example, passes it; the plan checks
+    (`test_the_ledger_read_is_served_by_the_primary_key`,
+    `test_the_write_is_served_by_indexes_on_a_dense_ledger`) cover that side, by plan
+    shape and not by time."""
     user_id = uuid.uuid4()
     devices = [uuid.uuid4() for _ in range(50)]
     start = datetime(2025, 1, 1, tzinfo=UTC)

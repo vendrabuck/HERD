@@ -259,7 +259,12 @@ async def test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for
 
 
 async def test_attribution_reads_one_statement_of_this_schema_only():
-    """One read joining `reservations` to `reservation_devices`, nothing else."""
+    """One read, and the set of tables it names is exactly `reservations` and
+    `reservation_devices`: the order the join is written in is free, a second table of
+    the service's metadata or a second statement is not."""
+    import re
+
+    from app.database import Base
     from sqlalchemy import event as sa_event
 
     from tests._harness import engine
@@ -278,7 +283,9 @@ async def test_attribution_reads_one_statement_of_this_schema_only():
     finally:
         sa_event.remove(engine.sync_engine, "before_cursor_execute", record)
     (statement,) = statements
-    assert "FROM reservations JOIN reservation_devices" in statement
+    tables = {table.name for table in Base.metadata.tables.values()}
+    named = {name for name in tables if re.search(rf"(?<![\w.]){re.escape(name)}(?!\w)", statement)}
+    assert named == {"reservations", "reservation_devices"}, statement
 
 
 # --- the idempotent write (RES-ACTIVITY-5) ------------------------------------------

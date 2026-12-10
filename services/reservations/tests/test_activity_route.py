@@ -8,6 +8,7 @@ ledger began; `scope` is the fixed text, byte for byte; no field names a user.
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -194,6 +195,41 @@ async def test_an_early_release_ends_the_window_at_the_release(make_client):
     assert datetime.fromisoformat(body["window_end"]) == released
     # Hours 10:00 and 11:00 meet [10:00, 11:10); the 13:00 row is outside.
     assert (body["reserved_device_hours"], body["active_device_hours"]) == (2, 2)
+
+
+async def test_an_active_reservation_is_measured_up_to_the_requests_clock(make_client):
+    """The route measures `W` up to the clock it reads for the request, never up to
+    the booked end: an ACTIVE reservation booked for days more ends its window between
+    two clock reads taken around the request, and R counts only the hours up to then.
+    A ledger row in a later hour of the booking is not counted."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    before = datetime.now(UTC)
+    # Three whole hours before the hour the request starts in.
+    start = before.replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)
+    rid = await _seed(
+        devices=[a, b],
+        status=ReservationStatus.ACTIVE,
+        start=start,
+        end=start + timedelta(days=4),
+        hours={a: [0, 3, 30], b: [1]},
+    )
+    resp = await _get(make_client, rid, _payload(OWNER))
+    after = datetime.now(UTC)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    window_end = datetime.fromisoformat(body["window_end"])
+    assert before <= window_end <= after
+    assert datetime.fromisoformat(body["window_start"]) == start
+
+    def hours_up_to(at: datetime) -> int:
+        return math.ceil((at - start) / timedelta(hours=1))
+
+    # Four hours (eight device-hours) when the request stays inside the hour it
+    # started in, five when the clock crosses into the next hour between the reads.
+    assert body["reserved_device_hours"] == 2 * hours_up_to(window_end)
+    assert body["reserved_device_hours"] in {2 * hours_up_to(before), 2 * hours_up_to(after)}
+    # Hours 0 and 3 of `a` and hour 1 of `b`; hour 30 lies past the request.
+    assert body["active_device_hours"] == 3
 
 
 async def test_the_answer_carries_the_long_running_declaration(make_client):

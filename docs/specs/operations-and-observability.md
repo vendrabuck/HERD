@@ -1516,10 +1516,15 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   consumer has connected (also when the consumer's durable setup then failed); a failed
   declaration is logged with the exception class name only and the service keeps
   running: `JetStream stream HERD_EXECUTION could not be created or updated (<class>);
-  the connection is kept, so activity events publish if the stream exists, and while it
-  is missing they wait in the outbox and the relay retries them every tick`.
-  Reservations' activity consumer checks it with `ensure_stream_exists` through the
-  runtime (OPS-NATS-5). \
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished activity event and retries it every tick, and every later
+  execution event waits behind it`. That is what the relay does: it publishes
+  execution's outbox oldest row first and ends its pass at a failed publish
+  (OPS-OUTBOX-4, OPS-OUTBOX-6), so while `HERD_EXECUTION` is missing the outbox waits at
+  its oldest unpublished row once that row is an activity event, and every execution
+  event staged after it, `HERD_HEALTH`'s included, waits behind it until the stream
+  exists. Reservations' activity consumer checks the stream with `ensure_stream_exists`
+  through the runtime (OPS-NATS-5). \
   Enforced in: `services/execution/app/main.py` (`_ensure_execution_stream`, `_start_consumer_and_streams`) \
   Pinned by: `services/execution/tests/test_main.py` (`test_ensure_execution_stream_binds_the_activity_stream`, `test_ensure_execution_stream_is_a_no_op_without_nats`, `test_ensure_execution_stream_failure_says_activity_events_wait_in_the_outbox`, `test_lifespan_starts_consumer_immediately_when_schema_ready`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
 - **OPS-NATS-5.** A service that only consumes a stream checks it with `stream_info` and
@@ -1544,8 +1549,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 - **OPS-NATS-9.** `NATS_NAK_BACKOFF_SECONDS` is a comma-separated list of non-negative
   integers (default `1,5,15,60,120`); an empty list, an empty entry, a non-integer, or a
   negative entry refuses to load, naming the entry. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
-  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`); `services/reservations/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/reservations/tests/test_activity_consumer.py` (`test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`)
 - **OPS-NATS-17.** A `NATS_NAK_BACKOFF_SECONDS` value that is not text (a number, list,
   object, boolean, or null handed to Settings; in `config.json` a null is unset) refuses
   to load with one pydantic `ValidationError` located at `nats_nak_backoff_seconds`,
@@ -3587,7 +3592,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
 | a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
-| a service refuses to load its settings, naming the setting and the bad entry, or the value below 2 | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings: for a bad `NATS_NAK_BACKOFF_SECONDS` entry naming the setting and the entry, for `NATS_ACK_WAIT_SECONDS` below 2 with `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which holds no value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
 | a service refuses to load its settings with `Input should be a valid string` at `nats_nak_backoff_seconds` | a `NATS_NAK_BACKOFF_SECONDS` in `config.json` that is a number, list, object, or boolean | OPS-NATS-17 |
 
 ## 10. Interactions with other services
@@ -3636,8 +3641,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `OUTBOX_WAKE_ON_WRITE` | `true` | Wake the relay on commit through Postgres notifications (OPS-OUTBOX-9) |
 | `NATS_URL` | `nats://nats:4222` | Broker address |
 | `NATS_STREAM_MAX_AGE_SECONDS` (reservations, execution) | `604800` | Retention of the owned streams; 0 means none; a whole number, `0` to `9223372036`, bounded in `herd_common` (OPS-NATS-3) |
-| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
-| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
+| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration, reservations) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
+| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration, reservations) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
 | `HEALTH_POLL_SCHEDULER_ENABLED` (execution) | `true` | Run the scheduler (OPS-POLL-1) |
 | `HEALTH_POLL_SCHEDULER_TICK_SECONDS` | `30` | Tick length; the poll floor (`inventory.md`, INV-POLL-2) |
 | `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` | `300` | Registry refresh period (OPS-POLL-2) |

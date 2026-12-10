@@ -1950,7 +1950,9 @@ changes nothing, and an action HERD makes on its own (a health poll, a wiring
 reconcile, a dynamic-instance step, a device check) never counts. The counted actions
 reach this service as execution's `device.activity` events (`device-configuration.md`,
 CFG-RUN-11): a run a person or an API token started, a scheduled apply firing, and an
-admin's retry, failed and dry runs included. HERD has no console or SSH proxy and
+admin's retry, failed and dry runs included. A retry counts as `run_retry` whatever
+the retried run's own initiator was: a retried wiring or health-poll run counts, though
+the run it retries did not. HERD has no console or SSH proxy and
 reads no counters from devices, so a session opened directly on a device is not seen,
 and the answer says so.
 
@@ -1980,10 +1982,11 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   that counts activity, holds the device, and whose real window holds the time: at most
   one for an exclusive device, possibly several for a non-exclusive one (RES-CONFLICT-3),
   each bounded by its own R (by decision, issue #1944 open question 2). The attribution
-  is one read of `reservations` joined to `reservation_devices` in this schema; it calls
-  no other service. \
+  is one read of `reservations` joined to `reservation_devices` in this schema, which
+  reaches `reservation_devices` by its device index and `reservations` by its primary
+  key; it calls no other service. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`attributed_reservations`) \
-  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`, `test_attribution_reads_one_statement_of_this_schema_only`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`)
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`, `test_attribution_reads_one_statement_of_this_schema_only`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_write_is_served_by_indexes_on_a_dense_ledger`)
 - **RES-ACTIVITY-4.** An event's hour is its `occurred_at` converted to UTC
   (`to_utc_instant`) and truncated to the hour: 10:59:59.999999 and 11:00:00 are two
   hours. \
@@ -1992,10 +1995,11 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
 - **RES-ACTIVITY-5.** Each attributed reservation gets one `INSERT ... ON CONFLICT` on
   `(reservation_id, device_id, hour_start)` that keeps the earliest `first_at` and the
   latest `last_at`; the table has no counter, so the same event delivered twice, or
-  sent from many sessions at once, leaves one row as it was. A write touches no other
-  reservation's rows. \
+  sent from many sessions at once, leaves one row as it was. The upsert reaches the
+  ledger only through its primary key, its conflict arbiter, and scans no table. A
+  write touches no other reservation's rows. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`record_activity`, `_upsert`); `services/reservations/app/models/activity_ledger.py` (`DeviceActivityHour`) \
-  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_the_same_event_twice_leaves_one_row_unchanged`, `test_events_in_one_hour_keep_the_earliest_and_the_latest`, `test_another_reservations_rows_are_untouched`, `test_a_deleted_reservation_takes_its_rows_with_it`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_migration_0024_on_a_used_database`, `test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row`, `test_the_per_event_write_costs_cpu_time_linear_in_the_events`)
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_the_same_event_twice_leaves_one_row_unchanged`, `test_events_in_one_hour_keep_the_earliest_and_the_latest`, `test_another_reservations_rows_are_untouched`, `test_a_deleted_reservation_takes_its_rows_with_it`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_migration_0024_on_a_used_database`, `test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row`, `test_the_write_is_served_by_indexes_on_a_dense_ledger`, `test_the_per_event_write_costs_cpu_time_linear_in_the_events`)
 - **RES-ACTIVITY-6.** The durable `reservations-execution-activity` on `HERD_EXECUTION`,
   filter `herd.execution.*`, runs on the shared runtime (OPS-NATS-16) behind the schema
   gate, on a connection of its own, never the outbox relay's `app.state.nats`, with
@@ -2032,11 +2036,17 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   seen`. No field names a user or ranks anything, and no list or the calendar carries
   the figures. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_activity`, `_load_owned_or_admin`); `services/reservations/app/schemas/reservation.py` (`ReservationActivity`, `DeviceActivity`); `services/reservations/app/services/activity_service.py` (`ACTIVITY_SCOPE`) \
-  Pinned by: `services/reservations/tests/test_activity_route.py` (`test_the_owner_reads_the_figures_of_a_seeded_ledger`, `test_an_admin_reads_any_reservation`, `test_anyone_else_gets_the_answer_an_unknown_id_gets`, `test_a_status_that_never_held_its_devices_is_not_measured`, `test_a_reservation_that_ended_before_the_ledger_began_is_not_measured`, `test_an_early_release_ends_the_window_at_the_release`, `test_the_answer_carries_the_long_running_declaration`, `test_neither_the_calendar_nor_any_list_carries_the_figures`); `tests/integration/test_reservation_activity.py` (`test_an_execute_counts_and_an_early_release_ends_the_window`, `test_a_device_only_the_health_poll_touches_stays_at_zero`, `test_another_user_reads_404_and_an_admin_reads_it`)
+  Pinned by: `services/reservations/tests/test_activity_route.py` (`test_the_owner_reads_the_figures_of_a_seeded_ledger`, `test_an_admin_reads_any_reservation`, `test_anyone_else_gets_the_answer_an_unknown_id_gets`, `test_a_status_that_never_held_its_devices_is_not_measured`, `test_a_reservation_that_ended_before_the_ledger_began_is_not_measured`, `test_an_early_release_ends_the_window_at_the_release`, `test_the_answer_carries_the_long_running_declaration`, `test_neither_the_calendar_nor_any_list_carries_the_figures`); `tests/integration/test_reservation_activity.py` (`test_an_execute_counts_and_an_early_release_ends_the_window`, `test_another_user_reads_404_and_an_admin_reads_it`)
 - **RES-ACTIVITY-9.** Known limit, by decision (issue #1944 open question 5): R and A use
   the reservation's current device set. A device removed mid-reservation keeps its
   ledger rows, which stop counting; a device added mid-reservation counts for every
-  hour of `H`, those before it was added included. \
+  hour of `H`, those before it was added included. A reservation cancelled without
+  ever having been `ACTIVE` counts activity like any `CANCELLED` row: its real window
+  is `[start_time, ended_at)` when the cancel came before `end_time`, and it is
+  measured whenever its `W` (RES-ACTIVITY-7) is not empty, so a cancel after its start
+  can leave measured hours and a cancel before it leaves none. Eligibility
+  (RES-ACTIVITY-1) reads the reservation's status when the event is consumed, not when
+  the action happened. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`reservation_activity`, `activity_figures`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_removed_device_stops_counting_and_an_added_one_counts_every_hour`, `test_the_figures_count_only_the_current_device_set`)
 
@@ -2222,13 +2232,21 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 | Unit | `services/reservations/tests/` (in-memory SQLite); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
 | Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_activity_route.py` (httpx against the app), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py`, `test_reservation_long_running.py`, `test_reservation_activity.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
-| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, create, release, a three-device create and release, `create_and_release_several`, and the activity read, `read_activity`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time at 1,000 and 10,000 events) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes; the activity read's row has no p95 budget until the nightly data are refreshed |
+| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, create, release, a three-device create and release, `create_and_release_several`, and the activity read, `read_activity`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time of the test process at 1,000 and 10,000 events, and the write's plans on a dense ledger) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes; the activity read's row has no p95 budget until the nightly data are refreshed |
 | Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py` | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
 
 Not run for this document: nothing here was checked against a running stack. The
 live-Postgres suites, the integration suite, and the browser suite were read, not run.
 The purpose classification integration test needs an AI provider and never runs in CI,
-so RES-PURPOSE-5 to RES-PURPOSE-8 are proven by unit tests only.
+so RES-PURPOSE-5 to RES-PURPOSE-8 are proven by unit tests only. That a health poll
+stages no activity event (`device-configuration.md`, CFG-RUN-11) is pinned at unit
+level only, by `services/execution/tests/test_health_poll_audit.py`
+(`test_poll_runs_are_audited_as_the_nil_user`, which counts every outbox row a poll
+stages) and `services/execution/tests/test_run_activity_events.py`
+(`test_a_run_stages_one_event_exactly_when_its_initiator_is_counted` for `health_poll`),
+and not at integration level: a new device can wait about
+`HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (300 s by default) for its first poll, longer
+than an integration test's bound.
 
 ## 13. Known limits and gaps
 

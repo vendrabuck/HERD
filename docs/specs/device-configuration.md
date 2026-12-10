@@ -1488,15 +1488,19 @@ reservation can list the runs tagged with it.
   classifies every `RunInitiator` value: `user` is counted as `run_user`, `api_token`
   as `run_api_token`, `scheduled_apply` as `run_scheduled_apply`, and `retry` as
   `run_retry`; `health_poll`, `device_check`, `wiring`, `dynamic_instance`, and
-  `unknown` are not counted. A value the table does not name raises KeyError in
-  `activity_kind` and so writes no run. A failed run and a dry run count. The payload
+  `unknown` are not counted. A retry counts as `run_retry` whatever the retried run's
+  own initiator was: a retried wiring or health-poll run counts, though the run it
+  retries did not. A value the table does not name raises KeyError in `activity_kind`,
+  which `create_execution_run` calls before it adds the row to the session, so it
+  writes no run and leaves none pending in the caller's session. A failed run and a
+  dry run count. The payload
   holds exactly the contract's keys (`herd_common.activity`: `event`, `device_id`,
   `reservation_id`, `kind`, `occurred_at`) plus the outbox's `event_id`: the device, the
   run's reservation or null when it names none, the kind, and the row's `created_at` as
   an ISO 8601 UTC time; never the configuration, the run's arguments, output, or
   error, a driver's or a model's text, or a user id. \
   Enforced in: `services/execution/app/services/activity_events.py` (`INITIATOR_KINDS`, `activity_kind`, `stage_run_activity`); `services/execution/app/services/execution_service.py` (`create_execution_run`); `services/common/herd_common/activity.py` (`build_activity_event`, `ActivityKind`, `ACTIVITY_SUBJECT`) \
-  Pinned by: `services/execution/tests/test_run_activity_events.py` (`test_every_initiator_of_the_constraint_is_classified`, `test_an_initiator_the_table_does_not_classify_writes_nothing`, `test_a_run_stages_one_event_exactly_when_its_initiator_is_counted`, `test_unknown_writes_no_run_and_no_event`, `test_a_configure_run_puts_none_of_its_configuration_in_the_event`, `test_occurred_at_is_the_one_clock_read_of_created_at`, `test_a_failed_commit_leaves_neither_the_run_nor_its_event`, `test_an_execute_stages_one_event`, `test_an_internal_execute_stages_one_scheduled_apply_event`, `test_a_retry_stages_one_retry_event_for_its_reservation`, `test_a_device_check_stages_no_event`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`); `services/common/tests/test_activity.py` (`test_the_builder_writes_exactly_the_contract_keys`)
+  Pinned by: `services/execution/tests/test_run_activity_events.py` (`test_every_initiator_of_the_constraint_is_classified`, `test_an_initiator_the_table_does_not_classify_writes_nothing`, `test_an_unclassified_initiator_leaves_no_run_pending_in_the_session`, `test_a_run_stages_one_event_exactly_when_its_initiator_is_counted`, `test_unknown_writes_no_run_and_no_event`, `test_a_configure_run_puts_none_of_its_configuration_in_the_event`, `test_occurred_at_is_the_one_clock_read_of_created_at`, `test_a_failed_commit_leaves_neither_the_run_nor_its_event`, `test_an_execute_stages_one_event`, `test_an_internal_execute_stages_one_scheduled_apply_event`, `test_a_retry_stages_one_retry_event_for_its_reservation`, `test_a_device_check_stages_no_event`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`); `services/common/tests/test_activity.py` (`test_the_builder_writes_exactly_the_contract_keys`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).
