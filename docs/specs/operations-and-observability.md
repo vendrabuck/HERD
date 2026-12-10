@@ -65,7 +65,7 @@ beyond role (secret grants, own-row preferences) are numbered in section 8.
 | Config auth file | The bcrypt hash of the config-page password and whether it was rotated | config | `config_auth.json` on the `herd-config` volume |
 | Alembic stamp | The `alembic_version` row in a service schema; its presence decides whether boot may create tables | each service with a database | each schema |
 | Outbox row | An event staged in the producer's transaction: `id` (also the payload `event_id`), `subject`, `payload`, `created_at`, `published_at`, `attempts` | reservations, execution | each producer's `outbox` table (`OutboxMixin`) |
-| Stream | A JetStream stream: `HERD_RESERVATIONS` (owner reservations), `HERD_HEALTH` (owner execution), `HERD_DLQ` (owner execution) | NATS | the NATS store (`nats-data` volume under `make prod`) |
+| Stream | A JetStream stream: `HERD_RESERVATIONS` (owner reservations), `HERD_HEALTH` (owner execution), `HERD_EXECUTION` (owner execution), `HERD_DLQ` (owner execution) | NATS | the NATS store (`nats-data` volume under `make prod`) |
 | Health status row | One per polled device: `last_status`, `last_polled_at`, `last_run_id`, `consecutive_failures`, `next_poll_at`, `poll_tier`. `device_id` is a bare inventory id | execution | `device_health_status` (`DeviceHealthStatus` in `services/execution/app/models/device_health_status.py`) |
 | Poll registry | The device id to resolved interval map read from inventory, cached in the execution process | execution (cache), inventory (source) | process memory |
 | Secret | A named credential: metadata plus a JSON object of string values encrypted with AES-GCM under a data-encryption key, the secret id and key version bound as associated data | secrets | `secrets` (`Secret` in `services/secrets/app/models/secret.py`) |
@@ -1459,7 +1459,7 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 
 **Surfaces.** `services/common/herd_common/jetstream.py`; the stream declarations in
 `services/reservations/app/main.py` (`HERD_RESERVATIONS`) and
-`services/execution/app/main.py` (`HERD_HEALTH`, `HERD_DLQ`); the `nats` service in
+`services/execution/app/main.py` (`HERD_HEALTH`, `HERD_EXECUTION`, `HERD_DLQ`); the `nats` service in
 `docker-compose.yml` and `docker-compose.override.yml`; the DLQ commands in
 [OPERATIONS.md](../OPERATIONS.md) (Inspecting the NATS DLQ).
 
@@ -1470,10 +1470,12 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   apart, and then raises, so a service whose broker is down at boot logs the failure and
   finishes starting without NATS (about 10 seconds for a refused connection). Once a
   connection is established the reconnect cap is unlimited, so a broker restart never
-  closes it. Reservations and execution, once started without NATS, do not connect
-  later: each stays without the broker until it is restarted. Notifications and
-  integration, on the shared durable-consumer runtime, keep retrying the connect in the
-  background and start their consumers once it succeeds (OPS-NATS-16). \
+  closes it. Execution, and reservations' outbox relay connection, once started
+  without NATS, do not connect later: each stays without the broker until it is
+  restarted. Notifications, integration, and reservations' activity consumer, on the
+  shared durable-consumer runtime, keep retrying the connect in the background and
+  start their consumers once it succeeds (OPS-NATS-16); the activity consumer's
+  connection is its own, never the relay's (RES-ACTIVITY-6). \
   Enforced in: `services/common/herd_common/jetstream.py` (`connect_nats`, `NATS_INITIAL_CONNECT_ATTEMPTS`, `run_durable_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`) \
   Pinned by: `services/common/tests/test_nats_connect.py` (`test_initial_connect_to_a_down_broker_raises_instead_of_hanging`, `test_established_connection_reconnects_past_the_initial_bound`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_starts_without_nats_using_the_real_client`); `services/execution/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`)
 - **OPS-NATS-2.** The owner of a stream declares it with `ensure_stream`: add, and on the
@@ -1508,6 +1510,23 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   and the service keeps running with the connection it has. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
   Pinned by: none
+- **OPS-NATS-18.** Execution owns `HERD_EXECUTION` (`herd.execution.*`, issue #1944),
+  which carries the `device.activity` event on `herd.execution.activity`, and declares it
+  with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS`, as `HERD_HEALTH`, once its
+  consumer has connected (also when the consumer's durable setup then failed); a failed
+  declaration is logged with the exception class name only and the service keeps
+  running: `JetStream stream HERD_EXECUTION could not be created or updated (<class>);
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished activity event and retries it every tick, and every later
+  execution event waits behind it`. That is what the relay does: it publishes
+  execution's outbox oldest row first and ends its pass at a failed publish
+  (OPS-OUTBOX-4, OPS-OUTBOX-6), so while `HERD_EXECUTION` is missing the outbox waits at
+  its oldest unpublished row once that row is an activity event, and every execution
+  event staged after it, `HERD_HEALTH`'s included, waits behind it until the stream
+  exists. Reservations' activity consumer checks the stream with `ensure_stream_exists`
+  through the runtime (OPS-NATS-5). \
+  Enforced in: `services/execution/app/main.py` (`_ensure_execution_stream`, `_start_consumer_and_streams`) \
+  Pinned by: `services/execution/tests/test_main.py` (`test_ensure_execution_stream_binds_the_activity_stream`, `test_ensure_execution_stream_is_a_no_op_without_nats`, `test_ensure_execution_stream_failure_says_activity_events_wait_in_the_outbox`, `test_lifespan_starts_consumer_immediately_when_schema_ready`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
 - **OPS-NATS-5.** A service that only consumes a stream checks it with `stream_info` and
   creates it, with no `max_age`, only on not-found; it never updates an existing stream's
   config, and any other error propagates. \
@@ -1530,8 +1549,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 - **OPS-NATS-9.** `NATS_NAK_BACKOFF_SECONDS` is a comma-separated list of non-negative
   integers (default `1,5,15,60,120`); an empty list, an empty entry, a non-integer, or a
   negative entry refuses to load, naming the entry. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
-  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`); `services/reservations/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/reservations/tests/test_activity_consumer.py` (`test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`)
 - **OPS-NATS-17.** A `NATS_NAK_BACKOFF_SECONDS` value that is not text (a number, list,
   object, boolean, or null handed to Settings; in `config.json` a null is unset) refuses
   to load with one pydantic `ValidationError` located at `nats_nak_backoff_seconds`,
@@ -1542,8 +1561,9 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   (issue #1872). \
   Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_refuses_a_value_that_is_not_text`, `test_parse_nak_backoff_schedule_refusal_inside_a_before_validator_names_the_field`); `services/execution/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/notifications/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/integration/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`, `test_a_config_file_value_that_is_not_text_stops_the_service_naming_the_setting`, `test_a_config_file_text_value_loads_and_null_leaves_the_default`)
-- **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, and the in-progress
-  heartbeat runs at exactly half of it, by true division. \
+- **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, with the text
+  `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which never holds the refused
+  value, and the in-progress heartbeat runs at exactly half of it, by true division. \
   Enforced in: `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`, `MIN_ACK_WAIT_SECONDS`, `heartbeat_interval`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_validate_ack_wait_accepts_the_minimum_and_above`, `test_validate_ack_wait_refuses_below_the_minimum_with_pinned_wording`, `test_heartbeat_interval_is_exactly_half_of_ack_wait`, `test_heartbeat_interval_never_floors_to_zero_at_the_minimum_ack_wait`)
 - **OPS-NATS-11.** A fetched batch is processed in order while every unsettled message,
@@ -1591,7 +1611,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Enforced in: `docs/OPERATIONS.md` (`nats-box`) \
   Pinned by: `tests/unit/test_docs_nats_cli_form.py` (`test_no_tracked_doc_runs_the_nats_cli_inside_the_nats_service`, `test_nats_service_image_is_the_cli_less_server_image`, `test_operations_dlq_section_uses_nats_box`)
 - **OPS-NATS-16.** The shared durable-consumer runtime (`run_durable_consumer`, issue
-  #1350; notifications and integration run on it, execution does not yet) makes one
+  #1350; notifications, integration, and reservations' activity consumer run on it,
+  execution does not yet) makes one
   start attempt inline and, when it leaves any durable not running, retries in a
   background task with no restart, by decision on #1593: the waits are
   `CONSUMER_START_RETRY_FIRST_SECONDS` (1) doubled each time up to
@@ -3571,7 +3592,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
 | a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
-| a service refuses to load its settings, naming the setting and the bad entry, or the value below 2 | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings: for a bad `NATS_NAK_BACKOFF_SECONDS` entry naming the setting and the entry, for `NATS_ACK_WAIT_SECONDS` below 2 with `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which holds no value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
 | a service refuses to load its settings with `Input should be a valid string` at `nats_nak_backoff_seconds` | a `NATS_NAK_BACKOFF_SECONDS` in `config.json` that is a number, list, object, or boolean | OPS-NATS-17 |
 
 ## 10. Interactions with other services
@@ -3620,8 +3641,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `OUTBOX_WAKE_ON_WRITE` | `true` | Wake the relay on commit through Postgres notifications (OPS-OUTBOX-9) |
 | `NATS_URL` | `nats://nats:4222` | Broker address |
 | `NATS_STREAM_MAX_AGE_SECONDS` (reservations, execution) | `604800` | Retention of the owned streams; 0 means none; a whole number, `0` to `9223372036`, bounded in `herd_common` (OPS-NATS-3) |
-| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
-| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
+| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration, reservations) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
+| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration, reservations) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
 | `HEALTH_POLL_SCHEDULER_ENABLED` (execution) | `true` | Run the scheduler (OPS-POLL-1) |
 | `HEALTH_POLL_SCHEDULER_TICK_SECONDS` | `30` | Tick length; the poll floor (`inventory.md`, INV-POLL-2) |
 | `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` | `300` | Registry refresh period (OPS-POLL-2) |

@@ -785,3 +785,33 @@ class UtilizationReport(BaseModel):
     # transit_* fields are all zero (phase-1 semantics). Lets a consumer tell
     # which semantics a given report carries without re-reading the request.
     transit_included: bool = True
+
+
+class DeviceActivity(BaseModel):
+    """One device of the reservation's current device set (RES-ACTIVITY-8): the hours
+    of the measured window, the hours it was acted on through HERD, and the latest
+    counted action in those hours."""
+
+    device_id: uuid.UUID
+    reserved_hours: int
+    active_hours: int
+    last_activity_at: datetime | None
+
+
+class ReservationActivity(BaseModel):
+    """`GET /{id}/activity` (issue #1944, RES-ACTIVITY-7, RES-ACTIVITY-8): reserved and
+    active device-hours through HERD. No field names a user or ranks devices."""
+
+    reservation_id: uuid.UUID
+    # When the activity ledger began; null only without its start row.
+    since: datetime | None
+    measured: bool
+    # The bounds of the measured window W; both null when `measured` is false.
+    window_start: datetime | None
+    window_end: datetime | None
+    reserved_device_hours: int
+    active_device_hours: int
+    devices: list[DeviceActivity]
+    long_running_declared_at: datetime | None
+    long_running_note: str | None
+    scope: str

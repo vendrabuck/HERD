@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.execution_command import ExecutionCommand
 from app.models.execution_run import ExecutionRun, RunInitiator
+from app.services.activity_events import activity_kind, stage_run_activity
 from app.services.driver_loader import (
     DriverPackageError,
     driver_load_failure_text,
@@ -63,16 +64,25 @@ async def create_execution_run(
     """Write a run row, PENDING, and return it.
 
     `initiator` is required and has no default (issue #1937, CFG-RUN-10): every writer
-    says what started the run, in the same INSERT as the row. A value outside
+    says what started the run, in the same INSERT as the row. A run whose initiator is
+    counted (`activity_events.INITIATOR_KINDS`) also stages one `device.activity`
+    event in the same transaction, its `occurred_at` the row's `created_at` (issue
+    #1944, CFG-RUN-11). A value outside
     `RunInitiator`, and `unknown` (the value only migration 0027 writes), raise
-    ValueError before anything is written. `retried_by` is the retrying admin's id,
-    given exactly when the initiator is `retry`; anything else raises ValueError.
+    ValueError before anything is written; a value `INITIATOR_KINDS` does not classify
+    raises KeyError before the row is added to the session. `retried_by` is the
+    retrying admin's id, given exactly when the initiator is `retry`; anything else
+    raises ValueError.
     """
     initiator = RunInitiator(initiator)
     if initiator is RunInitiator.UNKNOWN:
         raise ValueError("a run's initiator must name what started it, not 'unknown'")
     if (initiator is RunInitiator.RETRY) != (retried_by is not None):
         raise ValueError("retried_by is given exactly when the initiator is 'retry'")
+    # Classified before the row is added to the session: an initiator the table does
+    # not name raises KeyError here and leaves no run pending in the caller's session
+    # (issue #1944, CFG-RUN-11).
+    kind = activity_kind(initiator)
     input_params = dict(input_params)
     # The keyword arguments are kept for queryability in a MASKED form only
     # (herd_common.config_redaction): a `configure` call's arguments are the
@@ -97,6 +107,9 @@ async def create_execution_run(
     # its mode is unknown (retry_run refuses those). Callers that never dry-run
     # (the NATS consumer) record False truthfully by default.
     input_params["dry_run"] = bool(dry_run)
+    # One clock read is the row's created_at and, for a counted run, its activity
+    # event's occurred_at (issue #1944, CFG-RUN-11).
+    created_at = datetime.now(timezone.utc)
     run = ExecutionRun(
         device_id=device_id,
         driver_id=driver_id,
@@ -111,8 +124,18 @@ async def create_execution_run(
         port_a=port_a,
         port_b=port_b,
         dedupe_key=dedupe_key,
+        created_at=created_at,
     )
     db.add(run)
+    # Staged before the commit, so the run row and its event commit together or not
+    # at all; a run whose initiator is not counted stages nothing.
+    await stage_run_activity(
+        db,
+        kind=kind,
+        device_id=device_id,
+        reservation_id=reservation_id,
+        occurred_at=created_at,
+    )
     await db.commit()
     await db.refresh(run)
     return run

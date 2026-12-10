@@ -289,11 +289,11 @@ async def test_the_run_count_leaves_out_health_polls(admin_client, fresh_device,
     as `user` and a device check as `device_check`; over a window that holds them, the
     report's `execution_run_count` is every run of the window but the health polls' and
     the device checks', and `health_poll_run_count` the polls'. The window is closed in
-    the past before the report is read, but a run's `created_at` is the start of the
-    transaction that wrote it, so a health poll whose transaction began inside the window
-    can commit after the reads start. Every count and the report are therefore read in
-    passes until two passes in a row agree (at most ten, a second apart), and the
-    comparison is made on that pass."""
+    the past before the report is read, but a run's `created_at` is execution's clock
+    read before the transaction that writes it commits (issue #1944, CFG-RUN-11), so a
+    health poll that read it inside the window can commit after the reads start. Every
+    count and the report are therefore read in passes until two passes in a row agree
+    (at most ten, a second apart), and the comparison is made on that pass."""
     internal_token = os.getenv("INTERNAL_API_TOKEN")
     if not internal_token:
         pytest.skip("INTERNAL_API_TOKEN not set in the test environment")

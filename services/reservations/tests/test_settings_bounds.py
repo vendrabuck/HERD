@@ -132,6 +132,8 @@ _BOUNDS: dict[str, tuple[list[str], list[tuple[str, object]], object]] = {
         5.0,
     ),
     "outbox_batch_size": (["0", "-1", "1.5", *_NOT_A_NUMBER], [("1", 1), ("2", 2)], 100),
+    # The activity consumer's ack_wait (issue #1944), the shared validator's minimum 2.
+    "nats_ack_wait_seconds": (["1", "0", "-1", "1.5", "ten", ""], [("2", 2), ("3", 3)], 30),
     "outbox_retention_seconds": (
         ["-1", "-0.001", str(MAX_OUTBOX_RETENTION_SECONDS + 1), *_NOT_A_NUMBER],
         [
