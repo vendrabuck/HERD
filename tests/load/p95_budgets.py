@@ -141,6 +141,9 @@ LIST_LIMIT = 200
 # its row here; the refresh after it reaches the nightlies moves it into the table,
 # and the test then asks for the entry to be removed.
 NOT_IN_THE_DATA = {
+    "POST /api/reservations/availability": (
+        "added by issue #1939 after the stored runs; the next green nightlies record it"
+    ),
     "DELETE /api/reservations/[id] [config load device release]": (
         "DeviceConfigUser sends it only when a ReservationUser booked its device before "
         "on_stop, which no green run in the store did"

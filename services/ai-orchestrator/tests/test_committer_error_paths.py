@@ -70,6 +70,28 @@ def test_detail_dict_body_uses_detail_key():
     assert _detail(resp) == "conflict here"
 
 
+def test_detail_reads_a_window_conflict_409_as_its_sentence():
+    """Issue #1939: reservations' window-conflict 409 carries `conflicts` beside its
+    string `detail`; the commit's message still reads the sentence alone."""
+    sentence = f"Time conflict: devices ['{DEVICE_A}'] already reserved in the requested window"
+    resp = httpx.Response(
+        409,
+        json={
+            "detail": sentence,
+            "conflicts": [
+                {
+                    "device_id": DEVICE_A,
+                    "free_at": "2030-01-07T12:00:00Z",
+                    "busy": [
+                        {"start_time": "2030-01-07T10:00:00Z", "end_time": "2030-01-07T12:00:00Z"}
+                    ],
+                }
+            ],
+        },
+    )
+    assert _detail(resp) == sentence
+
+
 def test_detail_non_dict_json_body_stringifies():
     resp = httpx.Response(400, json=["a", "b"])
     assert _detail(resp) == "['a', 'b']"

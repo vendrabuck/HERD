@@ -389,3 +389,43 @@ def test_end_with_call_streams_a_call_under_end_turn(server):
     assert starts == ["text", "tool_use"]
     [delta] = [f for f in frames if f["type"] == "message_delta"]
     assert delta["delta"]["stop_reason"] == "end_turn"
+
+
+def test_a_refused_forced_choice_is_the_documented_400(server, caplog):
+    """Issue #1950: an Anthropic forced choice whose question asks for it is refused
+    with the status, error type, and message Anthropic documents for a model that
+    does not support forced tool use; the same request under auto is answered by the
+    tool's builder."""
+    tool = {"name": "suggest_identity", "description": "d", "input_schema": {"type": "object"}}
+    question = f"<template_name>EX4300</template_name>\n{ai_mock.REFUSE_FORCED_DIRECTIVE}"
+    forced = {
+        "messages": [_user(question)],
+        "tools": [tool],
+        "tool_choice": {"type": "tool", "name": "suggest_identity"},
+    }
+    with caplog.at_level("INFO", logger="ai_mock"):
+        status, headers, body = _post_json(server, "/v1/messages", forced)
+        assert status == 400
+        assert headers["content-type"] == "application/json"
+        assert json.loads(body) == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+            },
+        }
+        status, _, body = _post_json(
+            server, "/v1/messages", dict(forced, tool_choice={"type": "auto"})
+        )
+    assert status == 200
+    [block] = json.loads(body)["content"]
+    assert (block["type"], block["name"], block["input"]["model"]) == (
+        "tool_use",
+        "suggest_identity",
+        "EX4300",
+    )
+    records = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    assert records == [
+        "POST /v1/messages 400 script=refuse-forced",
+        "POST /v1/messages 200 script=suggest_identity",
+    ]

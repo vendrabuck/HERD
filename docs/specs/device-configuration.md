@@ -300,7 +300,7 @@ in the run row's transaction (CFG-RUN-11).
 
 | Subject | Producer | Staged when | Consumers | Payload keys | Rules |
 |---|---|---|---|---|---|
-| `herd.execution.activity` (stream `HERD_EXECUTION`) | execution | `create_execution_run` writes a run whose initiator is `user`, `api_token`, `scheduled_apply`, or `retry` | reservations, its activity consumer (`reservations.md`, section 8.18) | `event` (`device.activity`), `device_id`, `reservation_id`, `kind`, `occurred_at`, `event_id` | CFG-RUN-11 |
+| `herd.execution.activity` (stream `HERD_EXECUTION`) | execution | `create_execution_run` writes a run whose initiator is `user`, `api_token`, `scheduled_apply`, or `retry` | reservations, its activity consumer (`reservations.md`, section 8.19) | `event` (`device.activity`), `device_id`, `reservation_id`, `kind`, `occurred_at`, `event_id` | CFG-RUN-11 |
 
 ## 7. Internal API
 

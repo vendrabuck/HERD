@@ -811,6 +811,39 @@ async def test_every_route_answers_an_upstream_error_with_its_status_and_detail(
     assert resp.json() == {"detail": detail}
 
 
+# The window-conflict 409 as reservations answers it since issue #1939: the sentence
+# in `detail`, and a `conflicts` list beside it.
+_WINDOW_CONFLICT_SENTENCE = (
+    "Time conflict: devices ['5d1c7d62-0a43-4b52-9d52-0f6f1f0c9f3a'] already reserved "
+    "in the requested window"
+)
+_WINDOW_CONFLICT_BODY = {
+    "detail": _WINDOW_CONFLICT_SENTENCE,
+    "conflicts": [
+        {
+            "device_id": "5d1c7d62-0a43-4b52-9d52-0f6f1f0c9f3a",
+            "free_at": "2030-01-07T12:00:00Z",
+            "busy": [{"start_time": "2030-01-07T10:00:00Z", "end_time": "2030-01-07T12:00:00Z"}],
+        }
+    ],
+}
+
+
+async def test_a_window_conflict_create_is_relayed_as_its_sentence_alone(monkeypatch):
+    """Issue #1939: the `conflicts` key reservations adds beside the 409's `detail`
+    does not reach a v1 client, whose 409 stays `{"detail": "<the sentence>"}`."""
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(409, json=_WINDOW_CONFLICT_BODY)
+
+    _install_handler(monkeypatch, handler)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=_create_body(), headers=_auth(_token()))
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json() == {"detail": _WINDOW_CONFLICT_SENTENCE}
+
+
 # --- topology_id in both directions (INTEG-FACADE-3, -5) ----------------------
 
 
