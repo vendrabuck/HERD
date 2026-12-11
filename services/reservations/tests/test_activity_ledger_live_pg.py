@@ -20,6 +20,12 @@ Against a real Postgres, at the chain's head, with rows the test does not own:
   their own parameters: the attribution read reaches `reservation_devices` and
   `reservations` through an index each (whichever the planner takes), the upsert reads
   no ledger row, and no plan holds a sequential scan.
+- The report's plans at either end of a long history (issue #2014, OPS-REPORT-19): on
+  100,000 reservations of their own from 1990 to 2081 (fresh statistics, the planner's
+  settings untouched), the report's one ledger read reaches `reservations` through its
+  `end_time` index for a window of the history's last 50 reservations and through its
+  `start_time` index for its first 50, so removing either window bound on the
+  reservations side fails it; rows near the real clock are in neither window.
 - The cost (the issue's Load line): the consumer's per-event write (`handle_event`:
   the attribution read, one upsert, one commit) costs CPU time linear in the number of
   events, measured with the project's `growth_ratios` at 1,000 and 10,000 events and a
@@ -876,3 +882,203 @@ async def test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_s
                 )
             await s.commit()
         await _cleanup(sessions, user_id)
+
+
+# The report's plan check at either end of a long history (issue #2014, OPS-REPORT-19):
+# reservations of the test's own user, one starting every _HISTORY_SPACING hours from
+# 1990 to 2081, each of one device and _HISTORY_HOURS hours with a ledger row in every
+# hour, so a database's own rows near the real clock, and the second user's rows the
+# test seeds there, sit in the middle of the history, far from both report windows.
+_HISTORY_RESERVATIONS = 100_000
+_HISTORY_SPACING = 8
+_HISTORY_HOURS = 2
+_HISTORY_WINDOW = 50
+_HISTORY_SECOND_USER_ROWS = 2_000
+
+
+async def _index_on(conn, column: str) -> str:
+    """The name of the one single-column btree index on `reservations.<column>`."""
+    rows = await conn.execute(
+        text(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema()"
+            " AND tablename = 'reservations'"
+        )
+    )
+    names = [name for name, definition in rows if definition.endswith(f"USING btree ({column})")]
+    assert len(names) == 1, (column, names)
+    return names[0]
+
+
+async def test_a_report_window_at_either_end_of_a_long_history_reaches_reservations_by_a_time_index(
+    pg_engine,
+):
+    """Issue #2014, OPS-REPORT-19: the report's ledger read bounds its join on the
+    reservations side by the window (`end_time` after the first counted hour,
+    `start_time` before the first hour boundary at or after the last), and those two
+    bounds change no figure, so only a plan can see them. On 100,000 reservations and
+    200,000 ledger rows of the test's own, 2,000 reservations of a second user in the
+    middle of the history, fresh statistics (ANALYZE), and the planner's settings
+    untouched, the report's ONE ledger read for a window of the history's last 50
+    reservations, ending at the request's clock, reaches `reservations` through its
+    `end_time` index, and for a window of its first 50 through its `start_time` index;
+    every scan node of `reservations` and of the ledger is an index access.
+
+    What makes the choice stable: each window holds 50 of the 100,000 rows, so the
+    bound on its side selects 0.05 percent of the table and the other bound almost all
+    of it; with the bound, the cheapest plans start from the few rows the time index
+    returns (a hash join estimated at 337 on the development host), and without it,
+    the plan probes the primary key once per ledger row in the window (1,208), an
+    index access too, which is why the time index's name is asserted. The ledger side
+    may be either of its indexes: the hash join reads the window's hours through
+    `ix_device_activity_hours_hour_start`, and a nested loop from the time index's rows
+    reaches the ledger through `device_activity_hours_pkey` (a fair choice, close in
+    cost, on a reused database), so no ledger index is named here;
+    `test_the_report_reads_a_windows_ledger_once_by_the_hour_index` pins `hour_start`
+    for a window in the middle of the history. Rows near the real clock (a used gate
+    database's, and the second user's) are in neither bound's range. On a table of a
+    few hundred rows the planner reads `reservations` whole whatever the bounds, so the
+    seed's size is what the check needs.
+
+    The figures: each window's user row equals a count straight from the table, two
+    hours of each of its 50 reservations; the second user has no row; and every row of
+    the database the test did not write, reservations and ledger, is unchanged."""
+    from app.services.reporting_service import build_utilization_report
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id, second_user = uuid.uuid4(), uuid.uuid4()
+    base = datetime(1990, 1, 1, tzinfo=UTC)
+    last_start = base + timedelta(hours=_HISTORY_SPACING * (_HISTORY_RESERVATIONS - 1))
+    now = last_start + timedelta(hours=_HISTORY_HOURS + 1)
+    windows = {
+        "end_time": (
+            base + timedelta(hours=_HISTORY_SPACING * (_HISTORY_RESERVATIONS - _HISTORY_WINDOW)),
+            now,
+        ),
+        "start_time": (base, base + timedelta(hours=_HISTORY_SPACING * _HISTORY_WINDOW)),
+    }
+    others = (
+        "SELECT r.id, r.status, r.start_time, r.end_time, r.ended_at, r.updated_at,"
+        " h.device_id, h.hour_start, h.first_at, h.last_at FROM reservations r LEFT JOIN"
+        " device_activity_hours h ON h.reservation_id = r.id WHERE r.user_id NOT IN (:u, :v)"
+    )
+    since = None
+    try:
+        async with sessions() as s:
+            before = sorted(
+                tuple(r) for r in await s.execute(text(others), {"u": user_id, "v": second_user})
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO reservations (id, user_id, owner_name, topology_type,"
+                    " purpose, start_time, end_time, status, purpose_classify_attempts)"
+                    " SELECT gen_random_uuid(), :u, 'live', 'PHYSICAL', 'activity live history',"
+                    " CAST(:b AS timestamptz) + g * :s * interval '1 hour',"
+                    " CAST(:b AS timestamptz) + (g * :s + :h) * interval '1 hour', 'COMPLETED', 0"
+                    " FROM generate_series(0, :n - 1) g"
+                ),
+                {
+                    "u": user_id,
+                    "b": base,
+                    "s": _HISTORY_SPACING,
+                    "h": _HISTORY_HOURS,
+                    "n": _HISTORY_RESERVATIONS,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO reservations (id, user_id, owner_name, topology_type,"
+                    " purpose, start_time, end_time, status, purpose_classify_attempts)"
+                    " SELECT gen_random_uuid(), :v, 'live', 'PHYSICAL', 'activity live history',"
+                    " CAST(:c AS timestamptz) + g * interval '1 hour',"
+                    " CAST(:c AS timestamptz) + (g + :h) * interval '1 hour', 'COMPLETED', 0"
+                    " FROM generate_series(0, :n - 1) g"
+                ),
+                {
+                    "v": second_user,
+                    "c": datetime(2026, 1, 1, tzinfo=UTC),
+                    "h": _HISTORY_HOURS,
+                    "n": _HISTORY_SECOND_USER_ROWS,
+                },
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO reservation_devices (reservation_id, device_id)"
+                    " SELECT id, gen_random_uuid() FROM reservations WHERE user_id IN (:u, :v)"
+                ),
+                {"u": user_id, "v": second_user},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO device_activity_hours (reservation_id, device_id, hour_start,"
+                    " first_at, last_at) SELECT r.id, d.device_id, r.start_time + g *"
+                    " interval '1 hour', r.start_time + g * interval '1 hour', r.start_time +"
+                    " g * interval '1 hour' FROM reservations r JOIN reservation_devices d ON"
+                    " d.reservation_id = r.id CROSS JOIN generate_series(0, :last) g"
+                    " WHERE r.user_id IN (:u, :v)"
+                ),
+                {"u": user_id, "v": second_user, "last": _HISTORY_HOURS - 1},
+            )
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            await s.commit()
+        async with pg_engine.connect() as conn:
+            await conn.execute(
+                text("ANALYZE reservations, reservation_devices, device_activity_hours")
+            )
+            await conn.commit()
+            indexes = {column: await _index_on(conn, column) for column in windows}
+
+        results = {}
+        for column, (report_start, report_end) in windows.items():
+
+            async def _report(s, report_start=report_start, report_end=report_end):
+                return await build_utilization_report(
+                    s,
+                    report_start,
+                    report_end,
+                    [ReservationStatus.COMPLETED],
+                    include_transit=False,
+                    now=now,
+                )
+
+            plans = await _explain_ledger_reads(pg_engine, _report)
+            async with sessions() as s:
+                section = (await _report(s)).activity
+                expected = (
+                    await s.execute(
+                        text(
+                            "SELECT count(*) FROM device_activity_hours h JOIN reservations r"
+                            " ON r.id = h.reservation_id WHERE r.user_id = :u AND h.hour_start"
+                            " >= :a AND h.hour_start < :b"
+                        ),
+                        {"u": user_id, "a": report_start, "b": report_end},
+                    )
+                ).scalar()
+            results[column] = (plans, section, expected)
+        # Both windows' plans first, then the figures.
+        for column, (plans, _section, _expected) in results.items():
+            assert len(plans) == 1, (column, plans)
+            (plan,) = plans
+            assert "Seq Scan" not in plan, (column, plan)
+            _assert_index_access(plan, "reservations")
+            _assert_index_access(plan, "device_activity_hours")
+            assert indexes[column] in plan, (column, indexes[column], plan)
+        for column, (_plans, section, expected) in results.items():
+            assert expected == _HISTORY_HOURS * _HISTORY_WINDOW, column
+            (row,) = [r for r in section.by_user if r.id == user_id]
+            assert (row.active_device_hours, row.reserved_device_hours) == (expected, expected)
+            assert not [r for r in section.by_user if r.id == second_user], column
+        async with sessions() as s:
+            after = sorted(
+                tuple(r) for r in await s.execute(text(others), {"u": user_id, "v": second_user})
+            )
+        assert after == before
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)
+        await _cleanup(sessions, second_user)

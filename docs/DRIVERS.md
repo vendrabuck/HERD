@@ -1592,6 +1592,117 @@ schema object itself being level 1: a deeper one is not used, the load stores no
 schema and logs one warning naming the driver, and the registry applies (issue #1905);
 the package validation report leaves such a schema out the same way.
 
+What a published schema may be (CFG-SCHEMA-16). A schema past any of these bounds is
+not stored when your driver is loaded (one WARNING naming the driver and the bound),
+the package validation report leaves it out of its schema section with the bound's
+text as the error, and a schema past one is never used to judge a config: the
+registry judges instead.
+
+| Bound | Limit |
+|---|---|
+| JSON text, as `json.dumps` writes it | at most 65,536 bytes |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`), and every list written as a member of one of those six (a list of property names under `dependencies`, for example) | at most 200 |
+| JSON values in all, data included | at most 2,000 |
+| Items of every array, data included, except the value of an `enum` keyword | at most 256 |
+| Items of an `enum` keyword's value, in your schema itself or in a subschema under `properties`, `items`, `$defs`, `anyOf` and the other subschema keywords (an `enum` key inside a `const`, `default`, `examples`, or `dependencies` value, a property named `enum`, and a list inside an `enum` item keep the bound above) | within the 2,000 JSON values |
+| Length of every string, object keys included | at most 1,024 characters |
+| Integers | at most 64 bits in magnitude |
+| Floats | finite |
+| Nesting of objects and arrays, the schema itself level 1 (the bound a schema is captured within, CFG-SCHEMA-14) | at most 64 levels |
+| Patterns (`pattern` values and `patternProperties` keys, anywhere in the schema) | at most 64 |
+| Length of each pattern | at most 256 characters |
+
+The FRR management driver's schema is 424 bytes with 5 objects (6 counting its one
+`false` subschema) and 19 values; the largest registry schema is 1,216 bytes with 23
+objects (27 counting its `false` subschemas) and 79 values; the longest array in
+either holds 3 items, and the deepest schema HERD ships nests 7 levels. An `enum` of
+the IANA time zones (about 600 values) or of interface types (about 290) fits within
+the values bound.
+
+What a published schema may use, and what judging a config with it may cost
+(CFG-SCHEMA-15):
+
+- Judging one config with your schema is held to a fixed budget of 400,000 steps of
+  the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`), to 32,768 steps for any
+  one pattern match (`PATTERN_MATCH_STEP_CAP`), to 16,384 errors made, those the
+  library drops at once included (`PUBLISHED_SCHEMA_MAX_ERRORS`), and to two seconds
+  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). Reading your schema (cleaning
+  it, compiling its patterns, checking it against the draft 2020-12 meta-schema) is
+  held to one second of processor time (`PUBLISHED_SCHEMA_READ_CPU_SECONDS`); a schema
+  whose read passes it is unusable for every config
+  (`published schema could not be read within 1000 milliseconds of processor time`).
+  That refusal is remembered like any other answer of the read, in each service
+  process, which remembers the answers for the 64 schema texts it used most recently:
+  the schema is read, and timed, again after the service restarts, or once 64 other
+  schema texts have been used more recently than it.
+  The time bounds are those two ceilings: the steps price the work, they do not time
+  it. Each clock is read between pieces of work, so a judgment ends by its ceiling
+  plus the longest stretch between two readings, and a read by the work before its
+  first reading plus its ceiling plus the longest stretch between two readings plus
+  the work after its last; as measured on the development host and stated with
+  margin (CFG-SCHEMA-15), a read ends within 2 seconds, a judgment within 2.25
+  seconds, and one call (reading your schema, judging, releasing the errors made, and
+  writing the refusal) within 4.5 seconds. The check of your schema against the draft
+  2020-12 meta-schemas runs once per read, after the cleaning and the compiles: the
+  read's clock is read before it and, when it passes, after it, and inside it only after each pattern
+  it compiles that the read had not compiled already; between two of those readings
+  the check is not interrupted, and its work is bounded by the structural bounds in
+  the table above.
+  A step is roughly one subschema entered, one
+  keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
+  more for a long reference or one with many `/` segments), or one error it reports,
+  which also costs the size of the config value and of the keyword's value it can
+  show (`herd_common.device_config` has the exact count). A config whose judgment
+  passes the step budget, the cap on one match, the cap on errors, or the time bound
+  is judged by the registry instead, with the WARNING
+  `published schema could not judge the config within 400000 steps`,
+  `published schema could not judge the config within 32768 steps for one pattern
+  match`, `published schema could not judge the config within 16384 errors`, or
+  `published schema could not judge the config within 2000 milliseconds of
+  processor time`; other configs are still judged by your schema. Typical counts,
+  not bounds: the FRR management driver's largest config costs under 2,200 steps;
+  switch schemas of a few kilobytes judged their largest configs of about 256 KB in
+  228,000 to 309,000 steps; CFG-SCHEMA-15 lists the counts of the shipped schemas on
+  their largest configs.
+- `pattern` values and `patternProperties` names are regular expressions in the RE2
+  syntax (https://github.com/google/re2/wiki/Syntax), compiled and matched by RE2 in
+  time linear in the text; Python's `re` never reads them, so a pattern only it
+  refuses, such as `\p{Greek}`, is fine. Not supported: backreferences (`\1`,
+  `(?P=name)`), lookahead and lookbehind (`(?=`, `(?!`, `(?<=`, `(?<!`), atomic groups
+  (`(?>`), possessive quantifiers (`a++`, `a*+`), `\Z` (use `$`), comments
+  (`(?#...)`), `\uXXXX` escapes (write the character itself), and a repetition count
+  above 1000. A schema holding such a pattern anywhere the schema check reads one
+  (also under `dependencies`) is unusable for every config
+  (`published schema uses a pattern outside the supported syntax`), and so is one whose
+  patterns compile to more than 20,000 RE2 instructions together, counting every
+  pattern the schema is read with, wherever it sits (also under `dependencies`), each
+  distinct pattern once (a counted repetition such as `.{200}` costs about 8
+  instructions per count).
+- Where both engines accept a pattern, RE2's meaning applies, and it is not always the
+  meaning of Python's `re` or of the ECMA-262 regular expressions JSON Schema is
+  written for:
+  - `$` matches only at the very end of the text (not before a final newline).
+  - `\d`, `\w`, and `\b` match ASCII only, as in ECMA-262 (Python's `re` takes
+    Unicode digits and letters).
+  - `\s` matches only tab, newline, form feed, carriage return, and space. ECMA-262's
+    `\s` (and Python's) also takes the vertical tab, the no-break space (U+00A0),
+    U+2028, U+3000, and the other Unicode spaces. So a negated class such as `\S` or
+    `[^\s]` matches MORE text than under the other engines: a pattern meant to refuse
+    a no-break space does not refuse it here. Write the characters you allow as an
+    explicit set instead, such as `^[A-Za-z0-9._-]+$`.
+  - `[[:alnum:]]` and the other POSIX classes are classes in RE2; in Python's `re`
+    `[[:alnum:]]` is a set of the literal characters `[:alnum` followed by a literal
+    `]`. Write `[A-Za-z0-9]`.
+  - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
+- A match costs 4 steps plus steps in proportion to (1 + the text's length in bytes)
+  times the pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
+  string's length with `maxLength` rather than with a counted repetition.
+- Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
+  `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
+  kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key
+  HERD does not know, such as `#/components/x`); what it points at is cleaned and
+  judged as a draft 2020-12 schema, so a `$schema` or `$id` there is dropped too.
+
 A config your schema refuses is answered (and, for a `configure` run, stored on the
 run) as `device '<name>': config failed schema validation at <path>: <rule>`, for
 example `at commands[0]: must be at most 512 characters long` (issue #1457). The text

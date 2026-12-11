@@ -29,7 +29,9 @@ import urllib.request
 from typing import Any
 
 import pytest
+from herd_common import device_config
 from herd_common.device_config import (
+    PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
     ConfigValidationError,
     PublishedSchemaError,
     validate_device_config_with_schema,
@@ -42,7 +44,6 @@ MARKER = "drv-marker-5c1e"
 BOUND = 63
 
 COULD_NOT_JUDGE = "published schema could not judge the config ({})"
-COULD_NOT_READ = "published schema could not be read ({})"
 
 # The parenthesised part is a bare class name: an identifier, no spaces, so neither
 # the library's message nor anything the schema holds can be in it.
@@ -85,7 +86,6 @@ RECURSING = {
         "properties": {"hostname": {"$ref": "#/$defs/s"}},
         "$defs": {"s": {"anyOf": [{"type": "object"}, {"$ref": "#/$defs/s"}]}},
     },
-    "acyclic-chain-of-2000-hops": _chain(2000),
 }
 
 
@@ -141,10 +141,11 @@ def test_every_other_schema_that_recurses_without_the_config_is_unusable(schema)
 
 
 def test_an_acyclic_chain_the_library_can_follow_is_judged():
-    """A long chain is not refused for being long: 300 hops still judge, both ways."""
-    schema = _chain(300)
+    """A long chain is not refused for being long: 190 hops, as long as a chain within
+    the published schema's 200 objects gets, still judge, both ways."""
+    schema = _chain(190)
     _judge(schema, {"hostname": "r1"})
-    schema["$defs"]["d300"] = {"type": "object", "additionalProperties": False}
+    schema["$defs"]["d190"] = {"type": "object", "additionalProperties": False}
     with pytest.raises(ConfigValidationError) as exc:
         _judge(schema, {"hostname": "r1"})
     assert str(exc.value) == (
@@ -191,6 +192,96 @@ def test_the_bound_decides_whose_recursion_it_is_on_both_sides():
         _judge(CYCLES["ref-to-root"], _nested(BOUND + 1))
 
 
+def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch):
+    """The suite's `_judgments_run_with_the_collector_off` fixture, on a judgment of
+    `{"$ref": "#"}`, which walks to the interpreter's recursion limit. Deep in the walk
+    a closed event loop is left waiting in a reference cycle and an object whose
+    finalizer raises is dropped; then, one frame above the deepest frame the
+    interpreter allows, the youngest generation's threshold is set to 1 and new lists
+    are made, which runs a collection at that frame when the collector is on. The
+    collector is off there and the loop is still waiting; the finalizer's ValueError
+    reached `sys.unraisablehook` during the walk; and each judgment leaves the
+    collector as it found it, on or off."""
+    import asyncio
+    import gc
+    import sys
+    import weakref
+
+    class AtTheLimit(Exception):
+        pass
+
+    class RaisesWhenFinalized:
+        def __del__(self):
+            raise ValueError("raised on purpose")
+
+    seen_there: list[bool] = []
+    waiting: list[weakref.ref] = []
+
+    def frames():
+        frame, count = sys._getframe(), 0
+        while frame is not None:
+            frame, count = frame.f_back, count + 1
+        return count
+
+    def one_frame_above_the_limit():
+        try:
+            one_frame_above_the_limit()
+        except RecursionError:
+            raise AtTheLimit from None
+        except AtTheLimit:
+            # Only builtins are called from here, and a builtin takes no frame.
+            seen_there.append(gc.isenabled())
+            thresholds = gc.get_threshold()
+            gc.set_threshold(1)
+            made: list[list] = []
+            while len(made) < 8:
+                made.append([])
+            gc.set_threshold(*thresholds)
+            seen_there.append(waiting[0]() is not None)
+
+    library_spend = device_config._spend
+
+    def spend(steps: int):
+        if not waiting and frames() > sys.getrecursionlimit() - 100:
+            loop = asyncio.new_event_loop()
+            loop.close()
+            cycle = {"loop": loop}
+            cycle["cycle"] = cycle
+            waiting.append(weakref.ref(loop))
+            del loop, cycle
+            RaisesWhenFinalized()
+            one_frame_above_the_limit()
+        library_spend(steps)
+
+    reported: list = []
+    monkeypatch.setattr(device_config, "_spend", spend)
+    monkeypatch.setattr(sys, "unraisablehook", reported.append)
+
+    def judge():
+        with pytest.raises(PublishedSchemaError) as exc:
+            validate_device_config_with_schema(
+                "Management", {"vlan": 10}, schema={"$ref": "#"}, role="r1"
+            )
+        assert str(exc.value) == "published schema could not judge the config (RecursionError)"
+
+    assert gc.isenabled()
+    judge()
+    assert seen_there == [False, True]
+    assert [(type(r.exc_value), str(r.exc_value)) for r in reported] == [
+        (ValueError, "raised on purpose")
+    ]
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        judge()
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+    gc.collect()
+    assert waiting[0]() is None
+    assert len(reported) == 1
+
+
 # A $ref the library cannot follow, or one that lands on something that is not a
 # schema: the library raises its own classes, each read as an unusable schema. A class
 # name is the only thing of the failure the message keeps.
@@ -235,23 +326,48 @@ def test_a_pointer_to_a_boolean_schema_is_followed():
         _judge(schema, {"hostname": "r1"})
 
 
-# A repetition count past the regex engine's limit: `re.compile` raises OverflowError,
-# not the `re.error` the library's regex format check catches, so it escaped
-# `check_schema` before; as a `pattern` and as a `patternProperties` key, the two
-# places the draft 2020-12 meta-schema checks a regex.
-UNCOMPILABLE = {
-    "pattern": {"properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}}},
-    "pattern-property": {"patternProperties": {"a{4294967296}": {}}},
+# Patterns RE2 compiles and Python's `re` does not: a repetition count too large to
+# hold, which RE2 reads as literal text (Python's `re` raises OverflowError for it), and
+# a Unicode class, which Python's `re` refuses. No published pattern is compiled by
+# Python's `re` (CFG-SCHEMA-5, CFG-SCHEMA-15), so each is read, as a `pattern`, as a
+# `patternProperties` key, and under `dependencies`, a place only the schema check
+# reads in a draft 2020-12 schema, and judged with RE2's meaning where the config
+# reaches it.
+RE2_ONLY = {
+    "count-past-the-engines-limit": ("a{4294967296}", "a{4294967296}", "a"),
+    "unicode-class": ("^\\p{Greek}+$", "\u03b1\u03b2", "ab"),
 }
 
 
-@pytest.mark.parametrize("schema", list(UNCOMPILABLE.values()), ids=list(UNCOMPILABLE))
-@pytest.mark.parametrize("config", [{"hostname": "r1"}, {"vlan": 1}], ids=["reaches", "misses"])
-def test_a_pattern_the_check_cannot_compile_is_unusable(schema, config):
-    """Read before any config is judged, so it is unusable whatever the config holds."""
-    with pytest.raises(PublishedSchemaError) as exc:
-        _judge(_titled(schema), config)
-    _assert_fixed(exc, COULD_NOT_READ.format("OverflowError"))
+def _placed_pattern(where: str, pattern: str) -> dict:
+    if where == "pattern":
+        return {"properties": {"hostname": {"type": "string", "pattern": pattern}}}
+    if where == "pattern-property":
+        return {"patternProperties": {pattern: {"type": "integer"}}, "additionalProperties": False}
+    return {"dependencies": {"hostname": {"pattern": pattern}}}
+
+
+@pytest.mark.parametrize(
+    ("pattern", "taken", "refused"), list(RE2_ONLY.values()), ids=list(RE2_ONLY)
+)
+@pytest.mark.parametrize("where", ["pattern", "pattern-property", "under-dependencies"])
+def test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2(
+    pattern, taken, refused, where
+):
+    with pytest.raises(re.error if "p{" in pattern else OverflowError):
+        re.compile(pattern)
+    schema = _titled(_placed_pattern(where, pattern))
+    if where == "pattern":
+        _judge(schema, {"hostname": taken})
+        with pytest.raises(ConfigValidationError):
+            _judge(schema, {"hostname": refused})
+    elif where == "pattern-property":
+        _judge(schema, {taken: 1})
+        with pytest.raises(ConfigValidationError):
+            _judge(schema, {refused: 1})
+    else:
+        # Never entered by the judgment: the schema reads and judges any config.
+        _judge(schema, {"hostname": refused})
 
 
 def test_the_fallback_is_decided_per_config():
@@ -277,15 +393,23 @@ def test_the_fallback_is_decided_per_config():
     _assert_fixed_with_a_class_name(exc, COULD_NOT_JUDGE)
 
 
-def test_a_schema_too_deep_to_read_is_unusable():
-    """Cleaning walks the schema recursively; a schema nested past the interpreter's
-    limit cannot be cleaned, which is the schema's fault whatever the config."""
-    schema: dict = {"title": MARKER}
-    for _ in range(5000):
-        schema = {"not": schema}
+def test_a_schema_too_deep_to_read_is_unusable(monkeypatch):
+    """A schema nested past the nesting bound is the schema's fault whatever the
+    config: arrays under a key HERD does not know, nested 1,990 levels within the
+    published schema's 2,000 JSON values, are refused by the bound before the cleaning
+    (which walks the schema recursively) runs."""
+    deep: list = []
+    for _ in range(1990):
+        deep = [deep]
+    schema: dict = {"title": MARKER, "x-deep": deep}
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("the cleaning ran")
+
+    monkeypatch.setattr(device_config, "_clean_published_schema", _forbidden)
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
-    _assert_fixed(exc, COULD_NOT_READ.format("RecursionError"))
+    _assert_fixed(exc, "published schema nests deeper than 64 levels")
 
 
 REMOTE_REFS = [
@@ -324,19 +448,37 @@ def test_judging_a_local_ref_fetches_nothing(schema, monkeypatch):
     assert fetched == []
 
 
+INVALID_SCHEMA = "published schema is not a valid JSON Schema (draft 2020-12)"
+
+
+# A pattern the judgment can use is compiled by RE2 before the schema check, and the
+# check tests every pattern it reads with RE2, so an invalid one is refused as outside
+# the supported syntax there and under `dependencies`, which only the check reads.
 @pytest.mark.parametrize(
-    "schema",
+    ("schema", "text"),
     [
-        {"properties": {"hostname": {"type": "string", "pattern": f"({MARKER}"}}},
-        {"patternProperties": {f"({MARKER}": {}}},
-        {"type": f"{MARKER}"},
+        (
+            {"properties": {"hostname": {"type": "string", "pattern": f"({MARKER}"}}},
+            PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
+        ),
+        ({"patternProperties": {f"({MARKER}": {}}}, PATTERN_OUTSIDE_SUPPORTED_SYNTAX),
+        (
+            {"dependencies": {"hostname": {"pattern": f"({MARKER}"}}},
+            PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
+        ),
+        ({"type": f"{MARKER}"}, INVALID_SCHEMA),
     ],
-    ids=["invalid-pattern", "invalid-pattern-property", "unknown-type"],
+    ids=[
+        "invalid-pattern",
+        "invalid-pattern-property",
+        "invalid-pattern-under-dependencies",
+        "unknown-type",
+    ],
 )
-def test_an_invalid_schema_is_refused_with_fixed_text(schema):
+def test_an_invalid_schema_is_refused_with_fixed_text(schema, text):
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
-    _assert_fixed(exc, "published schema is not a valid JSON Schema (draft 2020-12)")
+    _assert_fixed(exc, text)
 
 
 def test_an_unknown_dialect_is_stripped_and_the_schema_judges():

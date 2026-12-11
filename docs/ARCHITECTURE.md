@@ -93,7 +93,7 @@ A fourth opt-in **retry+raise** mode uses `herd_common.retry.retry_with_backoff`
 
 ## Event-driven flows (NATS JetStream)
 
-Two source streams carry live work, plus a dedicated `HERD_DLQ` stream that retains dead-lettered messages (see below).
+The `HERD_RESERVATIONS`, `HERD_HEALTH`, `HERD_EXECUTION`, and `HERD_INVENTORY` source streams carry live work, plus a dedicated `HERD_DLQ` stream that retains dead-lettered messages (see below).
 
 **`HERD_RESERVATIONS`** carries `herd.reservations.*` subjects. The reservations service publishes `reservation.created`, `reservation.updated`, `reservation.cancelled`, `reservation.completed`, `reservation.failed`, `reservation.expiring_soon`, and `reservation.provision_requested`. Three services consume them with independent durable consumers.
 
@@ -508,7 +508,7 @@ HERD is built as 12 independent services rather than a modular monolith. This se
 
 - **Cross-service queries are HTTP, not SQL.** The reservations service's reporting `by_group` rollup batches its auth lookup into one `POST /groups/users/groups` call carrying every distinct user id (`reporting_service.fetch_user_groups_map`, issues #140/#131) rather than issuing it per-user, but a modular monolith would JOIN a single `auth.users` table in-process with no network hop at all. The cross-service cost here is one auth round trip per report plus building the per-user group index in memory from that response, versus a query planner doing the join.
 - **Eleven Alembic migration trees, twelve service Dockerfiles, eleven service configurations.** The eleven DB-backed services each own a migration tree and an `app/config.py`; `config` ships a Dockerfile but has no database or Alembic tree, and `common` is a shared library with neither a Dockerfile nor a config. The restarter's Dockerfile under `infra/restarter/` is a thirteenth image with no settings. Cross-cutting changes (a new common field, a logging format change, a dependency bump) touch multiple services. Integration tests are the only end-to-end validation path for cross-service flows.
-- **Operational surface.** A first-time deployer brings up a Postgres with 11 schemas, NATS with the `HERD_RESERVATIONS`, `HERD_HEALTH`, and `HERD_DLQ` streams plus five DLQ subjects, and 12 service containers plus the restarter behind Traefik. The `config` service mitigates this by handling first-start setup through the UI, but the surface itself is real.
+- **Operational surface.** A first-time deployer brings up a Postgres with 11 schemas, NATS with the `HERD_RESERVATIONS`, `HERD_HEALTH`, `HERD_EXECUTION`, `HERD_INVENTORY`, and `HERD_DLQ` streams plus one DLQ subject per durable consumer, and 12 service containers plus the restarter behind Traefik. The `config` service mitigates this by handling first-start setup through the UI, but the surface itself is real.
 - **For a single-deployer adoption, a modular monolith would have lower operational overhead.** That is a fair criticism and acknowledged here.
 
 ### When the microservice trade-off pays off

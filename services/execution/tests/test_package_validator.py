@@ -1534,6 +1534,51 @@ async def test_a_config_schema_of_any_depth_answers_a_report(client, depth):
         }
 
 
+def _schema_with(expression: str) -> str:
+    return GOOD_DRIVER.replace(_SCHEMA_BODY, f"        return {expression}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("expression", "expected", "error"),
+    [
+        (
+            '{"type": "object", "x-note": "a" * 1024}',
+            {"type": "object", "x-note": "a" * 1024},
+            None,
+        ),
+        (
+            '{"type": "object", "x-note": "a" * 1025}',
+            None,
+            "published schema holds a string longer than 1024 characters",
+        ),
+        (
+            '{"type": "object", "x-objects": [{} for _ in range(199)]}',
+            {"type": "object", "x-objects": [{}] * 199},
+            None,
+        ),
+        (
+            '{"type": "object", "x-objects": [{} for _ in range(200)]}',
+            None,
+            "published schema holds more than 200 JSON objects",
+        ),
+    ],
+    ids=["string-at-the-bound", "string-past-it", "objects-at-the-bound", "objects-past-it"],
+)
+async def test_a_config_schema_is_reported_only_within_the_structural_bounds(
+    client, expression, expected, error
+):
+    """CFG-VAL-9 and CFG-SCHEMA-16: the report shows a published schema exactly when a
+    load would store it. One past a structural bound is left out and named by that
+    bound's fixed text, and still does not gate validity."""
+    report = await _validate(client, _schema_with(expression))
+    assert report["valid"] is True
+    if error is None:
+        assert report["schema"] == {"present": True, "schema": expected, "error": None}
+    else:
+        assert report["schema"] == {"present": False, "schema": None, "error": error}
+
+
 @pytest.mark.asyncio
 async def test_an_integer_the_parent_cannot_read_answers_a_report(client):
     """A driver that lifts its own digit limit and returns 10**5000: the parent's
