@@ -564,6 +564,10 @@ async def test_the_service_runs_the_report_at_startup(client, caplog):
         patch.object(main_module, "create_all_and_stamp", AsyncMock(side_effect=schema_step)),
         patch.object(main_module, "_seed_no_pool", AsyncMock()),
         patch.object(main_module, "init_storage", lambda: None),
+        # No broker here (issue #1945): the connect fails at once, and the relay is a
+        # stand-in that returns.
+        patch.object(main_module, "connect_nats", AsyncMock(side_effect=ConnectionRefusedError())),
+        patch.object(main_module, "run_outbox_relay", AsyncMock()),
         patch.object(main_module, "AsyncSessionLocal", TestSessionLocal),
         patch.object(main_module.settings, "apply_scheduler_enabled", False),
         caplog.at_level(logging.WARNING, logger="app.services.template_service"),

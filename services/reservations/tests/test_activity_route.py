@@ -244,7 +244,7 @@ async def test_the_answer_carries_the_long_running_declaration(make_client):
 
 
 async def test_only_the_activity_route_answers_the_per_device_figures():
-    """RES-ACTIVITY-8, RES-ACTIVITY-10: one operation answers `ReservationActivity`;
+    """RES-ACTIVITY-8, RES-ACTIVITY-11: one operation answers `ReservationActivity`;
     the reservation answer every list and the calendar use carries no figure at its
     top level, only the optional `activity` summary, which only `GET /` fills
     (`test_activity_surfaces.py` pins that every other route leaves it null)."""

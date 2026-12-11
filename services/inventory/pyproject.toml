@@ -15,7 +15,7 @@ dependencies = [
     "certifi>=2026.10.23",
     "urllib3>=2.8.0",
     "httpx>=0.29.0",
-    "herd-common",
+    "herd-common[nats]",
 ]
 
 [tool.uv.sources]

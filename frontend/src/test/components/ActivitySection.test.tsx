@@ -16,7 +16,7 @@ import type { Reservation, ReservationActivity } from "@/types/reservation.types
 import { server } from "../mocks/server";
 
 // Reserved against active device-hours on the detail modal's Details tab (issue
-// #1946, RES-ACTIVITY-11), driven through the real modal, its real hooks, and the
+// #1946, RES-ACTIVITY-12), driven through the real modal, its real hooks, and the
 // real API client; only the network answers are scripted.
 
 const OWNER = "owner-1";
@@ -111,7 +111,7 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-describe("activity through HERD on the Details tab (RES-ACTIVITY-11)", () => {
+describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
   it("shows the figure, since when and what HERD cannot see, byte for byte, and the device table", async () => {
     renderModal(BASE);
     await waitFor(() =>

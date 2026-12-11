@@ -77,6 +77,7 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
+from app.models.outbox import OutboxEvent
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.services import apply_scheduler, device_group_service, inventory_service, port_service
@@ -176,8 +177,18 @@ async def _foreign_snapshot(session_factory, tag: str) -> dict:
 
 
 async def _delete_tagged(session_factory, tag: str) -> None:
-    """Every row named with `tag`, children first (ports go with their devices)."""
+    """Every row named with `tag`, children first (ports go with their devices), and
+    the activity events of the tagged devices' config versions (issue #1945), which
+    have no foreign key to go with them."""
     async with session_factory() as s:
+        tagged = select(Device.id).where(Device.name.contains(tag))
+        device_ids = [str(d) for d in (await s.execute(tagged)).scalars().all()]
+        if device_ids:
+            await s.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.payload["device_id"].as_string().in_(device_ids)
+                )
+            )
         await s.execute(delete(Port).where(Port.name.contains(tag)))
         await s.execute(delete(Device).where(Device.name.contains(tag)))
         await s.execute(delete(DeviceTemplate).where(DeviceTemplate.name.contains(tag)))
@@ -599,7 +610,8 @@ def _after_the_first_commit(step):
 async def configurable_device(session_factory, tag, device_template):
     """A device of this test whose driver can configure, with one config version and
     one successful dry-run job of it (the source a promote reads); both go with the
-    device."""
+    device. The activity events of the versions a test writes on it (issue #1945) are
+    deleted after the test, also when the test deleted the device itself."""
     (device,) = await _add(session_factory, _device(tag, device_template.id))
     (version,) = await _add(
         session_factory,
@@ -623,7 +635,14 @@ async def configurable_device(session_factory, tag, device_template):
             created_by=uuid.UUID(ADMIN["sub"]),
         ),
     )
-    return device, version, dry_run
+    yield device, version, dry_run
+    async with session_factory() as s:
+        await s.execute(
+            delete(OutboxEvent).where(
+                OutboxEvent.payload["device_id"].as_string() == str(device.id)
+            )
+        )
+        await s.commit()
 
 
 CONFIG_WRITES = {

@@ -643,7 +643,7 @@ async def _explain_ledger_reads(pg_engine, run, *, seqscan: bool = True) -> list
 
 
 async def test_a_list_page_reads_the_ledger_once_by_the_primary_key(pg_engine):
-    """Issue #1946, RES-ACTIVITY-10, on the dense ledger: the list's figures for a page
+    """Issue #1946, RES-ACTIVITY-11, on the dense ledger: the list's figures for a page
     of 50 reservations are ONE ledger read that the ledger's primary key (its leading
     column is the reservation) and `reservations`' primary key can serve, shown with
     sequential scans off: at 3,000 reservations and 30,000 ledger rows a sequential
@@ -774,7 +774,7 @@ async def test_the_report_reads_a_windows_ledger_once_by_the_hour_index(pg_engin
         await _cleanup(sessions, user_id)
 
 
-# The list's plan check at scale (issue #1946, RES-ACTIVITY-10): reservations of its
+# The list's plan check at scale (issue #1946, RES-ACTIVITY-11): reservations of its
 # own user, back to back, each of one device and _SCALE_HOURS hours, with a ledger row
 # in every hour and one in the hour before the start.
 _SCALE_RESERVATIONS = 100_000
@@ -782,7 +782,7 @@ _SCALE_HOURS = 2
 
 
 async def test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale(pg_engine):
-    """Issue #1946, RES-ACTIVITY-10, on 100,000 reservations and 300,000 ledger rows
+    """Issue #1946, RES-ACTIVITY-11, on 100,000 reservations and 300,000 ledger rows
     of the test's own (fresh statistics, the planner's settings untouched): for a page
     of 1, 50, and 500 reservations as `list_user_reservations` chooses them, the list's
     figures are ONE ledger read whose plan holds no sequential scan of `reservations`

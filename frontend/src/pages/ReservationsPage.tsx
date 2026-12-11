@@ -139,7 +139,7 @@ const NOTHING_SENT_TEXT =
   "Nothing was sent: every selected reservation was already sent and the list has not been read again yet.";
 
 /**
- * The Activity column (issue #1946, RES-ACTIVITY-11): `<A> of <R> h`, the full
+ * The Activity column (issue #1946, RES-ACTIVITY-12): `<A> of <R> h`, the full
  * sentence in the title, a dash when the row is not measured, a cancelled row's
  * measured hours labelled (CANCELLED_HELD_SHORT, CANCELLED_HELD_TEXT), and the holder's long-running test
  * declaration (issue #1943, RES-LONGRUN-7) beside the figure, so a reservation

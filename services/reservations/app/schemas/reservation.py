@@ -485,7 +485,7 @@ class DynamicRequestResponse(BaseModel):
 
 
 class ReservationActivitySummary(BaseModel):
-    """The figures `GET /` puts on each item it lists (issue #1946, RES-ACTIVITY-10):
+    """The figures `GET /` puts on each item it lists (issue #1946, RES-ACTIVITY-11):
     reserved and active device-hours through HERD, computed by RES-ACTIVITY-7's one
     definition, so they equal `GET /{id}/activity`'s. `measured` false means both are
     0. No field names a user or ranks anything."""
@@ -542,7 +542,7 @@ class ReservationResponse(BaseModel):
     # Carried wherever a reservation is answered, as `purpose` is.
     long_running_declared_at: datetime | None = None
     long_running_note: str | None = None
-    # Reserved and active device-hours (issue #1946, RES-ACTIVITY-10): filled only by
+    # Reserved and active device-hours (issue #1946, RES-ACTIVITY-11): filled only by
     # GET /, for every item it lists; null on every other route, the calendar included.
     activity: ReservationActivitySummary | None = None
 

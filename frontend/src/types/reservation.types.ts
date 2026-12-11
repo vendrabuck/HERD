@@ -113,7 +113,7 @@ export interface Reservation {
   // responses from before the feature stay valid.
   long_running_declared_at?: string | null;
   long_running_note?: string | null;
-  // Reserved and active device-hours through HERD (issue #1946, RES-ACTIVITY-10):
+  // Reserved and active device-hours through HERD (issue #1946, RES-ACTIVITY-11):
   // filled only on the items GET /reservations/ lists, null on every other answer
   // (the calendar included). Optional so fixtures and older responses stay valid.
   activity?: ReservationActivitySummary | null;

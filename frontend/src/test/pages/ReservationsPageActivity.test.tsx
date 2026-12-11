@@ -4,7 +4,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// The Activity column of the Reservations list (issue #1946, RES-ACTIVITY-11),
+// The Activity column of the Reservations list (issue #1946, RES-ACTIVITY-12),
 // driven through the real page and its real list hook; only the network answers
 // are scripted. The detail modal is stubbed: ActivitySection.test.tsx covers it.
 vi.mock("@/api/userProfile", () => ({
@@ -120,7 +120,7 @@ async function activityCell(reservation: Reservation): Promise<HTMLElement> {
   return tr.querySelectorAll("td")[column] as HTMLElement;
 }
 
-describe("the Activity column (RES-ACTIVITY-11)", () => {
+describe("the Activity column (RES-ACTIVITY-12)", () => {
   it("is a plain heading, never a sort control (RES-LIST-3)", async () => {
     renderPage();
     await activityCell(MEASURED);

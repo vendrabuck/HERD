@@ -171,6 +171,8 @@ COLUMN_EXEMPTIONS = {
         "the key the service builds from the file name, at most 70 characters longer "
         "(test_the_file_name_bound_leaves_room_for_the_storage_key)"
     ),
+    # Issue #1945: the outbox row of a config version's activity event.
+    "outbox.subject": "a NATS subject the service names in its own code",
 }
 
 

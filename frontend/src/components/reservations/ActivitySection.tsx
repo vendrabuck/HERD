@@ -15,7 +15,7 @@ interface Props {
 
 /**
  * Reserved against active device-hours on the detail modal's Details tab
- * (issue #1946, RES-ACTIVITY-11): the figure as a sentence, the holder's
+ * (issue #1946, RES-ACTIVITY-12): the figure as a sentence, the holder's
  * long-running test declaration directly beside it, since when it counts and
  * what HERD cannot see, a cancelled reservation's measured hours labelled
  * (CANCELLED_HELD_TEXT), and the per-device table from GET /reservations/{id}/activity. Shown

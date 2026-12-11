@@ -287,8 +287,9 @@ async def _listen_for_wakeups(
     LISTEN connection must not cycle through a SQLAlchemy pool's
     reset-on-return, and holding one out of the pool that long would starve
     other callers. asyncpg is imported lazily: herd_common has no asyncpg
-    dependency of its own and must not gain one; the two services that run
-    the relay already depend on it as their SQLAlchemy driver.
+    dependency of its own and must not gain one; every service that runs the
+    relay (reservations, execution, inventory) already depends on it as its
+    SQLAlchemy driver.
 
     A connect or registration failure, or a lost connection, is logged and
     retried after `retry_seconds` in BOTH cases: every iteration sleeps that

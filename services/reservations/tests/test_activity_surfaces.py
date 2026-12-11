@@ -231,7 +231,7 @@ def test_no_hour_of_the_window_in_the_report_is_none(report_start, report_end):
     assert window_in_report(None, T, T + HOUR) is None
 
 
-# --- the list figure (RES-ACTIVITY-10) ----------------------------------------------
+# --- the list figure (RES-ACTIVITY-11) ----------------------------------------------
 
 
 async def _list(make_client, payload, **params):
@@ -461,7 +461,7 @@ async def test_without_a_ledger_start_no_item_is_measured(make_client):
     }
 
 
-# --- every other route answers activity null (RES-ACTIVITY-10) ------------------------
+# --- every other route answers activity null (RES-ACTIVITY-11) ------------------------
 
 
 def _device_answer(device_id: str) -> dict:

@@ -237,7 +237,12 @@ exclusive flag, the audit fields, `poll_interval_seconds`, and
 
 ## 6. Events
 
-None. Inventory publishes no events and consumes none; it has no NATS connection.
+Inventory consumes no events. Since issue #1945 it publishes one, through its
+transactional outbox: a config version that commits stages one `device.activity` event
+on `herd.inventory.activity` in the stream `HERD_INVENTORY`, which inventory owns and
+declares at startup on the outbox relay's NATS connection. The event and its rule are
+in `device-configuration.md` (section 6, CFG-VER-16); the connection, the stream, and
+the relay in `operations-and-observability.md` (OPS-NATS-1, OPS-NATS-19, OPS-OUTBOX-13).
 
 ## 7. Internal API
 
