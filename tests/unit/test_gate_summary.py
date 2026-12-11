@@ -2687,6 +2687,26 @@ class _HeldTeardowns:
         assert found.count("start") == number, (found, self.run.text())
         self.seen.update(new_holders())
 
+    def end_the_running_teardown(self, shell: str = "/bin/sh") -> None:
+        """Lets the running teardown run to its end while the stack line's shell is
+        stopped, so the shell starts no other teardown while the hold is off, then puts
+        the hold back on for every later teardown."""
+        stack_shell = _stack_shell(self.run.proc.pid, self.processes.token, shell)
+        done = _teardowns(self.run.text()).count("done")
+        os.kill(stack_shell, signal.SIGSTOP)
+        try:
+            self.release.touch()
+            wait_until(
+                lambda: _teardowns(self.run.text()).count("done") > done,
+                "the running teardown to end",
+            )
+            wait_until(
+                lambda: not _running(self.processes.token, *self.holder), "its holder to end"
+            )
+            self.release.unlink()
+        finally:
+            os.kill(stack_shell, signal.SIGCONT)
+
     def finish(self) -> tuple[int, str]:
         """Lets every teardown end, then waits for the gate's make, and for every
         process of the gate, to exit: (the make's status as Popen reports it; the
@@ -2813,15 +2833,15 @@ def test_one_signal_cutting_short_the_teardown_the_other_started_starts_it_again
     _assert_gate_make_ended(text, status, signals)
 
 
-def _stack_shell(gate_make: int, token: str) -> int:
-    """The stack line's shell: the child of the gate's make that runs `/bin/sh -c`."""
-    (shell,) = [
+def _stack_shell(gate_make: int, token: str, shell: str = "/bin/sh") -> int:
+    """The stack line's shell: the child of the gate's make that runs `<shell> -c`."""
+    (found,) = [
         pid
         for pid in _marked_processes(token)
         if _parent(pid) == gate_make
-        and Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"/bin/sh\0-c\0")
+        and Path(f"/proc/{pid}/cmdline").read_bytes().startswith(f"{shell}\0-c\0".encode())
     ]
-    return shell
+    return found
 
 
 @_needs_make
@@ -3853,6 +3873,22 @@ _TRAP_PLACES = range(len(_trap_places("INT TERM")))
 _EXIT_TRAP_PLACES = range(len(_trap_places("EXIT")))
 
 
+def _places_before_the_teardown(signals: str) -> list[int]:
+    """The indexes into `_trap_places(signals)` of the places a run of that trap passes
+    on its way to its teardown: the body's start, before its `case` word, and each place
+    in the teardown's own `case` arm up to the teardown command. A place inside another
+    arm is not on that way."""
+    body = _trap_body(signals)
+    teardown = body.index("$(MAKE) _down")
+    case = body.rindex("case ", 0, teardown)
+    arm = max(m.end() for m in re.finditer(r"(?:\bin|;;) \S+\) ", body[:teardown]))
+    return [
+        index
+        for index, at in enumerate(_trap_places(signals))
+        if at <= case or arm <= at <= teardown
+    ]
+
+
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
 @pytest.mark.parametrize("place", _TRAP_PLACES)
@@ -3988,6 +4024,72 @@ def test_a_signal_inside_the_exit_trap_never_tears_a_green_run_down(
     assert status == 2, text
     assert _teardowns(text) == expected, text
     assert _EVERYTHING_DONE not in text, text
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _places_before_the_teardown("EXIT"))
+@_SIGNAL_KINDS
+def test_a_signal_before_the_exit_trap_s_teardown_still_lets_a_cut_of_it_start_it_again(
+    processes, make_dir, shell, place, kinds
+):
+    # Issue #1949. The gate fails by itself, a signal reaches the shell at each place of
+    # the EXIT trap before its teardown in turn, with `$?` as it is there, and a group
+    # SIGTERM then cuts the EXIT trap's own teardown short: the TERM trap starts it
+    # again and it runs to its end. Where the signal finds no teardown marked, the TERM
+    # trap tears down first; that teardown is let run to its end, and the cut lands on
+    # the EXIT trap's. (An EXIT trap that marked its teardown with `teardown=1` as a
+    # command of its own, before the teardown, let a signal handled between the two
+    # find 1 with `$?` 0 and settle it to 2, so the cut teardown was not started again
+    # and the stack stayed up: 1 start, 0 done.)
+    signalled = _with_a_second_signal(processes, make_dir, place, "EXIT", kinds)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=0", "INNER_STATUS=1", f"SHELL={shell}")
+    body = _trap_body("EXIT")
+    mark = re.search(r"\bteardown ?= ?1\b", body)
+    assert mark is not None, body
+    before_mark = _trap_places("EXIT")[place] <= mark.start()
+    own = 1
+    if before_mark:
+        gate.wait_for_teardown(1)
+        gate.end_the_running_teardown(shell)
+        own = 2
+    gate.wait_for_teardown(own)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(own + 1)
+    status, text = gate.finish()
+    assert signalled.exists(), text
+    first = ["start", "done"] if before_mark else []
+    assert _teardowns(text) == [*first, "start", "start", "done"], text
+    assert "========== 3 passed" in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _places_before_the_teardown("INT TERM"))
+@_SIGNAL_KINDS
+def test_a_signal_before_the_trap_s_teardown_still_lets_a_cut_of_it_start_it_again(
+    processes, make_dir, shell, place, kinds
+):
+    # Issue #1949. The gate fails by itself, a group SIGTERM cuts the EXIT trap's
+    # teardown short, and while the TERM trap starts it again a signal reaches the shell
+    # at each place of the trap before its teardown in turn, with `$?` as it is there; a
+    # second group SIGTERM then cuts that restarted teardown short: the trap starts it
+    # once more and it runs to its end. (A trap that marked its teardown with
+    # `teardown=1` as a command of its own, before the teardown, let a signal handled
+    # between the two find 1 with `$?` 0 and settle it to 2, so the second cut was not
+    # started again and the stack stayed up: 2 starts, 0 done.)
+    signalled = _with_a_second_signal(processes, make_dir, place, kinds=kinds)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=0", "INNER_STATUS=1", f"SHELL={shell}")
+    for number in (1, 2):
+        gate.wait_for_teardown(number)
+        gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(3)
+    status, text = gate.finish()
+    assert signalled.exists(), text
+    assert _teardowns(text) == ["start", "start", "start", "done"], text
+    assert "========== 3 passed" in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
 
 
 @_needs_make

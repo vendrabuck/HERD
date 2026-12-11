@@ -538,11 +538,14 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # starts it; 1 from the expansion of the teardown command's own arguments
 # (`GATE_TEARDOWN_MARK=$((teardown = 1))`, a make variable nothing reads) until that
 # teardown has returned and the next command, or the first inner run of the trap after
-# it, sets 2. The line sets it to 0 first, so a `teardown` in the environment, where a
-# command-line `teardown=2` would put it, cannot change it. On entry, the INT and TERM
-# trap sets `teardown` to 2 when it is 1 and `$?` is 0 (the teardown just returned 0),
-# and starts a teardown only when `ok` is not 1 and either none has been claimed (0) or
-# the one that just returned exited non-zero (1, and `$?` is not 0).
+# it, sets 2. As a command-line variable of the sub-make, `GATE_TEARDOWN_MARK=1` still
+# reaches MAKEFLAGS and the environment of every command _master-stack-down runs,
+# docker compose's included, and none of them reads it. The line sets `teardown` to 0
+# first, so a `teardown` in the environment, where a command-line `teardown=2` would
+# put it, cannot change it. On entry, the INT and TERM trap sets `teardown` to 2 when
+# it is 1 and `$?` is 0 (the teardown just returned 0), and starts a teardown only when
+# `ok` is not 1 and either none has been claimed (0) or the one that just returned
+# exited non-zero (1, and `$?` is not 0).
 # _master-stack-down's commands are `-`-prefixed, so it exits non-zero only when a
 # signal cuts it short or one of its two `echo` lines fails. So after any sequence of
 # SIGINTs and SIGTERMs that stops, the last teardown started runs to its end (a signal
@@ -575,6 +578,10 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # status the trap had found and started a third teardown; then it claimed with 3 and set
 # 1 as a command of its own, and under dash two signals handled after a teardown that
 # returned 0 started a third, the second inner run reading the trap's entry status.
+# The line holds no subshell and must not: under bash, a group signal that reaches a
+# `( ... )` subshell of the line before the subshell has reset its traps runs the INT
+# and TERM trap in that subshell, on its own copy of `teardown`, and starts one more
+# teardown than the rule above allows.
 # The INT and TERM trap also sets `sig`, and the line checks `sig` before every phase
 # and once more after `ok=1`. The shell runs a trap only once the command it waits on
 # has ended, so a signal that reaches the shell alone (a SIGTERM to the gate's make
