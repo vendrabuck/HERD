@@ -891,7 +891,7 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # (a text read again after the memo has dropped it is read, and timed, again).
 # The library's check of the schema against the draft 2020-12 meta-schemas
 # (`check_schema`) runs once per read, after the cleaning and the compiles: the read's
-# clock is read before it and after it, and inside it only after each pattern it
+# clock is read before it and, when it passes, after it, and inside it only after each pattern it
 # compiles that the read had not compiled already (`_schema_check_formats`; a reading
 # there past the ceiling ends the check and the read with READ_CEILING_TEXT); between
 # two of those readings the check is not interrupted, and its work is bounded by the

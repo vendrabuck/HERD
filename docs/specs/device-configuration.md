@@ -763,7 +763,7 @@ both services.
   CFG-SCHEMA-16), so a text read again after the memo has dropped it is read, and
   timed, again. The library's check of the schema against the draft 2020-12
   meta-schemas runs once per read, after the cleaning and the compiles: the read's
-  clock is read before it and after it, and inside it only after each pattern it
+  clock is read before it and, when it passes, after it, and inside it only after each pattern it
   compiles that the read had not compiled already (a reading there past the ceiling
   ends the check and the read with the ceiling's text); between two of those
   readings the check is not

@@ -1644,7 +1644,7 @@ What a published schema may use, and what judging a config with it may cost
   seconds, and one call (reading your schema, judging, releasing the errors made, and
   writing the refusal) within 4.5 seconds. The check of your schema against the draft
   2020-12 meta-schemas runs once per read, after the cleaning and the compiles: the
-  read's clock is read before it and after it, and inside it only after each pattern
+  read's clock is read before it and, when it passes, after it, and inside it only after each pattern
   it compiles that the read had not compiled already; between two of those readings
   the check is not interrupted, and its work is bounded by the structural bounds in
   the table above.
@@ -1696,9 +1696,7 @@ What a published schema may use, and what judging a config with it may cost
   - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
 - A match costs 4 steps plus steps in proportion to (1 + the text's length in bytes)
   times the pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
-  string's length with `maxLength` rather than with a counted repetition. A
-  command-line pattern with `[ -~]{0,480}` costs about 2,200 steps on a line of 512
-  characters.
+  string's length with `maxLength` rather than with a counted repetition.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
   kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key
