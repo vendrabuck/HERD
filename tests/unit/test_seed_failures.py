@@ -1190,6 +1190,121 @@ def test_fetch_all_items_fails_on_a_failed_later_page_instead_of_answering_part(
     assert [p for m, p in stack.requests] == ["/auth/users", "/auth/users"]
 
 
+# -- issue #1991: a listing walk asks for at most LISTING_MAX_PAGES pages ---------------
+
+# The bound, written out so a change of the seed's copy fails these tests too.
+SEED_LISTING_BOUND = 200
+UNENDED = f"GET {API_ROOT}/auth/users answered 200: the listing did not end within 200 pages"
+
+
+class _ListingHardStop(BaseException):
+    """Raised by the fake listing past the bound. Not an Exception, so neither the
+    walk nor `send_with_retry` catches it: a walk without its bound fails at once."""
+
+
+def _listing_client(page_rows, total) -> tuple[httpx.Client, list[httpx.Request]]:
+    """A client whose `GET .../auth/users` answers the n-th request (from 0) with
+    `page_rows(n, skip, limit)` rows and `total`; request SEED_LISTING_BOUND + 1 raises
+    _ListingHardStop."""
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) > SEED_LISTING_BOUND:
+            raise _ListingHardStop(f"request {len(seen)} for the listing")
+        skip = int(request.url.params["skip"])
+        limit = int(request.url.params["limit"])
+        rows = page_rows(len(seen) - 1, skip, limit)
+        return httpx.Response(200, json={"items": rows, "total": total})
+
+    return httpx.Client(transport=httpx.MockTransport(handle)), seen
+
+
+def _same_full_page(page: int, skip: int, limit: int) -> list[dict]:
+    return [{"id": f"u{i}"} for i in range(limit)]
+
+
+def _honest_rows(held: int):
+    def page_rows(page: int, skip: int, limit: int) -> list[dict]:
+        return [{"id": f"u{i}"} for i in range(skip, min(skip + limit, held))]
+
+    return page_rows
+
+
+def _walk_users(kind: str, client: httpx.Client) -> list[dict]:
+    if kind == "fetch_all_items":
+        return seed_client.fetch_all_items(client, f"{BASE}/auth/users", page_size=3)
+    return users._all_accounts(client)
+
+
+def _page_of(kind: str) -> int:
+    return 3 if kind == "fetch_all_items" else users.ACCOUNTS_PAGE
+
+
+LISTING_WALKS = ["fetch_all_items", "_all_accounts"]
+
+
+def test_the_seeds_listing_bound_is_the_services_page_bound():
+    """The seed keeps its own copy of the services' shared page bound (it does not
+    import herd_common); the two must stay one number."""
+    from herd_common.upstream_body import LIST_WALK_MAX_PAGES
+
+    assert seed_client.LISTING_MAX_PAGES == LIST_WALK_MAX_PAGES == SEED_LISTING_BOUND
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("kind", LISTING_WALKS)
+@pytest.mark.parametrize(
+    "case", ["ignores-skip-huge-total", "honest-total-one-page-over-the-bound"]
+)
+def test_a_listing_not_ended_within_the_bound_stops_the_seed(kind, case):
+    """Issue #1991: a listing that has not ended after 200 pages (the stack ignores
+    `skip`, or its `total` is past what 200 pages hold) gets exactly 200 requests and
+    raises SeedRequestError with the fixed line, so the run exits 1 with its failure
+    line; it never builds on the rows read. With the bound removed, request 201
+    raises _ListingHardStop and the test fails at once."""
+    page = _page_of(kind)
+    if case == "ignores-skip-huge-total":
+        client, seen = _listing_client(_same_full_page, 10**9)
+    else:
+        held = SEED_LISTING_BOUND * page + 1
+        client, seen = _listing_client(_honest_rows(held), held)
+    with pytest.raises(SeedRequestError) as raised:
+        _walk_users(kind, client)
+    assert str(raised.value) == UNENDED
+    raised.value.phase = "users"
+    assert (
+        failure_line(raised.value)
+        == f"Seed failed in phase 'users': 1 request not completed; {UNENDED}"
+    )
+    assert [int(r.url.params["skip"]) for r in seen] == [
+        n * page for n in range(SEED_LISTING_BOUND)
+    ]
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("kind", LISTING_WALKS)
+def test_a_listing_that_ends_at_exactly_the_bound_is_read_whole(kind):
+    """The control: a listing whose `total` is exactly 200 full pages is read whole in
+    200 requests; a bound one page too small refuses it."""
+    page = _page_of(kind)
+    held = SEED_LISTING_BOUND * page
+    client, seen = _listing_client(_honest_rows(held), held)
+    assert _walk_users(kind, client) == [{"id": f"u{i}"} for i in range(held)]
+    assert len(seen) == SEED_LISTING_BOUND
+
+
+@pytest.mark.parametrize("kind", LISTING_WALKS)
+def test_a_short_page_ends_a_listing_whose_total_claims_more(kind):
+    """Issue #1991: a page shorter than the page size ends the walk even when `total`
+    claims more rows (the walk used to stop on `total` alone, so a stack whose `total`
+    ran ahead of its rows was asked for page after page)."""
+    page = _page_of(kind)
+    client, seen = _listing_client(_honest_rows(page + 1), 10**9)
+    assert _walk_users(kind, client) == [{"id": f"u{i}"} for i in range(page + 1)]
+    assert len(seen) == 2
+
+
 MEMBERSHIP_WRITES = [
     (
         "add_group_member",

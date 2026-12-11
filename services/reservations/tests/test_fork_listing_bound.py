@@ -195,3 +195,8 @@ async def test_the_sweep_tick_runs_its_next_step_after_an_endless_listing(networ
     assert len(seen) == BOUND
     assert sorted(ran) == ["expiration", "prune", "reminder"]
     assert len(_fetch_failures(caplog)) == 1
+
+
+def test_the_listing_deadline_is_60_seconds():
+    """RES-FORK-15 states the deadline: 60 seconds, the default tick interval."""
+    assert expiration.ACTIVE_FORK_LISTING_DEADLINE_SECONDS == 60.0

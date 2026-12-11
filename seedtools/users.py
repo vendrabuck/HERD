@@ -5,7 +5,7 @@ import threading
 import httpx
 
 from .catalog import SEED_USERS
-from .client import BASE
+from .client import BASE, LISTING_MAX_PAGES, listing_unended
 from .groups import get_user_id
 from .pool import (
     USER_POOL_SIZE,
@@ -83,10 +83,14 @@ def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> 
     raises SeedRequestError naming the route and the status, as `fetch_all_items`
     does without the wait: a partial list would leave an admin it missed without
     its role, and the run would not say so.
+
+    The walk ends on a page shorter than ACCOUNTS_PAGE or once the next `skip`
+    reaches `total`, and asks for at most LISTING_MAX_PAGES pages (issue #1991): a
+    listing not ended by then raises SeedRequestError (`listing_unended`).
     """
     accounts: list[dict] = []
     skip = 0
-    while True:
+    for _page in range(LISTING_MAX_PAGES):
         resp = send_with_retry(
             client,
             "GET",
@@ -97,8 +101,9 @@ def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> 
         data = resp.json()
         accounts.extend(data["items"])
         skip += ACCOUNTS_PAGE
-        if skip >= data["total"]:
+        if len(data["items"]) < ACCOUNTS_PAGE or skip >= data["total"]:
             return accounts
+    raise listing_unended("GET", f"{BASE}/auth/users")
 
 
 def _restore_admin_roles(

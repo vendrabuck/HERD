@@ -625,11 +625,12 @@ _unknown_reservation_warned: set[uuid.UUID] = set()
 # The page bound (LIST_WALK_MAX_PAGES) caps the requests, not the time: each request
 # has its own 10-second timeouts, so 200 slow pages could hold the sweep for over
 # half an hour, and an answer that trickles in keeps one request's read timeout
-# from ever firing. 60 seconds is the default tick interval
-# (EXPIRATION_INTERVAL_SECONDS), so a stalled listing delays activation,
-# auto-completion, the backstops, the reminders, and the prune by at most about one
-# tick; an honest listing (a few pages of an indexed query) takes well under a
-# second, and even 200 pages would have 300 milliseconds each.
+# from ever firing. A stalled listing delays activation, auto-completion, the
+# backstops, the reminders, and the prune by at most these 60 seconds, which equal
+# the default tick interval (EXPIRATION_INTERVAL_SECONDS, 60; at a shorter interval
+# the same 60 seconds span more ticks). An honest listing (a few pages of an indexed
+# query) takes well under a second, and even 200 pages would have 300 milliseconds
+# each.
 ACTIVE_FORK_LISTING_DEADLINE_SECONDS = 60.0
 
 

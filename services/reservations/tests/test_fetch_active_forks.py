@@ -347,3 +347,35 @@ async def test_a_total_of_the_wrong_type_is_refused_on_the_first_page(total):
     assert isinstance(outcome, UpstreamBodyUnusable)
     assert outcome.reason == "wrong_field"
     assert skips == [0]
+
+
+@pytest.mark.asyncio
+async def test_the_walk_takes_its_bound_from_the_shared_constant(monkeypatch):
+    """Issue #1991: the listing's bound is herd_common's `LIST_WALK_MAX_PAGES`, the
+    one place it is set. With it set to 3, an endless cabling gets exactly 3 requests
+    and the walk raises `list_unended`; a bound of the site's own (a local
+    `range(200)`) makes request 4, where this fake stops hard."""
+    from herd_common import upstream_body
+
+    monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
+    skips: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        skips.append(int(request.url.params["skip"]))
+        if len(skips) > 3:
+            raise _PeerHardStop(f"request {len(skips)} past the shared bound of 3")
+        return httpx.Response(200, json=_forks_page(_rows(0), _ABSENT))
+
+    with (
+        patch("app.services.reservation_service.settings") as mock_settings,
+        patch(
+            "app.services.reservation_service.httpx.AsyncClient",
+            return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ),
+    ):
+        mock_settings.internal_api_token = "tok"
+        mock_settings.cabling_service_url = "http://cabling"
+        with pytest.raises(UpstreamBodyUnusable) as exc:
+            await _fetch_active_forks()
+    assert exc.value.reason == "list_unended"
+    assert skips == [0, 200, 400]

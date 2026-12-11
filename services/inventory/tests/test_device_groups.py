@@ -1499,3 +1499,36 @@ async def test_device_groups_route_answers_503_when_auth_group_list_never_ends(c
     assert resp.status_code == 503, resp.text
     assert resp.json() == {"detail": UNENDED_DETAIL}
     assert fake.await_count == GROUP_WALK_BOUND
+
+
+@pytest.mark.asyncio
+async def test_fetch_user_group_names_takes_its_bound_from_the_shared_constant(monkeypatch):
+    """Issue #1991: the walk's bound is herd_common's `LIST_WALK_MAX_PAGES`, the one
+    place it is set. With it set to 3, an endless auth gets exactly 3 requests and the
+    lookup answers the 503, whose detail names the bound in force; a bound of the
+    site's own (a local `range(200)`) makes request 4, where this fake stops hard."""
+    import httpx
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+    from herd_common import upstream_body
+
+    monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
+    calls = 0
+
+    async def answer(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 3:
+            raise _AuthHardStop(f"request {calls} past the shared bound of 3")
+        rows = _group_rows(0)
+        return httpx.Response(200, json={"items": [{"id": str(g), "name": n} for g, n in rows]})
+
+    fake = AsyncMock(side_effect=answer)
+    with patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([uuid.UUID(int=10**12)], "Bearer t")
+    assert exc.value.status_code == 503
+    assert exc.value.detail == (
+        "auth service group list did not end within 3 pages when fetching group names"
+    )
+    assert [c.kwargs["params"]["skip"] for c in fake.await_args_list] == [0, 500, 1000]
