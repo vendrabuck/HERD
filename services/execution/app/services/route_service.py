@@ -51,7 +51,7 @@ TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
 # Issue #1987: the one order a key's (reservation, switch) pins are ranked in wherever a
 # reader or a key-based writer takes one of them. Before issue #2007 one key could hold
 # an ACTIVE and a FAILED pin at once (the one-pin index covered ACTIVE rows only); since
-# then `uq_route_live_per_res_device` holds a key to one live pin and migration 0028
+# then `uq_route_live_per_res_device` holds a key to one live pin and migration 0029
 # settled the keys that held more, so every pick below meets at most one pin. The order
 # is kept as it was, and decides which one is meant should a key ever hold more than
 # one: the ACTIVE pin, then a FAILED pin, then a pin in any other status,

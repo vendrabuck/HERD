@@ -259,6 +259,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
 | DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5 |
+| GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
 | GET | `/drivers/{id}/internal-download` | `X-Internal-Token` | execution (driver loader) | the archive bytes | INV-INT-1, INV-DRV-2 |
 | GET | `/hypervisors/{id}/internal` | `X-Internal-Token` | execution (dynamic provisioning) | `{id, name, endpoint, hypervisor_type, secret_id, enabled}` | INV-INT-1, INV-HYP-8 |
 | GET | `/hypervisors/by-secret/{secret_id}/internal` | `X-Internal-Token` | secrets (delete guard) | list of `{id, name}` | INV-INT-1, INV-HYP-9 |
@@ -457,12 +458,22 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   again, find them, and devices when the reference was already removed again. Only a
   foreign-key refusal (SQLSTATE 23503, through `db_refusal.sqlstate_of`) answers the
   409; any other refusal is not reported as a reference and answers 500. A DELETE that
-  matches no row (another delete committed first) answers 404 `Template not found`. Only
-  devices and ports are counted: a live ledger row of execution (`CREATING` or `ACTIVE`)
-  that names a dynamic template and has no instance device does not stop the delete.
-  Known gap, see #2005. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`)
+  matches no row (another delete committed first) answers 404 `Template not found`. A
+  `dynamic` template is also held while execution tracks a live instance of it (issue
+  #2005): its delete reads the row `FOR UPDATE` (`_lock_template_row`, bounded as in
+  INV-TPL-33) before the counts and holds it until the DELETE commits, and after the
+  device and port counts, which answer first with no call, asks execution for the live
+  ledger rows (`CREATING` or `ACTIVE`) that name the template (`dynamic-resources.md`,
+  DYN-HOLD-2): one or more answers 409 `Cannot delete template: execution still tracks
+  an instance of it (one being created, or one whose teardown has not finished)`, and an
+  answer it cannot use, or none, 503 `The execution service could not say whether a
+  dynamic instance still depends on this; nothing was changed. Try again once the
+  execution service answers`; nothing is deleted. A create whose row the ask did not
+  count reads the template again `FOR SHARE` after its row is committed (INV-DYN-12) and
+  finds it gone before any recipe step. A `device` or `port` template is deleted
+  without a lock or a call. \
+  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `_lock_template_row`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `TEMPLATE_LIVE_ROWS_DETAIL`, `LIVE_ROWS_UNKNOWN_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_dynamic_template_delete_asks_execution`, `test_a_device_or_port_template_is_deleted_without_a_call`, `test_the_device_count_of_a_dynamic_template_delete_answers_first`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`); `tests/integration/test_dynamic_resources.py` (`test_a_live_row_with_no_device_holds_its_templates_recipe`)
 - **INV-TPL-20.** A template read returns the driver's name, SHA256, filename, and
   connection type (null for a template without a driver), and returns its sections as
   stored for admin and internal callers; a non-admin read masks password-field defaults
@@ -580,7 +591,10 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   body names `driver_id` or `hypervisor_id` reads it `FOR UPDATE` the same way
   (INV-TPL-33); any other template update without sections, or of another type, locks
   it with its own UPDATE at commit; a template delete
-  (INV-TPL-19) with its DELETE statement, after its unlocked counts; a device or port
+  (INV-TPL-19) with its DELETE statement, after its unlocked counts, but a `dynamic`
+  template's delete `FOR UPDATE` before its counts; execution's hold read takes it
+  `FOR SHARE` (INV-DYN-12); every path that takes it `FOR UPDATE` first bounds each lock
+  wait of its transaction to 1 s (INV-TPL-33); a device or port
   insert takes a key-share lock on its template as its foreign key check (the admin
   device create and a device import row refuse a dynamic template before inserting);
   a template import updates each row through `update_template` and commits it on its
@@ -644,25 +658,33 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   instance loads the template's current recipe driver (`dynamic-resources.md`,
   DYN-DESTROY-4; execution's ledger row keeps no driver) and acts on the hypervisor the
   ledger row names (DYN-LEDGER-9), which INV-HYP-7 protects only while a template
-  references it. Issues #1988 and #1989. What the rule does not cover: inventory cannot
-  read execution's ledger, so it holds the driver and the hypervisor only while an
-  instance DEVICE exists, and a live ledger row with no device is not counted. That is
-  a create in flight, from the create's read of the template (it inserts its row after
-  that read, so a change between the two meets no row at all) until inventory commits
-  the instance device (the recipe's login and `create_instance` run in between, and a
-  failed attempt waits for its redelivery with the row still `CREATING`); a row left
-  `CREATING` with no device
-  (a create that failed for good or was dead-lettered, a disabled hypervisor, a
-  reservation that ended first) until teardown retires it, and for good when that
-  teardown fails; and a row whose instance device an admin deleted (INV-DEL-3 asks only
-  about live reservations) after its reservation ended and before teardown retired the
-  row; and an `ACTIVE` row left with no device by a crash or a database error in
-  teardown between its device delete and `mark_destroyed`. A driver change in that window makes a later create attempt and the teardown of
-  that row run the new driver; a hypervisor change leaves the hypervisor the row names
-  free to be deleted (INV-HYP-7), after which that row's teardown cannot load it and
-  leaves the row live (DYN-DESTROY-7). Known gap, see #2004. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
-  Pinned by: `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_a_recipe_change_is_refused_exactly_while_an_instance_of_the_template_exists`, `test_the_change_is_allowed_once_the_instances_are_torn_down`, `test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`, `test_the_refusals_come_after_the_body_checks_and_before_the_password_rule`, `test_a_template_import_row_that_moves_the_recipe_is_rejected`, `test_the_refusal_texts_are_the_ones_the_service_raises`); `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_a_recipe_change_wait_and_then_refuse_it`, `test_an_open_recipe_change_makes_the_instance_create_wait_and_commits_first`, `test_a_recipe_change_that_waited_judges_the_value_stored_while_it_waited`); `tests/integration/test_dynamic_resources.py` (`test_a_live_instance_holds_its_templates_driver_and_hypervisor`)
+  references it. Issues #1988 and #1989. A live ledger row of execution (`CREATING` or
+  `ACTIVE`) can exist with no instance device (a create in flight, a row a failed create
+  or teardown left live, a row whose device an admin deleted), so when that count is 0
+  the change asks execution for the template's live rows (`dynamic-resources.md`,
+  DYN-HOLD-2; issue #2004): one or more answers 409 `The driver of a dynamic template
+  cannot be changed while execution still tracks an instance of the template (one being
+  created, or one whose teardown has not finished); wait for it to be torn down, then
+  edit the template`, or for a hypervisor change `The hypervisor of a dynamic template
+  cannot be changed while execution still tracks an instance of the template (one being
+  created, or one whose teardown has not finished); wait for it to be torn down, then
+  edit the template` (the driver's when both change), and an answer it cannot use, or
+  none, 503 `The execution service could not say whether a dynamic instance still
+  depends on this; nothing was changed. Try again once the execution service answers`;
+  either refusal changes nothing. The two checks compose in this order: the device
+  count first, whose 409 answers with no call, then the ask. No call is made for a
+  `device` or `port` template, a value equal to the stored one, or a body naming neither
+  field. The row lock is held across the ask until the update commits, and every lock
+  wait of the transaction (the lock itself, the UPDATE's foreign key checks) is bounded
+  by a `lock_timeout` of 1 s (`ADMIN_LOCK_TIMEOUT_MS`), past which the update answers
+  409 `Another change to this template or hypervisor is in progress; nothing was
+  changed. Try again`. A change that commits between a create's first read of the
+  template and its row insert meets no row; the create's hold read (INV-DYN-12) after
+  its insert sees it and stops before any recipe step. A template import rejects the
+  row with the same words. What the rule does not hold: the template's sections, and a
+  driver package's file replaced in place (INV-DRV-12). \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `DRIVER_LIVE_ROWS_DETAIL`, `HYPERVISOR_LIVE_ROWS_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
+  Pinned by: `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_a_recipe_change_is_refused_exactly_while_an_instance_of_the_template_exists`, `test_the_change_is_allowed_once_the_instances_are_torn_down`, `test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`, `test_the_refusals_come_after_the_body_checks_and_before_the_password_rule`, `test_a_template_import_row_that_moves_the_recipe_is_rejected`, `test_the_refusal_texts_are_the_ones_the_service_raises`); `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_a_recipe_change_wait_and_then_refuse_it`, `test_an_open_recipe_change_makes_the_instance_create_wait_and_commits_first`, `test_a_recipe_change_that_waited_judges_the_value_stored_while_it_waited`); `services/inventory/tests/test_live_ledger_rows.py` (`test_the_texts_are_the_ones_the_specification_states`, `test_a_recipe_change_is_refused_while_execution_counts_a_live_row`, `test_a_recipe_change_goes_through_when_execution_counts_no_live_row`, `test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_a_write_that_changes_no_recipe_makes_no_call`, `test_an_instance_device_answers_first_with_no_call`, `test_a_template_import_row_that_changes_the_driver_is_rejected`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/integration/test_dynamic_resources.py` (`test_a_live_instance_holds_its_templates_driver_and_hypervisor`, `test_a_live_row_with_no_device_holds_its_templates_recipe`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).
@@ -966,10 +988,15 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/device_group_service.py` (`get_visible_device_ids`); `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`) \
   Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_get_visible_device_ids_with_permissions`, `test_get_visible_device_ids_empty`, `test_get_visible_device_ids_no_permissions`, `test_visibility_reads_only_the_grants_of_the_named_user_groups`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_visibility_requires_device_group_permission`)
 - **INV-VIS-2.** The user groups are read from auth's `GET /groups/user/{id}` with the
-  caller's own JWT. A transport error or a non-200 answer fails closed with 503; it
-  never falls back to showing every device. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
+  caller's own JWT. A transport error, a non-200 answer, or a 200 whose body is unusable
+  fails closed with 503; it never falls back to showing every device. The body is read
+  through `read_json_body` and is unusable when it is not JSON, is not a list, or holds
+  an item that is not an object with an `id` that is a UUID string; that 503's detail is
+  `auth service answered an unusable body when fetching user groups` (issue #1992). A
+  log line names auth's status code or the body's fixed reason (`not_json`, `too_deep`,
+  `wrong_type`, `wrong_field`), never anything auth sent. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `_group_id`, `_unusable_body`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`, `test_fetch_user_group_ids_unusable_200_is_503_logged_by_reason`, `test_auth_group_reads_log_a_non_200_without_auths_body`, `test_device_list_for_a_non_admin_answers_503_when_auth_answers_an_unusable_200`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
 - **INV-VIS-3.** A visibility lookup, or a user-group name lookup that has user groups
   to name, without an Authorization header to forward answers 500. A name lookup with
   no user group to name answers no names and asks auth nothing, so it needs no header. \
@@ -1487,9 +1514,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-GRP-11.** It lists each group the device is in, by group name (group names are
   unique, so the order is total), with its granted user groups, whose names are read
-  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. \
-  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_groups_for_a_device_are_only_the_groups_holding_it`)
+  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. An auth
+  failure is a transport error, a non-200, a walk past INV-GRP-12's deadline, or a 200
+  page whose body is unusable (issue #1992): read through `read_json_body`, it must be an
+  object holding an `items` list (or such a list itself) whose every item is an object
+  with an `id` that is a UUID string, and a wanted group's item must have a string
+  `name`; else the detail is `auth service answered an unusable body when fetching group
+  names`. A log line names auth's status code or the body's fixed reason, never anything
+  auth sent. \
+  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `_group_id`, `_unusable_body`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`, `test_fetch_user_group_names_unusable_200_is_503_logged_by_reason`, `test_fetch_user_group_names_unwanted_group_without_a_name_is_still_read`, `test_auth_group_reads_log_a_non_200_without_auths_body`, `test_device_groups_route_answers_503_when_auth_answers_an_unusable_200`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_groups_for_a_device_are_only_the_groups_holding_it`)
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
@@ -1500,9 +1534,18 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   most 200 pages (100,000 groups; `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th
   page leaves a wanted user group unnamed, is full, and does not bring the groups read
   to such a `total`, it answers 503 `auth service group list did not end within 200
-  pages when fetching group names`, never a null name for the groups it did not read. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
+  pages when fetching group names`, never a null name for the groups it did not read.
+  The whole walk has one deadline, `GROUP_NAME_WALK_DEADLINE_SECONDS` (20; issue
+  #2016), since each page's own 10 second timeout bounds that page only. It is sized
+  from the page bound: the 200 pages fit in 20 seconds at up to 100 milliseconds a
+  page (12 seconds at the 60 milliseconds a request AI-GEN-21 is sized at), and at t
+  seconds a page the deadline holds 20 / t pages, so past 100 milliseconds a page the
+  longest lists the bound accepts answer this 503. An honest walk is one page for a few
+  groups and two for 1,000. A walk not finished by then is cancelled and answers 503
+  `auth service did not answer the group list within 20 seconds when fetching group
+  names`, never the names read so far. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `AUTH_GROUP_PAGE_SIZE`, `GROUP_NAME_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
@@ -1947,16 +1990,26 @@ under `/hypervisors`.
   a foreign-key refusal (SQLSTATE 23503, through `db_refusal.sqlstate_of`) answers the
   409; any other refusal answers 500. A DELETE that matches no row (another delete
   committed first) answers 404 `Hypervisor not found`. The other order, a template
-  create or update naming a hypervisor already deleted, is INV-TPL-14's 422. Only
-  templates are counted: the delete reads no device and nothing of execution's ledger. A
-  dynamic template cannot move to another hypervisor while an instance device of it
-  exists (INV-TPL-33), so the hypervisor such a template names stays referenced, and its
-  delete refused, until those instances are torn down. That covers the hypervisor a live
-  ledger row names when the template named it at the instance device's create; a row
-  whose template moved before then, or a row with no instance device, is the part
-  INV-TPL-33 does not cover. Known gap, see #2004. \
-  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
-  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`, `test_a_hypervisor_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_hypervisor_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_hypervisor_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`); `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`)
+  create or update naming a hypervisor already deleted, is INV-TPL-14's 422. A live
+  ledger row of execution keeps the hypervisor it was created on whatever its template
+  names now (`dynamic-resources.md`, DYN-LEDGER-9), so after the template count, which
+  answers first with no call, the delete asks execution for the live rows that name the
+  hypervisor (DYN-HOLD-2; issue #2004): one or more answers 409 `Cannot delete
+  hypervisor: execution still tracks an instance on it (one being created, or one whose
+  teardown has not finished)`, and an answer it cannot use, or none, 503 `The execution
+  service could not say whether a dynamic instance still depends on this; nothing was
+  changed. Try again once the execution service answers`; nothing is deleted. The
+  delete reads the row `FOR NO KEY UPDATE` before the count and holds it until the
+  DELETE commits, with every lock wait bounded to 1 s as in INV-TPL-33 (409 `Another
+  change to this template or hypervisor is in progress; nothing was changed. Try
+  again`); a template write naming the hypervisor is not blocked by that lock, and is
+  the 409 above when it commits first. A create whose row the ask did not count reads
+  the hypervisor again `FOR SHARE` after its row is committed (INV-DYN-12) and finds it
+  gone before any recipe step. With INV-TPL-33 holding the template's hypervisor while
+  an instance device or a live row of it exists, a hypervisor a live row names stays
+  undeletable until that row is retired. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `_lock_hypervisor_row`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `HYPERVISOR_DELETE_LIVE_ROWS_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
+  Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`, `test_a_hypervisor_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_hypervisor_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_hypervisor_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`); `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_hypervisor_delete_asks_execution`, `test_the_template_count_of_a_hypervisor_delete_answers_first`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`)
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
   `hypervisor_type`, `secret_id`, and `enabled`; an unknown id answers 404
   `Hypervisor not found`. \
@@ -2531,6 +2584,27 @@ instance lifecycle is `dynamic-resources.md`'s.
   #1964). It never reaches a driver's context (INV-TPL-5). \
   Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_every_device_answer_carries_the_instance_devices_request_id`)
+- **INV-DYN-12.** `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal`,
+  execution's hold read of a create (`dynamic-resources.md`, DYN-HOLD-3; issues #2004,
+  #2005), reads the template row and then the hypervisor row `FOR SHARE`, each lock wait
+  bounded by a `lock_timeout` of 8 s (`RECIPE_HOLD_LOCK_TIMEOUT_MS`), held for the
+  request's transaction, and answers 200 `{template_found, driver_id, hypervisor_id,
+  hypervisor_found}`: whether the template exists, its `driver_id` and `hypervisor_id`
+  (both null when it does not), and whether that hypervisor exists. A template that is
+  gone, deleted or never there, is `template_found` false, never a 404, so execution
+  reads "gone" only from this answer and any 404 (an inventory without this route
+  answers FastAPI's `{"detail": "Not Found"}`) as a failure to retry
+  (`dynamic-resources.md`, DYN-HOLD-3). A lock wait past its bound answers 503 `The
+  template or the hypervisor is held by a change in progress; try again`. The locks
+  wait for a dynamic template update or delete, or a hypervisor delete, that holds the
+  row across its ask of execution (INV-TPL-33, INV-TPL-19, INV-HYP-7), at most about
+  5 s, so the read answers what such a write committed, or comes first and is counted
+  by its ask. The arithmetic: a write holds its row at most its 3 s ask plus two lock
+  waits of 1 s plus its statements, under one 8 s lock wait here; the two lock waits
+  here take at most 16 s, under execution's 18 s per-phase timeout of the read, which
+  is under its 20 s deadline for the whole read. \
+  Enforced in: `services/inventory/app/routers/templates.py` (`get_template_recipe_hold_internal`); `services/inventory/app/services/live_ledger.py` (`hold_recipe`, `set_lock_timeout`, `RECIPE_HOLD_LOCK_TIMEOUT_MS`, `RECIPE_HOLD_BUSY_DETAIL`); `services/inventory/app/schemas/template.py` (`TemplateRecipeHoldResponse`) \
+  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_gone_template_says_so_in_a_200`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`, `test_the_routes_that_do_not_refuse_an_unknown_id_answer_200`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`, `test_the_hold_routes_worst_case_is_below_the_clients_timeout`, `test_the_clients_timeout_is_below_its_read_deadline`)
 
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).
@@ -2757,7 +2831,7 @@ other error carries `detail` as a string or as the object shown.
 | 404 | `Device <id> not found` | the by-device group lookup on an unknown or hidden device | INV-GRP-10, INV-GRP-13 |
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device; a port deleted while an update of it was under way | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
-| 404 | `Template not found` | unknown template on read, update, or delete, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-TPL-1, INV-TPL-3, INV-TPL-15, INV-TPL-19 |
+| 404 | `Template not found` | unknown template on read, update, or delete, one deleted while its create (before its read-back), an update, or a delete of it was under way included; never the hold read, which answers a gone template as a 200 with `template_found` false | INV-TPL-1, INV-TPL-3, INV-TPL-15, INV-TPL-19, INV-DYN-12 |
 | 404 | `Driver package not found` | unknown driver package, one deleted while its upload (before its read-back), a metadata update, a file replace, or a delete of it was under way included | INV-DRV-1, INV-DRV-8, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
 | 404 | `Hypervisor not found` | unknown hypervisor, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-HYP-2, INV-HYP-5, INV-HYP-7, INV-HYP-8 |
 | 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route; one deleted while its create (before its read-back), an update of it, or a device or grant bulk add to it was under way | INV-GRP-1, INV-GRP-2, INV-GRP-3, INV-GRP-4, INV-GRP-6, INV-GRP-7, INV-GRP-8, INV-GRP-9, INV-GRP-18 |
@@ -2771,9 +2845,13 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Device is not a dynamic instance` | internal delete of a non-dynamic device | INV-DYN-7 |
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
 | 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced, a reference committed after its counts included | INV-TPL-19 |
+| 409 | `Cannot delete template: execution still tracks an instance of it (one being created, or one whose teardown has not finished)` | a dynamic template delete, no device or port referencing it, while execution counts a live ledger row of it | INV-TPL-19 |
 | 409 | `A password field of a dynamic template cannot be removed, renamed, or retyped while instance devices of the template exist; ...` | a dynamic template update that does not keep a password field while an instance device of it exists | INV-TPL-31 |
 | 409 | `The driver of a dynamic template cannot be changed while instance devices of the template exist; ...` | a dynamic template update that changes `driver_id` while an instance device of it exists | INV-TPL-33 |
 | 409 | `The hypervisor of a dynamic template cannot be changed while instance devices of the template exist; ...` | a dynamic template update that changes `hypervisor_id`, and not `driver_id`, while an instance device of it exists | INV-TPL-33 |
+| 409 | `The driver of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
+| 409 | `The hypervisor of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same hypervisor change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
+| 409 | `Another change to this template or hypervisor is in progress; nothing was changed. Try again` | a dynamic template update that locks its row, a dynamic template delete, or a hypervisor delete waited past 1 s for a lock | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename (a unique violation only) | INV-DRV-8, INV-DRV-10 |
 | 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
 | 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
@@ -2781,6 +2859,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced, a template committed after its count included | INV-HYP-7 |
+| 409 | `Cannot delete hypervisor: execution still tracks an instance on it (one being created, or one whose teardown has not finished)` | a hypervisor delete, no template referencing it, while execution counts a live ledger row naming it | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name on create or rename (a unique violation only) | INV-GRP-2 |
 | 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, a `field_data` or a configuration `config` nested deeper than 63 levels, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist, or one another request deleted before the add's rows were written | INV-GRP-7 |
@@ -2811,6 +2890,8 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
 | 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
+| 503 | `The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers` | a dynamic template's driver or hypervisor change, a dynamic template delete, or a hypervisor delete that asked execution for its live ledger rows and got no usable count | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
+| 503 | `The template or the hypervisor is held by a change in progress; try again` | the hold read waited past 8 s for a lock | INV-DYN-12 |
 | 503 | `fault injection: simulated inventory status-update failure` | the test seam fired, on the per-device route or for a whole status batch | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
@@ -2827,6 +2908,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |
 | inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code and, on a 200, `managed_by` are read | hypervisor secret exists and no service manages it | fail closed: 404 and 409 are 422, a managed secret is 422, a 200 without a readable `managed_by` and anything else 503 (INV-HYP-3, INV-HYP-4, INV-HYP-17) |
 | inventory to storage | local disk or MinIO | put, get, remove object, on the storage threads (INV-DRV-22), each MinIO request bounded by INV-DRV-23 | driver archives | upload or download failure, a MinIO timeout included, is unhandled (500); a delete, which comes only after the row's commit, that fails leaves an orphan archive and logs its error's class name only (INV-DRV-12, INV-DRV-13) |
+| inventory to execution | execution | `GET /internal/dynamic-instances/live-count?template_id=` or `?hypervisor_id=` (`X-Internal-Token`, 3 s for the whole request) | a dynamic template's driver or hypervisor change, a dynamic template delete, a hypervisor delete: execution's live ledger rows | fail closed: 503, nothing changed (INV-TPL-33, INV-TPL-19, INV-HYP-7) |
 | inventory to execution, acl, reservations | | config schema, apply, and fire-time checks | device configuration | specified in `device-configuration.md` |
 
 The calls other services make to inventory are section 7.

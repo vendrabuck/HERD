@@ -1,4 +1,4 @@
-"""The key layouts the settle step of migration 0028 must handle (issue #2007).
+"""The key layouts the settle step of migration 0029 must handle (issue #2007).
 
 Shared by the SQLite suite (test_route_pin_one_live_per_key.py) and the Postgres-live
 suite (test_route_pin_one_live_per_key_live_pg.py), so one table is judged on both
@@ -26,7 +26,7 @@ _MIGRATION_PATH = (
     Path(__file__).resolve().parent.parent
     / "migrations"
     / "versions"
-    / "0028_one_live_route_pin_per_key.py"
+    / "0029_one_live_route_pin_per_key.py"
 )
 _spec = importlib.util.spec_from_file_location("one_live_route_pin_per_key", _MIGRATION_PATH)
 migration = importlib.util.module_from_spec(_spec)

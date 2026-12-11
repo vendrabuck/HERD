@@ -269,6 +269,134 @@ async def test_hypervisor_check_without_an_internal_token_fails_closed(client, m
     assert resp.json()["detail"] == HYPERVISOR_CHECK_UNAVAILABLE
 
 
+# --- issue #2016: one deadline over every hypervisor read of a create ---
+
+
+def _hypervisor_fleet(count: int) -> tuple[list[dict], list[uuid.UUID]]:
+    """`count` dynamic templates, each on a hypervisor of its own."""
+    hypervisors = [uuid.UUID(int=1000 + i) for i in range(count)]
+    templates = [
+        _template(template_id=uuid.UUID(int=i + 1), hypervisor_id=h, name=f"vm-{i}")
+        for i, h in enumerate(hypervisors)
+    ]
+    return templates, hypervisors
+
+
+def _slow_hypervisors(delay: float, asked: list[str]):
+    """Every hypervisor read answered enabled after `delay` seconds, each recorded in
+    `asked` by URL path as it arrives."""
+    import asyncio
+
+    async def _answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        await asyncio.sleep(delay)
+        return httpx.Response(200, json=_hypervisor(enabled=True))
+
+    return _answer
+
+
+def test_the_hypervisor_checks_deadline_is_ten_seconds():
+    """RES-DYN-10 (issue #2016): 50 reads (the most hypervisors 50 dynamic requests can
+    name) at 200 ms each, and no shorter than one read's 10-second timeout."""
+    from app.schemas.reservation import ReservationCreate
+
+    assert svc.HYPERVISOR_CHECKS_DEADLINE_SECONDS == 10.0
+    dynamic = ReservationCreate.model_fields["dynamic_requests"].metadata
+    assert any(getattr(m, "max_length", None) == 50 for m in dynamic)
+
+
+@pytest.mark.timeout(30)
+async def test_hypervisor_reads_past_their_deadline_fail_closed_with_503(
+    internal_token, monkeypatch, caplog
+):
+    """RES-DYN-10 (issue #2016): ten hypervisors, each read answered after 20 ms; with
+    the deadline set to 100 ms the check stops after at most 100 / 20 + 1 = 6 reads
+    (the last one in flight; under load fewer) and raises the 503 of a check that
+    cannot be answered, never a pass on the hypervisors read so far. Without the
+    deadline all ten are read and the booking passes; a read run again after the
+    deadline makes more than 6 or asks one hypervisor twice."""
+    import logging
+
+    from app.services.upstream_failure import UpstreamUnavailable
+
+    monkeypatch.setattr(svc, "HYPERVISOR_CHECKS_DEADLINE_SECONDS", 0.1)
+    templates, _ = _hypervisor_fleet(10)
+    requests = [SimpleNamespace(template_id=uuid.UUID(t["id"])) for t in templates]
+    asked: list[str] = []
+    with (
+        respx.mock,
+        patch(f"{SVC}._fetch_dynamic_templates", new=AsyncMock(return_value=templates)),
+        caplog.at_level(logging.WARNING),
+    ):
+        respx.get(url__startswith=f"{INV}/hypervisors/").mock(
+            side_effect=_slow_hypervisors(0.02, asked)
+        )
+        with pytest.raises(UpstreamUnavailable) as exc:
+            await svc._validate_dynamic_requests(requests, "jwt")
+
+    assert str(exc.value) == HYPERVISOR_CHECK_UNAVAILABLE
+    assert 1 <= len(asked) <= 6
+    # Each hypervisor is asked once: a read run again after the deadline asks one twice.
+    assert len(set(asked)) == len(asked)
+    assert "hypervisor checks were not answered within their deadline" in caplog.text
+
+
+@pytest.mark.timeout(30)
+async def test_hypervisor_reads_under_their_deadline_are_unchanged(internal_token):
+    """The control (issue #2016): the same ten reads answered at once, under the default
+    deadline, are all made and the booking passes the check."""
+    templates, hypervisors = _hypervisor_fleet(10)
+    requests = [SimpleNamespace(template_id=uuid.UUID(t["id"])) for t in templates]
+    asked: list[str] = []
+    with (
+        respx.mock,
+        patch(f"{SVC}._fetch_dynamic_templates", new=AsyncMock(return_value=templates)),
+    ):
+        respx.get(url__startswith=f"{INV}/hypervisors/").mock(
+            side_effect=_slow_hypervisors(0, asked)
+        )
+        assert await svc._validate_dynamic_requests(requests, "jwt") is None
+
+    assert asked == [f"/hypervisors/{h}/internal" for h in hypervisors]
+
+
+@pytest.mark.timeout(30)
+async def test_a_create_whose_hypervisor_reads_pass_their_deadline_is_503_and_writes_nothing(
+    client, internal_token, monkeypatch
+):
+    """RES-DYN-10 through `POST /` (issue #2016): inventory answers each of three
+    hypervisor reads only after 5 s; with the deadline at 50 ms the create answers the
+    fixed 503 after one read, before inventory's answer would have come, and no
+    reservation is written."""
+    import time
+
+    monkeypatch.setattr(svc, "HYPERVISOR_CHECKS_DEADLINE_SECONDS", 0.05)
+    slow_seconds = 5.0
+    templates, _ = _hypervisor_fleet(3)
+    asked: list[str] = []
+    booking = {
+        **_booking(),
+        "dynamic_requests": [{"template_id": t["id"]} for t in templates],
+    }
+    started = time.monotonic()
+    with respx.mock:
+        for template in templates:
+            respx.get(f"{INV}/templates/{template['id']}").mock(
+                return_value=httpx.Response(200, json=template)
+            )
+        respx.get(url__startswith=f"{INV}/hypervisors/").mock(
+            side_effect=_slow_hypervisors(slow_seconds, asked)
+        )
+        resp = await client.post("/", json=booking)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": HYPERVISOR_CHECK_UNAVAILABLE}
+    assert len(asked) == 1
+    assert await _reservation_count() == 0
+    assert elapsed < slow_seconds
+
+
 # --- issue #1030 A(a): PATCH uniformity covers the booked set only ---
 
 

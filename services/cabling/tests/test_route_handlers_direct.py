@@ -15,6 +15,7 @@ the suite.
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from app.database import Base
 from app.models import *  # noqa: F401, F403  (register every table on Base.metadata)
@@ -177,6 +178,78 @@ async def test_device_resolver_raises_on_transport_failure():
     with patch.object(device_resolver.httpx, "AsyncClient", factory):
         with pytest.raises(RuntimeError):
             await device_resolver.resolve_device_names(["switch-a"])
+
+
+# Issue #2016: names enough for many batches (each name about 200 bytes, so about 160
+# names a batch), and a fake inventory answering each batch after `delay` seconds.
+_MANY_NAMES = [f"device-{i:05d}-" + "x" * 190 for i in range(3_000)]
+
+
+def _slow_resolver_client(delay: float) -> tuple[MagicMock, AsyncMock]:
+    import asyncio
+
+    async def _post(url, json, headers):
+        await asyncio.sleep(delay)
+        return httpx.Response(
+            200,
+            json={"resolved": {n: str(uuid.UUID(int=i + 1)) for i, n in enumerate(json["names"])}},
+            request=httpx.Request("POST", url),
+        )
+
+    inner = MagicMock()
+    inner.post = AsyncMock(side_effect=_post)
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=inner)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=cm), inner.post
+
+
+def test_the_resolve_deadline_is_forty_seconds():
+    """TOPO-BULK-9 (issue #2016): about 320 batches (the 10 MiB import bound over the
+    batch bytes) at 125 ms each."""
+    from app.routes.bulk import IMPORT_UPLOAD_BYTES
+    from app.services import device_resolver
+
+    assert device_resolver.RESOLVE_DEADLINE_SECONDS == 40.0
+    assert IMPORT_UPLOAD_BYTES // device_resolver.RESOLVE_BATCH_BYTES == 320
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_device_resolver_past_its_deadline_raises_timeout():
+    """TOPO-BULK-9 (issue #2016): about nineteen batches, each answered after 20 ms;
+    with the deadline set to 100 ms the resolution stops after at most
+    100 / 20 + 1 = 6 batches (the last one in flight; under load fewer) and raises
+    TimeoutError, never the names resolved so far. Without the deadline all the
+    batches are sent; a resolution run again after the deadline sends more than 6."""
+    from app.services import device_resolver
+
+    assert len(device_resolver.name_batches(_MANY_NAMES)) > 12
+    factory, post = _slow_resolver_client(0.02)
+    with (
+        patch.object(device_resolver, "RESOLVE_DEADLINE_SECONDS", 0.1),
+        patch.object(device_resolver.httpx, "AsyncClient", factory),
+    ):
+        with pytest.raises(TimeoutError):
+            await device_resolver.resolve_device_names(_MANY_NAMES)
+    assert 1 <= post.await_count <= 6
+    # Each batch is sent once: a batch sent again after the deadline is sent twice.
+    firsts = [c.kwargs["json"]["names"][0] for c in post.await_args_list]
+    assert len(set(firsts)) == len(firsts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_device_resolver_under_its_deadline_is_unchanged():
+    """The control (issue #2016): the same batches answered at once, under the default
+    deadline, are all sent and every name resolves."""
+    from app.services import device_resolver
+
+    factory, post = _slow_resolver_client(0)
+    with patch.object(device_resolver.httpx, "AsyncClient", factory):
+        result = await device_resolver.resolve_device_names(_MANY_NAMES)
+    assert post.await_count == len(device_resolver.name_batches(_MANY_NAMES))
+    assert set(result) == set(_MANY_NAMES)
 
 
 # --- services/device_group_guard.py ----------------------------------------

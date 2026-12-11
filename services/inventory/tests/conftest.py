@@ -82,3 +82,26 @@ def _judgments_run_with_the_collector_off(monkeypatch):
                 gc.enable()
 
     monkeypatch.setattr(jsonschema.exceptions, "best_match", best_match)
+
+
+# Execution's live ledger rows (issues #2004 and #2005). A dynamic template's driver or
+# hypervisor change, a dynamic template delete, and a hypervisor delete ask execution
+# how many live ledger rows name what they change (`app.services.live_ledger.live_rows`),
+# and EXECUTION_SERVICE_URL above refuses every connection, so each such write would
+# answer 503. Every test therefore runs with execution answering 0 live rows, unless it
+# requests `real_live_ledger_ask`, which leaves the real ask in place for the test to
+# stub at the HTTP layer (tests/test_live_ledger_rows.py does).
+@pytest.fixture(autouse=True)
+def _execution_counts_no_live_ledger_rows(request, monkeypatch):
+    if "real_live_ledger_ask" in request.fixturenames:
+        return
+
+    async def _no_live_rows(*, template_id=None, hypervisor_id=None) -> int:
+        return 0
+
+    monkeypatch.setattr("app.services.live_ledger.live_rows", _no_live_rows)
+
+
+@pytest.fixture
+def real_live_ledger_ask():
+    """Keep the real ask of execution's live ledger rows for this test (see above)."""

@@ -87,8 +87,8 @@ Four small state machines live here. Only this section states their transitions.
 | `ACTIVE` | `ACTIVE` (new route list) | `record_route_reconciled` | routes unchanged since the delta was computed; wiring not frozen | nothing | WIRE-LEDGER-14 |
 | `ACTIVE` or `FAILED` | `RELEASED` | `release_l1_connection`, `release_l2_membership`, `release_route_membership` after a successful removal or a settlement | row is this reservation's, not RELEASED, read `FOR UPDATE` (WIRE-LEDGER-19); L3: given the pin its caller drove, only that pin, otherwise the key's first pin in the WIRE-L3-21 order; L1 and L2: the key's first row in the WIRE-L1-8 and WIRE-L2-7 orders; after a removal, not a row `settle_undone_join` took; given the allocation the caller acted on, only a row on that allocation; with no driver call, only a `FAILED` row | nothing | WIRE-LEDGER-9, WIRE-LEDGER-19, WIRE-VLAN-4, WIRE-L3-23 |
 | `ACTIVE` | `RELEASED` | `record_l1_connect` of another reservation | same switch and canonical pair | nothing | WIRE-LEDGER-11 |
-| `ACTIVE` or `FAILED` (L3: the first live pin of a key holding more than one, in the WIRE-L3-21 order) | `FAILED`, intended `RELEASED` or `ACTIVE`, routes the union of the key's live pins | migration 0028's settle step | the key holds more than one live pin; a pending removal among them, else a pending build (on a frozen reservation: intended `RELEASED`, attempts 0) | nothing | WIRE-LEDGER-20 |
-| `ACTIVE` or `FAILED` (L3: every other live pin of that key) | `RELEASED` | migration 0028's settle step | the key holds more than one live pin | nothing | WIRE-LEDGER-20 |
+| `ACTIVE` or `FAILED` (L3: the first live pin of a key holding more than one, in the WIRE-L3-21 order) | `FAILED`, intended `RELEASED` or `ACTIVE`, routes the union of the key's live pins | migration 0029's settle step | the key holds more than one live pin; a pending removal among them, else a pending build (on a frozen reservation: intended `RELEASED`, attempts 0) | nothing | WIRE-LEDGER-20 |
+| `ACTIVE` or `FAILED` (L3: every other live pin of that key) | `RELEASED` | migration 0029's settle step | the key holds more than one live pin | nothing | WIRE-LEDGER-20 |
 | `FAILED`, intended `RELEASED` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`, read from the locked row): instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
 
 No transition leaves `RELEASED` (WIRE-LEDGER-10).
@@ -187,7 +187,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   was not refused, and a refused ACTIVE insert answered None when the winner was FAILED.
   The SQLite unit suites enforce the same index; the tests of a key holding more than
   one pin (WIRE-L3-21) seed it below the index. \
-  Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0028_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
+  Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_returns_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`)
 - **WIRE-LEDGER-4.** A successful build recorded after the reservation's wiring froze is
   not recorded ACTIVE: the row is inserted, or this reservation's FAILED row flipped, as
@@ -428,7 +428,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   released between the read and the commit was written over with the failure's values. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`_key_row_for_write`, `record_l1_failed`, `_park_frozen_build`, `release_l1_connection`); `services/execution/app/services/l2_membership_service.py` (`record_l2_failed`, `release_l2_membership`); `services/execution/app/services/route_service.py` (`_key_pin_for_write`, `_write_key_pin_failure`, `record_route_failed`, `record_route_active`, `release_route_membership`) \
   Pinned by: `services/execution/tests/test_wiring_ledger_key_rows.py` (`test_a_build_failure_by_key_whose_row_is_flipped_active_after_its_read_leaves_it_active`, `test_a_release_failure_by_key_whose_row_is_released_after_its_read_writes_nothing`, `test_every_key_based_writer_reads_the_row_it_writes_for_update`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_failed_provision_whose_pin_the_tick_flips_active_after_its_read_stays_active`); `services/execution/tests/test_wiring_ledger_key_writes_live_pg.py` (`test_another_writer_of_the_row_waits_for_a_key_based_writers_commit`, `test_a_key_based_writer_waits_for_a_row_another_connection_holds`, `test_a_build_racing_a_build_failure_by_key_waits_and_ends_active`, `test_a_release_racing_a_release_failure_by_key_waits_and_ends_released`, `test_a_build_failure_by_key_on_an_active_row_ends_its_transaction`, `test_a_failure_write_by_key_locks_only_the_row_it_takes`, `test_an_l1_failure_by_key_fills_only_an_unset_physical_connection`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_two_failure_writes_that_waited_on_a_released_pin_end_with_one_live_pin`)
-- **WIRE-LEDGER-20.** Execution migration 0028 settles every L3 key that holds more
+- **WIRE-LEDGER-20.** Execution migration 0029 settles every L3 key that holds more
   than one live pin before it builds the one-live-pin index (WIRE-LEDGER-3), in the
   same transaction, under `LOCK TABLE route_assignments IN SHARE ROW EXCLUSIVE MODE` on
   PostgreSQL (reads go on, writes wait, so a replica still on older code adds no second
@@ -462,8 +462,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   settlement (the routes moved onto the kept pin are not told apart from its own) and
   does not. A database that never held a second live pin of a key, every one-replica
   deployment, changes only its two indexes. \
-  Enforced in: `services/execution/migrations/versions/0028_one_live_route_pin_per_key.py` (`settle_live_pins`, `settle_key`, `union_routes`, `route_identity_key`, `FOLDED_REASON`, `TEARDOWN_PENDING_REMOVAL`, `upgrade`, `downgrade`) \
-  Pinned by: `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_migration_0028_settles_every_layout_and_runs_twice`, `test_the_settle_steps_union_keeps_each_route_identity_once_in_order`, `test_the_frozen_route_identity_is_the_shared_one`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_migration_0028_settles_every_layout_twice_and_round_trips`)
+  Enforced in: `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`settle_live_pins`, `settle_key`, `union_routes`, `route_identity_key`, `FOLDED_REASON`, `TEARDOWN_PENDING_REMOVAL`, `upgrade`, `downgrade`) \
+  Pinned by: `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_migration_0029_settles_every_layout_and_runs_twice`, `test_the_settle_steps_union_keeps_each_route_identity_once_in_order`, `test_the_frozen_route_identity_is_the_shared_one`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_migration_0029_settles_every_layout_twice_and_round_trips`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one
@@ -1727,7 +1727,7 @@ removes exactly that when the switch is no longer needed.
 - **WIRE-L3-21.** Before #2007 one (reservation, switch) key could hold more than one
   non-RELEASED pin, since the one-pin index covered ACTIVE rows only: an ACTIVE and a
   FAILED pin, or two FAILED pins. Since #2007 the one-live-pin index refuses that
-  (WIRE-LEDGER-3) and migration 0028 settled every such key (WIRE-LEDGER-20), so every
+  (WIRE-LEDGER-3) and migration 0029 settled every such key (WIRE-LEDGER-20), so every
   pick below meets at most one pin; the order is kept as it was for a key that would
   hold more, and the tests of it seed such a key below the index. Every pick of one pin of a key in `route_service` takes the
   first in one order, `KEY_PIN_ORDER`: the ACTIVE pin, then a FAILED pin, then a pin in any other
@@ -2745,10 +2745,10 @@ head, seeding foreign rows on all three ledgers and asserting every row it does 
 unchanged.
 The one live pin per L3 key of WIRE-LEDGER-3 and the settle step of WIRE-LEDGER-20
 (issue #2007) have the live-Postgres suite `test_route_pin_one_live_per_key_live_pg.py`,
-run on a throwaway Postgres 16 migrated to head through migration 0028, each test in a
+run on a throwaway Postgres 16 migrated to head through migration 0029, each test in a
 scratch schema of its own seeded with pins of other keys, which it asserts unchanged;
-migration 0028 itself was also run by `alembic upgrade` on that database's execution
-schema at 0027 holding an ACTIVE and a FAILED pin of one key. Since #2007
+migration 0029 itself was also run by `alembic upgrade` on that database's execution
+schema at 0028 holding an ACTIVE and a FAILED pin of one key. Since #2007
 `test_route_pin_key_order_live_pg.py` runs in a scratch schema too, below the index.
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.

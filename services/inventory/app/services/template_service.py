@@ -10,7 +10,7 @@ from herd_common.driver_context import (
 )
 from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
 from sqlalchemy import delete, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -30,6 +30,15 @@ from app.services.db_refusal import (
     UNIQUE_VIOLATION,
     read_committed,
     sqlstate_of,
+)
+from app.services.live_ledger import (
+    ADMIN_LOCK_TIMEOUT_MS,
+    DRIVER_LIVE_ROWS_DETAIL,
+    HYPERVISOR_LIVE_ROWS_DETAIL,
+    TEMPLATE_LIVE_ROWS_DETAIL,
+    refuse_lock_timeout,
+    refuse_while_live_rows,
+    set_lock_timeout,
 )
 
 logger = logging.getLogger(__name__)
@@ -271,28 +280,37 @@ async def _refuse_recipe_change_with_instances(
     db: AsyncSession, template: DeviceTemplate, update_data: dict
 ) -> None:
     """409 when an update of a dynamic template changes its `driver_id` or its
-    `hypervisor_id` while any instance device of the template exists (INV-TPL-33).
+    `hypervisor_id` while any instance of the template exists (INV-TPL-33).
 
     Teardown of an instance loads the template's current driver (execution's ledger
     row does not keep it) and acts on the hypervisor the row names, which a
     hypervisor delete may remove once no template references it (INV-HYP-7); so
     neither may change while an instance of the template exists. A body that names
     the field with the value `template` holds is not a change. `template` is the row
-    read `FOR UPDATE` (`_lock_template_row`), so the comparison and the count are of
+    read `FOR UPDATE` (`_lock_template_row`), so the comparison and the counts are of
     the values stored once the lock is held. With both fields changed the driver's
     text is the answer.
+
+    Two counts, in this order: the template's instance devices (409 `DRIVER_IN_USE_DETAIL`
+    or `HYPERVISOR_IN_USE_DETAIL`, no call made), then, only when that is 0, execution's
+    live ledger rows of the template (`refuse_while_live_rows`: 409
+    `DRIVER_LIVE_ROWS_DETAIL` or `HYPERVISOR_LIVE_ROWS_DETAIL`, 503 when execution
+    cannot answer; issue #2004). The row lock is held across the ask and until the
+    update commits, so a create whose row execution did not count reads the changed
+    template before any recipe step (DYN-HOLD-3).
     """
     if template.template_type != DYNAMIC_TEMPLATE_TYPE:
         return
-    detail = None
+    detail = live_detail = None
     if "driver_id" in update_data and update_data["driver_id"] != template.driver_id:
-        detail = DRIVER_IN_USE_DETAIL
+        detail, live_detail = DRIVER_IN_USE_DETAIL, DRIVER_LIVE_ROWS_DETAIL
     elif "hypervisor_id" in update_data and update_data["hypervisor_id"] != template.hypervisor_id:
-        detail = HYPERVISOR_IN_USE_DETAIL
+        detail, live_detail = HYPERVISOR_IN_USE_DETAIL, HYPERVISOR_LIVE_ROWS_DETAIL
     if detail is None:
         return
     if await _instance_device_count(db, template.id):
         raise HTTPException(status_code=409, detail=detail)
+    await refuse_while_live_rows(live_detail, template_id=template.id)
 
 
 async def _refuse_password_field_change_with_instances(
@@ -325,17 +343,26 @@ async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> Device
 
     A dynamic template update with sections, or whose body names `driver_id` or
     `hypervisor_id`, takes it before it reads the instance count (INV-TPL-31,
-    INV-TPL-33): `create_dynamic_instance_device` reads the same row
-    `FOR SHARE` before it validates and stores an instance, so the two are serialized
-    on that row, each taking it before any other row. SQLite has no row locks and
-    ignores the clause.
+    INV-TPL-33), and a dynamic template delete before its counts (INV-TPL-19):
+    `create_dynamic_instance_device` reads the same row `FOR SHARE` before it
+    validates and stores an instance, and execution's hold read
+    (`live_ledger.hold_recipe`) after it commits a ledger row, so they are serialized
+    on that row, each taking it before any other row. Every lock wait of the
+    transaction from here on is bounded by ADMIN_LOCK_TIMEOUT_MS; a wait past it answers
+    409 `ROW_BUSY_DETAIL` (issues #2004, #2005). SQLite has no row locks and ignores
+    the clause.
     """
-    result = await db.execute(
-        select(DeviceTemplate)
-        .where(DeviceTemplate.id == template_id)
-        .with_for_update(of=DeviceTemplate)
-        .execution_options(populate_existing=True)
-    )
+    await set_lock_timeout(db, ADMIN_LOCK_TIMEOUT_MS)
+    try:
+        result = await db.execute(
+            select(DeviceTemplate)
+            .where(DeviceTemplate.id == template_id)
+            .with_for_update(of=DeviceTemplate)
+            .execution_options(populate_existing=True)
+        )
+    except DBAPIError as exc:
+        await refuse_lock_timeout(db, exc)
+        raise
     return result.scalar_one_or_none()
 
 
@@ -468,6 +495,11 @@ async def update_template(
     except IntegrityError as exc:
         await db.rollback()
         raise _integrity_http_error(exc, conflict_name)
+    except DBAPIError as exc:
+        # A foreign key check of the UPDATE that waited past the lock timeout the
+        # locked path set (`_lock_template_row`).
+        await refuse_lock_timeout(db, exc)
+        raise
     return await read_committed(db, DeviceTemplate, template_id)
 
 
@@ -498,7 +530,18 @@ async def delete_template(db: AsyncSession, template_id: uuid.UUID) -> bool:
     template = await get_template(db, template_id)
     if not template:
         return False
-    await _refuse_while_referenced(db, template_id)
+    if template.template_type == DYNAMIC_TEMPLATE_TYPE:
+        # A dynamic template is held FOR UPDATE from before its counts until the DELETE
+        # commits, and asked of execution after the device and port counts (INV-TPL-19,
+        # issue #2005): a create whose ledger row execution did not count finds the
+        # template gone before any recipe step (DYN-HOLD-3).
+        template = await _lock_template_row(db, template_id)
+        if template is None:
+            return False
+        await _refuse_while_referenced(db, template_id)
+        await refuse_while_live_rows(TEMPLATE_LIVE_ROWS_DETAIL, template_id=template_id)
+    else:
+        await _refuse_while_referenced(db, template_id)
     # One DELETE statement, then the commit (issue #1829). A device or port committed
     # by another request after the counts above makes the foreign key refuse the
     # delete, at the statement or at the commit; that is answered as the counts
@@ -522,4 +565,9 @@ async def delete_template(db: AsyncSession, template_id: uuid.UUID) -> bool:
         await _refuse_while_referenced(db, template_id)
         # The reference was removed again before the counts ran.
         raise HTTPException(status_code=409, detail=TEMPLATE_DEVICES_DETAIL) from exc
+    except DBAPIError as exc:
+        # A foreign key check of the DELETE that waited past the dynamic path's lock
+        # timeout.
+        await refuse_lock_timeout(db, exc)
+        raise
     return True

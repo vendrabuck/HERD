@@ -504,6 +504,8 @@ _UNKNOWN_ID_NOT_REFUSED = [
     ("GET", "/devices/{device_id}/ports", {}),
     ("GET", "/devices/{device_id}/apply-jobs/internal", {"headers": TOKEN}),
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", {"headers": TOKEN}),
+    # The hold read says a gone template in its 200 body (`template_found`), never 404.
+    ("GET", "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal", {"headers": TOKEN}),
 ]
 
 
@@ -576,6 +578,7 @@ _INTERNAL_ROUTES = [
     ("GET", "/hypervisors/{hypervisor_id}/internal", None),
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", None),
     ("GET", "/templates/{template_id}/internal", None),
+    ("GET", "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal", None),
     ("GET", "/drivers/{driver_id}/internal-download", None),
     ("GET", "/devices/{device_id}/apply-jobs/internal", None),
     ("GET", "/devices/{device_id}/config-versions/latest/internal", None),

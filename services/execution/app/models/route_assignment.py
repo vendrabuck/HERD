@@ -18,7 +18,7 @@ _schema = settings.db_schema or None
 # each insert branch in route_service rolls back and goes through its update branch
 # against the winner. It replaced `uq_route_active_per_res_device`, which covered
 # ACTIVE rows only and so let a key hold an ACTIVE and a FAILED pin, or two FAILED
-# pins (migration 0028 settles such keys before it builds this index). Declared here
+# pins (migration 0029 settles such keys before it builds this index). Declared here
 # (not only in the migration) so Base.metadata.create_all builds it for a fresh
 # install and for the SQLite unit-test DB; SQLite and Postgres both enforce partial
 # unique indexes.

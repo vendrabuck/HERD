@@ -59,8 +59,8 @@ Downgrade: drops `uq_route_live_per_res_device` and creates
 the routes moved onto the kept pin are not told apart from its own, and the released
 pins stay released.
 
-Revision ID: 0028
-Revises: 0027
+Revision ID: 0029
+Revises: 0028
 Create Date: 2026-12-11 00:00:00.000000
 """
 
@@ -72,8 +72,8 @@ import os
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0028"
-down_revision = "0027"
+revision = "0029"
+down_revision = "0028"
 branch_labels = None
 depends_on = None
 
@@ -91,7 +91,7 @@ ACTIVE_PREDICATE = "status = 'ACTIVE'"
 # `route_service.TEARDOWN_PENDING_REMOVAL`, the reason a frozen build failure records.
 TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
 # The reason a pin released by the settle step records.
-FOLDED_REASON = "settled by migration 0028: one live pin per key; its routes are on pin {kept}"
+FOLDED_REASON = "settled by migration 0029: one live pin per key; its routes are on pin {kept}"
 
 
 def route_identity_key(destination, interface, next_hop, virtual_router) -> str:

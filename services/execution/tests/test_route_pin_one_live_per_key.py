@@ -17,7 +17,7 @@ PostgreSQL does:
    nothing, and a refusal that is not a unique violation is raised, not retried. Both
    are simulated (the index cannot be made to refuse three times in a row, nor to
    refuse with another SQLSTATE);
-4. the settle step of migration 0028 on a ledger as it stood before #2007, every layout
+4. the settle step of migration 0029 on a ledger as it stood before #2007, every layout
    of tests/_route_pin_fold_cases.py, run twice; its pure rules on the identity of a
    route.
 
@@ -189,7 +189,7 @@ async def test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried():
     assert await _pins() == []
 
 
-# --- 4. the settle step of migration 0028 ---------------------------------------------
+# --- 4. the settle step of migration 0029 ---------------------------------------------
 
 EMPTY_NEXT_HOP = {"destination": "10.1.0.0/24", "interface": "eth1", "next_hop": ""}
 NO_NEXT_HOP = {"destination": "10.1.0.0/24", "interface": "eth1"}
@@ -208,7 +208,7 @@ def _indexes(conn) -> set[str]:
     }
 
 
-async def test_migration_0028_settles_every_layout_and_runs_twice():
+async def test_migration_0029_settles_every_layout_and_runs_twice():
     await restore_pre_2007_index(test_engine)
     async with test_engine.begin() as conn:
         ids = await conn.run_sync(fold.seed)

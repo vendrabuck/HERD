@@ -663,7 +663,7 @@ async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory
 
     `route_assignments` has a second index of that predicate leading with
     `reservation_id` since issue #2007, the one-live-pin unique index
-    `uq_route_live_per_res_device` (migration 0028), and the planner may take either;
+    `uq_route_live_per_res_device` (migration 0029), and the planner may take either;
     both prove the read's status test implies the predicate."""
     now = datetime.now(timezone.utc)
     cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER

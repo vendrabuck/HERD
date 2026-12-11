@@ -27,7 +27,7 @@ release failure on the meant pin; `release_route_membership` releases the meant 
 key and exactly the named pin by `row_id`; `record_route_active` flips the oldest of two
 FAILED pins; `release_unapplied_route_pin` releases the oldest of two empty FAILED pins.
 
-Below the guard (issue #2007): since migration 0028 the execution schema holds each key
+Below the guard (issue #2007): since migration 0029 the execution schema holds each key
 to one live pin (`uq_route_live_per_res_device`), so such a key can no longer be written
 there, and the order is kept as it was for a key that would hold more. Each test
 therefore runs in a scratch schema of its own, created for the test and dropped after,

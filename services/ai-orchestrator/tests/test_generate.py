@@ -3104,3 +3104,303 @@ async def test_generate_refuses_what_a_create_refuses_before_any_read(
     assert resp.json()["detail"] == detail
     assert calls == {"plain": 0, "window": 0, "candidates": 0}
     assert blocks == []
+
+
+# --- Issue #2016: the generate path's read sequences each have one deadline --------
+
+# What a slow upstream waits before each answer; every deadline below is set far under
+# it, so a request that waited for the upstream instead takes at least this long. The
+# wait is cancelled with the deadline, so a route that keeps its deadline answers in a
+# fraction of a second even pinned to one loaded core (issue #2016).
+SLOW_UPSTREAM_SECONDS = 5.0
+SHORT_DEADLINE_SECONDS = 0.05
+
+
+def _slow_after(up: WindowUpstream, fast: int, asked: list[httpx.Request]):
+    """`up`'s handler, answering the first `fast` requests at once and every later one
+    after SLOW_UPSTREAM_SECONDS; each request is recorded in `asked` as it arrives.
+    A fast answer still yields to the event loop once, as a real read does, so a
+    deadline already passed is seen there."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        await asyncio.sleep(SLOW_UPSTREAM_SECONDS if len(asked) > fast else 0)
+        return up.handler(request)
+
+    return handler
+
+
+def _window_form(windowed: bool) -> dict[str, str]:
+    if not windowed:
+        return {"prompt": "x"}
+    start, end = _later_window()
+    return {"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()}
+
+
+@pytest.mark.parametrize("windowed", [True, False], ids=["window", "no-window"])
+@pytest.mark.timeout(30)
+async def test_generate_summary_past_its_deadline_is_503_before_any_model_call(
+    async_client, monkeypatch, windowed
+):
+    """AI-GEN-21 (issue #2016) through the route: inventory answers every request only
+    after 5 s; with the summary's deadline at 50 ms the route answers the inventory
+    503 before inventory's first answer would have come, and the model is never
+    called."""
+    import time
+
+    from app.services import inventory_client
+
+    monkeypatch.setattr(inventory_client, "SUMMARY_DEADLINE_SECONDS", SHORT_DEADLINE_SECONDS)
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    asked: list[httpx.Request] = []
+    up.install(monkeypatch, _slow_after(up, 0, asked))
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    started = time.monotonic()
+    async with async_client as client:
+        resp = await client.post("/generate", data=_window_form(windowed), headers=headers)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == INVENTORY_UNAVAILABLE_DETAIL
+    assert blocks == []
+    assert len(asked) == 1
+    assert elapsed < SLOW_UPSTREAM_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("windowed", "summary_requests"), [(True, 3), (False, 2)], ids=["window", "no-window"]
+)
+@pytest.mark.timeout(30)
+async def test_generate_candidate_reads_past_their_deadline_are_503_and_not_repaired(
+    async_client, monkeypatch, windowed, summary_requests
+):
+    """AI-RESOLVE-17 (issue #2016) through the route: the summary is answered at once
+    (`GET /templates`, `GET /devices`, and with a window one `POST /availability`), and
+    every later request only after 5 s; with the resolver's deadline at 50 ms the
+    route answers the inventory 503 of AI-RESOLVE-3 after one model call, no repair."""
+    import time
+
+    monkeypatch.setattr(
+        generator_module, "RESOLVER_CANDIDATES_DEADLINE_SECONDS", SHORT_DEADLINE_SECONDS
+    )
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    asked: list[httpx.Request] = []
+    up.install(monkeypatch, _slow_after(up, summary_requests, asked))
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    started = time.monotonic()
+    async with async_client as client:
+        resp = await client.post("/generate", data=_window_form(windowed), headers=headers)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == INVENTORY_UNAVAILABLE_DETAIL
+    assert len(blocks) == 1
+    assert len(asked) == summary_requests + 1
+    assert asked[-1].method == "GET" and asked[-1].url.path.endswith("/devices")
+    assert elapsed < SLOW_UPSTREAM_SECONDS
+
+
+@pytest.mark.timeout(30)
+async def test_generate_candidate_reads_under_their_deadline_are_unchanged(
+    async_client, monkeypatch
+):
+    """The control (issue #2016): the same route with every request answered at once
+    resolves the proposal under the default deadline."""
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    asked: list[httpx.Request] = []
+    up.install(monkeypatch, _slow_after(up, 10**6, asked))
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data=_window_form(True), headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert [d["device"]["id"] for d in resp.json()["devices"]] == [device_id("sw", 0)]
+    assert len(blocks) == 1
+
+
+class _TimeoutAtRecorder:
+    """Stands in for the `asyncio` module inside the generator (issue #2016): every
+    attribute is the real module's, and `timeout_at` records the instant it is given,
+    and the loop's time then, before it returns the real context manager, so a test can
+    see which deadline each candidate read ran under."""
+
+    def __init__(self) -> None:
+        self.whens: list[float] = []
+        self.loop_times: list[float] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    def timeout_at(self, when: float | None):
+        self.whens.append(when)
+        self.loop_times.append(asyncio.get_running_loop().time())
+        return asyncio.timeout_at(when)
+
+
+def _two_template_resolution(monkeypatch) -> tuple[_TimeoutAtRecorder, list[str]]:
+    """The generator's `asyncio` replaced by a recorder, and its candidate reads by
+    `_override_resolver`'s fake, each read recorded by template id and taking 1 ms, so
+    the loop's time moves on between two reads."""
+    recorder = _TimeoutAtRecorder()
+    monkeypatch.setattr(generator_module, "asyncio", recorder)
+    _override_inventory({"EX3400": 8, "Client": 8})
+    _override_resolver(monkeypatch)
+    fake = generator_module.fetch_available_devices
+    reads: list[str] = []
+
+    async def _read(token: str, template_id: str, count: int):
+        reads.append(template_id)
+        await asyncio.sleep(0.001)
+        return await fake(token, template_id, count)
+
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _read)
+    return recorder, reads
+
+
+_TWO_TEMPLATES = {
+    "purpose": "one link",
+    "devices": [
+        {"role": "fw", "template_name": "EX3400"},
+        {"role": "client", "template_name": "Client"},
+    ],
+    "edges": [{"source_role": "fw", "target_role": "client", "layer": "L2"}],
+}
+
+
+@pytest.mark.timeout(30)
+async def test_every_candidate_read_of_one_resolution_runs_under_one_deadline(
+    async_client, monkeypatch
+):
+    """AI-RESOLVE-17 (issue #2016): a proposal of two templates makes two candidate
+    reads, and both run under the one instant set before the first,
+    RESOLVER_CANDIDATES_DEADLINE_SECONDS after it; a deadline set per template would
+    give the second read a later instant."""
+    recorder, reads = _two_template_resolution(monkeypatch)
+    _override_ai(_TWO_TEMPLATES)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+
+    assert resp.status_code == 200, resp.text
+    assert reads == ["tpl-EX3400", "tpl-Client"]
+    assert len(recorder.whens) == 2
+    assert recorder.whens[0] == recorder.whens[1]
+    ahead = recorder.whens[0] - recorder.loop_times[0]
+    assert generator_module.RESOLVER_CANDIDATES_DEADLINE_SECONDS - 1 < ahead
+    assert ahead <= generator_module.RESOLVER_CANDIDATES_DEADLINE_SECONDS
+
+
+@pytest.mark.timeout(30)
+async def test_each_repair_attempts_resolution_has_its_own_deadline(async_client, monkeypatch):
+    """AI-RESOLVE-17 (issue #2016): a generate that repairs once resolves twice, and each
+    resolution's two reads share one instant while the second resolution's is later
+    than the first's; one deadline kept across the attempts would give both the
+    same."""
+    monkeypatch.setattr(config_module.settings, "ai_generate_max_repairs", 1)
+    recorder, reads = _two_template_resolution(monkeypatch)
+    _override_pathfind(monkeypatch, reachable=set())
+    _override_ai(_TWO_TEMPLATES)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["error"] == "topology_unconnectable"
+    assert reads == ["tpl-EX3400", "tpl-Client"] * 2
+    first, second = recorder.whens[:2], recorder.whens[2:]
+    assert len(recorder.whens) == 4
+    assert first[0] == first[1] and second[0] == second[1]
+    assert second[0] > first[0]
+
+
+def test_the_generate_path_deadlines_are_the_sizes_their_rules_state():
+    """AI-RESOLVE-7 and AI-RESOLVE-17 (issue #2016)."""
+    from app.services import cabling_client
+
+    assert generator_module.RESOLVER_CANDIDATES_DEADLINE_SECONDS == 30.0
+    assert cabling_client.PATHFIND_DEADLINE_SECONDS == 60.0
+
+
+def _slow_pathfind(delay: float, asked: list[int]):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        pairs = json.loads(request.content)["pairs"]
+        asked.append(len(pairs))
+        await asyncio.sleep(delay)
+        return httpx.Response(200, json={"results": [{"reachable": True} for _ in pairs]})
+
+    return handler
+
+
+@pytest.mark.timeout(30)
+async def test_pathfind_batch_past_its_deadline_fails_closed(monkeypatch):
+    """AI-RESOLVE-7 (issue #2016): 450 pairs are three chunks; cabling answers each
+    after 40 ms, and with the deadline set to 60 ms the batch raises
+    CablingUnavailableError before the third chunk, never the results of the chunks
+    that answered. Without the deadline all three answer (about 0.12 s)."""
+    from app.services import cabling_client
+
+    monkeypatch.setattr(cabling_client, "PATHFIND_DEADLINE_SECONDS", 0.06)
+    asked: list[int] = []
+    _patch_cabling_transport(monkeypatch, _slow_pathfind(0.04, asked))
+    pairs = [(f"s{i}", f"t{i}") for i in range(450)]
+    with pytest.raises(CablingUnavailableError) as exc:
+        await cabling_client.fetch_pathfind_batch("caller-jwt", pairs)
+    assert str(exc.value) == "pathfind did not finish within its deadline"
+    assert asked[:1] == [200] and len(asked) < 3
+
+
+@pytest.mark.timeout(30)
+async def test_pathfind_batch_under_its_deadline_is_unchanged(monkeypatch):
+    """The control (issue #2016): the same three chunks answered at once."""
+    from app.services import cabling_client
+
+    asked: list[int] = []
+    _patch_cabling_transport(monkeypatch, _slow_pathfind(0, asked))
+    pairs = [(f"s{i}", f"t{i}") for i in range(450)]
+    results = await cabling_client.fetch_pathfind_batch("caller-jwt", pairs)
+    assert asked == [200, 200, 50]
+    assert len(results) == 450
+
+
+@pytest.mark.timeout(30)
+async def test_generate_pathfind_past_its_deadline_is_the_cabling_503(async_client, monkeypatch):
+    """AI-RESOLVE-6 and AI-RESOLVE-7 (issue #2016) through the route and the real
+    cabling client: cabling answers only after 5 s; with the pathfind deadline at
+    50 ms the route answers the cabling 503 after one model call, before cabling's
+    answer would have come."""
+    import time
+
+    from app.services import cabling_client
+
+    _override_inventory({"EX3400": 8, "Client": 8})
+    _override_resolver(monkeypatch)
+    monkeypatch.setattr(
+        generator_module, "fetch_pathfind_batch", cabling_client.fetch_pathfind_batch
+    )
+    monkeypatch.setattr(cabling_client, "PATHFIND_DEADLINE_SECONDS", SHORT_DEADLINE_SECONDS)
+    asked: list[int] = []
+    _patch_cabling_transport(monkeypatch, _slow_pathfind(SLOW_UPSTREAM_SECONDS, asked))
+    proposal = {
+        "purpose": "one link",
+        "devices": [
+            {"role": "fw", "template_name": "EX3400"},
+            {"role": "client", "template_name": "Client"},
+        ],
+        "edges": [{"source_role": "fw", "target_role": "client", "layer": "L2"}],
+    }
+    blocks = _counting_ai(proposal)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    started = time.monotonic()
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == CABLING_UNAVAILABLE_DETAIL
+    assert len(blocks) == 1
+    assert len(asked) == 1
+    assert elapsed < SLOW_UPSTREAM_SECONDS

@@ -39,6 +39,7 @@ from app.services.driver_loader import (
     get_driver_config_schema,
     load_driver,
 )
+from app.services.dynamic_instance_service import count_live_rows
 from app.services.execution_service import (
     STATUS_UNREACHABLE_ERROR,
     fetch_device,
@@ -913,6 +914,41 @@ async def internal_wiring_status(
         frozen=bool(state.frozen) if state else False,
         connections=connections,
     )
+
+
+class DynamicInstanceLiveCount(BaseModel):
+    """How many live dynamic-instance ledger rows name one template or one hypervisor."""
+
+    live_rows: int
+
+
+# The 422 of a live-count query that does not name exactly one of the two keys.
+LIVE_COUNT_KEY_DETAIL = "Name exactly one of template_id or hypervisor_id"
+
+
+@router.get(
+    "/internal/dynamic-instances/live-count",
+    response_model=DynamicInstanceLiveCount,
+)
+async def internal_dynamic_instance_live_count(
+    template_id: uuid.UUID | None = Query(None),
+    hypervisor_id: uuid.UUID | None = Query(None),
+    _: None = Depends(_require_internal_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """The number of live (`CREATING` or `ACTIVE`) ledger rows naming a template or a
+    hypervisor (DYN-HOLD-1, issues #2004 and #2005).
+
+    Service-to-service (X-Internal-Token, never a user's JWT). Inventory asks it before
+    it commits a change of a dynamic template's driver or hypervisor, a template delete,
+    or a hypervisor delete, and refuses the write while the answer is not 0. Exactly one
+    of `template_id` and `hypervisor_id` is named; anything else is 422. Read from the
+    partial indexes on live rows (`count_live_rows`).
+    """
+    if (template_id is None) == (hypervisor_id is None):
+        raise HTTPException(status_code=422, detail=LIVE_COUNT_KEY_DETAIL)
+    live_rows = await count_live_rows(db, template_id=template_id, hypervisor_id=hypervisor_id)
+    return DynamicInstanceLiveCount(live_rows=live_rows)
 
 
 @router.post(

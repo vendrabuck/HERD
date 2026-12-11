@@ -16,7 +16,7 @@ PostgreSQL is the arbiter of it (`uq_route_live_per_res_device`). Here:
     wait in their FOR UPDATE reads on a pin that another connection then releases, both
     read no pin, and both insert; the second insert is refused, retried, and written on
     the first's pin, so the key ends with one live pin holding both failures' attempts;
-  - migration 0028 on a schema seeded with every layout of
+  - migration 0029 on a schema seeded with every layout of
     tests/_route_pin_fold_cases.py (an ACTIVE and a FAILED pin, two FAILED pins, three
     pins, frozen keys, a key with only RELEASED pins, and keys left as they are): the
     upgrade settles each key, run twice; the keys it must leave are byte-identical in
@@ -348,7 +348,7 @@ async def test_two_failure_writes_that_waited_on_a_released_pin_end_with_one_liv
     assert await scratch.foreign_unchanged(foreign)
 
 
-# --- migration 0028 -------------------------------------------------------------------
+# --- migration 0029 -------------------------------------------------------------------
 
 
 def _run(sync_conn, step) -> None:
@@ -365,7 +365,7 @@ async def _row_text(engine, ids) -> dict:
         return {r[0]: r[1] for r in rows.all()}
 
 
-async def test_migration_0028_settles_every_layout_twice_and_round_trips(scratch):
+async def test_migration_0029_settles_every_layout_twice_and_round_trips(scratch):
     assert fold.migration._schema is None
     await restore_pre_2007_index(scratch.engine)
     async with scratch.engine.begin() as conn:

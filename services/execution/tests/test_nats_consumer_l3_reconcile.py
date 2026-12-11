@@ -1672,7 +1672,7 @@ async def test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_
 # Before issue #2007 the one-pin index covered ACTIVE rows only, so (reservation, switch)
 # could hold an ACTIVE pin and a FAILED one, each recording its own routes; the
 # one-live-pin index now refuses that, and `_seed_two_pins` writes it below the guard
-# (tests/_route_pin_index.py), as a database written before migration 0028 held it.
+# (tests/_route_pin_index.py), as a database written before migration 0029 held it.
 # Each case is run with the ACTIVE
 # pin written first and with the FAILED pin written first (older, smaller id), so no
 # answer can come from the order the rows were written in.
