@@ -883,10 +883,68 @@ account automatically.
   only match lies behind a reference is not found (IAM-LDAP-16), and the presence
   enumeration lists only the configured server's entries. Following referrals is not a
   setting; what an operator whose users live behind one does is in
-  `docs/TROUBLESHOOTING.md`. A continuation of a ranged attribute that the library
-  reads by itself is not checked by this rule; see issue #2030. \
+  `docs/TROUBLESHOOTING.md`. Each range search of a group's member list is a search
+  under this rule too (IAM-LDAP-18). \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_build_server`, `_build_connection`, `_refuse_referral`, `_log_referral`, `_start_tls_and_bind`, `_REFERRAL_TEXT`, `_checked_search`, `_paged_user_emails_sync`, `_open_service_connection`, `_bind_as_user`) \
   Pinned by: `services/auth/tests/test_ldap_referrals.py` (`test_the_wire_records_a_connection_ldap3_opens_on_its_own`, `test_every_connection_kind_follows_no_referral`, `test_a_search_answered_with_a_referral_is_unavailable_at_every_caller`, `test_a_base_search_with_an_entry_and_a_referral_result_is_unavailable`, `test_a_service_bind_answered_with_a_referral_is_unavailable`, `test_a_user_bind_answered_with_a_referral_is_refused_on_the_configured_server`, `test_a_user_bind_refused_without_a_referral_logs_no_referral`, `test_a_start_tls_answered_with_a_referral_is_unavailable`, `test_each_option_alone_opens_nothing_elsewhere`, `test_a_login_search_with_a_reference_signs_in_the_configured_servers_entry`, `test_an_enumeration_with_references_lists_the_configured_servers_entries`, `test_a_name_whose_only_match_is_behind_a_reference_is_not_found`, `test_the_login_route_answers_a_referral_without_a_session_or_an_account`, `test_the_login_route_still_signs_in_through_the_wire`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_searches_are_answered_with_referrals_changes_nothing`, `test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`, `test_create_mapping_answered_with_a_referral_is_the_fixed_503`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`, `test_a_server_or_connection_changed_after_its_builder_is_reported`, `test_honest_code_near_those_names_is_not_reported`, `test_the_builders_pass_the_change_checks`)
+
+- **IAM-LDAP-18.** A group's member list is read whole or the group is unread (issue
+  #2030). Active Directory answers a multi-valued attribute that holds more values than
+  its MaxValRange (1,500 by default) in ranges: the group's own base search returns
+  `member;range=0-1499` and no plain `member`, and each base search for
+  `member;range=<next>-*` returns the next range until one ends in `*`. Every
+  connection auth builds turns the library's own walk off: `_build_connection` passes
+  `auto_range=False`, and `return_empty_attributes=False`, without which ldap3's
+  back-fill deletes the plain attribute of a ranged one and raises `KeyError` on every
+  range search after the first. The guard of IAM-LDAP-17 fails on a `_build_connection`
+  whose call does not pass each of the two as the constant `False`, and on a write, a
+  `del`, a `setattr`, or a method call on an attribute named `auto_range` or
+  `empty_attributes` (the attribute ldap3 keeps `return_empty_attributes` under).
+  The group read walks the ranges itself, on one connection (`_member_values`): every
+  answer, the group's own search included, must end in success and hold the member
+  attribute in exactly one range and not also whole, a range `<first>-<last>` (last at
+  least first) or `<first>-*` that starts where the last one ended (0 for the first);
+  the attribute type and the `range` option match without regard to case. Each next
+  range is asked for with a base search on the group's DN for
+  `<attribute>;range=<last + 1>-*` through `_checked_search` (a referral answer there
+  is refused as IAM-LDAP-17 says), and the read ends with the answer whose range ends in
+  `*`, one with no values included. Any other answer (a result code other than success,
+  with or without an entry; no entry; no range of the attribute; more than one range,
+  or the attribute both whole and in a range; a malformed range; a range that starts
+  elsewhere) raises `LdapUnavailableError` with fixed text (`group member read stopped:
+  <what>`, a result code as its number, no directory text) and logs one WARNING (action
+  `ldap_group_member_range_unread`, with `reason`, one of `result_code`, `no_entry`,
+  `no_range`, `ambiguous_range`, `malformed_range`, `wrong_start`, and `searches`, the
+  number of the search that stopped the read); nothing gathered is used. One read sends
+  at most 1,000 searches, the group's own included (`_MEMBER_RANGE_MAX_SEARCHES`): at
+  Active Directory's 1,500 values a range that is a group of up to 1,500,000 members,
+  and a directory with a smaller range size admits 1,000 times it (1,000,000 members at
+  1,000 a range, 100,000 at 100). A read whose 1,000th search does not bring the final
+  range raises `LdapUnavailableError` (`group member read did not end within 1000 range
+  searches`) and logs one ERROR of fixed text (action `ldap_group_member_range_bound`,
+  with `max_searches` and `values_read`, the count of values gathered); a group whose
+  final range comes with the 1,000th search is read whole. None of these errors has a
+  cause, so a run's shared connection does not retry them; a transport failure during
+  the read restarts it once from the group's own search on a fresh connection
+  (IAM-SYNC-17), so one group fetch sends at most 2,000 searches. The group is then
+  skipped as `directory_unavailable` with zero changes (IAM-SYNC-2), the deactivation
+  of its HERD group's members is held back (IAM-SWEEP-11), the run is `partial`, and
+  the next mapping is reconciled; a mapping create answers its 503. An honest group
+  costs the searches ldap3's own walk sent and reads the same members. The bound counts
+  searches, not time: the 30 s receive timeout applies to each. Every other attribute
+  auth reads from an entry (the email and username attributes at login and at member
+  resolution, the email attribute in the presence and disabled enumerations and the
+  username of an entry there whose email is not text, IAM-SWEEP-10, and the group's
+  name attribute) is read through `_attr_values`, which raises `LdapUnavailableError`
+  (`the directory answered an attribute in ranges, which auth reads only for the group
+  member attribute`) when the entry carries that attribute in ranges, so it is never
+  read as empty: login answers the 503 of IAM-LDAP-12 before any user bind, member
+  resolution skips the group (`member_resolution_unavailable`), the sweep takes
+  IAM-SWEEP-5, and a group fetch is `directory_unavailable`. The disabled filter is
+  matched by the directory and reads no attribute. What an operator does when a group
+  is skipped this way is in `docs/TROUBLESHOOTING.md`. \
+  Enforced in: `services/auth/app/services/ldap_service.py` (`_build_connection`, `_fetch_group_sync`, `_member_values`, `_member_range_search`, `_member_range_unread`, `_parse_range`, `_ranged_names`, `_raw_values`, `_attr_values`, `_MEMBER_RANGE_MAX_SEARCHES`, `_ATTRIBUTE_IN_RANGES_TEXT`) \
+  Pinned by: `services/auth/tests/test_ldap_member_ranges.py` (`test_the_bound_is_one_thousand_searches`, `test_a_member_attribute_answered_whole_is_read_in_one_search`, `test_a_group_in_one_range_is_read_whole`, `test_a_group_in_several_ranges_is_read_whole`, `test_a_final_range_with_no_values_ends_the_list`, `test_a_range_named_in_another_case_is_read_whole`, `test_a_member_value_that_is_not_text_in_a_range_is_counted`, `test_a_range_that_fails_makes_the_group_unread`, `test_a_range_answered_with_a_referral_is_the_referral_refusal`, `test_a_transport_failure_mid_walk_restarts_the_read_once_and_reads_it_whole`, `test_a_transport_failure_on_a_private_connection_is_unavailable`, `test_a_group_whose_last_range_comes_with_the_bound_is_read_whole`, `test_a_read_that_does_not_end_within_the_bound_makes_the_group_unread`, `test_a_restarted_read_sends_at_most_two_bounds`, `test_the_ranged_group_double_stops_a_read_with_no_bound`, `test_an_honest_group_reads_the_members_and_searches_ldap3_would`, `test_ldap3s_own_walk_reads_a_failed_range_as_the_end`, `test_ldap3s_own_walk_raises_index_error_on_an_answer_with_no_range`, `test_an_attribute_answered_in_ranges_is_refused_never_read_as_empty`, `test_the_same_attributes_answered_whole_are_read`, `test_every_connection_kind_reads_no_range_by_itself`, `test_a_group_search_with_no_entry_is_still_a_dangling_group`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next`, `test_create_mapping_of_a_group_whose_range_fails_is_the_fixed_503`, `test_create_mapping_of_a_group_in_ranges_reads_its_members`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`, `test_a_builder_without_its_option_is_reported`, `test_a_server_or_connection_changed_after_its_builder_is_reported`, `test_honest_code_near_those_names_is_not_reported`)
 
 **Out of scope.** Roles never come from the directory (ADR 0011, Blast radius). SAML and
 OIDC do not exist (issue #37).
@@ -1489,7 +1547,7 @@ removes anyone when the directory could not be read completely.
   (`member_resolution_unavailable`); a skipped group gets zero changes. By decision; see
   ADR 0011, Reconciliation. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`); `services/auth/app/services/ldap_service.py` (`resolve_members`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_fetch_error_skips_whole_group_with_zero_changes`, `test_dangling_dn_skips_whole_group_with_zero_changes`, `test_member_resolution_error_skips_whole_group`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_fetch_error_skips_whole_group_with_zero_changes`, `test_dangling_dn_skips_whole_group_with_zero_changes`, `test_member_resolution_error_skips_whole_group`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next`)
 - **IAM-SYNC-3.** A successful group fetch refreshes the mapping's cached display name. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`) \
   Pinned by: none
@@ -1671,7 +1729,8 @@ turned off earlier once they reappear. A circuit breaker stops a mass deactivati
   Pinned by: `services/auth/tests/test_ldap_attribute_text.py` (`test_an_unreadable_email_holds_back_only_the_account_of_that_username`, `test_an_unreadable_value_beside_a_readable_one_still_holds`, `test_an_entry_with_neither_attribute_readable_holds_every_unproven_one`, `test_a_disabled_proven_deactivation_applies_under_a_narrow_hold`, `test_a_hold_that_lasts_counts_its_passes`, `test_an_unreadable_entry_that_holds_no_one_is_still_recorded`, `test_a_readable_directory_still_deactivates_the_absent`, `test_reactivations_still_apply_when_deactivations_are_suppressed`, `test_an_enumeration_with_every_email_readable_counts_none`); `services/auth/tests/test_ldap_service_live.py` (`test_present_emails_leaves_out_a_binary_value`)
 - **IAM-SWEEP-11.** When a pass skips a mapped group because the directory could not be
   read (`directory_unavailable` or `member_resolution_unavailable`, IAM-SYNC-2; a
-  referral answer included, IAM-LDAP-17), the sweep holds back the deactivation of every
+  referral answer included, IAM-LDAP-17, and a member list not read whole,
+  IAM-LDAP-18), the sweep holds back the deactivation of every
   LDAP account that is a member of that group's HERD group. The presence credit the
   group would have given (IAM-SWEEP-4) is missing, and for a member outside
   `LDAP_USER_BASE_DN`, whom the presence enumeration never lists, the pass proved
@@ -1693,7 +1752,7 @@ turned off earlier once they reappear. A circuit breaker stops a mass deactivati
   record and the ERROR. Whether the hold should end after some number of passes is the owner's
   decision. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`, `_ldap_member_ids`, `_hold_unread_groups`, `_previous_hold_passes`, `_run_deactivation_sweep`, `SWEEP_REASON_GROUP_UNREAD`, `execute_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_an_unread_group_holds_back_its_members_deactivation`, `test_an_unread_group_does_not_hold_a_deactivation_the_disabled_filter_proved`, `test_a_dangling_group_holds_back_nothing`, `test_an_unread_group_holds_only_its_own_members`, `test_the_group_unread_hold_comes_before_the_breaker_counts`, `test_a_group_unread_hold_that_lasts_counts_its_passes`, `test_the_group_unread_count_is_its_own`, `test_a_group_unread_hold_logs_one_error_of_counts_only`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_an_unread_group_holds_back_its_members_deactivation`, `test_an_unread_group_does_not_hold_a_deactivation_the_disabled_filter_proved`, `test_a_dangling_group_holds_back_nothing`, `test_an_unread_group_holds_only_its_own_members`, `test_the_group_unread_hold_comes_before_the_breaker_counts`, `test_a_group_unread_hold_that_lasts_counts_its_passes`, `test_the_group_unread_count_is_its_own`, `test_a_group_unread_hold_logs_one_error_of_counts_only`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`, `test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next`)
 
 **Out of scope.** Deactivation never deletes an account and never revokes tokens; the
 inactive checks of IAM-ACCT-5 do the blocking.
@@ -3117,7 +3176,8 @@ Fixed in code: relink candidates live 24 hours, at most 5 per account and 1000 i
 (IAM-OIDC-36); a rewrite lists at most 50 colliding pairs (IAM-OIDC-30). LDAP connect timeout 10 s and receive timeout 30 s on the service
 connection and on the login user bind (IAM-LDAP-12); the hashing wait of 5 s, its
 `Retry-After` of 5, and 25 waiting requests per hashing thread (IAM-HASH-7); 10,000
-tracked sources and the IPv6 /64 key (IAM-LOGIN-7); paged search size 500, at most 2,000 pages (IAM-SWEEP-2); detail
+tracked sources and the IPv6 /64 key (IAM-LOGIN-7); paged search size 500, at most 2,000 pages (IAM-SWEEP-2); at most 1,000 searches
+per group member read (IAM-LDAP-18); detail
 cap 20 per category; prune cadence 24 hours; bulk and batch caps 500.
 
 ## 12. Test coverage map
@@ -3125,7 +3185,7 @@ cap 20 per category; prune cadence 24 hours; bulk and batch caps 500.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/auth/tests/` (in-memory SQLite, `test_profile_schema.py`, `test_user_profile_migration.py`, `test_effective_role_unit.py`, `test_api_tokens.py`, `test_ldap_service.py`, `test_ldap_sync_service.py`, `test_ldap_sync_service_scaling.py`, `test_ldap_sync_stale_run_reaper.py`, `test_ldap_sync_loop.py`, `test_oidc_flow_service.py`, `test_oidc_provisioning.py`, `test_oidc_sso_migration.py`, `test_relink_candidates_migration.py`, `test_federated_identity_service.py`, `test_password_hashing.py` (the 802 recorded passlib decisions), `test_validation_errors.py`); `services/acl/tests/test_grant_service_unit.py`, `test_auth_client.py`, `test_schema_validators.py`; `services/common/tests/test_auth.py`, `test_auth_settings.py`, `test_internal_auth.py`, `test_acl.py`; `services/notifications/tests/test_router.py` (its token decode); `tests/unit/test_jwt_settings_wiring.py`; `services/config/tests/test_oidc_settings.py` (the config page's OIDC group and its rules against auth's own Settings, IAM-OIDC-41, OPS-CONFIG-35); `frontend/src/test/` (`api/client.test.ts`, `stores/authStore.test.ts`, `lib/roles.test.ts`, `components/guards.test.tsx`, `components/AdminGuard.test.tsx`, `routes.test.tsx`, the admin page tests; single sign-on in the browser: `lib/sso.test.ts`, `api/sso.test.tsx`, `pages/LoginPageSso.test.tsx`, `pages/OidcCompletePage.test.tsx`, msw standing in for auth) | SQLite has no advisory locks, so only the in-process half of the run slot is exercised here |
-| Functional (through the service API) | `services/auth/tests/test_auth.py`, `test_user_profile_routes.py`, `test_groups.py`, `test_internal.py`, `test_ldap_sync.py`, `test_effective_role_http.py`, `test_auth_ldap.py`, `test_ldap_login_ambiguous.py` (LDAP logins through a real ldap3 `MOCK_SYNC` directory), `test_ldap_referrals.py` (the real ldap3 client, its referral handling included, over an in-memory wire, `services/auth/tests/_wire_directory.py`), `test_oidc_routes.py` (the single sign-on routes against a fake identity provider), `test_federated_identity_routes.py` (the recovery routes with real tokens, and the recovery stories through the single sign-on routes), `test_login_options.py`, `test_oidc_break_glass.py`, `services/config/tests/test_oidc_settings_routes.py` (the OIDC group through the config service's routes), `test_password_hashing.py` (logins against stored legacy hashes), `test_password_input_validation.py` (the password rule and the 422 body at the real routes), `test_login_limits.py` (the per-source attempt limit, its bucket and source key as units, and its 429 at the real routes), `test_password_hashing_off_loop.py` (the hashing pool, the event loop kept free under concurrent logins, and the 503 at capacity); `services/acl/tests/test_grants.py`, `test_internal.py`, `test_grant_query_predicates.py` (each grant query against rows that differ from the request in one of the columns its answer depends on, through the service and the routes), `test_grants_route_contract.py`, `test_grant_columns.py`, `test_schema_start_as_deployed.py` and `test_service_wiring_as_deployed.py` (the app's lifespan, logging, CORS, and pool as compose wires them, each in a subprocess of its own); the live suites `services/auth/tests/test_ldap_service_live.py` (real directory) and the real-Postgres suites `services/auth/tests/test_ldap_sync_service_live_pg.py` and `services/auth/tests/test_oidc_flow_service_live_pg.py` (the OIDC flow store and provisioning races) and `services/auth/tests/test_federated_identity_live_pg.py` (the recovery routes' races) | The live-LDAP suite runs in the gates' live-LDAP phase; the Postgres suites in `_gate-pg-live-tests`. The single sign-on routes have unit and functional (fake provider, in-memory SQLite) tests only; the flow store and provisioning beneath them have Postgres-live tests, but no route is driven against a real Postgres yet, a gap open until ADR 0016 phases 5a and 5b add the live-provider, integration (running stack), load, and browser levels |
+| Functional (through the service API) | `services/auth/tests/test_auth.py`, `test_user_profile_routes.py`, `test_groups.py`, `test_internal.py`, `test_ldap_sync.py`, `test_effective_role_http.py`, `test_auth_ldap.py`, `test_ldap_login_ambiguous.py` (LDAP logins through a real ldap3 `MOCK_SYNC` directory), `test_ldap_referrals.py` (the real ldap3 client, its referral handling included, over an in-memory wire, `services/auth/tests/_wire_directory.py`), `test_ldap_member_ranges.py` (the group member read in ranges, on the same wire), `test_oidc_routes.py` (the single sign-on routes against a fake identity provider), `test_federated_identity_routes.py` (the recovery routes with real tokens, and the recovery stories through the single sign-on routes), `test_login_options.py`, `test_oidc_break_glass.py`, `services/config/tests/test_oidc_settings_routes.py` (the OIDC group through the config service's routes), `test_password_hashing.py` (logins against stored legacy hashes), `test_password_input_validation.py` (the password rule and the 422 body at the real routes), `test_login_limits.py` (the per-source attempt limit, its bucket and source key as units, and its 429 at the real routes), `test_password_hashing_off_loop.py` (the hashing pool, the event loop kept free under concurrent logins, and the 503 at capacity); `services/acl/tests/test_grants.py`, `test_internal.py`, `test_grant_query_predicates.py` (each grant query against rows that differ from the request in one of the columns its answer depends on, through the service and the routes), `test_grants_route_contract.py`, `test_grant_columns.py`, `test_schema_start_as_deployed.py` and `test_service_wiring_as_deployed.py` (the app's lifespan, logging, CORS, and pool as compose wires them, each in a subprocess of its own); the live suites `services/auth/tests/test_ldap_service_live.py` (real directory) and the real-Postgres suites `services/auth/tests/test_ldap_sync_service_live_pg.py` and `services/auth/tests/test_oidc_flow_service_live_pg.py` (the OIDC flow store and provisioning races) and `services/auth/tests/test_federated_identity_live_pg.py` (the recovery routes' races) | The live-LDAP suite runs in the gates' live-LDAP phase; the Postgres suites in `_gate-pg-live-tests`. The single sign-on routes have unit and functional (fake provider, in-memory SQLite) tests only; the flow store and provisioning beneath them have Postgres-live tests, but no route is driven against a real Postgres yet, a gap open until ADR 0016 phases 5a and 5b add the live-provider, integration (running stack), load, and browser levels |
 | Integration (running stack) | `tests/integration/test_auth_flow.py`, `test_user_profile_flow.py`, `test_acl_flow.py`, `test_ldap_auth.py`, `test_ldap_sync_admin.py`, `test_login_limits_flow.py` | The LDAP ones run only in the gates' LDAP-mode phase. `test_login_limits_flow.py` spends the test host's whole attempt allowance and then waits one whole `AUTH_LOGIN_WINDOW_SECONDS` plus 3 s (63 s by default) for it to refill, since every suite signs in from that one address |
 | Stress and load | `tests/load/locustfile.py` (every user logs in, waiting out a 429 from the attempt limit; `LoginLimitProbe` floods the login from the same host until the limit answers 429 and fails the run on any other answer; `ACLChecker` exercises the check route; `NotificationUser` edits its own profile name) | No load test covers refresh, the token exchange, or a sync run; nor a flood from many addresses, which one load host cannot produce through the gateway |
 | Browser end-to-end | `tests/e2e/test_login.py`, `test_register_and_roles.py`, `test_roles_playwright.py`, `test_user_profile_playwright.py`, `test_admin_guard_redirect_playwright.py`, `test_user_groups_playwright.py`, `test_acl_grants_playwright.py`, `test_ldap_sync_admin_playwright.py`, `test_ldap_login.py`, `test_login_pending_playwright.py`, `test_oidc_login_playwright.py` | Runs nightly and in the gates; the LDAP login tests are exempt skips on the local-mode gate stack, and `test_oidc_login_playwright.py` runs only in the gates' and nightly's OIDC stack phase (ADR 0016 phase 5b). `test_login.py` pins the local-mode page, which `GET /login-options` drives; `test_login_pending_playwright.py` holds that request in the browser to pin the pending state (IAM-OIDC-28) |

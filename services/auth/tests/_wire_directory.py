@@ -26,6 +26,13 @@ any connection the library opens on its own: `opened` lists every one, and
 `script(host)` returns the `Host` that answers for one host; set its fields to
 script binds, searches, and StartTLS. The answers are LDAP results by code
 (0 is success, 10 is a referral), entries, and search result references.
+A search is answered by `Host.search` from its base and scope, or, when the
+`Host.search_attributes` field is set, by that from its base, scope, and the
+attribute descriptions it asked for (a ranged read asks for
+`member;range=<first>-*`); `searches` records every search with those three.
+
+`RangedGroup` answers for a group whose member attribute comes in ranges, with
+faults to script and a hard stop (IAM-LDAP-18).
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ldap3 import Server
-from ldap3.core.results import RESULT_SUCCESS
+from ldap3.core.results import RESULT_BUSY, RESULT_REFERRAL, RESULT_SUCCESS
 from ldap3.strategy.base import BaseStrategy
 
 CONFIGURED_HOST = "directory.test"
@@ -88,7 +95,7 @@ def extended_response(code: int, referrals: tuple[str, ...] = ()) -> bytes:
     return _tlv(0x78, _result(code, referrals))
 
 
-def search_entry(dn: str, attributes: dict[str, list[str]]) -> bytes:
+def search_entry(dn: str, attributes: dict[str, list[str | bytes]]) -> bytes:
     attrs = b"".join(
         _tlv(0x30, _octets(name) + _tlv(0x31, b"".join(_octets(v) for v in values)))
         for name, values in attributes.items()
@@ -124,8 +131,19 @@ class Host:
     bind: Callable[[str, bytes], bytes] = lambda _dn, _pw: bind_response()
     # base DN, scope to the ops of the answer: entries, references, then a done.
     search: Callable[[str, int], list[bytes]] = lambda _base, _scope: [search_done()]
+    # When set, answers every search in place of `search`, from the base DN,
+    # the scope, and the attribute descriptions the search asked for.
+    search_attributes: Callable[[str, int, list[str]], list[bytes]] | None = None
     # The extendedResponse op for a StartTLS request.
     start_tls: Callable[[], bytes] = lambda: extended_response(RESULT_SUCCESS)
+
+
+@dataclass
+class Search:
+    host: str
+    base: str
+    scope: int
+    attributes: list[str]
 
 
 @dataclass
@@ -139,6 +157,8 @@ class WireDirectory:
     requests: list[tuple[str, str]] = field(default_factory=list)
     # Every ldap3 Connection that opened a socket, in order.
     connections: list = field(default_factory=list)
+    # Every search, with its base, scope, and the attributes it asked for.
+    searches: list[Search] = field(default_factory=list)
 
     def script(self, host: str = CONFIGURED_HOST) -> Host:
         return self.hosts.setdefault(host, Host())
@@ -158,8 +178,15 @@ class WireDirectory:
             self.binds.append(Bind(host, dn, password))
             ops = [responder.bind(dn, password)]
         elif name == "searchRequest":
-            # baseObject, scope, ...
-            ops = responder.search(fields[0].decode(), int.from_bytes(fields[1], "big"))
+            # baseObject, scope, derefAliases, sizeLimit, timeLimit, typesOnly,
+            # filter, attributes
+            base, scope = fields[0].decode(), int.from_bytes(fields[1], "big")
+            attributes = _read_sequence(fields[7])
+            self.searches.append(Search(host, base, scope, attributes))
+            if responder.search_attributes is not None:
+                ops = responder.search_attributes(base, scope, attributes)
+            else:
+                ops = responder.search(base, scope)
         elif name == "extendedReq":
             ops = [responder.start_tls()]
         else:
@@ -188,6 +215,16 @@ def _read_tlv(data: bytes, start: int) -> tuple[int, bytes, int]:
         length = int.from_bytes(data[start + 2 : start + 2 + count], "big")
         offset = start + 2 + count
     return tag, data[offset : offset + length], offset + length
+
+
+def _read_sequence(content: bytes) -> list[str]:
+    """The text of every element of a SEQUENCE OF OCTET STRING's content."""
+    values: list[str] = []
+    position = 0
+    while position < len(content):
+        _, value, position = _read_tlv(content, position)
+        values.append(value.decode())
+    return values
 
 
 def _read_request(data: bytes) -> tuple[int, int, list[bytes]]:
@@ -266,3 +303,117 @@ def install(monkeypatch) -> WireDirectory:
     monkeypatch.setattr(Server, "candidate_addresses", candidate_addresses)
     monkeypatch.setattr(BaseStrategy, "_open_socket", open_socket)
     return directory
+
+
+# ---------------------------------------------------------------------------
+# A group answered in ranges (IAM-LDAP-18), for search_attributes.
+# ---------------------------------------------------------------------------
+
+
+class RunawayRangeError(AssertionError):
+    """Raised by RangedGroup past its hard stop. Not an ldap3 exception, so
+    ldap_service never classifies it: a read with no bound fails the test here
+    instead of spinning."""
+
+
+def _first_asked(description: str) -> int:
+    """0 for the plain attribute, <first> for `member;range=<first>-*`."""
+    if ";" not in description:
+        return 0
+    option = description.split(";", 1)[1]
+    assert option.lower().startswith("range=") and option.endswith("-*"), description
+    return int(option[len("range=") : -len("-*")])
+
+
+# Fault kinds RangedGroup can answer a search with, by the search's number.
+BUSY = "busy"  # the range and its entry, then result code busy
+BUSY_NO_ENTRY = "busy_no_entry"  # result code busy, no entry
+NO_ENTRY = "no_entry"  # success, no entry
+NO_RANGE = "no_range"  # an entry with no range of the member attribute
+GAP = "gap"  # a range that starts one past where it should
+OVERLAP = "overlap"  # a range that starts one before where it should
+MALFORMED = "malformed"  # `member;range=<first>-x`
+BACKWARDS = "backwards"  # a last below the first: the walk would not advance
+TWO_RANGES = "two_ranges"  # the member attribute in two ranges
+PLAIN_AND_RANGE = "plain_and_range"  # the member attribute whole and in a range
+REFERRAL = "referral"  # a referral result
+
+
+@dataclass
+class RangedGroup:
+    """The group `dn` with `members`, its `member` attribute answered `size`
+    values a range as Active Directory answers a group over its MaxValRange:
+    the group's own search gets the first range (`member;range=0-<size - 1>`,
+    or `member;range=0-*` when it is the only one, or plain `member` then when
+    `plain_when_whole` is set), and each `member;range=<first>-*` search the
+    next. `endless` never answers a final range. `faults` maps a search's
+    number (1 is the group's own search) to a fault kind above; a number in
+    `drop_at` raises OSError in the socket, which ldap3 reads as a transport
+    failure. It answers at most `hard_stop` searches; the next raises
+    RunawayRangeError."""
+
+    dn: str
+    members: list[str]
+    size: int
+    name: str = "herd-eng"
+    hard_stop: int = 50
+    endless: bool = False
+    plain_when_whole: bool = False
+    faults: dict[int, str] = field(default_factory=dict)
+    drop_at: frozenset[int] = frozenset()
+    # Every search answered or dropped, counted from 1.
+    searches: int = 0
+    # The member attribute description each search asked for.
+    asked: list[str] = field(default_factory=list)
+
+    def _range(self, first: int) -> tuple[list[str], int | None]:
+        if self.endless:
+            values = [f"uid=endless{n},{self.dn}" for n in range(first, first + self.size)]
+            return values, first + self.size - 1
+        values = self.members[first : first + self.size]
+        if first + self.size >= len(self.members):
+            return values, None
+        return values, first + self.size - 1
+
+    def answer(self, base: str, scope: int, attributes: list[str]) -> list[bytes]:
+        self.searches += 1
+        number = self.searches
+        if number > self.hard_stop:
+            raise RunawayRangeError(f"search {number} past the hard stop {self.hard_stop}")
+        if number in self.drop_at:
+            raise OSError("connection dropped by the test wire")
+        assert base == self.dn, base
+        (asked,) = [a for a in attributes if a.split(";")[0].lower() == "member"]
+        self.asked.append(asked)
+        first = _first_asked(asked)
+        values, last = self._range(first)
+        name = {"cn": [self.name]} if number == 1 else {}
+        if number == 1 and self.plain_when_whole and last is None:
+            return [search_entry(self.dn, {**name, "member": values}), search_done()]
+        end = "*" if last is None else str(last)
+        key = f"member;range={first}-{end}"
+        fault = self.faults.get(number)
+        if fault == BUSY_NO_ENTRY:
+            return [search_done(RESULT_BUSY)]
+        if fault == NO_ENTRY:
+            return [search_done()]
+        if fault == REFERRAL:
+            return [search_done(RESULT_REFERRAL, (OTHER_URI,))]
+        if fault == NO_RANGE:
+            attrs = name
+        elif fault == GAP:
+            attrs = {**name, f"member;range={first + 1}-{end}": values[1:]}
+        elif fault == OVERLAP:
+            attrs = {**name, f"member;range={first - 1}-{end}": values}
+        elif fault == MALFORMED:
+            attrs = {**name, f"member;range={first}-x": values}
+        elif fault == BACKWARDS:
+            attrs = {**name, f"member;range={first}-{first - 1}": values}
+        elif fault == TWO_RANGES:
+            attrs = {**name, key: values, f"member;range={first + self.size}-*": ["uid=x"]}
+        elif fault == PLAIN_AND_RANGE:
+            attrs = {**name, "member": values, key: values}
+        else:
+            attrs = {**name, key: values}
+        done = search_done(RESULT_BUSY) if fault == BUSY else search_done()
+        return [search_entry(self.dn, attrs), done]

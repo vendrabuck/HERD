@@ -1,10 +1,11 @@
-"""Auth builds every LDAP server and connection in one place (IAM-LDAP-17).
+"""Auth builds every LDAP server and connection in one place (IAM-LDAP-17, IAM-LDAP-18).
 
 `services/auth/app/services/ldap_service.py` holds the two builders: `_build_server`,
 whose `Server(` call passes `allowed_referral_hosts=[]`, and `_build_connection`,
-whose `Connection(` call passes `auto_referrals=False`. This guard fails when a server
-or connection is built anywhere else, or when either option is changed after it is
-built.
+whose `Connection(` call passes `auto_referrals=False`, `auto_range=False`, and
+`return_empty_attributes=False`. This guard fails when a server or connection is built
+anywhere else, or when one of those options is changed after it is built (ldap3 keeps
+`return_empty_attributes` as the connection attribute `empty_attributes`).
 
 Pure AST, no imports of the scanned code: the scan reads every `*.py` file under
 `services/auth/app/` and reports:
@@ -22,22 +23,23 @@ Pure AST, no imports of the scanned code: the scan reads every `*.py` file under
   builders;
 - a call of an attribute named `from_definition`, whatever it is called on
   (`Server.from_definition(...)`);
-- an attribute named `auto_referrals` or `allowed_referral_hosts` written or
-  deleted: an assignment, augmented or annotated assignment, `for` or `with`
-  target, or `del` of it, or of an item of it (`conn.auto_referrals = True`,
-  `server.allowed_referral_hosts[0] = ...`);
+- an attribute named `auto_referrals`, `allowed_referral_hosts`, `auto_range`, or
+  `empty_attributes` written or deleted: an assignment, augmented or annotated
+  assignment, `for` or `with` target, or `del` of it, or of an item of it
+  (`conn.auto_referrals = True`, `server.allowed_referral_hosts[0] = ...`);
 - a call named `setattr`, `delattr`, `__setattr__`, or `__delattr__` that passes
-  one of those two names as a string constant, in any position;
-- a method called on an attribute named `allowed_referral_hosts` or
-  `auto_referrals` (`server.allowed_referral_hosts.append(...)`, `.extend`,
-  `.insert`, or any other); reading either attribute is not reported;
+  one of those four names as a string constant, in any position;
+- a method called on an attribute with one of those four names
+  (`server.allowed_referral_hosts.append(...)`, `.extend`, `.insert`, or any
+  other); reading one is not reported;
 - an import of `Server`, `Connection`, or `ServerPool` from a module whose name
   starts with `ldap3` under another name (`from ldap3 import Connection as C`),
   which would hide a call from the first check;
 - a builder that is missing, that holds other than exactly one call of its name, or
   whose call does not pass the keyword `allowed_referral_hosts` as an empty list
-  literal (`_build_server`) or `auto_referrals` as the constant `False`
-  (`_build_connection`).
+  literal (`_build_server`) or each of `auto_referrals`, `auto_range`, and
+  `return_empty_attributes` as the constant `False` (`_build_connection`), one
+  problem for each keyword missing or passed otherwise.
 
 Limits. The scan reads the source; it does not run it:
 
@@ -70,22 +72,31 @@ SCANNED_ROOT = REPO_ROOT / "services" / "auth" / "app"
 BUILDER_MODULE = SCANNED_ROOT / "services" / "ldap_service.py"
 
 CONSTRUCTORS = ("Server", "Connection", "ServerPool")
-# The two referral options the builders set; nothing may change them afterwards.
-REFERRAL_OPTIONS = ("auto_referrals", "allowed_referral_hosts")
+# The options the builders set, by the attribute ldap3 keeps each under; nothing may
+# change them afterwards.
+BUILDER_OPTIONS = ("auto_referrals", "allowed_referral_hosts", "auto_range", "empty_attributes")
 ATTRIBUTE_SETTERS = ("setattr", "delattr", "__setattr__", "__delattr__")
 # Constructor name to the one module-level function allowed to call it.
 BUILDERS = {"Server": "_build_server", "Connection": "_build_connection"}
-# Builder to the keyword its one call must pass, and the check of its value.
+
+
+def _is_false(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is False
+
+
+# Builder to the keywords its one call must pass, each with the check of its value.
 REQUIRED_KEYWORDS = {
     "_build_server": (
-        "allowed_referral_hosts",
-        lambda node: isinstance(node, ast.List) and not node.elts,
-        "an empty list literal",
+        (
+            "allowed_referral_hosts",
+            lambda node: isinstance(node, ast.List) and not node.elts,
+            "an empty list literal",
+        ),
     ),
     "_build_connection": (
-        "auto_referrals",
-        lambda node: isinstance(node, ast.Constant) and node.value is False,
-        "the constant False",
+        ("auto_referrals", _is_false, "the constant False"),
+        ("auto_range", _is_false, "the constant False"),
+        ("return_empty_attributes", _is_false, "the constant False"),
     ),
 }
 
@@ -108,7 +119,7 @@ def _node_name(node: ast.AST) -> str | None:
 
 
 def _is_option(node: ast.AST) -> bool:
-    return isinstance(node, ast.Attribute) and node.attr in REFERRAL_OPTIONS
+    return isinstance(node, ast.Attribute) and node.attr in BUILDER_OPTIONS
 
 
 def _other_problems(tree: ast.AST, path: str) -> list[str]:
@@ -129,12 +140,12 @@ def _other_problems(tree: ast.AST, path: str) -> list[str]:
                 add(node, "from_definition( builds a server outside _build_server")
             elif callee in ATTRIBUTE_SETTERS:
                 for arg in node.args:
-                    if isinstance(arg, ast.Constant) and arg.value in REFERRAL_OPTIONS:
+                    if isinstance(arg, ast.Constant) and arg.value in BUILDER_OPTIONS:
                         add(node, f"{callee}( on {arg.value}")
             if isinstance(node.func, ast.Attribute) and _is_option(node.func.value):
-                add(node, f"{node.func.value.attr}.{node.func.attr}( changes a referral option")
+                add(node, f"{node.func.value.attr}.{node.func.attr}( changes a builder option")
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            if node.attr in REFERRAL_OPTIONS:
+            if node.attr in BUILDER_OPTIONS:
                 add(node, f"{node.attr} written")
         elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
             if _is_option(node.value):
@@ -179,13 +190,13 @@ def scan_source(source: str, path: str, *, builder_module: bool) -> list[str]:
                     f"exactly once, found {len(calls)}"
                 )
                 continue
-            keyword, is_required_value, wanted = REQUIRED_KEYWORDS[builder_name]
-            values = [kw.value for kw in calls[0].keywords if kw.arg == keyword]
-            if not values or not is_required_value(values[0]):
-                problems.append(
-                    f"{path}:{calls[0].lineno}: {builder_name}'s {constructor}( call must "
-                    f"pass {keyword}= {wanted}"
-                )
+            for keyword, is_required_value, wanted in REQUIRED_KEYWORDS[builder_name]:
+                values = [kw.value for kw in calls[0].keywords if kw.arg == keyword]
+                if not values or not is_required_value(values[0]):
+                    problems.append(
+                        f"{path}:{calls[0].lineno}: {builder_name}'s {constructor}( call must "
+                        f"pass {keyword}= {wanted}"
+                    )
     for name, call in _constructor_calls(tree):
         if id(call) not in allowed_calls:
             where = f"_build_{name.lower()}" if name in BUILDERS else "nowhere"
@@ -222,7 +233,9 @@ def _build_server():
     return Server("ldap://x", allowed_referral_hosts=[])
 
 def _build_connection(*, user):
-    return Connection(_build_server(), user=user, auto_referrals=False)
+    return Connection(_build_server(), user=user, auto_referrals=False,
+                      auto_range=False,
+                      return_empty_attributes=False)
 
 def open_one(conn: Connection) -> Connection:
     return _build_connection(user="u")
@@ -240,7 +253,7 @@ def test_the_scan_accepts_the_builders_and_annotations():
 def test_a_connection_built_outside_its_builder_is_reported():
     source = _GOOD_BUILDERS + "\ndef probe():\n    return Connection(_build_server())\n"
     assert _scan(source) == [
-        "m.py:14: Connection( outside its builder (allowed in _build_connection)"
+        "m.py:16: Connection( outside its builder (allowed in _build_connection)"
     ]
 
 
@@ -258,12 +271,12 @@ def test_an_attribute_call_in_another_module_is_reported():
 
 def test_a_server_pool_is_reported_anywhere():
     source = _GOOD_BUILDERS + "\nPOOL = ServerPool(['ldap://a'])\n"
-    assert _scan(source) == ["m.py:13: ServerPool( outside its builder (allowed in nowhere)"]
+    assert _scan(source) == ["m.py:15: ServerPool( outside its builder (allowed in nowhere)"]
 
 
 def test_an_aliased_import_is_reported():
     source = _GOOD_BUILDERS + "\nfrom ldap3.core.connection import Connection as Conn\n"
-    assert _scan(source) == ["m.py:13: Connection imported as Conn"]
+    assert _scan(source) == ["m.py:15: Connection imported as Conn"]
 
 
 def test_a_nested_call_inside_a_builder_counts_as_inside():
@@ -284,6 +297,25 @@ def test_a_builder_without_its_option_is_reported():
     assert _scan(following) == [
         "m.py:8: _build_connection's Connection( call must pass auto_referrals= the constant False"
     ]
+    ranging = _GOOD_BUILDERS.replace("auto_range=False", "auto_range=True")
+    assert _scan(ranging) == [
+        "m.py:8: _build_connection's Connection( call must pass auto_range= the constant False"
+    ]
+    back_filling = _GOOD_BUILDERS.replace("return_empty_attributes=False", "")
+    assert _scan(back_filling) == [
+        "m.py:8: _build_connection's Connection( call must pass return_empty_attributes= "
+        "the constant False"
+    ]
+    neither = _GOOD_BUILDERS.replace("auto_range=False,", "").replace(
+        "return_empty_attributes=False", ""
+    )
+    assert _scan(neither) == [
+        "m.py:8: _build_connection's Connection( call must pass auto_range= the constant False",
+        "m.py:8: _build_connection's Connection( call must pass return_empty_attributes= "
+        "the constant False",
+    ]
+    by_name = _GOOD_BUILDERS.replace("auto_range=False", "auto_range=OFF")
+    assert len(_scan(by_name)) == 1
     any_host = _GOOD_BUILDERS.replace(
         "allowed_referral_hosts=[]", "allowed_referral_hosts=[('*', True)]"
     )
@@ -357,15 +389,31 @@ _CHANGED_AFTER_BUILD = {
     ),
     "append": (
         "def f(s):\n    s.allowed_referral_hosts.append(('*', True))\n",
-        ["m.py:2: allowed_referral_hosts.append( changes a referral option"],
+        ["m.py:2: allowed_referral_hosts.append( changes a builder option"],
     ),
     "extend": (
         "def f(s):\n    s.server.allowed_referral_hosts.extend([('*', True)])\n",
-        ["m.py:2: allowed_referral_hosts.extend( changes a referral option"],
+        ["m.py:2: allowed_referral_hosts.extend( changes a builder option"],
     ),
     "insert": (
         "def f(s):\n    s.allowed_referral_hosts.insert(0, ('*', True))\n",
-        ["m.py:2: allowed_referral_hosts.insert( changes a referral option"],
+        ["m.py:2: allowed_referral_hosts.insert( changes a builder option"],
+    ),
+    "assign_auto_range": (
+        "def f(c):\n    c.auto_range = True\n",
+        ["m.py:2: auto_range written"],
+    ),
+    "assign_empty_attributes": (
+        "def f(c):\n    c.strategy.connection.empty_attributes = True\n",
+        ["m.py:2: empty_attributes written"],
+    ),
+    "setattr_auto_range": (
+        "def f(c):\n    setattr(c, 'auto_range', True)\n",
+        ["m.py:2: setattr( on auto_range"],
+    ),
+    "delattr_empty_attributes": (
+        "def f(c):\n    delattr(c, 'empty_attributes')\n",
+        ["m.py:2: delattr( on empty_attributes"],
     ),
 }
 
@@ -387,6 +435,8 @@ def test_a_server_or_connection_changed_after_its_builder_is_reported(
 # Honest code near those names: none reported.
 _NOT_A_CHANGE = {
     "read_options": ("def f(c):\n    return c.auto_referrals, c.server.allowed_referral_hosts\n"),
+    "read_range_options": "def f(c):\n    return c.auto_range or c.empty_attributes\n",
+    "other_range_keyword": "def f(g):\n    return g(auto_range=True, empty_attributes=True)\n",
     "compare_options": "def f(s):\n    return len(s.allowed_referral_hosts) == 0\n",
     "other_list_append": "def f(s):\n    s.allowed_hosts.append(1)\n    s.hosts.extend([2])\n",
     "other_attribute_written": "def f(c):\n    c.referrals = True\n    c.auto_bind = False\n",
