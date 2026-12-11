@@ -69,10 +69,11 @@ async def _connect_nats_and_ensure_stream(app: FastAPI) -> None:
     None for the life of the process: the relay publishes nothing and the events wait
     in the outbox until the service is restarted with the broker reachable
     (OPS-NATS-1). A connect that succeeds keeps its connection even when the stream
-    declaration then fails. The relay publishes the outbox oldest row first and ends
-    its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6), so while HERD_INVENTORY
-    is missing it stops at the oldest unpublished event, retries it every tick, and
-    every event staged after it waits behind it until the stream exists (OPS-NATS-19).
+    declaration then fails. While HERD_INVENTORY is missing, a publish fails; the relay
+    publishes the outbox oldest row first and ends its pass at a failed publish
+    (`herd_common.outbox._publish_pending`), so it stops at the oldest unpublished
+    event, retries it every tick, and every event staged after it waits behind it (this
+    outbox holds only `herd.inventory.*` events) until the stream exists (OPS-NATS-19).
     Each line names the exception's class only, never its text or the broker URL.
     """
     app.state.nats = None

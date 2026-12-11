@@ -1562,9 +1562,9 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   the connection is kept; while the stream is missing, the outbox relay stops at the
   oldest unpublished event and retries it every tick, and every later event waits
   behind it`. That is what the relay does: it publishes inventory's outbox oldest row
-  first and ends its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6), so while
-  `HERD_INVENTORY` is missing the whole outbox waits at its oldest unpublished row
-  until the stream exists. Each line names the exception's class only, never its text
+  first and ends its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6), and that
+  outbox holds only `herd.inventory.*` events, so while the stream is missing the relay
+  retries only the oldest of them each tick and every other waits behind it. Each line names the exception's class only, never its text
   or the broker URL. Reservations' inventory durable checks the stream with
   `ensure_stream_exists` through the runtime (OPS-NATS-5), which creates it with no max
   age when inventory has not yet; inventory's next startup updates it to the max age. \
