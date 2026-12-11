@@ -2056,6 +2056,29 @@ async def test_generate_503_when_inventory_summary_fails(async_client, monkeypat
     )
 
 
+@pytest.mark.parametrize("total", [True, -1, "1", 1.5], ids=["true", "negative", "string", "float"])
+async def test_generate_503_when_a_device_count_is_not_a_count(async_client, monkeypatch, total):
+    """AI-GEN-2 and AI-GEN-3 through the real route and the real summary read (issue
+    #1990): inventory answering a template's `total` that is not a JSON integer at or
+    above 0 is the pinned 503, and no model is called with a made-up count."""
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+
+    def bad_total(request: httpx.Request) -> httpx.Response:
+        answer = up.handler(request)
+        if request.url.path.endswith("/devices"):
+            return httpx.Response(200, json={**answer.json(), "total": total})
+        return answer
+
+    up.install(monkeypatch, bad_total)
+    app.dependency_overrides[get_ai_client] = lambda: _ExplodingAI()
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": INVENTORY_UNAVAILABLE_DETAIL}
+    assert len(up.devices_requests()) == 1
+
+
 async def test_generate_503_when_inventory_fails_during_candidate_fetch(async_client, monkeypatch):
     """Inventory restarting between the summary and the resolver's candidate
     fetch is a 503, not a 500, and it is not repaired."""

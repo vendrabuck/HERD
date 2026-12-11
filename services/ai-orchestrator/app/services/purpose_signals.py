@@ -38,6 +38,12 @@ from datetime import datetime
 from typing import Any, TypeVar
 
 import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_page_total,
+    read_json_body,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,10 +71,11 @@ APPLY_JOB_NAME_DISPLAY_CAP = 20
 FANOUT_CONCURRENCY = 8
 
 # The exceptions a single signal fetch may raise and be dropped for (a
-# non-2xx response, a transport error, or a malformed body). Anything else
-# is a programming error and still propagates, exactly as it did when the
-# fetches ran in a sequential loop.
-_TOLERATED_FETCH_ERRORS = (httpx.HTTPError, ValueError)
+# non-2xx response, a transport error, or a malformed body, which includes the
+# shared helper's fixed-text `UpstreamBodyUnusable`). Anything else is a
+# programming error and still propagates, exactly as it did when the fetches ran
+# in a sequential loop.
+_TOLERATED_FETCH_ERRORS = (httpx.HTTPError, ValueError, UpstreamBodyUnusable)
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -357,7 +364,12 @@ async def _fetch_apply_jobs_summary_internal(
         headers=_internal_headers(),
     )
     resp.raise_for_status()
-    return resp.json()
+    # Issue #1990: the job count reaches the prompt only when it is a JSON integer
+    # at or above 0; any other body leaves the device's line out (AI-PURPOSE-7).
+    summary = read_json_body(resp, expect=dict)
+    if not is_page_total(summary.get("count")):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return summary
 
 
 async def _fetch_fork_internal(

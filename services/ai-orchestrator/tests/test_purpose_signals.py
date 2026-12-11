@@ -310,6 +310,95 @@ async def test_internal_signal_fetch_failure_is_tolerated(monkeypatch):
     assert set(used) == {sig_module.SIGNAL_PURPOSE_TEXT, sig_module.SIGNAL_DURATION_STATUS}
 
 
+# Apply-job summaries whose `count` is not a JSON integer at or above 0
+# (`is_page_total`), and bodies that are not an object: before issue #1990 the
+# first five reached the prompt as "True jobs", "-1 jobs", and so on, and the list
+# failed the whole request.
+_UNUSABLE_APPLY_JOB_SUMMARIES = {
+    "true": {"json": {"count": True, "names": ["apply-x"]}},
+    "negative": {"json": {"count": -1, "names": ["apply-x"]}},
+    "string": {"json": {"count": "2", "names": ["apply-x"]}},
+    "float": {"json": {"count": 2.0, "names": ["apply-x"]}},
+    "fraction": {"json": {"count": 2.5, "names": ["apply-x"]}},
+    "null": {"json": {"count": None, "names": ["apply-x"]}},
+    "absent": {"json": {"names": ["apply-x"]}},
+    "list": {"json": [{"count": 2, "names": ["apply-x"]}]},
+    "not-json": {"text": "<html>apply-x proxy page</html>"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_UNUSABLE_APPLY_JOB_SUMMARIES))
+async def test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out(
+    monkeypatch, caplog, case
+):
+    """AI-PURPOSE-6 and AI-PURPOSE-7: a device's job summary is used only when its
+    `count` is a JSON integer at or above 0; any other answer is logged by a fixed
+    reason and leaves the config-apply-jobs signal out, the other signals kept."""
+    caplog.set_level("DEBUG")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE_A}/internal"):
+            return httpx.Response(200, json=_device_payload(DEVICE_A, "sw-a"))
+        if path.endswith(f"/devices/{DEVICE_A}/apply-jobs/internal"):
+            return httpx.Response(200, **_UNUSABLE_APPLY_JOB_SUMMARIES[case])
+        return httpx.Response(404, json={"detail": "unmocked"})
+
+    monkeypatch.setattr(config_module.settings, "internal_api_token", "internal-secret")
+    _patch_httpx(monkeypatch, handler)
+
+    block, used = await sig_module.gather_internal_signals(
+        db=None,
+        reservation_id=RESERVATION_ID,
+        purpose=None,
+        device_ids=[DEVICE_A],
+        dynamic_requests=None,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime(2026, 1, 1, 1, tzinfo=timezone.utc),
+        status="COMPLETED",
+    )
+    assert sig_module.SIGNAL_CONFIG_APPLY_JOBS not in used
+    assert sig_module.SIGNAL_TOPOLOGY in used
+    assert "jobs;" not in block
+    assert "apply-x" not in block
+    (record,) = [
+        r for r in caplog.records if r.getMessage().startswith("purpose_signal_apply_jobs")
+    ]
+    assert "apply-x" not in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,line", [(0, False), (1, True), (7, True)])
+async def test_an_apply_job_count_at_or_above_zero_is_used(monkeypatch, count, line):
+    """The other side of the boundary: a JSON integer count is used as sent; 0 jobs
+    is no line, as before."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE_A}/internal"):
+            return httpx.Response(200, json=_device_payload(DEVICE_A, "sw-a"))
+        if path.endswith(f"/devices/{DEVICE_A}/apply-jobs/internal"):
+            return httpx.Response(200, json={"count": count, "names": ["apply-x"]})
+        return httpx.Response(404, json={"detail": "unmocked"})
+
+    monkeypatch.setattr(config_module.settings, "internal_api_token", "internal-secret")
+    _patch_httpx(monkeypatch, handler)
+
+    block, used = await sig_module.gather_internal_signals(
+        db=None,
+        reservation_id=RESERVATION_ID,
+        purpose=None,
+        device_ids=[DEVICE_A],
+        dynamic_requests=None,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime(2026, 1, 1, 1, tzinfo=timezone.utc),
+        status="COMPLETED",
+    )
+    assert (sig_module.SIGNAL_CONFIG_APPLY_JOBS in used) is line
+    assert (f"  - device {DEVICE_A}: {count} jobs; names: apply-x" in block) is line
+
+
 # --- transcripts ---
 
 

@@ -702,6 +702,10 @@ async def test_fetch_health_poll_run_count_asks_for_the_polls_only():
     ids=["run-count", "health-poll"],
 )
 async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, action, caplog):
+    """OPS-REPORT-12: no token, a non-200, a body that is not an object, and a `total`
+    that is absent or not a JSON integer at or above 0 (`is_page_total`; a negative
+    one since issue #1990) are each None, and each unusable 200 is logged once by its
+    reason; 0 and a positive `total` are the count."""
     assert await fetch(NOW - timedelta(days=1), NOW, None) is None
     answers = [
         httpx.Response(200, json=[1]),
@@ -711,6 +715,7 @@ async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, 
         httpx.Response(200, json={"total": True}),
         httpx.Response(200, json={"total": False}),
         httpx.Response(200, json={"total": None}),
+        httpx.Response(200, json={"total": -1}),
         httpx.Response(200, json={}),
         httpx.Response(500, text="down"),
     ]
@@ -719,8 +724,13 @@ async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, 
             instance = mock_client_cls.return_value.__aenter__.return_value
             instance.get = AsyncMock(return_value=answer)
             assert await fetch(NOW - timedelta(days=1), NOW, "Bearer tok") is None
-    (record,) = [r for r in caplog.records if getattr(r, "action", None) == action]
-    assert record.reason == "wrong_type"
+    reasons = [r.reason for r in caplog.records if getattr(r, "action", None) == action]
+    assert reasons == ["wrong_type"] + ["wrong_field"] * 8
+    for total in (0, 7):
+        with patch("httpx.AsyncClient") as mock_client_cls:
+            instance = mock_client_cls.return_value.__aenter__.return_value
+            instance.get = AsyncMock(return_value=httpx.Response(200, json={"total": total}))
+            assert await fetch(NOW - timedelta(days=1), NOW, "Bearer tok") == total
 
 
 def test_rollup_by_group_buckets_users_into_groups():

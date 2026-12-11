@@ -121,12 +121,12 @@ them.
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/api/v1/reservations` | any valid access token; reservations decides the rest | 201 | INTEG-FACADE-1 to INTEG-FACADE-5, INTEG-FACADE-12 to INTEG-FACADE-14 |
-| GET | `/api/v1/reservations` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5 to INTEG-FACADE-7, INTEG-FACADE-12 to INTEG-FACADE-14 |
-| GET | `/api/v1/reservations/{reservation_id}` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5, INTEG-FACADE-12 to INTEG-FACADE-15 |
+| POST | `/api/v1/reservations` | any valid access token; reservations decides the rest | 201 | INTEG-FACADE-1 to INTEG-FACADE-5, INTEG-FACADE-12 to INTEG-FACADE-14, INTEG-FACADE-16 |
+| GET | `/api/v1/reservations` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5 to INTEG-FACADE-7, INTEG-FACADE-12 to INTEG-FACADE-14, INTEG-FACADE-16 |
+| GET | `/api/v1/reservations/{reservation_id}` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5, INTEG-FACADE-12 to INTEG-FACADE-16 |
 | DELETE | `/api/v1/reservations/{reservation_id}` | any valid access token | 204 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-8, INTEG-FACADE-12 to INTEG-FACADE-15 |
-| PUT | `/api/v1/reservations/{reservation_id}/release` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5, INTEG-FACADE-9, INTEG-FACADE-12 to INTEG-FACADE-15 |
-| GET | `/api/v1/reservations/{reservation_id}/wiring-status` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-10, INTEG-FACADE-12 to INTEG-FACADE-15 |
+| PUT | `/api/v1/reservations/{reservation_id}/release` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-5, INTEG-FACADE-9, INTEG-FACADE-12 to INTEG-FACADE-16 |
+| GET | `/api/v1/reservations/{reservation_id}/wiring-status` | any valid access token | 200 | INTEG-FACADE-1, INTEG-FACADE-2, INTEG-FACADE-10, INTEG-FACADE-12 to INTEG-FACADE-16 |
 | POST | `/api/v1/webhooks` | admin or superadmin | 201 | INTEG-HOOK-1 to INTEG-HOOK-5, INTEG-HOOK-24 |
 | GET | `/api/v1/webhooks` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-6 |
 | GET | `/api/v1/webhooks/{webhook_id}` | admin or superadmin | 200 | INTEG-HOOK-1, INTEG-HOOK-6 |
@@ -242,9 +242,13 @@ the web interface's API does.
   Pinned by: `services/integration/tests/test_facade.py` (`test_list_does_not_pass_through_internal_filters`, `test_the_list_forwards_skip_and_limit_inside_their_bounds`, `test_the_list_refuses_skip_and_limit_outside_their_bounds`)
 - **INTEG-FACADE-7.** The list answers `{items, total, skip, limit}` with `total`,
   `skip`, and `limit` taken from reservations' answer, falling back to the caller's own
-  `skip` and `limit`, and to a `total` of 0, when reservations omits them. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`list_reservations`); `services/integration/app/schemas/reservation.py` (`V1ReservationList`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_list_does_not_pass_through_internal_filters`, `test_the_list_falls_back_to_zero_and_the_callers_paging_when_upstream_omits_them`)
+  `skip` and `limit`, and to a `total` of 0, when reservations omits them. One that is
+  present is used only when it is a JSON integer at or above 0 (`is_page_total`, issue
+  #1990): a boolean, a string, a number with a fraction or an exponent (`5.0`
+  included), a negative number, or null is INTEG-FACADE-16's 503, never a count the
+  facade made up. \
+  Enforced in: `services/integration/app/routers/reservations.py` (`list_reservations`, `_v1_list`); `services/integration/app/schemas/reservation.py` (`V1ReservationList`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_list_maps_to_v1_paginated`, `test_list_does_not_pass_through_internal_filters`, `test_the_list_falls_back_to_zero_and_the_callers_paging_when_upstream_omits_them`, `test_a_list_count_that_is_not_a_json_integer_at_or_above_zero_answers_the_503`, `test_a_list_count_at_or_above_zero_is_answered_as_sent`, `test_v1_list_refuses_each_count_and_keeps_the_fallbacks`)
 - **INTEG-FACADE-8.** A cancel forwards to reservations' `DELETE /{id}` and answers 204
   with no body and no `content-type` header. \
   Enforced in: `services/integration/app/routers/reservations.py` (`cancel_reservation`) \
@@ -288,6 +292,26 @@ the web interface's API does.
   A valid id is forwarded in its canonical lower-case hyphenated form (#1105). \
   Enforced in: `services/integration/app/routers/reservations.py` (`get_reservation`, `cancel_reservation`, `release_reservation`, `get_reservation_wiring_status`) \
   Pinned by: `services/integration/tests/test_facade.py` (`test_reservation_id_must_be_a_uuid`, `test_reservation_id_is_forwarded_in_canonical_form`)
+- **INTEG-FACADE-16.** Every 2xx body the facade reads from reservations (create, list,
+  get, release, wiring status) is read through `read_json_body` and its shape checked
+  before use, and one the facade cannot use answers INTEG-FACADE-14's 503
+  `Reservations service unavailable`, never a 500 and never upstream text. Unusable
+  means: not JSON, not UTF-8, `NaN` or `Infinity`, a lone surrogate, nested past the
+  decoder's limit, or a top-level value that is not an object (the wiring status checks
+  no more than that, INTEG-FACADE-10); a reservation that is not an object, lacks one
+  of `id`, `status`, `device_ids`, `start_time`, `end_time`, and `created_at`, holds a
+  time as anything but a string (the v1 model would read a number as a Unix time), or
+  holds a value the v1 model refuses (an id, a device id, or a `topology_id` that is not
+  a UUID string, a `status` or `purpose_category` that is not a string, `device_ids`
+  that is not an array, a time that is not a datetime); a list answer without an
+  `items` array, or with an unusable `total`, `skip`, or `limit` (INTEG-FACADE-7). The answer is logged with action
+  `v1_reservations_body_unusable` and the helper's reason code alone (`not_json`,
+  `too_deep`, `wrong_type`, `wrong_field`). On the create reservations has already
+  booked the reservation when the 503 is answered, as when a reply is lost on the
+  network. Before issue #2023 each such body answered 500, and an absent `items`
+  answered an empty list. \
+  Enforced in: `services/integration/app/routers/reservations.py` (`_unusable`, `_to_v1`, `_usable_reservation`, `_REQUIRED_FIELDS`, `_TIME_FIELDS`, `_v1_list`, `create_reservation`, `list_reservations`, `get_reservation`, `release_reservation`, `get_reservation_wiring_status`, `UNAVAILABLE_DETAIL`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_a_2xx_body_it_cannot_read_with_the_503`, `test_a_reservation_the_facade_cannot_use_answers_the_503`, `test_a_list_answer_without_an_items_array_answers_the_503`, `test_a_list_count_that_is_not_a_json_integer_at_or_above_zero_answers_the_503`, `test_to_v1_refuses_every_field_it_cannot_use_with_wrong_field`, `test_to_v1_keeps_a_view_whose_optional_fields_are_null_or_absent`)
 
 **Out of scope.** Token minting and exchange (`identity-and-access.md`); every rule about
 which reservation a caller may act on (`reservations.md`).
@@ -1529,7 +1553,7 @@ page's Webhook toggle, which is the unrelated notification channel (section 8.13
 | 404 | `Notification not found` | unknown or foreign notification on mark read or delete | INTEG-INAPP-6, INTEG-INAPP-9 |
 | 422 | validation list, each item exactly `{type, loc, msg}` | a facade body that fails `V1ReservationRequest`; a facade reservation id that is not a UUID; a webhook body with a bad URL, unknown or empty event types, or an over-long field; a webhook PATCH body that is not exactly a boolean `is_active`; a facade list or notification list parameter out of range | INTEG-FACADE-4, INTEG-FACADE-6, INTEG-FACADE-15, INTEG-HOOK-2, INTEG-HOOK-3, INTEG-HOOK-9, INTEG-INAPP-3 |
 | upstream status | upstream `detail`, body, or text | reservations refused a facade call | INTEG-FACADE-12, INTEG-FACADE-13 |
-| 503 | `Reservations service unavailable` | reservations unreachable or slower than 10 seconds | INTEG-FACADE-14 |
+| 503 | `Reservations service unavailable` | reservations unreachable or slower than 10 seconds, or a 2xx body the facade cannot use | INTEG-FACADE-14, INTEG-FACADE-16 |
 | 503 | `user-profile unreachable` | user-profile unreachable on a preferences read or write | INTEG-PREFS-3 |
 | 503 | `user-profile error: <status>` | user-profile answered 400 or above | INTEG-PREFS-3 |
 
@@ -1553,7 +1577,7 @@ the log action.
 
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
-| Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, `RESERVATIONS_TIMEOUT_SECONDS`, 10 s by default) | every facade route | Fail closed: 503 (INTEG-FACADE-14); a refusal is relayed (INTEG-FACADE-12) |
+| Out (integration) | reservations | `POST /`, `GET /`, `GET /{id}`, `DELETE /{id}`, `PUT /{id}/release`, `GET /{id}/wiring-status` (caller's JWT, `RESERVATIONS_TIMEOUT_SECONDS`, 10 s by default) | every facade route | Fail closed: 503 (INTEG-FACADE-14), an unusable 2xx body too (INTEG-FACADE-16); a refusal is relayed (INTEG-FACADE-12) |
 | Out (integration) | external receiver | `POST <target_url>` (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS` per attempt, redirects not followed) | deliver an event | Retried, then a `dead` row; never fails the message (INTEG-HOOK-14, INTEG-HOOK-19); a destination not allowed is a `failed` row with no POST (INTEG-HOOK-23) |
 | Out (integration) | DNS | resolve the `target_url` host at registration and before each delivery | the destination rule | Fail closed: 422 at registration, a `failed` row at delivery (INTEG-HOOK-2, INTEG-HOOK-23) |
 | Out (integration) | secrets | `POST /internal/secrets`, `DELETE /internal/secrets/{id}?managed_by=integration` (internal token, `SECRETS_TIMEOUT_SECONDS`, 10 s by default) | store and remove a webhook signing key, a secret this service manages | Fail closed: a registration stores no row; a delete keeps the row, marked `delete_pending` and left out of every event whose targets are loaded after the mark, until the removal is confirmed; 503, or 409 with fixed wording for a delete the secrets service refuses with 409 `secret_in_use`; only its 404 `Secret not found` counts as already removed (INTEG-HOOK-24, INTEG-HOOK-25) |

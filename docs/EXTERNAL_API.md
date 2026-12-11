@@ -120,7 +120,10 @@ token. The facade forwards your JWT to the reservations service, so RBAC,
 device-group visibility, and ACL grants are enforced downstream exactly as for an
 interactive user. Upstream status codes are propagated unchanged (for example a
 `403`, `404`, `409`, or `422` from reservations reaches you as the same status),
-and an unreachable reservations service surfaces as `503`. The `{id}` in every
+and an unreachable reservations service, or a success answer from it that the facade
+cannot read, surfaces as `503` `Reservations service unavailable`. A create that
+answers that `503` after reservations booked it leaves the reservation in place; list
+your reservations before you retry. The `{id}` in every
 `/api/v1/reservations/{id}` path must be a UUID; any other value is answered `422`
 by the facade itself and never reaches reservations.
 

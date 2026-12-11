@@ -1070,3 +1070,273 @@ async def test_a_create_one_past_its_bounds_is_refused_before_any_forward(monkey
 
     assert (resp.status_code, resp.json()) == (422, {"detail": [item]})
     assert CAPTURED == {}
+
+
+# --- a 2xx body the facade cannot use (INTEG-FACADE-16, issues #1990 and #2023) ---
+
+# Every route that reads reservations' 2xx body, with the status reservations answers.
+_READING_ROUTES = [
+    ("POST", "/reservations", 201),
+    ("GET", "/reservations", 200),
+    ("GET", "/reservations/{rid}", 200),
+    ("PUT", "/reservations/{rid}/release", 200),
+    ("GET", "/reservations/{rid}/wiring-status", 200),
+]
+_READING_IDS = [f"{m} {t}" for m, t, _ in _READING_ROUTES]
+
+# Upstream text a test can look for in the answer and in the log.
+_MARKER = "upstream-body-marker-2023"
+_DEPTH = 100_000
+
+# (raw 2xx body, the reason the facade logs it by).
+_UNUSABLE_BODIES = {
+    "empty": (b"", "not_json"),
+    "not-json": (f"<html>{_MARKER} proxy page</html>".encode(), "not_json"),
+    "not-utf8": (b'{"id": "' + _MARKER.encode() + b'\xff"}', "not_json"),
+    "huge-integer": (b"9" * 5_000, "not_json"),
+    "nan": (b'{"a": NaN}', "not_json"),
+    "lone-surrogate": (b'{"a": "\\ud800"}', "not_json"),
+    "deep-array": (b"[" * _DEPTH + b"]" * _DEPTH, "too_deep"),
+    "list": (json.dumps([_MARKER]).encode(), "wrong_type"),
+    "string": (json.dumps(_MARKER).encode(), "wrong_type"),
+    "integer": (b"5", "wrong_type"),
+    "boolean": (b"true", "wrong_type"),
+    "null": (b"null", "wrong_type"),
+}
+
+
+async def _call(method: str, template: str):
+    path = template.format(rid=uuid.uuid4())
+    kwargs = {"json": _create_body()} if method == "POST" else {}
+    async with _client() as c:
+        return await c.request(method, path, headers=_auth(_token()), **kwargs)
+
+
+def _unusable_reasons(caplog) -> list[str]:
+    return [
+        r.reason
+        for r in caplog.records
+        if getattr(r, "action", None) == "v1_reservations_body_unusable"
+    ]
+
+
+def _assert_the_503(resp, caplog) -> None:
+    assert (resp.status_code, resp.json()) == (503, {"detail": "Reservations service unavailable"})
+    assert _MARKER not in resp.text
+    assert _MARKER not in caplog.text
+    for fragment in ("Expecting value", "validation error", "KeyError", "Traceback"):
+        assert fragment not in caplog.text, fragment
+
+
+@pytest.mark.parametrize("method,template,ok", _READING_ROUTES, ids=_READING_IDS)
+@pytest.mark.parametrize("case", list(_UNUSABLE_BODIES))
+async def test_every_route_answers_a_2xx_body_it_cannot_read_with_the_503(
+    monkeypatch, caplog, method, template, ok, case
+):
+    """INTEG-FACADE-16: a 2xx whose body is not JSON, cannot be rendered again, is too
+    deep, or is not an object answers 503 `Reservations service unavailable`, the
+    same as an unreachable reservations, and is logged by its reason alone; before
+    issue #2023 each was a 500."""
+    raw, reason = _UNUSABLE_BODIES[case]
+    caplog.set_level("DEBUG")
+
+    def handler(method_, url, headers, json, params):
+        return httpx.Response(ok, content=raw, headers={"content-type": "application/json"})
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call(method, template)
+
+    _assert_the_503(resp, caplog)
+    assert _unusable_reasons(caplog) == [reason]
+    assert CAPTURED["method"] == method
+
+
+def _broken_views() -> dict[str, dict]:
+    """Reservation payloads `_to_v1` cannot use, each one field away from usable."""
+    cases: dict[str, dict] = {}
+    for key in ("id", "status", "device_ids", "start_time", "end_time", "created_at"):
+        cases[f"no-{key}"] = {"drop": key}
+        cases[f"{key}-null"] = {key: None}
+        cases[f"{key}-number"] = {key: 5}
+    for key in ("id", "status", "start_time", "end_time", "created_at"):
+        cases[f"{key}-list"] = {key: [_MARKER]}
+    for key in ("topology_id", "purpose_category"):
+        cases[f"{key}-number"] = {key: 5}
+        cases[f"{key}-list"] = {key: [_MARKER]}
+    cases["device_ids-string"] = {"device_ids": _MARKER}
+    cases["device_ids-holding-a-number"] = {"device_ids": [str(uuid.uuid4()), 5]}
+    cases["device_ids-holding-a-non-uuid"] = {"device_ids": [_MARKER]}
+    cases["id-not-a-uuid"] = {"id": _MARKER}
+    cases["topology_id-not-a-uuid"] = {"topology_id": _MARKER}
+    cases["start_time-not-a-time"] = {"start_time": _MARKER}
+    cases["created_at-not-a-time"] = {"created_at": _MARKER}
+    return cases
+
+
+_BROKEN_VIEWS = _broken_views()
+
+
+def _broken(case: str) -> dict:
+    view = _sample_internal()
+    change = dict(_BROKEN_VIEWS[case])
+    dropped = change.pop("drop", None)
+    if dropped:
+        del view[dropped]
+    view.update(change)
+    return view
+
+
+def test_to_v1_refuses_every_field_it_cannot_use_with_wrong_field():
+    """Unit: `_to_v1` raises the helper's `wrong_field` for each broken payload, and
+    the raised exception carries no upstream text, neither in its message nor as its
+    cause or context (the refused value would be quoted there)."""
+    from herd_common.upstream_body import UpstreamBodyUnusable
+
+    for case in _BROKEN_VIEWS:
+        with pytest.raises(UpstreamBodyUnusable) as info:
+            facade._to_v1(_broken(case))
+        assert info.value.reason == "wrong_field", case
+        assert info.value.__cause__ is None and info.value.__context__ is None, case
+        assert _MARKER not in str(info.value), case
+    for not_an_object in ([], "x", 5, None):
+        with pytest.raises(UpstreamBodyUnusable):
+            facade._to_v1(not_an_object)
+
+
+@pytest.mark.parametrize(
+    "absent",
+    [(), ("topology_id",), ("purpose_category",), ("both",)],
+    ids=["none", "topology_id", "purpose_category", "both"],
+)
+def test_to_v1_keeps_a_view_whose_optional_fields_are_null_or_absent(absent):
+    """Unit, the other side of the boundary: `topology_id` and `purpose_category`
+    may be null or absent; every required field present in its type is a view."""
+    view = _sample_internal()
+    view["topology_id"] = str(uuid.uuid4())
+    for key in ("topology_id", "purpose_category") if absent == ("both",) else absent:
+        del view[key]
+    result = facade._to_v1(view)
+    assert str(result.id) == view["id"]
+    assert result.topology_id == (uuid.UUID(view["topology_id"]) if "topology_id" in view else None)
+    assert result.purpose_category is None
+
+
+@pytest.mark.parametrize(
+    "method,template,ok", [r for r in _READING_ROUTES if "wiring" not in r[1]], ids=_READING_IDS[:4]
+)
+@pytest.mark.parametrize("case", list(_BROKEN_VIEWS))
+async def test_a_reservation_the_facade_cannot_use_answers_the_503(
+    monkeypatch, caplog, method, template, ok, case
+):
+    """INTEG-FACADE-16 through every route that answers a v1 view: a reservation
+    missing a field `_to_v1` reads, holding one in another type, or holding a value
+    the v1 model refuses is the 503, logged as `wrong_field`; before issue #2023 a
+    KeyError or a pydantic error answered 500. On the create the reservation was
+    already booked when the 503 is answered."""
+    caplog.set_level("DEBUG")
+    view = _broken(case)
+
+    def handler(method_, url, headers, json, params):
+        if method_ == "GET" and url.endswith("/"):
+            body = {"items": [_sample_internal(), view], "total": 2, "skip": 0, "limit": 50}
+            return httpx.Response(ok, json=body)
+        return httpx.Response(ok, json=view)
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call(method, template)
+
+    _assert_the_503(resp, caplog)
+    assert _unusable_reasons(caplog) == ["wrong_field"]
+    assert CAPTURED["method"] == method
+
+
+# Values of a list answer's `total`, `skip`, or `limit` that are not a JSON integer at
+# or above 0 (`is_page_total`): pydantic coerced the first three, or kept the
+# negative, before issue #1990.
+_NOT_A_COUNT = {
+    "true": True,
+    "false": False,
+    "string": "5",
+    "float": 5.0,
+    "fraction": 5.9,
+    "negative": -1,
+    "null": None,
+    "list": [5],
+}
+
+
+@pytest.mark.parametrize("key", ["total", "skip", "limit"])
+@pytest.mark.parametrize("case", list(_NOT_A_COUNT))
+async def test_a_list_count_that_is_not_a_json_integer_at_or_above_zero_answers_the_503(
+    monkeypatch, caplog, key, case
+):
+    """INTEG-FACADE-7 and -16: a present `total`, `skip`, or `limit` is used only when
+    `is_page_total` holds for it; any other value is the 503, never a count the
+    facade made up."""
+    caplog.set_level("DEBUG")
+    body = {"items": [_sample_internal()], "total": 1, "skip": 0, "limit": 50}
+    body[key] = _NOT_A_COUNT[case]
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json=body)
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations")
+
+    _assert_the_503(resp, caplog)
+    assert _unusable_reasons(caplog) == ["wrong_field"]
+
+
+@pytest.mark.parametrize("value", [0, 3, 10**12])
+async def test_a_list_count_at_or_above_zero_is_answered_as_sent(monkeypatch, caplog, value):
+    """The other side of the boundary: 0 and any larger JSON integer is kept as
+    `total`, `skip`, and `limit` alike."""
+    caplog.set_level("DEBUG")
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(
+            200, json={"items": [], "total": value, "skip": value, "limit": value}
+        )
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"items": [], "total": value, "skip": value, "limit": value}
+    assert _unusable_reasons(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "items", ["absent", None, "x", 5, {"id": "x"}], ids=["absent", "null", "string", "int", "obj"]
+)
+async def test_a_list_answer_without_an_items_array_answers_the_503(monkeypatch, caplog, items):
+    """INTEG-FACADE-16: the list's `items` must be an array; before issue #2023 an
+    absent one answered an empty list and any other type a 500."""
+    caplog.set_level("DEBUG")
+    body: dict = {"total": 0, "skip": 0, "limit": 50}
+    if items != "absent":
+        body["items"] = items
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json=body)
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations")
+
+    _assert_the_503(resp, caplog)
+    assert _unusable_reasons(caplog) == ["wrong_field"]
+
+
+def test_v1_list_refuses_each_count_and_keeps_the_fallbacks():
+    """Unit: `_v1_list` refuses every value `is_page_total` refuses, for each key,
+    and falls back to 0 and the caller's `skip` and `limit` only for an absent key."""
+    from herd_common.upstream_body import UpstreamBodyUnusable
+
+    for key in ("total", "skip", "limit"):
+        for value in _NOT_A_COUNT.values():
+            data = {"items": [], "total": 0, "skip": 0, "limit": 1, key: value}
+            with pytest.raises(UpstreamBodyUnusable) as info:
+                facade._v1_list(data, 4, 9)
+            assert info.value.reason == "wrong_field"
+    kept = facade._v1_list({"items": [_sample_internal()]}, 4, 9)
+    assert (kept.total, kept.skip, kept.limit, len(kept.items)) == (0, 4, 9, 1)

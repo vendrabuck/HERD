@@ -230,3 +230,74 @@ async def test_fetch_inventory_summary_forwards_bearer_header(monkeypatch):
     _patch_transport(monkeypatch, handler)
     await fetch_inventory_summary("abc.def.ghi")
     assert seen_headers == ["Bearer abc.def.ghi"]
+
+
+def _summary_handler(devices_answer):
+    """Inventory with one template whose `/devices` read answers `devices_answer`."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/templates"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"id": "tpl-1", "name": "PA"}],
+                    "total": 1,
+                    "skip": 0,
+                    "limit": 500,
+                },
+            )
+        if request.url.path.endswith("/devices"):
+            return devices_answer
+        return httpx.Response(404)
+
+    return handler
+
+
+# `/devices` answers whose `total` is not a JSON integer at or above 0
+# (`is_page_total`): before issue #1990, `int()` made 1 of `true`, 5 of `"5"` and of
+# `5.9`, kept `-1`, and made 0 of an absent `total`.
+_UNUSABLE_DEVICE_COUNTS = {
+    "true": {"json": {"items": [], "total": True}},
+    "false": {"json": {"items": [], "total": False}},
+    "string": {"json": {"items": [], "total": "5"}},
+    "float": {"json": {"items": [], "total": 5.0}},
+    "fraction": {"json": {"items": [], "total": 5.9}},
+    "negative": {"json": {"items": [], "total": -1}},
+    "null": {"json": {"items": [], "total": None}},
+    "absent": {"json": {"items": []}},
+    "not-json": {"text": "<html>upstream-marker-1990</html>"},
+    "not-an-object": {"json": [3]},
+    "nan": {"content": b'{"total": NaN}'},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_UNUSABLE_DEVICE_COUNTS))
+async def test_a_device_count_that_is_not_a_json_integer_at_or_above_zero_is_unavailable(
+    monkeypatch, caplog, case
+):
+    """AI-GEN-3, issue #1990: the summary uses a template's `total` only when
+    `is_page_total` holds; any other answer raises `InventoryUnavailableError`
+    (class `UpstreamBodyUnusable`, no status), never a count in the prompt."""
+    caplog.set_level("DEBUG")
+    answer = httpx.Response(200, **_UNUSABLE_DEVICE_COUNTS[case])
+    _patch_transport(monkeypatch, _summary_handler(answer))
+    with pytest.raises(InventoryUnavailableError) as exc:
+        await fetch_inventory_summary("token")
+    assert (exc.value.operation, exc.value.error_class, exc.value.status_code) == (
+        "summary",
+        "UpstreamBodyUnusable",
+        None,
+    )
+    assert "upstream-marker-1990" not in str(exc.value)
+    assert "upstream-marker-1990" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [0, 3])
+async def test_a_device_count_at_or_above_zero_is_the_templates_count(monkeypatch, total):
+    """The other side of the boundary: 0 and a positive JSON integer are kept."""
+    answer = httpx.Response(200, json={"items": [], "total": total, "skip": 0, "limit": 1})
+    _patch_transport(monkeypatch, _summary_handler(answer))
+    summary = await fetch_inventory_summary("token")
+    assert summary.template_counts == {"PA": total}

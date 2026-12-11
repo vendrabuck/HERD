@@ -2644,11 +2644,13 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   in neither count. Both are read from execution with the caller's token, 5 seconds
   each, asked at once, and each is null on its own when its read cannot be answered: no
   token, a transport error, a non-200, a 200 whose body does not parse or is not an
-  object (issue #1577), or a `total` that is not an integer (a JSON number with a
-  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  object (issue #1577), or a `total` that is absent or not a JSON integer at or above 0
+  (`is_page_total`; a negative number since issue #1990, a JSON number with a fraction
+  or an exponent, `7.0` included, and `true` or `false` are not). A 200 that cannot be
+  used is logged with its reason code alone. The page shows
   `execution_run_count` as its "Execution runs" card and does not show the poll count
   (issue #1937). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
   Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`, `activity`; anything
