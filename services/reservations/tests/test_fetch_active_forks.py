@@ -218,3 +218,132 @@ async def test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page():
         result, skips = await _walk(pages, total)
         assert result == pages[0]
         assert skips == [0]
+
+
+# --- issue #1991: the walk asks for at most LIST_WALK_MAX_PAGES pages ---
+
+# The bound RES-FORK-15 states, written out here rather than imported, so a change of
+# the shared constant fails these tests instead of moving them with it.
+BOUND = 200
+LIMIT = 200
+
+
+class _PeerHardStop(BaseException):
+    """Raised by the fake cabling on a request past the bound. Not an Exception, so
+    nothing in the walk catches it: a walk without its bound fails at once, never
+    spins."""
+
+
+def _rows(page: int, count: int = LIMIT) -> list[tuple[UUID, int]]:
+    return [(UUID(int=page * LIMIT + i + 1), page + 1) for i in range(count)]
+
+
+async def _bounded_walk(page_rows, total: object) -> tuple[object, list[int]]:
+    """Serve page `n` (the n-th request, counted from 0) as `page_rows(n, skip)` with
+    `total` on each, and raise _PeerHardStop on request BOUND + 1. Returns what the walk
+    returned (or the exception it raised) and the skips it asked for."""
+    skips: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        skip = int(request.url.params["skip"])
+        assert int(request.url.params["limit"]) == LIMIT
+        skips.append(skip)
+        if len(skips) > BOUND:
+            raise _PeerHardStop(f"request {len(skips)} for the active forks")
+        return httpx.Response(200, json=_forks_page(page_rows(len(skips) - 1, skip), total))
+
+    with (
+        patch("app.services.reservation_service.settings") as mock_settings,
+        patch(
+            "app.services.reservation_service.httpx.AsyncClient",
+            return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ),
+    ):
+        mock_settings.internal_api_token = "tok"
+        mock_settings.cabling_service_url = "http://cabling"
+        try:
+            outcome: object = await _fetch_active_forks()
+        except UpstreamBodyUnusable as exc:
+            outcome = exc
+    return outcome, skips
+
+
+def _ignores_skip(page: int, skip: int) -> list[tuple[UUID, int]]:
+    return _rows(0)
+
+
+def _honest(full_pages: int, last: int = 0):
+    """A cabling holding `full_pages` full pages and then `last` rows, served by skip."""
+
+    def page_rows(page: int, skip: int) -> list[tuple[UUID, int]]:
+        index = skip // LIMIT
+        if index < full_pages:
+            return _rows(index)
+        return _rows(index, last) if index == full_pages else []
+
+    return page_rows
+
+
+UNENDED_PEERS = {
+    "ignores-skip-no-total": (_ignores_skip, _ABSENT),
+    "ignores-skip-huge-total": (_ignores_skip, 10**9),
+    "honest-pages-total-past-the-bound": (_honest(BOUND + 5), BOUND * LIMIT + 1),
+    "honest-pages-no-total-past-the-bound": (_honest(BOUND + 5), _ABSENT),
+    "one-page-over-the-bound": (_honest(BOUND, 1), BOUND * LIMIT + 1),
+    "bound-full-pages-no-total": (_honest(BOUND), _ABSENT),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("page_rows", "total"), UNENDED_PEERS.values(), ids=UNENDED_PEERS.keys())
+async def test_a_listing_that_does_not_end_within_the_bound_is_unusable(page_rows, total):
+    """RES-FORK-15 (issue #1991): a cabling whose listing has not ended after BOUND
+    pages (it ignores `skip`, or keeps answering full pages with no `total`, or a
+    `total` past what BOUND pages hold) gets exactly BOUND requests, at skips 0 to
+    39,800, and the walk raises the unusable-answer type with `list_unended`; it never
+    returns the 40,000 rows read as the whole ACTIVE set. With the bound removed the
+    fake's request BOUND + 1 raises _PeerHardStop and the test fails at once. The last
+    case cannot tell 40,000 forks from more without a 201st request, so it refuses
+    too: an honest cabling always sends `total`, which ends that walk (next test)."""
+    outcome, skips = await _bounded_walk(page_rows, total)
+    assert isinstance(outcome, UpstreamBodyUnusable)
+    assert outcome.reason == "list_unended"
+    assert skips == [page * LIMIT for page in range(BOUND)]
+
+
+ENDED_LISTINGS = {
+    "one-page-under-the-bound-by-total": (_honest(BOUND - 1), (BOUND - 1) * LIMIT, BOUND - 1),
+    "one-page-under-the-bound-short-page": (_honest(BOUND - 2, 3), _ABSENT, BOUND - 1),
+    "exactly-the-bound-by-total": (_honest(BOUND), BOUND * LIMIT, BOUND),
+    "exactly-the-bound-short-last-page": (_honest(BOUND - 1, LIMIT - 1), _ABSENT, BOUND),
+    "exactly-the-bound-empty-last-page": (_honest(BOUND - 1), _ABSENT, BOUND),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_rows", "total", "requests"), ENDED_LISTINGS.values(), ids=ENDED_LISTINGS.keys()
+)
+async def test_a_listing_that_ends_within_the_bound_is_returned_whole(page_rows, total, requests):
+    """The control (issue #1991): a listing that ends on or before page BOUND, by a
+    short or empty page or by reaching `total`, is returned whole after exactly the
+    requests it needs, the last of them the BOUND-th at most. A bound one page too
+    small refuses the BOUND-th-page cases."""
+    outcome, skips = await _bounded_walk(page_rows, total)
+    assert not isinstance(outcome, UpstreamBodyUnusable), outcome
+    expected: list[tuple[UUID, int]] = []
+    for page in range(requests):
+        expected += page_rows(page, page * LIMIT)
+    assert outcome == expected
+    assert skips == [page * LIMIT for page in range(requests)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", ["40000", 40000.0], ids=["string", "with-a-fraction"])
+async def test_a_total_of_the_wrong_type_is_refused_on_the_first_page(total):
+    """A peer that ignores `skip` and sends a `total` of the wrong JSON type is refused
+    after its first page (issue #1977's `wrong_field`), well inside the bound."""
+    outcome, skips = await _bounded_walk(_ignores_skip, total)
+    assert isinstance(outcome, UpstreamBodyUnusable)
+    assert outcome.reason == "wrong_field"
+    assert skips == [0]

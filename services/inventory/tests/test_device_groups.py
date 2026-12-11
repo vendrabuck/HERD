@@ -1347,3 +1347,155 @@ async def test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a
         (str(late), "Late Group")
     ]
     assert fake.await_count == 2
+
+
+# --- issue #1991: the name walk asks auth for at most LIST_WALK_MAX_PAGES pages ---
+
+# INV-GRP-12's bound, written out here rather than imported, so a change of the
+# shared constant fails these tests instead of moving them with it.
+GROUP_WALK_BOUND = 200
+UNENDED_DETAIL = "auth service group list did not end within 200 pages when fetching group names"
+
+
+class _AuthHardStop(BaseException):
+    """Raised by the fake auth on a request past the bound. Not an Exception, so
+    nothing in the walk or the route catches it: a walk without its bound fails at
+    once, never spins."""
+
+
+def _group_rows(page: int, count: int = 500) -> list[tuple[uuid.UUID, str]]:
+    return [(uuid.UUID(int=page * 500 + i + 1), f"p{page}-g{i}") for i in range(count)]
+
+
+_ABSENT_TOTAL = object()
+
+
+def _fake_auth(page_rows, total) -> AsyncMock:
+    """auth's GET /groups: the n-th request (from 0) answers `page_rows(n, skip)` with
+    `total` (left out when _ABSENT_TOTAL); request GROUP_WALK_BOUND + 1 raises
+    _AuthHardStop."""
+    import httpx
+
+    calls = 0
+
+    async def answer(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > GROUP_WALK_BOUND:
+            raise _AuthHardStop(f"request {calls} for the group list")
+        rows = page_rows(calls - 1, kwargs["params"]["skip"])
+        body: dict = {"items": [{"id": str(g), "name": n} for g, n in rows]}
+        if total is not _ABSENT_TOTAL:
+            body["total"] = total
+        return httpx.Response(200, json=body)
+
+    return AsyncMock(side_effect=answer)
+
+
+def _auth_ignores_skip(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
+    return _group_rows(0)
+
+
+def _auth_honest(full_pages: int, last: int = 0):
+    def page_rows(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
+        index = skip // 500
+        if index < full_pages:
+            return _group_rows(index)
+        return _group_rows(index, last) if index == full_pages else []
+
+    return page_rows
+
+
+UNENDED_GROUP_LISTS = {
+    "ignores-skip-no-total": (_auth_ignores_skip, _ABSENT_TOTAL),
+    "ignores-skip-huge-total": (_auth_ignores_skip, 10**9),
+    "ignores-skip-string-total": (_auth_ignores_skip, "500"),
+    "honest-pages-total-past-the-bound": (_auth_honest(205), 100_001),
+    "one-page-over-the-bound": (_auth_honest(200, 1), 100_001),
+    "bound-full-pages-no-total": (_auth_honest(200), _ABSENT_TOTAL),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ("page_rows", "total"), UNENDED_GROUP_LISTS.values(), ids=UNENDED_GROUP_LISTS.keys()
+)
+async def test_fetch_user_group_names_list_not_ended_within_the_bound_is_503(page_rows, total):
+    """INV-GRP-12 (issue #1991): an auth whose group list has not ended after 200 pages
+    (it ignores `skip`, sends no `total` or one that is not a count, or one past what
+    200 pages hold), while a wanted group is still unnamed, gets exactly 200 requests at
+    skips 0 to 99,500 and the lookup answers the 503 of INV-GRP-11; it never returns
+    the groups not read as unnamed. With the bound removed, request 201 raises
+    _AuthHardStop and the test fails at once."""
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    fake = _fake_auth(page_rows, total)
+    with patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([uuid.UUID(int=10**12)], "Bearer t")
+    assert exc.value.status_code == 503
+    assert exc.value.detail == UNENDED_DETAIL
+    assert [c.kwargs["params"] for c in fake.await_args_list] == [
+        {"skip": page * 500, "limit": 500} for page in range(GROUP_WALK_BOUND)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ("page_rows", "total", "wanted", "named", "requests"),
+    [
+        (_auth_honest(198, 3), _ABSENT_TOTAL, uuid.UUID(int=10**12), False, 199),
+        (_auth_honest(199, 499), _ABSENT_TOTAL, uuid.UUID(int=10**12), False, 200),
+        (_auth_honest(200), 100_000, uuid.UUID(int=10**12), False, 200),
+        (_auth_ignores_skip, _ABSENT_TOTAL, uuid.UUID(int=1), True, 1),
+        (_auth_honest(205), _ABSENT_TOTAL, _group_rows(199)[7][0], True, 200),
+    ],
+    ids=[
+        "one-page-under-the-bound-short-page",
+        "exactly-the-bound-short-last-page",
+        "exactly-the-bound-by-total",
+        "wanted-named-on-the-first-page",
+        "wanted-named-on-the-last-allowed-page",
+    ],
+)
+async def test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered(
+    page_rows, total, wanted, named, requests
+):
+    """The control (issue #1991): a list that ends on or before page 200 (a short page,
+    or a reached integer `total`), or a walk that names every wanted group by then,
+    answers after exactly the requests it needs; a bound one page too small refuses
+    the 200-page cases."""
+    from app.services import auth_groups as ag
+
+    fake = _fake_auth(page_rows, total)
+    with patch.object(ag, "call_service", new=fake):
+        name_map = await ag.fetch_user_group_names([wanted], "Bearer t")
+    assert list(name_map) == ([wanted] if named else [])
+    assert fake.await_count == requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_device_groups_route_answers_503_when_auth_group_list_never_ends(client):
+    """INV-GRP-11 and INV-GRP-12 through the route (issue #1991): auth's group list,
+    faked at `call_service`, ignores `skip` and never ends; the by-device lookup
+    answers 503 with the fixed detail after 200 requests."""
+    from app.services import auth_groups as ag
+
+    template = await _create_template(client, "EndlessTpl")
+    dev = await _create_device(client, template["id"], "endless-dev")
+    group = await _create_device_group(client, "EndlessGroup")
+    await _populate(client, group["id"], [dev["id"]], [str(uuid.UUID(int=10**12))])
+
+    fake = _fake_auth(_auth_ignores_skip, _ABSENT_TOTAL)
+    with patch.object(ag, "call_service", new=fake):
+        resp = await client.get(
+            f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+        )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": UNENDED_DETAIL}
+    assert fake.await_count == GROUP_WALK_BOUND
