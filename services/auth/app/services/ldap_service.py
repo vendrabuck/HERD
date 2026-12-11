@@ -1790,8 +1790,9 @@ def _paged_user_emails_sync(
 # ---------------------------------------------------------------------------
 # Issue #2030, IAM-LDAP-18: a group's member list is read whole or the group is
 # unread. Active Directory answers a multi-valued attribute that holds more
-# values than its MaxValRange in ranges: the group's own search returns
-# `member;range=0-1499` and no plain `member`, and each base search for
+# values than its MaxValRange in ranges: the values of the group's own search
+# arrive under `member;range=0-1499` (an empty plain `member` beside it, if a
+# server sends one, carries no value and is ignored), and each base search for
 # `member;range=<next>-*` returns the next range, until one answer's range ends
 # in `*`. auth walks the ranges itself (ldap3's own walk is off, see
 # _build_connection), sends every search through _checked_search, and takes the
@@ -1830,7 +1831,8 @@ _MEMBER_RANGE_TEXTS = {
     MEMBER_RANGE_NO_ENTRY: "a range search returned no entry",
     MEMBER_RANGE_NO_RANGE: "an answer holds no range of the member attribute",
     MEMBER_RANGE_AMBIGUOUS: (
-        "an answer holds the member attribute in more than one range, or both whole and in ranges"
+        "an answer holds the member attribute in more than one range, or both with values and "
+        "in ranges"
     ),
     MEMBER_RANGE_MALFORMED: "an answer's range is not of the form <first>-<last> or <first>-*",
     MEMBER_RANGE_WRONG_START: "an answer's range does not start where the last one ended",
@@ -1908,9 +1910,10 @@ def _member_values(conn: Connection, group_dn: str, entry, attr: str) -> list:
     An answer without the attribute in ranges is read as it came (_raw_values:
     no attribute is no members). One that carries it in ranges is walked: each
     answer, the group's own search included, must end in success and hold the
-    attribute in exactly one range and not whole, a range of the form
-    `<first>-<last>` or `<first>-*` that starts where the last one ended (0 for
-    the first); each next range is asked for with a base search on group_dn for
+    attribute in exactly one range and not also as a plain attribute with a
+    value (a plain one with no value beside the range is ignored), a range of
+    the form `<first>-<last>` or `<first>-*` that starts where the last one
+    ended (0 for the first); each next range is asked for with a base search on group_dn for
     `<attr>;range=<last + 1>-*` (_member_range_search), and the walk ends with
     the answer whose range ends in `*`. Any other answer raises
     LdapUnavailableError with fixed text and logs one WARNING
@@ -1933,7 +1936,9 @@ def _member_values(conn: Connection, group_dn: str, entry, attr: str) -> list:
         ranged = _ranged_names(answer, attr)
         if not ranged:
             raise _member_range_unread(MEMBER_RANGE_NO_RANGE, searches)
-        if len(ranged) > 1 or attr in answer:
+        # A plain attribute beside the range is refused only when it carries
+        # a value: an empty one adds nothing to the list and is ignored.
+        if len(ranged) > 1 or _raw_values(answer, attr):
             raise _member_range_unread(MEMBER_RANGE_AMBIGUOUS, searches)
         bounds = _parse_range(ranged[0])
         if bounds is None:

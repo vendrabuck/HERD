@@ -39,7 +39,22 @@ from sqlalchemy import select
 from tests import _wire_directory as wire_lib
 from tests._fake_directory import EndlessPagedListing
 from tests._harness import TestSessionLocal, mock_user
-from tests._wire_directory import BUSY_NO_ENTRY, NO_RANGE, RangedGroup
+from tests._wire_directory import (
+    BACKWARDS,
+    BUSY,
+    BUSY_NO_ENTRY,
+    FAULTS,
+    GAP,
+    MALFORMED,
+    NO_ENTRY,
+    NO_RANGE,
+    OVERLAP,
+    PLAIN_AND_RANGE,
+    PLAIN_VALUE_AND_RANGE,
+    REFERRAL,
+    TWO_RANGES,
+    RangedGroup,
+)
 
 _GROUP_DN = "cn=herd-eng,ou=groups,dc=company,dc=local"
 
@@ -863,30 +878,70 @@ async def _group_member_names(group_id) -> set[str]:
         return set(rows.scalars().all())
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("fault", "error"),
-    [
-        (BUSY_NO_ENTRY, "group member read stopped: a range search ended with result code 51"),
-        (NO_RANGE, "group member read stopped: an answer holds no range of the member attribute"),
-    ],
-    ids=["failed_range", "answer_with_no_range"],
+_STOPPED = "group member read stopped: "
+_RESULT_BUSY = _STOPPED + "a range search ended with result code 51"
+_WRONG_START = _STOPPED + "an answer's range does not start where the last one ended"
+_MALFORMED = _STOPPED + "an answer's range is not of the form <first>-<last> or <first>-*"
+_AMBIGUOUS = _STOPPED + (
+    "an answer holds the member attribute in more than one range, or both with values and in ranges"
 )
+# The skip's error for each fault kind the wire double scripts, at a group's
+# second range.
+_RANGE_FAULT_ERRORS = {
+    BUSY: _RESULT_BUSY,
+    BUSY_NO_ENTRY: _RESULT_BUSY,
+    NO_ENTRY: _STOPPED + "a range search returned no entry",
+    NO_RANGE: _STOPPED + "an answer holds no range of the member attribute",
+    GAP: _WRONG_START,
+    OVERLAP: _WRONG_START,
+    MALFORMED: _MALFORMED,
+    BACKWARDS: _MALFORMED,
+    TWO_RANGES: _AMBIGUOUS,
+    PLAIN_AND_RANGE: _AMBIGUOUS,
+    PLAIN_VALUE_AND_RANGE: _AMBIGUOUS,
+    REFERRAL: "search: the directory answered with a referral, which auth does not follow",
+}
+_RANGE_BOUND = 1000
+# Every fault kind the double scripts (a kind with no error above fails here at
+# collection), and a group that never ends its ranges, stopped at the bound.
+_RANGE_FAILURES = [
+    *(pytest.param(fault, _RANGE_FAULT_ERRORS[fault], id=fault) for fault in FAULTS),
+    pytest.param(
+        None,
+        f"group member read did not end within {_RANGE_BOUND} range searches",
+        id="search_bound",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fault", "error"), _RANGE_FAILURES)
 async def test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next(
     monkeypatch, admin_client, fault, error
 ):
-    """The first mapped group's second range fails: that group is skipped as
-    unread with its members unchanged and their deactivation held
-    (IAM-SWEEP-11); the second group, in ranges too, is read whole and
-    reconciled; the run is partial and the lock is released."""
+    """The first mapped group's read fails, at its second range for each fault
+    kind the wire double scripts, or at the search bound for a group that never
+    ends: that group is skipped as unread with its members unchanged and their
+    deactivation held (IAM-SWEEP-11), whatever the failure; the second group,
+    in ranges too, is read whole and reconciled; the run is partial and the
+    lock is released."""
     _wire_settings(monkeypatch)
     wire = wire_lib.install(monkeypatch)
-    engineering = RangedGroup(
-        _WIRE_GROUP_DN,
-        [_person(uid) for uid in ("held", "a", "b", "c")],
-        size=2,
-        faults={2: fault},
-    )
+    if fault is None:
+        # A few searches past the bound: a read with no bound fails the test
+        # with RunawayRangeError instead of spinning.
+        engineering = RangedGroup(
+            _WIRE_GROUP_DN, [], size=1, endless=True, hard_stop=_RANGE_BOUND + 5
+        )
+        searches = _RANGE_BOUND
+    else:
+        engineering = RangedGroup(
+            _WIRE_GROUP_DN,
+            [_person(uid) for uid in ("held", "a", "b", "c")],
+            size=2,
+            faults={2: fault},
+        )
+        searches = 2
     operations = RangedGroup(
         _WIRE_OPS_GROUP_DN, [_person("kept"), _person("newbie")], size=1, name="herd-ops"
     )
@@ -911,8 +966,8 @@ async def test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_
             "error": error,
         }
     ]
-    # The unread group: two searches, its members unchanged, held back.
-    assert engineering.searches == 2
+    # The unread group: its members unchanged, held back.
+    assert engineering.searches == searches
     assert await _group_member_names(ids["engineering"]) == {"held"}
     assert run["detail"]["sweep"] == [
         {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1, "held_passes": 1}

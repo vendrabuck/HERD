@@ -1,8 +1,9 @@
 """A group's member list is read whole or the group is unread (IAM-LDAP-18, issue #2030).
 
 Active Directory answers a multi-valued attribute that holds more values than its
-MaxValRange (1,500 by default) in ranges: the group's own search returns
-`member;range=0-1499` and no plain `member`, and each base search for
+MaxValRange (1,500 by default) in ranges: the values of the group's own search
+arrive under `member;range=0-1499` (an empty plain `member` beside it, if a server
+sends one, carries no value and is ignored), and each base search for
 `member;range=<next>-*` returns the next range until one ends in `*`. Auth turns
 ldap3's own walk off (`auto_range=False`, with `return_empty_attributes=False`) and
 walks the ranges itself in `ldap_service._member_values`, at most
@@ -31,12 +32,15 @@ from tests._wire_directory import (
     BUSY,
     BUSY_NO_ENTRY,
     CONFIGURED_HOST,
+    EMPTY_PLAIN_AND_RANGE,
+    FAULTS,
     GAP,
     MALFORMED,
     NO_ENTRY,
     NO_RANGE,
     OVERLAP,
     PLAIN_AND_RANGE,
+    PLAIN_VALUE_AND_RANGE,
     REFERRAL,
     TWO_RANGES,
     RangedGroup,
@@ -229,6 +233,9 @@ def test_a_member_value_that_is_not_text_in_a_range_is_counted(wire):
 # ---------------------------------------------------------------------------
 
 _STOPPED = "group member read stopped: "
+_AMBIGUOUS = (
+    "an answer holds the member attribute in more than one range, or both with values and in ranges"
+)
 _TEXTS = {
     BUSY: _STOPPED + f"a range search ended with result code {RESULT_BUSY}",
     BUSY_NO_ENTRY: _STOPPED + f"a range search ended with result code {RESULT_BUSY}",
@@ -238,10 +245,9 @@ _TEXTS = {
     OVERLAP: _STOPPED + "an answer's range does not start where the last one ended",
     MALFORMED: _STOPPED + "an answer's range is not of the form <first>-<last> or <first>-*",
     BACKWARDS: _STOPPED + "an answer's range is not of the form <first>-<last> or <first>-*",
-    TWO_RANGES: _STOPPED
-    + "an answer holds the member attribute in more than one range, or both whole and in ranges",
-    PLAIN_AND_RANGE: _STOPPED
-    + "an answer holds the member attribute in more than one range, or both whole and in ranges",
+    TWO_RANGES: _STOPPED + _AMBIGUOUS,
+    PLAIN_AND_RANGE: _STOPPED + _AMBIGUOUS,
+    PLAIN_VALUE_AND_RANGE: _STOPPED + _AMBIGUOUS,
 }
 _REASONS = {
     BUSY: ldap_service.MEMBER_RANGE_RESULT,
@@ -254,13 +260,14 @@ _REASONS = {
     BACKWARDS: ldap_service.MEMBER_RANGE_MALFORMED,
     TWO_RANGES: ldap_service.MEMBER_RANGE_AMBIGUOUS,
     PLAIN_AND_RANGE: ldap_service.MEMBER_RANGE_AMBIGUOUS,
+    PLAIN_VALUE_AND_RANGE: ldap_service.MEMBER_RANGE_AMBIGUOUS,
 }
 # Seven members in ranges of two: 0-1, 2-3, 4-5, 6-*. The first range comes with
 # the group's own search; a fault there that would answer the group whole or not
 # at all (no entry, no range, an answer with no done) is that search's own
 # outcome, IAM-SYNC-2, so only the faults that leave a ranged answer apply.
 _POSITIONS = {"first": 1, "middle": 3, "last": 4}
-_FIRST_RANGE_FAULTS = (BUSY, GAP, MALFORMED, TWO_RANGES, PLAIN_AND_RANGE)
+_FIRST_RANGE_FAULTS = (BUSY, GAP, MALFORMED, TWO_RANGES, PLAIN_AND_RANGE, PLAIN_VALUE_AND_RANGE)
 _CASES = [
     pytest.param(fault, number, id=f"{fault}-{position}")
     for position, number in _POSITIONS.items()
@@ -293,6 +300,34 @@ def test_a_range_that_fails_makes_the_group_unread(wire, caplog, fault, number, 
         )
     ]
     _assert_no_directory_text(unread)
+
+
+def test_every_fault_the_double_scripts_is_in_the_matrix():
+    """A fault kind added to RangedGroup without a row above fails here; the
+    referral has its own test below."""
+    assert set(_TEXTS) | {REFERRAL} == set(FAULTS)
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["own_connection", "run_connection"])
+@pytest.mark.parametrize("number", _POSITIONS.values(), ids=_POSITIONS.keys())
+def test_an_empty_plain_member_beside_a_range_is_ignored_and_the_group_read_whole(
+    wire, caplog, number, shared
+):
+    """A plain member with no value beside the range adds nothing to the list:
+    the read takes the range and goes on. One with a value is refused
+    (PLAIN_VALUE_AND_RANGE in the matrix above)."""
+    group = _serve(
+        wire,
+        RangedGroup(GROUP_DN, _members(7), size=2, faults={number: EMPTY_PLAIN_AND_RANGE}),
+    )
+    with caplog.at_level(logging.INFO, logger="app.services.ldap_service"):
+        entry = _fetch(shared)
+    assert entry.member_dns == tuple(_members(7))
+    assert entry.unreadable_members == 0
+    assert group.searches == 4
+    assert group.asked == ["member", "member;range=2-*", "member;range=4-*", "member;range=6-*"]
+    assert wire.opened_hosts == [CONFIGURED_HOST]
+    assert not _records(caplog, UNREAD_ACTION)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["own_connection", "run_connection"])

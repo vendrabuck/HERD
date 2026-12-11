@@ -890,8 +890,9 @@ account automatically.
 
 - **IAM-LDAP-18.** A group's member list is read whole or the group is unread (issue
   #2030). Active Directory answers a multi-valued attribute that holds more values than
-  its MaxValRange (1,500 by default) in ranges: the group's own base search returns
-  `member;range=0-1499` and no plain `member`, and each base search for
+  its MaxValRange (1,500 by default) in ranges: the values of the group's own base
+  search arrive under `member;range=0-1499` (an empty plain `member` beside it, if a
+  server sends one, carries no value and is ignored), and each base search for
   `member;range=<next>-*` returns the next range until one ends in `*`. Every
   connection auth builds turns the library's own walk off: `_build_connection` passes
   `auto_range=False`, and `return_empty_attributes=False`, without which ldap3's
@@ -902,7 +903,8 @@ account automatically.
   `empty_attributes` (the attribute ldap3 keeps `return_empty_attributes` under).
   The group read walks the ranges itself, on one connection (`_member_values`): every
   answer, the group's own search included, must end in success and hold the member
-  attribute in exactly one range and not also whole, a range `<first>-<last>` (last at
+  attribute in exactly one range and not also as a plain attribute with a value (a
+  plain one with no value beside the range is ignored), a range `<first>-<last>` (last at
   least first) or `<first>-*` that starts where the last one ended (0 for the first);
   the attribute type and the `range` option match without regard to case. Each next
   range is asked for with a base search on the group's DN for
@@ -910,7 +912,7 @@ account automatically.
   is refused as IAM-LDAP-17 says), and the read ends with the answer whose range ends in
   `*`, one with no values included. Any other answer (a result code other than success,
   with or without an entry; no entry; no range of the attribute; more than one range,
-  or the attribute both whole and in a range; a malformed range; a range that starts
+  or the attribute both with values and in a range; a malformed range; a range that starts
   elsewhere) raises `LdapUnavailableError` with fixed text (`group member read stopped:
   <what>`, a result code as its number, no directory text) and logs one WARNING (action
   `ldap_group_member_range_unread`, with `reason`, one of `result_code`, `no_entry`,
@@ -944,7 +946,7 @@ account automatically.
   matched by the directory and reads no attribute. What an operator does when a group
   is skipped this way is in `docs/TROUBLESHOOTING.md`. \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_build_connection`, `_fetch_group_sync`, `_member_values`, `_member_range_search`, `_member_range_unread`, `_parse_range`, `_ranged_names`, `_raw_values`, `_attr_values`, `_MEMBER_RANGE_MAX_SEARCHES`, `_ATTRIBUTE_IN_RANGES_TEXT`) \
-  Pinned by: `services/auth/tests/test_ldap_member_ranges.py` (`test_the_bound_is_one_thousand_searches`, `test_a_member_attribute_answered_whole_is_read_in_one_search`, `test_a_group_in_one_range_is_read_whole`, `test_a_group_in_several_ranges_is_read_whole`, `test_a_final_range_with_no_values_ends_the_list`, `test_a_range_named_in_another_case_is_read_whole`, `test_a_member_value_that_is_not_text_in_a_range_is_counted`, `test_a_range_that_fails_makes_the_group_unread`, `test_a_range_answered_with_a_referral_is_the_referral_refusal`, `test_a_transport_failure_mid_walk_restarts_the_read_once_and_reads_it_whole`, `test_a_transport_failure_on_a_private_connection_is_unavailable`, `test_a_group_whose_last_range_comes_with_the_bound_is_read_whole`, `test_a_read_that_does_not_end_within_the_bound_makes_the_group_unread`, `test_a_restarted_read_sends_at_most_two_bounds`, `test_the_ranged_group_double_stops_a_read_with_no_bound`, `test_an_honest_group_reads_the_members_and_searches_ldap3_would`, `test_ldap3s_own_walk_reads_a_failed_range_as_the_end`, `test_ldap3s_own_walk_raises_index_error_on_an_answer_with_no_range`, `test_an_attribute_answered_in_ranges_is_refused_never_read_as_empty`, `test_the_same_attributes_answered_whole_are_read`, `test_every_connection_kind_reads_no_range_by_itself`, `test_a_group_search_with_no_entry_is_still_a_dangling_group`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next`, `test_create_mapping_of_a_group_whose_range_fails_is_the_fixed_503`, `test_create_mapping_of_a_group_in_ranges_reads_its_members`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`, `test_a_builder_without_its_option_is_reported`, `test_a_server_or_connection_changed_after_its_builder_is_reported`, `test_honest_code_near_those_names_is_not_reported`)
+  Pinned by: `services/auth/tests/test_ldap_member_ranges.py` (`test_the_bound_is_one_thousand_searches`, `test_a_member_attribute_answered_whole_is_read_in_one_search`, `test_a_group_in_one_range_is_read_whole`, `test_a_group_in_several_ranges_is_read_whole`, `test_a_final_range_with_no_values_ends_the_list`, `test_a_range_named_in_another_case_is_read_whole`, `test_a_member_value_that_is_not_text_in_a_range_is_counted`, `test_a_range_that_fails_makes_the_group_unread`, `test_every_fault_the_double_scripts_is_in_the_matrix`, `test_an_empty_plain_member_beside_a_range_is_ignored_and_the_group_read_whole`, `test_a_range_answered_with_a_referral_is_the_referral_refusal`, `test_a_transport_failure_mid_walk_restarts_the_read_once_and_reads_it_whole`, `test_a_transport_failure_on_a_private_connection_is_unavailable`, `test_a_group_whose_last_range_comes_with_the_bound_is_read_whole`, `test_a_read_that_does_not_end_within_the_bound_makes_the_group_unread`, `test_a_restarted_read_sends_at_most_two_bounds`, `test_the_ranged_group_double_stops_a_read_with_no_bound`, `test_an_honest_group_reads_the_members_and_searches_ldap3_would`, `test_ldap3s_own_walk_reads_a_failed_range_as_the_end`, `test_ldap3s_own_walk_raises_index_error_on_an_answer_with_no_range`, `test_an_attribute_answered_in_ranges_is_refused_never_read_as_empty`, `test_the_same_attributes_answered_whole_are_read`, `test_every_connection_kind_reads_no_range_by_itself`, `test_a_group_search_with_no_entry_is_still_a_dangling_group`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_range_fails_skips_that_group_and_reconciles_the_next`, `test_create_mapping_of_a_group_whose_range_fails_is_the_fixed_503`, `test_create_mapping_of_a_group_in_ranges_reads_its_members`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`, `test_a_builder_without_its_option_is_reported`, `test_a_server_or_connection_changed_after_its_builder_is_reported`, `test_honest_code_near_those_names_is_not_reported`)
 
 **Out of scope.** Roles never come from the directory (ADR 0011, Blast radius). SAML and
 OIDC do not exist (issue #37).

@@ -336,7 +336,26 @@ MALFORMED = "malformed"  # `member;range=<first>-x`
 BACKWARDS = "backwards"  # a last below the first: the walk would not advance
 TWO_RANGES = "two_ranges"  # the member attribute in two ranges
 PLAIN_AND_RANGE = "plain_and_range"  # the member attribute whole and in a range
+PLAIN_VALUE_AND_RANGE = "plain_value_and_range"  # plain member with one value, and the range
 REFERRAL = "referral"  # a referral result
+# Every fault kind above: each one makes the read fail.
+FAULTS = (
+    BUSY,
+    BUSY_NO_ENTRY,
+    NO_ENTRY,
+    NO_RANGE,
+    GAP,
+    OVERLAP,
+    MALFORMED,
+    BACKWARDS,
+    TWO_RANGES,
+    PLAIN_AND_RANGE,
+    PLAIN_VALUE_AND_RANGE,
+    REFERRAL,
+)
+# Not a fault: the range, with a plain member that carries no value beside it.
+# The read ignores the empty plain attribute and reads the range.
+EMPTY_PLAIN_AND_RANGE = "empty_plain_and_range"
 
 
 @dataclass
@@ -347,7 +366,8 @@ class RangedGroup:
     or `member;range=0-*` when it is the only one, or plain `member` then when
     `plain_when_whole` is set), and each `member;range=<first>-*` search the
     next. `endless` never answers a final range. `faults` maps a search's
-    number (1 is the group's own search) to a fault kind above; a number in
+    number (1 is the group's own search) to a fault kind above, or to
+    EMPTY_PLAIN_AND_RANGE; a number in
     `drop_at` raises OSError in the socket, which ldap3 reads as a transport
     failure. It answers at most `hard_stop` searches; the next raises
     RunawayRangeError."""
@@ -413,6 +433,10 @@ class RangedGroup:
             attrs = {**name, key: values, f"member;range={first + self.size}-*": ["uid=x"]}
         elif fault == PLAIN_AND_RANGE:
             attrs = {**name, "member": values, key: values}
+        elif fault == PLAIN_VALUE_AND_RANGE:
+            attrs = {**name, "member": [f"uid=plain,{self.dn}"], key: values}
+        elif fault == EMPTY_PLAIN_AND_RANGE:
+            attrs = {**name, "member": [], key: values}
         else:
             attrs = {**name, key: values}
         done = search_done(RESULT_BUSY) if fault == BUSY else search_done()
