@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import jsonschema
+import jsonschema._utils
 import pytest
 from herd_common import device_config
 from herd_common.device_config import (
@@ -1066,6 +1067,76 @@ def test_unique_items_costs_the_list_times_its_weight_only_when_true(count):
     assert steps(True) - empty(True) == count * weight
 
 
+UNIQUE_SCHEMA = {"properties": {"x": {"uniqueItems": True}}}
+# Lists of 200 distinct items that sort, and twins of the same weight and steps that
+# do not (a `None` among numbers, `[None]` among lists of numbers), whose items
+# `uniqueItems` compares pair by pair: 200 * 199 / 2 = 19,900 comparisons.
+UNIQUE_TWINS = {
+    "items-of-weight-1": (list(range(200)), [None, *range(199)], 1),
+    "items-of-weight-2": ([[i] for i in range(200)], [[None]] + [[i] for i in range(199)], 2),
+}
+
+
+@pytest.mark.parametrize("twins", list(UNIQUE_TWINS))
+def test_unique_items_reads_the_clock_while_it_compares_items_that_do_not_sort(twins):
+    """The two lists cost the same steps, so the charges read the clock the same
+    number of times; comparing the list that does not sort reads it once more per
+    4,096 units of comparison, a comparison being the weight of its later item."""
+    sorts, unsorted, weight = UNIQUE_TWINS[twins]
+    assert _steps(UNIQUE_SCHEMA, {"x": sorts}) == _steps(UNIQUE_SCHEMA, {"x": unsorted})
+    by_charges = _checks(UNIQUE_SCHEMA, {"x": sorts}, 0.0).reads
+    compared = _checks(UNIQUE_SCHEMA, {"x": unsorted}, 0.0).reads
+    assert compared - by_charges == 19_900 * weight // 4096
+
+
+def test_unique_items_stops_at_the_ceiling_while_it_compares():
+    """With a ceiling the list that sorts stays inside, the twin that does not stops
+    with _CpuCeilingPassed at the first reading its comparisons make."""
+    sorts, unsorted, _ = UNIQUE_TWINS["items-of-weight-1"]
+    schema = _sanitize_published_schema(UNIQUE_SCHEMA)
+    reads = _checks(UNIQUE_SCHEMA, {"x": sorts}, 0.0).reads
+    ceiling = reads - 0.5
+    _published_judgment({"x": sorts}, schema, budget=10**9, cpu_seconds=ceiling, clock=_Clock(1.0))
+    with pytest.raises(_CpuCeilingPassed):
+        _published_judgment(
+            {"x": unsorted}, schema, budget=10**9, cpu_seconds=ceiling, clock=_Clock(1.0)
+        )
+
+
+UNIQUE_CASES = [
+    [],
+    [1],
+    [1, 1],
+    [1, True],
+    [0, False],
+    [1.0, 1],
+    [None, None],
+    [None, 0],
+    ["a", "a"],
+    ["a", 1, "a"],
+    [[1], [1]],
+    [[1], [True]],
+    [[0, False], [0, 0]],
+    [{"a": 1}, {"a": 1}],
+    [{"a": 1}, {"a": True}],
+    [{"a": [1, 2]}, {"a": [1, 2]}],
+    [{"a": 1}, [1], {"a": 1}],
+    [{"a": {"b": None}}, {"a": {"b": 0}}],
+    [True, False, None, "x", 0, 1],
+    [[None], [0], [None]],
+]
+
+
+@pytest.mark.parametrize("items", UNIQUE_CASES, ids=[str(i) for i in range(len(UNIQUE_CASES))])
+def test_unique_items_answers_as_the_library_does(items):
+    assert _published_verdict(UNIQUE_SCHEMA, {"x": items}) == _library_verdict(
+        UNIQUE_SCHEMA, {"x": items}
+    )
+    assert _published_verdict(UNIQUE_SCHEMA, {"x": items}) == (
+        None if jsonschema._utils.uniq(items) else "at x: must not repeat an item"
+    )
+
+
 # Each case: a schema builder and a config builder over one text `t`, and the steps a
 # text 640 characters longer adds. Every text is under 64 characters in the short case
 # and 640 more in the long one, so the documented 1 step per 64 characters gives 10
@@ -1567,6 +1638,53 @@ def test_ordinary_schemas_judge_exactly_as_the_library_does(name):
         assert _steps(schema, config) < BUDGET // 20
 
 
+# The step counts CFG-SCHEMA-15 states for the driver's and the registry's schemas,
+# each with the exact config it was counted on.
+STATED_STEP_COUNTS = {
+    "frr-100-lines-of-512": ("frr_mgmt", {"commands": ["x" * 512] * 100}, 819),
+    "frr-100-lines-of-513": ("frr_mgmt", {"commands": ["x" * 513] * 100}, 2_119),
+    "management-every-field-at-its-longest": (
+        "registry-Management",
+        {"vlan": 4094, "ip": "1" * 64, "hostname": "h" * 128, "description": "d" * 500},
+        35,
+    ),
+    "layer-2-200-assignments-and-a-description": (
+        "registry-Layer 2 Switch",
+        {
+            "vlan_assignments": {f"ge-0/0/{i}": 10 for i in range(200)},
+            "description": "d" * 500,
+        },
+        3_020,
+    ),
+    "layer-3-50-interfaces-and-50-routes-every-field-set": (
+        "registry-Layer 3 Switch",
+        {
+            "interfaces": [
+                {
+                    "name": f"eth{i}",
+                    "ip": f"10.0.{i}.1/24",
+                    "zone": "trust",
+                    "kind": "physical",
+                    "port": f"ge-0/0/{i}",
+                }
+                for i in range(50)
+            ],
+            "routes": [
+                {"destination": f"10.{i}.0.0/16", "next_hop": "10.0.0.254", "interface": "eth0"}
+                for i in range(50)
+            ],
+        },
+        4_778,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(STATED_STEP_COUNTS))
+def test_the_stated_step_counts_of_the_driver_and_registry_schemas(case):
+    name, config, steps = STATED_STEP_COUNTS[case]
+    assert _steps(ORDINARY_SCHEMAS[name], config) == steps
+
+
 # --- Cleaning by position -----------------------------------------------------------
 
 
@@ -1856,6 +1974,51 @@ def test_nothing_a_judgment_makes_outlives_the_call(shape):
     assert found == 0
     assert held < 2**20, held
     assert peak < 64 * 2**20, peak
+
+
+def _combinator_making(keyword: str, made: int) -> tuple[dict, dict]:
+    """A schema and config whose judgment makes `made` errors, the last of them the
+    `anyOf` or `oneOf` error holding all the others: each of two `propertyNames: false`
+    branches makes one error per key of the config, a `not: {}` branch (added for an
+    even count) makes one, and the combinator's own error is made last."""
+    branches: list[Any] = [{"propertyNames": False}] * 2
+    if made % 2 == 0:
+        branches.append({"not": {}})
+    keys = (made - len(branches) + 1) // 2
+    assert 2 * keys + len(branches) - 1 == made
+    return {"title": MARKER, keyword: branches}, {f"k{i:05d}": 0 for i in range(keys)}
+
+
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+@pytest.mark.parametrize(
+    "made", [MAX_ERRORS - 1, MAX_ERRORS, MAX_ERRORS + 1], ids=["under", "at", "past"]
+)
+def test_the_combinator_error_at_the_cap_on_errors_is_released(keyword, made):
+    """The `anyOf` or `oneOf` error is the last error made, one under the cap, at it,
+    and the one past it: the first two are judged, the third makes the schema unusable
+    with the cap's text, and in each case, with the collector of reference cycles off,
+    nothing the call allocated is left for the collector and under 1 MiB is held once
+    the call returns or raises."""
+    schema, config = _combinator_making(keyword, made)
+    _sanitize_published_schema(schema)
+    gc.collect()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        if made > MAX_ERRORS:
+            with pytest.raises(PublishedSchemaError) as exc:
+                _judge(schema, config)
+            _assert_fixed(exc, ERRORS_PAST_THE_CAP_TEXT)
+        else:
+            with pytest.raises(ConfigValidationError):
+                _judge(schema, config)
+        held, _ = tracemalloc.get_traced_memory()
+        found = gc.collect()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert found == 0
+    assert held < 2**20, held
 
 
 def test_a_refusal_reads_the_same_path_once_the_errors_are_released():

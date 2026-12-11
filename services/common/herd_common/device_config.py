@@ -23,10 +23,12 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
+from itertools import pairwise
 from typing import Any
 from urllib.parse import unquote
 
 import jsonschema
+import jsonschema._utils
 import re2
 import referencing
 
@@ -766,10 +768,12 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # same steps on any host. The third does not depend on the count being complete:
 # every _CLOCK_CHECK_STEPS steps the judgment reads the processor time of its thread
 # (`_cpu_clock`) and stops once
-# PUBLISHED_SCHEMA_CPU_SECONDS have passed since it began. It is read only between
-# charges, so it cannot stop one library call that is already running; that is why
-# the charges below must still cover every call, and why one match is capped. What a
-# step is:
+# PUBLISHED_SCHEMA_CPU_SECONDS have passed since it began; `uniqueItems` also reads
+# it while it compares items that do not sort (`_unique`). It is read only between
+# charges and those comparisons, so it cannot stop one library call that is already
+# running: a judgment ends at the latest when the longest such call after the last
+# reading under the ceiling has ended, which is why one match is capped. What a step
+# is:
 #
 # - entering a subschema costs 1 step (the library sets up a validator and a
 #   resolver for it), wherever the library enters one (`iter_errors`, `descend`);
@@ -780,7 +784,8 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #   `properties`' names, `required`'s names), plus 1 per entry of the config
 #   value it judges when that is a list or an object; `const`, `enum`, and
 #   `dependentRequired` cost the weight of their value (`_weight`) instead, and
-#   `uniqueItems: true` the config list's length times its weight instead;
+#   `uniqueItems: true` the config list's length times its weight instead, charged
+#   before its comparisons run;
 # - a `$ref` costs 1 step, plus 1 per _CHARS_PER_STEP characters of the
 #   reference, plus 1 per pointer segment once percent-decoded and 1 per
 #   _SEGMENT_PAIRS_PER_STEP of the segment count squared (`_ref_steps`), where the
@@ -850,35 +855,46 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # repetition in Python's `re`. A config string holding a lone surrogate cannot be
 # matched by RE2: the schema then cannot judge that config.
 #
-# Measured on 2026-12-10 on the development host (CPU time of the calling thread,
-# pinned to one core; measurements, not guarantees; with another busy thread on the
-# same physical core the times were up to 1.9 times these). Ordinary judgments: the
-# FRR management driver's schema (`drivers/frr_mgmt`) judges its largest config (100
-# commands of 512 characters) in 819 steps and refuses 100 commands that are all too
-# long in 2,119; the registry's schemas, judged as published ones, take 35 steps
-# (Management, every field at its longest), 3,020 (Layer 2, 200 assignments), and
-# 4,778 (Layer 3, 50 interfaces and 50 routes). Five vendor-style switch schemas of
-# under 1 to 7 KB judged configs near the 256 KiB body at 0.7 to 1.0 microseconds a
-# step: three judge their largest configs in 227,617 to 308,571 steps, at least 1.29
-# times inside the budget, making at most 3,834 errors; a command-list schema judges a
-# 56 KB config in 247,966 steps and sends its configs past about 90 KB to the
-# registry, and so does a schema choosing among three interface kinds with `oneOf`
-# for its largest config (527,419 steps). Within the structural bounds: the longest
-# read took about 0.05 seconds; the longest judgment about 0.87 seconds; the longest
-# single library call the count does not interrupt, one pattern match priced at
-# PATTERN_MATCH_STEP_CAP, about 75 milliseconds (inside the judgment's time); the
-# longest refusal text about 45 milliseconds; so one call is bounded by about 0.97
-# seconds (the slowest call measured took 0.90). The most processor time per step
-# measured was about 2.2 microseconds. `const` and `enum` compare a config value
-# with the library's `equal`; an `enum` of the most items the values bound leaves
-# is charged its weight, about 2,000 steps, each time it judges a value, before the
-# comparison runs, and one comparison of a value with all its items took 0.13 to
-# 1.2 milliseconds (measured on 2026-12-11; the longest judgment with such an `enum`
-# took about 0.31 seconds and at most about 3 MiB at its peak). One judgment's peak
-# memory was at most about 43 MiB, the error objects it keeps, and none of it was
-# held after the call; the compiled-pattern cache took about 15 MiB with 64
-# programs each searched over 256 KiB, and the read memo holds at most 64 schema
-# texts of at most PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
+# The bounds of one call, from what holds rather than from a price per step: the
+# judgment ends by the ceiling, PUBLISHED_SCHEMA_CPU_SECONDS, plus the longest
+# stretch between two readings of its clock, and one call is the read, that
+# judgment, and the refusal text. The steps bound the work by a price, not the time:
+# the processor time of a step varies, and the time bound is the ceiling. Measured
+# on 2026-12-11 on the development host (CPU time
+# of the calling thread, pinned to one core; measurements, not guarantees; with
+# another busy thread on the same physical core the times were up to 1.9 times
+# these), within the structural bounds: the longest read took about 0.05 seconds;
+# the longest stretch between two readings of the clock, one pattern match priced at
+# PATTERN_MATCH_STEP_CAP with the work before the next charge, about 0.1 seconds
+# (the most measured was 95 milliseconds; the longest comparison of two items by
+# `uniqueItems` 22 milliseconds); so a judgment ends within about 2.1 seconds (the
+# latest measured ended 70 milliseconds past the ceiling); the longest refusal text
+# took about 45 milliseconds; so one call is bounded by about 2.2 seconds (the
+# slowest call measured took 2.07). Typical for the measured schemas, not bounds:
+# the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest config
+# (100 commands of 512 characters) in 819 steps and refuses 100 commands of 513
+# characters in 2,119; the registry's schemas, judged as published ones, take 35
+# steps (Management, every field at its longest), 3,020 (Layer 2, 200 assignments
+# and a 500-character description), and 4,778 (Layer 3, 50 interfaces and 50
+# routes with every field set), the configs of
+# `test_the_stated_step_counts_of_the_driver_and_registry_schemas`. Five
+# vendor-style switch schemas of under 1 to 7 KB judged configs near the 256 KiB body
+# (measured on 2026-12-10) at 0.7 to 1.0 microseconds a step: three judge their
+# largest configs in 227,617 to 308,571 steps, at least 1.29 times inside the
+# budget, making at most 3,834 errors; a command-list schema judges a 56 KB config
+# in 247,966 steps and sends its configs
+# past about 90 KB to the registry, and so does a schema choosing among three
+# interface kinds with `oneOf` for its largest config (527,419 steps). `const` and
+# `enum` compare a config value with the library's `equal`; an `enum` of the most
+# items the values bound leaves is charged its weight, about 2,000 steps, each time
+# it judges a value, before the comparison runs, and one comparison of a value with
+# all its items took 0.13 to 1.2 milliseconds. Memory: one judgment's peak was at
+# most about 43 MiB, the error objects it keeps, and none of it was held after the
+# call; the compiled-pattern cache holds at most _PATTERN_CACHE_ENTRIES programs, each
+# with up to _RE2_MAX_MEM of RE2's working memory plus the program itself (64
+# programs each searched over texts up to 256 KiB took at most about 25 MiB in all);
+# and the read memo holds at most 64 schema texts of at most
+# PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
 PUBLISHED_SCHEMA_STEP_BUDGET = 400_000
 PUBLISHED_SCHEMA_CPU_SECONDS = 2.0
 PATTERN_MATCH_STEP_CAP = 32_768
@@ -893,6 +909,7 @@ _MATCH_UNITS_PER_STEP = 256
 PUBLISHED_SCHEMA_MAX_ERRORS = 16_384
 _RE2_MAX_MEM = 1 << 20
 _PATTERN_CACHE_ENTRIES = 64
+_UNIQUE_WORK_PER_CLOCK_READ = 4096
 
 # The RE2 module's pattern class, which `re2.compile` builds through the module's own
 # cache. Read here, so an installed google-re2 without it fails at import.
@@ -1002,18 +1019,30 @@ def _spend(steps: int) -> None:
             raise _CpuCeilingPassed
 
 
-def _made(error: Any) -> None:
-    """Count an error the judgment has made; past PUBLISHED_SCHEMA_MAX_ERRORS the
-    judgment stops. An error that holds others (an `anyOf` or `oneOf` error, whose
-    held errors point back at it) is kept on the judgment's `parents`."""
+def _read_clock() -> None:
+    """Read the judgment's processor-time clock inside one keyword's work, between
+    its own parts (`_unique`), counting no step; past the ceiling the judgment
+    stops."""
     judgment = _JUDGMENT.get()
     if judgment is None:
         raise _StepBudgetSpent
+    if judgment.clock() > judgment.deadline:
+        raise _CpuCeilingPassed
+
+
+def _made(error: Any) -> None:
+    """Count an error the judgment has made; past PUBLISHED_SCHEMA_MAX_ERRORS the
+    judgment stops. An error that holds others (an `anyOf` or `oneOf` error, whose
+    held errors point back at it) is kept on the judgment's `parents` first, so the
+    error that passes the cap is released with the rest."""
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        raise _StepBudgetSpent
+    if error.context:
+        judgment.parents.append(error)
     judgment.errors += 1
     if judgment.errors > PUBLISHED_SCHEMA_MAX_ERRORS:
         raise _ErrorsPastTheCap
-    if error.context:
-        judgment.parents.append(error)
 
 
 def _release_errors(parents: list[Any]) -> None:
@@ -1184,6 +1213,40 @@ def _ref(validator: Any, ref: Any, instance: Any, schema: Any) -> Iterator[Any]:
     for error in validator._validate_reference(ref=ref, instance=instance):
         _spend(1)
         yield error
+
+
+def _unique(items: list[Any]) -> bool:
+    """jsonschema 4.26's `uniq` (jsonschema/_utils.py, with its `equal` and
+    `unbool`), with the clock read while it compares items that do not sort, pair by
+    pair: every _UNIQUE_WORK_PER_CLOCK_READ units of work, a comparison being the
+    weight of the later item (`_weight`) units. Its steps are charged before it runs
+    (`uniqueItems: true` costs the list's length times its weight)."""
+    equal, unbool = jsonschema._utils.equal, jsonschema._utils.unbool
+    try:
+        ordered = sorted(unbool(item) for item in items)
+        for earlier, later in pairwise(ordered):
+            if equal(earlier, later):
+                return False
+    except (NotImplementedError, TypeError):
+        seen: list[Any] = []
+        work = 0
+        for item in items:
+            item = unbool(item)
+            weight = _weight(item)
+            for earlier in seen:
+                if equal(earlier, item):
+                    return False
+                work += weight
+                if work >= _UNIQUE_WORK_PER_CLOCK_READ:
+                    work = 0
+                    _read_clock()
+            seen.append(item)
+    return True
+
+
+def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    if unique and validator.is_type(instance, "array") and not _unique(instance):
+        yield jsonschema.ValidationError(f"{instance!r} has non-unique elements")
 
 
 def _pattern(validator: Any, patrn: Any, instance: Any, schema: Any) -> Iterator[Any]:
@@ -1420,6 +1483,7 @@ _PUBLISHED_KEYWORDS: dict[str, Callable[..., Any]] = {
         "additionalProperties": _additional_properties,
         "unevaluatedProperties": _unevaluated_properties,
         "unevaluatedItems": _unevaluated_items,
+        "uniqueItems": _unique_items,
     }.items()
 }
 _PUBLISHED_KEYWORDS["$ref"] = _ref
@@ -1528,10 +1592,11 @@ def _published_judgment(
     _ErrorsPastTheCap past PUBLISHED_SCHEMA_MAX_ERRORS errors made, and
     _CpuCeilingPassed once `clock` (the thread's processor time, `_cpu_clock`, unless
     given) has passed `cpu_seconds` since the judgment began, read every
-    _CLOCK_CHECK_STEPS steps. Both the library's walk (`iter_errors`) and the choice
-    among its errors (`best_match`, which drives the walk) run inside the one
-    judgment. The errors made that hold others are appended to `parents` when it is
-    given, for the caller to release (`_release_errors`)."""
+    _CLOCK_CHECK_STEPS steps and while `uniqueItems` compares (`_unique`). Both the
+    library's walk (`iter_errors`) and the choice among its errors (`best_match`,
+    which drives the walk) run inside the one judgment. The errors made that hold
+    others are appended to `parents` when it is given, for the caller to release
+    (`_release_errors`)."""
     judgment = _Judgment(
         budget, clock or _cpu_clock, cpu_seconds, [] if parents is None else parents
     )

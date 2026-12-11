@@ -1624,7 +1624,11 @@ What a published schema may use, and what judging a config with it may cost
   the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`), to 32,768 steps for any
   one pattern match (`PATTERN_MATCH_STEP_CAP`), to 16,384 errors made, those the
   library drops at once included (`PUBLISHED_SCHEMA_MAX_ERRORS`), and to two seconds
-  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). A step is roughly one subschema entered, one
+  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). The time bound is that ceiling:
+  the steps price the work, they do not time it. The ceiling is read between steps,
+  so a judgment ends within about 0.1 seconds after it, about 2.1 seconds in all, and
+  one call (reading your schema, judging, and writing the refusal) within about 2.2
+  seconds, as measured on the development host (CFG-SCHEMA-15). A step is roughly one subschema entered, one
   keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
   more for a long reference or one with many `/` segments), or one error it reports,
   which also costs the size of the config value and of the keyword's value it can
@@ -1635,10 +1639,10 @@ What a published schema may use, and what judging a config with it may cost
   `published schema could not judge the config within 32768 steps for one pattern
   match`, `published schema could not judge the config within 16384 errors`, or
   `published schema could not judge the config within 2000 milliseconds of
-  processor time`; other configs are still judged by your schema. The FRR
-  management driver's largest config costs under 2,200 steps; switch schemas of a
-  few kilobytes judged their largest configs of about 256 KB in 228,000 to 309,000
-  steps, while a schema matching a pattern on every line of a long command list, or
+  processor time`; other configs are still judged by your schema. Typical counts,
+  not bounds: the FRR management driver's largest config costs under 2,200 steps;
+  switch schemas of a few kilobytes judged their largest configs of about 256 KB in
+  228,000 to 309,000 steps, while a schema matching a pattern on every line of a long command list, or
   choosing among several shapes with `oneOf` for every item, can pass the budget
   near that size, and such a config is judged by the registry.
   Each subschema a combinator tries costs its own steps, so combinators that try
