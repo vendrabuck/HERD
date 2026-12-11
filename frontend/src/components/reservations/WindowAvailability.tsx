@@ -1,4 +1,5 @@
 import { useAvailability } from "@/api/reservations";
+import { useSettledAvailabilityRequest } from "@/hooks/useSettledAvailabilityRequest";
 import { cn } from "@/lib/cn";
 import { freeFromText, loadFailureDetail } from "@/lib/errors";
 import type { AvailabilityRequest, DeviceAvailability } from "@/types/reservation.types";
@@ -120,7 +121,10 @@ export function BusyDeviceList({
  * that is not AVAILABLE (RES-CREATE-11), which this check does not read.
  * Checking, the free answer, and the busy list share one `role="status"`
  * region that stays in place while one replaces another, so the answer is
- * announced whichever it is.
+ * announced whichever it is. A changed window is asked about only once it
+ * has settled (`useSettledAvailabilityRequest`); until then the checking line
+ * is shown. The request the component mounts with is asked at once, so a
+ * dialog that opens with a complete window keys this component on being open.
  */
 export function WindowAvailability({
   request,
@@ -131,9 +135,10 @@ export function WindowAvailability({
   nameOf: (deviceId: string) => string;
   className?: string;
 }) {
-  const query = useAvailability(request);
+  const { settled, pending } = useSettledAvailabilityRequest(request);
+  const query = useAvailability(settled);
   if (request === null || request.device_ids.length === 0) return null;
-  if (query.isError) {
+  if (!pending && query.isError) {
     return (
       <AvailabilityCheckFailed
         error={query.error}
@@ -144,7 +149,7 @@ export function WindowAvailability({
     );
   }
   let answer;
-  if (!query.data || query.isPlaceholderData) {
+  if (pending || !query.data || query.isPlaceholderData) {
     answer = <p className="text-xs text-gray-500">Checking availability...</p>;
   } else if (query.data.every((d) => d.free)) {
     answer = (
