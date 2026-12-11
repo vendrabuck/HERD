@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -29,6 +29,8 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
+import { AVAILABILITY_TIMEOUT_MS } from "@/api/reservations";
+import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -838,6 +840,248 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     expect(screen.queryByText("None of the 2 devices is booked in this window.")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  // Issue #1971: a check that never answers fails at the client bound like any
+  // other failed check, with Retry, instead of checking for as long as the
+  // dialog stays open. Only setTimeout and clearTimeout are faked, and the
+  // clock moves only when the test moves it. `until` moves it by `step`
+  // milliseconds a turn: 0 while the bound is being counted, 1 once it has
+  // passed, since a zero-delay timer set while timers run (the query's
+  // notification of its observers) is due one millisecond later under fake
+  // timers.
+  it("a check that never answers says it is checking until the bound, then that it failed, and Retry asks again", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const until = async (done: () => boolean, step: number) => {
+      for (let i = 0; i < 200 && !done(); i++) {
+        await act(() => vi.advanceTimersByTimeAsync(step));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+      expect(done()).toBe(true);
+    };
+    const failure =
+      "Could not check availability for this window. The server did not answer. You can still save; the server checks the devices when you do.";
+    let calls = 0;
+    let answerNext = false;
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as Body;
+        if (!answerNext) return new Promise<never>(() => {});
+        return HttpResponse.json(answerBody(body, {}));
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+      fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+      // The typed window is asked about once it has settled (issue #1968).
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await until(() => calls === 1, 0);
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_TIMEOUT_MS - 1));
+      await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+      expect(screen.queryByText(failure)).not.toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await until(() => screen.queryByText(failure) !== null, 1);
+      expect(screen.queryByText("Checking availability...")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+
+      answerNext = true;
+      fireEvent.click(screen.getByRole("button", { name: "Retry checking availability" }));
+      await until(() => screen.queryByText("None of the 2 devices is booked in this window.") !== null, 1);
+      expect(calls).toBe(2);
+      expect(screen.queryByText(failure)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Issue #1968: a datetime-local input reports a value as each segment
+  // changes, so a start year typed digit by digit passes through the years 2,
+  // 20, and 202. The route refuses those windows as longer than the cap (the
+  // stand-in below answers 422 for any start before the year 2000), and the
+  // dialog asks only once the typed window has settled, so it never asks
+  // about them and never shows a failed check while the year is typed.
+  it("typing a start year digit by digit within the pause asks once, for the year typed, and shows no failed check", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    const bodies: Body[] = [];
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        if (new Date(body.start_time).getUTCFullYear() < 2000) {
+          return HttpResponse.json(
+            { detail: [{ type: "value_error", loc: ["body"], msg: "reservation duration exceeds the maximum of 2592000s" }] },
+            { status: 422 },
+          );
+        }
+        return HttpResponse.json(answerBody(body, {}));
+      }),
+    );
+    const start = (year: string) => `${year}-03-01T11:00`;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+      fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await flush();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      expect(screen.getByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+
+      // Each digit lands within the pause of the one before.
+      for (const year of ["0002", "0020", "0203", "2030"]) {
+        fireEvent.change(screen.getByLabelText("Start time"), { target: { value: start(year) } });
+        await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS - 1));
+        await flush();
+        expect(bodies).toHaveLength(1);
+        expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
+        // The previous window's answer is not shown for the new one.
+        expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+      }
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(bodies.map((b) => b.start_time)).toEqual([
+        new Date("2030-03-01T10:00").toISOString(),
+        new Date(start("2030")).toISOString(),
+      ]);
+      expect(screen.getByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+      expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
+
+      // A change after the pause is a second question of its own.
+      fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await flush();
+      expect(bodies).toHaveLength(3);
+      expect(bodies[2].end_time).toBe(new Date("2030-03-01T13:00").toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hides a failed check of the previous window while the next window settles", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json(
+          { detail: "Could not verify device visibility; availability was not checked. Retry the request." },
+          { status: 503 },
+        ),
+      ),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderWithProviders(<CreateReservationModal open deviceIds={[D1]} onClose={() => {}} />);
+      fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await flush();
+      expect(screen.getByText(/Could not check availability for this window/)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.queryByText(/Could not check availability for this window/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry checking availability" })).not.toBeInTheDocument();
+      expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a dialog reopened with a complete window shows its check without the pause", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    server.use(names(), availability({}));
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const modal = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <CreateReservationModal open={open} deviceIds={[D1, D2]} onClose={() => {}} />
+      </QueryClientProvider>
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { rerender } = render(modal(true));
+      fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await flush();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(screen.getByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+      rerender(modal(false));
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      rerender(modal(true));
+      await flush();
+      expect(screen.getByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a window typed after a refused create waits for the pause like any other change", async () => {
+    const sentence = `Time conflict: devices ['${D1}'] already reserved in the requested window`;
+    const bodies: Body[] = [];
+    server.use(
+      names(),
+      availability({}, bodies),
+      http.post("/api/reservations/", () => HttpResponse.json({ detail: sentence, conflicts: [
+        { device_id: D1, free_at: FREE_AT, free_at_is_lower_bound: false, busy: [{ start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT }] },
+      ] }, { status: 409 })),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    await screen.findByText("None of the 2 devices is booked in this window.");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await screen.findByRole("alert");
+    const asked = bodies.length;
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "0002-03-01T10:00" } });
+      await flush();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+      expect(bodies).toHaveLength(asked);
+      fireEvent.change(screen.getByLabelText("Start time"), { target: { value: "2030-03-01T11:00" } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS));
+      await flush();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(screen.getByText("None of the 2 devices is booked in this window.")).toBeInTheDocument();
+      expect(bodies.slice(asked).map((b) => b.start_time)).toEqual([new Date("2030-03-01T11:00").toISOString()]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an older server's plain 409 keeps the sentence toast and lists nothing", async () => {

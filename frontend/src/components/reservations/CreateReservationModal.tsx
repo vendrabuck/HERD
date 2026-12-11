@@ -338,7 +338,7 @@ export function CreateReservationModal({
           />
         </div>
 
-        {refusedNow ? (
+        {refusedNow && (
           <div role="alert">
             <BusyDeviceList
               devices={refusedAsBusy(refusedNow)}
@@ -347,9 +347,16 @@ export function CreateReservationModal({
               className="border-red-200 bg-red-50"
             />
           </div>
-        ) : (
-          <WindowAvailability request={availabilityRequest} nameOf={nameOf} />
         )}
+        {/* Stays mounted while a refusal is shown, asking nothing then, so the
+            window typed after a refusal waits for the pause like any other
+            change (issue #1968); keyed on `open`, so a dialog that opens with
+            a complete window asks at once. */}
+        <WindowAvailability
+          key={open ? "open" : "closed"}
+          request={refusedNow ? null : availabilityRequest}
+          nameOf={nameOf}
+        />
 
         <div>
           <label htmlFor="res-purpose" className="block text-sm font-medium text-gray-700 mb-1">

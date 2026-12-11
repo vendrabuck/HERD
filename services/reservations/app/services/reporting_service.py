@@ -10,7 +10,12 @@ from herd_common.csv_safety import csv_safe_cell
 from herd_common.enums import TopologyType
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.timeutil import to_utc_instant
-from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_page_total,
+    read_json_body,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -661,8 +666,13 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     fleet=null instead of failing outright, matching fetch_user_groups_map
     and fetch_execution_run_count. A 200 whose body does not parse, or is not
     an object holding an `items` list (`PaginatedDeviceResponse`), is such a
-    failure (issue #1577); entries inside a well-formed list stay lenient
-    (`_build_fleet_section` skips one without a usable id).
+    failure (issue #1577), and so is a `total` that is present but is not a
+    non-negative JSON integer (`is_page_total`; issue #1977): a boolean reads as
+    1 or 0 in Python and a negative number is below any count, so either would
+    end the walk after the first full page and report that page as the fleet. An
+    absent `total` leaves only the short page to end the walk. Entries inside a
+    well-formed list stay lenient (`_build_fleet_section` skips one without a
+    usable id).
     """
     if not auth_header:
         return None
@@ -688,6 +698,10 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
                     items = data.get("items")
                     if not isinstance(items, list):
                         raise UpstreamBodyUnusable(WRONG_FIELD)
+                    has_total = "total" in data
+                    total = data.get("total")
+                    if has_total and not is_page_total(total):
+                        raise UpstreamBodyUnusable(WRONG_FIELD)
                 except UpstreamBodyUnusable as exc:
                     logger.warning(
                         "inventory /devices answered a body that could not be read (%s) "
@@ -697,9 +711,8 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
                     )
                     return None
                 devices.extend(items)
-                total = data.get("total")
                 skip += limit
-                if len(items) < limit or (isinstance(total, int) and len(devices) >= total):
+                if len(items) < limit or (has_total and len(devices) >= total):
                     break
                 if skip >= 100_000:
                     # Safety valve: a fleet this large means something is wrong
