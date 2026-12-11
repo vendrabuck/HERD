@@ -30,23 +30,26 @@ raises, a gate that leaves its output pipe open), and run the Makefile's real
 stack line starts with the `everything` recipe's own traps, read from the Makefile.
 The traps' teardown counts run over the same stand-in: a green run starts no
 teardown, and a signal that cuts the EXIT trap's teardown short starts it again even
-when an earlier teardown had already run to its end; a second SIGTERM, or a SIGTERM
-and a SIGINT, handled inside the INT and TERM trap (the shell runs the trap again
-there), before each of its commands or at its end, each place in turn with `$?` as it
-is there, or a SIGTERM while it expands its
+when an earlier teardown had already run to its end; a second SIGTERM, a SIGTERM and
+a SIGINT, or a SIGHUP and a SIGTERM, handled inside the signal trap (one trap for INT,
+TERM, and HUP; the shell runs the trap again there), before each of its commands or at
+its end, each place in turn with `$?` as it is there, or a SIGTERM while it expands its
 `case` word, neither leaves a cut teardown unrestarted nor starts a third one; and a
 SIGTERM handled at each place of the EXIT trap never tears a green run down.
 Then recipes from the Makefile
 run under both /bin/sh and /bin/bash: the `everything` and `master` stack lines (from
-the line that sets their traps on) and the six other recipes whose shell traps INT and
-TERM, verbatim, over stubbed steps (a scratch Makefile's match-anything rule, and
-`docker` and `uv` stubs first on PATH), pinning that a signal the recipe's shell
-handles while any one of its steps runs starts no later step and fails the recipe, and
-that a signal handled between any two commands of the `everything` line's last
-statement tears the stack down and fails the run, unless it comes after the last
-check, where it tears nothing down and the run passes. The three lab recipes run again
-with the `docker` stub reporting their lab up: green, each step failing, and each step
-signalled start no bring-up and no teardown.
+the line that sets their traps on) and the six other recipes whose shell traps INT,
+TERM, and HUP, verbatim, over stubbed steps (a scratch Makefile's match-anything rule,
+and `docker` and `uv` stubs first on PATH), pinning that a SIGTERM or a SIGHUP the
+recipe's shell handles while any one of its steps runs starts no later step and fails
+the recipe, that a group SIGHUP stops every recipe at once and fails it, that a group
+SIGQUIT runs no recipe's signal trap, and that a signal handled between any two
+commands of the `everything` line's last statement tears the stack down and fails the
+run, unless it comes after the last check, where it tears nothing down and the run
+passes. The three lab recipes run again with the `docker` stub reporting their lab up:
+green, each step failing, and each step signalled start no bring-up and no teardown;
+and with a signal at each place of each of their traps, they tear down only a lab
+their own run started.
 
 The gate's parallel backend phase (`_gate-backend-coverage`) runs from the real
 Makefile in the repository, with a stub `uv` first on PATH standing in for every suite
@@ -2574,8 +2577,8 @@ def test_a_signal_to_the_runner_alone_stops_the_whole_gate_at_once(
 ):
     # Make passes no SIGINT on, and a recipe shell waits for its running sub-make
     # before its trap: only a signal to the gate's whole process group stops a long
-    # phase at once. The stack line traps INT and TERM, not HUP, so a hangup is sent
-    # on as SIGTERM.
+    # phase at once. A hangup is sent on as SIGTERM, for the reason
+    # test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short gives.
     run = processes.start(_runner("run", "--", *_make(make_dir, "everything", "SLOW=300")))
     _wait_for_the_slow_phase(processes, run.wait_for)
     run.proc.send_signal(signum)
@@ -2814,14 +2817,19 @@ def test_a_signal_that_cuts_the_exit_trap_s_teardown_after_a_finished_one_starts
 @_needs_make
 @pytest.mark.parametrize(
     "signals",
-    [(signal.SIGTERM, signal.SIGINT), (signal.SIGINT, signal.SIGTERM)],
-    ids=["SIGTERM-then-SIGINT", "SIGINT-then-SIGTERM"],
+    [
+        (signal.SIGTERM, signal.SIGINT),
+        (signal.SIGINT, signal.SIGTERM),
+        (signal.SIGHUP, signal.SIGTERM),
+    ],
+    ids=["SIGTERM-then-SIGINT", "SIGINT-then-SIGTERM", "SIGHUP-then-SIGTERM"],
 )
 def test_one_signal_cutting_short_the_teardown_the_other_started_starts_it_again(
     processes, make_dir, signals
 ):
-    # The INT and TERM trap is one: the second signal kills the teardown the first one
-    # started, the trap starts it again and it runs to its end, then the EXIT trap's.
+    # The signal trap is one for INT, TERM, and HUP: the second signal kills the
+    # teardown the first one started, the trap starts it again and it runs to its end,
+    # then the EXIT trap's. (A closed terminal sends SIGHUP; a `kill` may follow it.)
     gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
     _wait_for_the_slow_phase(processes, gate.run.wait_for)
     gate.signal(signals[0])
@@ -2876,18 +2884,24 @@ def test_a_sigterm_to_the_shell_alone_landing_with_a_sigint_that_cut_the_teardow
 
 
 @_needs_make
-def test_a_gate_started_with_sigint_and_sigquit_ignored_keeps_them_ignored_and_stops_on_sigterm(
-    processes, make_dir
+@pytest.mark.parametrize(
+    "ignored",
+    [(signal.SIGINT, signal.SIGQUIT), (signal.SIGHUP,)],
+    ids=["SIGINT-and-SIGQUIT", "SIGHUP"],
+)
+def test_a_gate_started_with_signals_ignored_keeps_them_ignored_and_stops_on_sigterm(
+    processes, make_dir, ignored
 ):
     # A shell without job control (a script, `bash -c`) starts a command run with `&`
     # with SIGINT and SIGQUIT ignored, as the documented detached start of a gate does
-    # from such a shell. The other tests start every process with the four signals at
-    # their defaults; this one ignores the two on purpose, after those defaults.
-    def ignore_int_and_quit() -> None:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    # from such a shell; `nohup make everything` starts it with SIGHUP ignored. The
+    # other tests start every process with the four signals at their defaults; this one
+    # ignores those on purpose, after those defaults.
+    def ignore() -> None:
+        for signum in ignored:
+            signal.signal(signum, signal.SIG_IGN)
 
-    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", preexec_fn=ignore_int_and_quit)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", preexec_fn=ignore)
     _wait_for_the_slow_phase(processes, gate.run.wait_for)
     make = gate.run.proc.pid
     shell = _stack_shell(make, processes.token)
@@ -2904,14 +2918,16 @@ def test_a_gate_started_with_sigint_and_sigquit_ignored_keeps_them_ignored_and_s
         return 1 << (signum - 1)
 
     # GNU make keeps a signal ignored that it started with ignored, and the shell
-    # cannot trap one ignored on entry: neither catches SIGINT or SIGQUIT, so neither
-    # signal stops them or runs a teardown. The shell traps SIGTERM.
+    # cannot trap one ignored on entry: neither catches those, so none of them stops
+    # make or the shell or runs a teardown. The shell traps each of SIGINT, SIGTERM,
+    # and SIGHUP that it did not start with ignored (SIGHUP since issue #1999).
     for pid in (make, shell):
         found = masks(pid)
-        for signum in (signal.SIGINT, signal.SIGQUIT):
+        for signum in ignored:
             assert found["SigIgn"] & bit(signum), (pid, found)
             assert not found["SigCgt"] & bit(signum), (pid, found)
-    assert masks(shell)["SigCgt"] & bit(signal.SIGTERM)
+    for signum in {signal.SIGINT, signal.SIGTERM, signal.SIGHUP} - set(ignored):
+        assert masks(shell)["SigCgt"] & bit(signum), (signum, masks(shell))
     # A group SIGTERM still stops it, and the stack is torn down twice.
     gate.signal(signal.SIGTERM)
     gate.wait_for_teardown(1)
@@ -3007,8 +3023,8 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
     # Ctrl-\ signals the terminal's foreground group, which holds the runner and the
     # outer make, never the gate in its own session. The runner sends SIGQUIT on
     # unchanged, so the gate ends as a plain gate does when the whole group gets it:
-    # make stops, and the stack line, which traps EXIT, INT, and TERM, dies with no
-    # teardown. Before the runner handled it, SIGQUIT killed the runner alone and the
+    # make stops, and the stack line, which traps EXIT, INT, TERM, and HUP, dies with
+    # no teardown. Before the runner handled it, SIGQUIT killed the runner alone and the
     # gate ran on.
     plain = processes.start(
         _make(make_dir, "everything", "SLOW=300", "TEARDOWN=0"),
@@ -3141,19 +3157,32 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
 
 
 @_needs_make
-def test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short(processes, make_dir):
+@pytest.mark.parametrize(
+    ("first", "head"),
+    [
+        (signal.SIGTERM, "signal 15, SIGTERM"),
+        (signal.SIGHUP, "signal 1, SIGHUP, sent to the gate as SIGTERM"),
+    ],
+    ids=["SIGTERM", "SIGHUP"],
+)
+def test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short(
+    processes, make_dir, first, head
+):
+    # A SIGTERM while the teardown the first signal started runs is not sent on. After
+    # a SIGHUP too: the runner sends a hangup on as SIGTERM, so the SIGTERM is a repeat.
+    # The stack line traps HUP as well (issue #1999), so a hangup sent on as itself
+    # would also tear down, but the SIGTERM after it would then be sent on and cut that
+    # teardown short (three teardowns started, not two).
     run = processes.start(
         _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=3"))
     )
     _wait_for_the_slow_phase(processes, run.wait_for)
-    run.proc.send_signal(signal.SIGTERM)
+    run.proc.send_signal(first)
     run.wait_for("teardown start")
     run.proc.send_signal(signal.SIGTERM)
     seen = run.wait()
     text = run.text()
-    assert seen == _assert_stopped_at_once_with_its_teardown(
-        text, "signal 15, SIGTERM", signal.SIGTERM, 143
-    )
+    assert seen == _assert_stopped_at_once_with_its_teardown(text, head, signal.SIGTERM, 143)
 
 
 # Makes the pty its controlling terminal in a new session, then runs the command: the
@@ -3247,7 +3276,7 @@ def test_the_fake_everything_used_above_prints_only_table_headers():
 # The stand-in above runs the `everything` stack line's traps over a chain of its own.
 # The tests below run whole recipe lines from the Makefile, verbatim: the `everything`
 # and `master` stack lines (from the line that sets the traps to the end of the recipe)
-# and the six other recipes whose shell traps INT and TERM. Every step they start is a
+# and the six other recipes whose shell traps INT, TERM, and HUP. Every step they start is a
 # stub: a sub-make runs the scratch Makefile's match-anything rule (the `phase` stub),
 # and `docker` and `uv` are stubs found first on PATH. No container starts and no real
 # phase runs. Each stub appends `start <step>` and `end <step>` to a log, and a step
@@ -3356,7 +3385,7 @@ def _recipe_makefile(target: str) -> str:
 
 @dataclass(frozen=True)
 class _Target:
-    """A recipe whose shell traps INT and TERM: the step its trap tears down with
+    """A recipe whose shell traps INT, TERM, and HUP: the step its trap tears down with
     (`teardown`), the trap's first step when that is another one (`trap_first`), the
     prefixes of every step its traps start (`trap_steps`, by default `teardown` alone),
     the text a green run ends with (`done`), the first step its traps are armed for
@@ -3430,16 +3459,25 @@ _RECIPES = {
 }
 _STACK_LINES = [n for n in _RECIPES if n.startswith(("everything", "master"))]
 _SHELLS = ["/bin/sh", "/bin/bash"]
+# The signal list of a recipe's signal trap, as a pattern: INT and TERM, then whatever
+# follows them (HUP since issue #1999: a closed terminal sends its foreground group
+# SIGHUP, and dash runs no EXIT trap when a signal it does not trap kills it). The tests
+# find the trap by this pattern, not by its exact list, so a trap that loses a signal
+# still runs here and fails by what it does.
+_SIGNAL_TRAP = r"INT TERM\b[A-Z ]*"
 
 
 class _StubbedRecipe:
     """Real make running one real recipe over the stubs, under `shell`, holding the
     steps `hold` names or the `hold_at`-th step to start; with `wrap`, under the
-    summary's runner. With `signal_after_traps`, the recipe's shell sends itself a
-    SIGTERM right after the command that sets its INT and TERM trap, so the trap runs
-    before any later step can start: the one insertion into the recipe's text. With
-    `running`, `docker ps` reports those containers up; with `fail`, the steps that
-    start with it exit 1."""
+    summary's runner. With `signal_after_traps` (a signal name, `TERM` or `HUP`), the
+    recipe's shell sends itself that signal right after the command that sets its
+    signal trap, so the trap runs before any later step can start: the one insertion
+    into the recipe's text. With `running`, `docker ps` reports those containers up;
+    with `fail`, the steps that start with it exit 1. With `makefile`, that text runs in
+    place of `_recipe_makefile(target.name)` (a test that edits a trap passes it), and
+    SIGNALLED names a file of this run's own for `_second_signal()`. `start` goes to
+    `Processes.start` (`preexec_fn`, say)."""
 
     def __init__(
         self,
@@ -3450,9 +3488,11 @@ class _StubbedRecipe:
         hold: str = "",
         hold_at: int | None = None,
         wrap: bool = False,
-        signal_after_traps: bool = False,
+        signal_after_traps: str = "",
         running: str = "",
         fail: str = "",
+        makefile: str | None = None,
+        **start,
     ):
         self.processes = processes
         self.target = target
@@ -3464,11 +3504,14 @@ class _StubbedRecipe:
             path = bin_dir / stub
             path.write_text(f"#!{sys.executable} -I\n{_STEP}")
             path.chmod(0o755)
-        makefile = _recipe_makefile(target.name)
+        if makefile is None:
+            makefile = _recipe_makefile(target.name)
         if signal_after_traps:
-            assert makefile.count(" INT TERM; \\\n") == 1, makefile
-            makefile = makefile.replace(" INT TERM; \\\n", " INT TERM; kill -s TERM $$$$; \\\n")
+            (trapped,) = re.findall(rf"\btrap (?:'[^']*'|\S+) {_SIGNAL_TRAP}; ", makefile)
+            assert makefile.count(trapped) == 1, makefile
+            makefile = makefile.replace(trapped, f"{trapped}kill -s {signal_after_traps} $$$$; ")
         (self.dir / "Makefile").write_text(makefile)
+        self.signalled = self.dir / "signalled"
         environ = dict(processes.env)
         environ.update(
             PATH=f"{bin_dir}{os.pathsep}{environ.get('PATH', '')}",
@@ -3477,6 +3520,7 @@ class _StubbedRecipe:
             STEP_HOLD_AT="" if hold_at is None else str(hold_at),
             STEP_RUNNING=running,
             STEP_FAIL=fail,
+            SIGNALLED=str(self.signalled),
         )
         make = ["make", "--no-print-directory", "-C", str(self.dir), target.name]
         command = [*make, f"SHELL={shell}", *args]
@@ -3485,6 +3529,7 @@ class _StubbedRecipe:
             _runner("run", "--", *command) if wrap else command,
             stderr=subprocess.STDOUT,
             env=environ,
+            **start,
         )
 
     def steps(self) -> list[str]:
@@ -3587,19 +3632,24 @@ def _main_steps_and_trap(target: _Target, green: list[str]) -> tuple[list[str], 
 
 
 @_needs_make
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
 @pytest.mark.parametrize("shell", _SHELLS)
 @pytest.mark.parametrize("name", list(_TARGETS))
-def test_a_sigterm_to_the_shell_alone_during_any_step_starts_no_later_step_and_fails(
-    processes, name, shell
+def test_a_sigterm_or_sighup_to_the_shell_alone_during_any_step_starts_no_later_step_and_fails(
+    processes, name, shell, signum
 ):
     # A green run lists the recipe's steps; then one run per step, from the first step
-    # its traps are armed for, holds that step, sends SIGTERM to the recipe's shell
-    # alone, and releases it. The shell runs its trap only once the step has ended, then
-    # went on with its `&&` chain: a step with no `sig` check before it ran against what
-    # the trap had torn down, and a recipe with no check after its last step ended with
-    # status 0 (`everything` then printed that it left the stack running over a stack the
-    # trap had torn down). So after every step: no step starts but the trap's own, whole
-    # (the teardown its INT and TERM trap starts and the one its EXIT trap starts),
+    # its traps are armed for, holds that step, sends SIGTERM (or SIGHUP, which a closed
+    # terminal sends: issue #1999) to the recipe's shell alone, and releases it. Before
+    # the signal trap covered HUP, a SIGHUP killed a dash shell with no teardown at all
+    # (dash runs no EXIT trap for a signal it does not trap), and a bash shell ran its
+    # EXIT trap and died by the signal, so make named it `Hangup`, not `Error 1`. The
+    # shell runs its trap only once the step has ended, then went on with its `&&`
+    # chain: a step with no `sig` check before it ran against what the trap had torn
+    # down, and a recipe with no check after its last step ended with status 0
+    # (`everything` then printed that it left the stack running over a stack the trap
+    # had torn down). So after every step: no step starts but the trap's own, whole
+    # (the teardown its signal trap starts and the one its EXIT trap starts),
     # the last of them runs to its end, a teardown starts whenever something is up to
     # tear down, and the recipe fails with its line's `Error 1`. One more run has the
     # shell signal itself right after it sets its traps (step 0 below): no step starts
@@ -3609,13 +3659,14 @@ def test_a_sigterm_to_the_shell_alone_during_any_step_starts_no_later_step_and_f
     main, trap = _main_steps_and_trap(target, _green_run(processes, target, shell))
     armed = next(i for i, step in enumerate(main) if step.startswith(target.armed_from or ""))
     due = next(i for i, step in enumerate(main) if step.startswith(target.due_from or main[armed]))
-    runs = {-1: _StubbedRecipe(processes, target, shell, signal_after_traps=True)}
+    kind = signum.name.removeprefix("SIG")
+    runs = {-1: _StubbedRecipe(processes, target, shell, signal_after_traps=kind)}
     held = {
         i: _StubbedRecipe(processes, target, shell, hold_at=i + 1) for i in range(armed, len(main))
     }
     for i, run in held.items():
         run.wait_for_hold(1, main[i])
-        os.kill(run.shell_pid(), signal.SIGTERM)
+        os.kill(run.shell_pid(), signum)
     for run in held.values():
         run.release()
     runs.update(held)
@@ -3657,8 +3708,8 @@ def test_a_sigterm_to_the_shell_alone_during_any_step_starts_no_later_step_and_f
 def test_a_sigint_to_a_recipe_s_shell_alone_stops_it_at_the_next_step_and_fails_it(
     processes, name, shell
 ):
-    # The INT and TERM traps are one trap; the test above sends SIGTERM during every
-    # step, this one SIGINT during one named step of each recipe.
+    # The signal trap is one trap for INT, TERM, and HUP; the test above sends SIGTERM
+    # and SIGHUP during every step, this one SIGINT during one named step of each recipe.
     recipe = _RECIPES[name]
     run = _StubbedRecipe(processes, recipe.target, shell, hold=recipe.hold)
     run.wait_for_hold(1, recipe.hold)
@@ -3694,42 +3745,79 @@ def test_a_sigterm_to_make_alone_stops_the_recipe_at_the_next_step(processes, na
     _assert_stopped_at_the_phase_boundary(recipe, text, steps)
 
 
+# A group signal: SIGTERM and SIGINT to each stack line, and SIGHUP, which a closed
+# terminal sends its foreground group (issue #1999), to every recipe.
+_GROUP_SIGNALS = [
+    pytest.param(name, signum, id=f"{name}-{signum.name}")
+    for name in _RECIPES
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    if name in _STACK_LINES or signum == signal.SIGHUP
+]
+
+
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
-@pytest.mark.parametrize("name", _STACK_LINES)
-def test_a_group_signal_stops_the_stack_line_at_once_and_fails_it(processes, name, signum, shell):
+@pytest.mark.parametrize(("name", "signum"), _GROUP_SIGNALS)
+def test_a_group_signal_stops_the_recipe_at_once_and_fails_it(processes, name, signum, shell):
     recipe = _RECIPES[name]
     run = _StubbedRecipe(processes, recipe.target, shell, hold=recipe.hold)
     run.wait_for_hold(1, recipe.hold)
     os.killpg(run.run.proc.pid, signum)
     status, text, steps = run.finish()
     assert status in (-signum, 2), (status, text)
-    # The held step died by the signal, so it never ended.
-    assert f"end {recipe.hold}" not in steps, steps
+    # The held step died by the signal, so it never ended: the next line of the log is
+    # a step the trap started (a `restore` trap runs a command of the held step's name).
+    at = next(i for i, s in enumerate(steps) if s.startswith("hold 1 "))
+    assert steps[at + 1] != f"end {recipe.hold}", steps
     _assert_stopped_at_the_phase_boundary(recipe, text, steps)
 
 
 @_needs_make
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP], ids=["SIGINT", "SIGHUP"])
 @pytest.mark.parametrize("shell", _SHELLS)
 @pytest.mark.parametrize("name", _STACK_LINES)
-def test_a_sigint_to_make_alone_reaches_no_shell_so_the_line_runs_to_its_end(
-    processes, name, shell
+def test_a_sigint_or_sighup_to_make_alone_reaches_no_shell_so_the_line_runs_to_its_end(
+    processes, name, shell, signum
 ):
-    # GNU make sends SIGINT on to no child: the stack line never learns of it, runs every
-    # phase, and leaves its stack as a green run does; make then dies by the signal, so
-    # the run fails and prints no closing line.
+    # GNU make sends SIGINT and SIGHUP on to no child (only SIGTERM): the stack line
+    # never learns of it, runs every phase, and leaves its stack as a green run does;
+    # make then dies by the signal, so the run fails and prints no closing line.
     recipe = _RECIPES[name]
     run = _StubbedRecipe(processes, recipe.target, shell, hold=recipe.hold)
     run.wait_for_hold(1, recipe.hold)
-    os.kill(run.run.proc.pid, signal.SIGINT)
+    os.kill(run.run.proc.pid, signum)
     status, text, steps = run.finish()
-    assert status in (-signal.SIGINT, 2), (status, text)
+    assert status in (-signum, 2), (status, text)
     if recipe.later is not None:
         assert recipe.later in _after_hold(steps), steps
     if recipe.target is _EVERYTHING:
         assert _STACK_DOWN not in _started(steps), steps
     assert recipe.target.done not in text, text
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", ["/bin/dash", "/bin/bash"])
+@pytest.mark.parametrize("name", list(_RECIPES))
+def test_a_group_sigquit_runs_no_recipe_s_signal_trap(processes, name, shell):
+    # SIGQUIT (Ctrl-\\) stays untrapped by decision when HUP joined INT and TERM (issue
+    # #1999; stop guidance in docs/specs/DEVELOPMENT.md), so no recipe's signal trap runs
+    # for it. dash, make's /bin/sh on Ubuntu, dies by it at once: no teardown and no
+    # later step start. bash ignores SIGQUIT in every case, so only the held step dies by
+    # it, the line fails on that step's status, and its EXIT trap does what it does on
+    # any failure: one run of the trap's steps, as a green run starts them from the
+    # trap's first step, and never the signal trap's run as well. The shells are named,
+    # not `/bin/sh`, because the two differ here.
+    recipe = _RECIPES[name]
+    target = recipe.target
+    trap = _main_steps_and_trap(target, _green_run(processes, target, shell))[1]
+    run = _StubbedRecipe(processes, target, shell, hold=recipe.hold, preexec_fn=_no_core_files)
+    run.wait_for_hold(1, recipe.hold)
+    os.killpg(run.run.proc.pid, signal.SIGQUIT)
+    status, text, steps = run.finish()
+    assert status != 0, text
+    assert _after_hold(steps) == ([] if shell == "/bin/dash" else trap), (steps, text)
+    if target.done is not None:
+        assert target.done not in text, text
 
 
 @_needs_make
@@ -3803,7 +3891,7 @@ _TRAP_COMMAND_STARTS = re.compile(r"(?<!;); |\bthen |\belse |\{ |(?:\bin|;;) \S+
 # other), handled right after it, inside the running trap. It runs in a subshell that
 # exits with the status it found, so the trap run that signal starts reads in `$?` what
 # a signal landing at that place finds there. A bare `kill` would hand that run
-# `kill`'s 0, and the place between the INT and TERM trap's `case` word and its first
+# `kill`'s 0, and the place between the signal trap's `case` word and its first
 # command, where `$?` is still the status the trap found, would look like one where it
 # is 0. Two signals matter under dash: inside a trap, the second of two trap runs in a
 # row reads in `$?` the status found on entry to the outermost trap, not the last
@@ -3813,7 +3901,9 @@ def _second_signal(kinds: str = "TERM") -> str:
     return f'(s=$$?; [ -e "$$SIGNALLED" ] || {{ : > "$$SIGNALLED"; {kills}; }}; exit $$s)'
 
 
-_SIGNAL_KINDS = pytest.mark.parametrize("kinds", ["TERM", "TERM INT"], ids=["one", "two"])
+_SIGNAL_KINDS = pytest.mark.parametrize(
+    "kinds", ["TERM", "TERM INT", "HUP TERM"], ids=["one", "two", "two-with-hup"]
+)
 
 
 def _trap_places(signals: str) -> list[int]:
@@ -3824,8 +3914,14 @@ def _trap_places(signals: str) -> list[int]:
 
 
 def _trap_body(signals: str) -> str:
-    (body,) = re.findall(rf"\btrap '([^']*)' {signals};", _stack_trap())
-    return body
+    """The body of the stack line's trap whose signal list matches `signals` (`EXIT`, or
+    `_SIGNAL_TRAP`)."""
+    return _trap_command(signals)[0]
+
+
+def _trap_command(signals: str) -> tuple[str, str]:
+    ((body, named),) = re.findall(rf"\btrap '([^']*)' ({signals});", _stack_trap())
+    return body, named
 
 
 def _stack_trap_with_a_second_signal(place: int, signals: str, kinds: str = "TERM") -> str:
@@ -3840,17 +3936,17 @@ def _stack_trap_with_a_second_signal(place: int, signals: str, kinds: str = "TER
 
 
 def _stack_trap_with_body(signals: str, new_body: str) -> str:
-    body = _trap_body(signals)
+    body, named = _trap_command(signals)
     stack = _stack_trap()
-    assert stack.count(f"'{body}' {signals};") == 1, stack
-    return stack.replace(f"'{body}' {signals};", f"'{new_body}' {signals};")
+    assert stack.count(f"'{body}' {named};") == 1, stack
+    return stack.replace(f"'{body}' {named};", f"'{new_body}' {named};")
 
 
 def _with_a_second_signal(
     processes: Processes,
     make_dir: Path,
     place: int,
-    signals: str = "INT TERM",
+    signals: str = _SIGNAL_TRAP,
     kinds: str = "TERM",
 ) -> Path:
     """Rewrites the stand-in gate so its trap for `signals` sends its shell the
@@ -3869,7 +3965,7 @@ def _with_stack_trap(processes: Processes, make_dir: Path, stack_trap: str) -> P
     return signalled
 
 
-_TRAP_PLACES = range(len(_trap_places("INT TERM")))
+_TRAP_PLACES = range(len(_trap_places(_SIGNAL_TRAP)))
 _EXIT_TRAP_PLACES = range(len(_trap_places("EXIT")))
 
 
@@ -3896,7 +3992,7 @@ def _places_before_the_teardown(signals: str) -> list[int]:
 def test_a_signal_inside_the_trap_that_restarts_a_cut_exit_trap_teardown_still_restarts_it(
     processes, make_dir, shell, place, kinds
 ):
-    # Issue #1949. dash and bash run the INT and TERM trap again, inside the run already
+    # Issue #1949. dash and bash run the signal trap again, inside the run already
     # going, for a signal that arrives while it runs: make's copy of a group SIGTERM can
     # land so on a starved core. Here the gate fails by itself, a group SIGTERM cuts
     # the EXIT trap's teardown short, and while the TERM trap runs to start it again a
@@ -3968,7 +4064,7 @@ def test_a_signal_while_the_trap_expands_its_case_word_starts_no_third_teardown(
     # (A trap that claimed by setting `teardown` to 1 in the word started a third
     # teardown under dash on every run: the inner run took the claim for a teardown
     # that a signal had cut short.)
-    body = _trap_body("INT TERM")
+    body = _trap_body(_SIGNAL_TRAP)
     word = re.search(r"\$\$\(\((.*)\)\) in ", body)
     assert word is not None, body
     send = '$$([ -e "$$SIGNALLED" ] || { : > "$$SIGNALLED"; kill -s TERM $$$$; }; echo 0)'
@@ -3976,7 +4072,7 @@ def test_a_signal_while_the_trap_expands_its_case_word_starts_no_third_teardown(
     signalled = _with_stack_trap(
         processes,
         make_dir,
-        _stack_trap_with_body("INT TERM", body.replace(word.group(0), new_word, 1)),
+        _stack_trap_with_body(_SIGNAL_TRAP, body.replace(word.group(0), new_word, 1)),
     )
     gate = _HeldTeardowns(processes, make_dir, "SLOW=300", f"SHELL={shell}")
     _wait_for_the_slow_phase(processes, gate.run.wait_for)
@@ -4066,7 +4162,7 @@ def test_a_signal_before_the_exit_trap_s_teardown_still_lets_a_cut_of_it_start_i
 
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
-@pytest.mark.parametrize("place", _places_before_the_teardown("INT TERM"))
+@pytest.mark.parametrize("place", _places_before_the_teardown(_SIGNAL_TRAP))
 @_SIGNAL_KINDS
 def test_a_signal_before_the_trap_s_teardown_still_lets_a_cut_of_it_start_it_again(
     processes, make_dir, shell, place, kinds
@@ -4240,11 +4336,106 @@ def test_a_signal_before_the_probe_never_says_the_lab_is_up(processes, name, she
     # already running (nos-test-dialect did, as its probe loop starts from `running=1`).
     target = _TARGETS[name]
     running, message = _LAB_UP[name]
-    run = _StubbedRecipe(processes, target, shell, signal_after_traps=True, running=running)
+    run = _StubbedRecipe(processes, target, shell, signal_after_traps="TERM", running=running)
     status, text, steps = run.finish()
     assert status == 2, text
     assert message not in text, text
     assert not any(s.startswith(_lab_steps(target)) for s in _started(steps)), steps
+
+
+# Issue #2000. Where a run of one of the lab recipes' traps can take a signal: at each
+# place `_TRAP_COMMAND_STARTS` finds in the trap's body (its start and its end too), and
+# while the word of a `case` on `started` is expanded (a command substitution there
+# sends it). The command added sends the signals `kinds` names the first time any trap
+# run reaches it and exits with the status it found, so the trap run the signal starts
+# reads in `$?` what a signal landing there finds. In an `if [ "$started" = 1 ]; then`
+# body, the place after the test's `; ` is the last command of the condition: the `if`
+# then decides on the status dash hands a command that a trap run follows.
+# Each body comes with whether its place lies in the branch that tears down, which a
+# run that found its lab up never reaches.
+def _lab_trap_bodies_with_a_signal(body: str, kinds: str) -> dict[str, tuple[str, bool]]:
+    send = _second_signal(kinds)
+    branch = re.search(r"(?:\bin 1\) |\bthen )(.*?)(?:;;|\bfi\b)", body)
+    assert branch is not None, body
+    places = [0] + [m.end() for m in _TRAP_COMMAND_STARTS.finditer(body)] + [len(body)]
+    bodies = {}
+    for at in places:
+        added = f"; {send}" if at == len(body) else f"{send}; "
+        inside = branch.start(1) <= at <= branch.end(1)
+        bodies[f"at {body[:at]!r}"] = (body[:at] + added + body[at:], inside)
+    word = "case $$started in"
+    if word in body:
+        kills = "; ".join(f"kill -s {kind} $$$$" for kind in kinds.split())
+        expand = f'$$([ -e "$$SIGNALLED" ] || {{ : > "$$SIGNALLED"; {kills}; }}; echo "$$started")'
+        bodies["while its case word expands"] = (body.replace(word, f"case {expand} in", 1), False)
+    return bodies
+
+
+@_needs_make
+@pytest.mark.parametrize("kinds", ["TERM", "HUP"])
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_LAB_UP))
+def test_a_signal_anywhere_in_a_lab_trap_tears_down_only_a_lab_the_run_started(
+    processes, name, shell, kinds
+):
+    # Issue #2000. A lab recipe tears its lab down only when its own run started it,
+    # wherever a signal lands. A signal reaches the shell at each place of its EXIT trap
+    # in turn, after a passing run, and at each place of its signal trap in turn, after a
+    # SIGTERM to the shell during the suite: with the lab found up, no bring-up and no
+    # teardown start; with it found down, a teardown starts and the last one runs to its
+    # end. (Traps that chose with `if [ "$started" = 1 ]` tore down, under dash, a lab
+    # the run had found up when the signal landed right after the test: the `if` read
+    # the status found on entry to the outermost trap, 0 after a passing run, not the
+    # test's 1.) A passing run still exits 0, and a run whose shell took the SIGTERM
+    # during the suite fails with its line's `Error 1`.
+    target = _TARGETS[name]
+    running = _LAB_UP[name][0]
+    up, down = _lab_steps(target)
+    suite = _RECIPES[name].hold
+    makefile = _recipe_makefile(name)
+    runs = {}
+    traps = re.findall(rf"\btrap '([^']*)' (EXIT|{_SIGNAL_TRAP});", makefile)
+    assert [named == "EXIT" for _, named in traps] == [True, False], makefile
+    for body, signals in traps:
+        for where, (new_body, inside) in _lab_trap_bodies_with_a_signal(body, kinds).items():
+            assert makefile.count(f"'{body}' {signals};") == 1, makefile
+            edited = makefile.replace(f"'{body}' {signals};", f"'{new_body}' {signals};")
+            # A place in the teardown branch is reached only when the run started its lab.
+            for lab_up in (False,) if inside else (True, False):
+                runs[(signals, where, lab_up)] = _StubbedRecipe(
+                    processes,
+                    target,
+                    shell,
+                    makefile=edited,
+                    running=running if lab_up else "",
+                    hold="" if signals == "EXIT" else suite,
+                )
+    for (signals, _, _), run in runs.items():
+        if signals != "EXIT":
+            run.wait_for_hold(1, suite)
+            os.kill(run.shell_pid(), signal.SIGTERM)
+            run.release()
+    problems = []
+    for (signals, where, lab_up), run in runs.items():
+        status, text, steps = run.finish()
+        started = _started(steps)
+        wrong = []
+        if not run.signalled.exists():
+            wrong.append("the signal was never sent")
+        if lab_up and any(s.startswith((up, down)) for s in started):
+            wrong.append(f"a bring-up or teardown of a lab found up: {started}")
+        if not lab_up and not (
+            any(s.startswith(down) for s in started) and steps[-1] == f"end {down}"
+        ):
+            wrong.append(f"no teardown that ran to its end: {steps}")
+        if signals == "EXIT" and status != 0:
+            wrong.append(f"a passing run exited {status}")
+        if signals != "EXIT" and (status != 2 or not _error_line(target, "Error 1").search(text)):
+            wrong.append(f"a signalled run exited {status} with no `Error 1` line")
+        if wrong:
+            state = "lab up" if lab_up else "lab down"
+            problems.append(f"{signals} trap {where}, {state}: {'; '.join(wrong)}\n{text}")
+    assert not problems, "\n".join(problems)
 
 
 # --- The release gate's parallel backend phase --------------------------------------
