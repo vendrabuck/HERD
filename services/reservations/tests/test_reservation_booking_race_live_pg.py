@@ -53,6 +53,9 @@ with random pauses.
 
 After every case a direct read of the ledger (a self-join of `reservation_devices` and
 `reservations`) finds no two holding rows of any of the test's devices that overlap.
+The one exception is by decision (issue #1965, RES-CONFLICT-10): a writer that read a
+device shared before an admin made it exclusive can still commit over another
+writer's window; that case asserts the pair is reported, naming both rows.
 
 Gate-ledger scoping follows test_reservation_patch_race_live_pg.py (issue #819): random
 owners and device ids, bystander rows of the same devices seeded and asserted untouched,
@@ -65,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import logging
 import random
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -981,3 +985,61 @@ async def test_random_creates_racing_a_provision_result_never_overlap(scope):
     # Not vacuous: every result activated, and creates were both kept and refused.
     assert seen["result-active"] == 10
     assert seen["create-kept"] and seen["create-refused"], seen
+
+
+# --- a device made exclusive between a writer's read and its lock (issue #1965) -----
+
+
+async def test_a_writer_that_read_a_device_shared_reports_the_hold_it_made(scope, caplog):
+    """W1, a create of D over [b, b + 2h), reads D shared and is held between that read
+    and its lock. An admin makes D's template exclusive; W2, a create of D over
+    [b + 1h, b + 3h), reads D exclusive, finds no holder, and commits. W1 then locks D,
+    judges it shared from its read, and commits: the pair stands, by decision, and W1's
+    read again after its commit reports it, naming both reservations."""
+    sc, b = scope, scope.base
+    d, _, _ = sc.devices
+    flag = {"exclusive": False}
+
+    async def fetch(ids, token):
+        answer = [
+            {
+                "id": str(dev),
+                "name": f"live-{str(dev)[:6]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": flag["exclusive"],
+            }
+            for dev in ids
+        ]
+        gate = _HELD.get()
+        if gate is not None and not gate.reached.is_set():
+            await gate.hold("read")
+        return answer
+
+    w1 = create(sc, 0, [d], b, b + 2 * H)
+    w2_create = create(sc, 1, [d], b + H, b + 3 * H)
+
+    async def flip_then_w2(s):
+        flag["exclusive"] = True
+        return await w2_create(s)
+
+    with (
+        _patched(),
+        patch(f"{SVC}._fetch_devices", new=fetch),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        one, two, waited = await _staged(sc, w1, flip_then_w2, where="read")
+
+    assert isinstance(one, Reservation), one
+    assert isinstance(two, Reservation), two
+    assert waited is False
+    pairs = await sc.overlapping_pairs()
+    assert {(p[1], p[2]) for p in pairs} == {(one.id, two.id), (two.id, one.id)}
+    reports = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "reservation_exclusive_hold_overlap"
+    ]
+    assert [(r.reservation_id, r.other_reservation_id, r.device_id) for r in reports] == [
+        (str(one.id), str(two.id), str(d))
+    ]

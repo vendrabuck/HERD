@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -2310,6 +2310,107 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
         )
 
 
+async def _report_overlaps_after_exclusive_flip(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    claims: list[WindowClaim],
+    read_exclusive: Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]],
+) -> None:
+    """After a booking writer committed, report every hold it may have made over
+    another reservation's on a device that became exclusive after the writer read it
+    as shared (RES-CONFLICT-10, issue #1965). It never raises and never changes a row.
+
+    Each writer reads which devices are exclusive before it takes their locks, so it
+    can judge shared a device made exclusive since, and commit a window over another
+    writer's. The devices each claim judged shared are read again (`read_exclusive`
+    answers the ids inventory now calls exclusive and the ids it could not read).
+    For each claim, every device now read exclusive is looked up in the ledger over
+    the claim's window, and each other reservation in RES-CONFLICT-1's statuses
+    holding it there is logged at WARNING as `reservation_exclusive_hold_overlap`,
+    naming both reservations and the device. Nothing is undone. A device whose read
+    fails is not judged; the failure is logged as
+    `reservation_exclusive_recheck_failed`. A claim that judged every device
+    exclusive reads nothing.
+
+    Why the writer that commits second is the one that sees the pair: two writers of
+    one device serialize on its lock, so the second takes it after the first
+    committed. A second writer that read the device exclusive judges it under the
+    lock and refuses the first's window; so a pair that stands was committed second
+    by a writer that read the device shared, and its read again, made after both
+    commits and after the device became exclusive, finds the device exclusive and the
+    other window in the ledger.
+    """
+    judged_shared = [
+        (
+            claim,
+            [
+                d
+                for d in dict.fromkeys(claim.device_ids)
+                if claim.exclusive_device_ids is not None
+                and str(d) not in claim.exclusive_device_ids
+            ],
+        )
+        for claim in claims
+    ]
+    asked = list(dict.fromkeys(d for _, shared in judged_shared for d in shared))
+    if not asked:
+        return
+    try:
+        exclusive_now, unread = await read_exclusive(asked)
+    except Exception:
+        exclusive_now, unread = set(), {str(d) for d in asked}
+    if unread:
+        logger.warning(
+            "Reservation %s: could not read again whether %d device(s) it judged shared "
+            "are now exclusive",
+            reservation_id,
+            len(unread),
+            extra={
+                "action": "reservation_exclusive_recheck_failed",
+                "reservation_id": str(reservation_id),
+                "device_ids": sorted(unread),
+            },
+        )
+    for claim, shared in judged_shared:
+        flipped = [d for d in shared if str(d) in exclusive_now and str(d) not in unread]
+        if not flipped:
+            continue
+        for w in await _holding_windows(
+            db, flipped, claim.start_time, claim.end_time, exclude_id=reservation_id
+        ):
+            logger.warning(
+                "Reservation %s and reservation %s hold device %s over overlapping "
+                "windows: the device became exclusive after reservation %s judged it shared",
+                reservation_id,
+                w.reservation_id,
+                w.device_id,
+                reservation_id,
+                extra={
+                    "action": "reservation_exclusive_hold_overlap",
+                    "reservation_id": str(reservation_id),
+                    "other_reservation_id": str(w.reservation_id),
+                    "device_id": str(w.device_id),
+                },
+            )
+
+
+def _exclusive_read_with_token(
+    token: str,
+) -> Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]]:
+    """The read again of `_report_overlaps_after_exclusive_flip` for a writer acting
+    for a user: inventory's device batch with the caller's token. Any failure of the
+    batch leaves every asked device unread."""
+
+    async def read(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
+        try:
+            devices = await _fetch_devices(device_ids, token)
+        except Exception:
+            return set(), {str(d) for d in device_ids}
+        return {str(d["id"]) for d in devices if d.get("exclusive", True)}, set()
+
+    return read
+
+
 async def _exclusive_read_as_system(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
     """Which of `device_ids` inventory calls exclusive, read with the internal token
     one device at a time (`_fetch_devices_best_effort`), and which could not be read
@@ -2824,6 +2925,11 @@ async def create_reservation(
             "initial_status": initial_status.value,
         },
     )
+    # The devices read as shared before the lock, read again now the row is committed
+    # (RES-CONFLICT-10).
+    await _report_overlaps_after_exclusive_flip(
+        db, reservation.id, claims, _exclusive_read_with_token(token)
+    )
 
     # Scheduled-future booking: stop here. No inventory flip, no fork, no
     # reservation.created. The expiration task's activation cycle runs all of
@@ -3167,6 +3273,11 @@ async def apply_provision_result(
                 "action": "reservation_provision_result_success",
                 "reservation_id": str(reservation_id),
             },
+        )
+        # The devices read as shared before the lock, read again now the
+        # attachment is committed (RES-CONFLICT-10).
+        await _report_overlaps_after_exclusive_flip(
+            db, reservation.id, claims, _exclusive_read_as_system
         )
         await _create_reservation_fork_best_effort(
             reservation.id,
@@ -4015,6 +4126,11 @@ async def update_reservation(
     )
     await db.commit()
     await db.refresh(reservation)
+    # The devices read as shared before the lock, read again now the edit is
+    # committed (RES-CONFLICT-10).
+    await _report_overlaps_after_exclusive_flip(
+        db, reservation.id, claims, _exclusive_read_with_token(token)
+    )
 
     if discarded_marker_type is not None:
         logger.error(
