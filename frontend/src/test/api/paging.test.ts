@@ -70,6 +70,44 @@ describe("fetchAllPages (issues #703 and #1336)", () => {
     expect(all).toHaveLength(502);
   });
 
+  // Issue #1977: only a non-negative safe integer `total` may end the walk. Each
+  // value below compares as "reached" at skip 500 under JavaScript's `>=`
+  // (true is 1, false and null are 0, "500" is 500) or is below any count (-1),
+  // so a walk that trusted it would stop after the first full page with half
+  // the list. The rest are ignored too; the short (empty) third page ends it.
+  it.each([
+    ["true", true],
+    ["false", false],
+    ["minus one", -1],
+    ["a string", "500"],
+    ["null", null],
+    ["absent", undefined],
+    ["NaN", Number.NaN],
+    ["a fraction", 499.5],
+  ])("a total that is %s does not end the walk", async (_label, total) => {
+    const calls: number[] = [];
+    const fetchPage = async (skip: number, limit: number) => {
+      calls.push(skip);
+      const items = skip < 1000 ? Array.from({ length: limit }, (_, i) => skip + i) : [];
+      return { items, total: total as unknown as number, skip, limit };
+    };
+    const all = await fetchAllPages(fetchPage);
+    expect(calls).toEqual([0, 500, 1000]);
+    expect(all).toEqual(Array.from({ length: 1000 }, (_, i) => i));
+  });
+
+  it("a total of 0 or 500 is a real count and ends the walk after the full first page", async () => {
+    for (const total of [0, 500]) {
+      const calls: number[] = [];
+      const fetchPage = async (skip: number, limit: number) => {
+        calls.push(skip);
+        return { items: Array.from({ length: limit }, (_, i) => skip + i), total, skip, limit };
+      };
+      await expect(fetchAllPages(fetchPage)).resolves.toHaveLength(500);
+      expect(calls).toEqual([0]);
+    }
+  });
+
   it("a failed page mid-walk rejects the whole walk with that error, never a partial list", async () => {
     const boom = new Error("page 2 failed");
     const calls: number[] = [];

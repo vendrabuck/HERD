@@ -2564,22 +2564,27 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   deleted device stays only in the device section. The fleet section lists its devices
   by `utilization_pct` (rounded to two decimals), highest first, then by `name` in code
   point order; devices equal in both keep inventory's order. The device fetch stops after
-  a page shorter than 500, or, when inventory's `total` is a JSON integer (a number
-  written without a fraction or exponent; a boolean reads as 1 or 0), after the page
-  that brings the devices held to at least `total`; any other `total` is ignored. So a
-  fleet whose size is an exact multiple of 500, reported in `total`, takes no extra
-  request. The fetch asks for at most 200 pages (100,000 devices); when the 200th page is
-  full and does not reach a JSON integer `total`, the fleet is null as if inventory
-  could not answer. \
+  a page shorter than 500, or, when the page carries a `total`, after the page that
+  brings the devices held to at least `total`; with no `total` only the short page stops
+  it. A `total` that is present must be a non-negative JSON integer (a number written
+  without a fraction or exponent, at least 0, and not a boolean); any other (a boolean,
+  a negative number, `500.0`, a string, `null`) makes the page unusable (OPS-REPORT-11)
+  rather than end the walk early (issue #1977). So a fleet whose size is an exact
+  multiple of 500, reported in `total`, takes no extra request. The fetch asks for at
+  most 200 pages (100,000 devices); when the 200th page is full and does not reach
+  `total`, the fleet is null as if inventory could not answer. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or
-  is not an object holding an `items` list; entries inside a well-formed list stay
-  lenient (OPS-REPORT-10) (issue #1577). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`)
+  is not an object holding an `items` list, or holds a `total` that is not a
+  non-negative JSON integer (`herd_common.upstream_body.is_page_total`; issue #1977),
+  on any page; entries inside a well-formed list stay lenient (OPS-REPORT-10) (issue
+  #1577). Such a page is logged at WARNING with `action`
+  `fleet_inventory_answer_unusable` and the fixed `reason` only. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`, `test_a_later_page_with_an_unusable_total_makes_the_fleet_unusable`, `test_a_full_page_with_an_unusable_total_nulls_the_fleet_through_the_routes`); `services/common/tests/test_upstream_body.py` (`test_only_a_non_negative_json_integer_is_a_page_total`)
 - **OPS-REPORT-12.** `execution_run_count` is the number of execution runs created in
   the window (`created_at` at or after `start` and before `end`) whose initiator
   (CFG-RUN-10) is neither `health_poll` nor `device_check`: execution's `total` for

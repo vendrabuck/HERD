@@ -711,6 +711,10 @@ BAD_FORK_LISTINGS = {
         {"forks": [{"reservation_id": _FORK_ID}]},
         {"forks": [], "total": MARKER},
         {"forks": [], "total": 1.5},
+        {"forks": [], "total": -1},
+        {"forks": [], "total": True},
+        {"forks": [], "total": False},
+        {"forks": [], "total": None},
     ),
 }
 

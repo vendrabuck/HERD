@@ -1641,11 +1641,13 @@ reconcile on the expiration loop.
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
   or is not the declared shape included: an object whose `forks`, when present, is a
   list of objects each with a UUID string `reservation_id` and an integer
-  `latest_fork_version`, and whose `total`, when present, is an integer. A wrong field
-  is refused before it is converted, so its text never reaches the failure's log line
-  (issue #1577). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`) \
-  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`)
+  `latest_fork_version`, and whose `total`, when present, is a non-negative JSON integer
+  (not a boolean; issue #1977). A wrong field is refused before it is converted, so its
+  text never reaches the failure's log line (issue #1577). The listing is paged by 200
+  and ends on a short or empty page, or once the next `skip` reaches `total`; with no
+  `total` only the short page ends it. \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`)
 - **RES-FORK-16.** The removed-device prune stages cabling's `released` delta; a 404
   keeps the marker only while a fork can still appear (ACTIVE with a topology), a 409
   (archived) clears it, and a 5xx or transport error keeps it. So does a 2xx whose
