@@ -41,8 +41,21 @@ application name). Then the first is released. Cases:
     edits over a few devices, each writer pausing a random moment between its conflict
     read and its commit, with no deadlock and no other error.
 
+The provision result of a dynamic booking is a booking writer too (issue #1964): it
+attaches the booking's instance devices through the same gate, and every other writer
+judges an instance device held by the booking that requested it from the moment
+inventory answers it with that request's id. Cases: a create of the instance device
+before the result (refused on the requester's window), a create that waits on the
+result's device lock while the result is held before its commit (refused once the
+result commits), a booking committed before the rule shipped (the result fails the
+dynamic booking instead of attaching), and seeded runs of creates racing the result
+with random pauses.
+
 After every case a direct read of the ledger (a self-join of `reservation_devices` and
 `reservations`) finds no two holding rows of any of the test's devices that overlap.
+The one exception is by decision (issue #1965, RES-CONFLICT-10): a writer that read a
+device shared before an admin made it exclusive can still commit over another
+writer's window; that case asserts the pair is reported, naming both rows.
 
 Gate-ledger scoping follows test_reservation_patch_race_live_pg.py (issue #819): random
 owners and device ids, bystander rows of the same devices seeded and asserted untouched,
@@ -55,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import logging
 import random
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -64,6 +78,7 @@ import pytest
 from app.models.reservation import (
     Reservation,
     ReservationDevice,
+    ReservationDynamicRequest,
     ReservationStatus,
     TopologyType,
 )
@@ -143,21 +158,26 @@ class Scope:
     def everyone(self):
         return [*self.owners, self.bystander]
 
-    async def insert(self, owner, devices, start, end, status=ReservationStatus.PENDING):
+    async def insert(
+        self, owner, devices, start, end, status=ReservationStatus.PENDING, request=None
+    ):
         rid = uuid.uuid4()
         async with self.sessions() as s:
-            s.add(
-                Reservation(
-                    id=rid,
-                    user_id=owner,
-                    device_ids=[str(d) for d in devices],
-                    topology_type=TopologyType.PHYSICAL,
-                    purpose="live booking race",
-                    start_time=start,
-                    end_time=end,
-                    status=status,
-                )
+            row = Reservation(
+                id=rid,
+                user_id=owner,
+                device_ids=[str(d) for d in devices],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="live booking race",
+                start_time=start,
+                end_time=end,
+                status=status,
             )
+            if request is not None:
+                row.dynamic_requests = [
+                    ReservationDynamicRequest(id=request, template_id=uuid.uuid4())
+                ]
+            s.add(row)
             await s.commit()
         return rid
 
@@ -260,6 +280,10 @@ async def _delete(s, ids):
         text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"), {"ids": ids}
     )
     await s.execute(
+        text("DELETE FROM reservation_dynamic_requests WHERE reservation_id = ANY(:ids)"),
+        {"ids": ids},
+    )
+    await s.execute(
         text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
         {"ids": [str(i) for i in ids]},
     )
@@ -326,6 +350,8 @@ _HELD: contextvars.ContextVar[Gate | None] = contextvars.ContextVar("held", defa
 # A pause after a PATCH's first read and again between a writer's conflict read and its
 # commit, for the random runs.
 _PAUSE: contextvars.ContextVar[float] = contextvars.ContextVar("pause", default=0.0)
+# A pause at the outbox write, before the commit, for the provision-result runs.
+_COMMIT_PAUSE: contextvars.ContextVar[float] = contextvars.ContextVar("commit_pause", default=0.0)
 
 
 def _gated(real):
@@ -352,6 +378,9 @@ def _gated_outbox(real):
         gate = _HELD.get()
         if gate is not None:
             await gate.hold("commit")
+        pause = _COMMIT_PAUSE.get()
+        if pause:
+            await asyncio.sleep(pause)
         return await real(*args, **kwargs)
 
     return enqueue
@@ -787,3 +816,333 @@ async def test_random_booking_writers_never_overlap(scope):
         assert kinds_seen.get(f"{kind}:refused"), kinds_seen
     for kind in ("shorten", "remove"):
         assert kinds_seen.get(f"{kind}:kept"), kinds_seen
+
+
+# --- the provision result is a booking writer (issue #1964) -------------------------
+#
+# A, a dynamic booking of the bystander-free owner 0, holds a physical device E over
+# [b, b + 5h) in PENDING_PROVISION with one dynamic request R. Execution has created X
+# (the test's device D) for R, and inventory answers X with request_id R. Its provision
+# result reports X.
+
+
+def _instance_inventory(x, request):
+    """`_fetch_devices` answering X with its request id, any other device plain."""
+
+    async def fetch(ids, token):
+        return [
+            {
+                "id": str(d),
+                "name": f"live-{str(d)[:6]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": True,
+                **({"request_id": str(request)} if d == x else {}),
+            }
+            for d in ids
+        ]
+
+    return fetch
+
+
+async def _system_read(ids):
+    return [{"id": str(d), "exclusive": True} for d in ids]
+
+
+@contextlib.contextmanager
+def _result_patched(x, request):
+    with (
+        _patched(),
+        patch(f"{SVC}._fetch_devices", new=_instance_inventory(x, request)),
+        patch(f"{SVC}._fetch_devices_best_effort", new=_system_read),
+        patch(f"{SVC}._create_reservation_fork_best_effort", new=AsyncMock()),
+        patch(f"{SVC}._archive_reservation_fork_best_effort", new=AsyncMock()),
+        patch(f"{SVC}._release_exclusive_devices_best_effort", new=AsyncMock()),
+    ):
+        yield
+
+
+def result(rid, devices):
+    async def call(s):
+        row, applied = await svc.apply_provision_result(
+            s, rid, succeeded=True, device_ids=list(devices)
+        )
+        return row
+
+    return call
+
+
+async def _dynamic_booking(sc):
+    b = sc.base
+    x, e, _ = sc.devices
+    request = uuid.uuid4()
+    a = await sc.insert(
+        sc.owners[0],
+        [e],
+        b,
+        b + 5 * H,
+        status=ReservationStatus.PENDING_PROVISION,
+        request=request,
+    )
+    return a, x, request
+
+
+async def _status_and_devices(sc, rid):
+    async with sc.sessions() as s:
+        r = (await s.execute(select(Reservation).where(Reservation.id == rid))).scalar_one()
+        return r.status, {uuid.UUID(str(d)) for d in r.device_ids}
+
+
+async def test_a_create_of_an_instance_device_before_its_result_is_refused(scope):
+    """The create runs once X exists and before the result: X is held by A over A's
+    window, so the create is refused; the result then attaches X."""
+    sc, b = scope, scope.base
+    a, x, request = await _dynamic_booking(sc)
+    _, e, _ = sc.devices
+    with _result_patched(x, request):
+        refused = await _run(sc.sessions, create(sc, 1, [x], b + 2 * H, b + 3 * H))
+        activated = await _run(sc.sessions, result(a, [x]))
+
+    assert isinstance(refused, WindowConflict), refused
+    assert refused.detail == CREATE_REFUSAL.format(d=x)
+    assert [h.device_id for h in refused.conflicts] == [x]
+    assert activated.status == ReservationStatus.ACTIVE
+    assert await _status_and_devices(sc, a) == (ReservationStatus.ACTIVE, {e, x})
+    assert await sc.overlapping_pairs() == []
+
+
+async def test_a_create_waits_on_the_results_device_lock_and_is_refused(scope):
+    """The result is held at its outbox write, after its gate (X's lock held) and its
+    status claim, before its commit. A create of X waits on X's lock, then judges the
+    committed ledger, where A holds X, and is refused."""
+    sc, b = scope, scope.base
+    a, x, request = await _dynamic_booking(sc)
+    _, e, _ = sc.devices
+    with _result_patched(x, request):
+        one, two, waited = await _staged(
+            sc, result(a, [x]), create(sc, 1, [x], b + 2 * H, b + 3 * H), where="commit"
+        )
+
+    assert waited is True
+    assert one.status == ReservationStatus.ACTIVE
+    assert isinstance(two, WindowConflict), two
+    assert two.detail == CREATE_REFUSAL.format(d=x)
+    assert await _status_and_devices(sc, a) == (ReservationStatus.ACTIVE, {e, x})
+    assert await sc.overlapping_pairs() == []
+
+
+async def test_a_result_fails_its_booking_over_a_hold_committed_before_the_rule(scope):
+    """A booking of X committed before the rule shipped holds X over [b + 2h, b + 3h):
+    the result does not attach X; A lands FAILED and holds nothing."""
+    sc, b = scope, scope.base
+    a, x, request = await _dynamic_booking(sc)
+    _, e, _ = sc.devices
+    held = await sc.insert(sc.owners[1], [x], b + 2 * H, b + 3 * H)
+    with _result_patched(x, request):
+        row = await _run(sc.sessions, result(a, [x]))
+
+    assert row.status == ReservationStatus.FAILED
+    assert await _status_and_devices(sc, a) == (ReservationStatus.FAILED, {e})
+    assert await _status_and_devices(sc, held) == (ReservationStatus.PENDING, {x})
+    assert await sc.overlapping_pairs() == []
+
+
+async def test_random_creates_racing_a_provision_result_never_overlap(scope):
+    """Seeded runs: the result and five creates of X (some over A's window, some
+    outside it) start together, each pausing a random moment before its commit (the
+    result at its outbox write, a create inside its conflict check)."""
+    sc = scope
+    seen = {"result-active": 0, "create-kept": 0, "create-refused": 0}
+    for seed in range(10):
+        rng = random.Random(1964 + seed)
+        await sc.wipe_owned()
+        b = sc.base
+        a, x, request = await _dynamic_booking(sc)
+        calls = [("result", result(a, [x]), rng.uniform(0, 0.04))]
+        for _ in range(5):
+            start = b + rng.choice([-2, 1, 3, 5, 6]) * H
+            calls.append(("create", create(sc, 5, [x], start, start + H), rng.uniform(0, 0.04)))
+        start_line = asyncio.Event()
+
+        async def go(kind, call, pause):
+            (_COMMIT_PAUSE if kind == "result" else _PAUSE).set(pause)
+            await start_line.wait()
+            return await _run(sc.sessions, call)
+
+        with _result_patched(x, request):
+            tasks = [asyncio.create_task(go(*c)) for c in calls]
+            start_line.set()
+            results = await asyncio.wait_for(asyncio.gather(*tasks), 6 * WAIT_SECONDS)
+
+        for (kind, _, _), outcome in zip(calls, results, strict=True):
+            if kind == "result":
+                assert outcome.status == ReservationStatus.ACTIVE, (seed, outcome)
+                seen["result-active"] += 1
+            else:
+                assert isinstance(outcome, (Reservation, WindowConflict)), (seed, outcome)
+                seen["create-kept" if isinstance(outcome, Reservation) else "create-refused"] += 1
+        assert await sc.overlapping_pairs() == [], (seed, results)
+    # Not vacuous: every result activated, and creates were both kept and refused.
+    assert seen["result-active"] == 10
+    assert seen["create-kept"] and seen["create-refused"], seen
+
+
+# --- a device made exclusive between a writer's read and its lock (issue #1965) -----
+
+
+async def test_a_writer_that_read_a_device_shared_reports_the_hold_it_made(scope, caplog):
+    """W1, a create of D over [b, b + 2h), reads D shared and is held between that read
+    and its lock. An admin makes D's template exclusive; W2, a create of D over
+    [b + 1h, b + 3h), reads D exclusive, finds no holder, and commits. W1 then locks D,
+    judges it shared from its read, and commits: the pair stands, by decision, and W1's
+    read again after its commit reports it, naming both reservations."""
+    sc, b = scope, scope.base
+    d, _, _ = sc.devices
+    flag = {"exclusive": False}
+
+    async def fetch(ids, token):
+        answer = [
+            {
+                "id": str(dev),
+                "name": f"live-{str(dev)[:6]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": flag["exclusive"],
+            }
+            for dev in ids
+        ]
+        gate = _HELD.get()
+        if gate is not None and not gate.reached.is_set():
+            await gate.hold("read")
+        return answer
+
+    w1 = create(sc, 0, [d], b, b + 2 * H)
+    w2_create = create(sc, 1, [d], b + H, b + 3 * H)
+
+    async def flip_then_w2(s):
+        flag["exclusive"] = True
+        return await w2_create(s)
+
+    with (
+        _patched(),
+        patch(f"{SVC}._fetch_devices", new=fetch),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        one, two, waited = await _staged(sc, w1, flip_then_w2, where="read")
+
+    assert isinstance(one, Reservation), one
+    assert isinstance(two, Reservation), two
+    assert waited is False
+    pairs = await sc.overlapping_pairs()
+    assert {(p[1], p[2]) for p in pairs} == {(one.id, two.id), (two.id, one.id)}
+    reports = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "reservation_exclusive_hold_overlap"
+    ]
+    assert [(r.reservation_id, r.other_reservation_id, r.device_id) for r in reports] == [
+        (str(one.id), str(two.id), str(d))
+    ]
+
+
+# --- what a writer's transaction holds when it ends -------------------------------
+
+
+async def _advisory_locks_held(s) -> int:
+    return (
+        await s.execute(
+            text(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+        )
+    ).scalar_one()
+
+
+async def test_a_result_that_loses_its_claim_holds_no_device_lock(scope):
+    """The result is held inside its gate, X's lock held; a cancel of A commits
+    meanwhile (it takes no device lock, so it does not wait). The result's status claim
+    then loses, and the result answers with its session holding no advisory lock: the
+    rollback after the lost claim ended the transaction the gate's locks belong to."""
+    sc = scope
+    a, x, request = await _dynamic_booking(sc)
+    _, e, _ = sc.devices
+
+    async def probe(s):
+        row, applied = await svc.apply_provision_result(s, a, succeeded=True, device_ids=[x])
+        return row.status, applied, await _advisory_locks_held(s)
+
+    def cancel(s):
+        return svc.cancel_reservation(s, a, sc.owners[0], "t")
+
+    with _result_patched(x, request):
+        one, [two], waited = await _staged_many(sc, probe, [cancel], Gate("check"))
+
+    assert waited == [False]
+    assert two.status == ReservationStatus.CANCELLED
+    assert one == (ReservationStatus.CANCELLED, False, 0), one
+    assert await _status_and_devices(sc, a) == (ReservationStatus.CANCELLED, {e})
+
+
+async def test_a_report_whose_lookup_fails_leaves_the_writers_session_usable(scope, caplog):
+    """A create reads D shared, then exclusive again after its commit, and its report's
+    ledger lookup fails with a real database error. The report runs in a session of
+    its own: the create answers its row, its own session still runs statements, and
+    the only transaction left open on its engine is the writer's own."""
+    sc, b = scope, scope.base
+    d, _, _ = sc.devices
+    await sc.insert(sc.owners[1], [d], b, b + 2 * H)
+    reads: list[list[uuid.UUID]] = []
+
+    async def fetch(ids, token):
+        reads.append(list(ids))
+        return [
+            {
+                "id": str(dev),
+                "name": f"live-{str(dev)[:6]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": len(reads) > 1,
+            }
+            for dev in ids
+        ]
+
+    async def failing_lookup(db, *args, **kwargs):
+        await db.execute(text("SELECT 1 / 0"))
+
+    tag = f"booking-race-report-{uuid.uuid4().hex}"
+    engine = _make_engine(application_name=tag)
+    try:
+        with (
+            _patched(),
+            patch(f"{SVC}._fetch_devices", new=fetch),
+            patch(f"{SVC}._holding_windows", new=failing_lookup),
+            caplog.at_level(logging.WARNING, logger=svc.logger.name),
+        ):
+            async with async_sessionmaker(engine, expire_on_commit=False)() as s:
+                made = await create(sc, 0, [d], b, b + 2 * H)(s)
+                async with sc.sessions() as watcher:
+                    open_transactions = (
+                        await watcher.execute(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE application_name = :a "
+                                "AND state LIKE 'idle in transaction%'"
+                            ),
+                            {"a": tag},
+                        )
+                    ).scalar_one()
+                assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+                assert made.status == ReservationStatus.PENDING
+                assert [uuid.UUID(str(i)) for i in made.device_ids] == [d]
+    finally:
+        await engine.dispose()
+
+    assert reads == [[d], [d]]
+    assert open_transactions == 1
+    [failed] = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "reservation_exclusive_recheck_failed"
+    ]
+    assert failed.error_class == "DataError"
+    assert "division" not in failed.getMessage()
