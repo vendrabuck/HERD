@@ -14,15 +14,46 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from app.services.reservation_service import _fetch_active_forks
+from herd_common.upstream_body import UpstreamBodyUnusable
+
+_ABSENT = object()
 
 
-def _forks_page(entries: list[tuple[UUID, int]], total: int) -> dict:
-    return {
+def _forks_page(entries: list[tuple[UUID, int]], total: object) -> dict:
+    body: dict = {
         "forks": [
             {"reservation_id": str(rid), "latest_fork_version": version} for rid, version in entries
-        ],
-        "total": total,
+        ]
     }
+    if total is not _ABSENT:
+        body["total"] = total
+    return body
+
+
+async def _walk(pages: list[list[tuple[UUID, int]]], total: object) -> tuple[list, list[int]]:
+    """Serve `pages` by `skip` (an empty page past the last) with `total` on each,
+    and return what `_fetch_active_forks` read and the skips it asked for."""
+    skips: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        skip = int(request.url.params["skip"])
+        limit = int(request.url.params["limit"])
+        skips.append(skip)
+        index = skip // limit
+        entries = pages[index] if index < len(pages) else []
+        return httpx.Response(200, json=_forks_page(entries, total))
+
+    with (
+        patch("app.services.reservation_service.settings") as mock_settings,
+        patch(
+            "app.services.reservation_service.httpx.AsyncClient",
+            return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ),
+    ):
+        mock_settings.internal_api_token = "tok"
+        mock_settings.cabling_service_url = "http://cabling"
+        result = await _fetch_active_forks()
+    return result, skips
 
 
 @pytest.mark.asyncio
@@ -149,3 +180,41 @@ async def test_fetch_active_forks_no_token_returns_empty_with_no_http_call():
 
     assert result == []
     assert called is False
+
+
+@pytest.mark.asyncio
+async def test_an_absent_total_pages_until_a_short_page():
+    """Issue #1977: with no `total`, only a short page ends the walk. Two full pages
+    and a short third are all read; the absent `total` no longer stands in as the
+    count read so far, which ended the walk after the first full page."""
+    pages = [[(uuid4(), 1) for _ in range(200)], [(uuid4(), 2) for _ in range(200)]]
+    pages.append([(uuid4(), 3) for _ in range(7)])
+    result, skips = await _walk(pages, _ABSENT)
+    assert result == pages[0] + pages[1] + pages[2]
+    assert skips == [0, 200, 400]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "total", [-1, True, False, None], ids=["minus-one", "true", "false", "null"]
+)
+async def test_a_full_page_with_a_total_that_is_not_a_count_is_refused(total):
+    """Issue #1977: a full first page whose `total` is not a non-negative JSON integer
+    raises the unusable-answer type after that one request (the caller skips the
+    tick's fork reconcile, RES-FORK-15); it never returns the first page as the whole
+    ACTIVE set."""
+    pages = [[(uuid4(), 1) for _ in range(200)], [(uuid4(), 2) for _ in range(5)]]
+    with pytest.raises(UpstreamBodyUnusable) as exc:
+        await _walk(pages, total)
+    assert exc.value.reason == "wrong_field"
+
+
+@pytest.mark.asyncio
+async def test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page():
+    """The control: an integer `total` the walk has reached ends it after a full
+    page, with no request for the next one (issue #710's stop on `total`)."""
+    pages = [[(uuid4(), 1) for _ in range(200)], [(uuid4(), 2) for _ in range(5)]]
+    for total in (0, 200):
+        result, skips = await _walk(pages, total)
+        assert result == pages[0]
+        assert skips == [0]
