@@ -190,6 +190,7 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         modified_by_name=device.modified_by_name,
         poll_interval_seconds=device.poll_interval_seconds,
         resolved_poll_interval_seconds=resolved_poll,
+        request_id=device.request_id,
     )
 
 

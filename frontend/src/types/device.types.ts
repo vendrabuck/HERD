@@ -35,6 +35,10 @@ export interface Device {
   modified_by_name: string | null;
   poll_interval_seconds: number | null;
   resolved_poll_interval_seconds: number | null;
+  // The dynamic-request id an instance device was created for (INV-DYN-11), null
+  // for every other device. The server judges booking conflicts by it; the UI does
+  // not read it.
+  request_id?: string | null;
 }
 
 export interface DeviceCreate {
