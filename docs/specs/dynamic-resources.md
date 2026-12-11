@@ -266,9 +266,10 @@ goes live.
 
 - **DYN-CREATE-1.** A `provision_requested` event runs only while reservations reports
   the reservation `PENDING_PROVISION` (WIRE-GATE-1); for any other status it is acked
-  with no recipe call and no ledger change, logged `nats_event_unverified`. \
+  with no recipe call and no ledger change, logged `nats_event_unverified`. The check
+  is `GET /internal/{id}` with the internal token and a 10 second timeout. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_requested_event_corroborated`, `_EVENT_CORROBORATION_RULES`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_redelivery_after_reservation_left_pending_provision_creates_nothing`, `test_provision_requested_under_pending_provision_still_runs`); `services/execution/tests/test_nats_consumer_event_verification.py` (`test_event_status_table`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_redelivery_after_reservation_left_pending_provision_creates_nothing`, `test_provision_requested_under_pending_provision_still_runs`); `services/execution/tests/test_nats_consumer_event_verification.py` (`test_event_status_table`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_the_corroboration_read_carries_the_token_and_ten_seconds`)
 - **DYN-CREATE-2.** When reservations answers that check with anything but a 200 or a
   404 (a 5xx, and since #1215 a 401, 403, 409, or 422) or not at all, the event is nacked with no create attempted (WIRE-GATE-3); once that lasts through the
   fifth delivery the event is dead-lettered and the failure callback (DYN-DLQ-1) is
@@ -297,12 +298,12 @@ goes live.
 - **DYN-CREATE-5.** A request whose row is `ACTIVE` with a device is skipped with no
   recipe call, and its existing device id is reported. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivery_skips_active_row_and_still_reports_success`, `test_provision_over_every_ledger_state`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivery_skips_active_row_and_still_reports_success`, `test_provision_over_every_ledger_state`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_active_request_answers_its_device_even_after_its_template_is_gone`, `test_a_row_that_turns_active_while_the_deps_are_read_answers_its_device`)
 - **DYN-CREATE-6.** A request whose row is `DESTROYED` is refused with no recipe call,
   logged `dynamic_instance_resurrection_refused`, and the whole event is abandoned
   (DYN-CREATE-26). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_refuse_resurrection`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_over_every_ledger_state`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_over_every_ledger_state`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_row_destroyed_while_the_deps_are_read_is_refused_and_logged`)
 - **DYN-CREATE-7.** A request with no row, a `CREATING` row (with or without an
   `instance_ref`), or an `ACTIVE` row without a device runs the full create again; the
   recipe is required to return the same instance for the same request id (DYN-CONTRACT-3). \
@@ -319,7 +320,7 @@ goes live.
   or secret (any non-200 below 500 other than a 401 or 403, which DYN-CREATE-10 covers)
   raises `PermanentEventError` the same way. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_provision_one_instance`); `services/execution/app/services/wiring/upstream.py` (`_fetch_hypervisor`, `_fetch_secret_value`) \
-  Pinned by: none
+  Pinned by: none; `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_missing_recipe_resource_is_refused_naming_it`)
 - **DYN-CREATE-10.** A 5xx or transport error on any of those reads raises
   `TransientUpstreamError`, so the event is nacked and retried; so does a 401 or 403 on
   any of them (an `INTERNAL_API_TOKEN` rotation; the template read since #1203, the
@@ -341,9 +342,12 @@ goes live.
   [device-configuration.md](device-configuration.md)): `driver.py` is parsed and never
   run there, so a recipe whose top-level code raises (an import of a missing module)
   loads, fails its first sandboxed `login` (DYN-CREATE-17), and is nacked like a failed
-  create, dead-lettered only at the fifth delivery. \
+  create, dead-lettered only at the fifth delivery. The package is unpacked by the
+  template's `driver_filename` (a `.zip` name as a zip, a `.tar.gz` or `.tgz` name as a
+  tar; a template with none as `driver.zip`) and validated as its `connection_type` (a
+  template with none as `Hypervisor`), in create and teardown alike. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`); `services/execution/app/services/driver_loader.py` (`load_driver`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_broken_package_raises_permanent_with_diagnosable_message`, `test_broken_package_dlqs_on_first_delivery_with_failure_callback`, `test_create_login_payload_failure_is_a_failed_create`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_never_runs_driver_code_in_process`); `tests/integration/test_dynamic_resources.py` (`test_broken_recipe_package_dead_letters_on_first_delivery`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_broken_package_raises_permanent_with_diagnosable_message`, `test_broken_package_dlqs_on_first_delivery_with_failure_callback`, `test_create_login_payload_failure_is_a_failed_create`); `services/execution/tests/test_driver_loader_load.py` (`test_load_driver_never_runs_driver_code_in_process`); `tests/integration/test_dynamic_resources.py` (`test_broken_recipe_package_dead_letters_on_first_delivery`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_create_loads_the_recipe_package_as_the_template_names_it`)
 - **DYN-CREATE-13.** A recipe package download failure is transient: the event is
   nacked and retried. So is a download that does not hash to the template's SHA256
   (`DriverDigestMismatchError`, CFG-LOAD-7 in
@@ -357,9 +361,10 @@ goes live.
   is the hypervisor id, with the reservation id and the event's `user_id`. A recipe
   call whose sandbox call raises ends its run `FAILED` with `driver raised <ClassName>`,
   no output, and its start and end times, its message going to the log only; the
-  exception then still goes to the step's caller, also when that write fails. \
+  exception then still goes to the step's caller, also when that write fails. Each of a
+  create's three runs carries the event's dedupe key. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_run_recipe_step`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`, `test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name`, `test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`, `test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name`, `test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_every_recipe_run_of_a_create_carries_the_event_dedupe_key`)
 - **DYN-CREATE-15.** Every recipe call, in create, teardown, and compensation, runs
   under `RECIPE_TIMEOUT_SECONDS` (default 300) instead of the driver default. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/execution/app/config.py` (`recipe_timeout_seconds`) \
@@ -425,12 +430,12 @@ goes live.
   `create dynamic device: the request body cannot be encoded (<ClassName>)` and sends
   nothing, a backstop behind DYN-CREATE-31 (issue #1835). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`, `test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`, `test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_answer_below_500_is_not_transient`, `test_an_answer_of_500_is_transient_for_both_writes`)
 - **DYN-CREATE-23.** When inventory refuses the device create, the handler raises
   `PermanentEventError`; the row keeps its `instance_ref` in `CREATING`, so teardown
   destroys the instance by ref once the reservation fails. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
-  Pinned by: none
+  Pinned by: none; `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_inventory_refusal_of_the_device_create_is_permanent_and_named`)
 - **DYN-CREATE-24.** After the device exists the row is marked `ACTIVE` with the device
   id (DYN-LEDGER-4) and the device id is the request's result. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
@@ -438,9 +443,10 @@ goes live.
 - **DYN-CREATE-25.** Only when every request returned a device id does execution post
   the success callback `{succeeded: true, device_ids, error: null}`, with up to three
   attempts and then a logged error; a callback that never lands is covered by the
-  timeout backstop (RES-SWEEP-6). \
+  timeout backstop (RES-SWEEP-6). Every provision-result callback is posted with the
+  internal token and a 10 second timeout. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_handle_provision_requested`, `_post_provision_result_best_effort`, `_post_provision_result`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`, `test_callback_retries_then_succeeds`, `test_callback_persistent_failure_is_swallowed`, `test_post_provision_result_posts_body_and_raises_for_status`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`, `test_callback_retries_then_succeeds`, `test_callback_persistent_failure_is_swallowed`, `test_post_provision_result_posts_body_and_raises_for_status`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_success_callback_that_keeps_failing_is_tried_three_times_then_logged`, `test_the_provision_result_callback_carries_the_token_and_ten_seconds`)
 - **DYN-CREATE-26.** A request that is refused (DYN-CREATE-6), skipped (DYN-CREATE-3),
   or undone (DYN-COMP-1, DYN-COMP-2, DYN-COMP-4) abandons the event: no callback is posted,
   `dynamic_provision_abandoned` is logged, and the event is acked. \
@@ -469,7 +475,7 @@ goes live.
   returned, so the insert trips the unique request id and the error is raised (issue
   #1028). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`get_by_request_id`, `insert_or_get_creating`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_get_by_request_id_scoped_to_reservation`, `test_insert_or_get_creating_refuses_a_foreign_reservations_row`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_get_by_request_id_scoped_to_reservation`, `test_insert_or_get_creating_refuses_a_foreign_reservations_row`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_another_reservations_row_under_the_same_request_id_is_never_answered`)
 - **DYN-CREATE-31.** A create whose `field_data` cannot be sent to inventory
   (DYN-RESULT-5) is a failed create on its first delivery: after its `instance_ref` is
   recorded (DYN-CREATE-20) it is logged `dynamic_instance_create_field_data_refused`
@@ -625,9 +631,10 @@ reservation, which is why its numbering starts at DYN-DEVICE-9.
 
 - **DYN-DEVICE-9.** Execution treats a delete answer of 204 or 404 as done (404 meaning
   already gone), raises `TransientUpstreamError` on a 5xx or transport error, and treats
-  any other answer, a 409 included, as not deleted. \
+  any other answer, a 409 included, as not deleted; a 499 is not a 5xx. The delete
+  carries the internal token and a 10 second timeout. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_delete_dynamic_device`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_delete_dynamic_device_maps_status_codes`, `test_delete_dynamic_device_raises_on_transport_error`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_delete_dynamic_device_maps_status_codes`, `test_delete_dynamic_device_raises_on_transport_error`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_the_device_delete_carries_the_token_and_ten_seconds`)
 - **DYN-DEVICE-10.** The instance device joins the "No Pool" device group like every
   new device (`inventory.md`, INV-DYN-6), and its visibility is also granted through the
   reservation that holds it: a non-admin sees it, and may name it in a reservation edit
@@ -683,7 +690,7 @@ instance or device is left behind without a ledger row.
   `dynamic_instance_compensated` on success and `dynamic_instance_compensation_failed`
   otherwise, and never raises. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_destroy_orphaned_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_without_instance_ref_runs_keyed_destroy`, `test_compensation_keyed_destroy_failure_is_logged_not_raised`, `test_failed_compensating_destroy_is_logged_not_raised`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_without_instance_ref_runs_keyed_destroy`, `test_compensation_keyed_destroy_failure_is_logged_not_raised`, `test_failed_compensating_destroy_is_logged_not_raised`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_compensating_destroy_line_names_the_instance_it_destroyed`)
 - **DYN-COMP-6.** The compensating destroy often repeats a destroy teardown already
   made; that is safe only because `destroy_instance` must be idempotent. By decision
   (Determinism contract in [DRIVERS.md](../DRIVERS.md); the comment at the `ACTIVE`-flip
@@ -728,7 +735,7 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   secret, loads the recipe, and runs `login`, `destroy_instance`, and `logout`; `logout`
   runs whatever `destroy_instance` returned. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_teardown_loads_the_recipe_package_as_the_template_names_it`)
 - **DYN-DESTROY-5.** `destroy_instance` always receives the `instance_ref` keyword: the
   row's ref, or `None` for a row without one in any status (the keyed destroy, with
   `HERD_request_id` in the context). There is no capability flag, by decision
@@ -746,7 +753,7 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   `destroy_instance`, or a device delete that answers neither 204 nor 404 leaves the row
   in its status and the event is acked; nothing is raised. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_driver_failure_leaves_active_and_acks`, `test_keyed_destroy_that_cannot_run_leaves_row_creating`, `test_keyed_destroy_login_failure_leaves_row_creating`, `test_legacy_recipe_keyed_destroy_raises_row_stays_creating`, `test_teardown_broken_package_still_acks_with_row_live`, `test_teardown_login_payload_failure_leaves_row_live`); `tests/integration/test_dynamic_resources.py` (`test_failed_keyed_destroy_leaves_ledger_row_creating`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_driver_failure_leaves_active_and_acks`, `test_keyed_destroy_that_cannot_run_leaves_row_creating`, `test_keyed_destroy_login_failure_leaves_row_creating`, `test_legacy_recipe_keyed_destroy_raises_row_stays_creating`, `test_teardown_broken_package_still_acks_with_row_live`, `test_teardown_login_payload_failure_leaves_row_live`); `tests/integration/test_dynamic_resources.py` (`test_failed_keyed_destroy_leaves_ledger_row_creating`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_teardown_that_cannot_read_a_recipe_resource_leaves_the_row_live`)
 - **DYN-DESTROY-8.** Any other recipe load failure during teardown, a package download
   failure (`RuntimeError` from `load_driver`) first of all, a download that does not
   hash to the template's SHA256 included, raises
@@ -782,7 +789,7 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   row: a row that is gone or no longer live ends the loop, otherwise it tears down what
   the row now holds. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_one_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_loses_cas_to_a_landing_create_then_destroys_what_it_holds`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_loses_cas_to_a_landing_create_then_destroys_what_it_holds`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_destroy`)
 - **DYN-DESTROY-14.** After three passes that each lose the compare-and-swap, the row is
   left live and `dynamic_instance_teardown_contended` is logged with the request id,
   reservation id, ledger status, and attempt count. \
