@@ -2619,9 +2619,10 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   rather than end the walk early (issue #1977). So a fleet whose size is an exact
   multiple of 500, reported in `total`, takes no extra request. The fetch asks for at
   most 200 pages (100,000 devices); when the 200th page is full and does not reach
-  `total`, the fleet is null as if inventory could not answer. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  `total`, the fleet is null as if inventory could not answer. The 200 is the shared
+  page bound of every walk over another service's list (issue #1991). \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or
@@ -2643,11 +2644,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   in neither count. Both are read from execution with the caller's token, 5 seconds
   each, asked at once, and each is null on its own when its read cannot be answered: no
   token, a transport error, a non-200, a 200 whose body does not parse or is not an
-  object (issue #1577), or a `total` that is not an integer (a JSON number with a
-  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  object (issue #1577), or a `total` that is absent or not a JSON integer at or above 0
+  (`is_page_total`). These are not a usable `total`: a negative number (since issue
+  #1990), a JSON number with a fraction or an exponent (`7.0` included), `true`, and
+  `false`. A 200 that cannot be used is logged at WARNING with its reason code alone.
+  The page shows
   `execution_run_count` as its "Execution runs" card and does not show the poll count
   (issue #1937). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
   Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`, `activity`; anything

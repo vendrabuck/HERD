@@ -66,10 +66,13 @@ NEW = [_route(2)]
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-async def _seed(key, status, *, routes=None, intended=None, attempts=0, last_error=None, at=None):
+async def _seed(
+    key, status, *, routes=None, intended=None, attempts=0, last_error=None, at=None, id_=None
+):
     res, sw = key
     async with TestSessionLocal() as s:
         row = RouteAssignment(
+            id=id_ or uuid.uuid4(),
             reservation_id=res,
             device_id=sw,
             routes=OLD if routes is None else routes,
@@ -149,18 +152,120 @@ async def test_the_effective_pin_is_the_keys_own_live_pin():
         assert await get_effective_pinned_routes(s, RES, SW) == OLD
 
 
-async def test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_failed_rows():
-    """Pins what the function RETURNS TODAY, not what its comment says. One key can
-    hold an ACTIVE and a FAILED pin at once (the one-pin index covers ACTIVE rows
-    only). The query orders the string `status` descending, which puts FAILED before
-    ACTIVE, so the FAILED row's routes are returned; the product comment on that
-    ORDER BY says "ACTIVE before FAILED", which disagrees. That disagreement is
-    being filed as a defect; until it is decided, this test fails on a change in
-    either direction, so the decision is made on purpose."""
-    await _seed(KEY, "ACTIVE", routes=OLD)
-    await _seed(KEY, "FAILED", routes=NEW)
+# --- a key holding more than one live pin (issue #1987) -------------------------------
+#
+# The one-pin index covers ACTIVE rows only, so one key can hold an ACTIVE and a FAILED
+# pin, or two FAILED pins. Every reader and key-based writer takes the same pin of them,
+# by KEY_PIN_ORDER: the ACTIVE pin, then the oldest FAILED pin, then the smallest id.
+# Each layout is seeded so that the order the rows were written in, their creation
+# times, and their ids, read alone, point at the OTHER pin in at least one case, so
+# only the full order answers every case. "meant" is the pin the order takes.
+
+LOW_ID = uuid.UUID("00000000-0000-4000-8000-000000000001")
+HIGH_ID = uuid.UUID("ffffffff-ffff-4fff-bfff-fffffffffffe")
+LATER = T0 + timedelta(minutes=1)
+
+# (name, status, created_at, id) in the order the rows are written.
+ACTIVE_AND_FAILED = {
+    "active-written-first": [("meant", "ACTIVE", T0, LOW_ID), ("other", "FAILED", LATER, HIGH_ID)],
+    "failed-written-first-older-smaller-id": [
+        ("other", "FAILED", T0, LOW_ID),
+        ("meant", "ACTIVE", LATER, HIGH_ID),
+    ],
+}
+TWO_FAILED = {
+    "older-written-second-larger-id": [
+        ("other", "FAILED", LATER, LOW_ID),
+        ("meant", "FAILED", T0, HIGH_ID),
+    ],
+    "same-time-smaller-id-written-second": [
+        ("other", "FAILED", T0, HIGH_ID),
+        ("meant", "FAILED", T0, LOW_ID),
+    ],
+}
+# A status outside ACTIVE and FAILED ranks after both, whatever its name sorts as.
+WITH_ANOTHER_STATUS = {
+    "active-beside-abandoned": [
+        ("other", "ABANDONED", T0, LOW_ID),
+        ("meant", "ACTIVE", LATER, HIGH_ID),
+    ],
+    "failed-beside-abandoned": [
+        ("other", "ABANDONED", T0, LOW_ID),
+        ("meant", "FAILED", LATER, HIGH_ID),
+    ],
+}
+ROUTES_OF = {"meant": OLD, "other": NEW}
+
+
+async def _seed_pins(layout, *, intended=None, routes=None):
+    """Write the layout's pins for KEY; answer {name: id}. `intended` and `routes`
+    map a name to that pin's value (default ACTIVE, and ROUTES_OF)."""
+    ids = {}
+    for name, status, at, row_id in layout:
+        ids[name] = await _seed(
+            KEY,
+            status,
+            routes=(routes or ROUTES_OF)[name],
+            intended=(intended or {}).get(name),
+            at=at,
+            id_=row_id,
+        )
+    return ids
+
+
+def _layouts(*tables):
+    merged = {}
+    for table in tables:
+        merged |= table
+    return pytest.mark.parametrize("layout", list(merged.values()), ids=list(merged))
+
+
+@pytest.mark.parametrize("layout", list(ACTIVE_AND_FAILED.values()), ids=list(ACTIVE_AND_FAILED))
+async def test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_active_rows(
+    layout,
+):
+    """WIRE-L3-3: the routes of the ACTIVE pin, in either write order (before #1987 the
+    string `status` descending answered the FAILED pin's)."""
+    await _seed_neighbors("FAILED", routes=NEW)
+    await _seed_pins(layout)
     async with TestSessionLocal() as s:
-        assert await get_effective_pinned_routes(s, RES, SW) == NEW
+        assert await get_effective_pinned_routes(s, RES, SW) == OLD
+
+
+@_layouts(TWO_FAILED, WITH_ANOTHER_STATUS)
+async def test_the_effective_pin_is_the_first_pin_in_the_key_order(layout):
+    await _seed_neighbors("ACTIVE", routes=NEW)
+    await _seed_pins(layout)
+    async with TestSessionLocal() as s:
+        assert await get_effective_pinned_routes(s, RES, SW) == OLD
+
+
+@_layouts(ACTIVE_AND_FAILED)
+async def test_route_needs_remove_judges_the_active_pin_of_a_key_that_also_holds_a_failed_build(
+    layout,
+):
+    """The FAILED pin is a build (intended ACTIVE), which alone answers False."""
+    await _seed_neighbors("ACTIVE")
+    await _seed_pins(layout)
+    async with TestSessionLocal() as s:
+        assert await route_needs_remove(s, RES, SW) is True
+
+
+@_layouts(TWO_FAILED)
+async def test_route_needs_remove_judges_the_oldest_of_two_failed_pins(layout):
+    """The meant pin is a pending removal (True), the other a build (False)."""
+    await _seed_neighbors("ACTIVE")
+    await _seed_pins(layout, intended={"meant": "RELEASED", "other": "ACTIVE"})
+    async with TestSessionLocal() as s:
+        assert await route_needs_remove(s, RES, SW) is True
+
+
+@_layouts(TWO_FAILED)
+async def test_possibly_installed_routes_of_two_failed_pins_are_the_oldest_pins(layout):
+    await _seed_neighbors("FAILED", routes=NEW)
+    await _seed_pins(layout)
+    async with TestSessionLocal() as s:
+        assert await possibly_installed_routes(s, RES, SW) == OLD
 
 
 async def test_the_reservation_listings_hold_only_its_rows_in_creation_order():
@@ -335,6 +440,127 @@ async def test_releasing_a_membership_answers_the_released_pin():
         row = await release_route_membership(s, RES, SW)
     assert row is not None and row.id == own
     assert (row.status, row.intended) == ("RELEASED", "RELEASED")
+
+
+# --- key-based writers on a key holding more than one live pin (issue #1987) ---------
+
+
+async def _pins(ids):
+    """{name: (status, intended, attempts, last_error, routes)} of the given pins."""
+    return await _snapshot(ids)
+
+
+@_layouts(ACTIVE_AND_FAILED)
+async def test_a_build_failure_by_key_changes_neither_pin_of_a_key_with_an_active_pin(layout):
+    """The key resolves to its ACTIVE pin, which a build failure never downgrades (the
+    #412 rule), so the FAILED pin is not written either."""
+    neighbors = await _seed_neighbors("FAILED")
+    ids = await _seed_pins(layout)
+    before = await _pins(ids | neighbors)
+    async with TestSessionLocal() as s:
+        row = await record_route_failed(s, RES, SW, NEW, 2, "configure failed", intended="ACTIVE")
+    assert row.id == ids["meant"] and row.status == "ACTIVE"
+    assert await _pins(ids | neighbors) == before
+
+
+@_layouts(ACTIVE_AND_FAILED)
+async def test_a_release_failure_by_key_is_written_on_the_active_pin_of_a_two_pin_key(layout):
+    neighbors = await _seed_neighbors("FAILED")
+    ids = await _seed_pins(layout)
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await record_route_failed(s, RES, SW, OLD, 3, "remove failed", intended="RELEASED")
+    assert row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"] == ("FAILED", "RELEASED", 3, "remove failed", OLD)
+    assert {k: v for k, v in after.items() if k != "meant"} == before
+
+
+@_layouts(TWO_FAILED)
+async def test_a_release_failure_by_key_among_failed_pins_is_written_on_the_oldest(layout):
+    neighbors = await _seed_neighbors("FAILED")
+    ids = await _seed_pins(layout)
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await record_route_failed(s, RES, SW, None, 3, "remove failed", intended="RELEASED")
+    assert row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"] == ("FAILED", "RELEASED", 3, "remove failed", OLD)
+    assert {k: v for k, v in after.items() if k != "meant"} == before
+
+
+@_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
+async def test_releasing_by_key_releases_only_the_first_pin_in_the_key_order(layout):
+    neighbors = await _seed_neighbors("ACTIVE")
+    ids = await _seed_pins(layout)
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await release_route_membership(s, RES, SW)
+    assert row is not None and row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"][:2] == ("RELEASED", "RELEASED")
+    assert {k: v for k, v in after.items() if k != "meant"} == before
+
+
+@_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
+async def test_releasing_by_row_id_releases_only_that_pin(layout):
+    """The caller names the pin it drove the removal for, here the one the key order
+    would NOT take; a pin of another key, or a released pin, named is no match."""
+    neighbors = await _seed_neighbors("ACTIVE")
+    ids = await _seed_pins(layout)
+    released = await _seed(KEY, "RELEASED")
+    before = await _pins({"meant": ids["meant"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await release_route_membership(s, RES, SW, row_id=ids["other"])
+    assert row is not None and row.id == ids["other"]
+    after = await _pins(ids | neighbors)
+    assert after["other"][:2] == ("RELEASED", "RELEASED")
+    assert {k: v for k, v in after.items() if k != "other"} == before
+    for foreign in (neighbors["other-reservation"], released):
+        async with TestSessionLocal() as s:
+            assert await release_route_membership(s, RES, SW, row_id=foreign) is None
+    assert {k: v for k, v in (await _pins(ids | neighbors)).items() if k != "other"} == before
+
+
+@_layouts(TWO_FAILED)
+async def test_a_provision_over_two_failed_pins_settles_the_oldest_active(layout):
+    neighbors = await _seed_neighbors("FAILED")
+    ids = await _seed_pins(layout)
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await record_route_active(s, RES, SW, NEW)
+    assert row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"][:2] == ("ACTIVE", "ACTIVE") and after["meant"][4] == NEW
+    assert {k: v for k, v in after.items() if k != "meant"} == before
+
+
+@_layouts(TWO_FAILED)
+async def test_a_frozen_provision_over_two_failed_pins_parks_the_oldest(layout):
+    neighbors = await _seed_neighbors("FAILED")
+    ids = await _seed_pins(layout)
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        await freeze_reservation_wiring(s, RES)
+    async with TestSessionLocal() as s:
+        row = await record_route_active(s, RES, SW, NEW)
+    assert row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"] == ("FAILED", "RELEASED", 0, FROZEN_PROVISION_PENDING_REMOVAL, OLD + NEW)
+    assert {k: v for k, v in after.items() if k != "meant"} == before
+
+
+@_layouts(TWO_FAILED)
+async def test_an_unapplied_pin_release_of_two_empty_failed_pins_releases_the_oldest(layout):
+    neighbors = await _seed_neighbors("FAILED", routes=[])
+    ids = await _seed_pins(layout, routes={"meant": [], "other": []})
+    before = await _pins({"other": ids["other"]} | neighbors)
+    async with TestSessionLocal() as s:
+        row = await release_unapplied_route_pin(s, RES, SW)
+    assert row is not None and row.id == ids["meant"]
+    after = await _pins(ids | neighbors)
+    assert after["meant"][:2] == ("RELEASED", "RELEASED")
+    assert {k: v for k, v in after.items() if k != "meant"} == before
 
 
 # --- through the real route ---------------------------------------------------------

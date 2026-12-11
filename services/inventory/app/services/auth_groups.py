@@ -18,8 +18,9 @@ import uuid
 
 import httpx
 from fastapi import HTTPException
+from herd_common import upstream_body
 from herd_common.internal_client import ForwardedAuth, call_service
-from herd_common.upstream_body import is_page_total
+from herd_common.upstream_body import is_page_total, list_walk_pages
 
 from app.config import settings
 
@@ -86,6 +87,12 @@ async def fetch_user_group_names(
 
     Raises HTTPException(503) on upstream failure. A None authorization raises
     HTTPException(500); the bearer dep on each route guarantees it's present.
+
+    The walk asks for at most `LIST_WALK_MAX_PAGES` pages (`list_walk_pages`,
+    issue #1991). When the last of them is full, does not reach a usable `total`,
+    and some wanted group is still unnamed, it answers 503 like any other failed
+    page: the groups not read cannot be told apart from groups auth no longer
+    lists, so a null name there would be a wrong answer, not a known one.
     """
     if not user_group_ids:
         return {}
@@ -101,7 +108,7 @@ async def fetch_user_group_names(
     wanted = set(user_group_ids)
     name_map: dict[uuid.UUID, str] = {}
     skip = 0
-    while True:
+    for _page in list_walk_pages():
         try:
             resp = await call_service(
                 _auth_base(),
@@ -148,3 +155,15 @@ async def fetch_user_group_names(
             or (is_page_total(total) and skip >= total)
         ):
             return name_map
+    # The bound in force, read from herd_common (the one place it is set) when it
+    # is reached, so the log line and the detail name the number of pages asked for.
+    max_pages = upstream_body.LIST_WALK_MAX_PAGES
+    logger.error(
+        "auth service group list did not end within %s pages while fetching group names",
+        max_pages,
+    )
+    raise HTTPException(
+        status_code=503,
+        detail=f"auth service group list did not end within {max_pages} pages "
+        "when fetching group names",
+    )

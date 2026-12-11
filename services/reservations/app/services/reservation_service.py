@@ -26,9 +26,11 @@ from herd_common.pagination import paginate
 from herd_common.retry import retry_with_backoff
 from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import (
+    LIST_UNENDED,
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
+    list_walk_pages,
     read_json_body,
 )
 from sqlalchemy import (
@@ -1559,6 +1561,13 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     a negative one would otherwise end the walk after the first full page. An
     absent `total` leaves only a short page to end the walk (it used to stand in as
     the count read so far, which ended the walk after the first full page too).
+
+    The walk asks for at most `LIST_WALK_MAX_PAGES` pages (`list_walk_pages`, issue
+    #1991). When the last of them is full and does not reach a `total`, it raises
+    the unusable-answer type with `list_unended`: a listing cut there and read as
+    the whole ACTIVE set would hide the forks on the pages not read, so the tick's
+    archive, heal, and missing-fork backstop are skipped (RES-FORK-15), never run
+    against part of the set.
     """
     if not settings.internal_api_token:
         return []
@@ -1566,7 +1575,7 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     skip = 0
     limit = 200
     async with httpx.AsyncClient() as client:
-        while True:
+        for _page in list_walk_pages():
             resp = await client.get(
                 f"{settings.cabling_service_url}/internal/forks",
                 params={"skip": skip, "limit": limit},
@@ -1597,6 +1606,8 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
             skip += limit
             if not page or len(page) < limit or (has_total and skip >= total):
                 break
+        else:
+            raise UpstreamBodyUnusable(LIST_UNENDED)
     return forks
 
 

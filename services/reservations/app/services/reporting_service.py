@@ -14,6 +14,7 @@ from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
+    list_walk_pages,
     read_json_body,
 )
 from sqlalchemy import select
@@ -840,7 +841,9 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     end the walk after the first full page and report that page as the fleet. An
     absent `total` leaves only the short page to end the walk. Entries inside a
     well-formed list stay lenient (`_build_fleet_section` skips one without a
-    usable id).
+    usable id). It asks for at most `LIST_WALK_MAX_PAGES` pages (200 of 500, so
+    100,000 devices; `list_walk_pages`, issue #1991): when the last is full and does
+    not reach `total`, it returns None.
     """
     if not auth_header:
         return None
@@ -849,7 +852,7 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     limit = 500
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            while True:
+            for _page in list_walk_pages():
                 resp = await client.get(
                     f"{settings.inventory_service_url}/devices",
                     params={"skip": skip, "limit": limit},
@@ -882,13 +885,12 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
                 skip += limit
                 if len(items) < limit or (has_total and len(devices) >= total):
                     break
-                if skip >= 100_000:
-                    # Safety valve: a fleet this large means something is wrong
-                    # (or reporting needs a server-side aggregation rethink).
-                    logger.warning(
-                        "fleet report device fetch aborted after %s devices", len(devices)
-                    )
-                    return None
+            else:
+                # The page bound (LIST_WALK_MAX_PAGES pages of 500, 100,000 devices;
+                # issue #1991): a fleet this large means something is wrong (or
+                # reporting needs a server-side aggregation rethink).
+                logger.warning("fleet report device fetch aborted after %s devices", len(devices))
+                return None
     except httpx.HTTPError as exc:
         logger.warning(
             "inventory service unreachable while building the fleet report (%s)",
@@ -1008,11 +1010,12 @@ async def _fetch_run_total(
 
     Returns None without a token, when execution is unreachable or answers a
     non-200, or when it answers a 200 whose body does not parse or is not an object
-    (issue #1577), or whose `total` is not an integer: a JSON number with a fraction or
-    an exponent (`7.0`) and `true` or `false` are not, though Python counts a bool as
-    an int. `label` names the count in the
-    log lines (`run-count`, `health-poll run-count`), and `unusable_action` is the
-    `action` of the line logged for a body that cannot be read.
+    (issue #1577), or whose `total` is absent or not a JSON integer at or above 0
+    (`is_page_total`, issue #1990): a negative number, a JSON number with a fraction or
+    an exponent (`7.0`), and `true` or `false` are not, though Python counts a bool as
+    an int. `label` names the count in the log lines (`run-count`, `health-poll
+    run-count`), and `unusable_action` is the `action` of the line logged, by reason
+    alone, for a body or a `total` that cannot be used.
     """
     if not auth_header:
         return None
@@ -1038,9 +1041,13 @@ async def _fetch_run_total(
         return None
     try:
         data = read_json_body(resp, expect=dict)
+        total = data.get("total")
+        if not is_page_total(total):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
         # Issue #1577: a 200 that does not parse or is not an object is the same
-        # null as an execution that cannot answer (OPS-REPORT-12).
+        # null as an execution that cannot answer (OPS-REPORT-12); so is one whose
+        # `total` is not a count (issue #1990).
         logger.warning(
             "execution %s answered a body that could not be read (%s)",
             label,
@@ -1048,8 +1055,7 @@ async def _fetch_run_total(
             extra={"action": unusable_action, "reason": exc.reason},
         )
         return None
-    total = data.get("total")
-    return total if isinstance(total, int) and not isinstance(total, bool) else None
+    return total
 
 
 async def fetch_execution_run_count(

@@ -85,7 +85,7 @@ Four small state machines live here. Only this section states their transitions.
 | (none), `ACTIVE`, or `FAILED` | `FAILED`, intended `RELEASED`, attempts 0 | a build failure written by `record_l1_failed`, `record_l2_failed`, `record_route_failed` (reconcile path) or `record_route_reconcile_failed` | wiring frozen, read in the write's own statement; L1 and L2: a retryable reason; L2: a real allocation; from `ACTIVE` only `record_route_reconcile_failed` | nothing | WIRE-LEDGER-17 |
 | `FAILED`, intended `ACTIVE` | `FAILED`, intended `RELEASED` | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` at terminal teardown | the row is still `FAILED`; L2: still intended `ACTIVE`, read under its row lock | nothing | WIRE-TEARDOWN-6 |
 | `ACTIVE` | `ACTIVE` (new route list) | `record_route_reconciled` | routes unchanged since the delta was computed; wiring not frozen | nothing | WIRE-LEDGER-14 |
-| `ACTIVE` or `FAILED` | `RELEASED` | `release_l1_connection`, `release_l2_membership`, `release_route_membership` after a successful removal or a settlement | row is this reservation's, not RELEASED; L2: read `FOR UPDATE`; after a removal, not a row `settle_undone_join` took; given the allocation the caller acted on, only a row on that allocation; with no driver call, only a `FAILED` row | nothing | WIRE-LEDGER-9, WIRE-VLAN-4 |
+| `ACTIVE` or `FAILED` | `RELEASED` | `release_l1_connection`, `release_l2_membership`, `release_route_membership` after a successful removal or a settlement | row is this reservation's, not RELEASED; L3: given the pin its caller drove, only that pin, otherwise the key's first pin in the WIRE-L3-21 order; L2: read `FOR UPDATE`; after a removal, not a row `settle_undone_join` took; given the allocation the caller acted on, only a row on that allocation; with no driver call, only a `FAILED` row | nothing | WIRE-LEDGER-9, WIRE-VLAN-4, WIRE-L3-23 |
 | `ACTIVE` | `RELEASED` | `record_l1_connect` of another reservation | same switch and canonical pair | nothing | WIRE-LEDGER-11 |
 | `FAILED`, intended `RELEASED` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`, read from the locked row): instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
 
@@ -1421,13 +1421,14 @@ removes exactly that when the switch is no longer needed.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l3_adjacency`, `_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_provisions_pinned_routes_on_first_adjacency`, `test_reconcile_deprovisions_on_last_adjacency_lost`, `test_reconcile_multi_hop_shared_adjacency_keeps_routes_until_last_hop`); `tests/integration/test_l3_reconcile.py` (`test_l3_routes_provision_on_gained_adjacency_and_release_on_lost`, `test_l3_shared_adjacency_keeps_routes_until_last_hop_leaves`)
 - **WIRE-L3-3.** A provision installs the fork's routing intent for the switch when there
-  is any; otherwise the routes of this reservation's existing non-RELEASED pin (ACTIVE
-  before FAILED) when that row records any; otherwise the `routes` of the switch's latest
+  is any; otherwise the routes of this reservation's existing non-RELEASED pin (the first
+  in the key order of WIRE-L3-21, so ACTIVE before FAILED) when that row records any;
+  otherwise the `routes` of the switch's latest
   config version. A row that records no routes is a drive-gate or route-limit refusal
   recorded before anything was applied, not an applied empty set, so it falls back to
   the config (ADR 0014 amendment for issue #1004). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l3_adjacency`); `services/execution/app/services/route_service.py` (`get_effective_pinned_routes`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_precedence_intent_beats_config_on_first_adjacency`, `test_precedence_no_intent_still_falls_back_to_config`, `test_precedence_decided_per_switch_in_one_reconcile`, `test_reconcile_reuses_pinned_set_not_edited_config_on_reprovision`, `test_refused_intent_then_removed_save_drives_the_configured_routes`, `test_refused_intent_then_fixed_save_drives_the_intent`, `test_failed_intent_provision_then_intent_removed_keeps_that_set_not_config`); `services/execution/tests/test_route_service.py` (`test_get_effective_pinned_routes_is_none_for_a_failed_row_with_no_routes`, `test_get_effective_pinned_routes_still_returns_a_failed_rows_routes`); `tests/integration/test_l3_intent_execution.py` (`test_reservation_with_intent_provisions_exactly_the_intent`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_precedence_intent_beats_config_on_first_adjacency`, `test_precedence_no_intent_still_falls_back_to_config`, `test_precedence_decided_per_switch_in_one_reconcile`, `test_reconcile_reuses_pinned_set_not_edited_config_on_reprovision`, `test_refused_intent_then_removed_save_drives_the_configured_routes`, `test_refused_intent_then_fixed_save_drives_the_intent`, `test_failed_intent_provision_then_intent_removed_keeps_that_set_not_config`); `services/execution/tests/test_route_service.py` (`test_get_effective_pinned_routes_is_none_for_a_failed_row_with_no_routes`, `test_get_effective_pinned_routes_still_returns_a_failed_rows_routes`); `services/execution/tests/test_route_ledger_predicates.py` (`test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_active_rows`); `tests/integration/test_l3_intent_execution.py` (`test_reservation_with_intent_provisions_exactly_the_intent`)
 - **WIRE-L3-4.** A switch for which that rule yields no routes is not provisioned and no
   pin is written; a FAILED row for it that records no routes is released with no driver
   call, unless a retry channel holds its drive claim. `_apply_l3_adjacency` drives and
@@ -1575,6 +1576,49 @@ removes exactly that when the switch is no longer needed.
   limit, the switch leaving the fork's wiring, or the teardown settles it. \
   Enforced in: `services/common/herd_common/l3_route_limit.py` (`MAX_ROUTES_PER_SWITCH`, `route_limit_exceeded`, `distinct_route_count`); `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`, `_apply_l3_adjacency`, `_l3_route_set_over_limit`, `L3_TOO_MANY_ROUTES_REASON`) \
   Pinned by: `services/common/tests/test_l3_route_limit.py` (`test_the_limit_is_the_owners_one_thousand`, `test_at_the_limit_is_allowed_and_one_over_is_refused`, `test_distinct_route_count_counts_a_duplicate_once`, `test_distinct_route_count_uses_the_shared_identity_not_raw_dicts`, `test_limit_plus_duplicates_is_still_at_the_limit`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_gate_refuses_an_over_limit_stored_intent_with_no_driver_call_or_read`, `test_gate_refuses_an_over_limit_delta_and_keeps_the_previous_pin`, `test_gate_passes_an_intent_at_the_limit_counting_a_duplicate_once`, `test_configured_routes_over_the_limit_are_refused_with_no_driver_call`, `test_configured_routes_at_the_limit_drive_once_each_even_when_duplicated`, `test_a_retry_refuses_a_pin_stored_over_the_limit_and_keeps_it`, `test_a_reconcile_refusal_keeps_the_routes_a_failed_row_records`, `test_a_retry_refusal_writes_nothing_on_a_row_parked_since_it_was_planned`, `test_a_retry_refusal_writes_nothing_on_a_row_another_pass_holds`, `test_a_retry_refusal_writes_nothing_on_a_row_released_since_and_inserts_none`, `test_the_route_limit_refusal_comes_before_the_residue_read_claim_and_load`, `test_a_reconcile_route_limit_refusal_after_the_freeze_keeps_the_teardown_park`)
+- **WIRE-L3-21.** One (reservation, switch) key can hold more than one non-RELEASED pin,
+  since the one-pin index covers ACTIVE rows only (WIRE-LEDGER-3): an ACTIVE and a FAILED
+  pin, or two FAILED pins. Every pick of one pin of a key in `route_service` takes the
+  first in one order, `KEY_PIN_ORDER`: the ACTIVE pin, then a FAILED pin, then a pin in any other
+  status, by an explicit rank and never by the string order of the status names; pins
+  of one rank oldest first by `created_at`, then by the smaller `id`, so the answer is
+  the same row on every run. So the effective pin (WIRE-L3-3), the deprovision gate
+  (WIRE-L3-5), and the possibly installed routes (WIRE-L3-19) of a key holding an ACTIVE
+  and a FAILED pin are read from the ACTIVE pin, and the terminal teardown's deprovision
+  of that ACTIVE pin removes its own routes (#1987). The retry channel does not follow
+  the order: `_reattempt_l3_rows` maps a switch to the last pin it loaded, so with two
+  FAILED pins of one key each removal's release and failure write name that pin by id,
+  not the pin the removal was for. Known gap, see #2007. \
+  Enforced in: `services/execution/app/services/route_service.py` (`PIN_STATUS_RANK`, `KEY_PIN_ORDER`, `get_effective_pinned_routes`, `route_needs_remove`, `possibly_installed_routes`) \
+  Pinned by: `services/execution/tests/test_route_ledger_predicates.py` (`test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_active_rows`, `test_the_effective_pin_is_the_first_pin_in_the_key_order`, `test_route_needs_remove_judges_the_active_pin_of_a_key_that_also_holds_a_failed_build`, `test_route_needs_remove_judges_the_oldest_of_two_failed_pins`, `test_possibly_installed_routes_of_two_failed_pins_are_the_oldest_pins`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_of_a_key_with_an_active_and_a_failed_pin_removes_both_pins_routes`); `services/execution/tests/test_route_pin_key_order_live_pg.py` (`test_the_readers_take_the_first_pin_in_the_key_order`)
+- **WIRE-L3-22.** Every key-based writer that takes one pin of a key takes the first in
+  the WIRE-L3-21 order: `record_route_failed` without a row id, `release_route_membership`
+  without a row id, the FAILED-pin flip and the frozen park of `record_route_active`, and
+  `release_unapplied_route_pin` (of the unclaimed FAILED pins, read `FOR UPDATE`, and
+  released only when it records no routes). So a
+  build failure by key on a key holding an ACTIVE pin changes no pin of the key (the
+  WIRE-LEDGER rule that a build failure never downgrades an ACTIVE row), a release
+  failure by key is written on the ACTIVE pin, and a release by key releases the ACTIVE
+  pin; a FAILED pin beside it is left as it is. Of two FAILED pins the oldest is the one
+  written, flipped, parked, or released. \
+  Enforced in: `services/execution/app/services/route_service.py` (`KEY_PIN_ORDER`, `record_route_failed`, `release_route_membership`, `record_route_active`, `release_unapplied_route_pin`) \
+  Pinned by: `services/execution/tests/test_route_ledger_predicates.py` (`test_a_build_failure_by_key_changes_neither_pin_of_a_key_with_an_active_pin`, `test_a_release_failure_by_key_is_written_on_the_active_pin_of_a_two_pin_key`, `test_a_release_failure_by_key_among_failed_pins_is_written_on_the_oldest`, `test_releasing_by_key_releases_only_the_first_pin_in_the_key_order`, `test_a_provision_over_two_failed_pins_settles_the_oldest_active`, `test_a_frozen_provision_over_two_failed_pins_parks_the_oldest`, `test_an_unapplied_pin_release_of_two_empty_failed_pins_releases_the_oldest`); `services/execution/tests/test_route_pin_key_order_live_pg.py` (`test_a_build_failure_by_key_changes_neither_pin_of_a_key_with_an_active_pin`, `test_a_release_failure_by_key_is_written_on_the_first_pin_in_the_key_order`, `test_a_release_by_key_takes_the_first_pin_and_by_row_id_exactly_that_pin`, `test_a_provision_over_two_failed_pins_settles_the_oldest_active`, `test_an_unapplied_pin_release_of_two_empty_failed_pins_releases_the_oldest`)
+- **WIRE-L3-23.** After a successful deprovision the shared apply releases, by its id,
+  the pin the deprovision item carries (a pin the terminal teardown parked) or else the
+  pin a retry loaded, and only for neither (the reconcile's deprovisions, the teardown's
+  ACTIVE pins) the key's first pin; the terminal teardown releases a parked pin that
+  records no routes by its id too. So on a key
+  that also holds an ACTIVE pin, a retry's removal of a FAILED pin releases the FAILED
+  pin and leaves the ACTIVE pin as it was, and the teardown's ACTIVE pin keeps its own
+  deprovision, which when it alone fails leaves that pin FAILED intended `RELEASED` with
+  its routes (#1987). The deprovision gate and the failure writes of a teardown
+  deprovision stay key-based (WIRE-L3-21, WIRE-L3-22). When a key holds an ACTIVE pin and
+  a parked FAILED pin, both removals fail, and the ACTIVE pin is the older, the second
+  failure write takes the oldest FAILED pin of the key, which is by then the former ACTIVE
+  pin, and replaces that pin's routes with the parked pin's, so the former ACTIVE pin's
+  routes are recorded on no row. Known gap, see #2007. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_teardown_ledger_rows`); `services/execution/app/services/route_service.py` (`release_route_membership`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_releases_a_parked_pin_with_no_routes_by_its_id_not_the_active_pin`, `test_teardown_releases_the_parked_pin_its_removal_was_for_when_the_active_pins_failed`, `test_a_release_retry_on_a_key_that_also_holds_an_active_pin_releases_the_retried_pin`); `services/execution/tests/test_route_ledger_predicates.py` (`test_releasing_by_row_id_releases_only_that_pin`)
 
 **Out of scope.** What makes routing intent valid at save time (`topology.md`); config
 versions (`device-configuration.md`).
@@ -2537,6 +2581,9 @@ that schema, each seeding foreign rows and asserting them unchanged. The SR Linu
 driver's `created` answers were run against the NOS lab node
 (`tests/nos_lab/test_srl_l2_driver_live.py`); its via-stack test and the mock-stack
 integration test were not run.
+The key order of WIRE-L3-21 and WIRE-L3-22 (issue #1987) has the live-Postgres suite
+`test_route_pin_key_order_live_pg.py`, run on a throwaway Postgres 16 migrated to head,
+seeding foreign pins and asserting every row it does not own unchanged.
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 
@@ -2685,6 +2732,17 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   - A replica on code from before this change records a lost join with no undo, so
     during a rolling deploy its lost joins leave the port in the released number as
     before.
+- Issue #2007: one (reservation, switch) key can hold an ACTIVE and a FAILED route pin
+  at once when two execution replicas handle one reservation's wiring at the same time,
+  since the one-pin index covers ACTIVE rows only (WIRE-LEDGER-3); a double teardown
+  failure then loses the ACTIVE pin's routes from the ledger (WIRE-L3-23), and the
+  retry's map of a switch to one pin names the wrong pin (WIRE-L3-21).
+- Issue #2008: `record_route_failed` by key reads the key's live pin and then sets it
+  through the ORM with no condition on the status it read, so a pin flipped ACTIVE or
+  RELEASED in between is written back FAILED (WIRE-L3-22).
+- Issue #2009: the L1 and L2 ledgers take an unordered first row of a key's live rows,
+  so a key holding two live rows is read and written arbitrarily; only the L3 ledger has
+  the order of WIRE-L3-21.
 
 ### Limits by decision
 

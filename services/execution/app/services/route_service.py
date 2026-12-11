@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from herd_common.l3_route_identity import route_identity_key
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +46,18 @@ FROZEN_PROVISION_PENDING_REMOVAL = "routes landed after wiring freeze; pending r
 # should it fail, the release-direction retry channels, which run while frozen) removes
 # its recorded routes. Deliberately outside the non-retryable prefixes.
 TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
+
+# Issue #1987: the one order a key's (reservation, switch) pins are ranked in wherever a
+# reader or a key-based writer takes one of them. One key can hold an ACTIVE and a
+# FAILED pin at once (the one-pin index covers ACTIVE rows only), and this order decides
+# which one is meant: the ACTIVE pin, then a FAILED pin, then a pin in any other status,
+# by an explicit rank rather than the string order of the status names, so a status
+# added or renamed later cannot reorder ACTIVE and FAILED. Pins of one rank go oldest
+# first (`created_at`, the order every reservation listing here uses), then by `id`,
+# which is unique, so the same pin is taken on every run, also for two pins created in
+# one second (SQLite's clock) or in one transaction (Postgres's `now()`).
+PIN_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=RouteAssignment.status, else_=2)
+KEY_PIN_ORDER = (PIN_STATUS_RANK, RouteAssignment.created_at.asc(), RouteAssignment.id.asc())
 
 
 def _route_key(route: dict) -> str:
@@ -156,6 +168,10 @@ async def record_route_active(
     the ledger), so it is parked FAILED intended RELEASED
     (FROZEN_PROVISION_PENDING_REMOVAL) for the release-direction retry channels, which
     run while frozen and drive the route removal with the pinned set.
+
+    Issue #1987: with more than one FAILED pin for the key (or, frozen, more than one
+    non-RELEASED one), the pin flipped or parked is the first in `KEY_PIN_ORDER`, the
+    oldest; the others are left as they are.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -177,11 +193,13 @@ async def record_route_active(
         row = (
             (
                 await db.execute(
-                    select(RouteAssignment).where(
+                    select(RouteAssignment)
+                    .where(
                         RouteAssignment.reservation_id == res_uuid,
                         RouteAssignment.device_id == dev_uuid,
                         RouteAssignment.status != "RELEASED",
                     )
+                    .order_by(*KEY_PIN_ORDER)
                 )
             )
             .scalars()
@@ -223,11 +241,13 @@ async def record_route_active(
     reusable = (
         (
             await db.execute(
-                select(RouteAssignment).where(
+                select(RouteAssignment)
+                .where(
                     RouteAssignment.reservation_id == res_uuid,
                     RouteAssignment.device_id == dev_uuid,
                     RouteAssignment.status == "FAILED",
                 )
+                .order_by(*KEY_PIN_ORDER)
             )
         )
         .scalars()
@@ -693,6 +713,14 @@ async def record_route_failed(
     read inside the UPDATE or INSERT itself (`wiring_due.frozen_build_failure_values`).
     The stored routes are written as before. A release failure and every write on a reservation
     that is not frozen are unchanged; the row-id path is unchanged.
+
+    Issue #1987, the key-based path: the key resolves to its first non-RELEASED pin in
+    `KEY_PIN_ORDER`, the pin `get_effective_pinned_routes` answers. When the key holds
+    an ACTIVE and a FAILED pin, that is the ACTIVE one, exactly as if it were the only
+    pin: a build failure changes nothing (the #412 rule above) and a release failure is
+    written on the ACTIVE pin, whose routes are the ones installed. The FAILED pin is
+    left as it is either way. Before #1987 the pin taken was whichever the database
+    returned first.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -715,11 +743,13 @@ async def record_route_failed(
     row = (
         (
             await db.execute(
-                select(RouteAssignment).where(
+                select(RouteAssignment)
+                .where(
                     RouteAssignment.reservation_id == res_uuid,
                     RouteAssignment.device_id == dev_uuid,
                     RouteAssignment.status != "RELEASED",
                 )
+                .order_by(*KEY_PIN_ORDER)
             )
         )
         .scalars()
@@ -789,6 +819,8 @@ async def release_route_membership(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
     device_id: uuid.UUID | str,
+    *,
+    row_id: uuid.UUID | None = None,
 ) -> RouteAssignment | None:
     """Flip this reservation's non-RELEASED pin for a switch to RELEASED after clean removal.
 
@@ -798,23 +830,23 @@ async def release_route_membership(
     mirror of record_route_active's reusable-FAILED flip, and the adjacency-aware release
     the phase-5 reconcile drives when a switch leaves the intended set (mirror of
     release_l2_membership).
+
+    Issue #1987: `row_id` narrows the match to the pin the caller drove the removal for
+    (a retry's pin, or a pin the terminal teardown parked); without it the key resolves
+    to its first non-RELEASED pin in `KEY_PIN_ORDER`, the ACTIVE one when the key holds
+    an ACTIVE and a FAILED pin. Either way exactly one pin is released.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
 
-    row = (
-        (
-            await db.execute(
-                select(RouteAssignment).where(
-                    RouteAssignment.reservation_id == res_uuid,
-                    RouteAssignment.device_id == dev_uuid,
-                    RouteAssignment.status != "RELEASED",
-                )
-            )
-        )
-        .scalars()
-        .first()
+    stmt = select(RouteAssignment).where(
+        RouteAssignment.reservation_id == res_uuid,
+        RouteAssignment.device_id == dev_uuid,
+        RouteAssignment.status != "RELEASED",
     )
+    if row_id is not None:
+        stmt = stmt.where(RouteAssignment.id == row_id)
+    row = (await db.execute(stmt.order_by(*KEY_PIN_ORDER))).scalars().first()
     if row is None:
         return None
     row.status = "RELEASED"
@@ -934,15 +966,20 @@ async def route_needs_remove(
     terminal teardown parks such a row intended RELEASED first (TEARDOWN_PENDING_REMOVAL),
     the reconcile's stale-build settlement parks it the same way, and a provision over it
     removes the routes its new intent drops (possibly_installed_routes).
+
+    The pin judged is the key's first non-RELEASED pin in `KEY_PIN_ORDER` (issue #1987),
+    so a key holding an ACTIVE pin answers true whatever FAILED pin it also holds.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
     result = await db.execute(
-        select(RouteAssignment.status, RouteAssignment.intended).where(
+        select(RouteAssignment.status, RouteAssignment.intended)
+        .where(
             RouteAssignment.reservation_id == res_uuid,
             RouteAssignment.device_id == dev_uuid,
             RouteAssignment.status != "RELEASED",
         )
+        .order_by(*KEY_PIN_ORDER)
     )
     row = result.first()
     if row is None:
@@ -962,18 +999,21 @@ async def possibly_installed_routes(
     reconcile, or removal may have left on the switch. A provision drives remove_route for
     the ones its own route set does not name before it configures that set, so a rebuild
     never forgets them. Empty when there is no FAILED row (a fresh provision, or an
-    ACTIVE pin, which a provision never targets).
+    ACTIVE pin, which a provision never targets). With more than one FAILED pin for the
+    key, the first in `KEY_PIN_ORDER`, the oldest (issue #1987).
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
     row = (
         (
             await db.execute(
-                select(RouteAssignment).where(
+                select(RouteAssignment)
+                .where(
                     RouteAssignment.reservation_id == res_uuid,
                     RouteAssignment.device_id == dev_uuid,
                     RouteAssignment.status == "FAILED",
                 )
+                .order_by(*KEY_PIN_ORDER)
             )
         )
         .scalars()
@@ -1002,6 +1042,11 @@ async def get_effective_pinned_routes(
     applied empty set, and the caller falls back to the configured routes exactly as
     for a fresh provision (ADR 0014 Decision 2). Addendum X4's "keeps its applied set"
     needs an applied set.
+
+    The pin read is the key's first non-RELEASED pin in `KEY_PIN_ORDER` (issue #1987):
+    when the key holds an ACTIVE and a FAILED pin, the ACTIVE pin's routes, so the
+    terminal teardown removes what that pin installed; among FAILED pins, the oldest.
+    Before #1987 the order was the string `status` descending, which put FAILED first.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -1014,7 +1059,7 @@ async def get_effective_pinned_routes(
                     RouteAssignment.device_id == dev_uuid,
                     RouteAssignment.status != "RELEASED",
                 )
-                .order_by(RouteAssignment.status.desc())  # ACTIVE before FAILED
+                .order_by(*KEY_PIN_ORDER)  # ACTIVE before FAILED, then oldest
             )
         )
         .scalars()
@@ -1047,7 +1092,8 @@ async def release_unapplied_route_pin(
     wins, and None comes back. A row a retry channel holds a live drive claim on (issue
     #817) is left alone the same way. `row_id` (the retry channel's row identity, issue #814)
     narrows the match to the very row the caller loaded; without it the match is this
-    reservation's non-RELEASED row for the switch.
+    reservation's non-RELEASED row for the switch, the first unclaimed FAILED one in
+    `KEY_PIN_ORDER`, the oldest (issue #1987).
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -1059,7 +1105,7 @@ async def release_unapplied_route_pin(
     )
     if row_id is not None:
         stmt = stmt.where(RouteAssignment.id == row_id)
-    row = (await db.execute(stmt.with_for_update())).scalars().first()
+    row = (await db.execute(stmt.order_by(*KEY_PIN_ORDER).with_for_update())).scalars().first()
     if row is None or row.routes:
         await db.rollback()
         return None
