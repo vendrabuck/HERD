@@ -24,11 +24,11 @@ from __future__ import annotations
 import math
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from herd_common.activity import ActivityEvent
 from herd_common.timeutil import to_utc_instant
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -212,6 +212,146 @@ def activity_figures(
         active_device_hours=sum(d.active_hours for d in devices),
         devices=devices,
     )
+
+
+def ceil_hour(at: datetime) -> datetime:
+    """The first UTC hour boundary at or after `at`; in the last hour of year 9999,
+    which has no next boundary, the latest representable instant, which no hour
+    bucket starts at or after."""
+    at = to_utc_instant(at)
+    bucket = hour_bucket(at)
+    if bucket == at:
+        return bucket
+    try:
+        return bucket + HOUR
+    except OverflowError:
+        return datetime.max.replace(tzinfo=timezone.utc)
+
+
+def window_in_report(
+    window: MeasuredWindow | None, report_start: datetime, report_end: datetime
+) -> MeasuredWindow | None:
+    """The hours of `window` that a report over `[report_start, report_end)` counts
+    (OPS-REPORT-19): an hour of `H` counts when the instant it starts lies in
+    `[report_start, report_end)`. None when no hour of `H` does. The answer's `hours`
+    and `first_hour` describe those hours; its `start` and `end` are `W`'s own."""
+    if window is None:
+        return None
+    first = max(window.first_hour, ceil_hour(report_start))
+    # H's last hour starts before W's end; an hour starting at or after the report's
+    # end is out.
+    stop = min(window.end, to_utc_instant(report_end))
+    if first >= stop:
+        return None
+    return MeasuredWindow(
+        start=window.start,
+        end=window.end,
+        first_hour=first,
+        hours=math.ceil((stop - first) / HOUR),
+    )
+
+
+def _ledger_counts_query(*, hour_from: datetime, hour_to: datetime):
+    """The grouped ledger read the list and the report share: per (reservation,
+    device), the rows with an hour in `[hour_from, hour_to)` that also start before
+    the reservation's real end, with their latest `last_at`.
+
+    The real end is applied in SQL against the reservation's own columns, joined on
+    its primary key, so a row is counted exactly when its hour is in `H`
+    (RES-ACTIVITY-7) once `hour_from` is at or after the hour of `since` and `hour_to`
+    is at or before `now`: the ledger has no row before the hour of `start_time`, since
+    an event is written only inside the real window (RES-ACTIVITY-2, RES-ACTIVITY-3)
+    and `start_time` never changes (RES-PATCH-5). The current device set is applied by
+    `activity_figures`."""
+    ledger = DeviceActivityHour
+    return (
+        select(
+            ledger.reservation_id,
+            ledger.device_id,
+            func.count(),
+            func.max(ledger.last_at),
+        )
+        .join(Reservation, Reservation.id == ledger.reservation_id)
+        .where(ledger.hour_start >= hour_from)
+        .where(ledger.hour_start < hour_to)
+        .where(ledger.hour_start < Reservation.end_time)
+        .where(or_(Reservation.ended_at.is_(None), ledger.hour_start < Reservation.ended_at))
+        .group_by(ledger.reservation_id, ledger.device_id)
+    )
+
+
+LedgerByReservation = dict[uuid.UUID, dict[uuid.UUID, tuple[int, datetime | None]]]
+
+
+def _by_reservation(rows) -> LedgerByReservation:
+    out: LedgerByReservation = {}
+    for reservation_id, device_id, count, last in rows:
+        out.setdefault(reservation_id, {})[device_id] = (count, last)
+    return out
+
+
+async def page_activity(
+    db: AsyncSession, reservations: list[Reservation], *, now: datetime
+) -> tuple[datetime | None, dict[uuid.UUID, ActivityFigures]]:
+    """`since` and the figures of every reservation of a list page at `now`
+    (RES-ACTIVITY-10): the ledger start read, then ONE grouped ledger read over the
+    page's reservation ids, never one per row; none when no row of the page is
+    measured. Each reservation's figures are exactly what `reservation_activity`
+    answers for it."""
+    since = await ledger_start(db)
+    windows = {
+        r.id: measured_window(
+            status=r.status,
+            start_time=r.start_time,
+            end_time=r.end_time,
+            ended_at=r.ended_at,
+            since=since,
+            now=now,
+        )
+        for r in reservations
+    }
+    measured_ids = [rid for rid, window in windows.items() if window is not None]
+    ledger: LedgerByReservation = {}
+    if measured_ids and since is not None:
+        rows = await db.execute(
+            _ledger_counts_query(hour_from=hour_bucket(since), hour_to=to_utc_instant(now)).where(
+                DeviceActivityHour.reservation_id.in_(measured_ids)
+            )
+        )
+        ledger = _by_reservation(rows)
+    figures = {
+        r.id: activity_figures(
+            [uuid.UUID(str(d)) for d in r.device_ids], windows[r.id], ledger.get(r.id, {})
+        )
+        for r in reservations
+    }
+    return since, figures
+
+
+async def report_ledger(
+    db: AsyncSession,
+    *,
+    report_start: datetime,
+    report_end: datetime,
+    since: datetime,
+    now: datetime,
+    statuses: frozenset[ReservationStatus],
+) -> LedgerByReservation:
+    """The ledger rows a report over `[report_start, report_end)` counts (OPS-REPORT-19),
+    grouped by reservation and device, in ONE read of the window's hours (the
+    `hour_start` index): the rows whose hour starts in the report window, at or after
+    the hour of `since`, before `now`, and before the reservation's real end, of the
+    reservations in `statuses`."""
+    hour_from = max(ceil_hour(report_start), hour_bucket(since))
+    hour_to = min(to_utc_instant(report_end), to_utc_instant(now))
+    if hour_from >= hour_to or not statuses:
+        return {}
+    rows = await db.execute(
+        _ledger_counts_query(hour_from=hour_from, hour_to=hour_to).where(
+            Reservation.status.in_(sorted(statuses, key=lambda s: s.value))
+        )
+    )
+    return _by_reservation(rows)
 
 
 async def ledger_start(db: AsyncSession) -> datetime | None:

@@ -84,6 +84,28 @@ export interface DevicePurposeBucket {
   transit_device_hours?: number;
 }
 
+// One user, group, or device row of the report's activity section (issue #1946,
+// OPS-REPORT-18 to OPS-REPORT-21). Every figure is a sum over the row's
+// reservations; `cancelled_device_hours` is the R of those cancelled after their
+// start, counted to the cancel, which may have been held and never activated.
+// `id` is null only for the Ungrouped group.
+export interface ActivityReportRow {
+  id: string | null;
+  name: string;
+  active_device_hours: number;
+  reserved_device_hours: number;
+  declared_long_running_device_hours: number;
+  cancelled_device_hours: number;
+}
+
+export interface ActivityReportSection {
+  since: string | null;
+  scope: string;
+  by_user: ActivityReportRow[];
+  by_group: ActivityReportRow[];
+  by_device: ActivityReportRow[];
+}
+
 export interface UtilizationReport {
   window_start: string;
   window_end: string;
@@ -118,6 +140,9 @@ export interface UtilizationReport {
   // false means the transit_* fields on both are all zero. Optional: absent
   // on a backend build that predates phase 3 (treat as phase-1 semantics).
   transit_included?: boolean;
+  // Issue #1946: reserved against active device-hours through HERD. Optional:
+  // absent on a backend build that predates the section, which then hides.
+  activity?: ActivityReportSection | null;
 }
 
 export interface UtilizationQuery {

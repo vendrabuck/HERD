@@ -549,3 +549,195 @@ def test_the_per_event_write_costs_cpu_time_linear_in_the_events():
         asyncio.run(_teardown())
     assert n == 1000
     assert max(ratios) <= 20, (times, ratios)
+
+
+async def _seed_dense(sessions, user_id, base, *, status=ReservationStatus.COMPLETED):
+    """_DENSE_RESERVATIONS reservations of `user_id`, back to back from `base`, each of
+    one device and _DENSE_HOURS hours, with a ledger row in every hour."""
+    rids = [uuid.uuid4() for _ in range(_DENSE_RESERVATIONS)]
+    async with sessions() as s:
+        s.add_all(
+            Reservation(
+                id=rid,
+                user_id=user_id,
+                owner_name="live",
+                device_ids=[uuid.uuid4()],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="activity live surfaces",
+                start_time=base + timedelta(hours=_DENSE_HOURS * i),
+                end_time=base + timedelta(hours=_DENSE_HOURS * (i + 1)),
+                status=status,
+            )
+            for i, rid in enumerate(rids)
+        )
+        await s.flush()
+        await s.execute(
+            text(
+                "INSERT INTO device_activity_hours (reservation_id, device_id,"
+                " hour_start, first_at, last_at) SELECT r.id, d.device_id, r.start_time"
+                " + g * interval '1 hour', r.start_time + g * interval '1 hour',"
+                " r.start_time + g * interval '1 hour' FROM reservations r JOIN"
+                " reservation_devices d ON d.reservation_id = r.id CROSS JOIN"
+                " generate_series(0, :last) g WHERE r.user_id = :u"
+            ),
+            {"u": user_id, "last": _DENSE_HOURS - 1},
+        )
+        await s.commit()
+    async with sessions() as s:
+        await s.execute(text("ANALYZE reservations, reservation_devices, device_activity_hours"))
+        await s.commit()
+    return rids
+
+
+async def _explain_ledger_reads(pg_engine, run) -> list[str]:
+    """Run `run(session)`, capture every statement it sends that reads the ledger, and
+    return each one's plan, explained with its own parameters."""
+    from sqlalchemy import event as sa_event
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    sent: list[tuple[str, tuple]] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "device_activity_hours" in statement:
+            sent.append((statement, tuple(parameters)))
+
+    sa_event.listen(pg_engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        async with sessions() as s:
+            await run(s)
+            await s.rollback()
+    finally:
+        sa_event.remove(pg_engine.sync_engine, "before_cursor_execute", capture)
+    plans = []
+    async with pg_engine.connect() as conn:
+        for statement, parameters in sent:
+            rows = await conn.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+            plans.append("\n".join(r[0] for r in rows))
+        await conn.rollback()
+    return plans
+
+
+async def test_a_list_page_reads_the_ledger_once_by_the_primary_key(pg_engine):
+    """Issue #1946, RES-ACTIVITY-10, on the dense ledger: the list's figures for a page
+    of 50 reservations are ONE ledger read, served by the ledger's primary key (its
+    leading column is the reservation), never a sequential scan of the ledger; and each
+    reservation's figures equal `reservation_activity`'s on the real `timestamptz` and
+    status enum."""
+    from app.services.activity_service import page_activity
+    from sqlalchemy import select
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2024, 1, 1, tzinfo=UTC)
+    now = base + timedelta(hours=_DENSE_HOURS * _DENSE_RESERVATIONS + 1)
+    since = None
+    try:
+        await _seed_dense(sessions, user_id, base)
+        async with sessions() as s:
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            page = (
+                await s.scalars(
+                    select(Reservation.id)
+                    .where(Reservation.user_id == user_id)
+                    .order_by(Reservation.start_time)
+                    .offset(1000)
+                    .limit(50)
+                )
+            ).all()
+            await s.commit()
+
+        async def _page(s):
+            rows = [await s.get(Reservation, rid) for rid in page]
+            return rows, await page_activity(s, rows, now=now)
+
+        plans = await _explain_ledger_reads(pg_engine, _page)
+        assert len(plans) == 1, plans
+        (plan,) = plans
+        assert "Seq Scan on device_activity_hours" not in plan, plan
+        assert "device_activity_hours_pkey" in plan, plan
+        async with sessions() as s:
+            rows, (got_since, figures) = await _page(s)
+            assert got_since == base
+            assert len(rows) == 50
+            for row in rows:
+                _since, own = await reservation_activity(s, row, now=now)
+                mine = figures[row.id]
+                assert (mine.reserved_device_hours, mine.active_device_hours) == (
+                    own.reserved_device_hours,
+                    own.active_device_hours,
+                )
+                assert (mine.reserved_device_hours, mine.active_device_hours) == (
+                    _DENSE_HOURS,
+                    _DENSE_HOURS,
+                )
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)
+
+
+async def test_the_report_reads_a_windows_ledger_once_by_the_hour_index(pg_engine):
+    """Issue #1946, OPS-REPORT-19, on the dense ledger: the report's activity section
+    reads the ledger in ONE statement, served by `ix_device_activity_hours_hour_start`
+    over the window's hours, never a sequential scan of the ledger; and its user row
+    equals a count straight from the table: every hour of the window that starts in
+    `[start, end)`, here 50 whole reservations' hours."""
+    from app.services.reporting_service import build_utilization_report
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2023, 1, 1, tzinfo=UTC)
+    report_start = base + timedelta(hours=_DENSE_HOURS * 1500)
+    report_end = report_start + timedelta(hours=_DENSE_HOURS * 50)
+    now = base + timedelta(hours=_DENSE_HOURS * _DENSE_RESERVATIONS + 1)
+    since = None
+    try:
+        await _seed_dense(sessions, user_id, base)
+        async with sessions() as s:
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            await s.commit()
+
+        async def _report(s):
+            return await build_utilization_report(
+                s,
+                report_start,
+                report_end,
+                [ReservationStatus.COMPLETED],
+                include_transit=False,
+                now=now,
+            )
+
+        plans = await _explain_ledger_reads(pg_engine, _report)
+        assert len(plans) == 1, plans
+        (plan,) = plans
+        assert "Seq Scan on device_activity_hours" not in plan, plan
+        assert "ix_device_activity_hours_hour_start" in plan, plan
+        async with sessions() as s:
+            section = (await _report(s)).activity
+            expected = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM device_activity_hours h JOIN reservations r"
+                        " ON r.id = h.reservation_id WHERE r.user_id = :u AND h.hour_start"
+                        " >= :a AND h.hour_start < :b"
+                    ),
+                    {"u": user_id, "a": report_start, "b": report_end},
+                )
+            ).scalar()
+        (row,) = [r for r in section.by_user if r.id == user_id]
+        assert expected == _DENSE_HOURS * 50
+        assert (row.active_device_hours, row.reserved_device_hours) == (expected, expected)
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)

@@ -5,7 +5,15 @@ import {
   type UtilizationCsvSection,
 } from "@/api/reporting";
 import { useDevicesByIds } from "@/api/inventory";
-import type { DayBucket, DeviceBucket, FleetSection, PurposeBucket } from "@/types/reporting.types";
+import type {
+  ActivityReportRow,
+  ActivityReportSection,
+  DayBucket,
+  DeviceBucket,
+  FleetSection,
+  PurposeBucket,
+} from "@/types/reporting.types";
+import { REPORT_CANCELLED_SENTENCE, measuredSinceText } from "@/lib/activity";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { StatCard } from "@/components/ui/StatCard";
 import { EmptyRow } from "@/components/ui/EmptyState";
@@ -98,6 +106,11 @@ export function ReportingPage() {
     const ids = new Set<string>();
     for (const b of report.data?.by_device ?? []) ids.add(b.device_id);
     for (const r of report.data?.by_device_purpose ?? []) ids.add(r.device_id);
+    // The activity section names its devices itself; inventory's name fills in
+    // only for a device the server could not name (issue #1946).
+    for (const r of report.data?.activity?.by_device ?? []) {
+      if (!r.name && r.id) ids.add(r.id);
+    }
     return Array.from(ids);
   }, [report.data]);
   const devices = useDevicesByIds(reportDeviceIds);
@@ -268,6 +281,17 @@ export function ReportingPage() {
               />
             </div>
           </div>
+        )}
+
+        {/* Activity through HERD (issue #1946, OPS-REPORT-16). Gated on the
+            field so a backend that predates the section hides it cleanly. */}
+        {report.data?.activity && (
+          <ActivityReportCard
+            activity={report.data.activity}
+            deviceIndex={deviceIndex}
+            canDownload={canDownload}
+            onDownload={() => handleServerCsv("activity")}
+          />
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-4 gap-6">
@@ -453,6 +477,81 @@ export function ReportingPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * The report's activity section (issue #1946, OPS-REPORT-16): the user, group,
+ * and device rows in the order the server sent them (by name, never by a
+ * figure), each figure a sum, with since when it counts, what HERD cannot see,
+ * and what the cancelled column holds. The headings are plain text: no figure
+ * column is a sort control.
+ */
+function ActivityReportCard({
+  activity,
+  deviceIndex,
+  canDownload,
+  onDownload,
+}: {
+  activity: ActivityReportSection;
+  deviceIndex: Map<string, { name: string; template_name: string }>;
+  canDownload: boolean;
+  onDownload: () => void;
+}) {
+  const tables: { title: string; nameHeader: string; rows: ActivityReportRow[]; isDevice?: boolean }[] = [
+    { title: "By user", nameHeader: "User", rows: activity.by_user },
+    { title: "By group", nameHeader: "Group", rows: activity.by_group },
+    { title: "By device", nameHeader: "Device", rows: activity.by_device, isDevice: true },
+  ];
+  return (
+    <section aria-label="Activity through HERD">
+      <Card>
+        <CardHeader
+          title="Activity through HERD"
+          action={<CsvButton onClick={onDownload} disabled={!canDownload} label="Download CSV" />}
+        />
+        <div className="px-4 py-3 space-y-1 text-xs text-gray-500 border-b border-gray-100">
+          <p>{measuredSinceText(activity.since)}</p>
+          <p>{REPORT_CANCELLED_SENTENCE}</p>
+        </div>
+        <div className="grid grid-cols-1 2xl:grid-cols-3 divide-y 2xl:divide-y-0 2xl:divide-x divide-gray-100">
+          {tables.map((t) => (
+            <div key={t.title} className="overflow-x-auto">
+              <h4 className="px-4 pt-3 pb-2 text-xs font-semibold text-gray-700">{t.title}</h4>
+              <table className="w-full text-sm text-left" aria-label={`Activity ${t.title.toLowerCase()}`}>
+                <thead className="bg-gray-50 text-gray-500 uppercase text-xs">
+                  <tr>
+                    <th scope="col" className="px-4 py-2">{t.nameHeader}</th>
+                    <th scope="col" className="px-4 py-2 text-right">Active device-hours</th>
+                    <th scope="col" className="px-4 py-2 text-right">Reserved device-hours</th>
+                    <th scope="col" className="px-4 py-2 text-right">Declared long-running</th>
+                    <th scope="col" className="px-4 py-2 text-right">Cancelled</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {t.rows.map((row) => (
+                    <tr key={row.id ?? "ungrouped"} className="hover:bg-gray-50">
+                      <td className="px-4 py-2 font-medium text-gray-900">
+                        {row.name ||
+                          (t.isDevice && row.id ? deviceIndex.get(row.id)?.name : undefined) ||
+                          (row.id ? row.id.slice(0, 8) : "-")}
+                      </td>
+                      <td className="px-4 py-2 text-right tabular-nums">{row.active_device_hours}</td>
+                      <td className="px-4 py-2 text-right tabular-nums">{row.reserved_device_hours}</td>
+                      <td className="px-4 py-2 text-right tabular-nums">
+                        {row.declared_long_running_device_hours}
+                      </td>
+                      <td className="px-4 py-2 text-right tabular-nums">{row.cancelled_device_hours}</td>
+                    </tr>
+                  ))}
+                  {t.rows.length === 0 && <EmptyRow colSpan={5} />}
+                </tbody>
+              </table>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </section>
   );
 }
 

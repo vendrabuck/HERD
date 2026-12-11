@@ -44,6 +44,12 @@ import {
 import type { ReservationFilterState, ReservationPeriod } from "@/lib/reservationFilters";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import {
+  CANCELLED_HELD_SHORT,
+  CANCELLED_HELD_TEXT,
+  activityCellText,
+  activitySentence,
+} from "@/lib/activity";
+import {
   ROW_PRIMARY_CONTROL_CLASS,
   reservationOpenLabel,
   rowClick,
@@ -132,6 +138,42 @@ const NO_SELECTION: ReadonlySet<string> = new Set();
 const NOTHING_SENT_TEXT =
   "Nothing was sent: every selected reservation was already sent and the list has not been read again yet.";
 
+/**
+ * The Activity column (issue #1946, RES-ACTIVITY-11): `<A> of <R> h`, the full
+ * sentence in the title, a dash when the row is not measured, a cancelled row's
+ * hours labelled as held to the cancel, and the holder's long-running test
+ * declaration (issue #1943, RES-LONGRUN-7) beside the figure, so a reservation
+ * busy on purpose never reads as untouched.
+ */
+function ActivityCell({ reservation }: { reservation: Reservation }) {
+  const activity = reservation.activity;
+  const measured = !!activity && activity.measured;
+  const cancelled = measured && reservation.status === "CANCELLED";
+  const title = measured
+    ? activitySentence(activity.active_device_hours, activity.reserved_device_hours) +
+      (cancelled ? `. ${CANCELLED_HELD_TEXT}` : "")
+    : undefined;
+  return (
+    <td className="px-2.5 py-3 text-sm text-gray-600">
+      <div className="flex flex-wrap items-center gap-1">
+        <span className="tabular-nums whitespace-nowrap" title={title}>
+          {measured
+            ? activityCellText(activity.active_device_hours, activity.reserved_device_hours)
+            : "-"}
+        </span>
+        {reservation.long_running_declared_at && (
+          <span className="text-xs px-1.5 py-0.5 rounded border border-gray-300 text-gray-700 font-medium whitespace-nowrap">
+            Long-running test
+          </span>
+        )}
+      </div>
+      {cancelled && (
+        <div className="text-xs text-gray-500 whitespace-nowrap">{CANCELLED_HELD_SHORT}</div>
+      )}
+    </td>
+  );
+}
+
 function ReservationRow({
   reservation,
   selected,
@@ -194,17 +236,7 @@ function ReservationRow({
         {reservation.owner_name || reservation.user_id.slice(0, 8)}
       </td>
       <td className="px-2.5 py-3 text-sm">
-        {/* The holder's long-running test declaration (issue #1943,
-            RES-LONGRUN-7): a reservation busy on purpose is marked beside its
-            status, never left to read as idle. */}
-        <div className="flex flex-wrap items-center gap-1">
-          <StatusBadge status={reservation.status} />
-          {reservation.long_running_declared_at && (
-            <span className="text-xs px-1.5 py-0.5 rounded border border-gray-300 text-gray-700 font-medium whitespace-nowrap">
-              Long-running test
-            </span>
-          )}
-        </div>
+        <StatusBadge status={reservation.status} />
       </td>
       <td className="px-2.5 py-3 text-sm font-mono text-gray-500 tabular-nums">
         {reservation.topology_id ? reservation.topology_id.slice(0, 8) : "-"}
@@ -218,6 +250,7 @@ function ReservationRow({
         {reservation.device_ids.length} device{reservation.device_ids.length !== 1 ? "s" : ""}
       </td>
       <td className="px-2.5 py-3 text-sm text-gray-500 tabular-nums">{start} to {end}</td>
+      <ActivityCell reservation={reservation} />
       {/* Purpose is the flexible column: it takes the leftover width and clamps
           to two lines (full text in the title), so a long purpose never pushes
           the row actions out of the card beside the filter panel (issue #959). */}
@@ -678,7 +711,7 @@ export function ReservationsPage() {
           )}
           {reservations && reservations.length > 0 && (
             <div className="overflow-x-auto">
-            <table className="w-full min-w-[940px] lg:min-w-0">
+            <table className="w-full min-w-[1020px] lg:min-w-0">
               <thead>
                 <tr className="border-b border-gray-200">
                   <th scope="col" className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 w-8">
@@ -718,6 +751,8 @@ export function ReservationsPage() {
                     direction={sortState.sortDir}
                     onSort={handleSort}
                   />
+                  {/* Not a sort key (RES-LIST-3): a plain heading, never a control. */}
+                  <th className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">Activity</th>
                   <SortableHeader
                     label="Purpose"
                     field="purpose_category"

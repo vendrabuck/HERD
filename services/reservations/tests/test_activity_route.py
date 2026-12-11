@@ -243,9 +243,11 @@ async def test_the_answer_carries_the_long_running_declaration(make_client):
     assert (body["long_running_declared_at"], body["long_running_note"]) == (None, None)
 
 
-async def test_neither_the_calendar_nor_any_list_carries_the_figures():
-    """RES-ACTIVITY-8: one operation answers `ReservationActivity`, and the
-    reservation answer every list and the calendar use carries no figure."""
+async def test_only_the_activity_route_answers_the_per_device_figures():
+    """RES-ACTIVITY-8, RES-ACTIVITY-10: one operation answers `ReservationActivity`;
+    the reservation answer every list and the calendar use carries no figure at its
+    top level, only the optional `activity` summary, which only `GET /` fills
+    (`test_activity_surfaces.py` pins that every other route leaves it null)."""
     import json
 
     from app.main import app
@@ -255,8 +257,10 @@ async def test_neither_the_calendar_nor_any_list_carries_the_figures():
         (method.upper(), path)
         for path, operations in schema["paths"].items()
         for method, operation in operations.items()
-        if "ReservationActivity" in json.dumps(operation.get("responses", {}))
+        if 'ReservationActivity"' in json.dumps(operation.get("responses", {}))
     )
     assert answering == [("GET", "/{reservation_id}/activity")]
     fields = set(schema["components"]["schemas"]["ReservationResponse"]["properties"])
     assert not fields & {"reserved_device_hours", "active_device_hours", "devices", "since"}
+    summary = set(schema["components"]["schemas"]["ReservationActivitySummary"]["properties"])
+    assert summary == {"since", "measured", "reserved_device_hours", "active_device_hours", "scope"}

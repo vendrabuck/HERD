@@ -113,6 +113,43 @@ export interface Reservation {
   // responses from before the feature stay valid.
   long_running_declared_at?: string | null;
   long_running_note?: string | null;
+  // Reserved and active device-hours through HERD (issue #1946, RES-ACTIVITY-10):
+  // filled only on the items GET /reservations/ lists, null on every other answer
+  // (the calendar included). Optional so fixtures and older responses stay valid.
+  activity?: ReservationActivitySummary | null;
+}
+
+// The figures the reservations list carries on each item (issue #1946). Both
+// figures are 0 when `measured` is false.
+export interface ReservationActivitySummary {
+  since: string | null;
+  measured: boolean;
+  reserved_device_hours: number;
+  active_device_hours: number;
+  scope: string;
+}
+
+// One device of GET /reservations/{id}/activity (issue #1944, RES-ACTIVITY-8).
+export interface DeviceActivity {
+  device_id: string;
+  reserved_hours: number;
+  active_hours: number;
+  last_activity_at: string | null;
+}
+
+// GET /reservations/{id}/activity: the owner or an admin only (RES-ACTIVITY-8).
+export interface ReservationActivity {
+  reservation_id: string;
+  since: string | null;
+  measured: boolean;
+  window_start: string | null;
+  window_end: string | null;
+  reserved_device_hours: number;
+  active_device_hours: number;
+  devices: DeviceActivity[];
+  long_running_declared_at: string | null;
+  long_running_note: string | null;
+  scope: string;
 }
 
 // Body of PUT /reservations/{id}/long-running (issue #1943). A null note clears

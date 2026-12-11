@@ -42,6 +42,7 @@ import { ReservationWiringTab } from "./ReservationWiringTab";
 import { AIApplyConfirmModal } from "./AIApplyConfirmModal";
 import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
+import { ActivitySection } from "./ActivitySection";
 import { LongRunningSection } from "./LongRunningSection";
 import { PurposeCategoryTag } from "./PurposeCategoryTag";
 import type { PendingApply } from "@/types/ai.types";
@@ -162,6 +163,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
   const isOwner = user?.id === reservation.user_id;
   const canEditPurposeCategory = isOwner || isAdminRole(user?.role);
+  // GET /{id}/activity answers the owner or an admin only (RES-ACTIVITY-8).
+  const canViewActivity = isOwner || isAdminRole(user?.role);
   const handlePurposeCategoryChange = async (value: string) => {
     const next = value === "" ? null : value;
     const previous = localPurposeCategory;
@@ -374,6 +377,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 </button>
               </div>
             )}
+            <ActivitySection
+              reservation={reservation}
+              canView={canViewActivity}
+              deviceNames={deviceNames}
+            />
             <LongRunningSection
               reservation={reservation}
               canEdit={canDeclareLongRunningAs(reservation, user)}
