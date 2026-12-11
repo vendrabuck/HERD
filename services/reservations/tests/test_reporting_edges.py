@@ -366,12 +366,14 @@ async def test_the_report_query_loads_only_the_statuses_a_section_counts(
     db_session, status_filter, fleet_status_filter, fleet_devices, expected
 ):
     """OPS-REPORT-2: the report query loads only reservations in a status the user,
-    device, or fleet section counts. One row per status lies inside the window. With no
-    inventory list there is no fleet section, so a fleet status list adds nothing. With
-    one (empty here) the query loads the statuses of both sections, also when neither
-    list contains the other: the fleet section counts its own list, the user section's
-    when its list is left out (None), and every status when its list is empty. With no
-    user status list every status is counted and loaded."""
+    device, fleet, or activity section counts. One row per status lies inside the window.
+    With no inventory list there is no fleet section, so a fleet status list adds
+    nothing. With one (empty here) the query loads the statuses of both sections, also
+    when neither list contains the other: the fleet section counts its own list, the user
+    section's when its list is left out (None), and every status when its list is empty.
+    With no user status list every status is counted and loaded. The activity section is
+    given the user section's list, as the routes give it, and counts only the statuses
+    of that list that count activity (OPS-REPORT-18), so it loads nothing more here."""
     window_start = NOW - timedelta(days=1)
     for status in ReservationStatus:
         db_session.add(
@@ -393,9 +395,37 @@ async def test_the_report_query_loads_only_the_statuses_a_section_counts(
         status_filter,
         fleet_status_filter=fleet_status_filter,
         fleet_devices=fleet_devices,
+        activity_status_filter=status_filter,
     )
 
     assert sorted(r.status.value for r in loaded) == sorted(s.value for s in expected)
+
+
+@pytest.mark.asyncio
+async def test_the_report_query_loads_the_activity_sections_default_statuses(db_session):
+    """OPS-REPORT-2, OPS-REPORT-18: with no activity status list (the routes' default
+    when no `status` is given) the query also loads every status that counts activity,
+    ACTIVE, COMPLETED, and CANCELLED, beside the user section's COMPLETED; never a
+    PENDING, PENDING_PROVISION, or FAILED row."""
+    window_start = NOW - timedelta(days=1)
+    for status in ReservationStatus:
+        db_session.add(
+            _res(
+                USER_A,
+                "alice",
+                [str(uuid.uuid4())],
+                window_start + timedelta(hours=1),
+                window_start + timedelta(hours=2),
+                status=status,
+            )
+        )
+    await db_session.commit()
+
+    loaded = await _loaded_reservations(
+        db_session, window_start, NOW, [ReservationStatus.COMPLETED]
+    )
+
+    assert sorted(r.status.value for r in loaded) == ["ACTIVE", "CANCELLED", "COMPLETED"]
 
 
 @pytest.mark.asyncio

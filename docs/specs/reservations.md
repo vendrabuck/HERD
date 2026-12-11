@@ -338,7 +338,7 @@ as confirmed under its lock (RES-PATCH-15).
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
-| GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-PURPOSE-17 |
+| GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-PURPOSE-17, RES-ACTIVITY-11 |
 | GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-PURPOSE-17 |
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
@@ -368,7 +368,8 @@ The fork and wiring routes answer with the body cabling or execution returned. T
 `GET /` query parameters are `skip` (default 0), `limit` (1 to 500, default 50),
 `all`, `sort_by`, `sort_dir`, `search`, `status` (repeatable), `purpose_category`,
 `starts_after`, `starts_before`, `ends_after`, and `ends_before`; it answers
-`{items, total, skip, limit}`. `GET /calendar` takes `range_start`, `range_end`, and
+`{items, total, skip, limit}`, each item carrying its `activity` figures
+(RES-ACTIVITY-11), which every other route answers null. `GET /calendar` takes `range_start`, `range_end`, and
 optionally `status` (repeatable) and `device_id`. `POST /availability` takes the body
 `{device_ids, start_time, end_time, exclude_reservation_id}` and answers
 `{start_time, end_time, devices}` (RES-AVAIL-1, RES-AVAIL-2).
@@ -1269,9 +1270,11 @@ section 5).
   Pinned by: `services/reservations/tests/test_reservation_list_filters.py` (`test_search_by_id_never_reveals_another_users_row`, `test_visibility_enumeration_non_admin_never_sees_foreign_rows`)
 - **RES-LIST-3.** `sort_by` is one of `start_time`, `end_time`, `status`,
   `purpose_category`, `user_id`, `created_at` (default `created_at`) and `sort_dir` one of
-  `asc`, `desc` (default `desc`); anything else is 422. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`ReservationSortField`, `ReservationSortDir`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_sort_default_matches_todays_ordering`, `test_sort_unknown_sort_by_is_422`, `test_sort_unknown_sort_dir_is_422`)
+  `asc`, `desc` (default `desc`); anything else is 422. The activity figure on each item
+  (RES-ACTIVITY-11) is not a sort key or a filter, and the page's Activity heading is not
+  a sort control. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`ReservationSortField`, `ReservationSortDir`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_sort_default_matches_todays_ordering`, `test_sort_unknown_sort_by_is_422`, `test_sort_unknown_sort_dir_is_422`); `frontend/src/test/pages/ReservationsPageActivity.test.tsx` (`is a plain heading, never a sort control (RES-LIST-3)`)
 - **RES-LIST-4.** Every ordering is tiebroken by id ascending, so pages never overlap or
   skip. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_reservation_order_by`) \
@@ -2165,10 +2168,10 @@ migration 0022). No event (section 6).
   `Failed to save the long-running test`); an error on Clear goes through
   `toastRemovalFailure` (a refusal shows the server's text, else `Failed to clear the
   long-running test`; no usable answer says it may have been cleared). The
-  Reservations list shows a `Long-running test` badge beside the status of every
-  declared row. \
+  Reservations list shows a `Long-running test` badge in the Activity cell, beside the
+  activity figure, of every declared row (RES-ACTIVITY-12). \
   Enforced in: `frontend/src/components/reservations/LongRunningSection.tsx` (`LongRunningSection`); `frontend/src/lib/reservationStatus.ts` (`canDeclareLongRunningAs`); `frontend/src/lib/longRunning.ts` (`longRunningDeclaredText`, `LONG_RUNNING_NOTE_MAX_LENGTH`); `frontend/src/api/reservations.ts` (`useDeclareLongRunning`, `useClearLongRunning`, `LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`) \
-  Pinned by: `frontend/src/test/components/LongRunningSection.test.tsx` (`the owner of an ACTIVE reservation declares one with a note, and the modal shows it`, `an empty note declares with a null note`, `the declared time is shown in local time, and the field starts from the stored note`, `the owner clears a declaration, and the modal shows it undeclared with no Clear`, `a %s's answer is shown at once, while the reads it starts are still out`, `for its owner, a %s reservation offers the control: %s`, `every reservation status is classified`, `a %s who does not own it sees a declaration and its note but no control`, `someone who does not own an undeclared reservation sees nothing of it`, `the note is text, never markup`, `a refused save toasts the server's text and changes nothing shown`, `a failed save with no text toasts the fallback`, `Save and Clear are disabled while a request is out, so a second click sends nothing`); `frontend/src/test/lib/reservationStatus.test.ts` (`canDeclareLongRunningAs`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`marks a declared long-running test beside the status, in that row only (issue #1943)`); `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `tests/e2e/test_reservation_long_running_playwright.py` (`test_the_owner_declares_and_clears_a_long_running_test`)
+  Pinned by: `frontend/src/test/components/LongRunningSection.test.tsx` (`the owner of an ACTIVE reservation declares one with a note, and the modal shows it`, `an empty note declares with a null note`, `the declared time is shown in local time, and the field starts from the stored note`, `the owner clears a declaration, and the modal shows it undeclared with no Clear`, `a %s's answer is shown at once, while the reads it starts are still out`, `for its owner, a %s reservation offers the control: %s`, `every reservation status is classified`, `a %s who does not own it sees a declaration and its note but no control`, `someone who does not own an undeclared reservation sees nothing of it`, `the note is text, never markup`, `a refused save toasts the server's text and changes nothing shown`, `a failed save with no text toasts the fallback`, `Save and Clear are disabled while a request is out, so a second click sends nothing`); `frontend/src/test/lib/reservationStatus.test.ts` (`canDeclareLongRunningAs`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`marks a declared long-running test beside the activity figure, in that row only (issues #1943, #1946)`); `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `tests/e2e/test_reservation_long_running_playwright.py` (`test_the_owner_declares_and_clears_a_long_running_test`)
 - **RES-LONGRUN-8.** The note is never logged: each write logs one line,
   `reservation_long_running_declared` or `reservation_long_running_cleared`, with the
   reservation and user ids only. \
@@ -2384,13 +2387,18 @@ the run it retries did not. HERD has no console or SSH proxy and reads no counte
 from devices, so a session opened directly on a device is not seen, and the answer
 says so.
 
-**Surfaces.** Route `GET /{id}/activity` (section 5, answer `ReservationActivity`);
+**Surfaces.** Route `GET /{id}/activity` (section 5, answer `ReservationActivity`); the `activity`
+object on each item of `GET /` (`ReservationActivitySummary`, RES-ACTIVITY-11);
 tables `device_activity_hours` and `activity_ledger_start` (section 3, migration 0024);
 the durable consumers `reservations-execution-activity` on `HERD_EXECUTION` and
 `reservations-inventory-activity` on `HERD_INVENTORY` (section 10); the fork save
 route (section 8.12);
 the settings `NATS_ACK_WAIT_SECONDS` and `NATS_NAK_BACKOFF_SECONDS` (section 11); the
-contract `services/common/herd_common/activity.py`. No user interface yet.
+contract `services/common/herd_common/activity.py`. In the browser: the Activity column
+of the Reservations list and the figure on the detail modal's Details tab
+(`frontend/src/pages/ReservationsPage.tsx`, `frontend/src/components/reservations/ActivitySection.tsx`,
+RES-ACTIVITY-12). The utilization report's activity section is `operations-and-observability.md`
+(OPS-REPORT-18 to OPS-REPORT-22).
 
 **Rules.**
 
@@ -2413,8 +2421,8 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   one for an exclusive device, possibly several for a non-exclusive one (RES-CONFLICT-3),
   each bounded by its own R (by decision, issue #1944 open question 2). The attribution
   is one read of `reservations` joined to `reservation_devices` in this schema, which
-  reaches `reservation_devices` by its device index and `reservations` by its primary
-  key; it calls no other service. \
+  reaches each of the two tables through an index, whichever index the planner
+  chooses, never by a sequential scan; it calls no other service. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`attributed_reservations`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`, `test_attribution_reads_one_statement_of_this_schema_only`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_write_is_served_by_indexes_on_a_dense_ledger`)
 - **RES-ACTIVITY-4.** An event's hour is its `occurred_at` converted to UTC
@@ -2467,10 +2475,11 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   device ids: `device_id`, `reserved_hours`, `active_hours`, `last_activity_at`),
   `long_running_declared_at` and `long_running_note` (RES-LONGRUN-6), and `scope`, the
   fixed text `activity through HERD; sessions opened directly on a device are not
-  seen`. No field names a user or ranks anything, and no list or the calendar carries
-  the figures. \
+  seen`. No field names a user or ranks anything, the calendar carries no figure, and
+  the only list that does is `GET /`, with the reservation-wide figures alone
+  (RES-ACTIVITY-11). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_activity`, `_load_owned_or_admin`); `services/reservations/app/schemas/reservation.py` (`ReservationActivity`, `DeviceActivity`); `services/reservations/app/services/activity_service.py` (`ACTIVITY_SCOPE`) \
-  Pinned by: `services/reservations/tests/test_activity_route.py` (`test_the_owner_reads_the_figures_of_a_seeded_ledger`, `test_an_admin_reads_any_reservation`, `test_anyone_else_gets_the_answer_an_unknown_id_gets`, `test_a_status_that_never_held_its_devices_is_not_measured`, `test_a_reservation_that_ended_before_the_ledger_began_is_not_measured`, `test_an_early_release_ends_the_window_at_the_release`, `test_the_answer_carries_the_long_running_declaration`, `test_neither_the_calendar_nor_any_list_carries_the_figures`); `tests/integration/test_reservation_activity.py` (`test_an_execute_counts_and_an_early_release_ends_the_window`, `test_another_user_reads_404_and_an_admin_reads_it`)
+  Pinned by: `services/reservations/tests/test_activity_route.py` (`test_the_owner_reads_the_figures_of_a_seeded_ledger`, `test_an_admin_reads_any_reservation`, `test_anyone_else_gets_the_answer_an_unknown_id_gets`, `test_a_status_that_never_held_its_devices_is_not_measured`, `test_a_reservation_that_ended_before_the_ledger_began_is_not_measured`, `test_an_early_release_ends_the_window_at_the_release`, `test_the_answer_carries_the_long_running_declaration`, `test_only_the_activity_route_answers_the_per_device_figures`); `tests/integration/test_reservation_activity.py` (`test_an_execute_counts_and_an_early_release_ends_the_window`, `test_another_user_reads_404_and_an_admin_reads_it`)
 - **RES-ACTIVITY-9.** Known limit, by decision (issue #1944 open question 5): R and A use
   the reservation's current device set. A device removed mid-reservation keeps its
   ledger rows, which stop counting; a device added mid-reservation counts for every
@@ -2478,9 +2487,13 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   ever having been `ACTIVE` counts activity like any `CANCELLED` row: its real window
   is `[start_time, ended_at)` when the cancel came before `end_time`, and it is
   measured whenever its `W` (RES-ACTIVITY-7) is not empty, so a cancel after its start
-  can leave measured hours and a cancel before it leaves none. Eligibility
-  (RES-ACTIVITY-1) reads the reservation's status when the event is consumed, not when
-  the action happened. \
+  can leave measured hours and a cancel before it leaves none. The owner kept this on
+  issue #1974: those hours count because the devices were held from others. Nothing
+  records whether a `CANCELLED` row was ever `ACTIVE`, so the surfaces label every
+  cancelled reservation's measured hours as counted up to the earlier of the booked
+  end and the recorded cancel and possibly held without ever being activated
+  (RES-ACTIVITY-12, OPS-REPORT-18). Eligibility (RES-ACTIVITY-1) reads the reservation's status when the
+  event is consumed, not when the action happened. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`reservation_activity`, `activity_figures`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_removed_device_stops_counting_and_an_added_one_counts_every_hour`, `test_the_figures_count_only_the_current_device_set`)
 
@@ -2508,11 +2521,57 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   so a save's row cannot be told from an event's. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_record_fork_save_activity_best_effort`, `FORK_SAVE_ACTIVITY_FAILED_ACTION`); `services/reservations/app/services/activity_service.py` (`record_fork_save_activity`, `fork_delta_devices`, `_counting_holders`, `_write_hour`) \
   Pinned by: `services/reservations/tests/test_fork_save_activity.py` (`test_the_delta_devices_are_both_ends_of_every_released_and_built_entry`, `test_an_end_that_is_not_a_uuid_string_names_no_device`, `test_only_the_reservations_own_devices_are_written_never_a_transit_device`, `test_another_reservation_holding_a_delta_device_is_not_written`, `test_an_empty_delta_writes_nothing_and_reads_nothing`, `test_the_save_counts_only_where_the_reservation_counts_activity_then`, `test_two_saves_in_one_hour_keep_one_row_with_the_earliest_and_latest`, `test_a_save_records_its_members_at_the_hour_its_answer_arrived`, `test_the_save_is_recorded_at_the_clock_read_when_cabling_answers`, `test_a_save_with_an_empty_delta_records_nothing`, `test_an_answer_of_the_wrong_shape_records_nothing`, `test_a_refused_save_records_nothing`, `test_a_failed_recording_is_logged_once_by_class_and_the_save_still_answers`, `test_a_failed_write_is_rolled_back_and_leaves_no_partial_rows`, `test_a_failed_staging_still_records_the_activity`, `test_a_staging_that_fails_midway_commits_neither_and_the_recording_still_writes`); `tests/integration/test_reservation_activity.py` (`test_a_fork_save_counts_both_ends_of_the_connection_it_builds`)
+- **RES-ACTIVITY-11.** `GET /` puts an `activity` object on every item it lists:
+  `since`, `measured`, `reserved_device_hours`, `active_device_hours`, and `scope`, the
+  values `GET /{id}/activity` answers for that reservation at the same clock
+  (RES-ACTIVITY-7, RES-ACTIVITY-8). The page's figures are read after the
+  visibility-scoped query chose its rows (RES-LIST-1), in one read of the ledger start
+  and ONE grouped read of the ledger joined to `reservations` on its primary key, with
+  the page's measured reservation ids bounding both sides of the join (an `IN` on the
+  ledger's `reservation_id` and on `reservations.id`), never one read per row, so the
+  planner can reach each table through its primary key and the read does not grow
+  with either table; on 100,000 reservations a page of 1, 50, or 500 is read that way,
+  with no sequential scan of either table. A page with no measured row reads no ledger. The
+  read counts the rows whose hour starts at or after the hour of `since` and before the
+  request's clock and meets the reservation's real window `[start_time, real_end)`
+  (the hour ends after `start_time` and starts before the real end). Among rows that
+  start on a UTC hour boundary those are exactly the rows with an hour in `H`
+  (RES-ACTIVITY-7), so A never exceeds R; every writer writes hour-aligned rows, the
+  events (RES-ACTIVITY-5) and the fork saves (RES-ACTIVITY-10) alike storing the UTC
+  hour of their time (RES-ACTIVITY-4), though no constraint enforces it. Every other
+  route that answers a reservation (create, `GET /{id}`, PATCH, release, the purpose category
+  PATCH, the long-running routes, the purpose review's accept and dismiss, and the
+  calendar, which shows a non-admin other users' reservations) answers `activity` null. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`); `services/reservations/app/services/activity_service.py` (`page_activity`, `_ledger_counts_query`, `_hour_ends_after`); `services/reservations/app/schemas/reservation.py` (`ReservationActivitySummary`, `ReservationResponse`) \
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_a_page_of_fifty_reads_the_ledger_once_and_matches_each_reservations_answer`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_list_counts_from_the_hour_of_since_not_from_since`, `test_the_list_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_a_page_with_no_measured_row_reads_no_ledger`, `test_a_user_lists_only_their_own_rows_and_an_admin_lists_every_row`, `test_without_a_ledger_start_no_item_is_measured`, `test_every_other_route_answering_a_reservation_leaves_activity_null`); `services/reservations/tests/test_activity_route.py` (`test_only_the_activity_route_answers_the_per_device_figures`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_a_list_page_reads_the_ledger_once_by_the_primary_key`, `test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
+- **RES-ACTIVITY-12.** The browser shows the figure to the holder and admins only. The
+  Reservations list's Activity column (a plain heading, RES-LIST-3) shows `<A> of <R> h`
+  with the title `<A> of <R> device-hours had activity through HERD`, a dash for an item
+  that is not measured or carries no `activity`, and the `Long-running test` badge in
+  the same cell when declared. On the detail modal's Details tab, for the owner or an
+  admin only (anyone else is sent nothing and sees nothing of it), the figure is read
+  from `GET /{id}/activity` and shown as `<A> of <R> device-hours had activity through
+  HERD` (or `Not measured`), directly followed, when declared, by `Long-running test
+  declared` and the note, then `Measured since <local date>. HERD sees only actions
+  taken through HERD; sessions opened directly on a device are not seen.` (the second
+  sentence alone when `since` is null), then a table of the devices (name, active
+  hours, reserved hours, last activity in local time). By the owner's decision on
+  issue #1974, a `CANCELLED` reservation's measured hours are labelled where the figure
+  shows: the list cell adds `Cancelled; may never have been activated` and its title
+  adds `Cancelled: these hours count up to the booked end or the recorded cancel,
+  whichever came first, and may have been held without ever being activated.`, which
+  the Details tab shows as its own line. That sentence is true of every cancelled
+  reservation: a cancel recorded before `end_time` ends the hours there, while a
+  legacy row with no `ended_at` and a cancel after `end_time` count to `end_time`
+  (RES-ACTIVITY-1). A cancelled reservation that is not measured carries no label.
+  No surface uses the words idle, inactive, unused, or wasted for a reservation. \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ActivityCell`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/activity.ts` (`activitySentence`, `activityCellText`, `measuredSinceText`, `CANCELLED_HELD_TEXT`, `CANCELLED_HELD_SHORT`); `frontend/src/api/reservations.ts` (`useReservationActivity`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPageActivity.test.tsx` (`shows A of R h with the full sentence in the title`, `shows a dash for %s`, `shows the long-running test badge in the same cell as the figure, only when declared`, `labels a cancelled row's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled row that is not measured`, `never calls a reservation idle, inactive, unused, or wasted`); `frontend/src/test/components/ActivitySection.test.tsx` (`shows the figure, since when and what HERD cannot see, byte for byte, and the device table`, `puts a declared long-running test and its note directly beside the figure`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled reservation that is not measured`, `never shows an answer that belongs to another reservation`, `says Not measured, with no table, for a reservation that is not measured`, `says only what HERD cannot see when the ledger start is unknown`, `an admin who does not own the reservation reads it`, `anyone else sees nothing of it, and nothing is asked`, `says when the figure could not be loaded`); `frontend/src/test/lib/activity.test.ts` (`writes the figure as a sentence and as the list cell's short form`, `says since when in the viewer's local date, then what HERD cannot see`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `uses none of the words that judge a reservation`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
 
-**Out of scope.** The list column, the report section, and every page that shows the
-figures (issues filed with #1944); a device-read signal (sessions, counters) through
-the driver contract; a config apply job being scheduled (only its firing counts, as an
-execution run).
+**Out of scope.** A device-read signal (sessions, counters) through the driver contract;
+a config apply job being scheduled (only its firing counts, as an execution run); a
+group-level view for non-admins, a comparison of people, a ranking, or preferring
+less-used gear in any picker.
 
 ## 9. Errors
 
@@ -2696,11 +2755,11 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/windowConflict.test.ts`, `frontend/src/test/api/reservations.test.tsx`, `frontend/src/test/components/EditDevicesModal.test.tsx`, `frontend/src/test/components/CreateReservationModal.test.tsx`, `frontend/src/test/components/ReservationStatusTab.test.tsx`, `frontend/src/test/components/AICommitDialog.test.tsx` (the availability check and the window-conflict 409 in the dialogs, RES-AVAIL-8 and RES-CONFLICT-8: the request builders, the answer checks of shape, window, and one entry per device asked, a read that fails whole when one of its requests fails, the status region the answer is announced in, the busy row's accessible name, no holder in the markup, no answer from a previous window, and no request from a closed AI commit dialog), `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
-| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py`, `test_activity_route.py`, `test_instance_device_holds.py` (the instance hold and the provision result's gate), `test_exclusive_flip_report.py` (httpx against the app), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py`, `test_reservation_booking_race_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/windowConflict.test.ts`, `frontend/src/test/api/reservations.test.tsx`, `frontend/src/test/components/EditDevicesModal.test.tsx`, `frontend/src/test/components/CreateReservationModal.test.tsx`, `frontend/src/test/components/ReservationStatusTab.test.tsx`, `frontend/src/test/components/AICommitDialog.test.tsx` (the availability check and the window-conflict 409 in the dialogs, RES-AVAIL-8 and RES-CONFLICT-8: the request builders, the answer checks of shape, window, and one entry per device asked, a read that fails whole when one of its requests fails, the status region the answer is announced in, the busy row's accessible name, no holder in the markup, no answer from a previous window, and no request from a closed AI commit dialog), `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts`, `frontend/src/test/lib/activity.test.ts`, `frontend/src/test/pages/ReservationsPageActivity.test.tsx`, `frontend/src/test/components/ActivitySection.test.tsx` (the activity figure's wording, the list column, and the Details tab, RES-ACTIVITY-12) | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
+| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py`, `test_activity_route.py`, `test_instance_device_holds.py` (the instance hold and the provision result's gate), `test_exclusive_flip_report.py`, `test_activity_surfaces.py` (httpx against the app; the list's figures and the report's activity section, with a brute-force check of each against the definition), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py`, `test_reservation_booking_race_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py`, `test_reservation_long_running.py`, `test_reservation_availability.py`, `test_reservation_activity.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
-| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, availability of every listed device over a week, create, release, a three-device create and release, `create_and_release_several`, and the activity read, `read_activity`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time of the test process at 1,000 and 10,000 events, and the write's plans on a dense ledger) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes, so the cost of the device locks a PATCH extension takes (RES-CONFLICT-4) under contention is not measured; the activity read's row has no p95 budget until the nightly data are refreshed |
-| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py`, `test_reservation_availability_playwright.py` (a device booked later in the window, busy in Edit devices and the create dialog) | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
+| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, availability of every listed device over a week, create, release, a three-device create and release, `create_and_release_several`, the activity read, `read_activity`, a 500-row admin list with its activity figures, `list_a_page_of_500_with_activity`, and a year-long utilization report, `read_a_year_of_utilization`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time of the test process at 1,000 and 10,000 events, the write's plans on a dense ledger, and the plans of the list's and the report's ledger reads on it) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes, so the cost of the device locks a PATCH extension takes (RES-CONFLICT-4) under contention is not measured; the activity read's row, the 500-row list's, and the year-long report's have no p95 budget until the nightly data are refreshed, and no stack carries a year of ledger rows for 500 devices, so that volume is measured only by plan shape on the live suite's dense ledger |
+| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py`, `test_reservation_availability_playwright.py` (a device booked later in the window, busy in Edit devices and the create dialog), `test_reservation_activity_playwright.py` (an execute shown in the list, the Details tab, and the Reporting page) | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
 
 Not run for this document: nothing here was checked against a running stack. The
 live-Postgres suites, the integration suite, and the browser suite were read, not run.

@@ -104,6 +104,8 @@ EXPORTABLE_CARD_TITLES = (
     "Device-hours by purpose",
     "Purpose Mix - By User",
     "Purpose Mix - By Device",
+    # Issue #1946: the activity section and its one CSV action.
+    "Activity through HERD",
 )
 NON_EXPORTABLE_CARD_TITLES = ("By Group (cost center)", "By Topology Type")
 CSV_BUTTON = "button[normalize-space()='Download CSV']"
