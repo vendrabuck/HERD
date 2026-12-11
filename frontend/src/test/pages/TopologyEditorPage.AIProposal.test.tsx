@@ -264,6 +264,29 @@ describe("TopologyEditorPage handleAIProposal node-type safety", () => {
     );
   });
 
+  it("a discarded second proposal also clears the first one's bar and commit proposal (issue #1948)", async () => {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([]);
+    fireAIProposal(proposalResponse());
+    await waitFor(() => expect(screen.getByText(/Test proposal/)).toBeInTheDocument());
+
+    fireAIProposal(
+      proposalResponse({
+        purpose: "Second proposal",
+        devices: [{ role: "leaf1" } as unknown as AIGenerateResponse["devices"][number]],
+      }),
+    );
+
+    expect(toastError).toHaveBeenCalledWith(
+      "AI proposal is missing resolved devices for 1 role(s); discarding",
+    );
+    await waitFor(() => expect(screen.queryByText(/Test proposal/)).not.toBeInTheDocument());
+    expect(aiCommitProps.current?.proposal).toBeNull();
+    expect(
+      useTopologyStore.getState().nodes.some((n) => (n.data as { isProposal?: boolean })?.isProposal),
+    ).toBe(false);
+  });
+
   it("rejects any stale proposal before rendering a new one", async () => {
     server.use(...baseHandlers());
     await renderPageWithCanvas([]);

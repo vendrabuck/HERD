@@ -80,7 +80,9 @@ async def test_ai_status_payload_shape_is_stable(base_url):
     message (which can carry a base URL or key material), so it is always
     None or a str, never anything richer. purpose_classification joined in
     issue #646 phase 2 (additive): true only when
-    AI_PURPOSE_CLASSIFICATION_ENABLED is set AND the provider is enabled."""
+    AI_PURPOSE_CLASSIFICATION_ENABLED is set AND the provider is enabled.
+    generation_window joined in issue #1948 (additive): the window bounds
+    POST /generate judges a window by, three integers."""
     async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
         body = (await client.get(f"{base_url}/ai/status")).json()
     assert set(body.keys()) == {
@@ -91,8 +93,15 @@ async def test_ai_status_payload_shape_is_stable(base_url):
         "degraded",
         "reason",
         "purpose_classification",
+        "generation_window",
     }, f"unexpected keys in status: {sorted(body.keys())}"
     assert isinstance(body["degraded"], bool)
+    assert sorted(body["generation_window"]) == [
+        "max_duration_seconds",
+        "max_start_ahead_seconds",
+        "start_grace_seconds",
+    ]
+    assert all(isinstance(v, int) for v in body["generation_window"].values())
     assert body["reason"] is None or isinstance(body["reason"], str)
 
 
@@ -253,5 +262,16 @@ async def test_ai_status_on_the_mock_reports_the_configured_provider_exactly(bas
         "degraded": False,
         "reason": None,
         "purpose_classification": stack_flag("AI_PURPOSE_CLASSIFICATION_ENABLED"),
+        # Reservations' variables, which the mock file does not set: the stack's
+        # environment, or compose's defaults (issue #1948).
+        "generation_window": {
+            "start_grace_seconds": int(stack_ai_setting("RESERVATION_START_GRACE_SECONDS") or 300),
+            "max_start_ahead_seconds": int(
+                stack_ai_setting("RESERVATION_MAX_START_AHEAD_SECONDS") or 31536000
+            ),
+            "max_duration_seconds": int(
+                stack_ai_setting("RESERVATION_MAX_DURATION_SECONDS") or 2592000
+            ),
+        },
     }
     assert body["purpose_classification"] is True

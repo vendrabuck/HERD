@@ -34,6 +34,16 @@ export interface AIFileSummary {
 export interface AIGenerateRequest {
   prompt: string;
   files?: File[];
+  // The window to plan for (issue #1948), as ISO instants; both or neither. With
+  // one, every device the planner offers is free for the whole window.
+  start_time?: string;
+  end_time?: string;
+}
+
+// The window a generation planned for, echoed as UTC instants (issue #1948).
+export interface AIGenerateWindow {
+  start_time: string;
+  end_time: string;
 }
 
 export interface AIStatusResponse {
@@ -56,6 +66,19 @@ export interface AIStatusResponse {
   // Optional so cached/fixture responses from before this field existed
   // still type-check; treat a missing value as false.
   purpose_classification?: boolean;
+  // The window bounds POST /generate judges a window by (issue #1948, AI-GEN-1),
+  // reservations' own settings read from the same variables. Optional for
+  // responses from before the field existed; without it the dialog leaves those
+  // checks to the server.
+  generation_window?: AIGenerationWindowBounds;
+}
+
+export interface AIGenerationWindowBounds {
+  start_grace_seconds: number;
+  // 0 disables the bound.
+  max_start_ahead_seconds: number;
+  // 0 disables the cap.
+  max_duration_seconds: number;
 }
 
 export interface RecipeValidationSection {
@@ -116,6 +139,9 @@ export interface AIGenerateResponse {
   elements: AIProposedElement[];
   notes: string;
   file_summaries: AIFileSummary[];
+  // The request's window, null without one. Optional only for proposals built
+  // before issue #1948; the service always sends the key.
+  window?: AIGenerateWindow | null;
 }
 
 export interface AICommitDevice {

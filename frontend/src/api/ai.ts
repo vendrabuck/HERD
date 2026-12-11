@@ -20,6 +20,10 @@ async function generateTopology(req: AIGenerateRequest): Promise<AIGenerateRespo
   for (const file of req.files ?? []) {
     formData.append("files", file);
   }
+  if (req.start_time !== undefined && req.end_time !== undefined) {
+    formData.append("start_time", req.start_time);
+    formData.append("end_time", req.end_time);
+  }
   const resp = await apiClient.post<AIGenerateResponse>("/ai/generate", formData, {
     headers: { "Content-Type": "multipart/form-data" },
   });

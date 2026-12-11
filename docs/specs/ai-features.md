@@ -69,7 +69,7 @@ to `reservations.md`.
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
-| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-17, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-15, AI-QUOTA-2 |
+| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-20, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-19 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
@@ -137,10 +137,13 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_call_provider`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_propose_topology_wraps_provider_exceptions_as_aierror`, `test_tool_loop_wraps_provider_sdk_error_as_aierror`)
 - **AI-PROV-5.** `GET /status` needs no token and answers exactly the keys `enabled`,
-  `provider`, `model`, `recipe_authoring`, `degraded`, `reason`, and
-  `purpose_classification`. \
+  `provider`, `model`, `recipe_authoring`, `degraded`, `reason`,
+  `purpose_classification`, and `generation_window`. `generation_window` is
+  `{start_grace_seconds, max_start_ahead_seconds, max_duration_seconds}`, the three
+  window bounds AI-GEN-1 judges a generate window by, from this service's settings,
+  answered whether or not the provider is configured (issue #1948). \
   Enforced in: `services/ai-orchestrator/app/main.py` (`ai_status`) \
-  Pinned by: `tests/integration/test_ai_provider_wiring.py` (`test_ai_status_is_unauthenticated`, `test_ai_status_payload_shape_is_stable`, `test_ai_status_on_the_mock_reports_the_configured_provider_exactly`)
+  Pinned by: `tests/integration/test_ai_provider_wiring.py` (`test_ai_status_is_unauthenticated`, `test_ai_status_payload_shape_is_stable`, `test_ai_status_on_the_mock_reports_the_configured_provider_exactly`); `services/ai-orchestrator/tests/test_status.py` (`test_status_reports_the_window_bounds_generate_judges`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_status_reports_the_configured_provider_exactly`)
 - **AI-PROV-6.** When the settings look configured, the status route probes provider
   construction; a failed probe reports `enabled: false`, `degraded: true`, and `reason`
   set to the exception's class name only, never its message. Unconfigured settings report
@@ -261,33 +264,60 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
 
 **Rules.**
 
-- **AI-GEN-1.** `POST /generate` takes a `prompt` form field of 1 to 20000 characters and
-  optional `files`; any signed-in user may call it, and no token answers 401. \
-  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_requires_auth`, `test_generate_rejects_empty_prompt`)
+- **AI-GEN-1.** `POST /generate` takes a `prompt` form field of 1 to 20000 characters,
+  optional `files`, and optional `start_time` and `end_time` form fields, the window to
+  plan for (issue #1948); any signed-in user may call it, and no token answers 401. The
+  two times are given together or not at all: one alone is 422
+  `start_time and end_time must be given together`. Each is converted with
+  `herd_common.timeutil.to_utc_instant` (a value with no offset is taken as UTC); a value
+  with no UTC equivalent is 422 `<field> must fall between 0001-01-01T00:00:00Z and
+  9999-12-31T23:59:59.999999Z once converted to UTC`, and an end not after the start,
+  compared as instants, is 422 `end_time must be after start_time`. Then the window is
+  judged as a reservation create judges it (RES-CREATE-4, RES-CREATE-19, RES-CREATE-5 in
+  `reservations.md`), in that order, against now, with reservations' settings read from
+  the same variables (`RESERVATION_START_GRACE_SECONDS`,
+  `RESERVATION_MAX_START_AHEAD_SECONDS`, `RESERVATION_MAX_DURATION_SECONDS`) and the
+  create's sentences as the 422 detail: a start more than the grace before now is
+  `start_time is too far in the past (more than <grace>s before now)`, a start later than
+  now plus the ahead bound is `start_time is too far in the future (more than <bound>
+  after now)` (whole days in days, else seconds), and a window longer than the cap is
+  `reservation duration exceeds the maximum of <cap>s`; exactly each bound passes, and 0
+  disables the ahead bound and the cap. The comparisons are the ones reservations runs
+  (`herd_common.reservation_window`). A value that is not a date and time is FastAPI's
+  422 validation list. Two empty values (`start_time=""` with `end_time=""`) read as no
+  window, so the request takes the no-window path of AI-GEN-3; one empty value beside a
+  time is a window given by halves. These checks run before the checks of AI-GEN-2, so
+  a refused window reads no inventory and asks no availability. \
+  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`, `_request_window`, `WINDOW_HALF_GIVEN_DETAIL`, `WINDOW_ORDER_DETAIL`); `services/common/herd_common/reservation_window.py` (`check_start_bounds`, `check_duration`, `start_ahead_text`); `services/ai-orchestrator/app/config.py` (`Settings`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_requires_auth`, `test_generate_rejects_empty_prompt`, `test_generate_refuses_one_window_bound_alone`, `test_generate_refuses_an_end_not_after_the_start`, `test_generate_refuses_a_time_with_no_utc_equivalent`, `test_generate_refuses_a_window_time_that_is_not_a_time`, `test_generate_window_is_checked_before_the_provider_gate`, `test_generate_with_two_empty_times_takes_the_no_window_path`, `test_a_start_older_than_the_grace_is_refused_with_creates_sentence`, `test_a_start_past_the_ahead_bound_is_refused_with_creates_sentence`, `test_zero_disables_the_ahead_bound_and_the_duration_cap`, `test_a_window_longer_than_the_cap_is_refused_with_creates_sentence`, `test_the_window_checks_run_in_creates_order`, `test_generate_refuses_what_a_create_refuses_before_any_read`); `services/common/tests/test_reservation_window.py` (`test_the_past_grace_passes_at_the_bound_and_refuses_one_microsecond_older`, `test_the_ahead_bound_passes_at_the_bound_and_refuses_one_microsecond_later`, `test_the_duration_cap_passes_at_the_cap_and_refuses_one_microsecond_more`, `test_the_ahead_bound_is_named_in_whole_days_or_else_seconds`); `tests/integration/test_ai_generate_window.py` (`test_generate_refuses_a_window_longer_than_the_duration_cap`)
 - **AI-GEN-2.** The route checks the provider (503), then the quota (429), then the uploads
   (400), and only then reads the inventory summary, so a refused request makes no inventory
   call. When inventory cannot answer the summary read (a transport error, a non-2xx, or a
   body that is not the expected JSON), the route answers 503
   `Could not read inventory; no topology was generated. Retry the request.`, with no
-  upstream text. \
-  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`, `_inventory_provider`); `services/ai-orchestrator/app/services/generator.py` (`INVENTORY_UNAVAILABLE_DETAIL`) \
+  upstream text. With a window the summary is AI-GEN-18's, read at the same point, with
+  the same 503 for inventory and AI-GEN-19's for availability. \
+  Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`, `_inventory_provider`, `_window_inventory_provider`); `services/ai-orchestrator/app/services/generator.py` (`INVENTORY_UNAVAILABLE_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_unconfigured_makes_no_inventory_call`, `test_generate_over_quota_makes_no_inventory_call`, `test_generate_rejected_upload_makes_no_inventory_call`, `test_generate_503_when_inventory_summary_fails`)
-- **AI-GEN-3.** The summary is one `GET /templates?template_type=device&limit=500` plus one
+- **AI-GEN-3.** Without a window the summary is one `GET /templates?template_type=device&limit=500` plus one
   `GET /devices` per template counting `AVAILABLE` `dut_only` devices, all with the
   caller's JWT and a 15 second timeout, so a template the caller cannot see, or beyond the
   first 500, is never offered; a transport error, any non-2xx, or an unreadable body raises
   `InventoryUnavailableError`, which carries the operation, the exception class, and the
-  status but never the upstream text. \
-  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`)
+  status but never the upstream text. A request without a window makes exactly these
+  calls, as before issue #1948, by decision (its open question 1): an API client that
+  sends no window sees no change; the browser always sends one (AI-UI-21). \
+  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`)
 - **AI-GEN-4.** When no template has an available device, the route answers 409
   `No device templates with available devices that you can see. An administrator can add
   devices or give you access to a device group.` without calling the model; the text names
   no developer command and is true for every role, since the summary covers only what the
-  caller can see (issue #1334). \
-  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `NO_AVAILABLE_TEMPLATES_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_409_when_inventory_has_no_templates`, `test_generate_409_when_templates_have_no_available_devices`)
+  caller can see (issue #1334). With a window, where available means free for the whole
+  window (AI-GEN-18), the second sentence is `Try another window, or an administrator can
+  add devices or give you access to a device group.` (issue #1948). \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `NO_AVAILABLE_TEMPLATES_DETAIL`, `NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_409_when_inventory_has_no_templates`, `test_generate_409_when_templates_have_no_available_devices`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`)
 - **AI-GEN-5.** The model is asked to call one tool, `propose_topology` (forced, or
   under auto where the endpoint refuses a forced choice, AI-PROV-21), whose
   `template_name` is an enum of the sorted visible template names (zero-count templates
@@ -375,6 +405,52 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   arguments as `{}` (AI-TOOL-14), which AI-GEN-7 answers. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`propose_topology`, `_bounded_proposal`) \
   Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_a_proposal_at_the_bound_is_returned`, `test_a_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_past_the_bound_is_no_usable_answer`, `test_a_text_proposal_at_the_bound_is_returned`, `test_a_text_proposal_past_the_json_parser_is_no_usable_answer`, `test_the_text_fallback_reads_on_past_a_text_the_json_parser_cannot_read`, `test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_answers_502_for_a_proposal_nested_too_deep_and_meters_it`, `test_generate_answers_a_proposal_at_the_depth_bound`, `test_generate_answers_502_for_a_text_proposal_past_the_json_parser_and_meters_it`)
+- **AI-GEN-18.** With a window (issue #1948), the summary makes AI-GEN-3's
+  `GET /templates` call, then per template one
+  `GET /devices?template_id=<id>&dut_only=true&limit=500` with the caller's JWT
+  (`WINDOW_SCAN_LIMIT`: a known limit, a template with more devices is counted over its
+  first 500 in inventory order, by the issue's default for open question 2). Of those it
+  keeps the devices whose status now is `AVAILABLE` or `RESERVED`, or only `AVAILABLE`
+  when the window starts within `RESERVATION_START_GRACE_SECONDS` of now (a start no
+  more than the grace after now, the line RES-CREATE-11 in `reservations.md` draws for a
+  booking that starts now); a device that is `OFFLINE` or `MAINTENANCE` now, or has any
+  other status, is never offered. The count is how many of those reservations'
+  `POST /availability` (RES-AVAIL-2) answers `free`, asked with the caller's JWT in
+  requests of at most 200 ids (`AVAILABILITY_CHUNK`) carrying the window's two UTC
+  instants and no `exclude_reservation_id`, so a device is counted only when a create
+  for the whole window would not be refused for a time conflict (RES-CONFLICT-7). Each
+  template line keeps its `- <name>: <n> available` shape, and one sentence before the
+  lines says `Available means free for the whole requested window, <start> to <end>
+  (UTC).` A template of 300 devices costs two availability requests, so fifty such
+  templates cost at most 100. \
+  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary_for_window`, `_free_devices_of_template`, `offered_for_window`, `starts_within_grace`, `window_sentence`, `to_prompt_block`, `WINDOW_SCAN_LIMIT`, `WINDOW_STATUSES`, `START_NOW_STATUSES`); `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `AVAILABILITY_CHUNK`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`); `services/ai-orchestrator/app/config.py` (`Settings`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_reservations_grace`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`)
+- **AI-GEN-19.** Every `POST /availability` of AI-GEN-18 and AI-RESOLVE-16 fails closed:
+  a transport error, a timeout, any non-2xx but a 400 or a 422 (a 401, 403, 404, 409, or
+  429 included), a body that is not JSON, or a body that does not name every asked
+  device exactly once, and no other, with a string `device_id` and a boolean `free`,
+  answers 503 `Could not check device availability for the requested window; no topology
+  was generated. Retry the request.`, with no upstream text. A 400 or a 422 says the
+  request itself is wrong, which a retry cannot mend, so it answers 422 `Reservations
+  refused the requested window; no topology was generated. Change the start or end
+  time.` instead, with no upstream text. AI-GEN-1 has already refused every window a
+  create refuses, so that 422 is reached only when reservations refuses a request
+  ai-orchestrator took: the two services judge one window by different settings, or the
+  body ai-orchestrator built fails reservations' request validation (a device id that is
+  not a UUID, for one). A failure in any request of the read, a later chunk's included,
+  fails the whole read; no count or candidate is taken from the chunks that answered. On the
+  summary either answer comes before any model call; during resolution neither is
+  repaired. Generation never falls back to the devices' status now. \
+  Enforced in: `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `_free_ids_from`, `AvailabilityUnavailableError`, `AvailabilityWindowRefusedError`, `REQUEST_REFUSED_STATUSES`); `services/ai-orchestrator/app/services/generator.py` (`AVAILABILITY_UNAVAILABLE_DETAIL`, `AVAILABILITY_WINDOW_REFUSED_DETAIL`, `_resolve_devices`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_every_unusable_availability_read_fails_closed`, `test_a_refusal_of_the_request_itself_is_its_own_error`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`, `test_an_inventory_failure_with_a_window_is_still_inventory_unavailable`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_availability_failure_on_the_summary_is_503_before_any_model_call`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`, `test_generate_availability_refusing_the_request_is_422_not_retry`, `test_generate_availability_refusing_the_request_while_resolving_is_422`)
+- **AI-GEN-20.** The response carries `window`: `{start_time, end_time}`, the request's
+  two UTC instants, or null without a window, files attached or not. The generator sets
+  it after the proposal validates. A model answer's own `window` and `file_summaries`
+  keys, the two the generator sets itself, are dropped before the answer is validated,
+  so neither a well-formed nor a malformed one (a string, a number, a time that is not a
+  time) fails the proposal or reaches the response. \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `_propose_until_valid`, `GENERATOR_OWNED_KEYS`); `services/ai-orchestrator/app/schemas/generate.py` (`GenerateResponse`, `GenerateWindow`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_without_a_window_ignores_any_model_window`, `test_generate_ignores_a_model_file_summaries_key`, `test_generate_with_a_window_and_a_file_echoes_the_window`, `test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -826,11 +902,11 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
 
 **Rules.**
 
-- **AI-RESOLVE-1.** For each distinct proposed template the resolver fetches up to
-  max(number of roles, `AI_RESOLVER_CANDIDATES_PER_TEMPLATE`) `AVAILABLE` `dut_only`
-  devices with the caller's JWT, in inventory order. \
+- **AI-RESOLVE-1.** Without a window, for each distinct proposed template the resolver
+  fetches up to max(number of roles, `AI_RESOLVER_CANDIDATES_PER_TEMPLATE`) `AVAILABLE`
+  `dut_only` devices with the caller's JWT, in inventory order, as before issue #1948. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_available_devices`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_fetches_the_configured_candidate_count`, `test_generate_candidate_cap_above_availability_is_not_an_inventory_shift`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_fetches_the_configured_candidate_count`, `test_generate_candidate_cap_above_availability_is_not_an_inventory_shift`, `test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`)
 - **AI-RESOLVE-2.** Fewer devices than roles, or a template no longer in the summary,
   answers 409 `Inventory shifted ...`; it is not repaired. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`) \
@@ -900,6 +976,18 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   record the search chose. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_returns_proposal_when_ai_succeeds`)
+
+- **AI-RESOLVE-16.** With a window (issue #1948), the candidates for each distinct
+  proposed template are drawn the way AI-GEN-18 counts: one `GET /devices` of up to 500
+  `dut_only` devices with the caller's JWT, kept by their status now as there (the start
+  judged against the grace again, at resolution), then `POST /availability` in requests
+  of at most 200 in inventory order, stopping once max(number of roles,
+  `AI_RESOLVER_CANDIDATES_PER_TEMPLATE`) are answered free for the whole window. Those
+  are the candidates, in inventory order, and AI-RESOLVE-2 to AI-RESOLVE-15 apply to them
+  unchanged; fewer than the roles is AI-RESOLVE-2's 409. An inventory failure is
+  AI-RESOLVE-3's 503 and an availability failure AI-GEN-19's. \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_free_devices`, `_free_devices_of_template`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_candidates_stop_asking_once_enough_are_free`, `test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking`, `test_candidates_short_of_the_count_return_what_is_free`, `test_the_start_now_line_is_reservations_grace`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`)
 
 **Out of scope.** What makes two devices reachable, and the batch pathfinder's own limits
 (`topology.md`).
@@ -2099,6 +2187,35 @@ plain sentences.
   Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshAccessToken`) \
   Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`)
 
+- **AI-UI-21.** The generate dialog has `Start time` and `End time` inputs
+  (`datetime-local`) that default as the commit dialog's do, one and five hours after
+  now (`defaultWindowInputs`), rendered only while the dialog is open (the page's other
+  dialogs carry fields of the same names); untouched defaults start again from now each
+  time the dialog opens, and after a successful generate the times start again from
+  defaults, typed or not. Generate refuses an empty time (`Enter a start time and an end
+  time`) and an end not after the start (`End time must be after start time`) in the
+  dialog and sends nothing; with the bounds `GET /status` reports as
+  `generation_window` (AI-PROV-5) it also refuses, in AI-GEN-1's order and with its
+  sentences, a start more than the grace before now, a start later than now plus the
+  ahead bound, and a window longer than the cap, exactly each bound passing and 0
+  disabling the ahead bound and the cap (a status without the field leaves those to the
+  service). Otherwise it sends both as ISO instants with the prompt; `generateTopology`
+  sends the two times together or neither (issue #1948). A 409 from generate shows the
+  service's own sentence as text (AI-GEN-4, AI-RESOLVE-2). The commit dialog's form is
+  keyed by the proposal it shows and by each opening, so no state outlives either: each
+  opening starts from the proposal's `window`, or from defaults counted from that moment
+  when the proposal has none, with a fresh name, purpose, and config choice, and a new
+  proposal arriving while one is pending replaces the form. While either time differs
+  from that window it shows `Devices were chosen for the earlier window; the new window
+  is checked when you commit.`; while neither does, the availability check and the
+  commit carry the proposal's own instants, so the reservation books exactly the window
+  the devices were chosen for. The commit judges the window it is sent (the issue's
+  default for open question 3). The editor page drops the pending proposal with its
+  ghost nodes whenever a new proposal arrives, so a new one that is then discarded
+  leaves no stale proposal bar or commit proposal behind. \
+  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/generationWindow.ts` (`generationWindowRefusal`, `startAheadText`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`AICommitDialog`, `CommitForm`, `proposalNumber`, `WINDOW_CHANGED_NOTE`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleAIProposal`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`, `toLocalInputValue`); `frontend/src/api/ai.ts` (`generateTopology`) \
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`fills the times with the commit dialog's defaults (issue #1948)`, `sends both times with the prompt as instants (issue #1948)`, `refuses %s in the dialog and sends nothing (issue #1948)`, `refuses an empty time in the dialog and sends nothing (issue #1948)`, `refreshes untouched default times on each opening and keeps typed ones (issue #1948)`, `starts fresh default times after a successful generate, even from typed ones (issue #1948)`, `refuses %s with the service's sentence and sends nothing`, `sends %s`, `leaves the ahead bound and the cap to a status that disables them`, `names an ahead bound that is not whole days in seconds`, `shows the service's 409 sentence as text instead of a generic failure (issue #1948)`, `renders no time fields while closed, so the page holds one Start time (issue #1948)`); `frontend/src/test/lib/generationWindow.test.ts` (`the past grace passes at the bound and refuses one millisecond older`, `the ahead bound passes at the bound and refuses one millisecond later`, `the cap passes at the cap and refuses one millisecond longer`, `checks in the service's order: past, then ahead, then the cap`, `0 disables the ahead bound and the cap, never the grace`); `frontend/src/test/api/ai.test.tsx` (`sends no time for %s`, `sends both times when both are given`); `frontend/src/test/components/AICommitDialog.test.tsx` (`starts the times from the window the devices were chosen for`, `says the devices were chosen for the earlier window while either time differs`, `commits the changed window as instants`, `a proposal with no window starts from the defaults and never shows the note`, `commits the proposal's own instants while the times are untouched`, `a second proposal arriving while the first is pending shows its own window, untouched`, `a second proposal arriving while the dialog is open replaces the window and drops the note`, `a window changed and then cancelled is the proposal's window again on the next opening`, `a proposal with no window counts its defaults from each opening, not the first`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`a discarded second proposal also clears the first one's bar and commit proposal (issue #1948)`)
+
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).
 
@@ -2143,7 +2260,9 @@ reaches the container.
   Pinned by: `tests/unit/test_compose_settings_wiring.py` (`test_every_settings_field_is_wired_or_exempt`, `test_wired_compose_defaults_match_settings_defaults`, `test_no_stale_exemptions`, `test_every_active_ai_env_example_key_is_wired_to_ai_orchestrator`)
 - **AI-CONF-2.** `AI_GENERATE_MAX_REPAIRS` outside 0 to 5,
   `AI_RESOLVER_CANDIDATES_PER_TEMPLATE` outside 1 to 50, and
-  `AI_RESOLVER_MAX_SEARCH_STEPS` below 1 are refused at startup. \
+  `AI_RESOLVER_MAX_SEARCH_STEPS` below 1, and `RESERVATION_START_GRACE_SECONDS`,
+  `RESERVATION_MAX_DURATION_SECONDS`, or `RESERVATION_MAX_START_AHEAD_SECONDS` below 0
+  (read here for AI-GEN-1 and AI-GEN-18) are refused at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`Settings`) \
   Pinned by: `services/ai-orchestrator/tests/test_config.py` (`test_generation_and_resolver_knobs_out_of_range_are_refused`, `test_generation_and_resolver_knobs_accept_their_bounds`)
 
@@ -2188,10 +2307,13 @@ stream opens are `error` frames, listed at the end.
 | 404 | `Reservation not found` | first assistant turn when reservations answers 404 (not owner, or unknown) | AI-CONV-1 |
 | 404 | `Conversation not found` | a `conversation_id` that is unknown, another user's, or another reservation's | AI-CONV-4 |
 | 404 | `Recipe draft not found` | refine or read of an unknown draft | AI-RECIPE-10 |
-| 409 | `No device templates with available devices that you can see. ...` | generate with nothing available | AI-GEN-4 |
+| 409 | `No device templates with available devices that you can see. ...` (with a window, the second sentence starts `Try another window`) | generate with nothing available | AI-GEN-4 |
 | 409 | `Inventory shifted: ...` or `Inventory shifted during generation: ...` | candidates vanished between summary and resolution | AI-RESOLVE-2 |
 | relayed 4xx | `Failed to create topology: <detail>`, `Failed to save canvas: <detail>`, `Failed to validate topology: <detail>`, `Failed to create reservation: <detail>` | cabling or reservations refused a commit step | AI-COMMIT-8, AI-COMMIT-9, AI-COMMIT-11 |
-| 422 | validation list | a body or form outside its schema (prompt, commit body, question, purpose bounds) | AI-GEN-1, AI-COMMIT-2, AI-CONV-11, AI-PURPOSE-4 |
+| 422 | validation list | a body or form outside its schema (prompt, a window time that is not a date and time, commit body, question, purpose bounds) | AI-GEN-1, AI-COMMIT-2, AI-CONV-11, AI-PURPOSE-4 |
+| 422 | `start_time and end_time must be given together`, `end_time must be after start_time`, or `<field> must fall between ... once converted to UTC` | a generate window with one time, an empty window, or a time with no UTC equivalent | AI-GEN-1 |
+| 422 | `start_time is too far in the past (more than <grace>s before now)`, `start_time is too far in the future (more than <bound> after now)`, or `reservation duration exceeds the maximum of <cap>s` | a generate window a reservation create would refuse | AI-GEN-1 |
+| 422 | `Reservations refused the requested window; no topology was generated. Change the start or end time.` | reservations' availability read answered 400 or 422 for a generate window | AI-GEN-19 |
 | 422 | the config validator's message, prefixed with the role | a commit device config that fails validation | AI-COMMIT-3 |
 | 422 | `{"error": "topology_unconnectable", "pairs": [...], "message": "..."}` | no wireable device choice after repairs | AI-RESOLVE-14 |
 | 422 | `{"error": "topology_mixed_types", "groups": [...], "message": "..."}` | resolved devices of more than one topology type after repairs | AI-GEN-15 |
@@ -2208,6 +2330,7 @@ stream opens are `error` frames, listed at the end.
 | 503 | `AI provider is unreachable` | provider transport failure | AI-PROV-10, AI-GEN-9, AI-TURN-5, AI-RECIPE-13, AI-PURPOSE-12 |
 | 503 | `Could not verify cabling paths; no topology was generated. Retry the request.` | pathfind batch failed | AI-RESOLVE-6 |
 | 503 | `Could not read inventory; no topology was generated. Retry the request.` | inventory failed the summary or candidate read | AI-GEN-2, AI-RESOLVE-3 |
+| 503 | `Could not check device availability for the requested window; no topology was generated. Retry the request.` | reservations' availability read failed for a generate window | AI-GEN-19 |
 | 503 | `Could not read the reservation or its devices; retry the request.` | reservations or inventory failed the first-turn seed read | AI-CONV-3 |
 | 503 | `Failed to fetch ports for device <id>` (transport) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx or transport at commit | AI-COMMIT-6 |
 | 503 | `Failed to validate topology wireability: ...` | validate unreachable, 5xx, or unreadable | AI-COMMIT-9 |
@@ -2230,6 +2353,8 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | LLM provider | the provider SDK (`messages.create`, `messages.stream`, or `chat.completions.create`) | every model call | Unreachable: 503 (or `incomplete` / SSE `error`). Other errors: 502. Timeout inside the assistant: `AIError`, then AI-TURN-5 or AI-TURN-6 |
 | Out | inventory | `GET /templates`, `GET /devices` (JWT) | generation summary | Fail closed: 503, pinned detail (AI-GEN-2) |
 | Out | inventory | `GET /devices?template_id&status=AVAILABLE&dut_only` (JWT) | resolver candidates | Fail closed: 503, pinned detail (AI-RESOLVE-3) |
+| Out | inventory | `GET /devices?template_id&dut_only&limit=500` (JWT) | windowed summary and candidates | Fail closed: 503, pinned detail (AI-GEN-18, AI-RESOLVE-16) |
+| Out | reservations | `POST /availability` (JWT, 15 s) | windowed summary and candidates | Fail closed: 503, pinned detail, no fallback to status; a 400 or 422: 422, pinned detail (AI-GEN-19) |
 | Out | cabling | `POST /pathfind/batch` (JWT) | resolver reachability | Fail closed: 503 (AI-RESOLVE-6) |
 | Out | inventory | `GET /devices/{id}/ports` (JWT) | element attachment port at commit | 404 and other 4xx: no ports, attachment dropped. 5xx and transport: fail closed, 503 before anything is written (AI-COMMIT-6) |
 | Out | cabling | `POST /topologies`, `PUT /topologies/{id}`, `POST /topologies/{id}/validate`, `DELETE /topologies/{id}` (JWT) | commit and rollback | Create and save: relayed status. Validate: fail closed, 503. Delete: logged, never raised (AI-COMMIT-13) |
@@ -2265,6 +2390,9 @@ has the full list.
 | `AI_GENERATE_MAX_REPAIRS` | `2` | Generation re-prompts, 0 to 5 |
 | `AI_RESOLVER_CANDIDATES_PER_TEMPLATE` | `8` | Resolver candidates per template, 1 to 50 |
 | `AI_RESOLVER_MAX_SEARCH_STEPS` | `5000` | Resolver step budget, at least 1 |
+| `RESERVATION_START_GRACE_SECONDS` | `300` | Reservations' variable, read here too: a generate window starting within it offers only `AVAILABLE` devices (AI-GEN-18), and one starting earlier than now minus it is refused (AI-GEN-1); at least 0 |
+| `RESERVATION_MAX_DURATION_SECONDS` | `2592000` | Reservations' variable, read here too: a longer generate window is refused (AI-GEN-1); 0 disables; at least 0 |
+| `RESERVATION_MAX_START_AHEAD_SECONDS` | `31536000` | Reservations' variable, read here too: a generate window starting later than now plus it is refused (AI-GEN-1); 0 disables; at least 0 |
 | `AI_DAILY_TOKEN_QUOTA` | `0` | Per-user daily tokens; 0 disables metering |
 | `UPLOAD_MAX_FILES` | `5` | Files per generate request |
 | `UPLOAD_MAX_FILE_BYTES` | `5242880` | Bytes per file |
@@ -2295,7 +2423,8 @@ timeouts (15 s); the seed gather deadline (30 s); the pathfind chunk (200) and t
 (20 s); the commit HTTP timeout (15 s); the validate-package timeout (120 s); the
 classifier retry (one) and rationale cap (500); the transcript budget (200 rows, 12000
 characters); the search hit cap (10); the corpus file cap (2 MiB); the redirect cap (3);
-the upload read chunk (64 KiB).
+the upload read chunk (64 KiB); a generate window's device scan per template (500) and
+availability chunk (200) and timeout (15 s).
 
 ## 12. Test coverage map
 
@@ -2303,9 +2432,9 @@ the upload read chunk (64 KiB).
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
 | Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
-| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
-| Stress and load | None | No locust task calls an AI route or uploads an archive. The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
-| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
+| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
+| Stress and load | None | No locust task calls an AI route or uploads an archive. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
 The service's provider classes and AIClient are also driven against the mock module itself,

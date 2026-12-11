@@ -3,7 +3,7 @@ import toast from "react-hot-toast";
 import { isAxiosError } from "axios";
 
 import { Modal } from "@/components/ui/Modal";
-import { useAIGenerate } from "@/api/ai";
+import { useAIGenerate, useAIStatus } from "@/api/ai";
 import {
   errorDetail,
   formatMixedTypesDetail,
@@ -12,6 +12,8 @@ import {
   topologyUnconnectableDetail,
 } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
+import { defaultWindowInputs } from "@/lib/localDateTimeInput";
+import { generationWindowRefusal } from "@/lib/generationWindow";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 interface AIDialogProps {
@@ -32,13 +34,35 @@ function hasAcceptedExtension(name: string): boolean {
 export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
   const [prompt, setPrompt] = useState("");
   const [files, setFiles] = useState<File[]>([]);
+  // Issue #1948: the window to plan for, sent with the prompt so every device the
+  // planner offers is free for the whole window. Defaults as the commit dialog's.
+  const [times, setTimes] = useState(() => defaultWindowInputs(new Date()));
+  const [windowTouched, setWindowTouched] = useState(false);
+  const [wasOpen, setWasOpen] = useState(open);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const generate = useAIGenerate();
+  // The bounds the service judges a window by (issue #1948), so a window it would
+  // refuse is refused here first with its own sentence.
+  const { data: aiStatus } = useAIStatus();
+
+  // On each opening, untouched default times start again from now, so a dialog
+  // opened long after the page loaded does not offer a window already begun.
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open && !windowTouched) setTimes(defaultWindowInputs(new Date()));
+  }
 
   const reset = () => {
     setPrompt("");
     setFiles([]);
+    setTimes(defaultWindowInputs(new Date()));
+    setWindowTouched(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const setWindowTime = (key: "start" | "end", value: string) => {
+    setTimes((current) => ({ ...current, [key]: value }));
+    setWindowTouched(true);
   };
 
   const handleFilesPicked = (picked: FileList | null) => {
@@ -75,8 +99,24 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
       toast.error("Enter a prompt before generating");
       return;
     }
+    const start = new Date(times.start);
+    const end = new Date(times.end);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      toast.error("Enter a start time and an end time");
+      return;
+    }
+    const refusal = generationWindowRefusal(start, end, new Date(), aiStatus?.generation_window);
+    if (refusal) {
+      toast.error(refusal);
+      return;
+    }
     try {
-      const result = await generate.mutateAsync({ prompt: prompt.trim(), files });
+      const result = await generate.mutateAsync({
+        prompt: prompt.trim(),
+        files,
+        start_time: start.toISOString(),
+        end_time: end.toISOString(),
+      });
       onProposal(result);
       reset();
       onClose();
@@ -116,6 +156,12 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
         } else if (err.response?.status === 502) {
           const detail = errorDetail(err, "Upstream error");
           toast.error(`AI proposal rejected: ${detail}`);
+        } else if (err.response?.status === 409) {
+          // Issue #1948: the service's own sentence (nothing available, or the
+          // inventory shifted), as text; it says what to try next.
+          toast.error(errorDetail(err, "Failed to generate topology"), {
+            className: BREAK_ANYWHERE_CLASS,
+          });
         } else {
           toast.error("Failed to generate topology");
         }
@@ -131,7 +177,7 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
         <p className="text-sm text-gray-600">
           Describe the topology you want. The AI will pick available devices from
           your inventory and return a proposal you can review before committing
-          to the canvas.
+          to the canvas. Only devices free for the whole window below are chosen.
         </p>
         <div>
           <label htmlFor="ai-prompt" className="block text-sm font-medium text-gray-700 mb-1">
@@ -146,6 +192,39 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
             className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
+        {/* Rendered only while open: the Modal keeps a closed dialog's body in the
+            page, and the editor page's other dialogs have their own Start time and
+            End time fields, which two sets of labels in the DOM would make ambiguous. */}
+        {open && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="ai-start" className="block text-sm font-medium text-gray-700 mb-1">
+                Start time
+              </label>
+              <input
+                id="ai-start"
+                type="datetime-local"
+                required
+                value={times.start}
+                onChange={(e) => setWindowTime("start", e.target.value)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="ai-end" className="block text-sm font-medium text-gray-700 mb-1">
+                End time
+              </label>
+              <input
+                id="ai-end"
+                type="datetime-local"
+                required
+                value={times.end}
+                onChange={(e) => setWindowTime("end", e.target.value)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+          </div>
+        )}
         <div>
           <label htmlFor="ai-files" className="block text-sm font-medium text-gray-700 mb-1">
             Reference files (optional)

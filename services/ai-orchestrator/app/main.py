@@ -159,4 +159,13 @@ async def ai_status():
         # only this field never needs to also check `enabled`).
         "purpose_classification": (configured and not degraded)
         and settings.ai_purpose_classification_enabled,
+        # Additive (issue #1948): the window bounds POST /generate judges a window
+        # by (AI-GEN-1), so the generate dialog refuses the same windows with the
+        # same sentences before it sends one. Reservations' own variables, read
+        # here from the same environment; 0 disables the ahead and duration bounds.
+        "generation_window": {
+            "start_grace_seconds": settings.reservation_start_grace_seconds,
+            "max_start_ahead_seconds": settings.reservation_max_start_ahead_seconds,
+            "max_duration_seconds": settings.reservation_max_duration_seconds,
+        },
     }
