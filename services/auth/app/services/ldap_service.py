@@ -121,11 +121,12 @@ class LdapGroupEntry:
 
     fetch_group proves existence, not group-ness: a non-group entry an admin
     typo'd a mapping onto resolves with an empty member_dns, exactly like an
-    AD-style empty group. Attribute PRESENCE is deliberately not modeled:
-    ldap3 back-fills every requested-but-missing attribute as an empty list
-    (return_empty_attributes defaults to True), so emptiness of member_dns is
-    the only observable signal, and mapping validation warns on it (decision
-    with vendra 2026-08-12: accept with warning, never refuse).
+    AD-style empty group. Attribute PRESENCE is deliberately not modeled: an
+    entry without the member attribute reads as no members, so emptiness of
+    member_dns is the only observable signal, and mapping validation warns on
+    it (decision with vendra 2026-08-12: accept with warning, never refuse).
+    A member attribute the directory answered in ranges is read whole or not
+    at all (IAM-LDAP-18, _member_values), never as empty.
 
     unreadable_members counts the member values that are not text (issue
     #1448, IAM-LDAP-15): they name no DN HERD can look up, so they are not in
@@ -247,6 +248,16 @@ def _build_connection(*, user: str | None, password: str | None, authentication)
     callers read it as the directory being unavailable (_refuse_referral).
     Search result references are not followed either way (ldap3's synchronous
     search never follows them); conn.entries holds the entries alone.
+
+    auto_range=False and return_empty_attributes=False (IAM-LDAP-18): an
+    attribute the directory answers in ranges (`member;range=0-1499`) reaches
+    the caller as it came, under its ranged name. ldap3 sends no further
+    search of its own for the rest of it; the group member read walks the
+    ranges itself (_member_values), and every other attribute read refuses one
+    (_attr_values). ldap3 back-fills no requested attribute the answer lacks:
+    with auto_range off, its back-fill step deletes the plain attribute of
+    every ranged one and raises KeyError when that attribute was not asked
+    for, which every range search after the first would hit.
     """
     return Connection(
         _build_server(),
@@ -257,6 +268,8 @@ def _build_connection(*, user: str | None, password: str | None, authentication)
         read_only=True,
         receive_timeout=_RECEIVE_TIMEOUT_SECONDS,
         auto_referrals=False,
+        auto_range=False,
+        return_empty_attributes=False,
     )
 
 
@@ -1225,13 +1238,52 @@ def _base_entry(conn: Connection, dn: str, attributes: list[str]):
     return None
 
 
+def _raw_values(entry, name: str) -> list:
+    """Values of the attribute description `name` on an ldap3 Entry exactly as
+    named (a ranged one included), [] when absent or sent with no value."""
+    return list(entry[name].values) if name in entry else []
+
+
+def _ranged_names(entry, attr: str) -> list[str]:
+    """The attribute descriptions on entry that name attr (its type compared
+    case-insensitively) with a `range=` option: `member;range=0-1499` for
+    `member`, the shape a directory answers a multi-valued attribute in when it
+    holds more values than one answer carries (IAM-LDAP-18)."""
+    wanted = attr.lower()
+    names = []
+    for name in entry.entry_attributes:
+        attribute_type, *options = name.split(";")
+        if attribute_type.lower() == wanted and any(
+            option.lower().startswith("range=") for option in options
+        ):
+            names.append(name)
+    return names
+
+
+# The text of the LdapUnavailableError an attribute answered in ranges raises
+# from every read but the group member read (IAM-LDAP-18): fixed, no directory
+# text.
+_ATTRIBUTE_IN_RANGES_TEXT = (
+    "the directory answered an attribute in ranges, which auth reads only for the "
+    "group member attribute"
+)
+
+
 def _attr_values(entry, attr: str) -> list:
     """Values of an attribute on an ldap3 Entry, [] when absent.
 
     Raw: a value may be `bytes` (see _text_value). Nothing may turn one into
     account data or a log line except through _text_value.
+
+    An attribute the directory answered in ranges (_ranged_names) raises
+    LdapUnavailableError with fixed text (IAM-LDAP-18), whatever else the entry
+    holds: its values are not all in this answer, and the plain name, absent
+    then, would read as empty. The group member attribute is read through
+    _member_values, which reads the ranges.
     """
-    return list(entry[attr].values) if attr in entry else []
+    if _ranged_names(entry, attr):
+        raise LdapUnavailableError(_ATTRIBUTE_IN_RANGES_TEXT)
+    return _raw_values(entry, attr)
 
 
 # The longest email and username a HERD account can hold (the users table's
@@ -1412,11 +1464,20 @@ def _fetch_group_sync(
 ) -> LdapGroupEntry | None:
     name_attr = settings.ldap_group_name_attribute
     member_attr = settings.ldap_group_member_attribute
-    entry = _call_with_connection(
-        lambda conn: _base_entry(conn, group_dn, [name_attr, member_attr]), holder
-    )
-    if entry is None:
+
+    def _read(conn: Connection):
+        # The member list is read whole on this one connection, every range
+        # of it (IAM-LDAP-18), or the read raises; a transport failure on a
+        # run's shared connection restarts it from the group's own search.
+        entry = _base_entry(conn, group_dn, [name_attr, member_attr])
+        if entry is None:
+            return None
+        return entry, _member_values(conn, group_dn, entry, member_attr)
+
+    read = _call_with_connection(_read, holder)
+    if read is None:
         return None
+    entry, member_values = read
     name = _first_text_value(_attr_values(entry, name_attr), attribute=name_attr, dn=group_dn)
     if name is None:
         # A group without its display-name attribute (or with no text value
@@ -1436,7 +1497,7 @@ def _fetch_group_sync(
     # the group's removals, since the directory did not prove that member gone.
     # (Before issue #1448 the text of its bytes repr went on as a DN, which
     # resolved as not_found, a skip that never suppressed removals.)
-    member_dns, refused = _text_values(_attr_values(entry, member_attr))
+    member_dns, refused = _text_values(member_values)
     if refused:
         _log_values_not_text(member_attr, group_dn, refused)
     return LdapGroupEntry(
@@ -1724,6 +1785,185 @@ def _paged_user_emails_sync(
         )
 
     return _call_with_connection(_do, holder)
+
+
+# ---------------------------------------------------------------------------
+# Issue #2030, IAM-LDAP-18: a group's member list is read whole or the group is
+# unread. Active Directory answers a multi-valued attribute that holds more
+# values than its MaxValRange in ranges: the values of the group's own search
+# arrive under `member;range=0-1499` (an empty plain `member` beside it, if a
+# server sends one, carries no value and is ignored), and each base search for
+# `member;range=<next>-*` returns the next range, until one answer's range ends
+# in `*`. auth walks the ranges itself (ldap3's own walk is off, see
+# _build_connection), sends every search through _checked_search, and takes the
+# list only from a walk that reached the final range; any other outcome raises
+# LdapUnavailableError, so the group is skipped as unread (IAM-SYNC-2).
+# ---------------------------------------------------------------------------
+
+# The most searches one group read sends, the group's own base search (which
+# carries the first range) included. Active Directory answers 1,500 values a
+# range by default (MaxValRange; 1,000 before Windows Server 2003), so 1,000
+# searches read a group of up to 1,500,000 members, more than the 1,000,000
+# entries the presence enumeration admits (_PAGED_SEARCH_MAX_PAGES). A directory
+# with a smaller range size admits 1,000 times it: 1,000,000 members at 1,000 a
+# range, 100,000 at 100. At 20 to 100 ms a search a read of that length takes 20
+# to 100 seconds. A directory that keeps answering a range that does not end in
+# `*` is stopped after this many searches: the read raises LdapUnavailableError,
+# which is not retried. A transport failure on a run's shared connection
+# restarts the read once from the group's own search (_call_with_connection,
+# IAM-SYNC-17), so one group fetch sends at most twice this many searches.
+_MEMBER_RANGE_MAX_SEARCHES = 1000
+
+# The description every range search after the first passes to _checked_search,
+# so a transport error's text names no group.
+_MEMBER_RANGE_SEARCH = "group member range search"
+
+# Why a member read stopped, the `reason` of its WARNING, and the fixed text of
+# the LdapUnavailableError it raises (IAM-LDAP-18). No directory text: a result
+# code is a number.
+MEMBER_RANGE_RESULT = "result_code"
+MEMBER_RANGE_NO_ENTRY = "no_entry"
+MEMBER_RANGE_NO_RANGE = "no_range"
+MEMBER_RANGE_AMBIGUOUS = "ambiguous_range"
+MEMBER_RANGE_MALFORMED = "malformed_range"
+MEMBER_RANGE_WRONG_START = "wrong_start"
+_MEMBER_RANGE_TEXTS = {
+    MEMBER_RANGE_NO_ENTRY: "a range search returned no entry",
+    MEMBER_RANGE_NO_RANGE: "an answer holds no range of the member attribute",
+    MEMBER_RANGE_AMBIGUOUS: (
+        "an answer holds the member attribute in more than one range, or both with values and "
+        "in ranges"
+    ),
+    MEMBER_RANGE_MALFORMED: "an answer's range is not of the form <first>-<last> or <first>-*",
+    MEMBER_RANGE_WRONG_START: "an answer's range does not start where the last one ended",
+}
+
+
+def _member_range_unread(
+    reason: str, searches: int, *, result_code: int | None = None
+) -> LdapUnavailableError:
+    """Log one WARNING of fixed text for a member read that stopped, and return
+    the LdapUnavailableError to raise: no directory text, no DN, no __cause__,
+    so a run's shared connection does not retry it (_is_transport_failure)."""
+    logger.warning(
+        "LDAP group member list was not read whole; the group is skipped as unread",
+        extra={
+            "action": "ldap_group_member_range_unread",
+            "reason": reason,
+            "searches": searches,
+        },
+    )
+    if reason == MEMBER_RANGE_RESULT:
+        detail = f"a range search ended with result code {result_code}"
+    else:
+        detail = _MEMBER_RANGE_TEXTS[reason]
+    return LdapUnavailableError(f"group member read stopped: {detail}")
+
+
+def _parse_range(name: str) -> tuple[int, int | None] | None:
+    """(first, last) of the `range=` option of an attribute description, last
+    None for `*`; None when the option is not `<digits>-<digits>` with last at
+    least first, or `<digits>-*`."""
+    for option in name.split(";")[1:]:
+        if not option.lower().startswith("range="):
+            continue
+        first, dash, last = option[len("range=") :].partition("-")
+        if not dash or not first.isascii() or not first.isdigit():
+            return None
+        if last == "*":
+            return int(first), None
+        if not last.isascii() or not last.isdigit() or int(last) < int(first):
+            return None
+        return int(first), int(last)
+    return None
+
+
+def _member_range_search(conn: Connection, group_dn: str, attr: str, first: int):
+    """One base search on the group for `<attr>;range=<first>-*`, through
+    _checked_search. Returns (the entry answered, or None when none was, and
+    the search's result code); the caller classifies both. The error
+    _checked_search raised for an ldap3 exception (a transport failure is
+    retried on a run's shared connection, IAM-SYNC-17) or for a referral answer
+    (IAM-LDAP-17) is raised as it came."""
+    try:
+        found = _checked_search(
+            conn,
+            search_base=group_dn,
+            search_filter="(objectClass=*)",
+            search_scope=BASE,
+            attributes=[f"{attr};range={first}-*"],
+            proven_absent_codes=frozenset({RESULT_SUCCESS}),
+            description=_MEMBER_RANGE_SEARCH,
+        )
+    except LdapUnavailableError as exc:
+        result_code = (conn.result or {}).get("result")
+        if exc.__cause__ is not None or result_code == RESULT_REFERRAL:
+            raise
+        # No entry, and a result code other than success.
+        return None, result_code
+    return (conn.entries[0] if found else None), (conn.result or {}).get("result")
+
+
+def _member_values(conn: Connection, group_dn: str, entry, attr: str) -> list:
+    """Every value of the group's member attribute, read whole (IAM-LDAP-18).
+
+    An answer without the attribute in ranges is read as it came (_raw_values:
+    no attribute is no members). One that carries it in ranges is walked: each
+    answer, the group's own search included, must end in success and hold the
+    attribute in exactly one range and not also as a plain attribute with a
+    value (a plain one with no value beside the range is ignored), a range of
+    the form `<first>-<last>` or `<first>-*` that starts where the last one
+    ended (0 for the first); each next range is asked for with a base search on group_dn for
+    `<attr>;range=<last + 1>-*` (_member_range_search), and the walk ends with
+    the answer whose range ends in `*`. Any other answer raises
+    LdapUnavailableError with fixed text and logs one WARNING
+    (_member_range_unread), and so does reaching _MEMBER_RANGE_MAX_SEARCHES
+    searches without that answer, with one ERROR instead: nothing gathered is
+    returned. The values are raw (_text_values reads them).
+    """
+    if not _ranged_names(entry, attr):
+        return _raw_values(entry, attr)
+    values: list = []
+    answer, result_code = entry, (conn.result or {}).get("result")
+    next_first = 0
+    for searches in range(1, _MEMBER_RANGE_MAX_SEARCHES + 1):
+        if searches > 1:
+            answer, result_code = _member_range_search(conn, group_dn, attr, next_first)
+        if result_code != RESULT_SUCCESS:
+            raise _member_range_unread(MEMBER_RANGE_RESULT, searches, result_code=result_code)
+        if answer is None:
+            raise _member_range_unread(MEMBER_RANGE_NO_ENTRY, searches)
+        ranged = _ranged_names(answer, attr)
+        if not ranged:
+            raise _member_range_unread(MEMBER_RANGE_NO_RANGE, searches)
+        # A plain attribute beside the range is refused only when it carries
+        # a value: an empty one adds nothing to the list and is ignored.
+        if len(ranged) > 1 or _raw_values(answer, attr):
+            raise _member_range_unread(MEMBER_RANGE_AMBIGUOUS, searches)
+        bounds = _parse_range(ranged[0])
+        if bounds is None:
+            raise _member_range_unread(MEMBER_RANGE_MALFORMED, searches)
+        first, last = bounds
+        if first != next_first:
+            raise _member_range_unread(MEMBER_RANGE_WRONG_START, searches)
+        values.extend(_raw_values(answer, ranged[0]))
+        if last is None:
+            return values
+        next_first = last + 1
+    # The bound reached with the directory still answering ranges that do not
+    # end: what was gathered is not the whole list, so none of it is used.
+    logger.error(
+        "LDAP group member list reached its range search bound before the directory ended it",
+        extra={
+            "action": "ldap_group_member_range_bound",
+            "max_searches": _MEMBER_RANGE_MAX_SEARCHES,
+            # A count only, for the operator to set against the group's size.
+            "values_read": len(values),
+        },
+    )
+    raise LdapUnavailableError(
+        f"group member read did not end within {_MEMBER_RANGE_MAX_SEARCHES} range searches"
+    )
 
 
 def _present_emails_sync(holder: "RunConnection | None" = None) -> PresentEmails:
