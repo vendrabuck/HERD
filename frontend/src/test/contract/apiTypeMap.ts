@@ -41,6 +41,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     AIProposedElement: ["ai.ProposedElement"],
     RecipeDraftResponse: ["ai.DraftResponse"],
     AIGenerateResponse: ["ai.GenerateResponse"],
+    AIGenerateWindow: ["ai.GenerateWindow"],
     DeviceConfigResult: ["ai.DeviceConfigResult"],
     AICommitResponse: ["ai.CommitResponse"],
     IdentitySuggestion: ["ai.SuggestIdentityResponse"],

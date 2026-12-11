@@ -27,6 +27,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { AIDialog } from "@/components/topology-editor/AIDialog";
+import { defaultWindowInputs } from "@/lib/localDateTimeInput";
 
 function renderDialog(onProposal = vi.fn(), onClose = vi.fn()) {
   const client = createQueryClient({
@@ -313,5 +314,142 @@ describe("AIDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Generate" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls[0][0]).toMatch(/model timeout/);
+  });
+
+  it("fills the times with the commit dialog's defaults (issue #1948)", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2030, 4, 1, 9, 17, 42));
+      renderDialog();
+      expect((screen.getByLabelText("Start time") as HTMLInputElement).value).toBe(
+        "2030-05-01T10:17",
+      );
+      expect((screen.getByLabelText("End time") as HTMLInputElement).value).toBe(
+        "2030-05-01T14:17",
+      );
+      expect(defaultWindowInputs(new Date())).toEqual({
+        start: "2030-05-01T10:17",
+        end: "2030-05-01T14:17",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends both times with the prompt as instants (issue #1948)", async () => {
+    let sent: FormData | null = null;
+    server.use(
+      http.post("/api/ai/generate", async ({ request }) => {
+        sent = await request.formData();
+        return HttpResponse.json({
+          purpose: "p",
+          devices: [],
+          edges: [],
+          elements: [],
+          notes: "",
+          file_summaries: [],
+          window: null,
+        });
+      }),
+    );
+    const { onProposal } = renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "two switches" } });
+    fireEvent.change(screen.getByLabelText("Start time"), {
+      target: { value: "2030-05-01T10:00" },
+    });
+    fireEvent.change(screen.getByLabelText("End time"), {
+      target: { value: "2030-05-01T14:30" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+    const body = sent as unknown as FormData;
+    expect(body.get("prompt")).toBe("two switches");
+    expect(body.get("start_time")).toBe(new Date("2030-05-01T10:00").toISOString());
+    expect(body.get("end_time")).toBe(new Date("2030-05-01T14:30").toISOString());
+  });
+
+  it.each([
+    ["an end equal to the start", "2030-05-01T10:00"],
+    ["an end before the start", "2030-05-01T09:59"],
+  ])("refuses %s in the dialog and sends nothing (issue #1948)", async (_name, endValue) => {
+    let calls = 0;
+    server.use(
+      http.post("/api/ai/generate", () => {
+        calls += 1;
+        return HttpResponse.json({}, { status: 500 });
+      }),
+    );
+    const { onProposal } = renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+    fireEvent.change(screen.getByLabelText("Start time"), {
+      target: { value: "2030-05-01T10:00" },
+    });
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: endValue } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("End time must be after start time"),
+    );
+    expect(calls).toBe(0);
+    expect(onProposal).not.toHaveBeenCalled();
+  });
+
+  it("refuses an empty time in the dialog and sends nothing (issue #1948)", async () => {
+    let calls = 0;
+    server.use(
+      http.post("/api/ai/generate", () => {
+        calls += 1;
+        return HttpResponse.json({}, { status: 500 });
+      }),
+    );
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Enter a start time and an end time"),
+    );
+    expect(calls).toBe(0);
+  });
+
+  it("refreshes untouched default times on each opening and keeps typed ones (issue #1948)", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2030, 4, 1, 9, 0, 0));
+      const client = createQueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const ui = (open: boolean) => (
+        <QueryClientProvider client={client}>
+          <AIDialog open={open} onClose={vi.fn()} onProposal={vi.fn()} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(false));
+      vi.setSystemTime(new Date(2030, 4, 3, 12, 0, 0));
+      rerender(ui(true));
+      const start = () => (screen.getByLabelText("Start time") as HTMLInputElement).value;
+      expect(start()).toBe("2030-05-03T13:00");
+      fireEvent.change(screen.getByLabelText("Start time"), {
+        target: { value: "2030-06-01T08:00" },
+      });
+      rerender(ui(false));
+      vi.setSystemTime(new Date(2030, 4, 4, 12, 0, 0));
+      rerender(ui(true));
+      expect(start()).toBe("2030-06-01T08:00");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders no time fields while closed, so the page holds one Start time (issue #1948)", () => {
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <AIDialog open={false} onClose={vi.fn()} onProposal={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByLabelText("Start time")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("End time")).not.toBeInTheDocument();
   });
 });

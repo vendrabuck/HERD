@@ -10,6 +10,7 @@ import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { defaultWindowInputs, toLocalInputValue } from "@/lib/localDateTimeInput";
 import type {
   AICommitRequest,
   AICommitResponse,
@@ -23,20 +24,8 @@ interface AICommitDialogProps {
   onCommitted: (result: AICommitResponse) => void;
 }
 
-function toLocalInputValue(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    d.getFullYear() +
-    "-" +
-    pad(d.getMonth() + 1) +
-    "-" +
-    pad(d.getDate()) +
-    "T" +
-    pad(d.getHours()) +
-    ":" +
-    pad(d.getMinutes())
-  );
-}
+export const WINDOW_CHANGED_NOTE =
+  "Devices were chosen for the earlier window; the new window is checked when you commit.";
 
 interface FormProps {
   open: boolean;
@@ -48,16 +37,27 @@ interface FormProps {
 function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
   const commit = useAICommit();
   const now = new Date();
-  const defaultStart = new Date(now.getTime() + 60 * 60 * 1000);
-  const defaultEnd = new Date(now.getTime() + 5 * 60 * 60 * 1000);
+  // Issue #1948: the times start from the window the devices were chosen for;
+  // a proposal generated without one starts from the usual defaults.
+  const [plannedWindow] = useState(() =>
+    proposal.window
+      ? {
+          start: toLocalInputValue(new Date(proposal.window.start_time)),
+          end: toLocalInputValue(new Date(proposal.window.end_time)),
+        }
+      : null,
+  );
+  const [initialWindow] = useState(() => plannedWindow ?? defaultWindowInputs(now));
   const defaultName = `AI: ${proposal.purpose || "proposal"} (${toLocalInputValue(now).replace(
     "T",
     " "
   )})`.slice(0, 200);
 
   const [name, setName] = useState(defaultName);
-  const [startTime, setStartTime] = useState(toLocalInputValue(defaultStart));
-  const [endTime, setEndTime] = useState(toLocalInputValue(defaultEnd));
+  const [startTime, setStartTime] = useState(initialWindow.start);
+  const [endTime, setEndTime] = useState(initialWindow.end);
+  const windowChanged =
+    plannedWindow !== null && (startTime !== plannedWindow.start || endTime !== plannedWindow.end);
   const [purpose, setPurpose] = useState(proposal.purpose ?? "");
   const [applyConfigs, setApplyConfigs] = useState(false);
 
@@ -209,6 +209,12 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
           />
         </div>
       </div>
+
+      {windowChanged && (
+        <p className="text-xs text-amber-700" role="status">
+          {WINDOW_CHANGED_NOTE}
+        </p>
+      )}
 
       <WindowAvailability
         request={availabilityRequest}

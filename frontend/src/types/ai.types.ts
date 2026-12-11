@@ -34,6 +34,16 @@ export interface AIFileSummary {
 export interface AIGenerateRequest {
   prompt: string;
   files?: File[];
+  // The window to plan for (issue #1948), as ISO instants; both or neither. With
+  // one, every device the planner offers is free for the whole window.
+  start_time?: string;
+  end_time?: string;
+}
+
+// The window a generation planned for, echoed as UTC instants (issue #1948).
+export interface AIGenerateWindow {
+  start_time: string;
+  end_time: string;
 }
 
 export interface AIStatusResponse {
@@ -116,6 +126,9 @@ export interface AIGenerateResponse {
   elements: AIProposedElement[];
   notes: string;
   file_summaries: AIFileSummary[];
+  // The request's window, null without one. Optional only for proposals built
+  // before issue #1948; the service always sends the key.
+  window?: AIGenerateWindow | null;
 }
 
 export interface AICommitDevice {

@@ -2100,7 +2100,9 @@ dialog (`frontend/src/components/reservations/EditDevicesModal.tsx`), the end-ti
 (`frontend/src/components/reservations/ReservationStatusTab.tsx`), and the AI commit
 dialog (`frontend/src/components/topology-editor/AICommitDialog.tsx`), through
 `useAvailability` in `frontend/src/api/reservations.ts` (RES-AVAIL-8). The calendar shows
-booked reservations and books nothing, so it does not ask.
+booked reservations and books nothing, so it does not ask. The ai-orchestrator asks it
+with the caller's token when an AI generation is given a window (`ai-features.md`,
+AI-GEN-18 and AI-RESOLVE-16).
 
 **Rules.**
 

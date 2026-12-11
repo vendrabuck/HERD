@@ -1003,6 +1003,9 @@ services:
       AI_GENERATE_MAX_REPAIRS: ${AI_GENERATE_MAX_REPAIRS:-2}
       AI_RESOLVER_CANDIDATES_PER_TEMPLATE: ${AI_RESOLVER_CANDIDATES_PER_TEMPLATE:-8}
       AI_RESOLVER_MAX_SEARCH_STEPS: ${AI_RESOLVER_MAX_SEARCH_STEPS:-5000}
+      # Reservations' start-now grace, read here too: a generation window starting
+      # within it offers only devices AVAILABLE now (issue #1948).
+      RESERVATION_START_GRACE_SECONDS: ${RESERVATION_START_GRACE_SECONDS:-300}
       AI_TLS_VERIFY: ${AI_TLS_VERIFY:-true}
       AI_CA_CERT: ${AI_CA_CERT:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

@@ -7,19 +7,21 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.config import settings
-from app.schemas.generate import ExtractedFile, GenerateResponse
+from app.schemas.generate import ExtractedFile, GenerateResponse, GenerateWindow
 from app.services.ai_client import (
     AI_PROVIDER_UNREACHABLE_DETAIL,
     AIClient,
     AIError,
     AIProviderUnavailableError,
 )
+from app.services.availability_client import AvailabilityUnavailableError
 from app.services.cabling_client import CablingUnavailableError, fetch_pathfind_batch
 from app.services.extractor import render_file_context
 from app.services.inventory_client import (
     InventorySummary,
     InventoryUnavailableError,
     fetch_available_devices,
+    fetch_free_devices,
 )
 from app.services.llm_provider import Usage
 from app.services.resolver import (
@@ -57,6 +59,15 @@ CABLING_UNAVAILABLE_DETAIL = (
 # internal inventory URL (issue #1036).
 INVENTORY_UNAVAILABLE_DETAIL = (
     "Could not read inventory; no topology was generated. Retry the request."
+)
+
+# Pinned 503 detail when reservations cannot say which devices are free over the
+# requested window (issue #1948, AI-GEN-19). Fails closed like the two above: the
+# summary and the resolver never fall back to the devices' status now, which would
+# offer a device a future booking already holds. No upstream text.
+AVAILABILITY_UNAVAILABLE_DETAIL = (
+    "Could not check device availability for the requested window; no topology was "
+    "generated. Retry the request."
 )
 
 # Pinned 409 detail when no template the caller can see has an available
@@ -150,7 +161,15 @@ async def generate_topology(
     ai: AIClient,
     user_bearer_token: str,
     extracted_files: list[ExtractedFile] | None = None,
+    window: GenerateWindow | None = None,
 ) -> tuple[GenerateResponse, Usage]:
+    """Propose, validate, and resolve a topology for `prompt`.
+
+    `window`, when given, is the half-open window the inventory summary was counted
+    over; the resolver draws its candidates over the same window (AI-RESOLVE-16) and
+    the response echoes it (AI-GEN-20). Without one, both read the devices AVAILABLE
+    now, as before issue #1948.
+    """
     extracted_files = extracted_files or []
     file_context = render_file_context(extracted_files)
     template_names = sorted(inventory.template_names)
@@ -182,6 +201,7 @@ async def generate_topology(
             file_context=file_context,
             template_names=template_names,
             total_usage=total_usage,
+            window=window,
         )
     except GeneratorError as e:
         # Issue #1034: carry what the failed request spent, so the route
@@ -193,6 +213,9 @@ async def generate_topology(
         {"filename": f.filename, "chars": len(f.text), "truncated": f.truncated}
         for f in extracted_files
     ]
+    # Set here, never read from the model's answer: a proposal carrying a `window` key
+    # validates into the response model, and the echo must be the request's own.
+    response.window = window
     return response, total_usage
 
 
@@ -205,6 +228,7 @@ async def _propose_until_valid(
     file_context: str,
     template_names: list[str],
     total_usage: Usage,
+    window: GenerateWindow | None = None,
 ) -> GenerateResponse:
     """The propose, validate, resolve, repair loop. Adds every provider call's
     usage to `total_usage` as it goes (the caller reads it on success and on
@@ -277,7 +301,7 @@ async def _propose_until_valid(
         # are not about the proposal at all and propagate untouched, which is
         # why they are not caught here.
         try:
-            await _resolve_devices(candidate, inventory, user_bearer_token)
+            await _resolve_devices(candidate, inventory, user_bearer_token, window)
         except TopologyUnconnectableError as e:
             if attempt >= max_repairs:
                 raise
@@ -408,8 +432,10 @@ async def _resolve_devices(
     response: GenerateResponse,
     inventory: InventorySummary,
     user_bearer_token: str,
+    window: GenerateWindow | None = None,
 ) -> None:
-    """Assign a concrete AVAILABLE device to every proposed role.
+    """Assign a concrete device to every proposed role: one AVAILABLE now, or, with a
+    `window`, one reservations answers free for the whole window (issue #1948).
 
     Mutates `response.devices[i].device` in place. Three steps:
 
@@ -445,11 +471,18 @@ async def _resolve_devices(
         # into a bogus "inventory shifted" 409 on a large proposal.
         wanted = max(len(indices), settings.ai_resolver_candidates_per_template)
         try:
-            devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
+            if window is None:
+                devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
+            else:
+                devices = await fetch_free_devices(user_bearer_token, template_id, wanted, window)
         except InventoryUnavailableError as e:
             # Not about the proposal, so not repairable: it propagates out of
             # the repair loop untouched, like the cabling outage below.
             raise GeneratorError(503, INVENTORY_UNAVAILABLE_DETAIL) from e
+        except AvailabilityUnavailableError as e:
+            # Fails closed for the same reason (AI-GEN-19): never a fallback to
+            # the status now, never a repair.
+            raise GeneratorError(503, AVAILABILITY_UNAVAILABLE_DETAIL) from e
         if len(devices) < len(indices):
             raise GeneratorError(
                 409,

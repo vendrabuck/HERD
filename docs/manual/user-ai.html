@@ -96,6 +96,10 @@
                   <div style="border:1px dashed var(--gray-300);border-radius:var(--radius-lg);padding:16px;text-align:center;color:var(--gray-400);font-size:13px;" data-anno="2" data-anno-pin="l" data-anno-arrow data-anno-color="blue">Drop files or click to browse</div>
                   <p class="hd-help">Accepted: .pdf, .txt, .md, .json, .xml, .tgz, .tar.gz. Up to 5 files, 5 MB each.</p>
                 </div>
+                <div class="hd-row2">
+                  <div class="hd-field"><label class="hd-label">Start time</label><div class="hd-input">2026-05-31 15:00</div></div>
+                  <div class="hd-field"><label class="hd-label">End time</label><div class="hd-input">2026-05-31 19:00</div></div>
+                </div>
               </div>
               <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn ai" data-anno="3" data-anno-pin="t" data-anno-arrow>Generate</span></div>
             </div>
@@ -110,6 +114,8 @@
       <li><b>Reference files (optional).</b> Attach a design PDF, a config snippet, or a test plan instead of pasting walls of text. They're treated as context, not commands. If a file is refused, see <a href="troubleshooting.html#ai">AI upload refusals in Troubleshooting</a>.</li>
       <li><b>Generate.</b> The AI reads your inventory, drafts a plan, and resolves it against real device ids. A few seconds of loading, then the preview appears.</li>
     </ol>
+
+    <p><b>The window.</b> Start time and End time say when you will book the lab; they default to now + 1 hour and now + 5 hours. The AI is offered only devices that are free for that whole window: a device someone has booked for part of it is left out, even when it is idle right now. For a window that starts now (within the reservation start grace, 5 minutes by default) only devices that are Available right now count. If HERD cannot check the bookings, nothing is generated and you are asked to retry.</p>
 
     <h2 class="sec" id="ghost">Trust, but verify</h2>
     <p class="sectitle">Reviewing the proposal</p>
@@ -164,7 +170,7 @@
 
     <h2 class="sec" id="commit">Making it real</h2>
     <p class="sectitle">The commit dialog</p>
-    <p>Accept opens this. It's where <strong>you</strong> set the reservation window &mdash; the AI never picks times.</p>
+    <p>Accept opens this. The times start from the window you generated for, so the reservation books the window the devices were chosen for. You can still change them; the dialog then says <em>Devices were chosen for the earlier window; the new window is checked when you commit.</em> and the commit checks the new window.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -190,11 +196,11 @@
           </div></div>
         </div>
       </div>
-      <p class="shotcap"><b>The "Commit AI proposal" dialog.</b> Start/end use date-time pickers; defaults are now + 1h to now + 5h.</p>
+      <p class="shotcap"><b>The "Commit AI proposal" dialog.</b> Start/end use date-time pickers and start from the generate dialog's window.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Start &amp; end.</b> Date-time pickers, defaulting to now + 1 hour and now + 5 hours. Change them to whatever window you actually need.</li>
+      <li><b>Start &amp; end.</b> Date-time pickers holding the window you generated for. A change is allowed and is checked when you commit.</li>
       <li><b>Apply device configs.</b> This purple box only appears if the proposal carried suggested configs (VLAN / IP / hostname / description). Leave the checkbox off if you don't want them pushed.</li>
       <li><b>Commit.</b> Creates the topology and the reservation in one go, then drops you on the new topology's page.</li>
     </ol>

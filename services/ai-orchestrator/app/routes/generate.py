@@ -1,15 +1,17 @@
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 from herd_common.auth import make_auth_dependencies
+from herd_common.timeutil import to_utc_instant
 from herd_common.validation_errors import extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.schemas.generate import ExtractedFile, GenerateResponse
+from app.schemas.generate import ExtractedFile, GenerateResponse, GenerateWindow
 from app.services import usage_repo
 from app.services.ai_client import (
     AI_NOT_CONFIGURED_DETAIL,
@@ -17,6 +19,7 @@ from app.services.ai_client import (
     ai_is_configured,
     get_ai_client,
 )
+from app.services.availability_client import AvailabilityUnavailableError
 from app.services.extractor import (
     LIMIT_REFUSAL_CHARGE_TOKENS,
     ExtractionBusy,
@@ -26,6 +29,7 @@ from app.services.extractor import (
     extract_files,
 )
 from app.services.generator import (
+    AVAILABILITY_UNAVAILABLE_DETAIL,
     INVENTORY_UNAVAILABLE_DETAIL,
     GeneratorError,
     generate_topology,
@@ -34,6 +38,7 @@ from app.services.inventory_client import (
     InventorySummary,
     InventoryUnavailableError,
     fetch_inventory_summary,
+    fetch_inventory_summary_for_window,
 )
 from app.services.llm_provider import Usage
 
@@ -79,6 +84,68 @@ def _inventory_provider(
             ) from e
 
     return _load
+
+
+WindowInventoryLoader = Callable[[GenerateWindow], Awaitable[InventorySummary]]
+
+
+def _window_inventory_provider(
+    token: str = Depends(_bearer_token),
+) -> WindowInventoryLoader:
+    """The windowed summary's loader (issue #1948, AI-GEN-18): like
+    `_inventory_provider`, invoked only after every gate passes. An inventory failure
+    is the same pinned 503; a failed availability read is AI-GEN-19's pinned 503, and
+    either comes before any model call, with no upstream text.
+    """
+
+    async def _load(window: GenerateWindow) -> InventorySummary:
+        try:
+            return await fetch_inventory_summary_for_window(token, window)
+        except InventoryUnavailableError as e:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                INVENTORY_UNAVAILABLE_DETAIL,
+            ) from e
+        except AvailabilityUnavailableError as e:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                AVAILABILITY_UNAVAILABLE_DETAIL,
+            ) from e
+
+    return _load
+
+
+WINDOW_HALF_GIVEN_DETAIL = "start_time and end_time must be given together"
+WINDOW_ORDER_DETAIL = "end_time must be after start_time"
+UTC_RANGE_TEXT = "0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z"
+
+
+def _request_window(
+    start_time: datetime | None, end_time: datetime | None
+) -> GenerateWindow | None:
+    """The request's window as UTC instants, None without one, or a 422 (AI-GEN-1).
+
+    Both times or neither; each converted with `to_utc_instant` (no offset taken as
+    UTC), a value with no UTC equivalent refused with reservations' wording; the end
+    strictly after the start. Pure: it reads nothing, so a refused window makes no
+    inventory or availability call.
+    """
+    if start_time is None and end_time is None:
+        return None
+    if start_time is None or end_time is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, WINDOW_HALF_GIVEN_DETAIL)
+    instants: dict[str, datetime] = {}
+    for field, value in (("start_time", start_time), ("end_time", end_time)):
+        try:
+            instants[field] = to_utc_instant(value)
+        except OverflowError:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"{field} must fall between {UTC_RANGE_TEXT} once converted to UTC",
+            ) from None
+    if instants["end_time"] <= instants["start_time"]:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, WINDOW_ORDER_DETAIL)
+    return GenerateWindow(start_time=instants["start_time"], end_time=instants["end_time"])
 
 
 _UPLOAD_READ_CHUNK_BYTES = 64 * 1024
@@ -166,12 +233,19 @@ async def _read_uploads(
 async def generate(
     prompt: str = Form(..., min_length=1, max_length=20000),
     files: list[UploadFile] | None = File(None),
+    start_time: datetime | None = Form(None),
+    end_time: datetime | None = Form(None),
     user=Depends(get_current_user),
     token: str = Depends(_bearer_token),
     load_inventory: InventoryLoader = Depends(_inventory_provider),
+    load_window_inventory: WindowInventoryLoader = Depends(_window_inventory_provider),
     ai: AIClient = Depends(get_ai_client),
     db: AsyncSession = Depends(get_db),
 ) -> GenerateResponse:
+    # The window is checked first, with the form's own checks: a 422 here reads
+    # nothing (issue #1948).
+    window = _request_window(start_time, end_time)
+
     if not ai_is_configured():
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -193,8 +267,12 @@ async def generate(
             )
         raise
 
-    # Only now, with every local gate passed, is inventory read (issue #1035).
-    inventory = await load_inventory()
+    # Only now, with every local gate passed, is inventory read (issue #1035). Without
+    # a window this is exactly the summary of AI-GEN-3, by decision (issue #1948).
+    if window is None:
+        inventory = await load_inventory()
+    else:
+        inventory = await load_window_inventory(window)
 
     try:
         response, usage = await generate_topology(
@@ -203,6 +281,7 @@ async def generate(
             ai=ai,
             user_bearer_token=token,
             extracted_files=extracted,
+            window=window,
         )
     except GeneratorError as e:
         # Issue #1034: meter what the failed request's provider calls spent

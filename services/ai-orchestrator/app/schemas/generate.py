@@ -47,6 +47,14 @@ class ProposedElement(BaseModel):
     attrs: dict[str, Any] = Field(default_factory=dict)
 
 
+class GenerateWindow(BaseModel):
+    """The half-open window [start_time, end_time) a generation planned for (issue
+    #1948), both times the UTC instants the request named."""
+
+    start_time: datetime
+    end_time: datetime
+
+
 class GenerateResponse(BaseModel):
     purpose: str
     devices: list[ProposedDevice]
@@ -56,6 +64,9 @@ class GenerateResponse(BaseModel):
     elements: list[ProposedElement] = Field(default_factory=list)
     notes: str = ""
     file_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    # The request's window, or null without one (AI-GEN-20). Always set by the
+    # generator after validation, so a model answer carrying the key never decides it.
+    window: GenerateWindow | None = None
 
 
 class CommitDevice(BaseModel):
