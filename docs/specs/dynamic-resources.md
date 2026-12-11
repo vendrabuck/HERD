@@ -320,7 +320,7 @@ goes live.
   or secret (any non-200 below 500 other than a 401 or 403, which DYN-CREATE-10 covers)
   raises `PermanentEventError` the same way. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_provision_one_instance`); `services/execution/app/services/wiring/upstream.py` (`_fetch_hypervisor`, `_fetch_secret_value`) \
-  Pinned by: none; `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_missing_recipe_resource_is_refused_naming_it`)
+  Pinned by: `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_missing_recipe_resource_is_refused_naming_it`)
 - **DYN-CREATE-10.** A 5xx or transport error on any of those reads raises
   `TransientUpstreamError`, so the event is nacked and retried; so does a 401 or 403 on
   any of them (an `INTERNAL_API_TOKEN` rotation; the template read since #1203, the
@@ -435,7 +435,7 @@ goes live.
   `PermanentEventError`; the row keeps its `instance_ref` in `CREATING`, so teardown
   destroys the instance by ref once the reservation fails. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
-  Pinned by: none; `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_inventory_refusal_of_the_device_create_is_permanent_and_named`)
+  Pinned by: `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_inventory_refusal_of_the_device_create_is_permanent_and_named`)
 - **DYN-CREATE-24.** After the device exists the row is marked `ACTIVE` with the device
   id (DYN-LEDGER-4) and the device id is the request's result. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
@@ -688,7 +688,8 @@ instance or device is left behind without a ledger row.
 - **DYN-COMP-5.** The compensating destroy runs `login`, then `destroy_instance` with
   the ref or, with none, `instance_ref=None`, then `logout`; it logs
   `dynamic_instance_compensated` on success and `dynamic_instance_compensation_failed`
-  otherwise, and never raises. \
+  otherwise, and never raises. That line carries the request id and names the
+  instance by its ref, or `(keyed by request id)` when it has none. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_destroy_orphaned_instance`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_without_instance_ref_runs_keyed_destroy`, `test_compensation_keyed_destroy_failure_is_logged_not_raised`, `test_failed_compensating_destroy_is_logged_not_raised`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_compensating_destroy_line_names_the_instance_it_destroyed`)
 - **DYN-COMP-6.** The compensating destroy often repeats a destroy teardown already
@@ -1166,8 +1167,6 @@ None at present.
 
 - DYN-REQ-3: dynamic requests cannot change after booking.
 - DYN-CREATE-4: a `provision_requested` without `reservation_id`.
-- DYN-CREATE-9: a missing hypervisor or secret on create.
-- DYN-CREATE-23: inventory refusing the device create.
 - DYN-CREATE-27: earlier instances of an event kept when a later one fails.
 - DYN-CREATE-28: an abandoned event skips its remaining requests.
 - DYN-DEVICE-11: the instance device `AVAILABLE` between release and delete.

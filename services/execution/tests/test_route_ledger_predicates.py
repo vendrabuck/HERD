@@ -17,7 +17,6 @@ from unittest.mock import patch
 import pytest
 from app.database import Base
 from app.models.route_assignment import RouteAssignment
-from app.services import route_service
 from app.services.l1_assignment_service import freeze_reservation_wiring
 from app.services.route_service import (
     FROZEN_PROVISION_PENDING_REMOVAL,
@@ -150,6 +149,20 @@ async def test_the_effective_pin_is_the_keys_own_live_pin():
         assert await get_effective_pinned_routes(s, RES, SW) == OLD
 
 
+async def test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_failed_rows():
+    """Pins what the function RETURNS TODAY, not what its comment says. One key can
+    hold an ACTIVE and a FAILED pin at once (the one-pin index covers ACTIVE rows
+    only). The query orders the string `status` descending, which puts FAILED before
+    ACTIVE, so the FAILED row's routes are returned; the product comment on that
+    ORDER BY says "ACTIVE before FAILED", which disagrees. That disagreement is
+    being filed as a defect; until it is decided, this test fails on a change in
+    either direction, so the decision is made on purpose."""
+    await _seed(KEY, "ACTIVE", routes=OLD)
+    await _seed(KEY, "FAILED", routes=NEW)
+    async with TestSessionLocal() as s:
+        assert await get_effective_pinned_routes(s, RES, SW) == NEW
+
+
 async def test_the_reservation_listings_hold_only_its_rows_in_creation_order():
     late = await _seed((RES, SW), "FAILED", at=T0 + timedelta(minutes=2))
     early = await _seed((RES, SW_2), "FAILED", at=T0)
@@ -223,19 +236,29 @@ async def test_a_provision_on_a_frozen_reservation_parks_only_its_own_key():
 async def test_a_provision_that_loses_the_insert_race_answers_the_winning_pin():
     """A concurrent writer pins the key ACTIVE between the provision's lookup and its
     insert: the insert fails on the one-ACTIVE-pin index and the provision answers
-    the winner, never another key's ACTIVE pin."""
+    the winner, never another key's ACTIVE pin. The winner lands right after the
+    provision's first read of the route table (its existing-pin lookup), whatever
+    else the provision reads before it inserts."""
     neighbors = await _seed_neighbors("ACTIVE")
     neighbors["released"] = await _seed(KEY, "RELEASED")
-    real_state = route_service.get_wiring_state
     winner = {}
 
-    async def state_then_concurrent_pin(db, reservation_id):
-        winner["id"] = await _seed(KEY, "ACTIVE", routes=OLD)
-        return await real_state(db, reservation_id)
+    async with TestSessionLocal() as s:
+        real_execute = s.execute
 
-    with patch.object(route_service, "get_wiring_state", new=state_then_concurrent_pin):
-        async with TestSessionLocal() as s:
+        async def execute_then_concurrent_pin(statement, *args, **kwargs):
+            result = await real_execute(statement, *args, **kwargs)
+            reads_pins = getattr(statement, "is_select", False) and any(
+                getattr(f, "name", None) == RouteAssignment.__tablename__
+                for f in statement.get_final_froms()
+            )
+            if reads_pins and not winner:
+                winner["id"] = await _seed(KEY, "ACTIVE", routes=OLD)
+            return result
+
+        with patch.object(s, "execute", new=execute_then_concurrent_pin):
             row = await record_route_active(s, RES, SW, NEW)
+    assert "id" in winner, "the provision never read the route table"
     assert row is not None
     assert row.id == winner["id"] and row.id not in neighbors.values()
     assert (row.status, row.routes) == ("ACTIVE", OLD)

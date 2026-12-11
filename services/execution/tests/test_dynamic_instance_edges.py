@@ -2,9 +2,11 @@
 
 Invariants pinned here, each enumerated over its cases:
 
-- Every call to another service carries the internal token and the 10 second timeout
-  the spec's outbound table names; a 5xx is transient and anything below 500 is not;
-  a provision-success callback is tried three times, then logged.
+- The corroboration read, the provision-result callback, and the device delete carry
+  the internal token and the 10 second timeout the spec's outbound table names (the
+  device create's 30 seconds is not pinned here); for the device create and delete a
+  5xx is transient and anything below 500 is not; a provision-success callback is
+  tried three times, then logged.
 - A missing template, hypervisor, or secret is a permanent refusal whose text names
   which one is missing; a template that names no hypervisor is the missing-hypervisor
   refusal, never a crash that would retry.
@@ -50,6 +52,7 @@ from app.services.nats_consumer import (
 )
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from tests._upstream_stub import StubUpstreamReader, always
 from tests.test_nats_consumer_dynamic import (  # noqa: F401 (the autouse fixtures)
@@ -101,6 +104,18 @@ def _recording_client(*answers):
 
 def _token_and_timeout(request):
     return request.headers.get("X-Internal-Token"), request.extensions["timeout"]["read"]
+
+
+def _carried(record):
+    """The values a log record carries: its arguments and its structured fields, as
+    strings. A test checks the ids a line must carry here, never its free text."""
+    return {str(a) for a in record.args or ()} | {
+        str(v) for k, v in vars(record).items() if k in ("request_id", "reservation_id")
+    }
+
+
+def _consumer_records(caplog, level):
+    return [r for r in caplog.records if r.name == nats_consumer.logger.name and r.levelno == level]
 
 
 # --- outbound calls -----------------------------------------------------------
@@ -178,7 +193,9 @@ async def test_a_success_callback_that_keeps_failing_is_tried_three_times_then_l
             RES_ID, succeeded=True, device_ids=[DEVICE_ID], error=None
         )
     assert len(sent) == 3
-    assert any("callback failed after retries" in r.getMessage() for r in caplog.records)
+    [record] = _consumer_records(caplog, logging.ERROR)
+    assert record.exc_info is not None
+    assert RES_ID in _carried(record)
 
 
 # --- refusals name what is missing --------------------------------------------
@@ -225,6 +242,10 @@ async def test_an_inventory_refusal_of_the_device_create_is_permanent_and_named(
     assert str(caught.value) == (
         f"inventory rejected dynamic device create for request {REQUEST_ID}"
     )
+    # DYN-CREATE-23: the row keeps its instance_ref in CREATING, so teardown destroys
+    # the instance by ref.
+    [row] = await _rows()
+    assert (row.status, row.instance_ref, row.device_id) == ("CREATING", "vm-100", None)
 
 
 # --- the ledger decides first ---------------------------------------------------
@@ -262,11 +283,11 @@ async def test_another_reservations_row_under_the_same_request_id_is_never_answe
         await set_instance_ref(db, REQUEST_ID, "vm-9")
         await mark_active(db, REQUEST_ID, OTHER_DEVICE_ID, "vm-9")
     calls, execute = _recipe_execute({"create_instance": CREATE_OK})
-    try:
-        answer = await _provision(_upstream(), execute)
-    except Exception:  # noqa: BLE001 - a refusal of any kind answers nothing
-        answer = None
-    assert answer != OTHER_DEVICE_ID
+    # DYN-CREATE-30: the scoped read returns nothing, so the insert trips the unique
+    # request id and that error is raised, before any recipe call.
+    with pytest.raises(IntegrityError, match="request_id"):
+        await _provision(_upstream(), execute)
+    assert calls == []
     async with TestSessionLocal() as db:
         row = await get_by_request_id(db, REQUEST_ID)
     assert (str(row.reservation_id), row.status, str(row.device_id)) == (
@@ -466,7 +487,8 @@ async def test_a_teardown_that_cannot_read_a_recipe_resource_leaves_the_row_live
     deleted.assert_not_awaited()
     [row] = await _rows()
     assert (row.status, row.instance_ref) == ("ACTIVE", "vm-100")
-    assert any("Cannot load recipe deps" in r.getMessage() for r in caplog.records)
+    [record] = _consumer_records(caplog, logging.ERROR)
+    assert REQUEST_ID in _carried(record)
 
 
 async def test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_destroy():
@@ -500,19 +522,23 @@ async def test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_d
     [("vm-100", "vm-100"), (None, "(keyed by request id)"), ("", "(keyed by request id)")],
     ids=["by-ref", "keyed-none", "keyed-empty"],
 )
-@pytest.mark.parametrize("destroy", [DESTROY_OK, DESTROY_DRIVER_FAIL], ids=["done", "failed"])
+@pytest.mark.parametrize(
+    ("destroy", "level", "action"),
+    [
+        (DESTROY_OK, logging.WARNING, "dynamic_instance_compensated"),
+        (DESTROY_DRIVER_FAIL, logging.ERROR, "dynamic_instance_compensation_failed"),
+    ],
+    ids=["done", "failed"],
+)
 async def test_a_compensating_destroy_line_names_the_instance_it_destroyed(
-    instance_ref, named, destroy, caplog
+    instance_ref, named, destroy, level, action, caplog
 ):
-    """The compensation's log line names the instance by its ref, or says the
-    destroy was keyed by the request id when there is none."""
+    """DYN-COMP-5: the compensation's line carries its action at its level, the
+    request id, and the instance by its ref, or `(keyed by request id)` when there is
+    none."""
     _calls, execute = _recipe_execute({"destroy_instance": destroy})
     with caplog.at_level(logging.INFO):
         await _compensate(execute, instance_ref)
-    [record] = [
-        r
-        for r in caplog.records
-        if getattr(r, "action", "")
-        in ("dynamic_instance_compensated", "dynamic_instance_compensation_failed")
-    ]
-    assert f"instance {named} " in record.getMessage()
+    [record] = [r for r in caplog.records if str(getattr(r, "action", "")).startswith("dynamic_")]
+    assert (record.action, record.levelno) == (action, level)
+    assert {named, REQUEST_ID} <= _carried(record)

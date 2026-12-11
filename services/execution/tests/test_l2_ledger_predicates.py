@@ -200,6 +200,24 @@ async def test_settling_an_undone_join_settles_only_its_own_row():
     assert await _snapshot(neighbors) == before
 
 
+async def test_settling_refuses_two_owing_rows_and_leaves_nothing_for_the_next_commit():
+    """Two FAILED rows of one key can both owe the undo (the unique index covers ACTIVE
+    rows only), so the UPDATE matches 2. The function refuses (its rowcount is not 1)
+    and promises nothing written and the session rolled back: the caller's next commit
+    on the same session (release_l2_membership in the removal path) must not write the
+    refused UPDATE."""
+    va = await _alloc()
+    owing = {
+        "first": await _seed(KEY, "FAILED", va, **OWED, attempts=2),
+        "second": await _seed(KEY, "FAILED", va, **OWED, attempts=3),
+    }
+    before = await _snapshot(owing)
+    async with TestSessionLocal() as s:
+        assert await settle_undone_join(s, RES, SW, PORT, vlan_assignment_id=va) is False
+        await s.commit()
+    assert await _snapshot(owing) == before
+
+
 async def test_a_release_releases_only_its_own_row():
     va = await _alloc()
     neighbors = await _seed_neighbors("FAILED", va, intended="RELEASED")

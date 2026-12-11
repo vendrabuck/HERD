@@ -8,7 +8,8 @@
 - A message with no delivery count (no metadata, a count of None or 0) is a first
   delivery: it gets the schedule's first delay and its log line says delivery 1.
 - The loop fetches with a 5 second wait and pauses 5 seconds after a failed fetch,
-  and the database sessions it hands the handler are closed when the handler is done.
+  and every database session it hands the handler comes from the service's session
+  maker and is closed when the handler is done.
 """
 
 import asyncio
@@ -152,7 +153,7 @@ class _ScriptedSub:
         self.script = list(script)
         self.timeouts = []
 
-    async def fetch(self, batch=1, timeout=5):
+    async def fetch(self, batch=1, timeout=5, **_kwargs):
         self.timeouts.append(timeout)
         step = self.script.pop(0) if self.script else "idle"
         await _real_sleep(0)
@@ -215,26 +216,39 @@ async def test_a_failed_fetch_pauses_five_seconds_before_the_next_fetch():
     assert sleeps.count(5) == 2, sleeps
 
 
-async def test_the_handler_sessions_are_real_sessions_and_are_closed_after_use():
-    """The session factory the loop hands to the batch opens a session from the
-    service's session maker and closes it when the handler's block ends."""
+async def test_every_session_handed_to_the_handler_comes_from_the_session_maker_and_is_closed():
+    """Every session the loop's factory hands the handler is one the service's session
+    maker opened, still open while the handler uses it, and closed once the handler's
+    block ends, whether the product closes it itself or through the session's own
+    context manager: the fake supports both, and records a close either way."""
     opened = []
 
     class _Session:
         def __init__(self):
-            self.close = AsyncMock()
+            self.closes = 0
             opened.append(self)
+
+        async def close(self):
+            self.closes += 1
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            await self.close()
 
     seen = []
 
     async def batch(msgs, js, session_factory):
-        async with session_factory() as session:
-            seen.append(session)
-            session.close.assert_not_awaited()
-        seen.append("closed" if session.close.await_count == 1 else "open")
+        for _ in range(2):
+            async with session_factory() as session:
+                assert session.closes == 0
+                seen.append(session)
+            assert session.closes >= 1
 
-    sub = _ScriptedSub([[object()]])
+    sub = _ScriptedSub([[object()], [object()]])
     with patch("app.database.AsyncSessionLocal", new=_Session):
-        await _run_loop(sub, until=lambda: len(seen) >= 2, process_batch=batch)
-    assert len(opened) == 1
-    assert seen == [opened[0], "closed"]
+        await _run_loop(sub, until=lambda: len(seen) >= 4, process_batch=batch)
+    assert len(seen) == 4
+    assert seen == opened
+    assert all(s.closes >= 1 for s in opened)
