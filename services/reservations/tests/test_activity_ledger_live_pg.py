@@ -610,9 +610,11 @@ async def _seed_dense(sessions, user_id, base, *, status=ReservationStatus.COMPL
     return rids
 
 
-async def _explain_ledger_reads(pg_engine, run) -> list[str]:
+async def _explain_ledger_reads(pg_engine, run, *, seqscan: bool = True) -> list[str]:
     """Run `run(session)`, capture every statement it sends that reads the ledger, and
-    return each one's plan, explained with its own parameters."""
+    return each one's plan, explained with its own parameters; with `seqscan` false,
+    explained with sequential scans off (`SET LOCAL enable_seqscan = off`), which shows
+    whether an index can serve the statement whatever the table's size."""
     from sqlalchemy import event as sa_event
 
     sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
@@ -631,6 +633,8 @@ async def _explain_ledger_reads(pg_engine, run) -> list[str]:
         sa_event.remove(pg_engine.sync_engine, "before_cursor_execute", capture)
     plans = []
     async with pg_engine.connect() as conn:
+        if not seqscan:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
         for statement, parameters in sent:
             rows = await conn.exec_driver_sql(f"EXPLAIN {statement}", parameters)
             plans.append("\n".join(r[0] for r in rows))
@@ -640,10 +644,15 @@ async def _explain_ledger_reads(pg_engine, run) -> list[str]:
 
 async def test_a_list_page_reads_the_ledger_once_by_the_primary_key(pg_engine):
     """Issue #1946, RES-ACTIVITY-10, on the dense ledger: the list's figures for a page
-    of 50 reservations are ONE ledger read, served by the ledger's primary key (its
-    leading column is the reservation), never a sequential scan of the ledger; and each
-    reservation's figures equal `reservation_activity`'s on the real `timestamptz` and
-    status enum."""
+    of 50 reservations are ONE ledger read that the ledger's primary key (its leading
+    column is the reservation) and `reservations`' primary key can serve, shown with
+    sequential scans off: at 3,000 reservations and 30,000 ledger rows a sequential
+    scan of either table is a fair choice for the planner, so which access it picks at
+    this size is not pinned here; the plan at 100,000 reservations, with the planner's
+    settings untouched, is pinned by
+    `test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale`. Each
+    reservation's figures equal `reservation_activity`'s on the real `timestamptz`
+    and status enum."""
     from app.services.activity_service import page_activity
     from sqlalchemy import select
 
@@ -672,11 +681,12 @@ async def test_a_list_page_reads_the_ledger_once_by_the_primary_key(pg_engine):
             rows = [await s.get(Reservation, rid) for rid in page]
             return rows, await page_activity(s, rows, now=now)
 
-        plans = await _explain_ledger_reads(pg_engine, _page)
+        plans = await _explain_ledger_reads(pg_engine, _page, seqscan=False)
         assert len(plans) == 1, plans
         (plan,) = plans
-        assert "Seq Scan on device_activity_hours" not in plan, plan
+        assert "Seq Scan" not in plan, plan
         assert "device_activity_hours_pkey" in plan, plan
+        assert "reservations_pkey" in plan, plan
         async with sessions() as s:
             rows, (got_since, figures) = await _page(s)
             assert got_since == base
