@@ -438,3 +438,18 @@ async def test_the_registry_judges_a_fallback_outside_the_published_schema_error
     assert len(raised) == 1
     assert raised[0].__context__ is None
     assert raised[0].__cause__ is None
+
+
+def test_every_test_here_reads_schema_clocks_that_stand_still():
+    """The suite's `_schema_clocks_stand_still` fixture holds both published-schema
+    clocks still, so a judgment ends at a counted bound on any host: a reading after
+    work reads the same as one before it."""
+    import time
+
+    from herd_common import device_config
+
+    assert device_config._cpu_clock is not time.thread_time
+    assert device_config._read_cpu_clock is not time.thread_time
+    before = (device_config._cpu_clock(), device_config._read_cpu_clock())
+    sum(i * i for i in range(200_000))
+    assert (device_config._cpu_clock(), device_config._read_cpu_clock()) == before

@@ -7,8 +7,10 @@ schema with `_PublishedValidator`, which counts the library's work in steps
 says what a step is) and stops at PUBLISHED_SCHEMA_STEP_BUDGET. A config that needs
 more makes the schema unusable for that config (`PublishedSchemaError`, fixed text),
 and the registry judges it, as for any schema that cannot judge a config. The count
-is deterministic, so these tests assert step counts, never times, except the one
-coarse line at the end.
+is deterministic, so these tests assert step counts, never times. Every test here
+that judges or reads a schema reads a processor-time clock that stands still (the
+suite's `_schema_clocks_stand_still` fixture), so a judgment ends at a counted bound
+on any host; a test of a ceiling drives a clock of its own.
 
 Patterns of a published schema are compiled with RE2 when the schema is read and
 matched with RE2 when a config is judged; Python's `re` never matches one. A pattern
@@ -98,6 +100,7 @@ def _assert_fixed(exc: pytest.ExceptionInfo, text: str) -> None:
     assert MARKER not in str(exc.value)
 
 
+@pytest.mark.real_schema_clocks
 def test_the_budget_and_its_texts_are_the_documented_ones():
     assert PUBLISHED_SCHEMA_STEP_BUDGET == BUDGET
     assert PATTERN_INSTRUCTION_LIMIT == INSTRUCTIONS
@@ -2813,19 +2816,27 @@ def test_every_error_a_judgment_keeps_has_an_empty_message():
         assert each.args == ()
 
 
-# --- One coarse line against the clock ---------------------------------------------
+# --- The clocks every test here reads ----------------------------------------------
 
 
-def test_two_reference_shapes_judge_within_two_seconds():
-    """The only test here that reads a real clock (CPU time of this process): the
-    fan-out at 22 levels and the repeated group on 40 characters, each judged in
-    under two seconds. It holds pinned to one core."""
-    shapes = [
-        (_fan_out(22), {"vlan": 5}),
-        (_pattern_schema(REPEATED_GROUP), {"hostname": "a" * 40 + "!"}),
-    ]
-    for schema, config in shapes:
-        started = time.process_time()
-        with pytest.raises((PublishedSchemaError, ConfigValidationError)):
-            _judge(schema, config)
-        assert time.process_time() - started < 2.0
+def test_every_test_here_reads_schema_clocks_that_stand_still():
+    """The suite's fixture holds both clocks still: a reading after work reads the
+    same as one before it."""
+    assert device_config._cpu_clock is not time.thread_time
+    assert device_config._read_cpu_clock is not time.thread_time
+    before = (device_config._cpu_clock(), device_config._read_cpu_clock())
+    _steps(_fan_out(8), {"vlan": 5})
+    assert (device_config._cpu_clock(), device_config._read_cpu_clock()) == before
+
+
+def test_two_reference_shapes_end_at_a_counted_bound_or_a_verdict():
+    """The fan-out at 22 levels ends at the cap on errors, and the repeated group on
+    41 characters is judged: each ends without the ceiling, the same on any host."""
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_fan_out(22), {"vlan": 5})
+    _assert_fixed(exc, ERRORS_PAST_THE_CAP_TEXT)
+    with pytest.raises(ConfigValidationError) as refused:
+        _judge(_pattern_schema(REPEATED_GROUP), {"hostname": "a" * 40 + "!"})
+    assert str(refused.value) == (
+        "device 'r1': config failed schema validation at hostname: must match the schema's pattern"
+    )
