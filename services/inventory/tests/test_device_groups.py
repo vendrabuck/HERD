@@ -1249,3 +1249,101 @@ async def test_fetch_user_group_names_second_page_failure_is_503():
             await ag.fetch_user_group_names([uuid.uuid4()], "Bearer t")
     assert exc.value.status_code == 503
     assert exc.value.detail == "auth service returned 502 when fetching group names"
+
+
+# --- issue #1977: only a non-negative JSON integer `total` ends the name walk ---
+
+# Each would have ended the walk after a full first page (a boolean is 1 or 0 to
+# Python, a negative number is below any count) or is not a count at all.
+NOT_A_TOTAL = {
+    "true": True,
+    "false": False,
+    "minus-one": -1,
+    "with-a-fraction": 500.0,
+    "string": "500",
+    "null": None,
+}
+
+
+def _raw_groups_page(groups: list[tuple[uuid.UUID, str]], total):
+    import httpx
+
+    return httpx.Response(
+        200, json={"items": [{"id": str(g), "name": n} for g, n in groups], "total": total}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", NOT_A_TOTAL.values(), ids=NOT_A_TOTAL.keys())
+async def test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count(total):
+    """INV-GRP-12: a full first page whose `total` is not a non-negative JSON
+    integer does not end the walk; the wanted group on the second page is named,
+    and the short second page ends the walk."""
+    from app.services import auth_groups as ag
+
+    first_page = [(uuid.uuid4(), f"g{i}") for i in range(500)]
+    late = uuid.uuid4()
+    pages = [
+        _raw_groups_page(first_page, total),
+        _raw_groups_page([(late, "Late Group")], total),
+    ]
+    fake = AsyncMock(side_effect=pages)
+    with patch.object(ag, "call_service", new=fake):
+        name_map = await ag.fetch_user_group_names([late], "Bearer t")
+
+    assert name_map == {late: "Late Group"}
+    assert [c.kwargs["params"] for c in fake.await_args_list] == [
+        {"skip": 0, "limit": 500},
+        {"skip": 500, "limit": 500},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [0, 500], ids=["zero", "the-count"])
+async def test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached(total):
+    """The control: an integer `total` the walk has reached ends it after a full
+    page, so a group missing from it gets no name and no second page is asked for."""
+    from app.services import auth_groups as ag
+
+    first_page = [(uuid.uuid4(), f"g{i}") for i in range(500)]
+    fake = AsyncMock(side_effect=[_raw_groups_page(first_page, total)])
+    with patch.object(ag, "call_service", new=fake):
+        name_map = await ag.fetch_user_group_names([uuid.uuid4()], "Bearer t")
+    assert name_map == {}
+    assert fake.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [True, -1], ids=["true", "minus-one"])
+async def test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count(
+    client, total
+):
+    """INV-GRP-11 and INV-GRP-12 through the route, with auth's group list faked
+    at `call_service`: a granted user group on auth's second page is named even
+    when the full first page carries this `total`."""
+    from app.services import auth_groups as ag
+
+    template = await _create_template(client, "TotalTpl")
+    dev = await _create_device(client, template["id"], "total-dev")
+    group = await _create_device_group(client, "TotalGroup")
+    late = uuid.uuid4()
+    await _populate(client, group["id"], [dev["id"]], [str(late)])
+
+    first_page = [(uuid.uuid4(), f"g{i}") for i in range(500)]
+    fake = AsyncMock(
+        side_effect=[
+            _raw_groups_page(first_page, total),
+            _raw_groups_page([(late, "Late Group")], total),
+        ]
+    )
+    with patch.object(ag, "call_service", new=fake):
+        resp = await client.get(
+            f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+        )
+
+    assert resp.status_code == 200, resp.text
+    [listed] = resp.json()
+    assert [(g["user_group_id"], g["user_group_name"]) for g in listed["user_groups"]] == [
+        (str(late), "Late Group")
+    ]
+    assert fake.await_count == 2

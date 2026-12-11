@@ -92,6 +92,19 @@ def read_json_body(resp: Any, *, expect: type | tuple[type, ...]) -> Any:
     return body
 
 
+def is_page_total(value: object) -> bool:
+    """True when `value` can be a list page's `total`: a JSON integer (an int that
+    is not a bool; JSON `true` and `false` load as bools, which Python counts as 1
+    and 0) that is not negative.
+
+    A paging loop stops on a `total` only when this holds (issue #1977): a boolean,
+    a negative number, a float, a string, or `null` would otherwise end the walk
+    after the first full page and hand back a partial list as the whole one. What a
+    caller does with any other value (treat the page as unusable, or ignore the
+    field and page until a short page) is the caller's documented choice."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _refuse_constant(name: str) -> Any:
     """`json.loads`'s hook for `NaN`, `Infinity`, and `-Infinity`, which are not
     JSON: a ValueError, so such a body is `not_json`. The name is not quoted."""

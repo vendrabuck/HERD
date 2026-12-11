@@ -78,19 +78,26 @@ export const LOCK_WAIT_TIMEOUT_MS = REFRESH_TIMEOUT_MS + 5000;
 export const LOGIN_TIMEOUT_MS = 15000;
 
 /**
- * Run `send` with an AbortSignal that fires after `ms`. axios rejects an
- * aborted request at once with a CanceledError that carries no response.
+ * Run `send` with an AbortSignal that fires after `ms`, or as soon as `outer`
+ * fires when one is given (a query's own signal, so a superseded request is
+ * aborted too). axios rejects an aborted request at once with a CanceledError
+ * that carries no response.
  */
 export async function withClientTimeout<T>(
   ms: number,
   send: (signal: AbortSignal) => Promise<T>,
+  outer?: AbortSignal,
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
+  const forward = () => controller.abort();
+  if (outer?.aborted) controller.abort();
+  else outer?.addEventListener("abort", forward, { once: true });
   try {
     return await send(controller.signal);
   } finally {
     clearTimeout(timer);
+    outer?.removeEventListener("abort", forward);
   }
 }
 

@@ -240,7 +240,10 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
         </p>
       )}
 
+      {/* Keyed on `open`: the window the dialog opens with is asked at once,
+          and each later change once it has settled (issue #1968). */}
       <WindowAvailability
+        key={open ? "open" : "closed"}
         request={availabilityRequest}
         nameOf={(id) => proposedNames.get(id) ?? id.slice(0, 8) + "..."}
       />

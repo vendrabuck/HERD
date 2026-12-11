@@ -10,10 +10,13 @@ import {
 } from "@/lib/errors";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import {
+  MAX_TIMER_DELAY_MS,
   createAvailabilityRequest,
   editDevicesAvailabilityRequest,
   extensionAvailabilityRequest,
+  nextAvailabilityRecheck,
 } from "@/lib/availability";
+import type { DeviceAvailability } from "@/types/reservation.types";
 
 // Issue #1939: the window-conflict 409 (RES-CONFLICT-6) carries `conflicts`
 // beside its string `detail`; the narrower checks every field it types (the
@@ -228,10 +231,11 @@ describe("the availability questions (issue #1939)", () => {
 
   it("edit devices: the devices not held, sorted and deduped, from the later of now and the start, own booking excluded", () => {
     const before = new Date("2030-02-28T00:00:00Z");
+    // Each bound the reservation supplies is sent as stored (issue #1970).
     expect(editDevicesAvailabilityRequest(RES, ["z-9", "held-1", "a-1", "z-9"], before)).toEqual({
       device_ids: ["a-1", "z-9"],
-      start_time: "2030-03-01T00:00:00.000Z",
-      end_time: "2030-03-02T00:00:00.000Z",
+      start_time: "2030-03-01T00:00:00Z",
+      end_time: "2030-03-02T00:00:00Z",
       exclude_reservation_id: "r-1",
     });
     const during = new Date("2030-03-01T06:30:00Z");
@@ -246,6 +250,94 @@ describe("the availability questions (issue #1939)", () => {
     expect(editDevicesAvailabilityRequest(RES, ["a-1"], new Date("2030-03-03T00:00:00Z"))).toBeNull();
   });
 
+  // Issue #1970: a stored time can carry microseconds, which a Date drops. A
+  // window start sent a fraction of a millisecond early would meet a booking
+  // that ends exactly at the reservation's start, which the server judges free.
+  const MICRO = {
+    ...RES,
+    start_time: "2030-03-01T00:00:00.000500+00:00",
+    end_time: "2030-03-02T00:00:00.000250+00:00",
+  };
+
+  it("edit devices: a stored start and end with microseconds are sent exactly as stored", () => {
+    // Before the start, and inside the start's own millisecond: the start is
+    // not before now, so it is sent as stored.
+    for (const now of ["2030-02-28T00:00:00.000Z", "2030-03-01T00:00:00.000Z"]) {
+      expect(editDevicesAvailabilityRequest(MICRO, ["a-1"], new Date(now))).toEqual({
+        device_ids: ["a-1"],
+        start_time: "2030-03-01T00:00:00.000500+00:00",
+        end_time: "2030-03-02T00:00:00.000250+00:00",
+        exclude_reservation_id: "r-1",
+      });
+    }
+    // One millisecond past it, the window starts at now.
+    expect(
+      editDevicesAvailabilityRequest(MICRO, ["a-1"], new Date("2030-03-01T00:00:00.001Z"))?.start_time,
+    ).toBe("2030-03-01T00:00:00.001Z");
+  });
+
+  it("edit devices: nothing to ask when a stored time cannot be read", () => {
+    const now = new Date("2030-02-28T00:00:00Z");
+    expect(editDevicesAvailabilityRequest({ ...RES, start_time: "soon" }, ["a-1"], now)).toBeNull();
+    expect(editDevicesAvailabilityRequest({ ...RES, end_time: "later" }, ["a-1"], now)).toBeNull();
+  });
+
+  it("end-time edit: the stored end is the window's start exactly as stored, microseconds included", () => {
+    expect(extensionAvailabilityRequest(MICRO, "2030-03-05T00:00")?.start_time).toBe(
+      "2030-03-02T00:00:00.000250+00:00",
+    );
+  });
+
+  // Issue #1970: when an Edit devices dialog reads the clock again.
+  const answer = (id: string, freeAt: string | null, lowerBound = false): DeviceAvailability => ({
+    device_id: id,
+    exclusive: true,
+    free: freeAt === null,
+    free_at: freeAt,
+    free_at_is_lower_bound: lowerBound,
+    busy: freeAt === null ? [] : [{ start_time: "2030-02-28T00:00:00Z", end_time: freeAt }],
+  });
+  const RES_END = "2030-03-02T00:00:00Z";
+  const NOW = new Date("2030-03-01T06:00:00.000Z");
+
+  it("recheck: one millisecond past the earliest free time still ahead of now and before the end", () => {
+    const answers = [
+      answer("free", null),
+      answer("late", "2030-03-01T09:00:00Z"),
+      answer("soon", "2030-03-01T07:00:00Z"),
+    ];
+    expect(nextAvailabilityRecheck(answers, NOW, RES_END)).toBe(Date.parse("2030-03-01T07:00:00.001Z"));
+  });
+
+  it("recheck: a free time with microseconds is followed from the millisecond after it", () => {
+    const answers = [answer("micro", "2030-03-01T07:00:00.000999+00:00")];
+    expect(nextAvailabilityRecheck(answers, NOW, RES_END)).toBe(Date.parse("2030-03-01T07:00:00.001Z"));
+  });
+
+  it("recheck: the boundary at now on both sides", () => {
+    // now is the free time's millisecond: one millisecond more is still ahead.
+    expect(nextAvailabilityRecheck([answer("x", "2030-03-01T06:00:00.000Z")], NOW, RES_END)).toBe(
+      NOW.getTime() + 1,
+    );
+    // now is already one millisecond past it: the window from now is free.
+    expect(nextAvailabilityRecheck([answer("x", "2030-03-01T05:59:59.999Z")], NOW, RES_END)).toBeNull();
+  });
+
+  it("recheck: a free time at or after the end, a lower bound, or no busy device follows nothing", () => {
+    expect(nextAvailabilityRecheck([], NOW, RES_END)).toBeNull();
+    expect(nextAvailabilityRecheck([answer("free", null)], NOW, RES_END)).toBeNull();
+    expect(nextAvailabilityRecheck([answer("at-end", RES_END)], NOW, RES_END)).toBeNull();
+    expect(nextAvailabilityRecheck([answer("after", "2030-03-03T00:00:00Z", true)], NOW, RES_END)).toBeNull();
+    // Just before the end is followed.
+    expect(nextAvailabilityRecheck([answer("before", "2030-03-01T23:59:59.999Z")], NOW, RES_END)).toBe(
+      Date.parse(RES_END),
+    );
+  });
+
+  it("recheck: the timer bound is the longest delay setTimeout keeps", () => {
+    expect(MAX_TIMER_DELAY_MS).toBe(2147483647);
+  });
+
   // The datetime-local value the end-time field shows for an instant, in the
   // viewer's zone, so each test reads the same instant back in every zone.
   const local = (d: Date) => {
@@ -258,7 +350,7 @@ describe("the availability questions (issue #1939)", () => {
     const newEnd = local(new Date(stored.getTime() + 5 * 3600000));
     expect(extensionAvailabilityRequest(RES, newEnd)).toEqual({
       device_ids: ["held-1", "held-2"],
-      start_time: "2030-03-02T00:00:00.000Z",
+      start_time: "2030-03-02T00:00:00Z",
       end_time: "2030-03-02T05:00:00.000Z",
       exclude_reservation_id: "r-1",
     });

@@ -34,7 +34,12 @@ export class ListPagingLimitError extends Error {
  * list gains rows during a walk drops the repeats with `uniqueById`.
  *
  * The walk ends on a short page (fewer rows than asked for, an empty page
- * included) or when `skip` reaches the reported `total`. Pages are fetched
+ * included) or when `skip` reaches the reported `total`, and only a `total`
+ * that is a non-negative safe integer counts (issue #1977): JavaScript's `>=`
+ * reads `true` as 1, `false` and `null` as 0, and `"500"` as 500, so any of
+ * them, or a negative number, would end the walk after the first full page
+ * with a partial list. Any other `total` is ignored and the short page ends the
+ * walk. (A JSON `500.0` parses to the number 500, so it counts.) Pages are fetched
  * one after another, so a list of N rows costs ceil(N / pageSize) requests
  * (one, for an empty list or exactly one full page that `total` closes).
  * Any failed page rejects the whole walk: a partial list is exactly the
@@ -54,9 +59,14 @@ export async function fetchAllPages<T>(
     all.push(...resp.items);
     skip += resp.items.length;
     if (resp.items.length < pageSize) return all;
-    if (skip >= resp.total) return all;
+    if (isPageTotal(resp.total) && skip >= resp.total) return all;
   }
   throw new ListPagingLimitError(maxPages);
+}
+
+/** A list page's `total` the walk may stop on: a safe integer at or above 0. */
+function isPageTotal(total: unknown): total is number {
+  return Number.isSafeInteger(total) && (total as number) >= 0;
 }
 
 /**
