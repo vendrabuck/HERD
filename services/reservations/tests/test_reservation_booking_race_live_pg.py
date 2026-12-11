@@ -1043,3 +1043,106 @@ async def test_a_writer_that_read_a_device_shared_reports_the_hold_it_made(scope
     assert [(r.reservation_id, r.other_reservation_id, r.device_id) for r in reports] == [
         (str(one.id), str(two.id), str(d))
     ]
+
+
+# --- what a writer's transaction holds when it ends -------------------------------
+
+
+async def _advisory_locks_held(s) -> int:
+    return (
+        await s.execute(
+            text(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            )
+        )
+    ).scalar_one()
+
+
+async def test_a_result_that_loses_its_claim_holds_no_device_lock(scope):
+    """The result is held inside its gate, X's lock held; a cancel of A commits
+    meanwhile (it takes no device lock, so it does not wait). The result's status claim
+    then loses, and the result answers with its session holding no advisory lock: the
+    rollback after the lost claim ended the transaction the gate's locks belong to."""
+    sc = scope
+    a, x, request = await _dynamic_booking(sc)
+    _, e, _ = sc.devices
+
+    async def probe(s):
+        row, applied = await svc.apply_provision_result(s, a, succeeded=True, device_ids=[x])
+        return row.status, applied, await _advisory_locks_held(s)
+
+    def cancel(s):
+        return svc.cancel_reservation(s, a, sc.owners[0], "t")
+
+    with _result_patched(x, request):
+        one, [two], waited = await _staged_many(sc, probe, [cancel], Gate("check"))
+
+    assert waited == [False]
+    assert two.status == ReservationStatus.CANCELLED
+    assert one == (ReservationStatus.CANCELLED, False, 0), one
+    assert await _status_and_devices(sc, a) == (ReservationStatus.CANCELLED, {e})
+
+
+async def test_a_report_whose_lookup_fails_leaves_the_writers_session_usable(scope, caplog):
+    """A create reads D shared, then exclusive again after its commit, and its report's
+    ledger lookup fails with a real database error. The report runs in a session of
+    its own: the create answers its row, its own session still runs statements, and
+    the only transaction left open on its engine is the writer's own."""
+    sc, b = scope, scope.base
+    d, _, _ = sc.devices
+    await sc.insert(sc.owners[1], [d], b, b + 2 * H)
+    reads: list[list[uuid.UUID]] = []
+
+    async def fetch(ids, token):
+        reads.append(list(ids))
+        return [
+            {
+                "id": str(dev),
+                "name": f"live-{str(dev)[:6]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": len(reads) > 1,
+            }
+            for dev in ids
+        ]
+
+    async def failing_lookup(db, *args, **kwargs):
+        await db.execute(text("SELECT 1 / 0"))
+
+    tag = f"booking-race-report-{uuid.uuid4().hex}"
+    engine = _make_engine(application_name=tag)
+    try:
+        with (
+            _patched(),
+            patch(f"{SVC}._fetch_devices", new=fetch),
+            patch(f"{SVC}._holding_windows", new=failing_lookup),
+            caplog.at_level(logging.WARNING, logger=svc.logger.name),
+        ):
+            async with async_sessionmaker(engine, expire_on_commit=False)() as s:
+                made = await create(sc, 0, [d], b, b + 2 * H)(s)
+                async with sc.sessions() as watcher:
+                    open_transactions = (
+                        await watcher.execute(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE application_name = :a "
+                                "AND state LIKE 'idle in transaction%'"
+                            ),
+                            {"a": tag},
+                        )
+                    ).scalar_one()
+                assert (await s.execute(text("SELECT 1"))).scalar_one() == 1
+                assert made.status == ReservationStatus.PENDING
+                assert [uuid.UUID(str(i)) for i in made.device_ids] == [d]
+    finally:
+        await engine.dispose()
+
+    assert reads == [[d], [d]]
+    assert open_transactions == 1
+    [failed] = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "reservation_exclusive_recheck_failed"
+    ]
+    assert failed.error_class == "DataError"
+    assert "division" not in failed.getMessage()

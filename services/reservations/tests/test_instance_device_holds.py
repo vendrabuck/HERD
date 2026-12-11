@@ -484,6 +484,88 @@ async def test_a_device_the_result_cannot_read_is_judged_exclusive(internal):
     assert resp.json()["status"] == "FAILED"
 
 
+def _system_read_with_request(device, request_id, *, exclusive=True):
+    """The internal read answering `device` with `request_id` (any value) and
+    `exclusive`, and every other device as a plain exclusive one."""
+
+    async def read(ids):
+        return [
+            {"id": str(d), "exclusive": exclusive, "request_id": request_id}
+            if d == device
+            else {"id": str(d), "exclusive": True}
+            for d in ids
+        ]
+
+    return read
+
+
+@pytest.mark.parametrize("status", LIVE)
+async def test_a_result_reporting_another_live_bookings_instance_device_fails(
+    internal, caplog, status
+):
+    """Execution's answer reports X, which inventory answers as the instance device of
+    C's request: C holds X over its window from the moment X exists (RES-CONFLICT-9),
+    though no ledger row names X, so A's result attaches nothing and fails A."""
+    seed = await _seed()
+    other_request = uuid.uuid4()
+    c = await _insert([uuid.uuid4()], B + 2 * H, B + 3 * H, status=status, request=other_request)
+    read = _system_read_with_request(seed.x, str(other_request))
+    with patch(f"{SVC}._fetch_devices_best_effort", new=read):
+        with caplog.at_level(logging.ERROR, logger=svc.logger.name):
+            resp = await internal(seed.a, [seed.x])
+    assert resp.json() == {"reservation_id": str(seed.a), "status": "FAILED", "applied": True}
+    assert set((await _row(seed.a)).device_ids) == {seed.physical}
+    assert await _subjects() == ["herd.reservations.failed"]
+    [record] = [r for r in caplog.records if getattr(r, "action", None)]
+    assert record.action == "reservation_provision_result_conflict"
+    assert (record.device_ids, record.holder_reservation_ids) == ([str(seed.x)], [str(c)])
+
+
+@pytest.mark.parametrize("case", ["own-request", "ended-requester", "outside-the-window"])
+async def test_a_result_whose_instance_device_names_no_other_live_overlapping_booking_activates(
+    internal, case
+):
+    """X answered with A's own request id, with the request of a booking that has ended,
+    or of one whose window does not meet A's: A's result attaches X."""
+    seed = await _seed()
+    other_request = uuid.uuid4()
+    if case == "ended-requester":
+        await _insert(
+            [uuid.uuid4()],
+            B + 2 * H,
+            B + 3 * H,
+            status=ReservationStatus.CANCELLED,
+            request=other_request,
+        )
+    elif case == "outside-the-window":
+        await _insert([uuid.uuid4()], B + 5 * H, B + 6 * H, request=other_request)
+    request = seed.request if case == "own-request" else other_request
+    with patch(
+        f"{SVC}._fetch_devices_best_effort", new=_system_read_with_request(seed.x, str(request))
+    ):
+        resp = await internal(seed.a, [seed.x])
+    assert resp.json()["status"] == "ACTIVE"
+    assert set((await _row(seed.a)).device_ids) == {seed.physical, seed.x}
+
+
+@pytest.mark.parametrize("request_id", ["not-a-uuid", 7, ["x"]])
+@pytest.mark.parametrize("held", [False, True], ids=["no-holder", "ledger-holder"])
+async def test_a_result_device_answered_with_a_malformed_request_id_is_unread(
+    internal, request_id, held
+):
+    """A request id that is neither null nor a UUID string makes that device unread:
+    judged exclusive though its answer says shared, with no request id. With no holder
+    it attaches; with a ledger holder over A's window it fails A."""
+    seed = await _seed()
+    if held:
+        await _insert([seed.x], B + 2 * H, B + 3 * H)
+    read = _system_read_with_request(seed.x, request_id, exclusive=False)
+    with patch(f"{SVC}._fetch_devices_best_effort", new=read):
+        resp = await internal(seed.a, [seed.x])
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == ("FAILED" if held else "ACTIVE")
+
+
 async def test_the_result_locks_its_devices_once_before_its_status_claim(internal):
     seed = await _seed()
     second = uuid.uuid4()

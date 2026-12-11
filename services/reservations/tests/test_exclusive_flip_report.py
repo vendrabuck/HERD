@@ -18,6 +18,7 @@ other reservation is seeded as if another writer committed it in that gap. The r
 interleaving is staged on Postgres in test_reservation_booking_race_live_pg.py.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -297,3 +298,262 @@ async def test_the_routes_keep_their_answers_when_they_report(caplog):
     made = created.json()["id"]
     assert (made, str(other)) in pairs
     assert (str(mine), str(other)) in pairs and (str(mine), made) in pairs
+
+
+# --- the report is advice: it never changes the answer or skips a step ---------------
+#
+# Each writer below judges D shared on its first read and reads it exclusive again after
+# its commit, with another reservation holding D over the writer's window, so its report
+# reaches the ledger lookup. The fault is injected into the report alone: the lookup
+# raising a database error, the read again raising, or the read again cancelled. Every
+# step the writer owes must be done whatever the report does, and the answer must stand.
+
+G, F = sorted((uuid.uuid4() for _ in range(2)), key=str)
+SECRET_TEXT = "connection to 10.9.8.7 lost: password authentication"
+RECHECK_TEXT = (
+    "Reservation {rid}: the check for holds over a device made exclusive after it was "
+    "judged shared did not complete ({cls})"
+)
+
+
+class _Rereads:
+    """The writer's device read: D shared on the first read and exclusive after, every
+    other device exclusive. Every read after the first raises `fault` when one is
+    given. `system=True` answers in the shape of `_fetch_devices_best_effort`."""
+
+    def __init__(self, fault=None, *, system=False):
+        self.fault, self.system = fault, system
+        self.reads: list[list[uuid.UUID]] = []
+
+    async def __call__(self, ids, token=None):
+        self.reads.append(list(ids))
+        first = len(self.reads) == 1
+        if not first and self.fault is not None:
+            raise self.fault
+        if self.system:
+            return [{"id": str(d), "exclusive": not (d == D and first)} for d in ids]
+        return [
+            {
+                "id": str(d),
+                "name": f"dev-{str(d)[:8]}",
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "exclusive": not (d == D and first),
+            }
+            for d in ids
+        ]
+
+
+def _lookup_fails():
+    from sqlalchemy.exc import OperationalError
+
+    async def lookup(*args, **kwargs):
+        raise OperationalError("SELECT holding windows", {}, Exception(SECRET_TEXT))
+
+    return lookup
+
+
+async def _outbox_subjects(rid):
+    from app.models.outbox import OutboxEvent
+    from sqlalchemy import select
+
+    async with Session() as s:
+        rows = (await s.execute(select(OutboxEvent))).scalars().all()
+    return sorted(e.subject for e in rows if e.payload.get("reservation_id") == str(rid))
+
+
+async def _row(rid):
+    from sqlalchemy import select
+
+    async with Session() as s:
+        return (await s.execute(select(Reservation).where(Reservation.id == rid))).scalar_one()
+
+
+async def _run_writer(writer, fault):
+    """Run `writer` with `fault` in its report. Returns (outcome, rid, steps): the
+    writer's answer (or the exception it raised), the row it wrote, and the mocks of
+    the steps it owes after its commit."""
+    from contextlib import ExitStack
+
+    lookup_fault = fault == "lookup"
+    reread_fault = {
+        "lookup": None,
+        "read": RuntimeError(SECRET_TEXT),
+        "cancel": asyncio.CancelledError(),
+    }[fault]
+    steps = {
+        "fork": AsyncMock(),
+        "release": AsyncMock(),
+        "prune": AsyncMock(),
+    }
+    with ExitStack() as stack:
+        stack.enter_context(patch(f"{SVC}._create_reservation_fork_best_effort", new=steps["fork"]))
+        stack.enter_context(
+            patch(f"{SVC}._release_exclusive_devices_best_effort", new=steps["release"])
+        )
+        stack.enter_context(
+            patch(f"{SVC}._prune_removed_devices_from_fork_best_effort", new=steps["prune"])
+        )
+        if lookup_fault:
+            stack.enter_context(patch(f"{SVC}._holding_windows", new=_lookup_fails()))
+        if writer == "create":
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            await _insert([D], now, now + H)
+            stack.enter_context(patch(f"{SVC}._fetch_devices", new=_Rereads(reread_fault)))
+            body = ReservationCreate(device_ids=[D, E], start_time=now, end_time=now + H)
+            async with Session() as s:
+                try:
+                    made = await svc.create_reservation(s, body, OWNER, "t")
+                except BaseException as exc:  # noqa: BLE001
+                    made = exc
+            rows = [r for r in await _all_rows() if set(r.device_ids) == {D, E}]
+            return made, rows[0].id, steps
+        if writer == "patch":
+            mine = await _insert([E, F], B, B + 3 * H, status=ReservationStatus.ACTIVE)
+            await _insert([D], B + 2 * H, B + 3 * H)
+            stack.enter_context(patch(f"{SVC}._fetch_devices", new=_Rereads(reread_fault)))
+            body = ReservationUpdate(device_ids=[E, D, G])
+            async with Session() as s:
+                try:
+                    made = await svc.update_reservation(s, mine, OWNER, body, token="t")
+                except BaseException as exc:  # noqa: BLE001
+                    made = exc
+            return made, mine, steps
+        a = await _insert(
+            [E], B, B + 5 * H, status=ReservationStatus.PENDING_PROVISION, request=True
+        )
+        await _insert([D], B + H, B + 2 * H)
+        stack.enter_context(
+            patch(f"{SVC}._fetch_devices_best_effort", new=_Rereads(reread_fault, system=True))
+        )
+        async with Session() as s:
+            try:
+                made = await svc.apply_provision_result(s, a, succeeded=True, device_ids=[D])
+            except BaseException as exc:  # noqa: BLE001
+                made = exc
+        return made, a, steps
+
+
+async def _all_rows():
+    from sqlalchemy import select
+
+    async with Session() as s:
+        return (await s.execute(select(Reservation))).scalars().all()
+
+
+async def _assert_every_step_done(writer, rid, steps):
+    """What each writer owes after its commit, read from its outcome: the row, the
+    outbox, inventory's status write, and the follow-on calls."""
+    row = await _row(rid)
+    statuses = svc._update_device_statuses
+    if writer == "create":
+        assert row.status == ReservationStatus.ACTIVE
+        assert set(row.device_ids) == {D, E}
+        # The inventory flip of the exclusive device, then activation, then the fork.
+        statuses.assert_awaited_once_with([E], "RESERVED", raise_on_failure=True)
+        assert await _outbox_subjects(rid) == ["herd.reservations.created"]
+        steps["fork"].assert_awaited_once()
+        assert steps["fork"].await_args.args[0] == rid
+    elif writer == "patch":
+        assert row.status == ReservationStatus.ACTIVE
+        assert set(row.device_ids) == {E, D, G}
+        # The added exclusive device held, the removed one released, its wiring pruned.
+        statuses.assert_awaited_once_with([G], "RESERVED", raise_on_failure=True)
+        steps["release"].assert_awaited_once()
+        assert steps["release"].await_args.args[:2] == (rid, [F])
+        steps["prune"].assert_awaited_once_with(rid, [F])
+        assert await _outbox_subjects(rid) == ["herd.reservations.updated"]
+    else:
+        assert row.status == ReservationStatus.ACTIVE
+        assert set(row.device_ids) == {E, D}
+        assert await _outbox_subjects(rid) == ["herd.reservations.created"]
+        steps["fork"].assert_awaited_once()
+        assert steps["fork"].await_args.args[0] == rid
+
+
+def _text_of(record) -> str:
+    return " ".join([record.getMessage(), *(repr(v) for v in vars(record).values())])
+
+
+WRITERS_ALL = ["create", "patch", "result"]
+
+
+@pytest.mark.parametrize("fault", ["lookup", "read"])
+@pytest.mark.parametrize("writer", WRITERS_ALL)
+async def test_a_report_that_fails_keeps_the_answer_and_every_step(writer, fault, caplog):
+    """A database error in the ledger lookup, or a read again that raises, is logged
+    once as `reservation_exclusive_recheck_failed` with no exception text, and the
+    writer answers as it would have and has done every step it owes."""
+    with caplog.at_level(logging.DEBUG, logger=svc.logger.name):
+        made, rid, steps = await _run_writer(writer, fault)
+    if writer == "result":
+        row, applied = made
+        assert applied is True and row.status == ReservationStatus.ACTIVE
+    else:
+        assert isinstance(made, Reservation), made
+        assert made.status == ReservationStatus.ACTIVE
+        # The answered row is usable: nothing the report did expired or detached it.
+        assert {str(d) for d in made.device_ids} == {str(d) for d in (await _row(rid)).device_ids}
+    await _assert_every_step_done(writer, rid, steps)
+    [failed] = _reports(caplog, UNREAD)
+    assert failed.levelno == logging.WARNING
+    assert failed.reservation_id == str(rid)
+    if fault == "lookup":
+        assert failed.getMessage() == RECHECK_TEXT.format(rid=rid, cls="OperationalError")
+        assert failed.error_class == "OperationalError"
+    else:
+        assert failed.device_ids == [str(D)]
+    assert _reports(caplog) == []
+    for record in caplog.records:
+        assert SECRET_TEXT not in _text_of(record), record.getMessage()
+        assert record.exc_info is None
+
+
+@pytest.mark.parametrize("writer", WRITERS_ALL)
+async def test_a_cancelled_report_comes_after_every_step_the_writer_owes(writer):
+    """The read again is cancelled: the cancellation propagates out of the writer, as a
+    cancellation must, and by then every step the writer owes is done, so the report
+    is the writer's last step."""
+    made, rid, steps = await _run_writer(writer, "cancel")
+    assert isinstance(made, asyncio.CancelledError), made
+    await _assert_every_step_done(writer, rid, steps)
+
+
+async def test_a_failed_report_leaves_the_route_answer_unchanged(caplog):
+    """Through the route: a create whose report's lookup fails answers 201 with the row."""
+
+    async def db():
+        async with Session() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = db
+    app.dependency_overrides[get_current_user_payload] = lambda: {
+        "sub": str(OWNER),
+        "username": "u",
+        "role": "admin",
+    }
+    app.dependency_overrides[bearer_scheme] = override_bearer
+    await _insert([D], B + 2 * H, B + 3 * H)
+    try:
+        with (
+            patch(f"{SVC}._fetch_devices", new=_Rereads()),
+            patch(f"{SVC}._holding_windows", new=_lookup_fails()),
+            caplog.at_level(logging.WARNING, logger=svc.logger.name),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
+                created = await ac.post(
+                    "/",
+                    json={
+                        "device_ids": [str(D)],
+                        "start_time": (B + 2 * H).isoformat(),
+                        "end_time": (B + 3 * H).isoformat(),
+                        "purpose": "t",
+                    },
+                )
+    finally:
+        app.dependency_overrides.clear()
+    assert created.status_code == 201, created.text
+    assert created.json()["status"] == "PENDING"
+    assert created.json()["device_ids"] == [str(D)]
+    [failed] = _reports(caplog, UNREAD)
+    assert failed.error_class == "OperationalError"
