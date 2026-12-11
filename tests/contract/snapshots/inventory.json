@@ -286,6 +286,10 @@
     ],
     [
       "GET",
+      "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal"
+    ],
+    [
+      "GET",
       "/version"
     ]
   ],
@@ -1170,6 +1174,19 @@
       "required": [
         "name",
         "sections"
+      ],
+      "type": "object"
+    },
+    "TemplateRecipeHoldResponse": {
+      "properties": {
+        "driver_id": "anyOf",
+        "hypervisor_found": "boolean",
+        "hypervisor_id": "anyOf"
+      },
+      "required": [
+        "driver_id",
+        "hypervisor_found",
+        "hypervisor_id"
       ],
       "type": "object"
     },

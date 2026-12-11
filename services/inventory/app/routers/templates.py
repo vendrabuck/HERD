@@ -4,6 +4,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -13,6 +14,7 @@ from app.models.template import DeviceTemplate
 from app.schemas.template import (
     PaginatedTemplateResponse,
     TemplateCreate,
+    TemplateRecipeHoldResponse,
     TemplateResponse,
     TemplateUpdate,
 )
@@ -22,6 +24,7 @@ from app.services.device_visibility import (
     resolve_visible_dynamic_hypervisor_ids,
 )
 from app.services.field_redaction import redact_template_sections
+from app.services.live_ledger import RECIPE_HOLD_BUSY_DETAIL, hold_recipe, is_lock_timeout
 from app.services.template_service import (
     create_template,
     delete_template,
@@ -145,6 +148,39 @@ async def get_template_by_id_internal(
     if not template:
         raise HTTPException(status_code=404, detail="Template not found")
     return _template_to_response(template, redact=False)
+
+
+@router.get(
+    "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal",
+    response_model=TemplateRecipeHoldResponse,
+)
+async def get_template_recipe_hold_internal(
+    template_id: uuid.UUID,
+    hypervisor_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    x_internal_token: str = Header(...),
+):
+    """Execution's hold read of a dynamic instance's create (DYN-HOLD-3, issues #2004
+    and #2005). Internal service-to-service endpoint, guarded by token.
+
+    Takes the template row, then the hypervisor row `hypervisor_id`, `FOR SHARE` for
+    the request's transaction (`live_ledger.hold_recipe`), so it waits for an admin
+    write that holds either `FOR UPDATE` across its ask of execution, and answers the
+    template's `driver_id` and `hypervisor_id` and whether that hypervisor exists. An
+    unknown template answers 404 `Template not found`; a lock wait past
+    `RECIPE_HOLD_LOCK_TIMEOUT_MS` answers 503 `RECIPE_HOLD_BUSY_DETAIL`.
+    """
+    if not internal_token_matches(x_internal_token, settings.internal_api_token):
+        raise HTTPException(status_code=403, detail="Invalid internal token")
+    try:
+        hold = await hold_recipe(db, template_id, hypervisor_id)
+    except DBAPIError as exc:
+        if is_lock_timeout(exc):
+            raise HTTPException(status_code=503, detail=RECIPE_HOLD_BUSY_DETAIL) from exc
+        raise
+    if hold is None:
+        raise HTTPException(status_code=404, detail="Template not found")
+    return TemplateRecipeHoldResponse(**hold)
 
 
 @router.post(

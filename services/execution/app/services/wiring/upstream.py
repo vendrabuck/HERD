@@ -258,6 +258,55 @@ async def _fetch_template(template_id: str, client=None) -> dict | None:
         return _inventory_record_or_none(resp, what=f"fetch template {template_id}")
 
 
+def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
+    """Judge inventory's answer to a hold read: None on a 404 (the template is gone),
+    the body on a 200 that holds `driver_id` and `hypervisor_id` (each a string or
+    null) and `hypervisor_found` (a boolean); every other answer raises
+    TransientUpstreamError ("<what>: upstream <status>", or "<what>: upstream answered
+    with a malformed body"), as `_inventory_record_or_none` does."""
+    body = _inventory_record_or_none(resp, what=what)
+    if body is None:
+        return None
+    ids_readable = all(
+        key in body and (body[key] is None or isinstance(body[key], str))
+        for key in ("driver_id", "hypervisor_id")
+    )
+    if not ids_readable or not isinstance(body.get("hypervisor_found"), bool):
+        raise TransientUpstreamError(f"{what}: upstream answered with a malformed body")
+    return body
+
+
+# The client's per-phase timeout of a hold read (issues #2004, #2005): above inventory's
+# lock wait for it (`RECIPE_HOLD_LOCK_TIMEOUT_MS`, 8 seconds), so inventory answers
+# before the client gives up, and under INTERNAL_READ_DEADLINE_SECONDS.
+RECIPE_HOLD_READ_TIMEOUT_SECONDS = 10.0
+
+
+async def _fetch_recipe_hold(template_id: str, hypervisor_id: str, client=None) -> dict | None:
+    """Read a dynamic template's recipe again under inventory's shared row locks.
+
+    `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` takes the
+    template row and the hypervisor row `FOR SHARE`, so it waits for an admin write
+    that holds either one `FOR UPDATE` across its ask of execution, and answers the
+    template's `driver_id` and `hypervisor_id` and whether the hypervisor exists, or
+    404 when the template is gone (DYN-HOLD-3). Judged by `_recipe_hold_or_none`.
+    """
+    url = (
+        f"{settings.inventory_service_url}/templates/{template_id}"
+        f"/recipe-hold/{hypervisor_id}/internal"
+    )
+    what = f"hold template {template_id}"
+    async with _client_ctx(client) as c:
+        resp = await get_internal(
+            c,
+            url,
+            what=what,
+            headers={"X-Internal-Token": settings.internal_api_token},
+            timeout=RECIPE_HOLD_READ_TIMEOUT_SECONDS,
+        )
+        return _recipe_hold_or_none(resp, what=what)
+
+
 async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
     """Fetch a device's latest config version from the inventory service.
 
@@ -438,7 +487,7 @@ class UpstreamReader:
 
     The read_* methods are the one seam where the reader sends a request: each call
     is one read through the fetcher of this module (_fetch_device, _fetch_template,
-    _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
+    _fetch_recipe_hold, _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
     _fetch_fork_intended_wires) over the reader's client, and that fetcher decides
     what each answer means (a record, None, TransientUpstreamError, or for the latest
     config StoredConfigRefused); nothing is remembered. The get_* methods memoize on
@@ -509,6 +558,10 @@ class UpstreamReader:
     async def read_template(self, template_id: str) -> dict | None:
         """One read of a template (_fetch_template), not remembered."""
         return await _fetch_template(template_id, self._client)
+
+    async def read_recipe_hold(self, template_id: str, hypervisor_id: str) -> dict | None:
+        """One hold read of a dynamic template and a hypervisor (_fetch_recipe_hold)."""
+        return await _fetch_recipe_hold(template_id, hypervisor_id, self._client)
 
     async def read_latest_config(self, device_id: str) -> dict | None:
         """One read of a device's latest config version (_fetch_latest_config)."""
