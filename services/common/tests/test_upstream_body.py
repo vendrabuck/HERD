@@ -18,6 +18,7 @@ from herd_common.upstream_body import (
     WRONG_FIELD,
     WRONG_TYPE,
     UpstreamBodyUnusable,
+    is_page_total,
     read_json_body,
 )
 
@@ -160,3 +161,28 @@ def test_the_table_is_not_vacuous():
         "bool",
         "NoneType",
     }
+
+
+# Issue #1977: the values a list page's `total` can hold, as `json.loads` yields them.
+PAGE_TOTALS = {
+    "zero": (0, True),
+    "one": (1, True),
+    "a_page": (500, True),
+    "large": (10**18, True),
+    "true": (True, False),
+    "false": (False, False),
+    "minus_one": (-1, False),
+    "with_a_fraction": (500.0, False),
+    "string": ("500", False),
+    "null": (None, False),
+    "list": ([500], False),
+    "object": ({"total": 500}, False),
+}
+
+
+@pytest.mark.parametrize(("raw", "usable"), PAGE_TOTALS.values(), ids=PAGE_TOTALS.keys())
+def test_only_a_non_negative_json_integer_is_a_page_total(raw, usable):
+    """`is_page_total`: a JSON integer at or above 0, and nothing else. Each value
+    goes through `json.dumps` and `json.loads` first, so the table is what a parsed
+    body holds (a boolean stays a bool, `500.0` stays a float)."""
+    assert is_page_total(json.loads(json.dumps(raw))) is usable

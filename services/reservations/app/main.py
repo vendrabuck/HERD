@@ -69,10 +69,14 @@ async def lifespan(app: FastAPI):
         # A connect that succeeded but whose stream ensure failed keeps the
         # connection, and the relay publishes. The ensure fails on a create of a
         # missing stream or on an update of an existing one (execution may have
-        # created it): with the stream there, publishes succeed at once; while it
-        # is missing, each publish fails and its row stays in the outbox and is
-        # retried every tick. Each line names the exception's class only, never its
-        # text or the broker URL.
+        # created it): with the stream there, publishes succeed at once. While it
+        # is missing, a publish fails; the relay publishes the outbox oldest row
+        # first and ends its pass at a failed publish
+        # (`herd_common.outbox._publish_pending`), so it stops at the oldest
+        # unpublished event, retries it every tick, and every event staged after it
+        # waits behind it (this outbox holds only `herd.reservations.*` events).
+        # Each line names the exception's class only, never its text or the broker
+        # URL.
         if app.state.nats is None:
             logger.warning(
                 "NATS unavailable (%s); events wait in the outbox until the service "
@@ -82,9 +86,9 @@ async def lifespan(app: FastAPI):
         else:
             logger.warning(
                 "JetStream stream HERD_RESERVATIONS could not be created or updated "
-                "(%s); the connection is kept, so events publish if the stream exists, "
-                "and while it is missing they wait in the outbox and the relay retries "
-                "them every tick",
+                "(%s); the connection is kept; while the stream is missing, the outbox "
+                "relay stops at the oldest unpublished event and retries it every tick, "
+                "and every later event waits behind it",
                 type(exc).__name__,
             )
 
