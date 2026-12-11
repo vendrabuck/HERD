@@ -789,6 +789,10 @@ async def test_app_shutdown_cancels_queued_storage_calls_and_does_not_wait_for_r
             patch.object(main, "create_all_and_stamp", AsyncMock()),
             patch.object(main, "_seed_no_pool", AsyncMock()),
             patch.object(main, "init_storage", lambda: None),
+            # No broker here (issue #1945): the connect fails at once, and the relay
+            # is a stand-in that returns.
+            patch.object(main, "connect_nats", AsyncMock(side_effect=ConnectionRefusedError())),
+            patch.object(main, "run_outbox_relay", AsyncMock()),
             patch.object(main.settings, "apply_scheduler_enabled", False),
         ):
             async with main.lifespan(main.app):
