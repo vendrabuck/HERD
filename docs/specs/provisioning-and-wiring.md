@@ -1578,14 +1578,17 @@ removes exactly that when the switch is no longer needed.
   Pinned by: `services/common/tests/test_l3_route_limit.py` (`test_the_limit_is_the_owners_one_thousand`, `test_at_the_limit_is_allowed_and_one_over_is_refused`, `test_distinct_route_count_counts_a_duplicate_once`, `test_distinct_route_count_uses_the_shared_identity_not_raw_dicts`, `test_limit_plus_duplicates_is_still_at_the_limit`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_gate_refuses_an_over_limit_stored_intent_with_no_driver_call_or_read`, `test_gate_refuses_an_over_limit_delta_and_keeps_the_previous_pin`, `test_gate_passes_an_intent_at_the_limit_counting_a_duplicate_once`, `test_configured_routes_over_the_limit_are_refused_with_no_driver_call`, `test_configured_routes_at_the_limit_drive_once_each_even_when_duplicated`, `test_a_retry_refuses_a_pin_stored_over_the_limit_and_keeps_it`, `test_a_reconcile_refusal_keeps_the_routes_a_failed_row_records`, `test_a_retry_refusal_writes_nothing_on_a_row_parked_since_it_was_planned`, `test_a_retry_refusal_writes_nothing_on_a_row_another_pass_holds`, `test_a_retry_refusal_writes_nothing_on_a_row_released_since_and_inserts_none`, `test_the_route_limit_refusal_comes_before_the_residue_read_claim_and_load`, `test_a_reconcile_route_limit_refusal_after_the_freeze_keeps_the_teardown_park`)
 - **WIRE-L3-21.** One (reservation, switch) key can hold more than one non-RELEASED pin,
   since the one-pin index covers ACTIVE rows only (WIRE-LEDGER-3): an ACTIVE and a FAILED
-  pin, or two FAILED pins. Every reader that takes one pin of a key takes the first in
-  one order, `KEY_PIN_ORDER`: the ACTIVE pin, then a FAILED pin, then a pin in any other
+  pin, or two FAILED pins. Every pick of one pin of a key in `route_service` takes the
+  first in one order, `KEY_PIN_ORDER`: the ACTIVE pin, then a FAILED pin, then a pin in any other
   status, by an explicit rank and never by the string order of the status names; pins
   of one rank oldest first by `created_at`, then by the smaller `id`, so the answer is
   the same row on every run. So the effective pin (WIRE-L3-3), the deprovision gate
   (WIRE-L3-5), and the possibly installed routes (WIRE-L3-19) of a key holding an ACTIVE
   and a FAILED pin are read from the ACTIVE pin, and the terminal teardown's deprovision
-  of that ACTIVE pin removes its own routes (#1987). \
+  of that ACTIVE pin removes its own routes (#1987). The retry channel does not follow
+  the order: `_reattempt_l3_rows` maps a switch to the last pin it loaded, so with two
+  FAILED pins of one key each removal's release and failure write name that pin by id,
+  not the pin the removal was for. Known gap, see #2007. \
   Enforced in: `services/execution/app/services/route_service.py` (`PIN_STATUS_RANK`, `KEY_PIN_ORDER`, `get_effective_pinned_routes`, `route_needs_remove`, `possibly_installed_routes`) \
   Pinned by: `services/execution/tests/test_route_ledger_predicates.py` (`test_the_effective_pin_of_a_key_with_an_active_and_a_failed_row_is_the_active_rows`, `test_the_effective_pin_is_the_first_pin_in_the_key_order`, `test_route_needs_remove_judges_the_active_pin_of_a_key_that_also_holds_a_failed_build`, `test_route_needs_remove_judges_the_oldest_of_two_failed_pins`, `test_possibly_installed_routes_of_two_failed_pins_are_the_oldest_pins`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_of_a_key_with_an_active_and_a_failed_pin_removes_both_pins_routes`); `services/execution/tests/test_route_pin_key_order_live_pg.py` (`test_the_readers_take_the_first_pin_in_the_key_order`)
 - **WIRE-L3-22.** Every key-based writer that takes one pin of a key takes the first in
@@ -1607,9 +1610,13 @@ removes exactly that when the switch is no longer needed.
   records no routes by its id too. So on a key
   that also holds an ACTIVE pin, a retry's removal of a FAILED pin releases the FAILED
   pin and leaves the ACTIVE pin as it was, and the teardown's ACTIVE pin keeps its own
-  deprovision, which when it fails leaves that pin FAILED intended `RELEASED` with its
-  routes (#1987). The deprovision gate and the failure writes of a teardown deprovision
-  stay key-based (WIRE-L3-21, WIRE-L3-22). \
+  deprovision, which when it alone fails leaves that pin FAILED intended `RELEASED` with
+  its routes (#1987). The deprovision gate and the failure writes of a teardown
+  deprovision stay key-based (WIRE-L3-21, WIRE-L3-22). When a key holds an ACTIVE pin and
+  a parked FAILED pin, both removals fail, and the ACTIVE pin is the older, the second
+  failure write takes the oldest FAILED pin of the key, which is by then the former ACTIVE
+  pin, and replaces that pin's routes with the parked pin's, so the former ACTIVE pin's
+  routes are recorded on no row. Known gap, see #2007. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_teardown_ledger_rows`); `services/execution/app/services/route_service.py` (`release_route_membership`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_teardown_releases_a_parked_pin_with_no_routes_by_its_id_not_the_active_pin`, `test_teardown_releases_the_parked_pin_its_removal_was_for_when_the_active_pins_failed`, `test_a_release_retry_on_a_key_that_also_holds_an_active_pin_releases_the_retried_pin`); `services/execution/tests/test_route_ledger_predicates.py` (`test_releasing_by_row_id_releases_only_that_pin`)
 
@@ -2725,6 +2732,17 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   - A replica on code from before this change records a lost join with no undo, so
     during a rolling deploy its lost joins leave the port in the released number as
     before.
+- Issue #2007: one (reservation, switch) key can hold an ACTIVE and a FAILED route pin
+  at once when two execution replicas handle one reservation's wiring at the same time,
+  since the one-pin index covers ACTIVE rows only (WIRE-LEDGER-3); a double teardown
+  failure then loses the ACTIVE pin's routes from the ledger (WIRE-L3-23), and the
+  retry's map of a switch to one pin names the wrong pin (WIRE-L3-21).
+- Issue #2008: `record_route_failed` by key reads the key's live pin and then sets it
+  through the ORM with no condition on the status it read, so a pin flipped ACTIVE or
+  RELEASED in between is written back FAILED (WIRE-L3-22).
+- Issue #2009: the L1 and L2 ledgers take an unordered first row of a key's live rows,
+  so a key holding two live rows is read and written arbitrarily; only the L3 ledger has
+  the order of WIRE-L3-21.
 
 ### Limits by decision
 
