@@ -420,11 +420,12 @@ async def _dynamic_template_and_field_data(
     against it with the template's defaults filled in.
 
     The shared lock is held until the instance's insert commits or rolls back, so a
-    dynamic template update with sections, which reads the row `FOR UPDATE` before it
-    counts the template's instances (`template_service._lock_template_row`,
-    INV-TPL-31), waits for this create and then counts its row, and a create that
-    starts while such an update is open waits for it and validates against the
-    updated sections. SQLite has no row locks and ignores the clause.
+    dynamic template update that sends sections (INV-TPL-31) or names `driver_id` or
+    `hypervisor_id` (INV-TPL-33), which reads the row `FOR UPDATE` before it counts
+    the template's instances (`template_service._lock_template_row`), waits for this
+    create and then counts its row, and a create that starts while such an update is
+    open waits for it and validates against the updated sections. SQLite has no row
+    locks and ignores the clause.
     """
     result = await db.execute(
         select(DeviceTemplate)

@@ -242,6 +242,59 @@ PASSWORD_FIELD_IN_USE_DETAIL = (
 )
 
 
+# INV-TPL-33: the refusal texts of a dynamic template update that changes its recipe
+# driver or its hypervisor while instance devices of the template exist. Fixed text:
+# no driver, hypervisor, or upstream name.
+DRIVER_IN_USE_DETAIL = (
+    "The driver of a dynamic template cannot be changed while instance devices of the "
+    "template exist; wait for those instances to be torn down, or end the reservations "
+    "that hold them, then edit the template"
+)
+HYPERVISOR_IN_USE_DETAIL = (
+    "The hypervisor of a dynamic template cannot be changed while instance devices of "
+    "the template exist; wait for those instances to be torn down, or end the "
+    "reservations that hold them, then edit the template"
+)
+
+
+async def _instance_device_count(db: AsyncSession, template_id: uuid.UUID) -> int:
+    """Every device row of the template, the count INV-TPL-19 makes. On a dynamic
+    template each such row is an instance device (the admin create refuses a dynamic
+    template, INV-DYN-8), and teardown deletes it (INV-DYN-7)."""
+    count = await db.execute(
+        select(func.count()).select_from(Device).where(Device.template_id == template_id)
+    )
+    return count.scalar() or 0
+
+
+async def _refuse_recipe_change_with_instances(
+    db: AsyncSession, template: DeviceTemplate, update_data: dict
+) -> None:
+    """409 when an update of a dynamic template changes its `driver_id` or its
+    `hypervisor_id` while any instance device of the template exists (INV-TPL-33).
+
+    Teardown of an instance loads the template's current driver (execution's ledger
+    row does not keep it) and acts on the hypervisor the row names, which a
+    hypervisor delete may remove once no template references it (INV-HYP-7); so
+    neither may change while an instance of the template exists. A body that names
+    the field with the value `template` holds is not a change. `template` is the row
+    read `FOR UPDATE` (`_lock_template_row`), so the comparison and the count are of
+    the values stored once the lock is held. With both fields changed the driver's
+    text is the answer.
+    """
+    if template.template_type != DYNAMIC_TEMPLATE_TYPE:
+        return
+    detail = None
+    if "driver_id" in update_data and update_data["driver_id"] != template.driver_id:
+        detail = DRIVER_IN_USE_DETAIL
+    elif "hypervisor_id" in update_data and update_data["hypervisor_id"] != template.hypervisor_id:
+        detail = HYPERVISOR_IN_USE_DETAIL
+    if detail is None:
+        return
+    if await _instance_device_count(db, template.id):
+        raise HTTPException(status_code=409, detail=detail)
+
+
 async def _refuse_password_field_change_with_instances(
     db: AsyncSession, template: DeviceTemplate, data: TemplateUpdate
 ) -> None:
@@ -262,10 +315,7 @@ async def _refuse_password_field_change_with_instances(
     new_sections = [section.model_dump() for section in data.sections]
     if not password_keys_not_kept(template.sections, new_sections):
         return
-    count = await db.execute(
-        select(func.count()).select_from(Device).where(Device.template_id == template.id)
-    )
-    if count.scalar():
+    if await _instance_device_count(db, template.id):
         raise HTTPException(status_code=409, detail=PASSWORD_FIELD_IN_USE_DETAIL)
 
 
@@ -273,8 +323,9 @@ async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> Device
     """Read the template row again `FOR UPDATE`, its stored values refreshed; None
     when the row is gone.
 
-    A dynamic template update with sections takes it before it reads the instance
-    count (INV-TPL-31): `create_dynamic_instance_device` reads the same row
+    A dynamic template update with sections, or whose body names `driver_id` or
+    `hypervisor_id`, takes it before it reads the instance count (INV-TPL-31,
+    INV-TPL-33): `create_dynamic_instance_device` reads the same row
     `FOR SHARE` before it validates and stores an instance, so the two are serialized
     on that row, each taking it before any other row. SQLite has no row locks and
     ignores the clause.
@@ -370,22 +421,31 @@ async def update_template(
     if not template:
         return None
     update_data = data.model_dump(exclude_unset=True)
+    names_recipe = "driver_id" in update_data or "hypervisor_id" in update_data
+    # A dynamic template update that may be refused for its instances (INV-TPL-31,
+    # INV-TPL-33) takes the row FOR UPDATE first and judges the values stored once it
+    # holds it, so an instance create is counted or reads the updated row.
+    if template.template_type == DYNAMIC_TEMPLATE_TYPE and (
+        data.sections is not None or names_recipe
+    ):
+        template = await _lock_template_row(db, template_id)
+        if template is None:
+            return None
     # template_type is immutable after create. Whenever the driver or the
     # hypervisor changes, re-run the create-time rules (TemplateCreate's
     # validate_sections plus the connection-type rule) on the MERGED result, so
     # an update cannot clear a device template's driver or a dynamic template's
     # hypervisor, or attach a hypervisor to a non-dynamic template (issue #1018).
-    if "driver_id" in update_data or "hypervisor_id" in update_data:
+    if names_recipe:
         driver_id = update_data.get("driver_id", template.driver_id)
         hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
         _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
         await _validate_driver_connection_type(db, template.template_type, driver_id)
     if data.sections is not None:
-        if template.template_type == DYNAMIC_TEMPLATE_TYPE:
-            template = await _lock_template_row(db, template_id)
-            if template is None:
-                return None
         _refuse_added_field_keys(template, data)
+    if names_recipe:
+        await _refuse_recipe_change_with_instances(db, template, update_data)
+    if data.sections is not None:
         await _refuse_password_field_change_with_instances(db, template, data)
     if modified_by is not None:
         template.modified_by = modified_by

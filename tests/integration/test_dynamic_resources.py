@@ -1144,6 +1144,150 @@ async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hyp
         await _cancel_and_drain(admin_client, reservation["id"], device_id)
 
 
+# --- a live instance holds its template's driver and hypervisor (#1988, #1989) ---
+
+_DRIVER_HELD = (
+    "The driver of a dynamic template cannot be changed while instance devices of the "
+    "template exist; wait for those instances to be torn down, or end the reservations "
+    "that hold them, then edit the template"
+)
+_HYPERVISOR_HELD = (
+    "The hypervisor of a dynamic template cannot be changed while instance devices of "
+    "the template exist; wait for those instances to be torn down, or end the "
+    "reservations that hold them, then edit the template"
+)
+
+
+@pytest.fixture
+async def own_hypervisor(admin_client, hv_secret):
+    """A hypervisor only this test's template uses, so the test may delete it; the
+    fixture's own delete then answers 404."""
+    resp = await admin_client.post(
+        "/inventory/hypervisors",
+        json={
+            "name": f"int-mock-hv-own-{uuid.uuid4().hex[:8]}",
+            "description": "dynamic-resources integration deletable mock hypervisor",
+            "endpoint": "https://mock-hv-own.example:8006",
+            "hypervisor_type": "mock",
+            "secret_id": hv_secret["id"],
+        },
+    )
+    resp.raise_for_status()
+    hv = resp.json()
+    yield hv
+    await admin_client.delete(f"/inventory/hypervisors/{hv['id']}")
+
+
+@pytest.fixture
+async def second_hv_driver(admin_client):
+    """The mock recipe uploaded again under another name: a second Hypervisor driver."""
+    files = {"file": ("mock_hypervisor.tar.gz", _mock_hv_tarball(), "application/gzip")}
+    data = {"name": f"mock-hv-2-{uuid.uuid4().hex[:8]}", "connection_type": "Hypervisor"}
+    resp = await admin_client.post("/inventory/drivers", files=files, data=data)
+    resp.raise_for_status()
+    driver = resp.json()
+    yield driver
+    await admin_client.delete(f"/inventory/drivers/{driver['id']}")
+
+
+@pytest.fixture
+async def held_dynamic_template(
+    admin_client, hv_driver, own_hypervisor, second_hypervisor, second_hv_driver
+):
+    """A dynamic template on the session recipe and this test's own hypervisor. It
+    depends on the second hypervisor and driver, so it is deleted before them: by then
+    it names both."""
+    payload = _dynamic_template_payload(hv_driver["id"], own_hypervisor["id"], [])
+    resp = await admin_client.post("/inventory/templates", json=payload)
+    resp.raise_for_status()
+    template = resp.json()
+    yield template
+    await admin_client.delete(f"/inventory/templates/{template['id']}")
+
+
+@pytest.mark.timeout(240)
+async def test_a_live_instance_holds_its_templates_driver_and_hypervisor(
+    admin_client,
+    held_dynamic_template,
+    hv_driver,
+    own_hypervisor,
+    second_hypervisor,
+    second_hv_driver,
+    fresh_device,
+):
+    """INV-TPL-33 on a running stack. While the instance device exists, a change of the
+    template's driver or hypervisor is refused with its fixed text and the template is
+    unchanged, its hypervisor cannot be deleted (INV-HYP-7), and a save that names both
+    with their current values goes through. After the cancel, the teardown runs on the
+    hypervisor and with the driver the create used (read from execution's own run
+    records), and once the row is DESTROYED and the device gone, the template moves to
+    the second hypervisor and driver and the first hypervisor deletes."""
+    template_id = held_dynamic_template["id"]
+    reservation = await _reserve_dynamic(admin_client, fresh_device["id"], template_id)
+    device_id = None
+    try:
+        active = await _poll_reservation_status(admin_client, reservation["id"], "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        device_id = _dynamic_device_id(active, fresh_device["id"])
+        request_id = active["dynamic_requests"][0]["id"]
+
+        for body, detail in (
+            ({"driver_id": second_hv_driver["id"]}, _DRIVER_HELD),
+            ({"hypervisor_id": second_hypervisor["id"]}, _HYPERVISOR_HELD),
+        ):
+            resp = await admin_client.put(
+                f"/inventory/templates/{template_id}", json={**body, "description": "moved"}
+            )
+            assert (resp.status_code, resp.json()) == (409, {"detail": detail})
+        stored = (await admin_client.get(f"/inventory/templates/{template_id}")).json()
+        assert (stored["driver_id"], stored["hypervisor_id"], stored["description"]) == (
+            hv_driver["id"],
+            own_hypervisor["id"],
+            held_dynamic_template["description"],
+        )
+        refused = await admin_client.delete(f"/inventory/hypervisors/{own_hypervisor['id']}")
+        assert refused.status_code == 409, refused.text
+        assert refused.json() == {
+            "detail": "Cannot delete hypervisor: templates still reference it"
+        }
+        same = await admin_client.put(
+            f"/inventory/templates/{template_id}",
+            json={
+                "driver_id": hv_driver["id"],
+                "hypervisor_id": own_hypervisor["id"],
+                "description": "kept",
+            },
+        )
+        assert same.status_code == 200, same.text
+
+        resp = await admin_client.delete(f"/reservations/{reservation['id']}")
+        assert resp.status_code == 204, resp.text
+        assert await _poll_device_gone(admin_client, device_id), (
+            "the materialized device was not deleted after cancel"
+        )
+        destroys = await _runs(admin_client, reservation["id"], "destroy_instance", "SUCCESS")
+        assert destroys, "no SUCCESS destroy_instance run was recorded after cancel"
+        assert {(r["device_id"], r["driver_id"]) for r in destroys} == {
+            (own_hypervisor["id"], hv_driver["id"])
+        }
+        deadline = asyncio.get_event_loop().time() + 30.0
+        row = _ledger_row(request_id)
+        while row != ("DESTROYED", f"mock-vm-{request_id}"):
+            assert asyncio.get_event_loop().time() < deadline, f"ledger row: {row}"
+            await asyncio.sleep(1.0)
+            row = _ledger_row(request_id)
+
+        moved = await admin_client.put(
+            f"/inventory/templates/{template_id}",
+            json={"driver_id": second_hv_driver["id"], "hypervisor_id": second_hypervisor["id"]},
+        )
+        assert moved.status_code == 200, moved.text
+        gone = await admin_client.delete(f"/inventory/hypervisors/{own_hypervisor['id']}")
+        assert gone.status_code == 204, gone.text
+    finally:
+        await _cancel_and_drain(admin_client, reservation["id"], device_id)
+
+
 # --- secret delete reference guard (issue #456) ------------------------------
 
 
