@@ -1388,8 +1388,12 @@ function TopologyEditorInner() {
   const handleAIProposal = useCallback(
     (response: AIGenerateResponse) => {
       if (!canvasReady) return;
-      // Reject any stale proposal before rendering the new one
+      // Reject any stale proposal before rendering the new one. Its ghost nodes go,
+      // so the pending proposal goes with them (issue #1948): a new proposal that is
+      // then discarded below must not leave the old one's bar and commit dialog
+      // standing over a canvas that no longer shows it.
       rejectProposalNodes();
+      setPendingProposal(null);
 
       const missing = response.devices.filter((d) => !d.device);
       if (missing.length > 0) {

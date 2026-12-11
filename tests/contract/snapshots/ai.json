@@ -96,8 +96,10 @@
     },
     "Body_generate_generate_post": {
       "properties": {
+        "end_time": "anyOf",
         "files": "anyOf",
-        "prompt": "string"
+        "prompt": "string",
+        "start_time": "anyOf"
       },
       "required": [
         "prompt"
@@ -251,12 +253,24 @@
         "elements": "array",
         "file_summaries": "array",
         "notes": "string",
-        "purpose": "string"
+        "purpose": "string",
+        "window": "anyOf"
       },
       "required": [
         "devices",
         "edges",
         "purpose"
+      ],
+      "type": "object"
+    },
+    "GenerateWindow": {
+      "properties": {
+        "end_time": "string",
+        "start_time": "string"
+      },
+      "required": [
+        "end_time",
+        "start_time"
       ],
       "type": "object"
     },

@@ -7,6 +7,7 @@ Three argument shapes are measured: objects in objects, arrays in arrays, and th
 alternating.
 """
 
+import asyncio
 import json
 import logging
 import uuid
@@ -26,6 +27,13 @@ from app.services.llm_provider import (
     Usage,
 )
 from app.services.tools import ToolDispatcher, _summarise_args, withhold_deep_tool_inputs
+
+from tests._json_depth import (
+    deep_object,
+    in_a_thread_with_a_fixed_stack,
+    past_the_parser_here,
+    refused_depth,
+)
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE = "33333333-3333-3333-3333-333333333333"
@@ -392,41 +400,56 @@ async def test_a_text_proposal_at_the_bound_is_returned():
     assert proposal == _proposal(63)
 
 
-def _past_the_json_parser(levels: int = 20000) -> str:
-    """JSON text of objects nested `levels` deep, past what `json.loads` can read
-    (about 10000 levels), built as text since `json.dumps` cannot write it either."""
-    return '{"k":' * levels + "{}" + "}" * levels
+# The depth past the JSON parser is found where each check runs, never a constant: a
+# text nested 20,000 deep, the depth these tests once hardcoded, parses on Python 3.14
+# in an 8 MiB stack (tests/_json_depth.py). Each check runs in a thread whose stack the
+# test sets and builds its text there, before the product parses it deeper in the
+# same stack.
 
 
 def test_the_text_past_the_parser_is_past_it():
-    with pytest.raises(RecursionError):
-        json.loads(_past_the_json_parser())
+    """The search is right: at the depth found here `json.loads` refuses the text, and
+    one level shallower it parses."""
+
+    def check() -> None:
+        depth = refused_depth(deep_object)
+        with pytest.raises(RecursionError):
+            json.loads(deep_object(depth))
+        json.loads(deep_object(depth - 1))
+        with pytest.raises(RecursionError):
+            json.loads(past_the_parser_here(deep_object))
+
+    in_a_thread_with_a_fixed_stack(check)
 
 
-async def test_a_text_proposal_past_the_json_parser_is_no_usable_answer():
+def test_a_text_proposal_past_the_json_parser_is_no_usable_answer():
     """Text the JSON parser cannot read for depth is no candidate, as text that is not
     JSON is not: no tool_use block, so no usable answer, with the call's tokens."""
-    text = TextBlock(text=_past_the_json_parser())
-    client = AIClient(provider=_Replies([_reply([text])]), max_tokens=64)
 
-    with pytest.raises(AIError) as raised:
-        await client.propose_topology(inventory_block="", user_prompt="x")
+    def check() -> AIError:
+        text = TextBlock(text=past_the_parser_here(deep_object))
+        client = AIClient(provider=_Replies([_reply([text])]), max_tokens=64)
+        with pytest.raises(AIError) as raised:
+            asyncio.run(client.propose_topology(inventory_block="", user_prompt="x"))
+        return raised.value
 
-    assert str(raised.value) == "AI did not return a tool_use block"
-    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == (1, 1)
-
-
-async def test_the_text_fallback_reads_on_past_a_text_the_json_parser_cannot_read():
-    deep = TextBlock(text=_past_the_json_parser())
-    usable = TextBlock(text=json.dumps(_proposal(5)))
-    client = AIClient(provider=_Replies([_reply([deep, usable])]), max_tokens=64)
-
-    proposal, _usage = await client.propose_topology(inventory_block="", user_prompt="x")
-
-    assert proposal == _proposal(5)
+    error = in_a_thread_with_a_fixed_stack(check)
+    assert str(error) == "AI did not return a tool_use block"
+    assert (error.usage.input_tokens, error.usage.output_tokens) == (1, 1)
 
 
-async def test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call():
+def test_the_text_fallback_reads_on_past_a_text_the_json_parser_cannot_read():
+    def check() -> dict:
+        deep = TextBlock(text=past_the_parser_here(deep_object))
+        usable = TextBlock(text=json.dumps(_proposal(5)))
+        client = AIClient(provider=_Replies([_reply([deep, usable])]), max_tokens=64)
+        proposal, _usage = asyncio.run(client.propose_topology(inventory_block="", user_prompt="x"))
+        return proposal
+
+    assert in_a_thread_with_a_fixed_stack(check) == _proposal(5)
+
+
+def test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call():
     """A propose_topology call nested past the JSON parser's limit never reaches the
     depth bound on the Anthropic provider: its SDK cannot read the response, and the
     call fails with no usage read (AI-GEN-17)."""
@@ -434,28 +457,30 @@ async def test_an_anthropic_proposal_past_the_json_parser_is_a_failed_call():
     import httpx2
     from app.services.providers.anthropic_provider import AnthropicProvider
 
-    body = (
-        '{"id": "msg_1", "type": "message", "role": "assistant", "model": "m",'
-        ' "stop_reason": "tool_use", "stop_sequence": null,'
-        ' "usage": {"input_tokens": 1, "output_tokens": 1},'
-        ' "content": [{"type": "tool_use", "id": "t", "name": "propose_topology",'
-        ' "input": ' + _past_the_json_parser() + "}]}"
-    )
-    provider = AnthropicProvider(api_key="k", model="m")
-    provider._client = anthropic.AsyncAnthropic(
-        api_key="k",
-        http_client=httpx2.AsyncClient(
-            transport=httpx2.MockTransport(
-                lambda request: httpx2.Response(
-                    200, content=body, headers={"content-type": "application/json"}
+    def check() -> AIError:
+        body = (
+            '{"id": "msg_1", "type": "message", "role": "assistant", "model": "m",'
+            ' "stop_reason": "tool_use", "stop_sequence": null,'
+            ' "usage": {"input_tokens": 1, "output_tokens": 1},'
+            ' "content": [{"type": "tool_use", "id": "t", "name": "propose_topology",'
+            ' "input": ' + past_the_parser_here(deep_object) + "}]}"
+        )
+        provider = AnthropicProvider(api_key="k", model="m")
+        provider._client = anthropic.AsyncAnthropic(
+            api_key="k",
+            http_client=httpx2.AsyncClient(
+                transport=httpx2.MockTransport(
+                    lambda request: httpx2.Response(
+                        200, content=body, headers={"content-type": "application/json"}
+                    )
                 )
-            )
-        ),
-    )
-    client = AIClient(provider=provider, max_tokens=64)
+            ),
+        )
+        client = AIClient(provider=provider, max_tokens=64)
+        with pytest.raises(AIError) as raised:
+            asyncio.run(client.propose_topology(inventory_block="", user_prompt="x"))
+        return raised.value
 
-    with pytest.raises(AIError) as raised:
-        await client.propose_topology(inventory_block="", user_prompt="x")
-
-    assert isinstance(raised.value.__cause__, RecursionError)
-    assert raised.value.usage is None
+    error = in_a_thread_with_a_fixed_stack(check)
+    assert isinstance(error.__cause__, RecursionError)
+    assert error.usage is None

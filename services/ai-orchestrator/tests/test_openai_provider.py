@@ -33,6 +33,8 @@ from app.services.providers.openai_provider import (
     _tool_to_openai,
 )
 
+from tests._json_depth import deep_object, in_a_thread_with_a_fixed_stack, past_the_parser_here
+
 
 def _sdk_tool_call(call_id, name, args_obj):
     """Build a SimpleNamespace mimicking the openai SDK's ChatCompletionMessageToolCall."""
@@ -494,12 +496,17 @@ def test_safe_json_loads_type_error_has_no_error_position(caplog):
 
 
 def test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty(caplog):
-    """Issue #1914: arguments nested about 20000 levels deep, past what json.loads can
-    read (about 10000), raise RecursionError there; they decode as no arguments, with
-    the same shape-only warning, never an exception out of the provider."""
-    raw = '{"k":' * 20000 + "{}" + "}" * 20000
+    """Issue #1914: arguments nested past what json.loads can read raise RecursionError
+    there; they decode as no arguments, with the same shape-only warning, never an
+    exception out of the provider. The depth is found in the thread that parses, whose
+    stack the test sets (tests/_json_depth.py): a fixed 20000 parses on Python 3.14."""
+
+    def check() -> tuple[str, dict]:
+        raw = past_the_parser_here(deep_object)
+        return raw, _safe_json_loads(raw, tool_name="get_device")
+
     with caplog.at_level("WARNING"):
-        result = _safe_json_loads(raw, tool_name="get_device")
+        raw, result = in_a_thread_with_a_fixed_stack(check)
 
     assert result == {}
     [record] = caplog.records

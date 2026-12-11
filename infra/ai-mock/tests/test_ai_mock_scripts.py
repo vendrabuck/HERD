@@ -150,6 +150,31 @@ def test_topology_without_an_enum_reads_the_names_from_the_system_prompt():
     assert devices == [{"role": "mock-device-1", "template_name": "a-firewall"}]
 
 
+WINDOWED_INVENTORY = (
+    "Rules: ...\n\nAvailable device templates (template_name: available count):\n"
+    "Available means free for the whole requested window, "
+    "2030-05-01T10:00:00+00:00 to 2030-05-01T14:00:00+00:00 (UTC).\n"
+    "- b-switch (Acme X1): 0 available\n"
+    "- c-router: 2 available\n"
+)
+
+
+@pytest.mark.parametrize("names", [["c-router", "b-switch"], None], ids=["enum", "no-enum"])
+def test_topology_reads_a_summary_written_for_a_window(names):
+    """Issue #1948: the generator writes one sentence before the template lines when a
+    window is given (`window_sentence` in the ai-orchestrator's inventory client). The
+    template lines keep their shape, so the mock still proposes the first template with
+    a device, and the sentence is never read as a template."""
+    conversation = _anthropic(
+        [_user("x")],
+        tools=[_topology_tool(names)],
+        choice="propose_topology",
+        system=WINDOWED_INVENTORY,
+    )
+    devices = ai_mock.reply_for(conversation)[1].calls[0].input["devices"]
+    assert devices == [{"role": "mock-device-1", "template_name": "c-router"}]
+
+
 def test_topology_with_nothing_available_proposes_no_device():
     conversation = _anthropic(
         [_user("x")],

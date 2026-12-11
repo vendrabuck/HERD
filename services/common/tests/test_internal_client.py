@@ -540,8 +540,9 @@ def test_the_pool_limits_are_the_documented_numbers():
         max_connections=100, max_keepalive_connections=20, keepalive_expiry=4.0
     )
     # Below the keep-alive timeout every HERD service's uvicorn runs with (its
-    # default; no Dockerfile or compose command sets --timeout-keep-alive), so this
-    # side drops an idle connection before the sibling closes it.
+    # default; tests/unit/test_uvicorn_keepalive_default.py fails on a compose file,
+    # service Dockerfile, Makefile line, or service module that sets it), so this side
+    # drops an idle connection before the sibling closes it.
     assert KEEPALIVE_EXPIRY_SECONDS < uvicorn.Config(app=None).timeout_keep_alive
     pool = make_internal_client()._transport._pool
     assert pool._max_connections == MAX_CONNECTIONS

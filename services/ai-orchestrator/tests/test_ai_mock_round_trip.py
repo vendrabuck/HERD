@@ -38,7 +38,7 @@ import yaml
 from app import config as config_module
 from app.database import Base, engine
 from app.main import app
-from app.routes.generate import _inventory_provider
+from app.routes.generate import _inventory_provider, _window_inventory_provider
 from app.schemas.generate import GenerateResponse
 from app.services import docs_sources, purpose_signals
 from app.services import generator as generator_module
@@ -291,6 +291,78 @@ async def test_generate_route_sends_the_uploaded_text_to_the_mock(generate_on_th
     assert [f["filename"] for f in body["file_summaries"]] == ["bundle.tgz", "notes.txt"]
 
 
+async def test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock(
+    mock_port, monkeypatch
+):
+    """Issue #1948: with a window the inventory block opens with the sentence that
+    says what "available" means; the mock must still read each template line and
+    propose, or every deciding stack's windowed generation would break silently."""
+    monkeypatch.setattr(config_module.settings, "ai_base_url", f"http://127.0.0.1:{mock_port}")
+    monkeypatch.setattr(config_module.settings, "ai_provider", "anthropic")
+    provider = AnthropicProvider(
+        api_key="", model=ai_mock.MODEL, base_url=f"http://127.0.0.1:{mock_port}"
+    )
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=1024)
+    seen_windows = []
+
+    async def _windowed(window):
+        seen_windows.append(window)
+        return InventorySummary({"mock-template": 1}, {"mock-template": "tpl-1"}, window=window)
+
+    app.dependency_overrides[_window_inventory_provider] = lambda: _windowed
+
+    async def _free(token, template_id, count, window):
+        return [{"id": "dev-1", "name": "dev-1", "template_id": template_id, "status": "AVAILABLE"}]
+
+    async def _pathfind(token, pairs):
+        return {}
+
+    monkeypatch.setattr(generator_module, "fetch_free_devices", _free)
+    monkeypatch.setattr(generator_module, "fetch_pathfind_batch", _pathfind)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    token = jwt.encode(
+        {
+            "sub": str(uuid.uuid4()),
+            "role": "user",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        },
+        config_module.settings.secret_key,
+        algorithm=config_module.settings.algorithm,
+    )
+    from httpx import ASGITransport, AsyncClient
+
+    # Two days ahead: inside every bound a create judges (AI-GEN-1).
+    start = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    end = start + timedelta(hours=4)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/generate",
+                data={
+                    "prompt": "a lab",
+                    "start_time": start.isoformat(),
+                    "end_time": end.isoformat(),
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+        await provider._client.close()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert [(d["role"], d["template_name"], d["device"]["id"]) for d in body["devices"]] == [
+        ("mock-device-1", "mock-template", "dev-1")
+    ]
+    assert body["window"] == {
+        "start_time": start.isoformat().replace("+00:00", "Z"),
+        "end_time": end.isoformat().replace("+00:00", "Z"),
+    }
+    assert len(seen_windows) == 1
+
+
 # --- Twins of the stack tests' exact expectations ----------------------------------
 
 
@@ -332,6 +404,11 @@ async def test_stack_twin_status_reports_the_configured_provider_exactly(stack_s
         "degraded": False,
         "reason": None,
         "purpose_classification": environment["AI_PURPOSE_CLASSIFICATION_ENABLED"] == "true",
+        "generation_window": {
+            "start_grace_seconds": stack_settings.reservation_start_grace_seconds,
+            "max_start_ahead_seconds": stack_settings.reservation_max_start_ahead_seconds,
+            "max_duration_seconds": stack_settings.reservation_max_duration_seconds,
+        },
     }
     assert body["purpose_classification"] is True
 

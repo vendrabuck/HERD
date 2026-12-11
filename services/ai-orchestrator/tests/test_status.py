@@ -284,3 +284,23 @@ def test_construction_cache_reconstructs_after_ttl_expires(monkeypatch):
     clock["now"] += 30.1
     cache.check()
     assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_status_reports_the_window_bounds_generate_judges(async_client, monkeypatch):
+    """Issue #1948: the generate dialog refuses the windows POST /generate refuses, so
+    status answers the three bounds from this service's settings, whatever they are,
+    and answers them with the provider unconfigured too."""
+    monkeypatch.setattr(config_module.settings, "ai_api_key", "")
+    monkeypatch.setattr(config_module.settings, "ai_base_url", "")
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 7)
+    monkeypatch.setattr(config_module.settings, "reservation_max_start_ahead_seconds", 86400)
+    monkeypatch.setattr(config_module.settings, "reservation_max_duration_seconds", 0)
+    async with async_client as client:
+        resp = await client.get("/status")
+    assert resp.status_code == 200
+    assert resp.json()["generation_window"] == {
+        "start_grace_seconds": 7,
+        "max_start_ahead_seconds": 86400,
+        "max_duration_seconds": 0,
+    }

@@ -436,13 +436,13 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   300) before now is refused; with a grace of 0 any start earlier than now is refused and
   a start of exactly now passes. A negative grace stops the service at startup
   (RES-CONFIG-1). \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`) \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`); `services/common/herd_common/reservation_window.py` (`check_start_bounds`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_past_start`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`); `services/reservations/tests/test_settings_bounds.py` (`test_a_grace_loaded_as_zero_refuses_a_start_before_now_and_accepts_now`)
 - **RES-CREATE-5.** A window longer than `RESERVATION_MAX_DURATION_SECONDS` (default 30
   days) is refused; 0 disables the cap. A window of exactly the cap passes. PATCH applies
   the same check (RES-PATCH-5). A negative cap stops the service at startup
   (RES-CONFIG-1). \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `check_max_duration`) \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `check_max_duration`); `services/common/herd_common/reservation_window.py` (`check_duration`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_rejects_overlong_duration`); `services/reservations/tests/test_start_ahead_bound.py` (`test_the_past_and_duration_refusals_keep_their_wording`); `services/reservations/tests/test_settings_bounds.py` (`test_a_duration_cap_loaded_as_zero_accepts_a_window_of_any_length`, `test_a_duration_cap_loaded_as_one_second_refuses_two_and_accepts_one`)
 - **RES-CREATE-6.** `purpose` is at most 2000 characters. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`) \
@@ -502,7 +502,7 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   readable, editable, and cancellable. The v1 facade and the AI commit create through
   `POST /` and get the same refusal. The bound is server-side only: the create form sets
   no date-picker maximum (issue #1556). \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`, `start_ahead_text`); `services/reservations/app/config.py` (`Settings`) \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`validate_window`); `services/common/herd_common/reservation_window.py` (`check_start_bounds`, `start_ahead_text`); `services/reservations/app/config.py` (`Settings`) \
   Pinned by: `services/reservations/tests/test_start_ahead_bound.py` (`test_the_bound_accepts_exactly_now_plus_the_bound_and_refuses_anything_later`, `test_the_default_bound_is_365_days`, `test_the_boundary_is_judged_by_the_instant_in_every_written_form`, `test_zero_disables_the_bound_up_to_the_end_of_the_calendar`, `test_a_bound_larger_than_a_timedelta_can_hold_refuses_nothing`, `test_validation_reads_the_clock_once_for_both_start_checks`, `test_a_bound_shorter_than_the_grace_still_allows_a_start_now`, `test_the_refusal_names_whole_days_in_days_and_anything_else_in_seconds`, `test_a_start_past_the_bound_in_an_over_long_window_gets_the_future_wording`, `test_a_negative_or_non_integer_setting_stops_startup`, `test_zero_and_positive_integers_are_taken_as_written`, `test_create_at_the_bound_is_201_and_one_second_past_is_422_storing_nothing`, `test_create_names_a_configured_bound_and_zero_disables_it`, `test_a_reservation_already_beyond_the_bound_stays_readable_editable_cancellable`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_past_grace_and_the_start_ahead_bound_are_judged_by_the_instant`, `test_a_start_past_the_bound_is_refused_in_every_form`); `tests/integration/test_reservation_start_ahead.py` (`test_a_start_past_the_bound_is_refused_and_one_inside_is_booked`)
 - **RES-CREATE-20.** `start_time` and `end_time` are each taken as the instant they name,
   once, in the request schema: a value with an offset is converted to UTC and a value
@@ -2203,7 +2203,9 @@ dialog (`frontend/src/components/reservations/EditDevicesModal.tsx`), the end-ti
 (`frontend/src/components/reservations/ReservationStatusTab.tsx`), and the AI commit
 dialog (`frontend/src/components/topology-editor/AICommitDialog.tsx`), through
 `useAvailability` in `frontend/src/api/reservations.ts` (RES-AVAIL-8). The calendar shows
-booked reservations and books nothing, so it does not ask.
+booked reservations and books nothing, so it does not ask. The ai-orchestrator asks it
+with the caller's token when an AI generation is given a window (`ai-features.md`,
+AI-GEN-18 and AI-RESOLVE-16).
 
 **Rules.**
 

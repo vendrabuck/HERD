@@ -11,11 +11,16 @@ suite pins it through that service's real app.
 
 from __future__ import annotations
 
+import ctypes
 import encodings.utf_16_le
 import json
+import os
+import platform
 import re
 import threading
+import time
 from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -436,25 +441,203 @@ def _shallowest_depth_too_deep_to_serialize() -> int:
     return too_deep
 
 
-def _in_a_thread_with_a_fixed_stack(check: Any) -> None:
-    """Run `check()` in a thread with a `_STACK_BYTES` stack; re-raise what it raised."""
-    raised: list[BaseException] = []
+# The thread's stack must really be `_STACK_BYTES` (issue #1895, found in the OIDC
+# depth table first). glibc hands a new thread a freed stack from its cache when that
+# stack is at least the size asked and at most four times it, so once another test's
+# thread with a larger stack has ended, a thread asked for 8 MiB can run on up to 32
+# MiB, and 3.14 sizes its check from the stack the thread really has. So
+# `_in_a_thread_with_a_fixed_stack` reads the stack each thread got and runs the check
+# only in one that has `_STACK_BYTES`, holding every larger one until the check ends so
+# the C library cannot hand it out again. The most threads it starts for one check:
+_MAX_STACK_TRIES = 32
+
+
+def _thread_stack_bytes() -> int | None:
+    """The calling thread's stack size as the C library reports it
+    (`pthread_getattr_np`, the call CPython 3.14 sizes its stack check from), or None
+    where the C library is not glibc or has no such call: the stack cache this check
+    exists for is glibc's, and only glibc reports exactly the size asked, so elsewhere
+    the check runs with no stack check and no ctypes call is made."""
+    if platform.libc_ver()[0] != "glibc":
+        return None
+    libc = ctypes.CDLL(None)
+    getattr_np = getattr(libc, "pthread_getattr_np", None)
+    if getattr_np is None:
+        return None
+    libc.pthread_self.restype = ctypes.c_ulong
+    getattr_np.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+    attr = ctypes.create_string_buffer(256)  # pthread_attr_t is 56 or 64 bytes
+    assert getattr_np(libc.pthread_self(), attr) == 0
+    try:
+        size = ctypes.c_size_t()
+        assert libc.pthread_attr_getstacksize(attr, ctypes.byref(size)) == 0
+        return size.value
+    finally:
+        libc.pthread_attr_destroy(attr)
+
+
+@dataclass
+class _StackTry:
+    """One thread `_in_a_thread_with_a_fixed_stack` started: whether its stack is the
+    size asked (`fits`, set before `decided`), and what its check returned or raised."""
+
+    decided: threading.Event = field(default_factory=threading.Event)
+    fits: bool = False
+    results: list = field(default_factory=list)
+    raised: list = field(default_factory=list)
+
+
+def _start_with_a_fixed_stack(
+    check: Any, release: threading.Event, stack_bytes: int
+) -> tuple[threading.Thread, _StackTry]:
+    """Start a thread asked for a `stack_bytes` stack. If it got that stack it runs
+    `check()`; if not, it waits for `release` without running anything."""
+    attempt = _StackTry()
 
     def run() -> None:
         try:
-            check()
+            size = _thread_stack_bytes()
+            attempt.fits = size is None or size == stack_bytes
         except BaseException as exc:  # handed back to the test's own thread
-            raised.append(exc)
+            attempt.raised.append(exc)
+        attempt.decided.set()
+        if attempt.raised:
+            return
+        if not attempt.fits:
+            release.wait()
+            return
+        try:
+            attempt.results.append(check())
+        except BaseException as exc:  # handed back to the test's own thread
+            attempt.raised.append(exc)
 
-    previous = threading.stack_size(_STACK_BYTES)
+    previous = threading.stack_size(stack_bytes)
     try:
         thread = threading.Thread(target=run)
         thread.start()
     finally:
         threading.stack_size(previous)
+    attempt.decided.wait()
+    return thread, attempt
+
+
+def _in_a_thread_with_a_fixed_stack(check: Any) -> Any:
+    """Run `check()` in a thread whose stack is `_STACK_BYTES` and return its result;
+    re-raise what it raised. A thread the C library gave a larger stack runs nothing
+    and is held until the check ends, and another is started."""
+    stack_bytes = _STACK_BYTES
+    release = threading.Event()
+    held: list[threading.Thread] = []
+    try:
+        for _ in range(_MAX_STACK_TRIES):
+            thread, attempt = _start_with_a_fixed_stack(check, release, stack_bytes)
+            if not attempt.fits and not attempt.raised:
+                held.append(thread)
+                continue
+            thread.join()
+            if attempt.raised:
+                raise attempt.raised[0]
+            return attempt.results[0]
+        raise AssertionError(f"no thread got a {stack_bytes}-byte stack in {_MAX_STACK_TRIES}")
+    finally:
+        release.set()
+        for thread in held:
+            thread.join()
+
+
+def _start_a_held_thread(stack_bytes: int) -> tuple[threading.Thread, threading.Event, int]:
+    """Start a thread asked for a `stack_bytes` stack that waits for the event returned;
+    return the thread, the event, and the stack size the thread reports."""
+    release = threading.Event()
+    reported = threading.Event()
+    sizes: list[int | None] = []
+
+    def run() -> None:
+        try:
+            sizes.append(_thread_stack_bytes())
+        finally:
+            reported.set()
+        release.wait()
+
+    previous = threading.stack_size(stack_bytes)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    reported.wait()
+    assert sizes and sizes[0] is not None, "the thread could not read its stack size"
+    return thread, release, sizes[0]
+
+
+def _end(thread: threading.Thread, release: threading.Event) -> None:
+    """Release `thread` and wait until the kernel has removed it from
+    /proc/self/task. glibc hands a cached stack out again only once its thread's id is
+    cleared, which the kernel does before it removes the thread from /proc; on 3.12,
+    which detaches its threads, `join` can return while the thread is still exiting."""
+    release.set()
     thread.join()
-    if raised:
-        raise raised[0]
+    task = f"/proc/self/task/{thread.native_id}"
+    for _ in range(10_000):
+        if not os.path.exists(task):
+            return
+        time.sleep(0.001)
+    raise AssertionError(f"thread {thread.native_id} still in /proc/self/task")
+
+
+def _leave_a_free_stack_newest_in_the_cache(stack_bytes: int) -> None:
+    """Leave a free stack of exactly `stack_bytes` as the newest in glibc's stack cache,
+    whatever the cache held before. Threads asked for `stack_bytes` are started and held
+    until one reports exactly that size (each larger cached stack an earlier one took
+    stays taken, so a later one cannot get it). The larger ones end first, then the
+    exact one, each waited for until the kernel has removed it. When the cache passes
+    its size limit (40 MiB by default) glibc frees its oldest free stacks first, and
+    one stack of `stack_bytes` is under that limit, so this one stays."""
+    held: list[tuple[threading.Thread, threading.Event]] = []
+    try:
+        for _ in range(_MAX_STACK_TRIES):
+            thread, release, size = _start_a_held_thread(stack_bytes)
+            held.append((thread, release))
+            if size == stack_bytes:
+                return
+        raise AssertionError(f"no thread got a {stack_bytes}-byte stack in {_MAX_STACK_TRIES}")
+    finally:
+        for thread, release in held:  # in start order: the exact one, if any, is last
+            _end(thread, release)
+
+
+def test_the_check_runs_in_a_thread_whose_stack_is_the_size_asked_for(monkeypatch):
+    """Whatever glibc's stack cache holds when the test starts, the check runs on a stack
+    of exactly the size asked although the first thread started gets a larger one.
+    glibc hands a new thread a free cached stack of exactly the size asked if it has
+    one, else the smallest free one at least that size and at most about four times
+    it, else a new one. The size asked is one no other test asks for, so no stack of it
+    is cached; a free stack of twice that size is left newest in the cache first, so
+    the first thread started gets a cached stack larger than asked, and the test
+    asserts that it did before it asserts where the check ran. Mutation: running the
+    check in the first thread started, whatever its stack, runs it on that larger
+    stack."""
+    if _thread_stack_bytes() is None:
+        pytest.skip("the C library is not glibc: no stack cache to defeat, no size to read")
+    if not os.path.isdir("/proc/self/task"):
+        pytest.skip("no /proc/self/task: no way to wait until a thread's stack is free")
+    asked = 6 * 1024 * 1024 + 64 * 1024
+    _leave_a_free_stack_newest_in_the_cache(2 * asked)
+
+    read_stack = _thread_stack_bytes
+    reported: list[int | None] = []
+
+    def recorded() -> int | None:
+        size = read_stack()
+        reported.append(size)
+        return size
+
+    monkeypatch.setitem(globals(), "_thread_stack_bytes", recorded)
+    monkeypatch.setitem(globals(), "_STACK_BYTES", asked)
+    ran_on = _in_a_thread_with_a_fixed_stack(read_stack)
+
+    assert reported[0] > asked, f"the first thread got {reported[0]} bytes: nothing tested"
+    assert ran_on == asked
 
 
 def test_holds_lone_surrogate_on_a_value_too_deep_to_serialize():

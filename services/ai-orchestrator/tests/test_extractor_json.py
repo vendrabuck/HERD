@@ -19,6 +19,13 @@ from app import config as config_module
 from app.services import extractor
 from app.services.extractor import _extract_json
 
+from tests._json_depth import (
+    deep_array,
+    in_a_default_thread,
+    in_a_thread_with_a_fixed_stack,
+    past_the_parser_here,
+)
+
 pytestmark = pytest.mark.timeout(60)
 
 _BUDGET = 80_000
@@ -69,11 +76,19 @@ def test_nested_arrays_print_at_most_the_budget_with_bounded_memory(items):
 
 
 def test_nesting_past_the_parse_limit_is_returned_as_raw_text():
-    data = b"[" * 100_000 + b"]" * 100_000
-    with pytest.raises(RecursionError):
-        json.loads(data)
-    assert _extract_json(data, _BUDGET) == data.decode()
-    result = _extract(data)
+    """A document nested past what the parser can read, at a depth found where each
+    read runs (tests/_json_depth.py; 100,000 levels, the depth this once used, parses
+    on Python 3.14 with an unlimited stack): `_extract_json` in a thread whose stack the
+    test sets, and `extract_files`, which reads it in a worker of the loop's default
+    executor, at a depth found in a thread started the same way."""
+
+    def check() -> tuple[bytes, str]:
+        data = past_the_parser_here(deep_array, at_least=_BUDGET)
+        return data, _extract_json(data, _BUDGET)
+
+    data, text = in_a_thread_with_a_fixed_stack(check)
+    assert text == data.decode()
+    result = _extract(in_a_default_thread(lambda: past_the_parser_here(deep_array, _BUDGET)))
     assert result.text == "[" * _BUDGET
     assert result.truncated is True
 

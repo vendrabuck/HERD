@@ -9,13 +9,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 import jwt
 import pytest
 from app import config as config_module
 from app.database import Base, engine
 from app.main import app
 from app.routes import generate as generate_module
-from app.routes.generate import _inventory_provider, _read_uploads
+from app.routes.generate import (
+    _inventory_provider,
+    _read_uploads,
+    _request_window,
+    _window_inventory_provider,
+)
 from app.services import _tgz_child, usage_repo
 from app.services import extractor as extractor_module
 from app.services import generator as generator_module
@@ -28,7 +34,14 @@ from app.services.ai_client import (
     get_ai_client,
 )
 from app.services.cabling_client import CablingUnavailableError
-from app.services.generator import CABLING_UNAVAILABLE_DETAIL, INVENTORY_UNAVAILABLE_DETAIL
+from app.services.generator import (
+    AVAILABILITY_UNAVAILABLE_DETAIL,
+    AVAILABILITY_WINDOW_REFUSED_DETAIL,
+    CABLING_UNAVAILABLE_DETAIL,
+    INVENTORY_UNAVAILABLE_DETAIL,
+    NO_AVAILABLE_TEMPLATES_DETAIL,
+    NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL,
+)
 from app.services.inventory_client import InventorySummary, InventoryUnavailableError
 from app.services.llm_provider import ProviderResponse, TextBlock, ToolUseBlock, Usage
 from app.services.providers.anthropic_provider import AnthropicProvider
@@ -37,7 +50,9 @@ from herd_common.bounded_tar import MAX_TAR_READ_BYTES
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._json_depth import deep_array, deep_object, past_the_parser_here
 from tests._tgz_helpers import address_space_past_the_childs_start, child_wrapper
+from tests._window_upstream import WindowUpstream, device_id
 
 _USER_ID = str(uuid.uuid4())
 _TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -829,13 +844,17 @@ class _TextProposalProvider:
 async def test_generate_answers_502_for_a_text_proposal_past_the_json_parser_and_meters_it(
     async_client, monkeypatch
 ):
-    """Issue #1914 (AI-GEN-17): text nested 20000 levels deep, past what the JSON
-    parser can read, is no usable answer, a 502 with the tokens metered, never the
-    bare `AI call failed` with nothing metered that its RecursionError gave."""
+    """Issue #1914 (AI-GEN-17): text nested past what the JSON parser can read is no
+    usable answer, a 502 with the tokens metered, never the bare `AI call failed` with
+    nothing metered that its RecursionError gave.
+
+    The depth is found here, on the event loop's thread, where the product parses the
+    reply deeper in the same stack (tests/_json_depth.py): 20000 levels, the depth this
+    once used, parses on Python 3.14."""
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1000)
     _override_inventory({"EX3400": 1})
     _override_resolver(monkeypatch)
-    provider = _TextProposalProvider('{"k":' * 20000 + "{}" + "}" * 20000)
+    provider = _TextProposalProvider(past_the_parser_here(deep_object))
     app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
@@ -1907,23 +1926,36 @@ async def test_generate_hostile_pdf_answers_400_with_the_fixed_reason(async_clie
 
 
 async def test_generate_json_nested_past_the_recursion_limit_answers_200(async_client, monkeypatch):
-    """Issue #1202: a JSON upload of 100,000 nested arrays raised RecursionError in the
-    parse, which the route did not catch, and answered 500. It is now read as text that
-    is not JSON, cut to the budget, and the request proceeds."""
+    """Issue #1202: a JSON upload nested past what the parser can read raised
+    RecursionError in the parse, which the route did not catch, and answered 500. It is
+    now read as text that is not JSON, cut to the budget, and the request proceeds.
+
+    The depth is found in a worker of the event loop's default executor, where the
+    route parses the upload (tests/_json_depth.py): 100,000 levels, the depth this once
+    used, parses on Python 3.14 with an unlimited stack. The model is handed the raw
+    text, which a parse would have printed one level to a line."""
     _override_inventory({"EX3400": 4})
     _override_resolver(monkeypatch)
-    _override_ai(
-        {
-            "purpose": "pair",
-            "devices": [
-                {"role": "a", "template_name": "EX3400"},
-                {"role": "b", "template_name": "EX3400"},
-            ],
-            "edges": [{"source_role": "a", "target_role": "b", "layer": "L2"}],
-            "notes": "",
-        }
-    )
-    deep = b"[" * 100_000 + b"]" * 100_000
+    proposal = {
+        "purpose": "pair",
+        "devices": [
+            {"role": "a", "template_name": "EX3400"},
+            {"role": "b", "template_name": "EX3400"},
+        ],
+        "edges": [{"source_role": "a", "target_role": "b", "layer": "L2"}],
+        "notes": "",
+    }
+    contexts: list[str] = []
+
+    class RecordingAI:
+        async def propose_topology(self, *, file_context: str = "", **kwargs: Any):
+            contexts.append(file_context)
+            return proposal, Usage(input_tokens=10, output_tokens=20)
+
+    app.dependency_overrides[get_ai_client] = lambda: RecordingAI()
+    loop = asyncio.get_running_loop()
+    budget = config_module.settings.upload_max_extracted_chars
+    deep = await loop.run_in_executor(None, past_the_parser_here, deep_array, budget)
     files = [("files", ("deep.json", deep, "application/json"))]
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
@@ -1931,6 +1963,8 @@ async def test_generate_json_nested_past_the_recursion_limit_answers_200(async_c
     assert resp.status_code == 200, resp.text
     (summary,) = resp.json()["file_summaries"]
     assert summary["truncated"] is True
+    (context,) = contexts
+    assert "[" * 1000 in context, context[:200]
 
 
 async def test_generate_tgz_member_name_that_is_not_utf8_reaches_the_provider(
@@ -2411,3 +2445,639 @@ async def test_five_limit_refusals_exhaust_a_100k_quota(async_client, monkeypatc
             statuses.append(resp.status_code)
     assert statuses == [400] * 5 + [429]
     assert reads["n"] == 5
+
+
+# --- The generation window (issue #1948) -----------------------------------------
+
+
+def _counting_ai(response: dict[str, Any]) -> list[str]:
+    """Stub the model with `response` on every call; returns a list that gets one
+    entry (the inventory block) per model call."""
+    blocks: list[str] = []
+
+    class CountingAI:
+        async def propose_topology(
+            self,
+            *,
+            inventory_block: str,
+            user_prompt: str,
+            file_context: str = "",
+            template_names: list[str] | None = None,
+            repair_feedback: str = "",
+        ):
+            blocks.append(inventory_block)
+            return response, Usage(input_tokens=10, output_tokens=20)
+
+    app.dependency_overrides[get_ai_client] = lambda: CountingAI()
+    return blocks
+
+
+def _forbid_inventory_reads(monkeypatch) -> dict[str, int]:
+    """Count calls to either summary loader and either candidate read."""
+    calls = {"plain": 0, "window": 0, "candidates": 0}
+
+    async def _plain():
+        calls["plain"] += 1
+        return InventorySummary({"sw": 1}, {"sw": "tpl-sw"})
+
+    async def _window(window):
+        calls["window"] += 1
+        return InventorySummary({"sw": 1}, {"sw": "tpl-sw"}, window=window)
+
+    async def _candidates(*args, **kwargs):
+        calls["candidates"] += 1
+        return []
+
+    app.dependency_overrides[_inventory_provider] = lambda: _plain
+    app.dependency_overrides[_window_inventory_provider] = lambda: _window
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _candidates)
+    monkeypatch.setattr(generator_module, "fetch_free_devices", _candidates)
+    return calls
+
+
+_ONE_SW = {
+    "purpose": "one switch",
+    "devices": [{"role": "sw-a", "template_name": "sw"}],
+    "edges": [],
+}
+
+
+def _later_window() -> tuple[datetime, datetime]:
+    start = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    return start, start + timedelta(hours=4)
+
+
+@pytest.mark.parametrize("given", ["start_time", "end_time"])
+async def test_generate_refuses_one_window_bound_alone(async_client, monkeypatch, given):
+    calls = _forbid_inventory_reads(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", given: "2030-01-01T10:00:00Z"},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "start_time and end_time must be given together"
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+    assert blocks == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2030-01-01T10:00:00Z", "2030-01-01T10:00:00Z"),
+        ("2030-01-01T10:00:00Z", "2030-01-01T09:59:59.999999Z"),
+        # The same instant in two offsets is an empty window too.
+        ("2030-01-01T10:00:00Z", "2030-01-01T15:30:00+05:30"),
+    ],
+)
+async def test_generate_refuses_an_end_not_after_the_start(async_client, monkeypatch, start, end):
+    calls = _forbid_inventory_reads(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start, "end_time": end},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "end_time must be after start_time"
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+    assert blocks == []
+
+
+@pytest.mark.parametrize(
+    ("field", "start", "end"),
+    [
+        ("start_time", "0001-01-01T00:00:00+05:00", "2030-01-01T10:00:00Z"),
+        ("end_time", "2030-01-01T10:00:00Z", "9999-12-31T23:59:59-01:00"),
+    ],
+)
+async def test_generate_refuses_a_time_with_no_utc_equivalent(
+    async_client, monkeypatch, field, start, end
+):
+    calls = _forbid_inventory_reads(monkeypatch)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start, "end_time": end},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == (
+        f"{field} must fall between 0001-01-01T00:00:00Z and "
+        "9999-12-31T23:59:59.999999Z once converted to UTC"
+    )
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+
+
+async def test_generate_refuses_a_window_time_that_is_not_a_time(async_client, monkeypatch):
+    calls = _forbid_inventory_reads(monkeypatch)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": "tomorrow", "end_time": "2030-01-01T10:00:00Z"},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", "start_time"]
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+
+
+async def test_generate_window_is_checked_before_the_provider_gate(async_client, monkeypatch):
+    monkeypatch.setattr(config_module.settings, "ai_api_key", "")
+    monkeypatch.setattr(config_module.settings, "ai_base_url", "")
+    calls = _forbid_inventory_reads(monkeypatch)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate", data={"prompt": "x", "start_time": "2030-01-01T10:00:00Z"}, headers=headers
+        )
+    assert resp.status_code == 422
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+
+
+async def test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it(
+    async_client, monkeypatch
+):
+    """The whole windowed path through the real route, inventory client, and
+    availability client: device 0 is booked over the window, so the model sees one
+    available and the resolver picks device 1; the response echoes the window as UTC
+    instants whatever offset was sent."""
+    start, end = _later_window()
+    up = WindowUpstream(templates={"sw": ["AVAILABLE", "RESERVED"]})
+    up.book(device_id("sw", 0), start - timedelta(hours=1), end + timedelta(hours=1))
+    up.install(monkeypatch)
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    offset = timezone(timedelta(hours=-7))
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={
+                "prompt": "x",
+                "start_time": start.astimezone(offset).isoformat(),
+                "end_time": end.astimezone(offset).isoformat(),
+            },
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert [d["device"]["id"] for d in body["devices"]] == [device_id("sw", 1)]
+    assert body["window"] == {
+        "start_time": start.isoformat().replace("+00:00", "Z"),
+        "end_time": end.isoformat().replace("+00:00", "Z"),
+    }
+    [block] = blocks
+    assert block.splitlines()[1:] == ["- sw: 1 available"]
+    assert block.splitlines()[0].startswith("Available means free for the whole requested window")
+    asked = up.availability_requests()
+    assert {(b["start_time"], b["end_time"]) for b in asked} == {
+        (start.isoformat(), end.isoformat())
+    }
+
+
+async def test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call(
+    async_client, monkeypatch
+):
+    start, end = _later_window()
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    up.book(device_id("sw", 0), start, end)
+    up.install(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL
+    assert resp.json()["detail"] == (
+        "No device templates with available devices that you can see. Try another window, "
+        "or an administrator can add devices or give you access to a device group."
+    )
+    assert NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL != NO_AVAILABLE_TEMPLATES_DETAIL
+    assert blocks == []
+
+
+@pytest.mark.parametrize("code", [400, 422])
+async def test_generate_availability_refusing_the_request_is_422_not_retry(
+    async_client, monkeypatch, code
+):
+    """A 400 or a 422 from availability on the summary says the request is wrong: the
+    pinned 422 that says to change the window, never AI-GEN-19's 503 that says to
+    retry, and no model call."""
+    start, end = _later_window()
+    up = WindowUpstream(
+        templates={"sw": ["AVAILABLE"]},
+        availability_override=lambda request: httpx.Response(
+            code, json={"detail": [{"msg": "reservations:8000 refused"}]}
+        ),
+    )
+    up.install(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == AVAILABILITY_WINDOW_REFUSED_DETAIL
+    assert resp.json()["detail"] == (
+        "Reservations refused the requested window; no topology was generated. Change the "
+        "start or end time."
+    )
+    assert "Retry" not in resp.json()["detail"]
+    assert blocks == []
+
+
+async def test_generate_availability_refusing_the_request_while_resolving_is_422(
+    async_client, monkeypatch
+):
+    """The summary's availability read answers; the resolver's answers 422: one model
+    call, no repair, the pinned 422."""
+    start, end = _later_window()
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    honest = up.handler
+    seen = {"n": 0}
+
+    def refuses_later(request):
+        if request.method == "POST":
+            seen["n"] += 1
+            if seen["n"] > 1:
+                up.requests.append(request)
+                return httpx.Response(422, json={"detail": "x"})
+        return honest(request)
+
+    up.install(monkeypatch, refuses_later)
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == AVAILABILITY_WINDOW_REFUSED_DETAIL
+    assert len(blocks) == 1
+    assert seen["n"] == 2
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda request: httpx.Response(503, json={"detail": "reservations:8000 down"}),
+        lambda request: httpx.Response(200, text="not json"),
+        lambda request: httpx.Response(200, json={"devices": []}),
+    ],
+    ids=["5xx", "not-json", "missing-device"],
+)
+async def test_generate_availability_failure_on_the_summary_is_503_before_any_model_call(
+    async_client, monkeypatch, answer
+):
+    start, end = _later_window()
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]}, availability_override=answer)
+    up.install(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == AVAILABILITY_UNAVAILABLE_DETAIL
+    assert resp.json()["detail"] == (
+        "Could not check device availability for the requested window; no topology was "
+        "generated. Retry the request."
+    )
+    assert blocks == []
+
+
+async def test_generate_availability_failure_while_resolving_is_503_and_not_repaired(
+    async_client, monkeypatch
+):
+    """The summary's availability read answers; the resolver's fails: one model call,
+    no repair, the pinned 503, and never a device chosen by its status now."""
+    start, end = _later_window()
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"]})
+    honest = up.handler
+    seen = {"n": 0}
+
+    def flaky(request):
+        if request.method == "POST":
+            seen["n"] += 1
+            if seen["n"] > 1:
+                up.requests.append(request)
+                raise httpx.ReadTimeout("timed out", request=request)
+        return honest(request)
+
+    up.install(monkeypatch, flaky)
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == AVAILABILITY_UNAVAILABLE_DETAIL
+    assert len(blocks) == 1
+    assert seen["n"] == 2
+
+
+async def test_generate_without_a_window_makes_todays_reads_and_echoes_no_window(
+    async_client, monkeypatch
+):
+    calls = _forbid_inventory_reads(monkeypatch)
+
+    async def _plain_candidates(token, template_id, count):
+        calls["candidates"] += 1
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _plain_candidates)
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(
+        {
+            **_ONE_SW,
+            "window": {"start_time": "2030-01-01T00:00:00Z", "end_time": "2030-01-02T00:00:00Z"},
+        }
+    )
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["window"] is None
+    assert calls == {"plain": 1, "window": 0, "candidates": 1}
+    assert blocks == ["- sw: 1 available"]
+
+
+# A model answer's own `window` key, well formed or not: never validated, never echoed
+# (AI-GEN-20). Before the generator dropped it, a malformed one failed generation 502.
+_MODEL_WINDOWS = {
+    "well formed": {"start_time": "2031-01-01T00:00:00Z", "end_time": "2031-01-02T00:00:00Z"},
+    "a string": "garbage",
+    "a bad time": {"start_time": "tomorrow"},
+    "a number": 7,
+    "null": None,
+}
+
+
+@pytest.mark.parametrize("model_window", sorted(_MODEL_WINDOWS))
+async def test_generate_with_a_window_echoes_the_request_never_the_models(
+    async_client, monkeypatch, model_window
+):
+    calls = _forbid_inventory_reads(monkeypatch)
+
+    async def _free(token, template_id, count, window):
+        calls["candidates"] += 1
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_free_devices", _free)
+    _override_pathfind(monkeypatch)
+    _counting_ai({**_ONE_SW, "window": _MODEL_WINDOWS[model_window]})
+    start, end = _later_window()
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={
+                "prompt": "x",
+                # An offset and no offset (taken as UTC): echoed as UTC instants.
+                "start_time": start.astimezone(timezone(timedelta(hours=2))).isoformat(),
+                "end_time": end.replace(tzinfo=None).isoformat(),
+            },
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["window"] == {
+        "start_time": start.isoformat().replace("+00:00", "Z"),
+        "end_time": end.isoformat().replace("+00:00", "Z"),
+    }
+    assert calls == {"plain": 0, "window": 1, "candidates": 1}
+
+
+@pytest.mark.parametrize("model_window", sorted(_MODEL_WINDOWS))
+async def test_generate_without_a_window_ignores_any_model_window(
+    async_client, monkeypatch, model_window
+):
+    _forbid_inventory_reads(monkeypatch)
+
+    async def _plain_candidates(token, template_id, count):
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _plain_candidates)
+    _override_pathfind(monkeypatch)
+    _counting_ai({**_ONE_SW, "window": _MODEL_WINDOWS[model_window]})
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["window"] is None
+
+
+async def test_generate_ignores_a_model_file_summaries_key(async_client, monkeypatch):
+    """The other key the generator sets itself: a malformed `file_summaries` in the
+    model's answer is dropped before validation, and the answer lists the request's
+    own uploads (none here)."""
+    _forbid_inventory_reads(monkeypatch)
+
+    async def _plain_candidates(token, template_id, count):
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _plain_candidates)
+    _override_pathfind(monkeypatch)
+    _counting_ai({**_ONE_SW, "file_summaries": "garbage"})
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post("/generate", data={"prompt": "x"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["file_summaries"] == []
+
+
+async def test_generate_with_a_window_and_a_file_echoes_the_window(async_client, monkeypatch):
+    calls = _forbid_inventory_reads(monkeypatch)
+
+    async def _free(token, template_id, count, window):
+        calls["candidates"] += 1
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_free_devices", _free)
+    _override_pathfind(monkeypatch)
+    _counting_ai(_ONE_SW)
+    start, end = _later_window()
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            files=[("files", ("case.txt", b"support case body", "text/plain"))],
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["file_summaries"] == [{"filename": "case.txt", "chars": 17, "truncated": False}]
+    assert body["window"] == {
+        "start_time": start.isoformat().replace("+00:00", "Z"),
+        "end_time": end.isoformat().replace("+00:00", "Z"),
+    }
+    assert calls == {"plain": 0, "window": 1, "candidates": 1}
+
+
+async def test_generate_with_two_empty_times_takes_the_no_window_path(async_client, monkeypatch):
+    """`start_time=""` with `end_time=""` reads as no window (AI-GEN-1): today's
+    summary, no availability, no echo. One empty time beside a real one is a window
+    given by halves."""
+    calls = _forbid_inventory_reads(monkeypatch)
+
+    async def _plain_candidates(token, template_id, count):
+        calls["candidates"] += 1
+        return [{"id": "dev-1", "name": "dev-1", "status": "AVAILABLE"}]
+
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _plain_candidates)
+    _override_pathfind(monkeypatch)
+    _counting_ai(_ONE_SW)
+    start, _ = _later_window()
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate", data={"prompt": "x", "start_time": "", "end_time": ""}, headers=headers
+        )
+        half = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": ""},
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["window"] is None
+    assert calls == {"plain": 1, "window": 0, "candidates": 1}
+    assert half.status_code == 422
+    assert half.json()["detail"] == "start_time and end_time must be given together"
+
+
+# --- What a create refuses, refused before anything is read ----------------------
+
+_BOUNDS_NOW = datetime(2030, 3, 1, 9, 0, tzinfo=timezone.utc)
+
+
+def _window_refusal(start: datetime, end: datetime) -> str | None:
+    """`_request_window`'s 422 detail for [start, end) judged at _BOUNDS_NOW, or None
+    when it accepts the window."""
+    try:
+        _request_window(start, end, _BOUNDS_NOW)
+    except HTTPException as e:
+        assert e.status_code == 422
+        return e.detail
+    return None
+
+
+def test_a_start_older_than_the_grace_is_refused_with_creates_sentence(monkeypatch):
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 300)
+    at_grace = _BOUNDS_NOW - timedelta(seconds=300)
+    assert _window_refusal(at_grace, _BOUNDS_NOW + timedelta(hours=1)) is None
+    assert _window_refusal(at_grace - timedelta(microseconds=1), _BOUNDS_NOW) == (
+        "start_time is too far in the past (more than 300s before now)"
+    )
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 0)
+    assert _window_refusal(_BOUNDS_NOW, _BOUNDS_NOW + timedelta(hours=1)) is None
+    assert _window_refusal(_BOUNDS_NOW - timedelta(microseconds=1), _BOUNDS_NOW) == (
+        "start_time is too far in the past (more than 0s before now)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ahead", "text"), [(365 * 86400, "365 days"), (86400, "1 day"), (90000, "90000s")]
+)
+def test_a_start_past_the_ahead_bound_is_refused_with_creates_sentence(monkeypatch, ahead, text):
+    monkeypatch.setattr(config_module.settings, "reservation_max_start_ahead_seconds", ahead)
+    at_bound = _BOUNDS_NOW + timedelta(seconds=ahead)
+    assert _window_refusal(at_bound, at_bound + timedelta(hours=1)) is None
+    past = at_bound + timedelta(microseconds=1)
+    assert _window_refusal(past, past + timedelta(hours=1)) == (
+        f"start_time is too far in the future (more than {text} after now)"
+    )
+
+
+def test_zero_disables_the_ahead_bound_and_the_duration_cap(monkeypatch):
+    monkeypatch.setattr(config_module.settings, "reservation_max_start_ahead_seconds", 0)
+    monkeypatch.setattr(config_module.settings, "reservation_max_duration_seconds", 0)
+    far = _BOUNDS_NOW + timedelta(days=5000)
+    assert _window_refusal(far, far + timedelta(days=4000)) is None
+
+
+def test_a_window_longer_than_the_cap_is_refused_with_creates_sentence(monkeypatch):
+    monkeypatch.setattr(config_module.settings, "reservation_max_duration_seconds", 3600)
+    start = _BOUNDS_NOW + timedelta(hours=2)
+    assert _window_refusal(start, start + timedelta(seconds=3600)) is None
+    assert _window_refusal(start, start + timedelta(seconds=3600, microseconds=1)) == (
+        "reservation duration exceeds the maximum of 3600s"
+    )
+
+
+def test_the_window_checks_run_in_creates_order(monkeypatch):
+    """An empty window is refused as empty, a start both too old and too long as too
+    old, and one both too far ahead and too long as too far ahead: create's order."""
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 300)
+    monkeypatch.setattr(config_module.settings, "reservation_max_start_ahead_seconds", 86400)
+    monkeypatch.setattr(config_module.settings, "reservation_max_duration_seconds", 3600)
+    old = _BOUNDS_NOW - timedelta(days=1)
+    assert _window_refusal(old, old) == "end_time must be after start_time"
+    assert _window_refusal(old, old + timedelta(days=3)).startswith(
+        "start_time is too far in the past"
+    )
+    far = _BOUNDS_NOW + timedelta(days=3)
+    assert _window_refusal(far, far + timedelta(days=3)).startswith(
+        "start_time is too far in the future"
+    )
+
+
+@pytest.mark.parametrize("bound", ["past", "ahead", "duration"])
+async def test_generate_refuses_what_a_create_refuses_before_any_read(
+    async_client, monkeypatch, bound
+):
+    """Through the route, with the provider unconfigured: the 422 with create's
+    sentence, before the provider gate, any inventory read, or any model call."""
+    monkeypatch.setattr(config_module.settings, "ai_api_key", "")
+    monkeypatch.setattr(config_module.settings, "ai_base_url", "")
+    calls = _forbid_inventory_reads(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    now = datetime.now(timezone.utc)
+    grace = config_module.settings.reservation_start_grace_seconds
+    ahead = config_module.settings.reservation_max_start_ahead_seconds
+    cap = config_module.settings.reservation_max_duration_seconds
+    start, end = {
+        "past": (now - timedelta(seconds=grace + 60), now + timedelta(hours=1)),
+        "ahead": (now + timedelta(seconds=ahead + 3600), now + timedelta(seconds=ahead + 7200)),
+        "duration": (now + timedelta(hours=1), now + timedelta(hours=1, seconds=cap + 1)),
+    }[bound]
+    detail = {
+        "past": f"start_time is too far in the past (more than {grace}s before now)",
+        "ahead": "start_time is too far in the future (more than 365 days after now)",
+        "duration": f"reservation duration exceeds the maximum of {cap}s",
+    }[bound]
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == detail
+    assert calls == {"plain": 0, "window": 0, "candidates": 0}
+    assert blocks == []
