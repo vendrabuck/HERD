@@ -1696,6 +1696,9 @@ async def test_build_report_skips_malformed_device_id_defensively():
     exec_result.scalars.return_value = scalars
     db = MagicMock()
     db.execute = AsyncMock(return_value=exec_result)
+    # No activity ledger start row (issue #1946): the activity section measures
+    # nothing and makes no ledger read.
+    db.scalar = AsyncMock(return_value=None)
 
     report = await reporting_service.build_utilization_report(
         db, NOW, NOW + timedelta(hours=5), None

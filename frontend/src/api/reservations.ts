@@ -22,6 +22,7 @@ import type {
   PurposeClassifyResponse,
   PurposeReviewResponse,
   Reservation,
+  ReservationActivity,
   ReservationCreate,
   ReservationFork,
   ReservationSortDir,
@@ -179,6 +180,24 @@ export function useReservation(
     refetchInterval: options?.pollWhileInFlight
       ? pollWhileInFlight((reservation: Reservation) => reservationInFlightSince(reservation))
       : false,
+  });
+}
+
+async function fetchReservationActivity(id: string): Promise<ReservationActivity> {
+  const resp = await apiClient.get<ReservationActivity>(`/reservations/${id}/activity`);
+  return resp.data;
+}
+
+/**
+ * GET /reservations/{id}/activity (issue #1944, read by issue #1946's Details tab).
+ * The route answers the owner or an admin only (RES-ACTIVITY-8), so the caller passes
+ * null for anyone else and nothing is sent.
+ */
+export function useReservationActivity(id: string | null | undefined) {
+  return useQuery({
+    queryKey: ["reservations", id ?? "", "activity"],
+    queryFn: () => fetchReservationActivity(id!),
+    enabled: !!id,
   });
 }
 
