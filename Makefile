@@ -535,44 +535,46 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # on entry: there a SIGINT tears nothing down and stops neither make nor the shell,
 # and a SIGTERM still tears down twice.
 # `teardown` is 3 once the INT and TERM trap has claimed a teardown and before it
-# starts it, 1 from just before a teardown starts until it returns, then 2; the line
-# sets it to 0 first, so a `teardown` in the environment, where a command-line
-# `teardown=2` would put it, cannot change it. The INT and TERM trap starts a teardown
-# only when `ok` is not 1 and either none has been claimed (0) or the one that just
-# returned exited non-zero (1, and `$?` on entry to the trap is not 0).
+# starts it; 1 from the expansion of the teardown command's own arguments
+# (`GATE_TEARDOWN_MARK=$((teardown = 1))`, a make variable nothing reads) until that
+# teardown has returned and the next command, or the first inner run of the trap after
+# it, sets 2. The line sets it to 0 first, so a `teardown` in the environment, where a
+# command-line `teardown=2` would put it, cannot change it. On entry, the INT and TERM
+# trap sets `teardown` to 2 when it is 1 and `$?` is 0 (the teardown just returned 0),
+# and starts a teardown only when `ok` is not 1 and either none has been claimed (0) or
+# the one that just returned exited non-zero (1, and `$?` is not 0).
 # _master-stack-down's commands are `-`-prefixed, so it exits non-zero only when a
 # signal cuts it short or one of its two `echo` lines fails. So after any sequence of
 # SIGINTs and SIGTERMs that stops, the last teardown started runs to its end (a signal
 # that kills a running teardown, the EXIT trap's included, starts it again), and after
-# a green run (`ok` is 1) neither trap starts one. One signal that reaches the shell
-# alone once `teardown` is no longer 0 starts no teardown of its own unless it lands
-# right after a teardown that exited non-zero by itself. The rule for one signal matters
-# because a SIGTERM to the gate's process group reaches the shell twice, from the signal
-# and from make, which sends a SIGTERM it gets on to its running recipe line (a SIGINT
-# it sends on to none): when make's copy landed after the shell had begun its trap, a
-# trap that tore down on every delivery tore the stack down a third time.
+# a green run (`ok` is 1) neither trap starts one. A signal that reaches the shell once
+# `teardown` is no longer 0 starts no teardown of its own unless it lands right after a
+# teardown that exited non-zero by itself. That rule matters because a SIGTERM to the
+# gate's process group reaches the shell twice, from the signal and from make, which
+# sends a SIGTERM it gets on to its running recipe line (a SIGINT it sends on to none):
+# when make's copy landed after the shell had begun its trap, a trap that tore down on
+# every delivery tore the stack down a third time.
 # dash and bash both run a trap again, inside the trap already running, for a signal
 # that arrives while it runs, and that inner run reads `$?` as the status of the
-# command just before it. So the INT and TERM trap's first command, the `case` word,
-# reads `$?`, `ok` and `teardown` and claims with `teardown` 3, all in one arithmetic
-# expansion, and the arm's first command sets `teardown` to 1: an inner run between the
-# word and that command finds 3, one between it and the teardown finds 1 with `$?` 0
-# (an assignment's), and neither starts a teardown; one after the teardown finds 1 with
-# the teardown's status. The EXIT trap chooses its branch with a `case` on `ok`, not an
-# `if` on a test: inside a trap, dash hands a command that an inner run follows the
-# status found on entry to the outermost trap running, not its own, so a signal handled
-# right after `[ "$ok" != 1 ]` tore a green run's stack down. The same dash behavior
-# leaves one exception to the rule for one signal: two signals of different kinds that
-# the shell handles together while `teardown` is 1 and no teardown has been cut
-# (between `teardown=1` and the teardown, or right after a teardown that exited 0) can
-# start one more teardown, since dash hands the second inner run that entry status, not
-# the first run's; that teardown runs to its end too. The trap used to copy `$?` into a
-# variable and test it in later commands: an inner run between the two overwrote the
-# copy with 0 and neither run started the teardown again, so a teardown the first
-# signal had cut short never ran to its end and the stack stayed up (issue #1949); then
-# it claimed with `teardown` 1 in its `case` word, and an inner run between the word and
-# the teardown read 1 with `$?` still the status the trap had found, took the claim for
-# a teardown cut short, and started a third.
+# command just before it; but inside a trap, dash hands the second of two trap runs in
+# a row, and a command that a trap run follows, the status found on entry to the
+# outermost trap, not the last command's. So the INT and TERM trap decides in its first
+# command, the `case` word, which reads `$?`, `ok` and `teardown` and sets `teardown`
+# in one arithmetic expansion; `teardown` is 1 only once a teardown has started, with no
+# command between setting it and starting the teardown, and the first inner run after
+# that teardown returns, the one that reads its real status, settles it: it starts it
+# again or sets 2. A later inner run finds 3 or 2 and starts nothing, whatever `$?` it
+# is handed. The EXIT trap chooses its branch with a `case` on `ok`, not an `if` on a
+# test: under dash a signal handled right after `[ "$ok" != 1 ]` handed the `if` the
+# exit status, which tore a green run's stack down and skipped the teardown of a failed
+# one. The trap used to copy `$?` into a variable and test it in later commands: an
+# inner run between the two overwrote the copy with 0 and neither run started the
+# teardown again, so a teardown the first signal had cut short never ran to its end and
+# the stack stayed up (issue #1949). Then it claimed with `teardown` 1 in its `case`
+# word, and an inner run between the word and the teardown read 1 with `$?` still the
+# status the trap had found and started a third teardown; then it claimed with 3 and set
+# 1 as a command of its own, and under dash two signals handled after a teardown that
+# returned 0 started a third, the second inner run reading the trap's entry status.
 # The INT and TERM trap also sets `sig`, and the line checks `sig` before every phase
 # and once more after `ok=1`. The shell runs a trap only once the command it waits on
 # has ended, so a signal that reaches the shell alone (a SIGTERM to the gate's make
@@ -657,8 +659,8 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; teardown=0; sig=0; trap 'case $$ok in 1) ;; *) teardown=1; $(MAKE) _master-stack-down; teardown=2;; esac' EXIT; \
-		trap 'case $$((ok != 1 && (teardown == 0 || (teardown == 1 && $$? != 0)) && (teardown = 3))) in 1) teardown=1; $(MAKE) _master-stack-down; teardown=2;; esac; sig=1' INT TERM; \
+	@ok=0; teardown=0; sig=0; trap 'case $$ok in 1) ;; *) $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac' EXIT; \
+		trap 'case $$(( (teardown == 1 && $$? == 0 && (teardown = 2) && 0) || (ok != 1 && (teardown == 0 || (teardown == 1 && $$? != 0)) && (teardown = 3)) )) in 1) $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac; sig=1' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
 		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
