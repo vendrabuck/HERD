@@ -3323,24 +3323,41 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
 
 def _inventory_transport(denied: dict, unexpected: list):
     """Answer the template, hypervisor, and secret reads from the tables above; a path in
-    `denied` gets its status instead (or, for an exception value, raises it as a transport
-    error); anything else is recorded in `unexpected`."""
+    `denied` gets its status instead (with the token refusal's body, or for a
+    `(status, body)` value that body, JSON for a dict and raw bytes otherwise; for an
+    exception value, raises it as a transport error); anything else is recorded in
+    `unexpected`."""
     from app.config import settings
 
     template_path = f"/templates/{TEMPLATE_ID}/internal"
+    hold_path = f"/templates/{TEMPLATE_ID}/recipe-hold/{HYPERVISOR_ID}/internal"
     hypervisor_path = f"/hypervisors/{HYPERVISOR_ID}/internal"
     secret_path = httpx.URL(
         f"{settings.secrets_service_url}/internal/secrets/{SECRET_ID}/value"
     ).path
+    # The create's hold read (DYN-HOLD-3): the template unchanged, the hypervisor there.
+    hold = {
+        "template_found": True,
+        "driver_id": TEMPLATE_DATA["driver_id"],
+        "hypervisor_id": TEMPLATE_DATA["hypervisor_id"],
+        "hypervisor_found": True,
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path in denied:
             if isinstance(denied[path], Exception):
                 raise denied[path]
+            if isinstance(denied[path], tuple):
+                status, body = denied[path]
+                if isinstance(body, dict):
+                    return httpx.Response(status, json=body)
+                return httpx.Response(status, content=body)
             return httpx.Response(denied[path], json={"detail": "Invalid internal token"})
         if path == template_path:
             return httpx.Response(200, json=TEMPLATE_DATA)
+        if path == hold_path:
+            return httpx.Response(200, json=hold)
         if path == hypervisor_path:
             return httpx.Response(200, json=HYPERVISOR_DATA)
         if path == secret_path:
@@ -4316,3 +4333,407 @@ async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hyp
     assert _vms_on(state_dir, MOVED_HV_DATA) is None
     assert (await _rows())[0].status == "DESTROYED"
     assert {str(r.device_id) for r in await _runs()} == {HYPERVISOR_ID}
+
+
+# --- issues #2004 and #2005: the create's hold read (DYN-HOLD-3) ---
+#
+# After the create's ledger row is committed and before any recipe step, it reads the
+# template and the row's hypervisor again with inventory holding both rows FOR SHARE.
+# The space: the ledger state the delivery starts from (no row, a CREATING row, a
+# CREATING row with a ref, an ACTIVE row without a device) x the hold read's answer (the
+# same driver and hypervisor, another driver, another hypervisor, both, the template
+# gone, the row's hypervisor gone, a read that raises).
+
+NEW_DRIVER_ID = str(uuid.uuid4())
+SAME_HOLD = {"driver_id": DRIVER_ID, "hypervisor_id": HYPERVISOR_ID, "hypervisor_found": True}
+CHANGED_HOLDS = {
+    "driver": {**SAME_HOLD, "driver_id": NEW_DRIVER_ID},
+    "hypervisor": {**SAME_HOLD, "hypervisor_id": MOVED_HV_ID},
+    "both": {**SAME_HOLD, "driver_id": NEW_DRIVER_ID, "hypervisor_id": MOVED_HV_ID},
+}
+
+
+def _held(answer):
+    """A hold-read table giving `answer` (raised when an exception) for every key."""
+    return always(answer)
+
+
+async def _seed_hold_state(state):
+    if state == "ACTIVE without device":
+        await _seed_status("ACTIVE without device")
+        return
+    await _seed_on_row_hypervisor(state)
+
+
+async def test_the_hold_read_follows_the_row_commit_and_precedes_every_recipe_step():
+    """The hold read is made once, for the row's template and hypervisor, when the row
+    is already committed as CREATING and no recipe call has run; the create then goes
+    on and reports its device."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    seen = []
+
+    async def _hold(key):
+        async with TestSessionLocal() as db:
+            rows = (await db.execute(select(DynamicInstance))).scalars().all()
+        seen.append((key, [(str(r.request_id), r.status) for r in rows], list(calls)))
+        return SAME_HOLD
+
+    reader = _upstream().replace(recipe_holds=_hold)
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+        )
+
+    assert seen == [((TEMPLATE_ID, HYPERVISOR_ID), [(REQUEST_ID, "CREATING")], [])]
+    assert reader.reads_of("recipe_hold") == [(TEMPLATE_ID, HYPERVISOR_ID)]
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+    assert [(r.status, str(r.device_id)) for r in await _rows()] == [("ACTIVE", DEVICE_ID)]
+
+
+@pytest.mark.parametrize("state", ["CREATING", "CREATING with ref", "ACTIVE without device"])
+async def test_a_redelivery_on_an_existing_row_makes_the_hold_read_on_the_rows_hypervisor(state):
+    """A delivery that finds its row makes the hold read too, naming the row's
+    hypervisor, which the template no longer names: the template's own hypervisor is
+    compared with the delivery's first read of it, so the moved template is the same
+    in both and the create goes on, on the row's hypervisor (DYN-CREATE-32)."""
+    await _seed_hold_state(state)
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors()
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+        )
+
+    assert reader.reads_of("recipe_hold") == [(TEMPLATE_ID, HYPERVISOR_ID)]
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+    assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == {HYPERVISOR_DATA["endpoint"]}
+
+
+@pytest.mark.parametrize("change", sorted(CHANGED_HOLDS))
+@pytest.mark.parametrize("state", ["absent", "CREATING", "CREATING with ref"])
+async def test_a_template_changed_before_the_hold_read_naks_before_any_recipe_step(
+    state, change, caplog
+):
+    """The template's driver or hypervisor changed after the delivery read it: the
+    create raises TransientUpstreamError (so the event is nacked) with no recipe call,
+    no driver load, no device, and the row as it was, still naming the hypervisor of
+    the first read; `dynamic_instance_template_changed_before_create` is logged."""
+    await _seed_on_row_hypervisor(state)
+    before = [(r.status, r.instance_ref, str(r.hypervisor_id)) for r in await _rows()]
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    load = AsyncMock(return_value="/tmp/recipe")
+    create_dev = AsyncMock(return_value={"id": DEVICE_ID})
+    reader = _upstream().replace(recipe_holds=_held(CHANGED_HOLDS[change]))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        stack.enter_context(patch("app.services.driver_loader.load_driver", new=load))
+        stack.enter_context(
+            patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute)
+        )
+        stack.enter_context(
+            patch("app.services.nats_consumer._create_dynamic_device", new=create_dev)
+        )
+        with pytest.raises(TransientUpstreamError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+
+    assert str(excinfo.value) == (
+        f"template {TEMPLATE_ID} changed after request {REQUEST_ID} read it"
+    )
+    assert calls == []
+    load.assert_not_awaited()
+    create_dev.assert_not_awaited()
+    after = [(r.status, r.instance_ref, str(r.hypervisor_id)) for r in await _rows()]
+    assert after == (before or [("CREATING", None, HYPERVISOR_ID)])
+    [record] = _formatted(caplog, "dynamic_instance_template_changed_before_create")
+    assert record["request_id"] == REQUEST_ID
+    assert record["template_id"] == TEMPLATE_ID
+
+
+@pytest.mark.parametrize("change", ["driver", "hypervisor"])
+async def test_the_redelivery_after_a_change_runs_every_step_with_one_driver_and_hypervisor(
+    change,
+):
+    """The delivery that met the change nacks; the next one reads the changed template,
+    its hold read agrees, and every recipe step of the row, the create and then the
+    teardown, loads the template's new driver (a driver change) and acts on the row's
+    hypervisor, the one the row was inserted with (a hypervisor change)."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK, "destroy_instance": DESTROY_OK})
+    load = AsyncMock(return_value="/tmp/recipe")
+    changed = (
+        {**TEMPLATE_DATA, "driver_id": NEW_DRIVER_ID}
+        if change == "driver"
+        else {**TEMPLATE_DATA, "hypervisor_id": MOVED_HV_ID}
+    )
+    first = _two_hypervisors(template=TEMPLATE_DATA).replace(
+        recipe_holds=_held(CHANGED_HOLDS[change])
+    )
+    after = _two_hypervisors(template=changed)
+    with ExitStack() as stack:
+        stack.enter_context(patch("app.services.driver_loader.load_driver", new=load))
+        stack.enter_context(
+            patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute)
+        )
+        stack.enter_context(
+            patch(
+                "app.services.nats_consumer._create_dynamic_device",
+                new=AsyncMock(return_value={"id": DEVICE_ID}),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "app.services.nats_consumer._delete_dynamic_device",
+                new=AsyncMock(return_value=True),
+            )
+        )
+        stack.enter_context(
+            patch("app.services.nats_consumer._post_provision_result_best_effort", new=AsyncMock())
+        )
+        with pytest.raises(TransientUpstreamError):
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=first
+            )
+        assert calls == []
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:2", reader=after
+        )
+        [row] = await _rows()
+        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), after)
+
+    expected_driver = NEW_DRIVER_ID if change == "driver" else DRIVER_ID
+    assert {str(c.args[1]) for c in load.await_args_list} == {expected_driver}
+    assert [c[0] for c in calls] == [
+        "login",
+        "create_instance",
+        "logout",
+        "login",
+        "destroy_instance",
+        "logout",
+    ]
+    assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == {HYPERVISOR_DATA["endpoint"]}
+    assert str(row.hypervisor_id) == HYPERVISOR_ID
+    assert [r.status for r in await _rows()] == ["DESTROYED"]
+    runs = await _runs()
+    assert {str(run.device_id) for run in runs} == {HYPERVISOR_ID}
+    assert {str(run.driver_id) for run in runs} == {expected_driver}
+
+
+@pytest.mark.parametrize(
+    "gone, hold, message",
+    [
+        ("template", None, f"template {TEMPLATE_ID} not found for request {REQUEST_ID}"),
+        (
+            "hypervisor",
+            {**SAME_HOLD, "hypervisor_found": False},
+            f"hypervisor {HYPERVISOR_ID} of the ledger row not found for request {REQUEST_ID}",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "state, retired",
+    [("absent", True), ("CREATING", True), ("CREATING with ref", False)],
+)
+async def test_a_template_or_hypervisor_deleted_before_the_hold_read_stops_the_create(
+    gone, hold, message, state, retired, caplog
+):
+    """The template, or the row's hypervisor, was deleted after the delivery read it:
+    the create raises the missing-resource PermanentEventError of DYN-CREATE-8 or
+    DYN-CREATE-9 with no recipe call. A CREATING row with no ref and no device is
+    retired to DESTROYED (no recipe step can have run for it); a row holding a ref is
+    left as it was. `dynamic_instance_recipe_gone_before_create` says which."""
+    await _seed_on_row_hypervisor(state)
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _upstream().replace(recipe_holds=_held(hold))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(PermanentEventError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+
+    assert str(excinfo.value) == message
+    assert calls == []
+    [row] = await _rows()
+    assert row.status == ("DESTROYED" if retired else "CREATING")
+    assert row.instance_ref == (None if state != "CREATING with ref" else "vm-100")
+    [record] = _formatted(caplog, "dynamic_instance_recipe_gone_before_create")
+    assert record["request_id"] == REQUEST_ID
+    assert record["retired"] is retired
+    assert record["hypervisor_id"] == HYPERVISOR_ID
+
+
+async def test_a_retired_row_refuses_the_redelivery_with_no_recipe_call():
+    """After the retire, a redelivery finds the row DESTROYED and is refused (DYN-CREATE-6)."""
+    reader = _upstream().replace(recipe_holds=_held(None))
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(PermanentEventError):
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:2", reader=_upstream()
+        )
+    assert calls == []
+    assert [r.status for r in await _rows()] == ["DESTROYED"]
+
+
+async def test_a_hold_read_that_fails_naks_before_any_recipe_step():
+    """A hold read that raises TransientUpstreamError (inventory down, a 5xx, a token
+    refusal, a lock wait past its bound) propagates: no recipe call, the row CREATING."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    failure = TransientUpstreamError(f"hold template {TEMPLATE_ID}: upstream 503")
+    reader = _upstream().replace(recipe_holds=_held(failure))
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(TransientUpstreamError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+    assert excinfo.value is failure
+    assert calls == []
+    assert [(r.status, r.instance_ref) for r in await _rows()] == [("CREATING", None)]
+
+
+# The hold read through the consumer, on the real fetcher (DYN-HOLD-3): only the hold
+# route's own 200 answer says a template or a hypervisor is gone. A 404 is a route that
+# is not there (an inventory older than the hold route, during a split upgrade).
+
+HOLD_PATH = f"/templates/{TEMPLATE_ID}/recipe-hold/{HYPERVISOR_ID}/internal"
+
+
+def _row_columns(rows):
+    return [
+        {c.key: getattr(r, c.key) for c in DynamicInstance.__mapper__.column_attrs} for r in rows
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"detail": "Not Found"}, b"404 page not found\n"],
+    ids=["FastAPI's missing route", "the gateway's text"],
+)
+async def test_a_hold_read_404_naks_with_nothing_run_then_the_next_delivery_creates(body, caplog):
+    """A delivery whose hold read meets a 404 (inventory without the hold route) is
+    nacked with the backoff delay: no recipe call, no DLQ publish, no failure callback,
+    no retire, and the committed row exactly as it was (CREATING, no ref, no device).
+    The next delivery of the same message, against an inventory that has the route,
+    goes on with that row and creates the instance."""
+    from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS
+
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    unexpected: list = []
+    denied = {HOLD_PATH: (404, body)}
+
+    def run_patches():
+        patches = _create_patches(execute)
+        patches.append(_inventory_transport(denied, unexpected))
+        patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+        return patches
+
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in run_patches():
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "nak"
+    msg.nak.assert_awaited_once_with(delay=NATS_NAK_BACKOFF_SECONDS[0])
+    msg.ack.assert_not_awaited()
+    js.publish.assert_not_awaited()
+    posted.assert_not_awaited()
+    actions = [getattr(r, "action", None) for r in caplog.records]
+    assert "nats_dlq_permanent" not in actions
+    assert "dynamic_instance_recipe_gone_before_create" not in actions
+    [nak] = [r for r in caplog.records if getattr(r, "action", None) == "nats_message_nak"]
+    assert isinstance(nak.exc_info[1], TransientUpstreamError)
+    assert str(nak.exc_info[1]) == f"hold template {TEMPLATE_ID}: upstream 404"
+    assert calls == []
+    first = _row_columns(await _rows())
+    assert [(r["request_id"], r["status"], r["instance_ref"], r["device_id"]) for r in first] == [
+        (uuid.UUID(REQUEST_ID), "CREATING", None, None)
+    ]
+
+    denied.clear()
+    redelivery = _provision_msg(2)
+    with ExitStack() as stack:
+        for p in run_patches():
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            redelivery, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "ack"
+    redelivery.nak.assert_not_awaited()
+    js.publish.assert_not_awaited()
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+    [row] = await _rows()
+    assert (row.request_id, row.status, row.instance_ref, str(row.device_id)) == (
+        uuid.UUID(REQUEST_ID),
+        "ACTIVE",
+        "vm-100",
+        DEVICE_ID,
+    )
+    assert row.created_at == first[0]["created_at"]
+    posted.assert_awaited_once()
+    assert posted.await_args.kwargs["succeeded"] is True
+    assert unexpected == []
+
+
+@pytest.mark.parametrize("gone", ["template", "hypervisor"])
+async def test_the_hold_routes_own_gone_answer_retires_the_row_and_dead_letters(gone, caplog):
+    """The hold route's 200 that says the template (`template_found` false) or the
+    row's hypervisor (`hypervisor_found` false) is gone, read by the real fetcher:
+    the row, which no recipe step ran for, is retired and the create is dead-lettered
+    on its first delivery with no recipe call."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    unexpected: list = []
+    if gone == "template":
+        answer = {
+            "template_found": False,
+            "driver_id": None,
+            "hypervisor_id": None,
+            "hypervisor_found": True,
+        }
+    else:
+        answer = {
+            "template_found": True,
+            "driver_id": TEMPLATE_DATA["driver_id"],
+            "hypervisor_id": TEMPLATE_DATA["hypervisor_id"],
+            "hypervisor_found": False,
+        }
+    patches = _create_patches(execute)
+    patches.append(_inventory_transport({HOLD_PATH: (200, answer)}, unexpected))
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=AsyncMock()))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "dlq"
+    msg.nak.assert_not_awaited()
+    assert calls == []
+    assert [(r.status, r.instance_ref, r.device_id) for r in await _rows()] == [
+        ("DESTROYED", None, None)
+    ]
+    [record] = _formatted(caplog, "dynamic_instance_recipe_gone_before_create")
+    assert record["retired"] is True
+    assert unexpected == []
