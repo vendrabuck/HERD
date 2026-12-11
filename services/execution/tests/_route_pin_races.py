@@ -8,8 +8,9 @@ reservation), and `record_route_failed`'s key insert for a build ("build-failure
 a removal ("release-failure"). `race` runs the loser in one session; the first time it
 commits, the winner first runs to its own commit in another session, so the winner's
 pin lands between the loser's reads and its insert, and the loser's insert is refused
-by the one-live-pin index. The expected end of each pair is written out by hand: what
-the serial order (the winner first, then the loser) leaves.
+by the one-live-pin index. `serial` runs the same two writers one after the other, the
+winner first. The expected end of each pair is written out by hand: SERIAL for the
+serial order, RACES for the race.
 """
 
 from unittest.mock import patch
@@ -52,17 +53,19 @@ WINNERS = {
 }
 
 UNION = WIN_ROUTES + LOSE_ROUTES
-# (loser, winner): what the key's one live pin holds after the race, (status, intended,
-# attempts, last_error, routes): the serial order, the winner first, then the loser.
-RACES = {
-    # Not frozen. An ACTIVE winner is returned unchanged; a build failure never changes
-    # it (WIRE-LEDGER-7).
+# (loser, winner): what the key's one live pin holds, (status, intended, attempts,
+# last_error, routes), when the two run serially, the winner first, then the loser. The
+# race does not change the order in which a writer's decision is made, so SERIAL is also
+# what the race leaves, but for the routes (see RACES).
+SERIAL = {
+    # Not frozen. An ACTIVE pin is returned unchanged; a build failure never changes it
+    # (WIRE-LEDGER-7).
     ("active", "active"): ("ACTIVE", "ACTIVE", 0, None, WIN_ROUTES),
     ("build-failure", "active"): ("ACTIVE", "ACTIVE", 0, None, WIN_ROUTES),
-    # A FAILED winner is flipped ACTIVE by the compare-and-swap with the loser's routes.
+    # A FAILED pin is flipped ACTIVE by the compare-and-swap with the provision's routes.
     ("active", "build-failure"): ("ACTIVE", "ACTIVE", 2, None, LOSE_ROUTES),
     ("active", "release-failure"): ("ACTIVE", "ACTIVE", 2, None, LOSE_ROUTES),
-    # A failure is written on the winner, its attempts added.
+    # A failure is written on the pin, its attempts added, its routes set.
     ("release-failure", "active"): ("FAILED", "RELEASED", 3, "loser removal", LOSE_ROUTES),
     ("build-failure", "build-failure"): ("FAILED", "ACTIVE", 5, "loser build", LOSE_ROUTES),
     ("build-failure", "release-failure"): ("FAILED", "ACTIVE", 5, "loser build", LOSE_ROUTES),
@@ -80,8 +83,8 @@ RACES = {
         "loser removal",
         LOSE_ROUTES,
     ),
-    # Frozen. The park keeps the winner's routes and adds the loser's (WIRE-LEDGER-4); a
-    # build failure records the teardown's park (WIRE-LEDGER-17).
+    # Frozen. The park keeps the pin's routes and adds the provision's (WIRE-LEDGER-4);
+    # a build failure records the teardown's park (WIRE-LEDGER-17).
     ("frozen-park", "frozen-park"): (
         "FAILED",
         "RELEASED",
@@ -112,6 +115,23 @@ RACES = {
     ),
     ("release-failure", "frozen-park"): ("FAILED", "RELEASED", 3, "loser removal", LOSE_ROUTES),
 }
+
+# (loser, winner): what the key's one live pin holds after the race (issue #2007). The
+# loser computed its routes without seeing the winner's pin, and the winner never saw
+# the loser's, so the pin records the routes of both, the winner's first (`UNION`):
+# the loser's lost round widens an ACTIVE winner, flips a FAILED one with the union,
+# and writes its failure with the union. Every other value is the serial order's, but
+# for one direction rule: a build failure that loses to a pending removal (FAILED
+# intended RELEASED) leaves it a pending removal with its own attempts and reason.
+RACES = {key: (*values[:4], UNION) for key, values in SERIAL.items()}
+RACES[("build-failure", "release-failure")] = ("FAILED", "RELEASED", 2, "winner removal", UNION)
+RACES[("build-failure", "frozen-park")] = (
+    "FAILED",
+    "RELEASED",
+    0,
+    FROZEN_PROVISION_PENDING_REMOVAL,
+    UNION,
+)
 FROZEN = {"frozen-park"}
 
 
@@ -148,3 +168,15 @@ async def race(session_factory, loser: str, winner: str, res, sw):
         ):
             row = await WRITERS[loser](s, res, sw, LOSE_ROUTES)
     return row, inserts
+
+
+async def serial(session_factory, loser: str, winner: str, res, sw):
+    """Run `winner`, then `loser`, each to its commit in a session of its own, with no
+    race between them. Answer the loser's answer."""
+    if loser in FROZEN or winner in FROZEN:
+        async with session_factory() as s:
+            await freeze_reservation_wiring(s, res)
+    async with session_factory() as s:
+        await WINNERS[winner](s, res, sw, WIN_ROUTES)
+    async with session_factory() as s:
+        return await WRITERS[loser](s, res, sw, LOSE_ROUTES)

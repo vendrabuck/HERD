@@ -352,10 +352,11 @@ async def test_a_provision_on_a_frozen_reservation_parks_only_its_own_key():
 
 async def test_a_provision_that_loses_the_insert_race_answers_the_winning_pin():
     """A concurrent writer pins the key ACTIVE between the provision's lookup and its
-    insert: the insert fails on the one-ACTIVE-pin index and the provision answers
-    the winner, never another key's ACTIVE pin. The winner lands right after the
-    provision's first read of the route table (its existing-pin lookup), whatever
-    else the provision reads before it inserts."""
+    insert: the insert fails on the one-live-pin index and the provision answers
+    the winner, never another key's ACTIVE pin, widened by the routes the provision
+    configured (issue #2007: neither writer saw the other's routes). The winner lands
+    right after the provision's first read of the route table (its existing-pin
+    lookup), whatever else the provision reads before it inserts."""
     neighbors = await _seed_neighbors("ACTIVE")
     neighbors["released"] = await _seed(KEY, "RELEASED")
     winner = {}
@@ -378,7 +379,7 @@ async def test_a_provision_that_loses_the_insert_race_answers_the_winning_pin():
     assert "id" in winner, "the provision never read the route table"
     assert row is not None
     assert row.id == winner["id"] and row.id not in neighbors.values()
-    assert (row.status, row.routes) == ("ACTIVE", OLD)
+    assert (row.status, row.routes) == ("ACTIVE", OLD + NEW)
 
 
 # --- the reconcile writes -----------------------------------------------------------

@@ -10,9 +10,13 @@ PostgreSQL does:
 2. each insert branch (`record_route_active`'s ACTIVE insert and its frozen park's
    insert, `record_route_failed`'s key insert) that loses its insert to another
    writer's pin of the key, committed between the branch's reads and its insert, is
-   refused by the index for real, rolls back, and goes through its update branch
-   against the winner: the key ends with one live pin carrying what the serial order
-   (the winner first, then the loser) leaves, written out per pair;
+   refused by the index for real, rolls back, and writes on the winner's pin in a lost
+   round: the key ends with one live pin recording the routes of both writers, its
+   other values the serial order's but for the direction rule RACES names, written out
+   per pair; the same pairs run serially (the winner first, then the loser) end as
+   SERIAL, the serial order unchanged by #2007; and a lost round whose compare-and-swap
+   matches nothing, the winner's pin moved since its read (simulated: SQLite takes no
+   row lock), goes round again and keeps its routes on the pin as moved;
 3. a call whose every insert is refused raises `LivePinInsertRefused` having written
    nothing, and a refusal that is not a unique violation is raised, not retried. Both
    are simulated (the index cannot be made to refuse three times in a row, nor to
@@ -147,6 +151,90 @@ async def test_an_insert_that_loses_to_another_writers_pin_writes_through_its_up
     # The loser's one insert was refused: its second round wrote on the winner.
     assert inserts == [False]
     assert {key: await _pins(*key) for key in neighbors} == before
+
+
+@pytest.mark.parametrize(
+    ("loser", "winner"), list(races.SERIAL), ids=["-after-".join(k) for k in races.SERIAL]
+)
+async def test_the_same_writers_run_serially_end_as_the_serial_order(loser, winner):
+    row = await races.serial(TestSessionLocal, loser, winner, RES, SW)
+    live = await _live()
+    assert len(live) == 1 and len(await _pins()) == 1, live
+    assert live[0][1:] == races.SERIAL[(loser, winner)]
+    assert row is not None and row.id == live[0][0]
+
+
+MOVED_ROUTES = [{"destination": "10.7.0.0/24", "next_hop": "192.0.2.7", "interface": "eth7"}]
+# (loser, winner, the write that moves the winner's pin, what the pin ends as): the
+# winner's pin moves after the loser's lost round read it and before that round's
+# compare-and-swap, so the swap matches nothing and the loser goes round a third time.
+MOVED = {
+    # A widening of an ACTIVE winner; the pin went FAILED intended RELEASED (a removal
+    # failed), and the third round flips it ACTIVE with the union.
+    ("active", "active"): (
+        races._failure("RELEASED", 1, "moved"),
+        ("ACTIVE", "ACTIVE", 1, None, MOVED_ROUTES + races.LOSE_ROUTES),
+    ),
+    # The flip of a FAILED winner; the pin went ACTIVE (another provision), and the
+    # third round widens it.
+    ("active", "build-failure"): (
+        races._active,
+        ("ACTIVE", "ACTIVE", 2, None, MOVED_ROUTES + races.LOSE_ROUTES),
+    ),
+    # A failure written on a FAILED winner; the pin went ACTIVE, and the third round
+    # writes the removal failure on it.
+    ("release-failure", "build-failure"): (
+        races._active,
+        ("FAILED", "RELEASED", 5, "loser removal", MOVED_ROUTES + races.LOSE_ROUTES),
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("loser", "winner"), list(MOVED), ids=["-loses-to-".join(k) for k in MOVED]
+)
+async def test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again(loser, winner):
+    """Simulated: SQLite takes no row lock, so the winner's pin can move between a lost
+    round's read and its write; on PostgreSQL the read's FOR UPDATE stops that. The
+    third round finds the pin as moved and keeps the loser's routes on it."""
+    move, expect = MOVED[(loser, winner)]
+    refusals: list[bool] = []
+    moved: list[int] = []
+    real_insert = route_service._insert_live_pin
+
+    async with TestSessionLocal() as s:
+        real_execute, real_commit = s.execute, s.commit
+
+        async def recorded_insert(db, row):
+            committed = await real_insert(db, row)
+            if db is s:
+                refusals.append(committed)
+            return committed
+
+        async def commit_after_the_winner():
+            if not refusals:
+                async with TestSessionLocal() as other:
+                    await races.WINNERS[winner](other, RES, SW, races.WIN_ROUTES)
+            await real_commit()
+
+        async def execute_after_the_move(stmt, *args, **kwargs):
+            if refusals and not moved and isinstance(stmt, sa.Update):
+                moved.append(1)
+                async with TestSessionLocal() as other:
+                    await move(other, RES, SW, MOVED_ROUTES)
+            return await real_execute(stmt, *args, **kwargs)
+
+        with (
+            patch.object(s, "commit", new=commit_after_the_winner),
+            patch.object(s, "execute", new=execute_after_the_move),
+            patch.object(route_service, "_insert_live_pin", new=recorded_insert),
+        ):
+            row = await races.WRITERS[loser](s, RES, SW, races.LOSE_ROUTES)
+    assert refusals == [False] and moved == [1]
+    live = await _live()
+    assert len(live) == 1 and len(await _pins()) == 1, live
+    assert live[0][1:] == expect
+    assert row.id == live[0][0]
 
 
 async def test_an_insert_refused_on_every_round_raises_and_writes_nothing():

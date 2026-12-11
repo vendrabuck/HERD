@@ -10,12 +10,21 @@ PostgreSQL is the arbiter of it (`uq_route_live_per_res_device`). Here:
     SQLSTATE 23505, and takes a RELEASED pin beside a live one;
   - each insert branch losing its insert to another writer's pin of the key, in both
     orders of every pair (tests/_route_pin_races.py), on two sessions: PostgreSQL
-    refuses the loser's insert, the loser rolls back and goes through its update branch,
-    and the key ends with one live pin holding what the serial order leaves;
+    refuses the loser's insert, the loser rolls back and writes on the winner's pin in
+    a lost round, and the key ends with one live pin recording the routes of both
+    writers, its other values the serial order's but for the direction rule RACES
+    names; the same pairs run serially end as SERIAL, the serial order unchanged; a
+    no-op UPDATE of the winner's pin from another connection waits on the lost round's
+    read that loaded the pin (the ACTIVE read before a widening, the FAILED read before
+    a flip), so the round writes the union of the routes the pin holds;
   - the READ COMMITTED double insert WIRE-LEDGER-19 states: two failure writes by key
     wait in their FOR UPDATE reads on a pin that another connection then releases, both
     read no pin, and both insert; the second insert is refused, retried, and written on
-    the first's pin, so the key ends with one live pin holding both failures' attempts;
+    the first's pin, so the key ends with one live pin holding both failures' attempts
+    and both failures' routes;
+  - migration 0029 under a writer that holds a pin of a duplicated key FOR UPDATE: the
+    upgrade waits on its table lock, plain reads go on meanwhile, and once the writer
+    commits the upgrade settles the key with the writer's change in the union;
   - migration 0029 on a schema seeded with every layout of
     tests/_route_pin_fold_cases.py (an ACTIVE and a FAILED pin, two FAILED pins, three
     pins, frozen keys, a key with only RELEASED pins, and keys left as they are): the
@@ -44,6 +53,7 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from unittest.mock import patch
 
@@ -267,6 +277,106 @@ async def test_an_insert_that_loses_to_another_writers_pin_writes_through_its_up
     assert await scratch.foreign_unchanged(foreign)
 
 
+@pytest.mark.parametrize(
+    ("loser", "winner"), list(races.SERIAL), ids=["-after-".join(k) for k in races.SERIAL]
+)
+async def test_the_same_writers_run_serially_end_as_the_serial_order(scratch, loser, winner):
+    """No race: the winner commits, then the loser runs; issue #2007 changes nothing."""
+    foreign = await scratch.seed_foreign()
+    row = await races.serial(scratch.sf, loser, winner, scratch.res, scratch.sw)
+    live = await scratch.live()
+    assert len(live) == 1 and len(await scratch.pins()) == 1, live
+    assert live[0][1:] == races.SERIAL[(loser, winner)]
+    assert row is not None and row.id == live[0][0]
+    assert await scratch.foreign_unchanged(foreign)
+
+
+async def _probe_waits(engine, probe_sf, app: str, pin_id) -> tuple[bool, asyncio.Task]:
+    """Start a no-op UPDATE of `pin_id` in a session of `probe_sf`, whose connections
+    carry the application name `app`; answer whether it is seen waiting on a lock
+    before it finishes, and the task running it."""
+
+    async def update():
+        async with probe_sf() as probe:
+            await probe.execute(
+                text("UPDATE route_assignments SET attempts = attempts WHERE id = :id"),
+                {"id": pin_id},
+            )
+            await probe.commit()
+
+    task = asyncio.ensure_future(update())
+    for _ in range(int(COORDINATION_TIMEOUT / 0.02)):
+        if task.done():
+            return False, task
+        async with engine.connect() as conn:
+            waiting = (
+                await conn.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                        "AND datname = current_database() AND application_name = :app"
+                    ),
+                    {"app": app},
+                )
+            ).scalar_one()
+        if waiting:
+            return True, task
+        await asyncio.sleep(0.02)
+    return False, task
+
+
+@pytest.mark.parametrize(
+    ("loser", "winner"),
+    [("active", "active"), ("active", "build-failure")],
+    ids=["-loses-to-".join(k) for k in [("active", "active"), ("active", "build-failure")]],
+)
+async def test_a_lost_round_holds_the_winners_pin_under_its_row_lock(scratch, loser, winner):
+    """After each read of the loser's lost round, a no-op UPDATE of the winner's pin from
+    another connection: it waits on the read that loaded the pin (the ACTIVE read
+    before a widening, the FAILED read before a flip), so the union the round writes is
+    of the routes the pin holds when it writes; the race still ends as RACES says."""
+    probe_sf, app = scratch.tagged()
+    refusals: list[bool] = []
+    waits: list[bool] = []
+    probes: list[asyncio.Task] = []
+    real_insert = route_service._insert_live_pin
+    async with scratch.sf() as s:
+        real_execute, real_commit = s.execute, s.commit
+
+        async def recorded_insert(db, row):
+            committed = await real_insert(db, row)
+            if db is s:
+                refusals.append(committed)
+            return committed
+
+        async def commit_after_the_winner():
+            if not refusals:
+                async with scratch.sf() as other:
+                    await races.WINNERS[winner](other, scratch.res, scratch.sw, races.WIN_ROUTES)
+            await real_commit()
+
+        async def execute_then_probe(stmt, *args, **kwargs):
+            result = await real_execute(stmt, *args, **kwargs)
+            if refusals and not any(waits) and stmt.is_select:
+                (pin_id,) = [p[0] for p in await scratch.live()]
+                waited, task = await _probe_waits(scratch.engine, probe_sf, app, pin_id)
+                waits.append(waited)
+                probes.append(task)
+            return result
+
+        with (
+            patch.object(s, "commit", new=commit_after_the_winner),
+            patch.object(s, "execute", new=execute_then_probe),
+            patch.object(route_service, "_insert_live_pin", new=recorded_insert),
+        ):
+            row = await races.WRITERS[loser](s, scratch.res, scratch.sw, races.LOSE_ROUTES)
+    await asyncio.wait_for(asyncio.gather(*probes), COORDINATION_TIMEOUT)
+    assert refusals == [False]
+    assert True in waits, "a read of the lost round holds the pin it loaded"
+    live = await scratch.live()
+    assert len(live) == 1 and live[0][1:] == races.RACES[(loser, winner)]
+    assert row.id == live[0][0]
+
+
 # --- WIRE-LEDGER-19: two failure writes that waited on one released pin -----------------
 
 
@@ -296,7 +406,8 @@ async def test_two_failure_writes_that_waited_on_a_released_pin_end_with_one_liv
     pin; the holder releases the pin and commits; READ COMMITTED re-checks the released
     pin, so both reads find no live pin and both insert. Before #2007 the key was left
     with two live pins (WIRE-LEDGER-19); now PostgreSQL refuses the second insert and its
-    writer writes its failure on the first's pin."""
+    writer writes its failure on the first's pin, the routes of both recorded there, the
+    first's first."""
     foreign = await scratch.seed_foreign()
     pin = await scratch.insert(scratch.res, scratch.sw, "ACTIVE")
     writers = [scratch.tagged(), scratch.tagged()]
@@ -309,11 +420,13 @@ async def test_two_failure_writes_that_waited_on_a_released_pin_end_with_one_liv
         inserts[sessions[id(db)]].append(committed)
         return committed
 
+    routes_of = {app: [fold.route(10 + n)] for n, (_sf, app) in enumerate(writers)}
+
     async def write(sf, app, attempts):
         async with sf() as s:
             sessions[id(s)] = app
             return await route_service.record_route_failed(
-                s, scratch.res, scratch.sw, races.LOSE_ROUTES, attempts, app, intended=intended
+                s, scratch.res, scratch.sw, routes_of[app], attempts, app, intended=intended
             )
 
     holder = await scratch.engine.connect()
@@ -340,15 +453,107 @@ async def test_two_failure_writes_that_waited_on_a_released_pin_end_with_one_liv
     live = await scratch.live()
     assert len(live) == 1, live
     assert {r.id for r in rows} == {live[0][0]}
-    status, got_intended, attempts, last_error, routes = live[0][1:]
-    assert (status, got_intended, attempts, routes) == ("FAILED", intended, 7, races.LOSE_ROUTES)
-    assert last_error in {app for _sf, app in writers}
     # One writer inserted; the other's insert was refused and it wrote on that pin.
     assert sorted(map(tuple, inserts.values())) == [(False,), (True,)]
+    (first,) = [app for app, got in inserts.items() if got == [True]]
+    (second,) = [app for app, got in inserts.items() if got == [False]]
+    assert live[0][1:] == (
+        "FAILED",
+        intended,
+        7,
+        second,
+        routes_of[first] + routes_of[second],
+    )
     assert await scratch.foreign_unchanged(foreign)
 
 
 # --- migration 0029 -------------------------------------------------------------------
+
+
+async def _migration_waits_on_its_table_lock(engine, app: str) -> bool:
+    """The connection tagged `app` is seen waiting for the EXCLUSIVE lock of the
+    scratch schema's `route_assignments`, the table lock and nothing else."""
+    for _ in range(int(COORDINATION_TIMEOUT / 0.02)):
+        async with engine.connect() as conn:
+            waits = (
+                await conn.execute(
+                    text(
+                        "SELECT l.locktype, l.mode, l.relation = 'route_assignments'::regclass "
+                        "FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                        "WHERE a.application_name = :app AND NOT l.granted"
+                    ),
+                    {"app": app},
+                )
+            ).all()
+        if waits:
+            return [tuple(w) for w in waits] == [("relation", "ExclusiveLock", True)]
+        await asyncio.sleep(0.02)
+    return False
+
+
+async def test_migration_0029_waits_for_a_writer_holding_a_pin_of_a_duplicated_key(scratch):
+    """A writer holds the key's first pin FOR UPDATE, the read every key-based writer
+    makes, when the upgrade starts. The upgrade waits for it on its table lock, never
+    taking the table first and then waiting on the row (which, with SHARE ROW EXCLUSIVE,
+    deadlocked and ended the upgrade); plain reads go on while it waits; the writer's
+    UPDATE of its pin is granted and commits; then the upgrade settles the key, the
+    writer's change in the union."""
+    await restore_pre_2007_index(scratch.engine)
+    r1, r2, r9 = fold.route(1), fold.route(2), fold.route(9)
+    foreign = await scratch.seed_foreign()
+    async with scratch.sf() as s:
+        active = RouteAssignment(
+            reservation_id=scratch.res,
+            device_id=scratch.sw,
+            routes=[r1],
+            status="ACTIVE",
+            intended="ACTIVE",
+            attempts=0,
+        )
+        build = RouteAssignment(
+            reservation_id=scratch.res,
+            device_id=scratch.sw,
+            routes=[r2],
+            status="FAILED",
+            intended="ACTIVE",
+            attempts=3,
+            last_error="configure failed",
+        )
+        s.add_all([active, build])
+        await s.commit()
+    app = f"herd-test-2007-migration-{uuid.uuid4().hex[:8]}"
+    migrator = _engine(scratch.name, app)
+
+    async def upgrade():
+        async with migrator.begin() as conn:
+            await conn.run_sync(_run, fold.migration.upgrade)
+
+    writer = await scratch.engine.connect()
+    try:
+        await writer.begin()
+        held = (
+            await writer.execute(route_service._key_pin_for_write(scratch.res, scratch.sw))
+        ).first()
+        assert held.id == active.id
+        task = asyncio.ensure_future(upgrade())
+        waited = await _migration_waits_on_its_table_lock(scratch.engine, app)
+        async with scratch.engine.connect() as reader:
+            read = (await reader.execute(text("SELECT count(*) FROM route_assignments"))).scalar()
+        await writer.execute(
+            text("UPDATE route_assignments SET routes = CAST(:r AS json) WHERE id = :id"),
+            {"r": json.dumps([r1, r9]), "id": active.id},
+        )
+        await writer.commit()
+        await asyncio.wait_for(task, COORDINATION_TIMEOUT * 2)
+    finally:
+        await writer.close()
+        await migrator.dispose()
+    assert waited, "the upgrade waited for the writer on its table lock"
+    assert read == 4, "plain reads go on while the upgrade waits"
+    pins = {p[0]: p[1:] for p in await scratch.pins()}
+    assert pins[active.id] == ("FAILED", "ACTIVE", 3, "configure failed", [r1, r9, r2])
+    assert pins[build.id][:2] == ("RELEASED", "RELEASED")
+    assert await scratch.foreign_unchanged(foreign)
 
 
 def _run(sync_conn, step) -> None:

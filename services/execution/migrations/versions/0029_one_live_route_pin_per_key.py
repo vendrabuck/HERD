@@ -2,10 +2,16 @@
 
 Upgrade, in one transaction (env.py runs the whole upgrade in one):
 
-1. On PostgreSQL, `LOCK TABLE route_assignments IN SHARE ROW EXCLUSIVE MODE`: reads go
-   on, every write of the table waits for this transaction, so no writer (a replica
-   still on the code before this revision, during a rolling deploy) adds a second live
-   pin between the settle step and the index.
+1. On PostgreSQL, `LOCK TABLE route_assignments IN EXCLUSIVE MODE`, held to the
+   commit: every write of the table and every `SELECT ... FOR UPDATE` of it waits for
+   this transaction, so no writer (a replica still on the code before this revision,
+   during a rolling deploy) adds a second live pin between the settle step and the
+   index; plain reads go on until step 3. The lock is taken before any row is read, and
+   it conflicts with the row-share lock a `FOR UPDATE` read holds, so a writer that
+   already holds a pin under its row lock is waited for here, and the settle step never
+   waits on a row while it holds the table. (`SHARE ROW EXCLUSIVE`, which does not
+   conflict with a `FOR UPDATE` read, let such a writer and the settle step wait on each
+   other until PostgreSQL ended the migration as the deadlock victim.)
 2. The settle step. Every key whose rows that are not RELEASED number more than one is
    read (one `GROUP BY ... HAVING count(*) > 1` over those rows), then each such key's
    live rows `FOR UPDATE` in the key order of `route_service.KEY_PIN_ORDER`: ACTIVE,
@@ -52,7 +58,9 @@ Upgrade, in one transaction (env.py runs the whole upgrade in one):
 3. `uq_route_live_per_res_device`: a partial unique index on (reservation_id,
    device_id) `WHERE status <> 'RELEASED'`, the one the model declares; then
    `uq_route_active_per_res_device` (the same key `WHERE status = 'ACTIVE'`, migration
-   0011), which it implies, is dropped. Both steps are skipped when already done.
+   0011), which it implies, is dropped. Both steps are skipped when already done. The
+   drop takes an ACCESS EXCLUSIVE lock on the table, so plain reads too wait from the
+   drop to the commit.
 
 Downgrade: drops `uq_route_live_per_res_device` and creates
 `uq_route_active_per_res_device` again. The settle step is not undone and cannot be:
@@ -257,7 +265,7 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         qualified = f'"{_schema}".{TABLE}' if _schema else TABLE
-        op.execute(f"LOCK TABLE {qualified} IN SHARE ROW EXCLUSIVE MODE")
+        op.execute(f"LOCK TABLE {qualified} IN EXCLUSIVE MODE")
     settle_live_pins(bind)
     op.create_index(
         LIVE_INDEX,

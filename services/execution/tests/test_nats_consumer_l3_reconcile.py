@@ -1810,12 +1810,12 @@ async def test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_k
     write commits between this provision's reads and its insert. Before #2007 both
     inserts landed (the index covered ACTIVE pins only): the key held an ACTIVE and a
     FAILED pin, and a terminal teardown whose two removals both failed wrote the second
-    failure over the ACTIVE pin's routes. Now the provision's insert is refused, it
-    flips the other replica's FAILED pin ACTIVE with the routes it configured (the
-    failed pass's own routes are recorded on no row, the window #1481 tracks, as in the
-    serial order), and the teardown's failed removal leaves that one pin FAILED
-    intended RELEASED with every route the provision configured, which the wiring-status
-    route reports as the key's one live L3 row."""
+    failure over the ACTIVE pin's routes. Now the provision's insert is refused, and in
+    its lost round it flips the other replica's FAILED pin ACTIVE with the routes that
+    pin recorded (what the failed pass may have installed) and the routes it configured,
+    since neither writer saw the other's routes; the teardown drives the removal of all
+    of them, and its failed removal leaves that one pin FAILED intended RELEASED with
+    every one, which the wiring-status route reports as the key's one live L3 row."""
     from app.database import get_db
     from app.main import app
     from app.services import route_service
@@ -1840,17 +1840,23 @@ async def test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_k
     assert sorted(configured) == sorted(r["destination"] for r in ROUTES)
     live = [r for r in await _rows() if r.status != "RELEASED"]
     assert len(live) == 1, "one live pin for the key"
-    assert (live[0].status, live[0].routes) == ("ACTIVE", ROUTES)
+    assert (live[0].status, live[0].routes) == ("ACTIVE", FAILED_ROUTES + ROUTES)
 
     await _freeze()
     execute_fn, calls = _l3_recorder(fail={"remove_route"})
     await _teardown(execute_fn)
     # Each removal was attempted (the in-line retry drives each one more than once).
-    assert {d for a, d in calls if a == "remove_route"} == {r["destination"] for r in ROUTES}
+    assert {d for a, d in calls if a == "remove_route"} == {
+        r["destination"] for r in FAILED_ROUTES + ROUTES
+    }
     rows = await _rows()
     live = [r for r in rows if r.status != "RELEASED"]
     assert len(rows) == 1 and len(live) == 1
-    assert (live[0].status, live[0].intended, live[0].routes) == ("FAILED", "RELEASED", ROUTES)
+    assert (live[0].status, live[0].intended, live[0].routes) == (
+        "FAILED",
+        "RELEASED",
+        FAILED_ROUTES + ROUTES,
+    )
 
     async def _db():
         async with TestSessionLocal() as session:
@@ -1868,7 +1874,7 @@ async def test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_k
     assert resp.status_code == 200
     l3 = [r for r in resp.json()["connections"] if r["layer"] == "l3"]
     assert [(r["id"], r["status"], r["intended"], r["route_count"]) for r in l3] == [
-        (str(live[0].id), "FAILED", "RELEASED", len(ROUTES))
+        (str(live[0].id), "FAILED", "RELEASED", len(FAILED_ROUTES + ROUTES))
     ]
 
 
