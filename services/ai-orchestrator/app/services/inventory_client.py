@@ -11,6 +11,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_page_total,
+    read_json_body,
+)
 
 from app.config import settings
 from app.schemas.generate import GenerateWindow
@@ -169,14 +175,26 @@ async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
                     headers=headers,
                 )
                 d_resp.raise_for_status()
-                total = int(d_resp.json().get("total", 0))
+                # Issue #1990: the count is used only when it is a JSON integer at or
+                # above 0; anything else, an absent `total` included, is unusable.
+                total = read_json_body(d_resp, expect=dict).get("total")
+                if not is_page_total(total):
+                    raise UpstreamBodyUnusable(WRONG_FIELD)
                 template_counts[tpl_name] = total
                 template_ids[tpl_name] = tpl_id
                 template_identity[tpl_name] = (
                     tpl.get("vendor") or "unknown",
                     tpl.get("model") or "unknown",
                 )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, TimeoutError) as exc:
+    except (
+        httpx.HTTPError,
+        UpstreamBodyUnusable,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        TimeoutError,
+    ) as exc:
         raise _unavailable("summary", exc) from exc
 
     return InventorySummary(template_counts, template_ids, template_identity)

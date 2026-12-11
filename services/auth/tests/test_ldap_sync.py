@@ -27,11 +27,12 @@ import pytest
 from app import database
 from app.config import settings
 from app.models.ldap_sync_run import LdapSyncRun
-from app.models.user import Role
+from app.models.user import Role, User
 from app.routers.ldap_sync import NO_MEMBERS_WARNING
 from app.services import ldap_service, ldap_sync_service
 from herd_common.logging import JSONFormatter
 
+from tests._fake_directory import EndlessPagedListing
 from tests._harness import TestSessionLocal, mock_user
 
 _GROUP_DN = "cn=herd-eng,ou=groups,dc=company,dc=local"
@@ -458,6 +459,85 @@ async def test_sync_run_409_while_in_progress_and_lock_released_after(monkeypatc
     third = await admin_client.post("/admin/ldap-sync/run")
     assert third.status_code == 202
     assert third.json()["run_id"] != first.json()["run_id"]
+
+
+@pytest.mark.asyncio
+async def test_sync_run_on_a_listing_that_never_ends_is_partial_and_releases_the_lock(
+    monkeypatch, admin_client
+):
+    # Issue #2020: a directory that keeps sending a paging cookie. The presence
+    # enumeration stops at its page bound, the run ends partial with
+    # enumeration_unavailable, no account changes in either direction, and the
+    # run lock is released, so the next sync-now is accepted. The fake answers
+    # at most 2,005 searches, so a walk with no bound fails here, never spins.
+    for name, value in {
+        "ldap_server_url": "ldap://directory.invalid",
+        "ldap_bind_dn": "CN=svc,OU=ServiceAccounts,DC=example,DC=com",
+        "ldap_bind_password": "svc-pw",
+        "ldap_user_base_dn": "OU=Users,DC=example,DC=com",
+        "ldap_email_attribute": "mail",
+        "ldap_username_attribute": "sAMAccountName",
+        "ldap_use_tls": False,
+        "ldap_sync_deactivation_enabled": True,
+        # Permissive breaker: had a partial listing been read as whole, the
+        # deactivation below would apply rather than be held by the breaker.
+        "ldap_sync_deactivation_max_percent": 100,
+        "ldap_sync_deactivation_min_count": 100,
+        "ldap_disabled_filter": "",
+    }.items():
+        monkeypatch.setattr(settings, name, value, raising=False)
+    listing = EndlessPagedListing(hard_stop=2005)
+    monkeypatch.setattr(ldap_service, "Connection", listing.connection)
+    monkeypatch.setattr(ldap_service, "_build_server", lambda: object())
+    async with TestSessionLocal() as session:
+        # Absent from every page: a partial listing read as whole deactivates it.
+        absent = User(
+            email="absent@company.local",
+            username="absent",
+            hashed_password=None,
+            auth_source="ldap",
+        )
+        # On the listing's first page: a partial listing read as whole
+        # reactivates it.
+        listed = User(
+            email="user1@example.com",
+            username="user1",
+            hashed_password=None,
+            auth_source="ldap",
+            is_active=False,
+            deactivated_by_sync=True,
+        )
+        session.add_all([absent, listed])
+        await session.commit()
+        absent_id, listed_id = absent.id, listed.id
+
+    first = await admin_client.post("/admin/ldap-sync/run")
+    assert first.status_code == 202, first.text
+    await _await_background()
+
+    run = (await admin_client.get(f"/admin/ldap-sync/runs/{first.json()['run_id']}")).json()
+    assert run["status"] == "partial"
+    assert run["error"] is None
+    assert (run["users_deactivated"], run["users_reactivated"]) == (0, 0)
+    assert run["detail"]["sweep"] == [
+        {
+            "reason": ldap_sync_service.SWEEP_REASON_ENUMERATION_UNAVAILABLE,
+            "error": "present-emails enumeration did not end within 2000 pages",
+        }
+    ]
+    assert len(listing.sent_cookies) == 2000
+    async with TestSessionLocal() as session:
+        absent_row = await session.get(User, absent_id)
+        listed_row = await session.get(User, listed_id)
+        assert absent_row.is_active is True
+        assert (listed_row.is_active, listed_row.deactivated_by_sync) == (False, True)
+
+    # The lock was released: the next sync-now is accepted, not 409.
+    assert not ldap_sync_service._sync_lock.locked()
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False, raising=False)
+    second = await admin_client.post("/admin/ldap-sync/run")
+    assert second.status_code == 202, second.text
+    assert second.json()["run_id"] != first.json()["run_id"]
 
 
 @pytest.mark.asyncio
