@@ -86,8 +86,15 @@ async def _ledger() -> list:
         return list((await s.execute(select(DeviceActivityHour))).scalars().all())
 
 
-def test_the_subscription_is_pinned():
-    """The broker knows the durable by these names: never renamed in place."""
+# The subject inventory stages a committed config version's event on (inventory's
+# `app.services.activity_events.CONFIG_VERSION_ACTIVITY_SUBJECT`, issue #1945); a
+# literal here, since each service's package is `app`.
+INVENTORY_ACTIVITY_SUBJECT = "herd.inventory.activity"
+
+
+def test_the_subscriptions_are_pinned():
+    """The broker knows each durable by these names: never renamed in place. One
+    durable per producing stream (issues #1944 and #1945)."""
     assert SUBSCRIPTIONS == (
         DurableSubscription(
             stream="HERD_EXECUTION",
@@ -96,14 +103,27 @@ def test_the_subscription_is_pinned():
             dlq_subject="herd.execution.dlq.reservations",
             task_attr="activity_consumer_task",
         ),
+        DurableSubscription(
+            stream="HERD_INVENTORY",
+            subject="herd.inventory.*",
+            durable="reservations-inventory-activity",
+            dlq_subject="herd.inventory.dlq.reservations",
+            task_attr="inventory_activity_consumer_task",
+        ),
     )
-    (sub,) = SUBSCRIPTIONS
-    # The event's subject is in the filter; the DLQ subject (four tokens) is not, and
-    # HERD_DLQ's `herd.*.dlq.>` keeps it.
-    assert ACTIVITY_SUBJECT.split(".")[:2] == sub.subject.split(".")[:2]
-    assert len(ACTIVITY_SUBJECT.split(".")) == len(sub.subject.split(".")) == 3
-    assert sub.dlq_subject.split(".")[:3] == ["herd", "execution", "dlq"]
-    assert len(sub.dlq_subject.split(".")) == 4
+    # Each producer's subject is in its durable's filter; each DLQ subject (four tokens)
+    # is not, and HERD_DLQ's `herd.*.dlq.>` keeps it.
+    for sub, subject, producer in zip(
+        SUBSCRIPTIONS,
+        (ACTIVITY_SUBJECT, INVENTORY_ACTIVITY_SUBJECT),
+        ("execution", "inventory"),
+        strict=True,
+    ):
+        assert subject.split(".")[:2] == sub.subject.split(".")[:2] == ["herd", producer]
+        assert len(subject.split(".")) == len(sub.subject.split(".")) == 3
+        assert sub.dlq_subject.split(".")[:3] == ["herd", producer, "dlq"]
+        assert len(sub.dlq_subject.split(".")) == 4
+    assert len({sub.task_attr for sub in SUBSCRIPTIONS}) == len(SUBSCRIPTIONS)
 
 
 def test_the_settings_are_the_shared_knobs():
@@ -123,6 +143,36 @@ async def test_a_good_event_is_written_and_acked():
     js.publish.assert_not_awaited()
     (row,) = await _ledger()
     assert (row.reservation_id, row.device_id) == (rid, device)
+
+
+async def test_a_config_version_event_counts_for_the_reservation_holding_the_device():
+    """Inventory's event names no reservation: it is attributed by device and time
+    (RES-ACTIVITY-3) to the reservation that holds the device then, and to no other."""
+    device, rid = await _seed()
+    await _seed()  # another reservation, on another device
+    payload = _payload(device, None, kind="config_version")
+    msg = _Msg(json.dumps(payload).encode())
+    assert await process_message(msg, _js(), TestSessionLocal) == "ack"
+    (row,) = await _ledger()
+    assert (row.reservation_id, row.device_id) == (rid, device)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["execution", "inventory"])
+async def test_each_durable_dead_letters_to_its_own_subject(monkeypatch, index):
+    """The per-message callable the start hands the runtime settles a message with the
+    DLQ subject of the durable it came from."""
+    seen: dict = {}
+
+    async def fake_runtime(host, **kwargs):
+        seen.update(kwargs)
+        return True
+
+    monkeypatch.setattr(activity_consumer, "run_durable_consumer", fake_runtime)
+    await start_activity_consumer(SimpleNamespace(state=SimpleNamespace(nats=None)))
+    msg, js = _Msg(b"not json"), _js()
+    await seen["process_message"](msg, js, SUBSCRIPTIONS[index])
+    js.publish.assert_awaited_once_with(SUBSCRIPTIONS[index].dlq_subject, b"not json")
+    msg.ack.assert_awaited_once()
 
 
 async def test_an_event_attributed_to_nothing_is_acked_with_nothing_written():

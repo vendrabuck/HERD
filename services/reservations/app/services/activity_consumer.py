@@ -1,12 +1,21 @@
-"""The activity consumer: execution's `device.activity` events into the ledger
-(issue #1944, RES-ACTIVITY-6).
+"""The activity consumer: the `device.activity` events of execution and inventory into
+the ledger (issues #1944 and #1945, RES-ACTIVITY-6).
 
-Reservations' first durable pull consumer, on the shared runtime
+Reservations' durable pull consumers, on the shared runtime
 (`herd_common.jetstream.run_durable_consumer`), started through the schema gate
-(`start_consumer_when_schema_ready`) and stopped with `stop_durable_consumer`. One
-durable, `reservations-execution-activity`, on stream `HERD_EXECUTION` with filter
-`herd.execution.*`; its dead-letter subject `herd.execution.dlq.reservations` has four
-tokens, outside the filter, and is kept by `HERD_DLQ` (`herd.*.dlq.>`).
+(`start_consumer_when_schema_ready`) and stopped with `stop_durable_consumer`. Two
+durables, one per producing stream, with the same handler:
+
+- `reservations-execution-activity` on stream `HERD_EXECUTION`, filter
+  `herd.execution.*`, dead-letter subject `herd.execution.dlq.reservations` (counted
+  runs, issue #1944);
+- `reservations-inventory-activity` on stream `HERD_INVENTORY`, filter
+  `herd.inventory.*`, dead-letter subject `herd.inventory.dlq.reservations` (committed
+  config versions, issue #1945; an event that names no reservation, attributed by
+  device and time, RES-ACTIVITY-3).
+
+Each dead-letter subject has four tokens, outside its durable's filter, and is kept by
+`HERD_DLQ` (`herd.*.dlq.>`).
 
 Settlement (`process_message`, through `process_durable_message`):
 
@@ -53,6 +62,10 @@ NATS_STREAM = "HERD_EXECUTION"
 NATS_SUBJECT_PATTERN = "herd.execution.*"
 NATS_DURABLE = "reservations-execution-activity"
 NATS_DLQ_SUBJECT = "herd.execution.dlq.reservations"
+INVENTORY_NATS_STREAM = "HERD_INVENTORY"
+INVENTORY_NATS_SUBJECT_PATTERN = "herd.inventory.*"
+INVENTORY_NATS_DURABLE = "reservations-inventory-activity"
+INVENTORY_NATS_DLQ_SUBJECT = "herd.inventory.dlq.reservations"
 # No `backoff` on the ConsumerConfig (issue #895): a transient error's redelivery
 # timing comes from the explicit nak(delay=...) of process_durable_message.
 NATS_MAX_DELIVER = 5
@@ -69,6 +82,13 @@ SUBSCRIPTIONS = (
         durable=NATS_DURABLE,
         dlq_subject=NATS_DLQ_SUBJECT,
         task_attr="activity_consumer_task",
+    ),
+    DurableSubscription(
+        stream=INVENTORY_NATS_STREAM,
+        subject=INVENTORY_NATS_SUBJECT_PATTERN,
+        durable=INVENTORY_NATS_DURABLE,
+        dlq_subject=INVENTORY_NATS_DLQ_SUBJECT,
+        task_attr="inventory_activity_consumer_task",
     ),
 )
 
@@ -141,7 +161,7 @@ async def start_activity_consumer(app) -> bool:
         fetch_timeout=NATS_FETCH_TIMEOUT_SECONDS,
         process_message=_process,
         log=logger,
-        started_line="NATS consumer started (execution activity)",
+        started_line="NATS consumers started (execution and inventory activity)",
     )
 
 
