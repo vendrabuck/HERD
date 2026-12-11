@@ -1108,6 +1108,63 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     });
   });
 
+  // The wait runs from the clock when the answer arrives, not from the `now`
+  // the window was asked with: switch-delta is first asked about when a search
+  // brings it, 30 s after the dialog opened, under the window that still starts
+  // at the open time, and it is free 60 s after the open.
+  it("the wait for a free time runs from the clock when the answer arrives, not from the window's start", async () => {
+    const opened = Date.parse(NOW);
+    const bookingEnd = opened + 60_000;
+    const bodies: AvailabilityBody[] = [];
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get("limit") === "500") {
+          return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+        }
+        // switch-delta is on the page only under a search.
+        const page = url.searchParams.get("search") ? [CANDIDATES[1]] : [CANDIDATES[0], CANDIDATES[2]];
+        return HttpResponse.json({ items: page, total: page.length, skip: 0, limit: 50 });
+      }),
+      bookedUntil(bookingEnd, bodies),
+    );
+    await underFakeClock(async (settle) => {
+      renderModal({ reservation: { ...FUTURE, status: "ACTIVE", start_time: "2029-05-31T00:00:00Z" } });
+      for (let i = 0; i < 5 && screen.queryByRole("button", { name: "Add switch-gamma" }) === null; i++) {
+        await settle();
+      }
+      expect(screen.getByRole("button", { name: "Add switch-gamma" })).toBeInTheDocument();
+      expect(bodies.every((b) => !b.device_ids.includes("d-4"))).toBe(true);
+
+      // 30 s after the open, the search brings switch-delta.
+      await act(() => vi.advanceTimersByTimeAsync(opened + 30_000 - Date.now()));
+      fireEvent.change(screen.getByLabelText("Search available devices"), { target: { value: "delta" } });
+      for (let i = 0; i < 5 && screen.queryByRole("button", { name: /switch-delta: busy/ }) === null; i++) {
+        await settle();
+      }
+      expect(screen.getByRole("button", { name: /switch-delta: busy/ })).toBeInTheDocument();
+      // Asked under the window that starts at the open time.
+      expect(bodies.at(-1)!.device_ids).toContain("d-4");
+      expect(bodies.at(-1)!.start_time).toBe(NOW);
+      const asked = bodies.length;
+      expect(Date.now()).toBeLessThan(bookingEnd);
+
+      // Up to the free time, nothing is asked again.
+      await act(() => vi.advanceTimersByTimeAsync(bookingEnd - Date.now()));
+      expect(bodies).toHaveLength(asked);
+      // One millisecond past it, 60 s after the open and not 90 s, the window
+      // starts at the new now and switch-delta gains its Add control.
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      for (let i = 0; i < 5 && screen.queryByRole("button", { name: "Add switch-delta" }) === null; i++) {
+        await settle();
+      }
+      expect(Date.now()).toBeLessThan(opened + 90_000);
+      expect(bodies.length).toBeGreaterThan(asked);
+      expect(Date.parse(bodies.at(-1)!.start_time)).toBeGreaterThan(bookingEnd);
+      expect(screen.getByRole("button", { name: "Add switch-delta" })).toBeInTheDocument();
+    });
+  });
+
   it("a free time further ahead than setTimeout can wait asks nothing again early", async () => {
     // Free in about 30 days, past the longest delay setTimeout keeps (about
     // 24.8 days), which it would otherwise run at once.

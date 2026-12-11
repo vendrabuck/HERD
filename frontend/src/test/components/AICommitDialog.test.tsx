@@ -451,7 +451,11 @@ describe("AICommitDialog availability (issue #1939)", () => {
         <AICommitDialog open={open} proposal={PROPOSAL} onClose={vi.fn()} onCommitted={vi.fn()} />
       </QueryClientProvider>
     );
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // Date is faked too, at a fixed local midday in June, far from any zone's
+    // daylight saving change: near a fall-back change the default end plus an
+    // hour can read as the same local time, which would change nothing.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date(2026, 5, 10, 12, 0));
     try {
       const { rerender } = render(dialog(false));
       await flush();

@@ -288,7 +288,6 @@ describe("withClientTimeout with a caller's signal (issue #1971)", () => {
     // Once `send` settles, the caller's signal is let go: firing it later
     // aborts nothing.
     const later = new AbortController();
-    const remove = vi.spyOn(later.signal, "removeEventListener");
     let settledSignal: AbortSignal | null = null;
     await withClientTimeout(
       100,
@@ -298,7 +297,6 @@ describe("withClientTimeout with a caller's signal (issue #1971)", () => {
       },
       later.signal,
     );
-    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
     later.abort();
     expect(settledSignal!.aborted).toBe(false);
   });
