@@ -3780,6 +3780,8 @@ MOVED_HV_DATA = {
     "endpoint": "https://pve2.example:8006",
     "secret_id": MOVED_SECRET_ID,
 }
+# The moved hypervisor's own credentials, so a recipe call shows whose it was given.
+MOVED_SECRET_DATA = {"username": "admin2", "password": "moved-hv-credential"}
 # The template after the admin's edit: it now names the other hypervisor.
 MOVED_TEMPLATE = {**TEMPLATE_DATA, "hypervisor_id": MOVED_HV_ID}
 
@@ -3790,7 +3792,7 @@ def _two_hypervisors(*, template=MOVED_TEMPLATE, row_hv=HYPERVISOR_DATA, moved_h
     return StubUpstreamReader(
         templates=always(template),
         hypervisors={HYPERVISOR_ID: row_hv, MOVED_HV_ID: moved_hv},
-        secrets={SECRET_ID: SECRET_DATA, MOVED_SECRET_ID: SECRET_DATA},
+        secrets={SECRET_ID: SECRET_DATA, MOVED_SECRET_ID: MOVED_SECRET_DATA},
     )
 
 
@@ -3993,15 +3995,11 @@ async def test_the_disabled_check_reads_the_rows_hypervisor(
     assert str(row.hypervisor_id) == HYPERVISOR_ID
 
 
-@pytest.mark.parametrize(
-    "winner_after_read", [1, 2], ids=["before the insert's read", "inside the insert"]
-)
-async def test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor(winner_after_read):
-    """The race the first read cannot see: this delivery finds no row, so it reads the
-    template's hypervisor (MOVED_HV_ID), and a concurrent delivery that read the template
-    before the admin's edit commits the row on HYPERVISOR_ID before this one inserts.
-    Either way (the insert's own read finds that row, or the insert trips the unique
-    request id and re-reads it) the create acts on the row's hypervisor."""
+async def _create_while_another_delivery_inserts(winner_after_read, reader, caplog):
+    """Drive one create whose own reads find no row, while a concurrent delivery that
+    read the template before the admin's edit commits the row on HYPERVISOR_ID: after
+    this delivery's pre-read (1) or after the insert's own read (2, so the insert trips
+    the unique request id and re-reads the winner's row). Returns the recipe calls."""
     real_get = dynamic_instance_service_module.get_by_request_id
     count = {"n": 0}
 
@@ -4014,10 +4012,9 @@ async def test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor(win
         return found
 
     calls, execute = _recipe_execute({"create_instance": CREATE_OK})
-    reader = _two_hypervisors()
     patches = _create_patches(execute)
     patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
-    with ExitStack() as stack:
+    with caplog.at_level("INFO"), ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
         stack.enter_context(
@@ -4030,12 +4027,150 @@ async def test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor(win
         await _handle_provision_requested(
             _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
         )
+    return calls
+
+
+_RACE_SHAPES = pytest.mark.parametrize(
+    "winner_after_read", [1, 2], ids=["before the insert's read", "inside the insert"]
+)
+
+
+@_RACE_SHAPES
+async def test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor(
+    winner_after_read, caplog
+):
+    """The race the first read cannot see: this delivery finds no row, so it reads the
+    template's hypervisor (MOVED_HV_ID) and its secret, and a concurrent delivery that
+    read the template before the admin's edit commits the row on HYPERVISOR_ID before
+    this one inserts. Either way (the insert's own read finds that row, or the insert
+    trips the unique request id and re-reads it) the create acts on the row's
+    hypervisor with the row hypervisor's own credentials, never the template's."""
+    reader = _two_hypervisors()
+    calls = await _create_while_another_delivery_inserts(winner_after_read, reader, caplog)
 
     assert reader.reads_of("hypervisor") == [MOVED_HV_ID, HYPERVISOR_ID]
+    assert reader.reads_of("secret_value") == [MOVED_SECRET_ID, SECRET_ID]
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
     assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == {HYPERVISOR_DATA["endpoint"]}
+    assert {(c[2]["HERD_secret_username"], c[2]["HERD_secret_password"]) for c in calls} == {
+        (SECRET_DATA["username"], SECRET_DATA["password"])
+    }
     assert {str(r.device_id) for r in await _runs()} == {HYPERVISOR_ID}
     [row] = await _rows()
     assert (row.status, str(row.hypervisor_id)) == ("ACTIVE", HYPERVISOR_ID)
+
+
+@_RACE_SHAPES
+async def test_a_row_another_delivery_inserts_meanwhile_on_a_disabled_hypervisor_is_refused(
+    winner_after_read, caplog
+):
+    """The same race, with the row's hypervisor disabled and the template's enabled: the
+    disabled check judges the hypervisor read again for the row, so the create is
+    refused with no recipe call, the row stays CREATING, and the log names the row's
+    hypervisor (DYN-CREATE-29, DYN-CREATE-32)."""
+    reader = _two_hypervisors(row_hv={**HYPERVISOR_DATA, "enabled": False})
+    calls = await _create_while_another_delivery_inserts(winner_after_read, reader, caplog)
+
+    assert reader.reads_of("hypervisor") == [MOVED_HV_ID, HYPERVISOR_ID]
+    assert calls == []
+    assert await _runs() == []
+    [row] = await _rows()
+    assert (row.status, str(row.hypervisor_id), row.instance_ref) == (
+        "CREATING",
+        HYPERVISOR_ID,
+        None,
+    )
+    [record] = _formatted(caplog, _DISABLED)
+    assert (record["hypervisor_id"], record["request_id"]) == (HYPERVISOR_ID, REQUEST_ID)
+
+
+@pytest.mark.parametrize("site", ["create failed", "instance_ref lost", "active flip lost"])
+async def test_compensation_acts_on_and_records_under_the_rows_hypervisor(site, caplog):
+    """DYN-LEDGER-9 for compensation. The template now names MOVED_HV_ID and the request's
+    CREATING row names HYPERVISOR_ID; teardown retires the row while the create runs, at
+    each of the three points the create compensates from: after a create that failed
+    (the keyed destroy), when recording the instance_ref, and when flipping the row
+    ACTIVE after the device create. Each compensating destroy logs in to the row's
+    hypervisor and its runs, like every run of the create, are recorded under the row's
+    hypervisor id."""
+    await _seed_on_row_hypervisor("CREATING")
+    results = {"destroy_instance": DESTROY_OK}
+    results["create_instance"] = CREATE_DRIVER_FAIL if site == "create failed" else CREATE_OK
+    calls, execute = _recipe_execute(results)
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
+    patches.append(
+        patch("app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True))
+    )
+
+    async def _retire(instance_ref):
+        async with TestSessionLocal() as db:
+            assert await mark_destroyed(db, REQUEST_ID, instance_ref=instance_ref, device_id=None)
+
+    if site == "create failed":
+        real_get = dynamic_instance_service_module.get_by_request_id
+        count = {"n": 0}
+
+        async def _retire_before_the_fresh_read(db, request_id, *, reservation_id=None):
+            # Reads 1 and 2 are the pre-read and the insert's; 3 is the fresh read
+            # after the failed create.
+            count["n"] += 1
+            if count["n"] == 3:
+                await _retire(None)
+            return await real_get(db, request_id, reservation_id=reservation_id)
+
+        patches.append(
+            patch.object(
+                dynamic_instance_service_module,
+                "get_by_request_id",
+                side_effect=_retire_before_the_fresh_read,
+            )
+        )
+    elif site == "instance_ref lost":
+        real_set_ref = dynamic_instance_service_module.set_instance_ref
+
+        async def _retire_first(db, request_id, instance_ref):
+            await _retire(None)
+            return await real_set_ref(db, request_id, instance_ref)
+
+        patches.append(
+            patch.object(dynamic_instance_service_module, "set_instance_ref", new=_retire_first)
+        )
+    else:
+
+        async def _create_device_then_retire(*args, **kwargs):
+            await _retire("vm-100")
+            return {"id": DEVICE_ID}
+
+        patches.append(
+            patch(
+                "app.services.nats_consumer._create_dynamic_device", new=_create_device_then_retire
+            )
+        )
+
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=_two_hypervisors()
+        )
+
+    expected_ref = None if site == "create failed" else "vm-100"
+    assert [(c[0], c[1]) for c in calls] == [
+        ("login", {}),
+        ("create_instance", {}),
+        ("logout", {}),
+        ("login", {}),
+        ("destroy_instance", {"instance_ref": expected_ref}),
+        ("logout", {}),
+    ]
+    assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == {HYPERVISOR_DATA["endpoint"]}
+    runs = await _runs()
+    assert sorted(r.action for r in runs) == sorted(c[0] for c in calls)
+    assert {str(r.device_id) for r in runs} == {HYPERVISOR_ID}
+    [row] = await _rows()
+    assert (row.status, str(row.hypervisor_id)) == ("DESTROYED", HYPERVISOR_ID)
+    assert "dynamic_instance_compensated" in _actions(caplog)
 
 
 # A stateful double that keeps one record per hypervisor, chosen by the endpoint host

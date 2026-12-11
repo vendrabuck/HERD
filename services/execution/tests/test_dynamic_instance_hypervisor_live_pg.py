@@ -67,7 +67,7 @@ from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._upstream_stub import StubUpstreamReader, always
+from tests._upstream_stub import StubUpstreamReader
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -140,7 +140,8 @@ class _Ids:
         self.device_id = str(uuid.uuid4())
         self.row_hv = str(uuid.uuid4())
         self.moved_hv = str(uuid.uuid4())
-        self.secret_id = str(uuid.uuid4())
+        # Each hypervisor has its own secret, so a recipe call shows whose it was given.
+        self.secret_ids = {self.row_hv: str(uuid.uuid4()), self.moved_hv: str(uuid.uuid4())}
         self.foreign_reservations = [str(uuid.uuid4()) for _ in range(3)]
         self.foreign_requests: list[str] = []
 
@@ -164,9 +165,13 @@ class _Ids:
             "name": f"hv-{hv_id[:8]}",
             "endpoint": f"https://{hv_id}.example:8006",
             "hypervisor_type": "proxmox",
-            "secret_id": self.secret_id,
+            "secret_id": self.secret_ids[hv_id],
             "enabled": True,
         }
+
+    @staticmethod
+    def credentials(hv_id: str) -> dict:
+        return {"username": "root", "password": f"credential-of-{hv_id}"}
 
     def reader(self) -> StubUpstreamReader:
         return StubUpstreamReader(
@@ -175,7 +180,9 @@ class _Ids:
                 self.row_hv: self.hypervisor(self.row_hv),
                 self.moved_hv: self.hypervisor(self.moved_hv),
             },
-            secrets=always({"username": "root", "password": "live-pg"}),
+            secrets={
+                secret_id: self.credentials(hv_id) for hv_id, secret_id in self.secret_ids.items()
+            },
             client=AsyncMock(),
         )
 
@@ -307,12 +314,14 @@ async def _cleanup(session_factory, ids: _Ids) -> None:
         await db.commit()
 
 
-def _patches(executed: list[tuple[str, str]], ids: _Ids) -> list:
+def _patches(executed: list[tuple[str, str, str]], ids: _Ids) -> list:
     """Every seam but the ledger and the run rows. `executed` records each sandbox
-    call as (action, the hypervisor endpoint the recipe was given)."""
+    call as (action, the hypervisor endpoint, the credential the recipe was given)."""
 
     def _execute(driver_path, action, context, **kwargs):
-        executed.append((action, context["HERD_hypervisor_endpoint"]))
+        executed.append(
+            (action, context["HERD_hypervisor_endpoint"], context["HERD_secret_password"])
+        )
         return CREATE_OK if action == "create_instance" else SUCCESS
 
     pending = SimpleNamespace(verified=True, reported_status="PENDING_PROVISION")
@@ -353,7 +362,7 @@ async def test_redelivered_create_and_teardown_act_on_the_rows_hypervisor(sessio
         await _seed_own(session_factory, ids, state)
         foreign_before = await _foreign_snapshot(session_factory, ids)
 
-        executed: list[tuple[str, str]] = []
+        executed: list[tuple[str, str, str]] = []
         with ExitStack() as stack:
             for p in _patches(executed, ids):
                 stack.enter_context(p)
@@ -370,8 +379,10 @@ async def test_redelivered_create_and_teardown_act_on_the_rows_hypervisor(sessio
         expected_actions = {"ACTIVE with device": destroy, "DESTROYED": []}.get(
             state, create + destroy
         )
-        assert [action for action, _ in executed] == expected_actions
-        assert {endpoint for _, endpoint in executed} <= {f"https://{acted_on}.example:8006"}
+        assert [action for action, _, _ in executed] == expected_actions
+        assert {(endpoint, credential) for _, endpoint, credential in executed} <= {
+            (f"https://{acted_on}.example:8006", _Ids.credentials(acted_on)["password"])
+        }
 
         runs = await _run_keys(session_factory, ids.reservation_id)
         assert sorted(action for action, _ in runs) == sorted(expected_actions)
@@ -396,7 +407,8 @@ async def test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervis
     reads the template's moved hypervisor; a delivery that read the template before the
     edit commits the row on the old hypervisor before this delivery's INSERT, which
     then trips the real unique constraint and re-reads the winner's row. The create
-    acts on the winner's hypervisor."""
+    acts on the winner's hypervisor, with that hypervisor's own credentials: its secret
+    is read again too, never kept from the first read."""
     ids = _Ids()
     get_db = _session_ctx(session_factory)
     real_get = dynamic_instance_service.get_by_request_id
@@ -413,7 +425,7 @@ async def test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervis
         await _seed_foreign(session_factory, ids)
         foreign_before = await _foreign_snapshot(session_factory, ids)
 
-        executed: list[tuple[str, str]] = []
+        executed: list[tuple[str, str, str]] = []
         reader = ids.reader()
         with ExitStack() as stack:
             for p in _patches(executed, ids):
@@ -432,8 +444,13 @@ async def test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervis
         # Pre-read, the insert's read, and the re-read after the unique violation.
         assert count["n"] == 3
         assert reader.reads_of("hypervisor") == [ids.moved_hv, ids.row_hv]
+        assert reader.reads_of("secret_value") == [
+            ids.secret_ids[ids.moved_hv],
+            ids.secret_ids[ids.row_hv],
+        ]
+        row_credential = _Ids.credentials(ids.row_hv)["password"]
         assert executed == [
-            (action, f"https://{ids.row_hv}.example:8006")
+            (action, f"https://{ids.row_hv}.example:8006", row_credential)
             for action in ("login", "create_instance", "logout")
         ]
         runs = await _run_keys(session_factory, ids.reservation_id)

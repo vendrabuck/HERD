@@ -139,13 +139,13 @@ taken, and none of these writes is retried blindly.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`, `test_teardown_driver_failure_leaves_active_and_acks`, `test_teardown_creating_without_instance_ref_runs_keyed_destroy`, `test_keyed_destroy_driver_failure_leaves_row_creating_and_logs`)
 - **DYN-LEDGER-9.** A row names the hypervisor its instance was, or may have been,
-  created on: the insert writes `hypervisor_id` (the template's current hypervisor at
-  that moment) and no ledger write changes it, and every recipe call made for the row,
+  created on: the insert writes `hypervisor_id` (the template's hypervisor as read
+  before the insert) and no ledger write changes it, and every recipe call made for the row,
   in create (DYN-CREATE-32), compensation, and teardown (DYN-CTX-5), acts on that
   hypervisor and records its run under that id. A template since pointed at another
   hypervisor moves nothing that already has a row (issue #1976). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`insert_or_get_creating`, `set_instance_ref`, `mark_active`, `mark_destroyed`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`, `test_compensation_acts_on_and_records_under_the_rows_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`)
 
 ## 5. API surface
 
@@ -477,7 +477,7 @@ goes live.
   `dynamic_provision_abandoned`), and the reservation fails by the provision timeout.
   Only an explicit `false` refuses (issue #1033). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_refuse_disabled_hypervisor`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_disabled_hypervisor_is_refused_and_the_row_stays_creating`, `test_disabled_hypervisor_does_not_undo_an_instance_already_active`, `test_the_disabled_check_reads_the_rows_hypervisor`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_disabled_hypervisor_is_refused_and_the_row_stays_creating`, `test_disabled_hypervisor_does_not_undo_an_instance_already_active`, `test_the_disabled_check_reads_the_rows_hypervisor`, `test_a_row_another_delivery_inserts_meanwhile_on_a_disabled_hypervisor_is_refused`)
 - **DYN-CREATE-30.** The create path reads and inserts ledger rows scoped to the event's
   reservation: a row another reservation holds under the same request id is never
   returned, so the insert trips the unique request id and the error is raised (issue
@@ -507,10 +507,11 @@ goes live.
   with no row reads the template's current hypervisor and writes it on the row it
   inserts. When the insert finds a row another delivery wrote after that read, naming
   another hypervisor, the hypervisor and its secret are read again by the row's id
-  before any recipe call. A row's hypervisor that is missing or disabled takes
+  before any recipe call, and the recipe gets that hypervisor's credentials and its
+  `enabled` flag is the one judged. A row's hypervisor that is missing or disabled takes
   DYN-CREATE-9 or DYN-CREATE-29; neither falls back to the template's (issue #1976). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_require_recipe_deps`, `_fetch_recipe_deps`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`, `test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervisor`); `tests/integration/test_dynamic_resources.py` (`test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor`, `test_a_row_another_delivery_inserts_meanwhile_on_a_disabled_hypervisor_is_refused`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`, `test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervisor`); `tests/integration/test_dynamic_resources.py` (`test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`)
 
 **Out of scope.** The consumer's ack, nak, and dead-letter mechanics
 (`provisioning-and-wiring.md`); what reservations does with the callback (RES-DYN-6 to
@@ -1111,7 +1112,7 @@ requests per booking (RES-DYN-2) and per browser row.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/execution/tests/test_nats_consumer_dynamic.py` (in-memory SQLite, sandbox stubbed, plus a stateful recipe double run through the real sandbox); `services/execution/tests/test_nats_consumer.py`; `services/execution/tests/test_nats_consumer_event_verification.py`; `tests/unit/test_mock_hypervisor_driver.py`; the frontend tests named in section 8.10 | Compare-and-swap races are driven by interleaving inside one process, not by concurrent replicas |
-| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py` and `services/inventory/tests/test_devices_internal.py` (httpx against the app); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the ledger on real Postgres) | The live-Postgres suite covers only the row's hypervisor (DYN-LEDGER-9, DYN-CREATE-32); no live suite covers the ledger's other compare-and-swaps |
+| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py` and `services/inventory/tests/test_devices_internal.py` (httpx against the app); live Postgres: `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the consumer's create and teardown handlers called directly, against the real `execution.dynamic_instances` table) | The live suite runs in the `make master` and `make everything` gates (`_gate-pg-live-tests`); it covers only the row's hypervisor (DYN-LEDGER-9, DYN-CREATE-32), and no live suite covers the ledger's other compare-and-swaps |
 | Integration (running stack) | `tests/integration/test_dynamic_resources.py` | Uses `drivers/mock_hypervisor/`. `test_provision_requested_redelivery_is_idempotent` replays the event while the reservation is `ACTIVE`, so the corroboration gate refuses it before the ledger is consulted; its docstring says so and points at the unit pin for the ledger guard (issue #1032) |
 | Stress and load | None | `tests/load/locustfile.py` books no dynamic request; ADR 0004 skipped load testing because creation is bound by the hypervisor |
 | Browser end-to-end | `tests/e2e/test_flows_effects_playwright.py` (`test_reservation_create_dynamic_via_modal`), `tests/e2e/test_dynamic_template_authoring_playwright.py` | The placeholder flow on the canvas has no browser test; nothing checks in a browser that the instance device is deleted after cancel |
@@ -1134,7 +1135,11 @@ internal delete checks no reservation by decision (`inventory.md`, INV-DEL-9).
 
 ### Open defects
 
-None at present.
+- Not yet filed, found in the review of #1976: a hypervisor that live ledger rows still
+  name can be deleted once its template has moved, because the delete check counts
+  templates only; such rows then stay live and are visible only in the log.
+- Not yet filed, found in the review of #1976: a dynamic template's recipe driver can be
+  changed while instances exist, and teardown runs the template's current recipe.
 
 ### Limits by decision
 
