@@ -297,21 +297,26 @@ the web interface's API does.
   before use, and one the facade cannot use answers INTEG-FACADE-14's 503
   `Reservations service unavailable`, never a 500 and never upstream text. Unusable
   means: not JSON, not UTF-8, `NaN` or `Infinity`, a lone surrogate, nested past the
-  decoder's limit, or a top-level value that is not an object (the wiring status checks
-  no more than that, INTEG-FACADE-10); a reservation that is not an object, lacks one
-  of `id`, `status`, `device_ids`, `start_time`, `end_time`, and `created_at`, holds a
-  time as anything but a string (the v1 model would read a number as a Unix time), or
-  holds a value the v1 model refuses (an id, a device id, or a `topology_id` that is not
-  a UUID string, a `status` or `purpose_category` that is not a string, `device_ids`
-  that is not an array, a time that is not a datetime); a list answer without an
-  `items` array, or with an unusable `total`, `skip`, or `limit` (INTEG-FACADE-7). The answer is logged with action
-  `v1_reservations_body_unusable` and the helper's reason code alone (`not_json`,
-  `too_deep`, `wrong_type`, `wrong_field`). On the create reservations has already
-  booked the reservation when the 503 is answered, as when a reply is lost on the
-  network. Before issue #2023 each such body answered 500, and an absent `items`
+  decoder's limit, or a top-level value that is not an object; a wiring status nested
+  deeper than `JSON_OBJECT_MAX_DEPTH` (63) levels, the object itself being level 1,
+  since it is answered whole and FastAPI's encoder recurses (execution's answer nests
+  three; the wiring status checks nothing else, INTEG-FACADE-10); a reservation that is
+  not an object, lacks one of `id`, `status`, `device_ids`, `start_time`, `end_time`,
+  and `created_at`, holds a time that is not an ISO 8601 time with an offset (as
+  reservations renders its timezone-aware times; the v1 model would read a number or a
+  string of digits as a Unix time, and a date alone or a time without an offset as a
+  naive one), or holds a value the v1 model refuses (an id, a device id, or a
+  `topology_id` that is not a UUID string, a `status` or `purpose_category` that is not
+  a string, `device_ids` that is not an array); a list answer without an `items` array,
+  or with an unusable `total`, `skip`, or `limit` (INTEG-FACADE-7). The answer is
+  logged at WARNING with action `v1_reservations_body_unusable` and the helper's reason
+  code alone (`not_json`, `too_deep`, `wrong_type`, `wrong_field`). A create answered
+  this 503, or INTEG-FACADE-14's after a timeout, may still have been booked: the
+  facade cannot tell, and the client is told to list its reservations before it
+  retries. Before issue #2023 each such body answered 500, and an absent `items`
   answered an empty list. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`_unusable`, `_to_v1`, `_usable_reservation`, `_REQUIRED_FIELDS`, `_TIME_FIELDS`, `_v1_list`, `create_reservation`, `list_reservations`, `get_reservation`, `release_reservation`, `get_reservation_wiring_status`, `UNAVAILABLE_DETAIL`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_a_2xx_body_it_cannot_read_with_the_503`, `test_a_reservation_the_facade_cannot_use_answers_the_503`, `test_a_list_answer_without_an_items_array_answers_the_503`, `test_a_list_count_that_is_not_a_json_integer_at_or_above_zero_answers_the_503`, `test_to_v1_refuses_every_field_it_cannot_use_with_wrong_field`, `test_to_v1_keeps_a_view_whose_optional_fields_are_null_or_absent`)
+  Enforced in: `services/integration/app/routers/reservations.py` (`_unusable`, `_to_v1`, `_usable_reservation`, `_is_offset_time`, `_REQUIRED_FIELDS`, `_TIME_FIELDS`, `_v1_list`, `create_reservation`, `list_reservations`, `get_reservation`, `release_reservation`, `get_reservation_wiring_status`, `UNAVAILABLE_DETAIL`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_a_2xx_body_it_cannot_read_with_the_503`, `test_a_wiring_status_nested_past_the_bound_answers_the_503`, `test_a_wiring_status_at_the_bound_is_relayed_verbatim`, `test_to_v1_keeps_every_time_form_reservations_renders`, `test_a_reservation_with_an_honest_time_form_is_answered`, `test_a_reservation_the_facade_cannot_use_answers_the_503`, `test_a_list_answer_without_an_items_array_answers_the_503`, `test_a_list_count_that_is_not_a_json_integer_at_or_above_zero_answers_the_503`, `test_to_v1_refuses_every_field_it_cannot_use_with_wrong_field`, `test_to_v1_keeps_a_view_whose_optional_fields_are_null_or_absent`)
 
 **Out of scope.** Token minting and exchange (`identity-and-access.md`); every rule about
 which reservation a caller may act on (`reservations.md`).

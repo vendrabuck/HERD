@@ -1,5 +1,7 @@
 """Tests for the inventory summary fetcher."""
 
+import logging
+
 import httpx
 import pytest
 from app.services.inventory_client import (
@@ -291,6 +293,8 @@ async def test_a_device_count_that_is_not_a_json_integer_at_or_above_zero_is_una
     )
     assert "upstream-marker-1990" not in str(exc.value)
     assert "upstream-marker-1990" not in caplog.text
+    (record,) = [r for r in caplog.records if r.getMessage() == "inventory_unavailable"]
+    assert (record.levelno, record.error_class) == (logging.WARNING, "UpstreamBodyUnusable")
 
 
 @pytest.mark.asyncio

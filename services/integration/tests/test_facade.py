@@ -11,6 +11,7 @@ ASGI app directly and is not routed through the pooled client.
 """
 
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -20,8 +21,10 @@ import pytest
 from app.main import app
 from app.routers import reservations as facade
 from herd_common.internal_client import internal_client_lifespan
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from herd_common.validation_errors import STRING_UNICODE_MSG
 from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel
 
 from tests._fresh_process import run_fresh
 
@@ -1113,11 +1116,12 @@ async def _call(method: str, template: str):
 
 
 def _unusable_reasons(caplog) -> list[str]:
-    return [
-        r.reason
-        for r in caplog.records
-        if getattr(r, "action", None) == "v1_reservations_body_unusable"
+    """The reasons of the facade's unusable-body log lines, each a WARNING."""
+    records = [
+        r for r in caplog.records if getattr(r, "action", None) == "v1_reservations_body_unusable"
     ]
+    assert [r.levelno for r in records] == [logging.WARNING] * len(records)
+    return [r.reason for r in records]
 
 
 def _assert_the_503(resp, caplog) -> None:
@@ -1170,6 +1174,12 @@ def _broken_views() -> dict[str, dict]:
     cases["topology_id-not-a-uuid"] = {"topology_id": _MARKER}
     cases["start_time-not-a-time"] = {"start_time": _MARKER}
     cases["created_at-not-a-time"] = {"created_at": _MARKER}
+    # Strings the v1 model would read as a Unix time or a naive datetime: never a
+    # time as reservations renders one (an ISO 8601 time with an offset).
+    cases["start_time-digits"] = {"start_time": "1700000000"}
+    cases["end_time-digits-with-fraction"] = {"end_time": "1700000000.5"}
+    cases["created_at-no-offset"] = {"created_at": "2026-01-01T00:00:00"}
+    cases["start_time-date-only"] = {"start_time": "2026-01-01"}
     return cases
 
 
@@ -1340,3 +1350,117 @@ def test_v1_list_refuses_each_count_and_keeps_the_fallbacks():
             assert info.value.reason == "wrong_field"
     kept = facade._v1_list({"items": [_sample_internal()]}, 4, 9)
     assert (kept.total, kept.skip, kept.limit, len(kept.items)) == (0, 4, 9, 1)
+
+
+# The times as reservations renders them: its three time columns are timezone aware,
+# and pydantic writes UTC as `Z`, keeps microseconds, and keeps another offset as it
+# is. These literals are what `ReservationResponse` rendered for such values.
+_HONEST_TIMES = [
+    "2026-01-01T00:00:00Z",
+    "2026-01-01T00:00:00.000005Z",
+    "2026-01-01T02:30:00.123456+05:30",
+    "2026-01-01T00:00:00+00:00",
+    "2025-12-31T16:00:00-08:00",
+]
+
+
+class _RenderedTimes(BaseModel):
+    """A stand-in with reservations' time field type, rendered by the same pydantic
+    serializer its routes use."""
+
+    start_time: datetime
+    end_time: datetime
+    created_at: datetime
+
+
+def _rendered_times() -> list[dict]:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    pst = timezone(timedelta(hours=-8))
+    instants = [
+        datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, 0, 0, 0, 5, tzinfo=timezone.utc),
+        datetime(2026, 1, 1, 2, 30, 0, 123456, tzinfo=ist),
+        datetime(2025, 12, 31, 16, tzinfo=pst),
+    ]
+    return [
+        json.loads(_RenderedTimes(start_time=t, end_time=t, created_at=t).model_dump_json())
+        for t in instants
+    ]
+
+
+def test_to_v1_keeps_every_time_form_reservations_renders():
+    """Unit, the honest side of the offset check: each literal form, and each form
+    pydantic renders for a timezone-aware time (UTC as `Z`, microseconds, a positive
+    and a negative offset), is a usable time and keeps its instant."""
+    rendered = _rendered_times()
+    assert {r["start_time"] for r in rendered} >= {
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T02:30:00.123456+05:30",
+    }
+    forms = _HONEST_TIMES + [r["start_time"] for r in rendered]
+    for form in forms:
+        view = _sample_internal()
+        view.update(start_time=form, end_time=form, created_at=form)
+        result = facade._to_v1(view)
+        assert result.start_time == datetime.fromisoformat(form), form
+        assert result.start_time.tzinfo is not None, form
+
+
+@pytest.mark.parametrize("form", _HONEST_TIMES)
+async def test_a_reservation_with_an_honest_time_form_is_answered(monkeypatch, form):
+    """The same through the get route: an honest time form answers 200."""
+    view = _sample_internal()
+    view.update(start_time=form, end_time=form, created_at=form)
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json=view)
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations/{rid}")
+
+    assert resp.status_code == 200, resp.text
+    assert datetime.fromisoformat(resp.json()["start_time"]) == datetime.fromisoformat(form)
+
+
+def _nested(depth: int) -> dict:
+    """A JSON object nested `depth` levels deep, itself being level 1."""
+    body: dict = {"leaf": 1}
+    for _ in range(depth - 1):
+        body = {"a": body}
+    return body
+
+
+@pytest.mark.parametrize("depth", [JSON_OBJECT_MAX_DEPTH + 1, 1000])
+async def test_a_wiring_status_nested_past_the_bound_answers_the_503(monkeypatch, caplog, depth):
+    """INTEG-FACADE-16: the wiring status is answered whole, and FastAPI's encoder
+    recurses, so a body nested deeper than `JSON_OBJECT_MAX_DEPTH` levels (64, the
+    first one refused, and 1000, which parses but answered 500 before) is the 503,
+    logged as `too_deep`."""
+    caplog.set_level("DEBUG")
+    raw = json.dumps(_nested(depth)).encode()
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, content=raw, headers={"content-type": "application/json"})
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations/{rid}/wiring-status")
+
+    _assert_the_503(resp, caplog)
+    assert _unusable_reasons(caplog) == ["too_deep"]
+
+
+async def test_a_wiring_status_at_the_bound_is_relayed_verbatim(monkeypatch, caplog):
+    """The other side of the bound: a body nested exactly `JSON_OBJECT_MAX_DEPTH`
+    levels is relayed as sent."""
+    caplog.set_level("DEBUG")
+    body = _nested(JSON_OBJECT_MAX_DEPTH)
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(200, json=body)
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations/{rid}/wiring-status")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == body
+    assert _unusable_reasons(caplog) == []

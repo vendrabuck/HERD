@@ -365,9 +365,13 @@ async def _fetch_apply_jobs_summary_internal(
     )
     resp.raise_for_status()
     # Issue #1990: the job count reaches the prompt only when it is a JSON integer
-    # at or above 0; any other body leaves the device's line out (AI-PURPOSE-7).
+    # at or above 0, and the names only as an array of strings (absent or null is
+    # none); any other body leaves the device's line out (AI-PURPOSE-7).
     summary = read_json_body(resp, expect=dict)
-    if not is_page_total(summary.get("count")):
+    names = summary.get("names")
+    if not is_page_total(summary.get("count")) or not (
+        names is None or (isinstance(names, list) and all(isinstance(n, str) for n in names))
+    ):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return summary
 

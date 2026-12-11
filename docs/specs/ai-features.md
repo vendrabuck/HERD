@@ -308,9 +308,10 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   `total` only when that is a JSON integer at or above 0 (`is_page_total`, issue #1990);
   an absent one, a boolean, a string, a number with a fraction or an exponent, a
   negative number, or a body that is not a JSON object raises the same error (class
-  `UpstreamBodyUnusable`, no status), never a count in the prompt. A request without a window makes exactly these
-  calls, as before issue #1948, by decision (its open question 1): an API client that
-  sends no window sees no change; the browser always sends one (AI-UI-21). \
+  `UpstreamBodyUnusable`, no status, logged at WARNING), never a count in the prompt. A
+  request without a window makes exactly these calls, as before issue #1948, by
+  decision (its open question 1): an API client that sends no window sees no change;
+  the browser always sends one (AI-UI-21). \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`, `test_a_device_count_that_is_not_a_json_integer_at_or_above_zero_is_unavailable`, `test_a_device_count_at_or_above_zero_is_the_templates_count`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_503_when_a_device_count_is_not_a_count`)
 - **AI-GEN-4.** When no template has an available device, the route answers 409
@@ -1841,11 +1842,13 @@ preview (section 8.12), and the reservations sweep and Classify now route
   logged and leaves only that signal out of the prompt and of `signals_used`; any other
   exception fails the request. A device's config-apply job summary is malformed unless
   it is a JSON object whose `count` is a JSON integer at or above 0 (`is_page_total`,
-  issue #1990), so a boolean, a string, a number with a fraction or an exponent, a
-  negative, null, or absent `count` never reaches the prompt as a job count; it is
-  logged by the shared helper's fixed reason. \
+  issue #1990) and whose `names` is an array of strings, null, or absent (no names), so
+  a boolean, a string, a number with a fraction or an exponent, a negative, null, or
+  absent `count` never reaches the prompt as a job count, and names of another type
+  never reach it as names; it is logged at WARNING by the shared helper's fixed
+  reason. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_dropped`, `_TOLERATED_FETCH_ERRORS`, `_fetch_apply_jobs_summary_internal`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`)
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`)
 - **AI-PURPOSE-8.** Per-device and per-template fetches run at most 8 at a time and keep
   input order. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_bounded_map`, `FANOUT_CONCURRENCY`) \

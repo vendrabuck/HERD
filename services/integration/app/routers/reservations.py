@@ -11,6 +11,7 @@ routes carry no extra prefix and the app sees /reservations.
 
 import logging
 import uuid
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -18,7 +19,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_client import ForwardedAuth, call_service
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.upstream_body import (
+    TOO_DEEP,
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
@@ -47,9 +50,10 @@ bearer_scheme = HTTPBearer()
 # slow, or a 2xx whose body is not the documented shape (INTEG-FACADE-14, -16).
 UNAVAILABLE_DETAIL = "Reservations service unavailable"
 
-# The fields `_to_v1` needs in a reservation, and those of them that are times: the
-# v1 model reads a JSON number as a Unix time, so a time must be a string to be the
-# time reservations sent.
+# The fields `_to_v1` needs in a reservation, and those of them that are times. A time
+# must be an ISO 8601 time with an offset, as reservations renders its timezone-aware
+# columns: the v1 model would read a JSON number, or a string of digits, as a Unix
+# time, and a date alone or a time without an offset as a naive datetime.
 _REQUIRED_FIELDS = ("id", "status", "device_ids", "start_time", "end_time", "created_at")
 _TIME_FIELDS = ("start_time", "end_time", "created_at")
 
@@ -122,15 +126,27 @@ def _propagate_if_error(resp: httpx.Response) -> None:
     raise HTTPException(status_code=resp.status_code, detail=detail)
 
 
+def _is_offset_time(value: object) -> bool:
+    """True when `value` is a string `datetime.fromisoformat` reads as an ISO 8601
+    time with an offset (`Z` included)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
 def _usable_reservation(data: object) -> bool:
     """True when `data` is an object holding every field `_to_v1` needs, its three
-    times as strings. Every other type check is the v1 model's, which takes a JSON
-    string and nothing else for an id, a device id, `status`, or `purpose_category`,
-    and an array for `device_ids`."""
+    times as ISO 8601 times with an offset. Every other type check is the v1 model's,
+    which takes a JSON string and nothing else for an id, a device id, `status`, or
+    `purpose_category`, and an array for `device_ids`."""
     return (
         isinstance(data, dict)
         and all(key in data for key in _REQUIRED_FIELDS)
-        and all(isinstance(data[key], str) for key in _TIME_FIELDS)
+        and all(_is_offset_time(data[key]) for key in _TIME_FIELDS)
     )
 
 
@@ -138,11 +154,11 @@ def _to_v1(data: object) -> V1ReservationResponse:
     """Translate an internal reservation payload into the frozen v1 view.
 
     Raises `UpstreamBodyUnusable` (`wrong_field`) when a field it needs is missing,
-    a time is not a string, or the v1 model refuses a value (an id that is not a
-    UUID string, a `status` that is not a string, a time that is not a datetime):
-    never a KeyError or a pydantic error, each of which answered 500 before issue
-    #2023. The model's error is dropped before the raise, since it quotes the value
-    it refused.
+    a time is not an ISO 8601 time with an offset, or the v1 model refuses a value
+    (an id that is not a UUID string, a `status` that is not a string): never a
+    KeyError or a pydantic error, each of which answered 500 before issue #2023.
+    The model's error is dropped before the raise, since it quotes the value it
+    refused.
     """
     if not _usable_reservation(data):
         raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -295,14 +311,21 @@ async def get_reservation_wiring_status(
     last_applied_fork_version and frozen markers, documented in docs/EXTERNAL_API.md)
     and evolves additively there, so freezing a copy here would only drift. The
     manual retry channel is deliberately NOT exposed through the facade: retry is an
-    operational action scoped to the interactive UI and internal surface. The one
-    shape it checks is the top level: a 2xx whose body is not a JSON object answers
-    the facade's 503 (INTEG-FACADE-16).
+    operational action scoped to the interactive UI and internal surface. The shape
+    it checks is the top level and the depth: a 2xx whose body is not a JSON object,
+    or nests deeper than `JSON_OBJECT_MAX_DEPTH` levels, answers the facade's 503
+    (INTEG-FACADE-16). The depth bound is checked here because the body is answered
+    whole, and FastAPI's encoder recurses: a body a few hundred levels short of the
+    decoder's own limit would otherwise answer 500. Execution's honest answer nests
+    three levels (the object, `connections`, each row).
     """
     path = f"/{reservation_id}/wiring-status"
     resp = await _forward("GET", path, token=credentials.credentials)
     _propagate_if_error(resp)
     try:
-        return read_json_body(resp, expect=dict)
+        body = read_json_body(resp, expect=dict)
+        if nested_deeper_than(body, JSON_OBJECT_MAX_DEPTH):
+            raise UpstreamBodyUnusable(TOO_DEEP)
+        return body
     except UpstreamBodyUnusable as exc:
         raise _unusable("GET", path, exc) from None

@@ -2645,9 +2645,10 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   each, asked at once, and each is null on its own when its read cannot be answered: no
   token, a transport error, a non-200, a 200 whose body does not parse or is not an
   object (issue #1577), or a `total` that is absent or not a JSON integer at or above 0
-  (`is_page_total`; a negative number since issue #1990, a JSON number with a fraction
-  or an exponent, `7.0` included, and `true` or `false` are not). A 200 that cannot be
-  used is logged with its reason code alone. The page shows
+  (`is_page_total`). These are not a usable `total`: a negative number (since issue
+  #1990), a JSON number with a fraction or an exponent (`7.0` included), `true`, and
+  `false`. A 200 that cannot be used is logged at WARNING with its reason code alone.
+  The page shows
   `execution_run_count` as its "Execution runs" card and does not show the poll count
   (issue #1937). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \

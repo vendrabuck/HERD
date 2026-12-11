@@ -121,9 +121,12 @@ device-group visibility, and ACL grants are enforced downstream exactly as for a
 interactive user. Upstream status codes are propagated unchanged (for example a
 `403`, `404`, `409`, or `422` from reservations reaches you as the same status),
 and an unreachable reservations service, or a success answer from it that the facade
-cannot read, surfaces as `503` `Reservations service unavailable`. A create that
-answers that `503` after reservations booked it leaves the reservation in place; list
-your reservations before you retry. The `{id}` in every
+cannot read, surfaces as `503` `Reservations service unavailable`. A create answered
+`503` may still have booked the reservation (the facade timed out waiting, or could not
+read reservations' answer): list your reservations before you retry. A retry for an
+overlapping window that names an exclusive device is refused `409` while the first
+booking still holds that device; non-exclusive devices are never conflict-checked, so
+a retry without an exclusive device can book a second reservation. The `{id}` in every
 `/api/v1/reservations/{id}` path must be a UUID; any other value is answered `422`
 by the facade itself and never reaches reservations.
 

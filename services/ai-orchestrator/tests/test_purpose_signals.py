@@ -8,6 +8,7 @@ without changing rendering order.
 """
 
 import asyncio
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -324,6 +325,9 @@ _UNUSABLE_APPLY_JOB_SUMMARIES = {
     "absent": {"json": {"names": ["apply-x"]}},
     "list": {"json": [{"count": 2, "names": ["apply-x"]}]},
     "not-json": {"text": "<html>apply-x proxy page</html>"},
+    "names-a-string": {"json": {"count": 2, "names": "apply-x"}},
+    "names-holding-a-number": {"json": {"count": 2, "names": ["apply-x", 5]}},
+    "names-an-object": {"json": {"count": 2, "names": {"apply-x": 1}}},
 }
 
 
@@ -366,6 +370,7 @@ async def test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_ou
         r for r in caplog.records if r.getMessage().startswith("purpose_signal_apply_jobs")
     ]
     assert "apply-x" not in record.getMessage()
+    assert record.levelno == logging.WARNING
 
 
 @pytest.mark.asyncio
@@ -397,6 +402,40 @@ async def test_an_apply_job_count_at_or_above_zero_is_used(monkeypatch, count, l
     )
     assert (sig_module.SIGNAL_CONFIG_APPLY_JOBS in used) is line
     assert (f"  - device {DEVICE_A}: {count} jobs; names: apply-x" in block) is line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", ["absent", None, []], ids=["absent", "null", "empty"])
+async def test_an_apply_job_summary_without_names_is_used_unnamed(monkeypatch, names):
+    """Absent, null, or empty `names` is no names: the device's line is kept with
+    `(unnamed)`, as before issue #1990."""
+    summary: dict = {"count": 2}
+    if names != "absent":
+        summary["names"] = names
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE_A}/internal"):
+            return httpx.Response(200, json=_device_payload(DEVICE_A, "sw-a"))
+        if path.endswith(f"/devices/{DEVICE_A}/apply-jobs/internal"):
+            return httpx.Response(200, json=summary)
+        return httpx.Response(404, json={"detail": "unmocked"})
+
+    monkeypatch.setattr(config_module.settings, "internal_api_token", "internal-secret")
+    _patch_httpx(monkeypatch, handler)
+
+    block, used = await sig_module.gather_internal_signals(
+        db=None,
+        reservation_id=RESERVATION_ID,
+        purpose=None,
+        device_ids=[DEVICE_A],
+        dynamic_requests=None,
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime(2026, 1, 1, 1, tzinfo=timezone.utc),
+        status="COMPLETED",
+    )
+    assert sig_module.SIGNAL_CONFIG_APPLY_JOBS in used
+    assert f"  - device {DEVICE_A}: 2 jobs; names: (unnamed)" in block
 
 
 # --- transcripts ---

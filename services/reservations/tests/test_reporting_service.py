@@ -1,5 +1,6 @@
 """Direct unit tests for app.services.reporting_service.build_utilization_report."""
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -724,8 +725,9 @@ async def test_each_run_count_is_none_without_a_token_or_a_usable_answer(fetch, 
             instance = mock_client_cls.return_value.__aenter__.return_value
             instance.get = AsyncMock(return_value=answer)
             assert await fetch(NOW - timedelta(days=1), NOW, "Bearer tok") is None
-    reasons = [r.reason for r in caplog.records if getattr(r, "action", None) == action]
-    assert reasons == ["wrong_type"] + ["wrong_field"] * 8
+    records = [r for r in caplog.records if getattr(r, "action", None) == action]
+    assert [r.reason for r in records] == ["wrong_type"] + ["wrong_field"] * 8
+    assert {r.levelno for r in records} == {logging.WARNING}
     for total in (0, 7):
         with patch("httpx.AsyncClient") as mock_client_cls:
             instance = mock_client_cls.return_value.__aenter__.return_value
