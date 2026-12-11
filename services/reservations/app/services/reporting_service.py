@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.reservation import Reservation, ReservationStatus
 from app.schemas.reservation import (
+    ActivityReportRow,
+    ActivityReportSection,
     DayBucket,
     DeviceBucket,
     DevicePurposeBucket,
@@ -33,6 +35,16 @@ from app.schemas.reservation import (
     UserBucket,
     UserPurposeBucket,
     UtilizationReport,
+)
+from app.services.activity_service import (
+    ACTIVITY_SCOPE,
+    ACTIVITY_STATUSES,
+    activity_figures,
+    ceil_hour,
+    ledger_start,
+    measured_window,
+    report_ledger,
+    window_in_report,
 )
 from app.services.upstream_failure import failure_label, unreachable
 
@@ -223,6 +235,10 @@ async def build_utilization_report(
     fleet_status_filter: list[ReservationStatus] | None = None,
     fleet_devices: list[dict] | None = None,
     include_transit: bool = True,
+    *,
+    activity_status_filter: list[ReservationStatus] | None = None,
+    device_names: dict[uuid.UUID, str] | None = None,
+    now: datetime | None = None,
 ) -> UtilizationReport:
     """Aggregate reservation hours over a window.
 
@@ -254,6 +270,14 @@ async def build_utilization_report(
     taken as UTC), so a mixed naive and aware pair compares, the query bounds
     do not depend on the driver's or the host's local zone, and the report
     echoes the window in UTC (issue #1523).
+
+    The activity section (issue #1946, OPS-REPORT-18 to OPS-REPORT-21) counts the
+    reservations whose status is in `activity_status_filter` and counts activity
+    (RES-ACTIVITY-1), every counting status when it is None; for each, the hours of
+    its measured window at `now` (RES-ACTIVITY-7) that start in the report window,
+    from one grouped ledger read (`report_ledger`), summed per user and per device.
+    `device_names` names the device rows (an empty name for a device it lacks); the
+    group rows are rolled up by the route (`rollup_activity_by_group`).
     """
     window_start = to_utc_instant(window_start)
     window_end = to_utc_instant(window_end)
@@ -271,22 +295,52 @@ async def build_utilization_report(
         fleet_status_filter = status_filter
     legacy_set = set(status_filter) if status_filter else None
     fleet_set = set(fleet_status_filter) if fleet_status_filter else None
+    activity_set = (
+        ACTIVITY_STATUSES
+        if not activity_status_filter
+        else frozenset(activity_status_filter) & ACTIVITY_STATUSES
+    )
     if legacy_set is None or (fleet_devices is not None and fleet_set is None):
         query_statuses = None  # at least one section wants every status
     elif fleet_devices is not None:
-        query_statuses = legacy_set | fleet_set
+        query_statuses = legacy_set | fleet_set | activity_set
     else:
-        query_statuses = legacy_set
+        query_statuses = legacy_set | activity_set
 
+    # A reservation that starts after the window's end but inside the same UTC hour
+    # still has an hour bucket that starts in the window (OPS-REPORT-19), so the
+    # query reaches up to the first hour boundary at or after the end; the hour
+    # sections skip such a row, since it has no hours in the window (OPS-REPORT-2).
     stmt = select(Reservation).where(
         Reservation.end_time > window_start,
-        Reservation.start_time < window_end,
+        Reservation.start_time < ceil_hour(window_end),
     )
     if query_statuses:
         stmt = stmt.where(Reservation.status.in_(query_statuses))
 
     result = await db.execute(stmt)
     reservations = result.scalars().all()
+
+    # The activity section's inputs: the ledger start, then one grouped read of the
+    # window's ledger rows (OPS-REPORT-19).
+    now = to_utc_instant(now) if now is not None else datetime.now(timezone.utc)
+    since = await ledger_start(db)
+    activity_ledger = (
+        await report_ledger(
+            db,
+            report_start=window_start,
+            report_end=window_end,
+            since=since,
+            now=now,
+            statuses=activity_set,
+        )
+        if since is not None
+        else {}
+    )
+    # Per user and per device: [A, R, declared R, cancelled R] (OPS-REPORT-20).
+    activity_users: dict[uuid.UUID, list[int]] = {}
+    activity_user_names: dict[uuid.UUID, str] = {}
+    activity_devices: dict[uuid.UUID, list[int]] = {}
 
     # Aggregate in Python rather than SQL. The per-device hours metric is the
     # tz-clamped overlap of the reservation with the window, computed once here
@@ -341,6 +395,27 @@ async def build_utilization_report(
     legacy_reservation_category: dict[uuid.UUID, str] = {}
 
     for r in reservations:
+        if r.status in activity_set:
+            _add_activity(
+                r,
+                window_in_report(
+                    measured_window(
+                        status=r.status,
+                        start_time=r.start_time,
+                        end_time=r.end_time,
+                        ended_at=r.ended_at,
+                        since=since,
+                        now=now,
+                    ),
+                    window_start,
+                    window_end,
+                ),
+                activity_ledger.get(r.id, {}),
+                activity_users,
+                activity_user_names,
+                activity_devices,
+            )
+
         effective_start = max(to_utc_instant(r.start_time), window_start)
         # A reservation counts to its real end when it has one (issue #1938,
         # OPS-REPORT-2): a release or cancel before end_time stops the hours there,
@@ -595,7 +670,100 @@ async def build_utilization_report(
         by_device_purpose=by_device_purpose,
         by_purpose_suggested=by_purpose_suggested,
         transit_included=include_transit,
+        activity=ActivityReportSection(
+            since=since,
+            scope=ACTIVITY_SCOPE,
+            by_user=_activity_rows(activity_users, activity_user_names),
+            by_device=_activity_rows(activity_devices, device_names or {}),
+        ),
     )
+
+
+def _add_activity(
+    r: Reservation,
+    window,
+    ledger: dict[uuid.UUID, tuple[int, datetime | None]],
+    users: dict[uuid.UUID, list[int]],
+    user_names: dict[uuid.UUID, str],
+    devices: dict[uuid.UUID, list[int]],
+) -> None:
+    """Add one reservation's figures over its report hours `window` (None: no hour
+    of it counts) to the user and device sums (OPS-REPORT-20): A and R from
+    `activity_figures`, the declared R when it has a declared long-running test, and
+    the cancelled R when it is CANCELLED. A reservation with no reserved device-hour
+    adds no row."""
+    figures = activity_figures([uuid.UUID(str(d)) for d in r.device_ids], window, ledger)
+    if figures.reserved_device_hours == 0:
+        return
+    declared = r.long_running_declared_at is not None
+    cancelled = r.status == ReservationStatus.CANCELLED
+
+    def add(sums: list[int], active: int, reserved: int) -> None:
+        sums[0] += active
+        sums[1] += reserved
+        sums[2] += reserved if declared else 0
+        sums[3] += reserved if cancelled else 0
+
+    add(
+        users.setdefault(r.user_id, [0, 0, 0, 0]),
+        figures.active_device_hours,
+        figures.reserved_device_hours,
+    )
+    user_names.setdefault(r.user_id, r.owner_name or "")
+    for d in figures.devices:
+        add(devices.setdefault(d.device_id, [0, 0, 0, 0]), d.active_hours, d.reserved_hours)
+
+
+def _activity_rows(sums: dict, names: dict) -> list[ActivityReportRow]:
+    """The rows of one activity list, in display-name order (code point order),
+    then by id, never by a figure (OPS-REPORT-21); `None` (Ungrouped) sorts as an
+    empty id."""
+    rows = [
+        ActivityReportRow(
+            id=key,
+            name=names.get(key) or "",
+            active_device_hours=v[0],
+            reserved_device_hours=v[1],
+            declared_long_running_device_hours=v[2],
+            cancelled_device_hours=v[3],
+        )
+        for key, v in sums.items()
+    ]
+    rows.sort(key=lambda row: (row.name, "" if row.id is None else str(row.id)))
+    return rows
+
+
+def rollup_activity_by_group(
+    by_user: list[ActivityReportRow],
+    user_groups: dict[uuid.UUID, list[tuple[uuid.UUID, str]]],
+) -> list[ActivityReportRow]:
+    """The activity section's group rows (OPS-REPORT-20): each user's sums added to
+    every group the user is in, and a user in none to `Ungrouped`, exactly as
+    `rollup_by_group` rolls the hours (OPS-REPORT-5); in display-name order."""
+    sums: dict[uuid.UUID | None, list[int]] = {}
+    names: dict[uuid.UUID | None, str] = {None: "Ungrouped"}
+    for row in by_user:
+        groups = user_groups.get(row.id) or [(None, "Ungrouped")]
+        for gid, gname in groups:
+            total = sums.setdefault(gid, [0, 0, 0, 0])
+            total[0] += row.active_device_hours
+            total[1] += row.reserved_device_hours
+            total[2] += row.declared_long_running_device_hours
+            total[3] += row.cancelled_device_hours
+            names.setdefault(gid, gname)
+    return _activity_rows(sums, names)
+
+
+def device_names_from_fleet(fleet_devices: list[dict] | None) -> dict[uuid.UUID, str]:
+    """Inventory's device names by id, from the fleet device list; empty when
+    inventory could not answer. An entry without a usable id is skipped."""
+    names: dict[uuid.UUID, str] = {}
+    for d in fleet_devices or []:
+        try:
+            names[uuid.UUID(str(d["id"]))] = str(d.get("name") or "")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+    return names
 
 
 def _build_fleet_section(
@@ -928,7 +1096,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
     """Render one section of a UtilizationReport as CSV text.
 
     Supported sections: "user", "device", "fleet", "purpose", "user_purpose",
-    "device_purpose", "purpose_suggested". "template" is a client-side rollup
+    "device_purpose", "purpose_suggested", "activity". "template" is a client-side rollup
     because it requires joining against the inventory service. "fleet"
     requires report.fleet to be populated; the route turns an unpopulated
     fleet into a 503 before calling this. The purpose sections (issue #646
@@ -1027,6 +1195,43 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
         writer.writerow(["purpose_category", "reservations", "device_hours"])
         for b in report.by_purpose_suggested:
             writer.writerow([b.purpose_category, b.reservations, f"{b.device_hours:.4f}"])
+    elif section == "activity":
+        # Issue #1946, OPS-REPORT-22: the user rows, then the group rows, then the
+        # device rows, each in the section's own order. `name` is free text (an owner
+        # name, a group name, a device name) and is neutralized; the Ungrouped row has
+        # an empty id.
+        writer.writerow(
+            [
+                "scope",
+                "id",
+                "name",
+                "active_device_hours",
+                "reserved_device_hours",
+                "declared_long_running_device_hours",
+                "of_which_cancelled_device_hours",
+            ]
+        )
+        activity = report.activity
+        scoped = []
+        if activity is not None:
+            scoped = [
+                ("user", activity.by_user),
+                ("group", activity.by_group),
+                ("device", activity.by_device),
+            ]
+        for scope, rows in scoped:
+            for row in rows:
+                writer.writerow(
+                    [
+                        scope,
+                        "" if row.id is None else str(row.id),
+                        csv_safe_cell(row.name),
+                        f"{row.active_device_hours:.4f}",
+                        f"{row.reserved_device_hours:.4f}",
+                        f"{row.declared_long_running_device_hours:.4f}",
+                        f"{row.cancelled_device_hours:.4f}",
+                    ]
+                )
     else:
         raise ValueError(f"Unsupported CSV section: {section}")
     return buf.getvalue()

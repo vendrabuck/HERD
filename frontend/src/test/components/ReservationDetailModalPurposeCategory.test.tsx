@@ -62,6 +62,9 @@ vi.mock("@/api/reservations", () => ({
   // Issue #1331: the modal reads the reservation by id; no answer here, so it
   // shows the snapshot prop these tests drive.
   useReservation: () => ({ data: undefined }),
+  // The activity figure (issue #1946) is driven through the real hook in
+  // ActivitySection.test.tsx.
+  useReservationActivity: () => ({ data: undefined, isLoading: false, isError: false }),
 }));
 // The reservation lock (issue #1799) is driven through the Reservations page
 // in src/test/removal/; stub it here for the same no-QueryClient reason.

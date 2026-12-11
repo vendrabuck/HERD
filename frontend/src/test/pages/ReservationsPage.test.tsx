@@ -184,7 +184,7 @@ describe("ReservationsPage", () => {
     expect(screen.getByText("fw test", ROW_PURPOSE)).toBeInTheDocument();
   });
 
-  it("marks a declared long-running test beside the status, in that row only (issue #1943)", async () => {
+  it("marks a declared long-running test beside the activity figure, in that row only (issues #1943, #1946)", async () => {
     const declared = {
       ...RESERVATION,
       long_running_declared_at: "2026-06-01T08:30:00Z",
@@ -221,8 +221,13 @@ describe("ReservationsPage", () => {
         "tr",
       ) as HTMLElement;
     const declaredRow = await row("11111111");
-    expect(within(declaredRow).getByText("Long-running test", { exact: true })).toBeInTheDocument();
+    const badge = within(declaredRow).getByText("Long-running test", { exact: true });
     expect(within(declaredRow).getByText("ACTIVE")).toBeInTheDocument();
+    // Beside the figure, in the Activity cell, not beside the status.
+    const activityColumn = screen
+      .getAllByRole("columnheader")
+      .findIndex((th) => th.textContent === "Activity");
+    expect(badge.closest("td")).toBe(declaredRow.querySelectorAll("td")[activityColumn]);
     expect(within(await row("22222222")).queryByText("Long-running test")).toBeNull();
     expect(within(await row("33333333")).getByText("Long-running test", { exact: true })).toBeInTheDocument();
     expect(within(await row("44444444")).getByText("Long-running test", { exact: true })).toBeInTheDocument();

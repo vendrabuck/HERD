@@ -484,6 +484,19 @@ class DynamicRequestResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ReservationActivitySummary(BaseModel):
+    """The figures `GET /` puts on each item it lists (issue #1946, RES-ACTIVITY-11):
+    reserved and active device-hours through HERD, computed by RES-ACTIVITY-7's one
+    definition, so they equal `GET /{id}/activity`'s. `measured` false means both are
+    0. No field names a user or ranks anything."""
+
+    since: datetime | None
+    measured: bool
+    reserved_device_hours: int
+    active_device_hours: int
+    scope: str
+
+
 class ReservationResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
@@ -529,6 +542,9 @@ class ReservationResponse(BaseModel):
     # Carried wherever a reservation is answered, as `purpose` is.
     long_running_declared_at: datetime | None = None
     long_running_note: str | None = None
+    # Reserved and active device-hours (issue #1946, RES-ACTIVITY-11): filled only by
+    # GET /, for every item it lists; null on every other route, the calendar included.
+    activity: ReservationActivitySummary | None = None
 
     model_config = {"from_attributes": True}
 
@@ -748,6 +764,37 @@ class FleetSection(BaseModel):
     devices: list[FleetDeviceBucket]
 
 
+class ActivityReportRow(BaseModel):
+    """One user, group, or device of the report's activity section (issue #1946,
+    OPS-REPORT-18 to OPS-REPORT-21). Each figure is a sum over the row's reservations,
+    never an average of ratios: `reserved_device_hours` R, `active_device_hours` A,
+    `declared_long_running_device_hours` (the R of those with a declared long-running
+    test), and `cancelled_device_hours` (shown as "Of which cancelled": the part of R
+    that belongs to CANCELLED reservations, each counted up to the earlier of its
+    booked end and its recorded cancel, possibly held without ever being activated;
+    a part of R, never to be added to it). `id` is null only for the `Ungrouped`
+    group."""
+
+    id: uuid.UUID | None
+    name: str
+    active_device_hours: int
+    reserved_device_hours: int
+    declared_long_running_device_hours: int
+    cancelled_device_hours: int
+
+
+class ActivityReportSection(BaseModel):
+    """The report's activity section: since when the ledger counts, the fixed scope
+    sentence, and the rows by user, group, and device, each list in display-name order
+    (code point order, then id), never by a figure (OPS-REPORT-21)."""
+
+    since: datetime | None
+    scope: str
+    by_user: list[ActivityReportRow] = []
+    by_group: list[ActivityReportRow] = []
+    by_device: list[ActivityReportRow] = []
+
+
 class UtilizationReport(BaseModel):
     window_start: datetime
     window_end: datetime
@@ -785,6 +832,9 @@ class UtilizationReport(BaseModel):
     # transit_* fields are all zero (phase-1 semantics). Lets a consumer tell
     # which semantics a given report carries without re-reading the request.
     transit_included: bool = True
+    # Reserved against active device-hours through HERD (issue #1946, OPS-REPORT-18).
+    # Optional so a report built before the section existed still parses.
+    activity: ActivityReportSection | None = None
 
 
 class DeviceActivity(BaseModel):
