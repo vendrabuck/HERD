@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -29,6 +29,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
+import { AVAILABILITY_TIMEOUT_MS } from "@/api/reservations";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -838,6 +839,61 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     expect(screen.queryByText("None of the 2 devices is booked in this window.")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2030-03-01T13:00" } });
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+
+  // Issue #1971: a check that never answers fails at the client bound like any
+  // other failed check, with Retry, instead of checking for as long as the
+  // dialog stays open. Only setTimeout and clearTimeout are faked, and the
+  // clock moves only when the test moves it. `until` moves it by `step`
+  // milliseconds a turn: 0 while the bound is being counted, 1 once it has
+  // passed, since a zero-delay timer set while timers run (the query's
+  // notification of its observers) is due one millisecond later under fake
+  // timers.
+  it("a check that never answers says it is checking until the bound, then that it failed, and Retry asks again", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const until = async (done: () => boolean, step: number) => {
+      for (let i = 0; i < 200 && !done(); i++) {
+        await act(() => vi.advanceTimersByTimeAsync(step));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+      expect(done()).toBe(true);
+    };
+    const failure =
+      "Could not check availability for this window. The server did not answer. You can still save; the server checks the devices when you do.";
+    let calls = 0;
+    let answerNext = false;
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as Body;
+        if (!answerNext) return new Promise<never>(() => {});
+        return HttpResponse.json(answerBody(body, {}));
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+      fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+      await until(() => calls === 1, 0);
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_TIMEOUT_MS - 1));
+      await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+      expect(screen.queryByText(failure)).not.toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await until(() => screen.queryByText(failure) !== null, 1);
+      expect(screen.queryByText("Checking availability...")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+
+      answerNext = true;
+      fireEvent.click(screen.getByRole("button", { name: "Retry checking availability" }));
+      await until(() => screen.queryByText("None of the 2 devices is booked in this window.") !== null, 1);
+      expect(calls).toBe(2);
+      expect(screen.queryByText(failure)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an older server's plain 409 keeps the sentence toast and lists nothing", async () => {
