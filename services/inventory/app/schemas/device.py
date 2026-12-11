@@ -121,6 +121,10 @@ class DeviceResponse(BaseModel):
     modified_by_name: str | None = None
     poll_interval_seconds: int | None = None
     resolved_poll_interval_seconds: int | None = None
+    # The dynamic-request id a dynamic-instance device was created for (INV-DYN-11),
+    # null for every other device. Reservations reads it to judge an instance device
+    # held by the booking that requested it from the moment it exists (issue #1964).
+    request_id: uuid.UUID | None = None
 
     model_config = {"from_attributes": True}
 

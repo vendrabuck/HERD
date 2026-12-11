@@ -82,8 +82,49 @@ async def client():
     app.dependency_overrides.clear()
 
 
+class SystemInventory:
+    """`_fetch_devices_best_effort`, inventory's internal per-device read, for the
+    callback tests (issue #1964): the success callback reads every reported device
+    before its gate. Each device answers what its test stated with `answer`; a read of
+    a device no test stated answers a failed read and fails the test at teardown, so
+    no test passes by way of the unread-so-exclusive path without saying so, and no
+    test sends a request to a real inventory host."""
+
+    def __init__(self):
+        self.answers: dict[str, dict] = {}
+        self.unstated: list[str] = []
+
+    def answer(self, *device_ids, exclusive=True, request_id=None):
+        for device_id in device_ids:
+            key = str(uuid.UUID(str(device_id)))
+            self.answers[key] = {
+                "id": key,
+                "exclusive": exclusive,
+                "request_id": None if request_id is None else str(request_id),
+            }
+
+    async def __call__(self, device_ids):
+        out: list[dict | BaseException] = []
+        for device_id in device_ids:
+            key = str(device_id)
+            if key in self.answers:
+                out.append(dict(self.answers[key]))
+            else:
+                self.unstated.append(key)
+                out.append(RuntimeError("no answer stated for this device"))
+        return out
+
+
 @pytest.fixture
-async def internal_client(monkeypatch):
+def system_inventory():
+    inventory = SystemInventory()
+    with patch("app.services.reservation_service._fetch_devices_best_effort", new=inventory):
+        yield inventory
+    assert inventory.unstated == [], "a device was read that the test stated no answer for"
+
+
+@pytest.fixture
+async def internal_client(monkeypatch, system_inventory):
     monkeypatch.setattr("app.routers.reservations.settings.internal_api_token", INTERNAL_TOKEN)
     app.dependency_overrides[get_db] = override_get_db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -420,7 +461,7 @@ async def test_neither_device_nor_dynamic_request_422_wording(client):
     )
 
 
-async def test_dynamic_only_callback_success_attaches_instances(internal_client):
+async def test_dynamic_only_callback_success_attaches_instances(internal_client, system_inventory):
     """A success callback activates a dynamic-only reservation and attaches the
     materialized instance device ids (the reservation started with none)."""
     rid = await _insert_reservation(
@@ -430,6 +471,8 @@ async def test_dynamic_only_callback_success_attaches_instances(internal_client)
     )
     inst_a = str(uuid.uuid4())
     inst_b = str(uuid.uuid4())
+    # Two plain exclusive devices: no other reservation holds either.
+    system_inventory.answer(inst_a, inst_b)
     fork_mock = AsyncMock()
     with patch(
         "app.services.reservation_service._create_reservation_fork_best_effort",
@@ -634,11 +677,12 @@ async def test_callback_unknown_reservation_404(internal_client):
 # --- Provision-result callback: success ---------------------------------------
 
 
-async def test_callback_success_activates_and_attaches_devices(internal_client):
+async def test_callback_success_activates_and_attaches_devices(internal_client, system_inventory):
     rid = await _insert_reservation(
         ReservationStatus.PENDING_PROVISION, dynamic_template_ids=[TEMPLATE_ID]
     )
     dyn_device = str(uuid.uuid4())
+    system_inventory.answer(DEVICE_A, dyn_device)
     fork_mock = AsyncMock()
     with patch(
         "app.services.reservation_service._create_reservation_fork_best_effort",
@@ -666,11 +710,12 @@ async def test_callback_success_activates_and_attaches_devices(internal_client):
     assert set(payload["device_ids"]) == {DEVICE_A, dyn_device}
 
 
-async def test_callback_repeat_success_is_noop(internal_client):
+async def test_callback_repeat_success_is_noop(internal_client, system_inventory):
     rid = await _insert_reservation(
         ReservationStatus.PENDING_PROVISION, dynamic_template_ids=[TEMPLATE_ID]
     )
     dyn_device = str(uuid.uuid4())
+    system_inventory.answer(DEVICE_A, dyn_device)
     body = {"succeeded": True, "device_ids": [dyn_device], "error": None}
     with patch(
         "app.services.reservation_service._create_reservation_fork_best_effort",
@@ -694,7 +739,9 @@ async def test_callback_repeat_success_is_noop(internal_client):
     assert len(res.device_ids) == 2
 
 
-async def test_callback_success_with_repeated_device_ids_attaches_each_once(internal_client):
+async def test_callback_success_with_repeated_device_ids_attaches_each_once(
+    internal_client, system_inventory
+):
     """RES-DYN-7 (issue #1533): a success callback whose device_ids repeat a new id
     and repeat the already-booked DEVICE_A answers 200 applied, lands ACTIVE, and
     attaches each id once: the stored set, the reservation.created payload, and
@@ -711,6 +758,7 @@ async def test_callback_success_with_repeated_device_ids_attaches_each_once(inte
     )
     inst_1 = str(uuid.uuid4())
     inst_2 = str(uuid.uuid4())
+    system_inventory.answer(DEVICE_A, inst_1, inst_2)
     reported = [inst_1, inst_1, DEVICE_A, inst_2, inst_1, DEVICE_A, inst_2]
     fork_mock = AsyncMock()
     with patch(
@@ -777,7 +825,9 @@ async def _post_success(internal_client, rid, device_ids, fork_mock):
 
 
 @pytest.mark.parametrize("kind", _SPELLING_KINDS)
-async def test_callback_success_attaches_each_spelling_of_one_id_once(internal_client, kind):
+async def test_callback_success_attaches_each_spelling_of_one_id_once(
+    internal_client, kind, system_inventory
+):
     """RES-DYN-7 (issue #1552): the new instance id N sent canonically and again in
     `kind`, and the held DEVICE_A sent in `kind`, answers 200 applied, lands ACTIVE,
     and holds DEVICE_A and N once each, in the row, the reservation.created payload,
@@ -787,6 +837,7 @@ async def test_callback_success_attaches_each_spelling_of_one_id_once(internal_c
         ReservationStatus.PENDING_PROVISION, dynamic_template_ids=[TEMPLATE_ID]
     )
     new_id = str(uuid.uuid4())
+    system_inventory.answer(DEVICE_A, new_id)
     reported = [new_id, _spellings(new_id)[kind], _spellings(DEVICE_A)[kind]]
     fork_mock = AsyncMock()
 
@@ -804,13 +855,16 @@ async def test_callback_success_attaches_each_spelling_of_one_id_once(internal_c
     assert sorted(str(d) for d in fork_mock.await_args.kwargs["member_device_ids"]) == expected
 
 
-async def test_callback_success_attaches_every_spelling_together_once(internal_client):
+async def test_callback_success_attaches_every_spelling_together_once(
+    internal_client, system_inventory
+):
     """All spellings of a new id and of the held DEVICE_A in one body attach each id
     once (RES-DYN-7, issue #1552)."""
     rid = await _insert_reservation(
         ReservationStatus.PENDING_PROVISION, dynamic_template_ids=[TEMPLATE_ID]
     )
     new_id = str(uuid.uuid4())
+    system_inventory.answer(DEVICE_A, new_id)
     reported = [*_spellings(DEVICE_A).values(), *_spellings(new_id).values()]
 
     resp = await _post_success(internal_client, rid, reported, AsyncMock())
@@ -1266,7 +1320,9 @@ async def test_claim_provision_transition_is_single_winner():
     assert (await _get_reservation(rid)).status == ReservationStatus.ACTIVE
 
 
-async def test_success_callback_loses_race_to_backstop_is_clean_noop(internal_client):
+async def test_success_callback_loses_race_to_backstop_is_clean_noop(
+    internal_client, system_inventory
+):
     """A success callback that reads PENDING_PROVISION but reaches its conditional
     write after the timeout backstop already committed FAILED must be a clean
     no-op: applied=False, status stays FAILED, no reservation.created event, no
@@ -1294,6 +1350,7 @@ async def test_success_callback_loses_race_to_backstop_is_clean_noop(internal_cl
 
     fork_mock = AsyncMock()
     dyn_device = str(uuid.uuid4())
+    system_inventory.answer(dyn_device)
     with (
         patch.object(svc, "_claim_provision_transition", new=racing_claim),
         patch(

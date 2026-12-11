@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -170,11 +170,13 @@ def _optional_list_of(value: object, item_type: type) -> bool:
 def _usable_device_record(entry: object) -> bool:
     """Whether one device record from inventory carries every field the create and
     PATCH checks read, each of the declared type (`DeviceResponse`): `id` a UUID
-    string, `topology_type` a known topology type, `name` and `status` strings, and
-    `exclusive`, when present, a boolean (issue #1577)."""
+    string, `topology_type` a known topology type, `name` and `status` strings,
+    `exclusive`, when present, a boolean (issue #1577), and `request_id`, when present,
+    null or a UUID string (issue #1964)."""
     if not isinstance(entry, dict):
         return False
     topology_type = entry.get("topology_type")
+    request_id = entry.get("request_id")
     return (
         _is_uuid_text(entry.get("id"))
         and isinstance(topology_type, str)
@@ -182,7 +184,15 @@ def _usable_device_record(entry: object) -> bool:
         and isinstance(entry.get("name"), str)
         and isinstance(entry.get("status"), str)
         and isinstance(entry.get("exclusive", True), bool)
+        and (request_id is None or _is_uuid_text(request_id))
     )
+
+
+def _instance_request_ids(devices: Iterable[dict]) -> dict[str, uuid.UUID]:
+    """The dynamic-request id of each instance device among `devices` (inventory
+    records, checked by `_usable_device_record`), keyed by the device id's text as
+    inventory wrote it; a device without one is left out (RES-CONFLICT-9)."""
+    return {str(d["id"]): uuid.UUID(d["request_id"]) for d in devices if d.get("request_id")}
 
 
 def _read_device_batch(resp) -> list[dict]:
@@ -1792,7 +1802,7 @@ async def _overlapping_device_ids(
     *,
     exclude_id: uuid.UUID | None = None,
 ) -> set[uuid.UUID]:
-    """The conflict predicate (RES-CONFLICT-1), the first of `device_holds`'s two
+    """The conflict predicate (RES-CONFLICT-1), the first of `device_holds`'s
     statements (RES-CONFLICT-7, issue #1939): those of `device_ids` that belong to a
     reservation in PENDING, PENDING_PROVISION, or ACTIVE (not `exclude_id`) whose
     window overlaps the half-open [start_time, end_time).
@@ -1829,7 +1839,7 @@ async def _holding_windows(
     *,
     exclude_id: uuid.UUID | None = None,
 ) -> list[HoldingWindow]:
-    """The span read under the conflict check, the second of `device_holds`'s two
+    """The span read under the conflict check, the last of `device_holds`'s
     statements (RES-CONFLICT-7, issue #1939).
 
     One statement, not recursive: every window of one of `device_ids` held by a
@@ -1840,7 +1850,7 @@ async def _holding_windows(
     reservation_devices; start_time, end_time, and status on reservations). What it
     returns is bounded by the devices asked and the span; unlike a recursive read, it
     never follows a run past the span. `device_holds` passes only the devices the
-    overlap read named busy.
+    overlap read or the instance read named busy.
     """
     requested = sorted({uuid.UUID(str(d)) for d in device_ids}, key=str)
     if not requested:
@@ -1876,6 +1886,60 @@ async def _holding_windows(
     ]
 
 
+async def _instance_holding_windows(
+    db: AsyncSession,
+    instance_request_ids: Mapping[uuid.UUID, uuid.UUID],
+    read_from: datetime | None,
+    read_until: datetime | None,
+    *,
+    exclude_id: uuid.UUID | None = None,
+) -> list[HoldingWindow]:
+    """The holds instance devices have before their provision result attaches them
+    (RES-CONFLICT-9, issue #1964): one window per entry of `instance_request_ids`
+    (device id to the dynamic-request id inventory answered for it) whose request
+    belongs to a reservation in PENDING, PENDING_PROVISION, or ACTIVE (not
+    `exclude_id`) whose window intersects the half-open [read_from, read_until) (a
+    None bound is no bound): that reservation's window, on that device.
+
+    One statement over the reservation_dynamic_requests join to reservations, its
+    primary key and the reservations indexes available to it, however many devices
+    are asked about. A request whose reservation has ended, or that no reservation
+    has, gives no window.
+    """
+    by_request = {request: device for device, request in instance_request_ids.items()}
+    if not by_request:
+        return []
+    query = (
+        select(
+            ReservationDynamicRequest.id.label("request_id"),
+            Reservation.id.label("reservation_id"),
+            Reservation.start_time,
+            Reservation.end_time,
+        )
+        .join(Reservation, Reservation.id == ReservationDynamicRequest.reservation_id)
+        .where(
+            ReservationDynamicRequest.id.in_(sorted(by_request, key=str)),
+            Reservation.status.in_(_WINDOW_HOLDING_STATUSES),
+        )
+    )
+    if read_until is not None:
+        query = query.where(Reservation.start_time < read_until)
+    if read_from is not None:
+        query = query.where(Reservation.end_time > read_from)
+    if exclude_id is not None:
+        query = query.where(Reservation.id != exclude_id)
+    rows = (await db.execute(query)).all()
+    return [
+        HoldingWindow(
+            device_id=by_request[uuid.UUID(str(row.request_id))],
+            reservation_id=row.reservation_id,
+            start_time=to_utc_instant(row.start_time),
+            end_time=to_utc_instant(row.end_time),
+        )
+        for row in rows
+    ]
+
+
 async def device_holds(
     db: AsyncSession,
     device_ids: list[uuid.UUID],
@@ -1884,6 +1948,7 @@ async def device_holds(
     *,
     exclusive_device_ids: set[str] | None,
     exclude_id: uuid.UUID | None = None,
+    instance_request_ids: Mapping[str, uuid.UUID] | None = None,
 ) -> list[DeviceHolds]:
     """What holds each requested device over [start_time, end_time), one entry per
     distinct device in request order (issue #1939).
@@ -1893,25 +1958,35 @@ async def device_holds(
     `exclusive_device_ids` are judged (every device when it is None); a non-exclusive
     device is never busy (RES-CONFLICT-3).
 
-    At most two statements, neither recursive, however many devices are asked about.
-    The first, `_overlapping_device_ids`, is the conflict predicate itself and names
-    the busy devices; when it names none, the answer is every device free and nothing
-    else is read, so a free device costs what the conflict check cost before #1939.
-    The second, `_holding_windows`, reads the windows of the named devices only, over
-    the span `holding_read_range` gives, and joins them into runs. The span contains
-    the window, so a named device has a run that meets the window unless the ledger
-    changed between the two statements.
+    A judged device named in `instance_request_ids` (its id's text to the
+    dynamic-request id inventory answered for it) is also held by the reservation
+    that request belongs to, over that reservation's window, while it is in
+    RES-CONFLICT-1's statuses and is not `exclude_id`, whether or not its provision
+    result has attached the device yet (RES-CONFLICT-9, issue #1964). Those windows
+    join the device's ledger windows; one reservation's window is counted once.
 
-    It can: each statement sees what was committed when it began (READ COMMITTED). On
-    create, PATCH-add, and the PATCH extension the caller holds the devices' advisory
-    locks (`_claim_device_windows`), so no other of those three writers books or
-    widens a hold on them in between, but nothing stops a holding reservation from
-    being cancelled or ending meanwhile, or a provision result from attaching an
-    instance device (it takes no lock), and `POST /availability` holds no device lock
-    at all. A named
-    device whose second read finds no window that meets the window is answered free,
+    At most two statements, neither recursive, however many devices are asked about,
+    and one more when a judged device carries a dynamic-request id. The first,
+    `_overlapping_device_ids`, is the conflict predicate itself and names the busy
+    devices. When a judged device carries a request id, `_instance_holding_windows`
+    reads the windows those requests hold over the span `holding_read_range` gives,
+    and names busy every device whose window there overlaps the window. When neither
+    names a device, the answer is every device free and nothing else is read, so a
+    free device costs what the conflict check cost before #1939. The last,
+    `_holding_windows`, reads the ledger windows of the named devices only, over the
+    same span, and the windows are joined into runs. The span contains the window, so
+    a named device has a run that meets the window unless the ledger changed between
+    the statements.
+
+    It can: each statement sees what was committed when it began (READ COMMITTED). The
+    booking writers (create, PATCH-add, the PATCH extension, and the provision result
+    attaching instance devices) hold the devices' advisory locks
+    (`_claim_device_windows`), so no other of those writers books or widens a hold on
+    them in between, but nothing stops a holding reservation from being cancelled or
+    ending meanwhile, and `POST /availability` holds no device lock at all. A named
+    device whose last read finds no window that meets the window is answered free,
     with no runs, as a single read after the change would answer it. A device the
-    first read did not name is answered free whatever was committed after it.
+    first reads did not name is answered free whatever was committed after them.
 
     Inside the span the runs are exact: a run that meets the window ends where it ends
     in truth when that is before the span's end (a window that continued it would
@@ -1929,13 +2004,34 @@ async def device_holds(
         db, exclusive, start_time, end_time, exclude_id=exclude_id
     )
     read_from, read_until = holding_read_range(start_time, end_time)
+    instance_requests = {
+        d: instance_request_ids[str(d)]
+        for d in exclusive
+        if instance_request_ids and str(d) in instance_request_ids
+    }
+    instance_windows = (
+        await _instance_holding_windows(
+            db, instance_requests, read_from, read_until, exclude_id=exclude_id
+        )
+        if instance_requests
+        else []
+    )
+    named |= {
+        w.device_id for w in instance_windows if w.start_time < end_time and w.end_time > start_time
+    }
     windows: dict[uuid.UUID, list[HoldingWindow]] = {}
     busy_devices = [d for d in exclusive if d in named]
     if busy_devices:
-        for w in await _holding_windows(
+        counted: set[tuple[uuid.UUID, uuid.UUID]] = set()
+        ledger = await _holding_windows(
             db, busy_devices, read_from, read_until, exclude_id=exclude_id
-        ):
-            windows.setdefault(w.device_id, []).append(w)
+        )
+        for w in [*ledger, *(w for w in instance_windows if w.device_id in named)]:
+            # A request's reservation that already holds the device in the ledger is
+            # one holder, not two.
+            if (w.device_id, w.reservation_id) not in counted:
+                counted.add((w.device_id, w.reservation_id))
+                windows.setdefault(w.device_id, []).append(w)
     judged = set(exclusive)
     return [
         DeviceHolds(
@@ -1955,6 +2051,7 @@ async def _check_conflicts(
     end_time: datetime,
     exclude_id: uuid.UUID | None = None,
     exclusive_device_ids: set[str] | None = None,
+    instance_request_ids: Mapping[str, uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
     """Return the requested device ids, in request order, that a booking of
     [start_time, end_time) conflicts on: the devices `device_holds` answers as busy.
@@ -1969,20 +2066,35 @@ async def _check_conflicts(
         end_time,
         exclusive_device_ids=exclusive_device_ids,
         exclude_id=exclude_id,
+        instance_request_ids=instance_request_ids,
     )
     return [h.device_id for h in holds if not h.free]
 
 
-async def exclusive_device_ids_or_all(device_ids: list[uuid.UUID], token: str) -> set[str]:
-    """The exclusive devices among `device_ids`, read from inventory with the caller's
-    token; every one of them when inventory cannot say (any failure of the read, a
-    device missing from its answer included), so a device is never judged
-    non-exclusive on a guess (RES-PATCH-4, issue #1939)."""
+@dataclass(frozen=True)
+class JudgedDevices:
+    """What a window judgement needs to know about its devices from inventory: which
+    are exclusive (RES-CONFLICT-3) and the dynamic-request id of each instance device
+    (RES-CONFLICT-9)."""
+
+    exclusive_device_ids: set[str]
+    instance_request_ids: dict[str, uuid.UUID]
+
+
+async def judged_devices_or_all_exclusive(device_ids: list[uuid.UUID], token: str) -> JudgedDevices:
+    """The exclusive devices among `device_ids` and the instance devices' request ids,
+    read from inventory with the caller's token. When inventory cannot say (any
+    failure of the read, a device missing from its answer included) every device is
+    judged exclusive, so a device is never judged non-exclusive on a guess (RES-PATCH-4,
+    issue #1939), and no request id is known (RES-CONFLICT-9)."""
     try:
         devices = await _fetch_devices(device_ids, token)
     except Exception:
-        return {str(d) for d in device_ids}
-    return {str(d["id"]) for d in devices if d.get("exclusive", True)}
+        return JudgedDevices({str(d) for d in device_ids}, {})
+    return JudgedDevices(
+        {str(d["id"]) for d in devices if d.get("exclusive", True)},
+        _instance_request_ids(devices),
+    )
 
 
 def _devices_gone(resp, sent: list[uuid.UUID]) -> set[uuid.UUID]:
@@ -2160,7 +2272,8 @@ async def _acquire_device_locks(db: AsyncSession, device_ids: list[uuid.UUID]) -
 class WindowClaim:
     """One hold a booking writer is about to create or widen: `device_ids` over the
     half-open [start_time, end_time), judged as `_assert_no_window_conflicts` judges
-    it (issue #1952)."""
+    it (issue #1952), with the instance devices' request ids inventory answered
+    (RES-CONFLICT-9, issue #1964)."""
 
     device_ids: list[uuid.UUID]
     start_time: datetime
@@ -2168,13 +2281,14 @@ class WindowClaim:
     exclusive_device_ids: set[str] | None
     exclude_id: uuid.UUID | None = None
     window_label: str = "requested window"
+    instance_request_ids: Mapping[str, uuid.UUID] | None = None
 
 
 async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> None:
-    """The ONE gate of the booking writers (RES-CONFLICT-4, issue #1952): create,
-    PATCH-add, and the PATCH end-time extension. One writer widens a hold outside it:
-    `apply_provision_result`, attaching a dynamic booking's materialized instance
-    devices to its row, takes no device lock and judges no window.
+    """The ONE gate of the booking writers (RES-CONFLICT-4, issues #1952 and #1964):
+    create, PATCH-add, the PATCH end-time extension, and `apply_provision_result`
+    attaching a dynamic booking's materialized instance devices to its row. No other
+    writer creates or widens a hold.
 
     First the advisory lock of every device any claim names, in ONE sorted pass
     (`_acquire_device_locks`); then each claim is judged in order by
@@ -2184,7 +2298,9 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
     no other writer of those devices reads the ledger between this check and that
     commit. One pass over the union keeps the order global: two passes (an
     extension's devices, then an add's) could each wait on a device the other pass
-    of a crossing writer holds.
+    of a crossing writer holds. Every caller takes this before any reservation row
+    lock of its own (a PATCH's re-read, a status compare-and-swap), so no transaction
+    waits on a device lock while it holds a row lock.
     """
     await _acquire_device_locks(db, [d for claim in claims for d in claim.device_ids])
     for claim in claims:
@@ -2196,7 +2312,192 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
             exclusive_device_ids=claim.exclusive_device_ids,
             exclude_id=claim.exclude_id,
             window_label=claim.window_label,
+            instance_request_ids=claim.instance_request_ids,
         )
+
+
+async def _report_overlaps_after_exclusive_flip(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    claims: list[WindowClaim],
+    read_exclusive: Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]],
+) -> None:
+    """After a booking writer committed, report every hold it may have made over
+    another reservation's on a device that became exclusive after the writer read it
+    as shared (RES-CONFLICT-10, issue #1965). Advice about a commit that already
+    happened: it changes no row and raises no `Exception`.
+
+    Each writer reads which devices are exclusive before it takes their locks, so it
+    can judge shared a device made exclusive since, and commit a window over another
+    writer's. The devices each claim judged shared are read again (`read_exclusive`
+    answers the ids inventory now calls exclusive and the ids it could not read).
+    For each claim, every device now read exclusive is looked up in the ledger over
+    the claim's window, and each other reservation in RES-CONFLICT-1's statuses
+    holding it there is logged at WARNING as `reservation_exclusive_hold_overlap`,
+    naming both reservations and the device. Nothing is undone. A device the read
+    again could not read is not judged: when `read_exclusive` raises an `Exception`
+    (every asked device is then unread) or answers some devices unread, one WARNING
+    record `reservation_exclusive_recheck_failed` carries `reservation_id` and
+    `device_ids`, the unread devices' ids, and no `error_class`. A claim that judged
+    every device exclusive reads nothing.
+
+    Each writer calls this as its LAST step, after every step it owes (a create's
+    inventory status write, activation, and fork; a PATCH's added-device hold,
+    removed-device release, and fork prune; the provision result's fork), so nothing
+    here can skip one. Any other `Exception` raised in it (the ledger lookup's, a log
+    call's) is caught and logged once at WARNING as
+    `reservation_exclusive_recheck_failed` with a fixed message naming the reservation
+    and the exception's class name, and with `reservation_id` and `error_class` (that
+    class name): nothing else of the exception. The writer's answer stands. A
+    cancellation (`asyncio.CancelledError`, not an `Exception`) propagates as it
+    always does; since every step of the writer is already done, it can only cut the
+    report short. The lookup runs in a session of
+    its own on the writer's bind, never the writer's session: a failed statement
+    cannot leave the writer's session unusable or expire the row it answers with, and
+    the `async with` block closes that session, ending its transaction, on every exit.
+
+    Why the writer that commits second is the one that sees the pair: two writers of
+    one device serialize on its lock, so the second takes it after the first
+    committed. A second writer that read the device exclusive judges it under the
+    lock and refuses the first's window; so a pair that stands was committed second
+    by a writer that read the device shared, and its read again, made after both
+    commits and after the device became exclusive, finds the device exclusive and the
+    other window in the ledger.
+    """
+    try:
+        await _report_overlaps(db, reservation_id, claims, read_exclusive)
+    except Exception as exc:
+        logger.warning(
+            "Reservation %s: the check for holds over a device made exclusive after it "
+            "was judged shared did not complete (%s)",
+            reservation_id,
+            type(exc).__name__,
+            extra={
+                "action": "reservation_exclusive_recheck_failed",
+                "reservation_id": str(reservation_id),
+                "error_class": type(exc).__name__,
+            },
+        )
+
+
+async def _report_overlaps(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    claims: list[WindowClaim],
+    read_exclusive: Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]],
+) -> None:
+    """The body of `_report_overlaps_after_exclusive_flip`, which guards it."""
+    judged_shared = [
+        (
+            claim,
+            [
+                d
+                for d in dict.fromkeys(claim.device_ids)
+                if claim.exclusive_device_ids is not None
+                and str(d) not in claim.exclusive_device_ids
+            ],
+        )
+        for claim in claims
+    ]
+    asked = list(dict.fromkeys(d for _, shared in judged_shared for d in shared))
+    if not asked:
+        return
+    try:
+        exclusive_now, unread = await read_exclusive(asked)
+    except Exception:
+        exclusive_now, unread = set(), {str(d) for d in asked}
+    if unread:
+        logger.warning(
+            "Reservation %s: could not read again whether %d device(s) it judged shared "
+            "are now exclusive",
+            reservation_id,
+            len(unread),
+            extra={
+                "action": "reservation_exclusive_recheck_failed",
+                "reservation_id": str(reservation_id),
+                "device_ids": sorted(unread),
+            },
+        )
+    lookups = [
+        (claim, flipped)
+        for claim, shared in judged_shared
+        if (flipped := [d for d in shared if str(d) in exclusive_now and str(d) not in unread])
+    ]
+    if not lookups:
+        return
+    async with AsyncSession(db.bind, expire_on_commit=False) as own:
+        windows = [
+            w
+            for claim, flipped in lookups
+            for w in await _holding_windows(
+                own, flipped, claim.start_time, claim.end_time, exclude_id=reservation_id
+            )
+        ]
+    for w in windows:
+        logger.warning(
+            "Reservation %s and reservation %s hold device %s over overlapping "
+            "windows: the device became exclusive after reservation %s judged it shared",
+            reservation_id,
+            w.reservation_id,
+            w.device_id,
+            reservation_id,
+            extra={
+                "action": "reservation_exclusive_hold_overlap",
+                "reservation_id": str(reservation_id),
+                "other_reservation_id": str(w.reservation_id),
+                "device_id": str(w.device_id),
+            },
+        )
+
+
+def _exclusive_read_with_token(
+    token: str,
+) -> Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]]:
+    """The read again of `_report_overlaps_after_exclusive_flip` for a writer acting
+    for a user: inventory's device batch with the caller's token. Any failure of the
+    batch leaves every asked device unread."""
+
+    async def read(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
+        try:
+            devices = await _fetch_devices(device_ids, token)
+        except Exception:
+            return set(), {str(d) for d in device_ids}
+        return {str(d["id"]) for d in devices if d.get("exclusive", True)}, set()
+
+    return read
+
+
+async def _judged_as_system(
+    device_ids: list[uuid.UUID],
+) -> tuple[set[str], set[str], dict[str, uuid.UUID]]:
+    """Which of `device_ids` inventory calls exclusive, which could not be read, and
+    the dynamic-request id of each instance device among them (RES-CONFLICT-9), read
+    with the internal token one device at a time (`_fetch_devices_best_effort`). A
+    device is unread on any failure of its read, a device gone included, and when its
+    answer carries a `request_id` that is neither null nor a UUID string."""
+    results = await _fetch_devices_best_effort(device_ids)
+    exclusive: set[str] = set()
+    unread = {str(d) for d in device_ids}
+    request_ids: dict[str, uuid.UUID] = {}
+    for device_id, result in zip(device_ids, results):
+        if not isinstance(result, dict):
+            continue
+        request_id = result.get("request_id")
+        if request_id is not None and not _is_uuid_text(request_id):
+            continue
+        unread.discard(str(device_id))
+        if result.get("exclusive", True):
+            exclusive.add(str(device_id))
+        if request_id is not None:
+            request_ids[str(device_id)] = uuid.UUID(request_id)
+    return exclusive, unread, request_ids
+
+
+async def _exclusive_read_as_system(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
+    """Which of `device_ids` inventory calls exclusive and which could not be read, as
+    `_judged_as_system` reads them."""
+    exclusive, unread, _ = await _judged_as_system(device_ids)
+    return exclusive, unread
 
 
 def _reservation_created_event(reservation: Reservation) -> dict:
@@ -2591,11 +2892,19 @@ async def create_reservation(
             raise ValueError(f"The following devices are not available: {', '.join(unavailable)}")
 
     # 4 and 5. Lock every requested device, then check time-window conflicts (only
-    # for exclusive devices), through the one gate every booking writer passes.
-    await _claim_device_windows(
-        db,
-        [WindowClaim(data.device_ids, data.start_time, data.end_time, exclusive_ids)],
-    )
+    # for exclusive devices), through the one gate every booking writer passes. An
+    # instance device of another live booking is held by it from the moment it
+    # exists (RES-CONFLICT-9).
+    claims = [
+        WindowClaim(
+            data.device_ids,
+            data.start_time,
+            data.end_time,
+            exclusive_ids,
+            instance_request_ids=_instance_request_ids(devices),
+        )
+    ]
+    await _claim_device_windows(db, claims)
 
     # 6. Create reservation as PENDING_PROVISION and commit. The row is visible to
     #    _check_conflicts (step 5 in concurrent creates) immediately, which closes the
@@ -2690,11 +2999,14 @@ async def create_reservation(
             "initial_status": initial_status.value,
         },
     )
-
     # Scheduled-future booking: stop here. No inventory flip, no fork, no
     # reservation.created. The expiration task's activation cycle runs all of
-    # that when start_time arrives (issue #132).
+    # that when start_time arrives (issue #132). The committed hold is reported on
+    # as the last step (RES-CONFLICT-10).
     if is_future:
+        await _report_overlaps_after_exclusive_flip(
+            db, reservation.id, claims, _exclusive_read_with_token(token)
+        )
         return reservation
 
     # 7. Mark exclusive devices as RESERVED in inventory with retry; non-exclusive
@@ -2822,6 +3134,13 @@ async def create_reservation(
             member_device_ids=list(reservation.device_ids),
         )
 
+    # 9. The last step, after every step this create owes: the devices read as shared
+    #    before the lock are read again and a hold over another reservation's on one
+    #    made exclusive since is reported (RES-CONFLICT-10). A create that ended FAILED
+    #    or lost its activation to a cancel returned above: its row holds nothing.
+    await _report_overlaps_after_exclusive_flip(
+        db, reservation.id, claims, _exclusive_read_with_token(token)
+    )
     return reservation
 
 
@@ -2944,6 +3263,25 @@ async def apply_provision_result(
     consumer owns dynamic-instance teardown; the exclusive physical devices are
     released back to AVAILABLE here (the create path's orphaned-RESERVED
     discipline).
+
+    Attaching is a booking write (RES-CONFLICT-4, RES-DYN-11, issue #1964): before
+    its status claim, a success with device ids reads which of them are exclusive
+    and each one's dynamic-request id (the internal route, `_judged_as_system`; a
+    device it cannot read is judged exclusive with no request id) and passes the
+    one gate, `_claim_device_windows`, with the reported ids over the reservation's
+    window, the reservation itself excluded, and those request ids. The device locks
+    come before the row lock the status claim takes. A reported device another
+    reservation in RES-CONFLICT-1's statuses holds over an overlapping window, in
+    the ledger or because the device's request id names one of that reservation's
+    dynamic requests (RES-CONFLICT-9), turns the success into the failure branch:
+    FAILED, nothing attached, reservation.failed staged (so execution tears the
+    instances down), the physical devices released, the fork archived, and
+    `reservation_provision_result_conflict` logged; the answer is applied=True with
+    status FAILED. Under RES-CONFLICT-9 no booking writer can commit a ledger hold of
+    an instance device once it exists, so the ledger case is the backstop for one
+    committed before that rule shipped.
+
+    The report of RES-CONFLICT-10 is the success branch's last step, after the fork.
     """
     reservation = await db.get(Reservation, reservation_id)
     if reservation is None:
@@ -2953,7 +3291,30 @@ async def apply_provision_result(
         # timeout backstop that already moved the row on. No transition, no event.
         return reservation, False
 
-    target = ReservationStatus.ACTIVE if succeeded else ReservationStatus.FAILED
+    claims: list[WindowClaim] = []
+    conflict: WindowConflict | None = None
+    attach = list(dict.fromkeys(device_ids)) if succeeded else []
+    if attach:
+        # Every HTTP call before the gate, which holds the device locks to the commit.
+        exclusive_now, unread, request_ids = await _judged_as_system(attach)
+        claims = [
+            WindowClaim(
+                attach,
+                to_utc_instant(reservation.start_time),
+                to_utc_instant(reservation.end_time),
+                exclusive_now | unread,
+                exclude_id=reservation.id,
+                window_label="reservation's window",
+                instance_request_ids=request_ids,
+            )
+        ]
+        try:
+            await _claim_device_windows(db, claims)
+        except WindowConflict as exc:
+            conflict = exc
+
+    activate = succeeded and conflict is None
+    target = ReservationStatus.ACTIVE if activate else ReservationStatus.FAILED
     # Compare-and-swap the transition (issue #276). If the timeout backstop (or a
     # concurrent callback) committed a terminal status between the db.get above
     # and here, this claim matches zero rows and we lose: reload the winner's
@@ -2964,12 +3325,14 @@ async def apply_provision_result(
         db,
         reservation_id,
         target,
-        ended_at=None if succeeded else datetime.now(timezone.utc),
+        ended_at=None if activate else datetime.now(timezone.utc),
     ):
+        # Ends the transaction, so the device locks the gate took are let go now.
+        await db.rollback()
         await db.refresh(reservation)
         return reservation, False
 
-    if succeeded:
+    if activate:
         # Identity is the UUID, never its spelling (issue #1552): the request
         # schema parses each id, so two spellings of one id, or a spelling of an
         # id the row already holds, attach it at most once.
@@ -3002,6 +3365,11 @@ async def apply_provision_result(
             created_by=str(reservation.user_id),
             member_device_ids=list(reservation.device_ids),
         )
+        # The last step, after the fork: the devices read as shared before the lock,
+        # read again now the attachment is committed (RES-CONFLICT-10).
+        await _report_overlaps_after_exclusive_flip(
+            db, reservation.id, claims, _exclusive_read_as_system
+        )
         return reservation, True
 
     # The CAS already wrote FAILED; stage reservation.failed in the same
@@ -3018,19 +3386,41 @@ async def apply_provision_result(
     )
     await db.commit()
     await db.refresh(reservation)
-    # Execution's `error` is logged only as the class name its documented form
-    # carries (`provisioning failed: <ClassName>`), never as the text it sent.
-    error_class = _provision_error_class(error)
-    logger.error(
-        "Reservation failed by provision result: %s (%s)",
-        reservation_id,
-        error_class or "no class name reported",
-        extra={
-            "action": "reservation_provision_result_failed",
-            "reservation_id": str(reservation_id),
-            "error_class": error_class,
-        },
-    )
+    if conflict is not None:
+        # Ids only: the devices refused and the reservations holding them.
+        logger.error(
+            "Reservation %s failed by its provision result: %d reported device(s) are "
+            "held by another reservation over its window",
+            reservation_id,
+            len(conflict.conflicts),
+            extra={
+                "action": "reservation_provision_result_conflict",
+                "reservation_id": str(reservation_id),
+                "device_ids": [str(h.device_id) for h in conflict.conflicts],
+                "holder_reservation_ids": sorted(
+                    {
+                        str(holder)
+                        for held in conflict.conflicts
+                        for run in held.busy
+                        for holder in run.reservation_ids
+                    }
+                ),
+            },
+        )
+    else:
+        # Execution's `error` is logged only as the class name its documented form
+        # carries (`provisioning failed: <ClassName>`), never as the text it sent.
+        error_class = _provision_error_class(error)
+        logger.error(
+            "Reservation failed by provision result: %s (%s)",
+            reservation_id,
+            error_class or "no class name reported",
+            extra={
+                "action": "reservation_provision_result_failed",
+                "reservation_id": str(reservation_id),
+                "error_class": error_class,
+            },
+        )
     await _release_exclusive_devices_best_effort(
         reservation.id,
         list(reservation.device_ids),
@@ -3351,13 +3741,15 @@ async def _assert_no_window_conflicts(
     exclusive_device_ids: set[str] | None,
     exclude_id: uuid.UUID | None = None,
     window_label: str = "requested window",
+    instance_request_ids: Mapping[str, uuid.UUID] | None = None,
 ) -> None:
     """Refuse with WindowConflict (409) when an exclusive device is booked over the window.
 
-    The ONE window-conflict refusal shared by create, PATCH-add, and the PATCH
-    end-time extension (issue #999): the edit of a device set applies exactly the
-    rule a new booking applies, with the same wording. It reads `device_holds`, the
-    answer `POST /availability` gives, so the two cannot disagree (issue #1939). Every
+    The ONE window-conflict refusal shared by create, PATCH-add, the PATCH end-time
+    extension (issue #999), and the provision result (issue #1964): the edit of a
+    device set applies exactly the rule a new booking applies, with the same wording.
+    It reads `device_holds`, the answer `POST /availability` gives, so the two cannot
+    disagree (issue #1939). Every
     booking writer reaches it only through `_claim_device_windows`, under the devices'
     advisory locks (issue #1952).
     """
@@ -3368,6 +3760,7 @@ async def _assert_no_window_conflicts(
         end_time,
         exclusive_device_ids=exclusive_device_ids,
         exclude_id=exclude_id,
+        instance_request_ids=instance_request_ids,
     )
     conflicting = [h for h in holds if not h.free]
     if conflicting:
@@ -3621,15 +4014,16 @@ async def update_reservation(
         # If extending, the extended window is claimed for the booked devices
         if new_end > old_end:
             device_ids = [uuid.UUID(str(d)) for d in reservation.device_ids]
-            exclusive_ids = await exclusive_device_ids_or_all(device_ids, token)
+            judged = await judged_devices_or_all_exclusive(device_ids, token)
             claims.append(
                 WindowClaim(
                     device_ids,
                     old_end,
                     new_end,
-                    exclusive_ids,
+                    judged.exclusive_device_ids,
                     exclude_id=reservation.id,
                     window_label="extended window",
+                    instance_request_ids=judged.instance_request_ids,
                 )
             )
 
@@ -3735,6 +4129,7 @@ async def update_reservation(
                         check_end,
                         added_exclusive,
                         exclude_id=reservation.id,
+                        instance_request_ids=_instance_request_ids(added_devices),
                     )
                 )
 
@@ -3870,6 +4265,12 @@ async def update_reservation(
         },
     )
 
+    # The last step, after every step this edit owes (the added-device hold, the
+    # removed-device release, the fork prune): the devices read as shared before the
+    # lock, read again now the edit is committed (RES-CONFLICT-10).
+    await _report_overlaps_after_exclusive_flip(
+        db, reservation.id, claims, _exclusive_read_with_token(token)
+    )
     return reservation
 
 

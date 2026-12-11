@@ -1,7 +1,8 @@
 """The one booking gate every writer that creates or widens a hold passes (issue #1952).
 
-A create, a PATCH that adds a device, and a PATCH that extends the end time each take
-the per-device advisory locks through `_claim_device_windows`: ONE sorted pass over
+A create, a PATCH that adds a device, a PATCH that extends the end time, and a
+provision result attaching instance devices (issue #1964) each take the per-device
+advisory locks through `_claim_device_windows`: ONE sorted pass over
 every device the write judges, after every inventory and cabling call, before the
 first conflict read. Every PATCH that sets the end time or changes the device set
 then locks its row and refuses when another edit of the same reservation committed a
@@ -536,6 +537,8 @@ ALLOWED = {
     "_claim_device_windows": {
         f"{SERVICE}::create_reservation",
         f"{SERVICE}::update_reservation",
+        # Attaching a dynamic booking's instance devices (issue #1964).
+        f"{SERVICE}::apply_provision_result",
     },
     # The readers. `_assert_no_window_conflicts` is the gate's own judgement; the rest
     # are the read-only callers, by name: the conflict predicate and the availability
@@ -635,7 +638,8 @@ def _planted(path: str, old: str, new: str) -> dict[str, str]:
     return sources
 
 
-MARKER = "    claims: list[WindowClaim] = []\n"
+# The PATCH's own claims list (the provision result builds one too, unindented the same).
+MARKER = "    # once every HTTP call below is done. Nothing on the row changes before then.\n"
 EXPIRATION = "app/tasks/expiration.py"
 EXPIRATION_IMPORT = "from app.services.reservation_service import (\n"
 
@@ -709,10 +713,12 @@ def test_an_honest_extraction_of_the_gate_call_fails_only_as_the_guard_says():
     """Moving the PATCH's gate call into a helper of its own is legitimate, and the
     guard fails it exactly as its docstring says: the helper is an extra place for
     `_claim_device_windows`, `update_reservation` a missing one, nothing else."""
+    # The leading newline anchors the PATCH's call (eight spaces), not the provision
+    # result's (inside a try, twelve).
     sources = _planted(
         SERVICE,
-        "        await _claim_device_windows(db, claims)\n",
-        "        await _judge_claims(db, claims)\n",
+        "\n        await _claim_device_windows(db, claims)\n",
+        "\n        await _judge_claims(db, claims)\n",
     )
     sources[SERVICE] += (
         "\n\nasync def _judge_claims(db, claims):\n    await _claim_device_windows(db, claims)\n"
