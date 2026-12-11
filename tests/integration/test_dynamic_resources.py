@@ -1055,12 +1055,41 @@ def _moving_template_sections(fail_actions: str, sleep_ms: str) -> list:
     ]
 
 
+# --- a live ledger row with no device holds its template's recipe (#2004, #2005) ---
+#
+# Before #2004 an admin could point a template at another hypervisor while its create
+# was failing and redelivered with no instance device (the #1976 test here did exactly
+# that). Since #2004 inventory asks execution for the template's live ledger rows, so
+# that edit, a driver change, and the template delete are refused while the row is
+# live; #1976's own rule (a redelivered create acts on the row's hypervisor) stays
+# pinned by the unit and Postgres-live suites in services/execution/tests.
+
+_DRIVER_LIVE = (
+    "The driver of a dynamic template cannot be changed while execution still tracks an "
+    "instance of the template (one being created, or one whose teardown has not "
+    "finished); wait for it to be torn down, then edit the template"
+)
+_HYPERVISOR_LIVE = (
+    "The hypervisor of a dynamic template cannot be changed while execution still tracks "
+    "an instance of the template (one being created, or one whose teardown has not "
+    "finished); wait for it to be torn down, then edit the template"
+)
+_TEMPLATE_DELETE_LIVE = (
+    "Cannot delete template: execution still tracks an instance of it (one being "
+    "created, or one whose teardown has not finished)"
+)
+
+
 @pytest.fixture
-async def moving_dynamic_template(admin_client, hv_driver, hypervisor, second_hypervisor):
-    """A dynamic template on the first hypervisor whose creates fail, each recipe call
-    taking 1.5 s so the deliveries leave time to edit it in between. It depends on
-    second_hypervisor so it is deleted first: by then it names that hypervisor."""
-    payload = _dynamic_template_payload(hv_driver["id"], hypervisor["id"], [])
+async def failing_held_template(
+    admin_client, hv_driver, own_hypervisor, second_hypervisor, second_hv_driver
+):
+    """A dynamic template on the session recipe and this test's own hypervisor whose
+    creates fail, each recipe call taking 1.5 s, so its ledger row is CREATING with no
+    instance device while the test edits. It depends on the second hypervisor and
+    driver, so it is deleted before them; the test itself deletes it, and this delete
+    then answers 404."""
+    payload = _dynamic_template_payload(hv_driver["id"], own_hypervisor["id"], [])
     payload["sections"] = _moving_template_sections("create_instance", "1500")
     resp = await admin_client.post("/inventory/templates", json=payload)
     resp.raise_for_status()
@@ -1070,21 +1099,28 @@ async def moving_dynamic_template(admin_client, hv_driver, hypervisor, second_hy
 
 
 @pytest.mark.timeout(300)
-async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor(
-    admin_client, moving_dynamic_template, hypervisor, second_hypervisor, fresh_device
+async def test_a_live_row_with_no_device_holds_its_templates_recipe(
+    admin_client,
+    failing_held_template,
+    hv_driver,
+    own_hypervisor,
+    second_hypervisor,
+    second_hv_driver,
+    fresh_device,
 ):
-    """Issue #1976, live: the first create fails on the template's hypervisor and is
-    nacked with its ledger row CREATING. The admin then points the template at a second
-    hypervisor and turns the failure off. The redelivered create must run on the
-    hypervisor the row names, the first, and so must the teardown after the cancel:
-    every recipe run of the reservation, read from execution's own run records (each
-    keyed on the hypervisor the recipe acted on), names the first hypervisor and none
-    the second. Before the fix the successful create ran on the second hypervisor and
-    teardown destroyed on the first."""
-    reservation = await _reserve_dynamic(
-        admin_client, fresh_device["id"], moving_dynamic_template["id"]
-    )
-    device_id = None
+    """INV-TPL-33, INV-TPL-19, and INV-HYP-7 on a running stack (issues #2004, #2005).
+
+    The first create fails, so the request's ledger row is live (CREATING) and no
+    instance device exists: the count INV-TPL-33 makes is 0. While the row is live, a
+    driver change, a hypervisor move, and the template delete are refused with their
+    live-row texts, and the template is unchanged; the hypervisor delete is refused by
+    the template count, which answers before execution is asked (the template still
+    names it, and cannot be moved off it while the row is live). After the cancel and a
+    successful keyed teardown, the row is DESTROYED, every recipe run of the
+    reservation names the first driver and hypervisor (execution's own run records),
+    and the move, the hypervisor delete, and the template delete all go through."""
+    template_id = failing_held_template["id"]
+    reservation = await _reserve_dynamic(admin_client, fresh_device["id"], template_id)
     try:
         assert reservation["status"] == "PENDING_PROVISION", reservation
         request_id = reservation["dynamic_requests"][0]["id"]
@@ -1095,53 +1131,60 @@ async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hyp
             failed = await _runs(admin_client, reservation["id"], "create_instance", "FAILED")
             if not failed:
                 await asyncio.sleep(0.5)
-        assert failed, "the first create never failed; cannot edit between deliveries"
+        assert failed, "the first create never failed; the row is not live without a device"
+        assert _ledger_row(request_id) == ("CREATING", "")
 
-        resp = await admin_client.put(
-            f"/inventory/templates/{moving_dynamic_template['id']}",
-            json={
-                "hypervisor_id": second_hypervisor["id"],
-                "sections": _moving_template_sections("none", "0"),
-            },
+        for body, detail in (
+            ({"driver_id": second_hv_driver["id"], "description": "moved"}, _DRIVER_LIVE),
+            (
+                {"hypervisor_id": second_hypervisor["id"], "description": "moved"},
+                _HYPERVISOR_LIVE,
+            ),
+        ):
+            resp = await admin_client.put(f"/inventory/templates/{template_id}", json=body)
+            assert (resp.status_code, resp.json()) == (409, {"detail": detail})
+        refused = await admin_client.delete(f"/inventory/templates/{template_id}")
+        assert (refused.status_code, refused.json()) == (409, {"detail": _TEMPLATE_DELETE_LIVE})
+        refused = await admin_client.delete(f"/inventory/hypervisors/{own_hypervisor['id']}")
+        assert (refused.status_code, refused.json()) == (
+            409,
+            {"detail": "Cannot delete hypervisor: templates still reference it"},
         )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["hypervisor_id"] == second_hypervisor["id"]
-
-        active = await _poll_reservation_status(
-            admin_client, reservation["id"], "ACTIVE", timeout=120.0, interval=1.0
+        stored = (await admin_client.get(f"/inventory/templates/{template_id}")).json()
+        assert (stored["driver_id"], stored["hypervisor_id"], stored["description"]) == (
+            hv_driver["id"],
+            own_hypervisor["id"],
+            failing_held_template["description"],
         )
-        assert active is not None, "the redelivered create never activated the reservation"
-        device_id = _dynamic_device_id(active, fresh_device["id"])
-
-        creates = await _runs(admin_client, reservation["id"], "create_instance")
-        assert [r for r in creates if r["status"] == "SUCCESS"], creates
-        assert {r["device_id"] for r in creates} == {hypervisor["id"]}
 
         resp = await admin_client.delete(f"/reservations/{reservation['id']}")
         assert resp.status_code == 204, resp.text
-        assert await _poll_device_gone(admin_client, device_id), (
-            "the materialized device was not deleted after cancel"
-        )
-        destroys = await _runs(admin_client, reservation["id"], "destroy_instance", "SUCCESS")
-        assert destroys, "no SUCCESS destroy_instance run was recorded after cancel"
-        assert {r["device_id"] for r in destroys} == {hypervisor["id"]}
-        assert {r["input_params"]["method_kwargs"]["instance_ref"] for r in destroys} == {
-            f"mock-vm-{request_id}"
-        }
+        deadline = asyncio.get_event_loop().time() + 90.0
+        row = _ledger_row(request_id)
+        while row is None or row[0] != "DESTROYED":
+            assert asyncio.get_event_loop().time() < deadline, f"ledger row: {row}"
+            await asyncio.sleep(1.0)
+            row = _ledger_row(request_id)
 
         every_run = []
         for action in ("login", "create_instance", "logout", "destroy_instance"):
             every_run += await _runs(admin_client, reservation["id"], action)
-        assert second_hypervisor["id"] not in {r["device_id"] for r in every_run}
+        assert every_run
+        assert {(r["device_id"], r["driver_id"]) for r in every_run} == {
+            (own_hypervisor["id"], hv_driver["id"])
+        }
 
-        deadline = asyncio.get_event_loop().time() + 30.0
-        row = _ledger_row(request_id)
-        while row != ("DESTROYED", f"mock-vm-{request_id}"):
-            assert asyncio.get_event_loop().time() < deadline, f"ledger row: {row}"
-            await asyncio.sleep(1.0)
-            row = _ledger_row(request_id)
+        moved = await admin_client.put(
+            f"/inventory/templates/{template_id}",
+            json={"driver_id": second_hv_driver["id"], "hypervisor_id": second_hypervisor["id"]},
+        )
+        assert moved.status_code == 200, moved.text
+        gone = await admin_client.delete(f"/inventory/hypervisors/{own_hypervisor['id']}")
+        assert gone.status_code == 204, gone.text
+        deleted = await admin_client.delete(f"/inventory/templates/{template_id}")
+        assert deleted.status_code == 204, deleted.text
     finally:
-        await _cancel_and_drain(admin_client, reservation["id"], device_id)
+        await _cancel_and_drain(admin_client, reservation["id"])
 
 
 # --- a live instance holds its template's driver and hypervisor (#1988, #1989) ---

@@ -28,6 +28,16 @@ appended to `reads` as `(kind, key)` before it is answered, and the list is shar
 with every reader `fresh()` makes from this one; `reads_of(kind)` lists the keys of
 one kind. `client` is what the reader's `client` property returns, for the writes the
 dynamic-instance layer sends on the event's client.
+
+The hold read (`read_recipe_hold`, issues #2004 and #2005) is keyed by the pair
+`(template_id, hypervisor_id)` in a `recipe_holds` table. With no such table and a
+`templates` table, the stub answers it as inventory would if nothing changed since the
+reader's last answers: from the last answer this reader (or one `fresh()` made from it)
+gave to a read of that template (None when it was None) and of that hypervisor (found
+unless that answer was None; found when the hypervisor was never read). No table is
+consulted again, so a table with side effects runs once per read as before. A test that
+models a change between the create's reads and its hold read stubs `recipe_holds`.
+With neither table the real read runs over `client`.
 """
 
 import inspect
@@ -57,6 +67,7 @@ class StubUpstreamReader(UpstreamReader):
         hypervisors=None,
         secrets=None,
         fork_intents=None,
+        recipe_holds=None,
         client=None,
     ):
         super().__init__(client)
@@ -67,8 +78,11 @@ class StubUpstreamReader(UpstreamReader):
             "hypervisor": hypervisors,
             "secret_value": secrets,
             "fork_intent": fork_intents,
+            "recipe_hold": recipe_holds,
         }
         self.reads: list[tuple[str, str]] = []
+        # The last answer given per (kind, key), shared with every fresh() copy.
+        self.last_answers: dict[tuple[str, str], object] = {}
 
     def replace(self, *, client=_KEEP, **tables) -> "StubUpstreamReader":
         """A new stub with this one's tables and client, the keywords given replacing
@@ -80,6 +94,7 @@ class StubUpstreamReader(UpstreamReader):
             "hypervisors": self._tables["hypervisor"],
             "secrets": self._tables["secret_value"],
             "fork_intents": self._tables["fork_intent"],
+            "recipe_holds": self._tables["recipe_hold"],
         }
         unknown = set(tables) - set(current)
         if unknown:
@@ -92,11 +107,9 @@ class StubUpstreamReader(UpstreamReader):
         """The keys read through the seam for one kind, in order."""
         return [key for read_kind, key in self.reads if read_kind == kind]
 
-    async def _answer(self, kind: str, key: str, real):
-        self.reads.append((kind, key))
+    async def _lookup(self, kind: str, key):
+        """The answer `kind`'s table gives for `key`, raised when it is an exception."""
         table = self._tables[kind]
-        if table is None:
-            return await real(key)
         if isinstance(table, Mapping):
             if key not in table:
                 raise UnstubbedRead(f"no {kind} {key!r} in the stub's table")
@@ -109,11 +122,46 @@ class StubUpstreamReader(UpstreamReader):
             raise answer
         return answer
 
+    async def _answer(self, kind: str, key: str, real):
+        self.reads.append((kind, key))
+        if self._tables[kind] is None:
+            answer = await real(key)
+        else:
+            answer = await self._lookup(kind, key)
+        self.last_answers[(kind, key)] = answer
+        return answer
+
+    async def _derived_hold(self, template_id: str, hypervisor_id: str) -> dict | None:
+        """The hold read answered from the reader's last template and hypervisor answers."""
+        if ("template", template_id) in self.last_answers:
+            template = self.last_answers[("template", template_id)]
+        else:
+            template = await self._lookup("template", template_id)
+        if template is None:
+            return None
+        found = self.last_answers.get(("hypervisor", hypervisor_id), True) is not None
+        driver_id = template.get("driver_id")
+        template_hypervisor = template.get("hypervisor_id")
+        return {
+            "driver_id": None if driver_id is None else str(driver_id),
+            "hypervisor_id": None if template_hypervisor is None else str(template_hypervisor),
+            "hypervisor_found": found,
+        }
+
     async def read_device(self, device_id: str) -> dict | None:
         return await self._answer("device", device_id, super().read_device)
 
     async def read_template(self, template_id: str) -> dict | None:
         return await self._answer("template", template_id, super().read_template)
+
+    async def read_recipe_hold(self, template_id: str, hypervisor_id: str) -> dict | None:
+        key = (template_id, hypervisor_id)
+        self.reads.append(("recipe_hold", key))
+        if self._tables["recipe_hold"] is not None:
+            return await self._lookup("recipe_hold", key)
+        if self._tables["template"] is not None:
+            return await self._derived_hold(template_id, hypervisor_id)
+        return await super().read_recipe_hold(template_id, hypervisor_id)
 
     async def read_latest_config(self, device_id: str) -> dict | None:
         return await self._answer("latest_config", device_id, super().read_latest_config)

@@ -30,6 +30,10 @@
     ],
     [
       "GET",
+      "/internal/dynamic-instances/live-count"
+    ],
+    [
+      "GET",
       "/internal/reservations/{reservation_id}/wiring-status"
     ],
     [
@@ -154,6 +158,15 @@
       },
       "required": [
         "passed"
+      ],
+      "type": "object"
+    },
+    "DynamicInstanceLiveCount": {
+      "properties": {
+        "live_rows": "integer"
+      },
+      "required": [
+        "live_rows"
       ],
       "type": "object"
     },

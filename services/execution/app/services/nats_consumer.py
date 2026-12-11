@@ -931,6 +931,100 @@ async def _require_recipe_deps(
     return template, hypervisor, secret
 
 
+def _same_id(left, right) -> bool:
+    """Whether two ids as inventory answers them (a UUID string or null) are the same."""
+    if left is None or right is None:
+        return left is None and right is None
+    try:
+        return uuid.UUID(str(left)) == uuid.UUID(str(right))
+    except ValueError:
+        return False
+
+
+async def _hold_recipe(
+    template: dict,
+    template_id: str,
+    hypervisor_id: str,
+    request_id,
+    ctx: UpstreamReader,
+    get_db_session,
+) -> None:
+    """The create's hold read: after its ledger row is committed and before any recipe
+    step, read the template and the row's hypervisor again with inventory holding both
+    rows `FOR SHARE` (DYN-HOLD-3, issues #2004 and #2005).
+
+    Inventory changes a dynamic template's driver or hypervisor, deletes a template, or
+    deletes a hypervisor only after asking execution how many live rows name it, while
+    it holds that template's or that hypervisor's row `FOR UPDATE` until the write
+    commits (DYN-HOLD-2). This read takes the same rows `FOR SHARE` after the row is
+    committed, so either the read comes first and the write's ask counts the row (the
+    write is refused), or the read waits for the write to commit and sees it. So:
+
+    - the template gone, or the row's hypervisor gone: no create of this row passed
+      this read before the delete (the delete's ask would have seen the row), so no
+      recipe step ever ran for it. The row is retired (`retire_unstarted`) and the
+      missing-resource `PermanentEventError` of DYN-CREATE-8 or DYN-CREATE-9 is raised;
+    - the template's `driver_id` or `hypervisor_id` differing from the template this
+      delivery read first: the change committed after that read, and everything this
+      delivery read from it (the driver, the sections) is stale. It raises
+      `TransientUpstreamError`, so the event is nacked before any recipe step and the
+      next delivery reads the template again, with the row in place;
+    - the same values: the create goes on, and from here until the row is retired the
+      template keeps its driver and its hypervisor and neither it nor the row's
+      hypervisor can be deleted, since every such write now counts the row.
+
+    The template is gone only when the hold route itself answers so (a 200 with
+    `template_found` false). A transport error, a 5xx, any other status, a 404 included
+    (an inventory without the route, during a split upgrade), or a body without the four
+    fields raises `TransientUpstreamError` too (`_recipe_hold_or_none`), so the event is
+    nacked with nothing run and the row left as it is.
+    """
+    from app.services.dynamic_instance_service import retire_unstarted
+
+    hold = await ctx.read_recipe_hold(template_id, hypervisor_id)
+    gone = None
+    if hold is None:
+        gone = PermanentEventError(f"template {template_id} not found for request {request_id}")
+    elif hold["hypervisor_found"] is not True:
+        gone = PermanentEventError(
+            f"hypervisor {hypervisor_id} of the ledger row not found for request {request_id}"
+        )
+    if gone is not None:
+        async with get_db_session() as db:
+            retired = await retire_unstarted(db, request_id)
+        logger.warning(
+            "The %s of request %s was deleted before any recipe step; %s",
+            "template" if hold is None else "hypervisor",
+            request_id,
+            "its ledger row is retired" if retired else "its ledger row is left as it is",
+            extra={
+                "action": "dynamic_instance_recipe_gone_before_create",
+                "request_id": str(request_id),
+                "template_id": str(template_id),
+                "hypervisor_id": str(hypervisor_id),
+                "retired": retired,
+            },
+        )
+        raise gone
+    if not (
+        _same_id(hold["driver_id"], template.get("driver_id"))
+        and _same_id(hold["hypervisor_id"], template.get("hypervisor_id"))
+    ):
+        logger.warning(
+            "The template of request %s changed its driver or hypervisor after the create "
+            "read it; nacked before any recipe step",
+            request_id,
+            extra={
+                "action": "dynamic_instance_template_changed_before_create",
+                "request_id": str(request_id),
+                "template_id": str(template_id),
+            },
+        )
+        raise TransientUpstreamError(
+            f"template {template_id} changed after request {request_id} read it"
+        )
+
+
 async def _destroy_orphaned_instance(
     db,
     hypervisor_uuid: uuid.UUID,
@@ -1109,7 +1203,9 @@ async def _provision_one_instance(
     judged by ``recipe_session_succeeded``, is a failed create (issue #1027).
     A request whose ledger row exists acts on the row's hypervisor, never the
     template's current one, also when the row appeared after the first read
-    (issue #1976).
+    (issue #1976). After the row is committed and before any recipe step the
+    template and the row's hypervisor are read again under inventory's shared row
+    locks (`_hold_recipe`, issues #2004 and #2005).
     """
     from app.services.driver_loader import DriverPackageError, load_driver
     from app.services.dynamic_instance_service import (
@@ -1170,6 +1266,10 @@ async def _provision_one_instance(
         template, hypervisor, secret = await _require_recipe_deps(
             template_id, hypervisor_id, request_id, ctx
         )
+
+    # Read the template and the row's hypervisor again under inventory's shared locks,
+    # now that the row is committed and before any recipe step (issues #2004, #2005).
+    await _hold_recipe(template, template_id, hypervisor_id, request_id, ctx, get_db_session)
 
     # A disabled hypervisor is refused as the second line behind the booking's
     # check (issue #1033): an admin may disable it after the booking was taken.
