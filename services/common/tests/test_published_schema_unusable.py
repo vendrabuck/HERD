@@ -29,6 +29,7 @@ import urllib.request
 from typing import Any
 
 import pytest
+from herd_common import device_config
 from herd_common.device_config import (
     PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
     ConfigValidationError,
@@ -43,7 +44,6 @@ MARKER = "drv-marker-5c1e"
 BOUND = 63
 
 COULD_NOT_JUDGE = "published schema could not judge the config ({})"
-COULD_NOT_READ = "published schema could not be read ({})"
 
 # The parenthesised part is a bare class name: an identifier, no spaces, so neither
 # the library's message nor anything the schema holds can be in it.
@@ -303,18 +303,23 @@ def test_the_fallback_is_decided_per_config():
     _assert_fixed_with_a_class_name(exc, COULD_NOT_JUDGE)
 
 
-def test_a_schema_too_deep_to_read_is_unusable():
-    """Cleaning walks the schema recursively; a schema nested past the interpreter's
-    limit cannot be cleaned, which is the schema's fault whatever the config. Arrays
-    under a key HERD does not know reach that depth within the published schema's
-    2,000 JSON values."""
+def test_a_schema_too_deep_to_read_is_unusable(monkeypatch):
+    """A schema nested past the nesting bound is the schema's fault whatever the
+    config: arrays under a key HERD does not know, nested 1,990 levels within the
+    published schema's 2,000 JSON values, are refused by the bound before the cleaning
+    (which walks the schema recursively) runs."""
     deep: list = []
     for _ in range(1990):
         deep = [deep]
     schema: dict = {"title": MARKER, "x-deep": deep}
+
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("the cleaning ran")
+
+    monkeypatch.setattr(device_config, "_clean_published_schema", _forbidden)
     with pytest.raises(PublishedSchemaError) as exc:
         _judge(schema)
-    _assert_fixed(exc, COULD_NOT_READ.format("RecursionError"))
+    _assert_fixed(exc, "published schema nests deeper than 64 levels")
 
 
 REMOTE_REFS = [

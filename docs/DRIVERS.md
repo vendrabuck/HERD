@@ -1608,14 +1608,16 @@ registry judges instead.
 | Length of every string, object keys included | at most 1,024 characters |
 | Integers | at most 64 bits in magnitude |
 | Floats | finite |
+| Nesting of objects and arrays, the schema itself level 1 (the bound a schema is captured within, CFG-SCHEMA-14) | at most 64 levels |
 | Patterns (`pattern` values and `patternProperties` keys, anywhere in the schema) | at most 64 |
 | Length of each pattern | at most 256 characters |
 
 The FRR management driver's schema is 424 bytes with 5 objects (6 counting its one
 `false` subschema) and 19 values; the largest registry schema is 1,216 bytes with 23
 objects (27 counting its `false` subschemas) and 79 values; the longest array in
-either holds 3 items. An `enum` of the IANA time zones (about 600 values) or of
-interface types (about 290) fits within the values bound.
+either holds 3 items, and the deepest schema HERD ships nests 7 levels. An `enum` of
+the IANA time zones (about 600 values) or of interface types (about 290) fits within
+the values bound.
 
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):
@@ -1629,12 +1631,18 @@ What a published schema may use, and what judging a config with it may cost
   held to one second of processor time (`PUBLISHED_SCHEMA_READ_CPU_SECONDS`); a schema
   whose read passes it is unusable for every config
   (`published schema could not be read within 1000 milliseconds of processor time`).
+  That refusal is remembered like any other answer of the read, in each service
+  process, which remembers the answers for the 64 schema texts it used most recently:
+  the schema is read, and timed, again after the service restarts, or once 64 other
+  schema texts have been used more recently than it.
   The time bounds are those two ceilings: the steps price the work, they do not time
-  it. Each clock is read between pieces of work, so a read and a judgment each end
-  by their ceiling plus the longest stretch between two readings; as measured on the
-  development host and stated with margin (CFG-SCHEMA-15), a read ends within 1.15
-  seconds, a judgment within 2.25 seconds, and one call (reading your schema,
-  judging, releasing the errors made, and writing the refusal) within 3.65 seconds.
+  it. Each clock is read between pieces of work, so a judgment ends by its ceiling
+  plus the longest stretch between two readings, and a read by the work before its
+  first reading plus its ceiling plus the longest stretch between two readings plus
+  the work after its last; as measured on the development host and stated with
+  margin (CFG-SCHEMA-15), a read ends within 1.5 seconds, a judgment within 2.25
+  seconds, and one call (reading your schema, judging, releasing the errors made, and
+  writing the refusal) within 4 seconds.
   A step is roughly one subschema entered, one
   keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
   more for a long reference or one with many `/` segments), or one error it reports,
@@ -1649,12 +1657,8 @@ What a published schema may use, and what judging a config with it may cost
   processor time`; other configs are still judged by your schema. Typical counts,
   not bounds: the FRR management driver's largest config costs under 2,200 steps;
   switch schemas of a few kilobytes judged their largest configs of about 256 KB in
-  228,000 to 309,000 steps, while a schema matching a pattern on every line of a long command list, or
-  choosing among several shapes with `oneOf` for every item, can pass the budget
-  near that size, and such a config is judged by the registry.
-  Each subschema a combinator tries costs its own steps, so combinators that try
-  several subschemas (`anyOf`, `oneOf`) nested through `$ref`s multiply their cost per
-  level: two branches at each of 13 levels already cost about 213,000 steps.
+  228,000 to 309,000 steps; CFG-SCHEMA-15 lists the counts of the shipped schemas on
+  their largest configs.
 - `pattern` values and `patternProperties` names are regular expressions in the RE2
   syntax (https://github.com/google/re2/wiki/Syntax), compiled and matched by RE2 in
   time linear in the text; Python's `re` never reads them, so a pattern only it

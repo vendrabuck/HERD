@@ -30,6 +30,7 @@ from herd_common.device_config import (
     SCHEMA_NUMBER_NOT_FINITE,
     SCHEMA_PATTERN_TOO_LONG,
     SCHEMA_STRING_TOO_LONG,
+    SCHEMA_TOO_DEEP,
     SCHEMA_TOO_LARGE,
     SCHEMA_TOO_MANY_OBJECTS,
     SCHEMA_TOO_MANY_PATTERNS,
@@ -40,6 +41,7 @@ from herd_common.device_config import (
     published_schema_text,
     validate_device_config_with_schema,
 )
+from herd_common.json_depth import nested_deeper_than
 
 # Written into every schema the tests build: no message may carry it.
 MARKER = "drv-marker-41a9"
@@ -53,6 +55,7 @@ MAX_STRING = 1_024
 MAX_INTEGER_BITS = 64
 MAX_PATTERNS = 64
 MAX_PATTERN = 256
+MAX_DEPTH = 64
 MEMO_ENTRIES = 64
 
 
@@ -89,6 +92,7 @@ def test_the_bounds_and_their_texts_are_the_documented_ones():
     assert device_config.PUBLISHED_SCHEMA_MAX_INTEGER_BITS == MAX_INTEGER_BITS
     assert device_config.PUBLISHED_SCHEMA_MAX_PATTERNS == MAX_PATTERNS
     assert device_config.PUBLISHED_SCHEMA_MAX_PATTERN_CHARS == MAX_PATTERN
+    assert device_config.PUBLISHED_SCHEMA_MAX_DEPTH == MAX_DEPTH
     assert device_config._READ_MEMO_ENTRIES == MEMO_ENTRIES
     assert SCHEMA_TOO_LARGE == "published schema is larger than 65536 bytes of JSON"
     assert SCHEMA_TOO_MANY_OBJECTS == "published schema holds more than 200 JSON objects"
@@ -101,6 +105,7 @@ def test_the_bounds_and_their_texts_are_the_documented_ones():
     assert SCHEMA_PATTERN_TOO_LONG == (
         "published schema holds a pattern longer than 256 characters"
     )
+    assert SCHEMA_TOO_DEEP == "published schema nests deeper than 64 levels"
 
 
 # --- Each bound, on both sides ------------------------------------------------------
@@ -557,6 +562,56 @@ def test_the_real_schemas_are_far_inside_every_bound():
     assert max(counted) * 7 < MAX_OBJECTS
 
 
+def _nested(levels: int, kind: str) -> dict:
+    """A schema whose objects and arrays nest exactly `levels` levels, the schema
+    itself level 1: a chain of `if` subschemas, of objects under a key HERD does not
+    know, or of arrays inside an `examples` value."""
+    if kind == "subschemas":
+        node: Any = {}
+        for _ in range(levels - 1):
+            node = {"if": node}
+        return {"title": MARKER, **node} if levels > 1 else {"title": MARKER}
+    if kind == "objects":
+        node = {}
+        for _ in range(levels - 2):
+            node = {"a": node}
+        return {"title": MARKER, "x-deep": node}
+    node = []
+    for _ in range(levels - 3):
+        node = [node]
+    return {"title": MARKER, "examples": [node]}
+
+
+@pytest.mark.parametrize("kind", ["subschemas", "objects", "arrays"])
+def test_a_schema_nested_to_the_bound_reads_and_one_level_more_is_unusable(kind):
+    """Objects and arrays both count as levels, wherever they sit, the schema itself
+    level 1, as execution's capture counts them (CFG-SCHEMA-14); a string or a number
+    inside the deepest level adds none."""
+    assert not nested_deeper_than(_nested(MAX_DEPTH, kind), MAX_DEPTH)
+    assert nested_deeper_than(_nested(MAX_DEPTH + 1, kind), MAX_DEPTH)
+    _judge(_nested(MAX_DEPTH, kind))
+    _assert_refused(_nested(MAX_DEPTH + 1, kind), SCHEMA_TOO_DEEP)
+
+
+def test_the_nesting_bound_counts_containers_only():
+    """A value at level 65 that is a string, a number, a boolean, or null is inside the
+    bound; an empty object or array there is past it."""
+    for leaf in ("a", 1, 1.5, True, None):
+        schema = _nested(MAX_DEPTH, "objects")
+        node = schema["x-deep"]
+        while node:
+            node = node["a"]
+        node["a"] = leaf
+        _judge(schema)
+    for leaf in ({}, []):
+        schema = _nested(MAX_DEPTH, "objects")
+        node = schema["x-deep"]
+        while node:
+            node = node["a"]
+        node["a"] = leaf
+        _assert_refused(schema, SCHEMA_TOO_DEEP)
+
+
 # --- Bounds first, before any other work ----------------------------------------------
 
 
@@ -586,8 +641,9 @@ def nothing_else_runs(monkeypatch):
             SCHEMA_PATTERN_TOO_LONG,
         ),
         (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),
+        (_nested(MAX_DEPTH + 1, "subschemas"), SCHEMA_TOO_DEEP),
     ],
-    ids=["size", "objects", "values", "array", "pattern-length", "patterns"],
+    ids=["size", "objects", "values", "array", "pattern-length", "patterns", "depth"],
 )
 def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_runs, schema, text):
     _assert_refused(schema, text)
@@ -603,6 +659,7 @@ def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_run
         ({"x-big": 2**MAX_INTEGER_BITS}, SCHEMA_INTEGER_TOO_LARGE),
         (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),
         ({"x-big": "a" * 900, "x-more": ["a" * 900] * 80}, SCHEMA_TOO_LARGE),
+        (_nested(MAX_DEPTH + 1, "arrays"), SCHEMA_TOO_DEEP),
     ],
     ids=[
         "objects",
@@ -612,6 +669,7 @@ def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_run
         "integer",
         "patterns",
         "size-past-the-lower-bound",
+        "depth",
     ],
 )
 def test_the_json_text_is_written_only_for_a_schema_the_walk_passed(monkeypatch, schema, text):

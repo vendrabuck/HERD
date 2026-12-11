@@ -1234,6 +1234,431 @@ def test_nothing_a_read_past_its_ceiling_makes_is_held_after_the_call(read_clock
     assert found == 0
 
 
+@pytest.fixture
+def checks_run(monkeypatch):
+    """The schemas the schema check is run on, in order."""
+    runs: list[Any] = []
+    real = jsonschema.Draft202012Validator.check_schema
+
+    def _checking(schema: Any, format_checker: Any = None) -> None:
+        runs.append(schema)
+        real(schema, format_checker=format_checker)
+
+    monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", staticmethod(_checking))
+    return runs
+
+
+PATTERN_FREE = {"title": MARKER, "properties": {"vlan": {"type": "integer"}}}
+
+
+def test_one_compile_past_the_ceiling_is_refused_before_the_schema_check(read_clock, checks_run):
+    """The clock is read after the compile, also of a schema's only pattern: a compile
+    that brings the clock to the ceiling reads on and the check runs; one that takes it
+    past refuses the schema, and the check never runs. The read reads its clock at its
+    start, after the cleaning, after the compile, and after the check, and at no other
+    time."""
+    clock = read_clock(READ_CPU_SECONDS)
+    _judge(_judged_patterns(1), {"vlan": 1})
+    assert (len(clock.compiled), len(checks_run), clock.reads) == (1, 1, 4)
+    device_config._READ_MEMO.clear()
+    device_config._published_pattern.cache_clear()
+    clock = read_clock(READ_CPU_SECONDS + 2.0**-10)
+    checks_run.clear()
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_judged_patterns(1), {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+    assert (len(clock.compiled), checks_run, clock.reads) == (1, [], 3)
+
+
+@pytest.mark.parametrize("step", ["cleaning", "check"])
+def test_a_pattern_free_schema_is_held_to_the_read_ceiling(read_clock, monkeypatch, step):
+    """A schema with no pattern anywhere reads the clock after the cleaning and after
+    the schema check too: a step that takes the clock past the ceiling refuses it (past
+    it after the cleaning, the check never runs), one that brings it to the ceiling
+    reads on."""
+    clock = read_clock(0.0)
+    real_clean = device_config._clean_published_schema
+    real_check = jsonschema.Draft202012Validator.check_schema
+    spent = {"cleaning": 0.0, "check": 0.0}
+    checks: list[Any] = []
+
+    def _cleaning(schema: Any) -> Any:
+        cleaned = real_clean(schema)
+        clock.now += spent["cleaning"]
+        return cleaned
+
+    def _checking(schema: Any, format_checker: Any = None) -> None:
+        checks.append(schema)
+        real_check(schema, format_checker=format_checker)
+        clock.now += spent["check"]
+
+    monkeypatch.setattr(device_config, "_clean_published_schema", _cleaning)
+    monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", staticmethod(_checking))
+    spent[step] = READ_CPU_SECONDS
+    _judge(PATTERN_FREE, {"vlan": 1})
+    assert len(checks) == 1
+    device_config._READ_MEMO.clear()
+    clock.now, checks[:] = 0.0, []
+    spent[step] = READ_CPU_SECONDS + 2.0**-10
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(PATTERN_FREE, {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+    assert clock.compiled == []
+    assert len(checks) == (0 if step == "cleaning" else 1)
+
+
+@pytest.mark.parametrize(
+    ("raised", "text"),
+    [
+        (
+            None,
+            "published schema uses a non-local $ref; remote references are forbidden",
+        ),
+        (ValueError, "published schema could not be read (ValueError)"),
+    ],
+    ids=["its-own-refusal", "an-error"],
+)
+def test_a_cleaning_refusal_past_the_ceiling_keeps_its_own_text(
+    read_clock, monkeypatch, checks_run, raised, text
+):
+    """A cleaning that fails on its own answers with its own text even when it has
+    taken the clock past the ceiling: the ceiling is read only after a cleaning that
+    succeeds."""
+    clock = read_clock(0.0)
+    real_clean = device_config._clean_published_schema
+
+    def _cleaning(schema: Any) -> Any:
+        clock.now += READ_CPU_SECONDS * 2
+        if raised is not None:
+            raise raised("x")
+        return real_clean(schema)
+
+    monkeypatch.setattr(device_config, "_clean_published_schema", _cleaning)
+    schema = {"title": MARKER, "properties": {"vlan": {"$ref": "https://example.invalid/s"}}}
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"vlan": 1})
+    _assert_fixed(exc, text)
+    assert (clock.compiled, checks_run) == ([], [])
+
+
+# --- Arrays the meta-schema requires to hold distinct strings ------------------------
+
+NOT_VALID = "published schema is not a valid JSON Schema (draft 2020-12)"
+_META = "https://json-schema.org/draft/2020-12/"
+
+
+def _meta_document(uri: str) -> dict:
+    return jsonschema.validators.SPECIFICATIONS.contents(_META + uri)
+
+
+def _meta_resolved(node: Any, document: dict) -> Any:
+    """`node` with a `$ref` into a draft 2020-12 meta-schema followed, once per hop."""
+    while isinstance(node, dict) and "$ref" in node:
+        target, _, pointer = node["$ref"].partition("#")
+        if target:
+            document = _meta_document(target)
+        node = document
+        for part in [p for p in pointer.split("/") if p]:
+            node = node[part]
+    return node
+
+
+def _distinct_strings(node: Any, document: dict) -> bool:
+    """Whether a meta-schema subschema requires an array of distinct strings, or one
+    of its `anyOf` branches does."""
+    node = _meta_resolved(node, document)
+    if not isinstance(node, dict):
+        return False
+    if any(_distinct_strings(branch, document) for branch in node.get("anyOf", [])):
+        return True
+    items = _meta_resolved(node.get("items"), document)
+    strings = isinstance(items, dict) and (
+        items.get("type") == "string"
+        or all(isinstance(value, str) for value in items.get("enum", [None]))
+    )
+    return node.get("uniqueItems") is True and strings
+
+
+def _holds_meta(node: Any, document: dict) -> bool:
+    """Whether a meta-schema subschema is the meta-schema itself (`$dynamicRef`
+    `#meta`), or one of its `anyOf` branches is."""
+    if not isinstance(node, dict):
+        return False
+    if node.get("$dynamicRef") == "#meta":
+        return True
+    return any(_holds_meta(branch, document) for branch in node.get("anyOf", []))
+
+
+def _meta_places() -> dict[str, set[str]]:
+    """From the draft 2020-12 meta-schemas the library ships: the keywords whose value,
+    or each of whose member values, the check reads as an array of distinct strings or
+    as a schema, and those whose items it reads as schemas."""
+    places: dict[str, set[str]] = {
+        "strings": set(),
+        "member strings": set(),
+        "schema": set(),
+        "schema list": set(),
+        "schema map": set(),
+    }
+    documents = [_meta_document("schema")] + [
+        _meta_document(f"meta/{name}")
+        for name in (
+            "core",
+            "applicator",
+            "unevaluated",
+            "validation",
+            "meta-data",
+            "format-annotation",
+            "content",
+        )
+    ]
+    for document in documents:
+        for keyword, node in document["properties"].items():
+            if not isinstance(node, dict):
+                continue
+            members = node.get("additionalProperties")
+            if _distinct_strings(node, document):
+                places["strings"].add(keyword)
+            if _distinct_strings(members, document):
+                places["member strings"].add(keyword)
+            if _holds_meta(node, document):
+                places["schema"].add(keyword)
+            if _holds_meta(members, document):
+                places["schema map"].add(keyword)
+            resolved = _meta_resolved(node, document)
+            if node.get("$ref") and _holds_meta(resolved.get("items"), document):
+                places["schema list"].add(keyword)
+    return places
+
+
+def test_the_places_the_check_reads_are_the_meta_schemas_own():
+    """The keywords `_schema_to_check` walks and replaces at are derived here from the
+    meta-schemas the library ships: `uniqueItems` over strings at `type` and
+    `required`, and at each member of `dependentRequired` and `dependencies`; and the
+    subschema keywords the check enters."""
+    places = _meta_places()
+    assert places["strings"] == device_config._STRING_SET_KEYWORDS == {"type", "required"}
+    assert places["member strings"] == device_config._STRING_SET_MAP_KEYWORDS
+    assert places["member strings"] == {"dependentRequired", "dependencies"}
+    assert places["schema"] == device_config._SUBSCHEMA_VALUE_KEYWORDS
+    assert places["schema list"] == device_config._SUBSCHEMA_LIST_KEYWORDS
+    assert places["schema map"] == device_config._CHECKED_SUBSCHEMA_MAP_KEYWORDS
+
+
+def _at_each_place(value: Any) -> dict[str, dict]:
+    """A schema holding `value` at each place the meta-schema requires distinct
+    strings, in each kind of schema the check reads."""
+    out: dict[str, dict] = {
+        "type": {"type": value},
+        "required": {"required": value},
+        "dependentRequired": {"dependentRequired": {"a": ["b"], "k": value}},
+        "dependencies-array": {"dependencies": {"k": value}},
+        "dependencies-member-type": {"dependencies": {"k": {"type": value}}},
+        "dependencies-member-dependentRequired": {
+            "dependencies": {"k": {"dependentRequired": {"q": value}}}
+        },
+        "two-levels": {"properties": {"p": {"items": {"anyOf": [{}, {"required": value}]}}}},
+    }
+    for keyword in sorted(device_config._SUBSCHEMA_VALUE_KEYWORDS):
+        out[f"{keyword}-type"] = {keyword: {"type": value}}
+    for keyword in sorted(device_config._SUBSCHEMA_LIST_KEYWORDS):
+        out[f"{keyword}-type"] = {keyword: [{}, {"type": value}]}
+    for keyword in sorted(device_config._CHECKED_SUBSCHEMA_MAP_KEYWORDS):
+        out[f"{keyword}-dependencies"] = {keyword: {"m": {"dependencies": {"z": value}}}}
+    return {name: {"title": MARKER, **schema} for name, schema in out.items()}
+
+
+@pytest.fixture
+def compared(monkeypatch):
+    """The arrays the library's `uniqueItems` compares, in order."""
+    lists: list[Any] = []
+    real = jsonschema._keywords.uniq
+
+    def _recording(container: Any) -> Any:
+        lists.append(container)
+        return real(container)
+
+    monkeypatch.setattr(jsonschema._keywords, "uniq", _recording)
+    return lists
+
+
+NOT_STRINGS = [
+    [True, [1000], [1001]],
+    ["string", None],
+    [1, True],
+    [[1], [1], {"a": 1}],
+    [1.5, "integer"],
+]
+
+
+@pytest.mark.parametrize("place", sorted(_at_each_place([1])))
+def test_the_check_never_compares_an_array_holding_a_non_string(compared, place):
+    """At every place, an array holding an item that is not a string is refused as not
+    a valid schema without the library comparing its items; an array of strings is
+    compared (in sorted order), and judged as the library judges it."""
+    for value in NOT_STRINGS:
+        device_config._READ_MEMO.clear()
+        with pytest.raises(PublishedSchemaError) as exc:
+            _judge(_at_each_place(value)[place], {"vlan": 1})
+        _assert_fixed(exc, NOT_VALID)
+    assert all(array == [None] or all(isinstance(i, str) for i in array) for array in compared)
+    device_config._READ_MEMO.clear()
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_at_each_place(["string", "string"])[place], {"vlan": 1})
+    _assert_fixed(exc, NOT_VALID)
+    assert ["string", "string"] in compared
+
+
+def _check_places() -> list[tuple[str, dict]]:
+    """Schemas aimed at the places the meta-schema requires distinct strings: strings,
+    non-strings, mixed, nested, empty, duplicates, values that are not arrays, at each
+    place, alone and with a pattern only the schema check reads (one RE2 refuses, in
+    the same `dependencies` member, in an earlier one, or one RE2 takes), with an
+    error before or after, and places the check does not read as a schema."""
+    values = {
+        "strings": ["string", "integer"],
+        "duplicate-strings": ["string", "string"],
+        "other-strings": ["a", "b"],
+        "empty": [],
+        "int": [1],
+        "true": [True],
+        "null-last": ["a", "b", None],
+        "one-and-true": [1, True],
+        "nested-duplicates": [[1], [1], True],
+        "nested": [True] + [[1000 + i] for i in range(20)],
+        "scalar": "string",
+        "number": 5,
+        "object": {"a": 1},
+    }
+    extras: dict[str, Callable[[dict], dict]] = {
+        "alone": lambda s: s,
+        "refused-pattern-in-a-later-member": lambda s: {
+            **s,
+            "dependencies": {**s.get("dependencies", {}), "zz": {"pattern": "(?=x)"}},
+        },
+        "refused-pattern-in-an-earlier-member": lambda s: {
+            **s,
+            "dependencies": {"aa": {"pattern": "(?<=x)"}, **s.get("dependencies", {})},
+        },
+        "taken-pattern": lambda s: {
+            **s,
+            "dependencies": {"aa": {"pattern": "^a$"}, **s.get("dependencies", {})},
+        },
+        "error-before": lambda s: {"minLength": -1, **s},
+        "error-after": lambda s: {**s, "maxItems": "x"},
+    }
+    out = []
+    for value_name, value in values.items():
+        for place, schema in _at_each_place(value).items():
+            for extra_name, extra in extras.items():
+                if not isinstance(schema.get("dependencies", {}), dict):
+                    continue
+                out.append((f"{value_name}|{place}|{extra_name}", extra(schema)))
+        for name, schema in {
+            "const": {"const": {"type": value}},
+            "unknown-key": {"x-k": {"required": value}},
+            "property-names": {"properties": {"type": {}, "required": {}}},
+            "items-list": {"items": [{"type": value}]},
+        }.items():
+            out.append((f"{value_name}|{name}", {"title": MARKER, **schema}))
+    return out
+
+
+def _the_check_on_the_schema_itself(text: str) -> tuple[str | None, str | None]:
+    """What the read answers when the library's check reads the cleaned schema itself:
+    the cleaning, the judged patterns compiled in sorted order through one count, then
+    the check with HERD's formats, each refusal mapped to the read's text."""
+    read = device_config._ReadPatterns(lambda: 0.0)
+    try:
+        cleaned, schemas = device_config._clean_published_schema(json.loads(text))
+    except PublishedSchemaError as exc:
+        return None, str(exc)
+    patterns: set[str] = set()
+    for node in schemas:
+        if isinstance(node.get("pattern"), str):
+            patterns.add(node["pattern"])
+        if isinstance(node.get("patternProperties"), dict):
+            patterns.update(name for name in node["patternProperties"] if isinstance(name, str))
+    for pattern in sorted(patterns):
+        refusal = read.add(pattern)
+        if refusal is not None:
+            return None, refusal
+    try:
+        jsonschema.Draft202012Validator.check_schema(
+            cleaned, format_checker=device_config._schema_check_formats(read)
+        )
+    except device_config._PatternRefused as exc:
+        return None, exc.text
+    except jsonschema.exceptions.SchemaError:
+        return None, NOT_VALID
+    return json.dumps(cleaned), None
+
+
+def test_the_check_answers_as_it_answers_the_schema_itself(monkeypatch):
+    """The read answers every aimed schema exactly as the library's check on the
+    cleaned schema itself does, verdict and text alike, a pattern the check refuses
+    before or after the array included."""
+    monkeypatch.setattr(device_config, "_read_cpu_clock", lambda: 0.0)
+    differences = []
+    outcomes = set()
+    for name, schema in _check_places():
+        text, problem = device_config.published_schema_text(schema)
+        assert problem is None, name
+        device_config._published_pattern.cache_clear()
+        answer = device_config._read_published_uncached(text)
+        device_config._published_pattern.cache_clear()
+        itself = _the_check_on_the_schema_itself(text)
+        outcomes.add(answer[1])
+        if answer != itself:
+            differences.append((name, answer[1], itself[1]))
+    assert differences == []
+    assert outcomes == {None, NOT_VALID, PATTERN_OUTSIDE_SUPPORTED_SYNTAX}
+
+
+def test_the_cleaned_schema_keeps_its_own_arrays(monkeypatch):
+    """The check reads a copy: the schema the read keeps is the cleaned one, never the
+    copy, and the cleaned one is left as it was."""
+    seen: list[Any] = []
+    real = device_config._schema_to_check
+
+    def _recording(cleaned: Any) -> Any:
+        before = json.dumps(cleaned)
+        checked = real(cleaned)
+        seen.append((before, json.dumps(cleaned), checked is cleaned, checked))
+        return checked
+
+    monkeypatch.setattr(device_config, "_schema_to_check", _recording)
+    schema = {"title": MARKER, "dependencies": {"k": [1, True]}, "required": ["a", "b"]}
+    with pytest.raises(PublishedSchemaError):
+        _judge(schema, {"vlan": 1})
+    ((before, after, same, checked),) = seen
+    assert before == after == json.dumps(schema)
+    assert not same
+    assert checked == {"title": MARKER, "dependencies": {"k": [None]}, "required": ["a", "b"]}
+    seen.clear()
+    device_config._READ_MEMO.clear()
+    _judge({"title": MARKER, "required": ["vlan"], "type": ["object", "null"]}, {"vlan": 1})
+    assert seen[0][2] is True
+
+
+def test_nothing_a_refusal_of_the_copy_makes_is_held_after_the_call():
+    """With the cycle collector off, a read refused for an array holding a non-string
+    leaves nothing for the collector to find."""
+    gc.collect()
+    gc.disable()
+    try:
+        for value in NOT_STRINGS:
+            device_config._READ_MEMO.clear()
+            with pytest.raises(PublishedSchemaError) as exc:
+                _judge({"title": MARKER, "dependencies": {"k": {"type": value}}}, {"vlan": 1})
+            _assert_fixed(exc, NOT_VALID)
+            del exc
+        found = gc.collect()
+    finally:
+        gc.enable()
+    assert found == 0
+
+
 def test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config():
     """A lone surrogate has no UTF-8 form, so RE2 cannot match it; other configs
     still judge."""
@@ -1694,7 +2119,7 @@ def _chain(levels: int) -> dict:
     return node
 
 
-@pytest.mark.parametrize("segments", [4, 16, 62, 90])
+@pytest.mark.parametrize("segments", [4, 16, 62, 63])
 @pytest.mark.parametrize("separator", ["/", "%2F"], ids=["slash", "percent-encoded"])
 def test_a_ref_costs_its_pointer_segments_and_their_square(segments, separator):
     """A `$ref` to the end of a chain of `if`s, whose target has no keyword: the

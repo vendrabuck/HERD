@@ -235,7 +235,9 @@ PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the 
 # leaves more than eight times that. The value of an `enum` keyword is held by
 # PUBLISHED_SCHEMA_MAX_VALUES instead (`_member_place`), so a list of the IANA time
 # zones (about 600 values) or of interface types (about 290) can be one; the
-# draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items.
+# draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items. The deepest
+# of them nests 7 levels (Layer 3); PUBLISHED_SCHEMA_MAX_DEPTH is the bound execution
+# already holds a schema to where it is captured (CFG-SCHEMA-14).
 PUBLISHED_SCHEMA_MAX_BYTES = 65_536
 PUBLISHED_SCHEMA_MAX_OBJECTS = 200
 PUBLISHED_SCHEMA_MAX_VALUES = 2_000
@@ -244,6 +246,8 @@ PUBLISHED_SCHEMA_MAX_STRING_CHARS = 1_024
 PUBLISHED_SCHEMA_MAX_INTEGER_BITS = 64
 PUBLISHED_SCHEMA_MAX_PATTERNS = 64
 PUBLISHED_SCHEMA_MAX_PATTERN_CHARS = 256
+# The nesting bound of execution's capture (CFG-SCHEMA-14), the schema itself level 1.
+PUBLISHED_SCHEMA_MAX_DEPTH = JSON_OBJECT_MAX_DEPTH + 1
 
 SCHEMA_TOO_LARGE = f"published schema is larger than {PUBLISHED_SCHEMA_MAX_BYTES} bytes of JSON"
 SCHEMA_TOO_MANY_OBJECTS = (
@@ -262,6 +266,7 @@ SCHEMA_INTEGER_TOO_LARGE = (
     f"published schema holds an integer of more than {PUBLISHED_SCHEMA_MAX_INTEGER_BITS} bits"
 )
 SCHEMA_NUMBER_NOT_FINITE = "published schema holds a number that is not finite"
+SCHEMA_TOO_DEEP = f"published schema nests deeper than {PUBLISHED_SCHEMA_MAX_DEPTH} levels"
 SCHEMA_TOO_MANY_PATTERNS = (
     f"published schema holds more than {PUBLISHED_SCHEMA_MAX_PATTERNS} patterns"
 )
@@ -317,7 +322,9 @@ def _structural_problem(schema: Any) -> str | None:
     position (`_member_place`), which only PUBLISHED_SCHEMA_MAX_VALUES holds, with
     every other bound; an array inside one of its values, and the value of an
     `enum` key that is data (a property named `enum`, a key of a `const` or
-    `default` value), keep the array bound. A
+    `default` value), keep the array bound. Every object and array is held to
+    PUBLISHED_SCHEMA_MAX_DEPTH levels, the schema itself level 1, as
+    `json_depth.nested_deeper_than` counts them. A
     pattern is every string value of a `pattern` key and every key of an object
     under a `patternProperties` key, in any object of the schema, so the count and
     the length bound cover every pattern the read compiles, wherever it sits, and
@@ -328,10 +335,13 @@ def _structural_problem(schema: Any) -> str | None:
     values = 1
     size = 0
     # Each entry: a value, whether it is a list or an object whose items or member
-    # values sit where subschemas sit, and its position (`_member_place`).
-    stack: list[tuple[Any, bool, int]] = [(schema, False, _SCHEMA)]
+    # values sit where subschemas sit, its position (`_member_place`), and its level
+    # (the schema itself level 1).
+    stack: list[tuple[Any, bool, int, int]] = [(schema, False, _SCHEMA, 1)]
     while stack:
-        node, holds_subschemas, place = stack.pop()
+        node, holds_subschemas, place, level = stack.pop()
+        if level > PUBLISHED_SCHEMA_MAX_DEPTH and isinstance(node, (dict, list, tuple)):
+            return SCHEMA_TOO_DEEP
         if isinstance(node, str):
             if len(node) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                 return SCHEMA_STRING_TOO_LONG
@@ -381,7 +391,12 @@ def _structural_problem(schema: Any) -> str | None:
                         if isinstance(name, str) and len(name) > PUBLISHED_SCHEMA_MAX_PATTERN_CHARS:
                             return SCHEMA_PATTERN_TOO_LONG
                 stack.append(
-                    (value, _holds_boolean_subschemas(key, value), _member_place(place, key, value))
+                    (
+                        value,
+                        _holds_boolean_subschemas(key, value),
+                        _member_place(place, key, value),
+                        level + 1,
+                    )
                 )
         elif isinstance(node, (list, tuple)):
             if place != _ENUM_VALUES and len(node) > PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS:
@@ -395,7 +410,7 @@ def _structural_problem(schema: Any) -> str | None:
                     objects += 1
                     if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
                         return SCHEMA_TOO_MANY_OBJECTS
-                stack.append((item, False, _SCHEMA if place == _SCHEMA_LIST else _DATA))
+                stack.append((item, False, _SCHEMA if place == _SCHEMA_LIST else _DATA, level + 1))
         else:
             size += 1
         if size > PUBLISHED_SCHEMA_MAX_BYTES:
@@ -408,7 +423,7 @@ def published_schema_text(schema: Any) -> tuple[str | None, str | None]:
     `text` is its JSON text as `json.dumps` writes it (the form execution stores);
     `(None, problem)` otherwise, `problem` being the fixed text of the first bound
     it exceeds, or `published schema could not be read (<ClassName>)` when it has
-    no JSON text (a value JSON cannot hold, or nesting too deep to write). The
+    no JSON text (a value JSON cannot hold). The
     structural walk runs first, so the text is only written for a schema that walk
     has passed, then its length is held to PUBLISHED_SCHEMA_MAX_BYTES."""
     problem = _structural_problem(schema)
@@ -520,6 +535,20 @@ def _schema_check_formats(read: _ReadPatterns) -> jsonschema.FormatChecker:
     return checker
 
 
+def _release_check_errors(error: Any) -> None:
+    """Undo the links between the schema check's refusal and the errors it holds, at
+    every level (each held error points back at the error holding it), so none of
+    them is kept past the read by those links. Iterative, linear in the errors."""
+    pending = [error]
+    while pending:
+        holder = pending.pop()
+        held = list(holder.context or ())
+        holder.context = []
+        for child in held:
+            child.parent = None
+        pending.extend(held)
+
+
 def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
     """Clean the schema, compile with RE2 the patterns the judgment can use, then
     check it, in that order. The schema check reads every `pattern` value and
@@ -527,7 +556,11 @@ def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
     `dependencies`, which the judgment never enters) and compiles each with RE2
     through the same count (`_ReadPatterns`), never with Python's `re`, so no
     published pattern is compiled by Python's `re` and the programs one read compiles
-    come to at most PATTERN_INSTRUCTION_LIMIT instructions.
+    come to at most PATTERN_INSTRUCTION_LIMIT instructions. The check reads
+    `_schema_to_check(cleaned)`, so it never compares the items of an array that the
+    meta-schema requires to hold distinct strings and that holds an item other than a
+    string; the read keeps `cleaned`. A refusal of the check is released
+    (`_release_check_errors`) before the read returns.
 
     The read's processor-time clock (`_read_cpu_clock`) starts here and is read after
     the cleaning, after each pattern compiled (`_ReadPatterns.add`), and after the
@@ -563,12 +596,13 @@ def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
             return None, failure
     try:
         jsonschema.Draft202012Validator.check_schema(
-            cleaned, format_checker=_schema_check_formats(read)
+            _schema_to_check(cleaned), format_checker=_schema_check_formats(read)
         )
         cleaned_text = json.dumps(cleaned)
     except _PatternRefused as exc:
         failure = exc.text
-    except jsonschema.exceptions.SchemaError:
+    except jsonschema.exceptions.SchemaError as exc:
+        _release_check_errors(exc)
         failure = "published schema is not a valid JSON Schema (draft 2020-12)"
     except Exception as exc:
         failure = f"published schema could not be read ({type(exc).__name__})"
@@ -602,7 +636,8 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     PATTERN_INSTRUCTION_LIMIT instructions together raise it with
     PATTERNS_PAST_THE_LIMIT. Only then is the schema pinned to JSON Schema draft
     2020-12 and checked with Draft202012Validator.check_schema, and rejected if
-    invalid; the check's `regex` format compiles with RE2 through the same count
+    invalid (the check reads the copy `_schema_to_check` gives); the check's `regex`
+    format compiles with RE2 through the same count
     (`_ReadPatterns`, one per read), so a pattern in a place only the check reads
     (under `dependencies`) raises PATTERN_OUTSIDE_SUPPORTED_SYNTAX when RE2 cannot
     compile it and PATTERNS_PAST_THE_LIMIT when it takes the count past the limit,
@@ -612,9 +647,8 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     PUBLISHED_SCHEMA_READ_CPU_SECONDS of the thread's processor time, read after the
     cleaning, after each compile, and after the check: a read past it raises
     PublishedSchemaError with READ_CEILING_TEXT. Any other error a step raises is the
-    schema's too, since no config is involved yet: a schema nested too deeply to
-    write, read, or check (RecursionError) raises PublishedSchemaError with the fixed
-    text `published schema could not be read (<ClassName>)`.
+    schema's too, since no config is involved yet: it raises PublishedSchemaError with
+    the fixed text `published schema could not be read (<ClassName>)`.
 
     Returns a NEW sanitized dict; the input is not mutated.
     """
@@ -663,6 +697,73 @@ _SUBSCHEMA_MAP_KEYWORDS = frozenset(
 # above, and `dependencies`, which the draft 2020-12 meta-schema also checks (the
 # judgment never enters it).
 _CHECKED_SUBSCHEMA_MAP_KEYWORDS = _SUBSCHEMA_MAP_KEYWORDS | {"dependencies"}
+
+# Where the draft 2020-12 meta-schema requires an array of distinct strings (its
+# `simpleTypes` array and its `stringArray`, each with `uniqueItems`): the value of
+# `type` and of `required`, and each member value of `dependentRequired` and of
+# `dependencies` that is an array, in every schema the check reads.
+_STRING_SET_KEYWORDS = frozenset({"required", "type"})
+_STRING_SET_MAP_KEYWORDS = frozenset({"dependencies", "dependentRequired"})
+
+
+def _not_strings(value: Any) -> bool:
+    """Whether `value` is an array holding an item that is not a string."""
+    return isinstance(value, list) and not all(isinstance(item, str) for item in value)
+
+
+def _string_sets_not_of_strings(schema: dict[str, Any], *, replace: bool) -> bool:
+    """Whether an array of `_STRING_SET_KEYWORDS` or `_STRING_SET_MAP_KEYWORDS` in a
+    schema the check reads holds an item that is not a string; with `replace`, each
+    such array in `schema` is made `[null]` in place. One walk over the schemas the
+    check reads (the root and each value, item, or member value under
+    `_SUBSCHEMA_VALUE_KEYWORDS`, `_SUBSCHEMA_LIST_KEYWORDS`, and
+    `_CHECKED_SUBSCHEMA_MAP_KEYWORDS`), each visited once, linear in the schema."""
+    found = False
+    stack: list[dict[str, Any]] = [schema]
+    while stack:
+        node = stack.pop()
+        for key, value in node.items():
+            if key in _STRING_SET_KEYWORDS:
+                if _not_strings(value):
+                    if not replace:
+                        return True
+                    found = True
+                    node[key] = [None]
+            elif key in _STRING_SET_MAP_KEYWORDS:
+                if isinstance(value, dict):
+                    for name, member in value.items():
+                        if _not_strings(member):
+                            if not replace:
+                                return True
+                            found = True
+                            value[name] = [None]
+                        elif key == "dependencies" and isinstance(member, dict):
+                            stack.append(member)
+            elif key in _SUBSCHEMA_VALUE_KEYWORDS:
+                if isinstance(value, dict):
+                    stack.append(value)
+            elif key in _SUBSCHEMA_LIST_KEYWORDS:
+                if isinstance(value, list):
+                    stack.extend(item for item in value if isinstance(item, dict))
+            elif key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+                stack.extend(member for member in value.values() if isinstance(member, dict))
+    return found
+
+
+def _schema_to_check(cleaned: dict[str, Any]) -> dict[str, Any]:
+    """The schema the schema check reads for `cleaned`: `cleaned` itself, or, when an
+    array the meta-schema requires to hold distinct strings holds an item that is not
+    a string (`_string_sets_not_of_strings`), a copy in which each such array is
+    `[null]`. The meta-schema refuses both arrays at the same keyword and the check
+    reads no pattern in either, so in the copy the check meets the same first refusal
+    as in `cleaned` (a pattern it refuses first included) without comparing the items
+    of such an array; an array of strings, which the check compares in sorted order,
+    is never replaced. At most two walks and one copy, each linear in the schema."""
+    if not _string_sets_not_of_strings(cleaned, replace=False):
+        return cleaned
+    checked = _copy_json(cleaned)
+    _string_sets_not_of_strings(checked, replace=True)
+    return checked
 
 
 def _holds_boolean_subschemas(key: Any, value: Any) -> bool:
@@ -797,9 +898,10 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # (`_counted_match`) and while `uniqueItems` compares items that do not sort
 # (`_unique`). A clock that is read only between pieces of work cannot stop one that
 # is already running, so a judgment ends by the ceiling plus the longest stretch
-# between two readings, and a read by its ceiling plus the longest stretch between
-# two of its readings; each piece of work in a stretch is held small by the bounds
-# here (the structural bounds, the cap on one match, the route's limit on a config).
+# between two readings, and a read by the work before its first reading plus its
+# ceiling plus the longest stretch between two of its readings plus the work after
+# its last; each piece of work in a stretch is held small by the bounds here (the
+# structural bounds, the cap on one match, the route's limit on a config).
 # What a step is:
 #
 # - entering a subschema costs 1 step (the library sets up a validator and a
@@ -885,20 +987,21 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #
 # The bounds of one call, from what holds rather than from a price per step (the
 # processor time of a step varies; the time bounds are the two ceilings): the read
-# ends by PUBLISHED_SCHEMA_READ_CPU_SECONDS plus the longest stretch between two of
-# its readings, with the structural walk and the JSON text before its first reading
-# and the cleaned text read back after its last; the judgment ends by
-# PUBLISHED_SCHEMA_CPU_SECONDS plus the longest stretch between two of its readings;
-# then come the release of the errors it made and the refusal text, which read no
-# clock. Measured on 2026-12-11 on the development host, processor time of the
-# calling thread, pinned to one core, quiet and with the other thread of that core
-# busy, within the structural bounds, and stated here at one and a half times the
-# most any measurement found or more (measurements with their conditions, not
-# guarantees): the read's longest stretch, with the work before its first reading
-# and after its last, under 0.15 seconds, so a read ends within 1.15 seconds; the
-# judgment's longest stretch under 0.25 seconds, so a judgment ends within 2.25
-# seconds; the release of up to PUBLISHED_SCHEMA_MAX_ERRORS errors under 0.05
-# seconds; and the refusal text under 0.2 seconds; so one call ends within 3.65
+# ends by the work before its first reading (the structural walk and the JSON text)
+# plus PUBLISHED_SCHEMA_READ_CPU_SECONDS plus the longest stretch between two of its
+# readings plus the work after its last (the cleaned text read back); the judgment
+# ends by PUBLISHED_SCHEMA_CPU_SECONDS plus the longest stretch between two of its
+# readings; then come the release of the errors it made and the refusal text, which
+# read no clock. Measured on 2026-12-11 on the development host, processor time of
+# the calling thread, pinned to one core, quiet and with the other thread of that
+# core busy, within the structural bounds (measurements with their conditions, not
+# guarantees): the read's three parts outside its ceiling (the work before its first
+# reading, its longest stretch, and the work after its last) together under 0.5
+# seconds, stated at three times the most measured or more, so a read ends within 1.5
+# seconds; and, each stated at one and a half times the most any measurement found
+# or more, the judgment's longest stretch under 0.25 seconds, so a judgment ends
+# within 2.25 seconds; the release of up to PUBLISHED_SCHEMA_MAX_ERRORS errors under
+# 0.05 seconds; and the refusal text under 0.2 seconds; so one call ends within 4
 # seconds of processor time, the sum of these. Typical for the measured schemas, not
 # bounds: the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest
 # config (100 commands of 512 characters) in 819 steps and refuses 100 commands of
