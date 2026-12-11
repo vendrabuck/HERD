@@ -50,7 +50,13 @@ def test_a_bound_larger_than_a_timedelta_can_hold_refuses_nothing_ahead():
 
 @pytest.mark.parametrize(
     ("seconds", "text"),
-    [(365 * 86400, "365 days"), (86400, "1 day"), (2 * 86400, "2 days"), (90000, "90000s")],
+    [
+        (365 * 86400, "365 days"),
+        (86400, "1 day"),
+        (2 * 86400, "2 days"),
+        (90000, "90000s"),
+        (86401, "86401s"),
+    ],
 )
 def test_the_ahead_bound_is_named_in_whole_days_or_else_seconds(seconds, text):
     assert start_ahead_text(seconds) == text

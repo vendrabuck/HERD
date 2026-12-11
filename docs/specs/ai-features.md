@@ -433,10 +433,12 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   was generated. Retry the request.`, with no upstream text. A 400 or a 422 says the
   request itself is wrong, which a retry cannot mend, so it answers 422 `Reservations
   refused the requested window; no topology was generated. Change the start or end
-  time.` instead, with no upstream text; AI-GEN-1 has already refused every window a
-  create refuses, so only services judging one window differently (different settings)
-  reach it. A failure in any request of the read, a later chunk's included, fails the
-  whole read; no count or candidate is taken from the chunks that answered. On the
+  time.` instead, with no upstream text. AI-GEN-1 has already refused every window a
+  create refuses, so that 422 is reached only when reservations refuses a request
+  ai-orchestrator took: the two services judge one window by different settings, or the
+  body ai-orchestrator built fails reservations' request validation (a device id that is
+  not a UUID, for one). A failure in any request of the read, a later chunk's included,
+  fails the whole read; no count or candidate is taken from the chunks that answered. On the
   summary either answer comes before any model call; during resolution neither is
   repaired. Generation never falls back to the devices' status now. \
   Enforced in: `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `_free_ids_from`, `AvailabilityUnavailableError`, `AvailabilityWindowRefusedError`, `REQUEST_REFUSED_STATUSES`); `services/ai-orchestrator/app/services/generator.py` (`AVAILABILITY_UNAVAILABLE_DETAIL`, `AVAILABILITY_WINDOW_REFUSED_DETAIL`, `_resolve_devices`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`) \

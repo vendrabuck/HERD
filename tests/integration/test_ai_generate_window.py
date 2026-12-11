@@ -22,7 +22,6 @@ create's sentence and before anything is read (AI-GEN-1); that test creates noth
 
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -152,12 +151,18 @@ async def test_generate_for_a_window_skips_a_device_a_future_booking_holds(
 
 
 async def test_generate_refuses_a_window_longer_than_the_duration_cap(base_url, admin_token):
-    """The cap is reservations' RESERVATION_MAX_DURATION_SECONDS, which compose passes
-    to ai-orchestrator from the same line: one second over it is a 422 with the
-    create's sentence, on any stack, since the check runs before the provider gate."""
-    cap = int(os.getenv("RESERVATION_MAX_DURATION_SECONDS") or 2592000)
+    """The cap is the one the running ai-orchestrator judges by, read from its own
+    `GET /ai/status` `generation_window` (AI-GEN-1), not from this process's
+    environment, so a stack whose `.env` sets another cap reads its own: one second
+    over it is a 422 with the create's sentence, on any stack, since the check runs
+    before the provider gate."""
+    async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
+        status = await client.get(f"{base_url}/ai/status")
+    assert status.status_code == 200, status.text
+    cap = status.json()["generation_window"]["max_duration_seconds"]
+    assert type(cap) is int and cap >= 0, status.json()
     if cap == 0:
-        pytest.skip("RESERVATION_MAX_DURATION_SECONDS is 0 on this stack: no cap")
+        pytest.skip("max_duration_seconds is 0 on this stack: no cap")
     start = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
     resp = await _generate(base_url, admin_token, start, start + timedelta(seconds=cap + 1))
     assert resp.status_code == 422, resp.text

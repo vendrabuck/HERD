@@ -29,8 +29,10 @@ AVAILABILITY_TIMEOUT_SECONDS = 15.0
 # The statuses with which reservations says the request itself is wrong (its body
 # validation answers 422; 400 is the other client-error status for a malformed
 # request). The generate route has already refused every window a create would
-# refuse (AI-GEN-1), so one of these means the two services judge the window
-# differently, for example under different settings; asking again cannot help.
+# refuse (AI-GEN-1), so one of these means reservations refused a request this
+# service took: the two services judge the window by different settings, or the body
+# built here fails reservations' request validation (a device id that is not a UUID,
+# for one). Asking again cannot help either way.
 REQUEST_REFUSED_STATUSES = frozenset({400, 422})
 
 

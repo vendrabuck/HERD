@@ -66,6 +66,7 @@ describe("startAheadText", () => {
     [86400, "1 day"],
     [2 * 86400, "2 days"],
     [90000, "90000s"],
+    [86401, "86401s"],
   ])("names %i seconds as %s, as the service does", (seconds, text) => {
     expect(startAheadText(seconds)).toBe(text);
   });
