@@ -237,7 +237,12 @@ exclusive flag, the audit fields, `poll_interval_seconds`, and
 
 ## 6. Events
 
-None. Inventory publishes no events and consumes none; it has no NATS connection.
+Inventory consumes no events. Since issue #1945 it publishes one, through its
+transactional outbox: a config version that commits stages one `device.activity` event
+on `herd.inventory.activity` in the stream `HERD_INVENTORY`, which inventory owns and
+declares at startup on the outbox relay's NATS connection. The event and its rule are
+in `device-configuration.md` (section 6, CFG-VER-16); the connection, the stream, and
+the relay in `operations-and-observability.md` (OPS-NATS-1, OPS-NATS-19, OPS-OUTBOX-13).
 
 ## 7. Internal API
 
@@ -1432,9 +1437,12 @@ to one or more user groups; that grant is what lets a non-admin see a device.
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
-  name. A failure on any page answers the 503 of INV-GRP-11. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`)
+  name. A failure on any page answers the 503 of INV-GRP-11. The list ends at a page
+  shorter than 500, or once the groups read reach auth's `total` when that is a
+  non-negative JSON integer (not a boolean); any other `total` is ignored, so a
+  boolean or a negative number never ends the walk early (issue #1977). \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
@@ -2445,6 +2453,17 @@ instance lifecycle is `dynamic-resources.md`'s.
   or SQLite's extended error code, never by its text. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `_holder_of_request_id`, `_device_write_refused`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_a_refusal_that_is_not_a_unique_violation_answers_at_once`, `test_internal_create_name_collision_retry_with_request_id_set`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_dynamic_instance_refused_for_anything_but_a_unique_violation_answers_at_once`, `test_a_dynamic_instance_whose_generated_name_is_taken_tries_the_next`)
+
+- **INV-DYN-11.** Every device answer carries `request_id`: for a dynamic-instance device
+  the dynamic-request id it was created with, and null for every other device (one
+  created without a `request_id`, and every device made through `POST /devices` or an
+  import). It is answered by the one device answer builder, so the list, the batch,
+  the single read, its internal form, and the internal create all carry it.
+  Reservations reads it to judge an instance device held by the booking that requested
+  it from the moment the device exists (`reservations.md`, RES-CONFLICT-9, issue
+  #1964). It never reaches a driver's context (INV-TPL-5). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`) \
+  Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_every_device_answer_carries_the_instance_devices_request_id`)
 
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).

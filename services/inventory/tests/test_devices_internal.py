@@ -314,6 +314,65 @@ async def test_internal_create_bad_token_403(client):
     assert resp.json()["detail"] == "Invalid internal token"
 
 
+@pytest.mark.asyncio
+async def test_every_device_answer_carries_the_instance_devices_request_id(client):
+    """INV-DYN-11 (issue #1964): every device answer names the dynamic request an
+    instance device was created for, and null for any other device, on each read
+    reservations and the user interface make: the internal create, the single read,
+    the internal single read, the list, and the batch."""
+    dynamic_tid = await _create_dynamic_template(client, "Linux VM")
+    request_id = str(uuid.uuid4())
+    made = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={
+            "template_id": dynamic_tid,
+            "reservation_id": str(uuid.uuid4()),
+            "request_id": request_id,
+            "field_data": {"image": "ubuntu"},
+        },
+    )
+    assert made.status_code == 201, made.text
+    instance = made.json()["id"]
+    assert made.json()["request_id"] == request_id
+    unkeyed = await client.post(
+        "/devices/internal",
+        headers=_TOKEN,
+        json={
+            "template_id": dynamic_tid,
+            "reservation_id": str(uuid.uuid4()),
+            "field_data": {"image": "ubuntu"},
+        },
+    )
+    assert unkeyed.status_code == 201, unkeyed.text
+    physical = await client.post(
+        "/devices",
+        json={
+            "name": "phys-request-id",
+            "template_id": await _create_device_template(client),
+            "topology_type": "PHYSICAL",
+            "status": "AVAILABLE",
+            "field_data": {"image": "x"},
+        },
+    )
+    assert physical.status_code == 201, physical.text
+    expected = {instance: request_id, unkeyed.json()["id"]: None, physical.json()["id"]: None}
+    assert physical.json()["request_id"] is None
+
+    for device_id, value in expected.items():
+        one = await client.get(f"/devices/{device_id}")
+        assert one.status_code == 200, one.text
+        assert one.json()["request_id"] == value
+        internal = await client.get(f"/devices/{device_id}/internal", headers=_TOKEN)
+        assert internal.status_code == 200, internal.text
+        assert internal.json()["request_id"] == value
+    listed = await client.get("/devices", params={"limit": 100})
+    assert {d["id"]: d["request_id"] for d in listed.json()["items"]} == expected
+    batch = await client.post("/devices/batch", json={"device_ids": list(expected)})
+    assert batch.status_code == 200, batch.text
+    assert {d["id"]: d["request_id"] for d in batch.json()["items"]} == expected
+
+
 # --- Internal create idempotency on request_id (issue #275) ---
 
 

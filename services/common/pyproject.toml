@@ -22,7 +22,8 @@ dependencies = [
 # Declared by the tests/unit/test_herd_common_declared_deps.py guard: every third-party
 # distribution a herd_common module imports is listed above or in one of these extras.
 # A service that imports the module behind an extra names that extra:
-#   nats: herd_common.jetstream (nats-py); execution, integration, notifications, reservations.
+#   nats: herd_common.jetstream (nats-py); execution, integration, inventory, notifications,
+#     reservations.
 #   crypto: herd_common.jwt_codec.decode_id_token verifying an RSA or EC ID token
 #     (cryptography, through pyjwt[crypto]); only auth calls it.
 nats = [

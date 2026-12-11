@@ -33,6 +33,7 @@ skips when unreachable, mirroring test_dlq_and_idempotency.py.
 import asyncio
 import io
 import json
+import os
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1009,6 +1010,140 @@ async def test_provision_requested_redelivery_is_idempotent(
         await _cancel_and_drain(admin_client, reservation["id"], device_id)
 
 
+# --- a template moved between deliveries (issue #1976) -------------------------
+
+
+@pytest.fixture
+async def second_hypervisor(admin_client, hv_secret):
+    """A second registered hypervisor, for a template an admin moves onto it."""
+    resp = await admin_client.post(
+        "/inventory/hypervisors",
+        json={
+            "name": f"int-mock-hv2-{uuid.uuid4().hex[:8]}",
+            "description": "dynamic-resources integration second mock hypervisor",
+            "endpoint": "https://mock-hv2.example:8006",
+            "hypervisor_type": "mock",
+            "secret_id": hv_secret["id"],
+        },
+    )
+    resp.raise_for_status()
+    hv = resp.json()
+    yield hv
+    await admin_client.delete(f"/inventory/hypervisors/{hv['id']}")
+
+
+def _moving_template_sections(fail_actions: str, sleep_ms: str) -> list:
+    return [
+        {
+            "name": "Instance",
+            "fields": [
+                {"key": "image", "label": "Image", "type": "string", "default": "ubuntu-22.04"},
+                {
+                    "key": "mock_fail_actions",
+                    "label": "Mock fail actions",
+                    "type": "string",
+                    "default": fail_actions,
+                },
+                {
+                    "key": "mock_sleep_ms",
+                    "label": "Mock sleep ms",
+                    "type": "string",
+                    "default": sleep_ms,
+                },
+            ],
+        }
+    ]
+
+
+@pytest.fixture
+async def moving_dynamic_template(admin_client, hv_driver, hypervisor, second_hypervisor):
+    """A dynamic template on the first hypervisor whose creates fail, each recipe call
+    taking 1.5 s so the deliveries leave time to edit it in between. It depends on
+    second_hypervisor so it is deleted first: by then it names that hypervisor."""
+    payload = _dynamic_template_payload(hv_driver["id"], hypervisor["id"], [])
+    payload["sections"] = _moving_template_sections("create_instance", "1500")
+    resp = await admin_client.post("/inventory/templates", json=payload)
+    resp.raise_for_status()
+    template = resp.json()
+    yield template
+    await admin_client.delete(f"/inventory/templates/{template['id']}")
+
+
+@pytest.mark.timeout(300)
+async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor(
+    admin_client, moving_dynamic_template, hypervisor, second_hypervisor, fresh_device
+):
+    """Issue #1976, live: the first create fails on the template's hypervisor and is
+    nacked with its ledger row CREATING. The admin then points the template at a second
+    hypervisor and turns the failure off. The redelivered create must run on the
+    hypervisor the row names, the first, and so must the teardown after the cancel:
+    every recipe run of the reservation, read from execution's own run records (each
+    keyed on the hypervisor the recipe acted on), names the first hypervisor and none
+    the second. Before the fix the successful create ran on the second hypervisor and
+    teardown destroyed on the first."""
+    reservation = await _reserve_dynamic(
+        admin_client, fresh_device["id"], moving_dynamic_template["id"]
+    )
+    device_id = None
+    try:
+        assert reservation["status"] == "PENDING_PROVISION", reservation
+        request_id = reservation["dynamic_requests"][0]["id"]
+
+        deadline = asyncio.get_event_loop().time() + 60.0
+        failed = []
+        while not failed and asyncio.get_event_loop().time() < deadline:
+            failed = await _runs(admin_client, reservation["id"], "create_instance", "FAILED")
+            if not failed:
+                await asyncio.sleep(0.5)
+        assert failed, "the first create never failed; cannot edit between deliveries"
+
+        resp = await admin_client.put(
+            f"/inventory/templates/{moving_dynamic_template['id']}",
+            json={
+                "hypervisor_id": second_hypervisor["id"],
+                "sections": _moving_template_sections("none", "0"),
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["hypervisor_id"] == second_hypervisor["id"]
+
+        active = await _poll_reservation_status(
+            admin_client, reservation["id"], "ACTIVE", timeout=120.0, interval=1.0
+        )
+        assert active is not None, "the redelivered create never activated the reservation"
+        device_id = _dynamic_device_id(active, fresh_device["id"])
+
+        creates = await _runs(admin_client, reservation["id"], "create_instance")
+        assert [r for r in creates if r["status"] == "SUCCESS"], creates
+        assert {r["device_id"] for r in creates} == {hypervisor["id"]}
+
+        resp = await admin_client.delete(f"/reservations/{reservation['id']}")
+        assert resp.status_code == 204, resp.text
+        assert await _poll_device_gone(admin_client, device_id), (
+            "the materialized device was not deleted after cancel"
+        )
+        destroys = await _runs(admin_client, reservation["id"], "destroy_instance", "SUCCESS")
+        assert destroys, "no SUCCESS destroy_instance run was recorded after cancel"
+        assert {r["device_id"] for r in destroys} == {hypervisor["id"]}
+        assert {r["input_params"]["method_kwargs"]["instance_ref"] for r in destroys} == {
+            f"mock-vm-{request_id}"
+        }
+
+        every_run = []
+        for action in ("login", "create_instance", "logout", "destroy_instance"):
+            every_run += await _runs(admin_client, reservation["id"], action)
+        assert second_hypervisor["id"] not in {r["device_id"] for r in every_run}
+
+        deadline = asyncio.get_event_loop().time() + 30.0
+        row = _ledger_row(request_id)
+        while row != ("DESTROYED", f"mock-vm-{request_id}"):
+            assert asyncio.get_event_loop().time() < deadline, f"ledger row: {row}"
+            await asyncio.sleep(1.0)
+            row = _ledger_row(request_id)
+    finally:
+        await _cancel_and_drain(admin_client, reservation["id"], device_id)
+
+
 # --- secret delete reference guard (issue #456) ------------------------------
 
 
@@ -1268,3 +1403,106 @@ async def test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit(
         assert (await user_client.get(f"/inventory/devices/{instance_id}")).status_code == 200
     finally:
         await _cancel_and_drain(admin_client, reservation["id"], instance_id)
+
+
+@pytest.mark.timeout(120)
+async def test_an_instance_device_is_held_by_its_booking_before_its_provision_result(
+    admin_client, dynamic_template, fresh_device
+):
+    """Issue #1964 (RES-CONFLICT-9, INV-DYN-11): an instance device inventory answers
+    with the request id of a live booking is held by that booking over its window, even
+    before any provision result attaches it.
+
+    A is a dynamic booking that starts three hours ahead, so it stays PENDING and
+    nothing provisions it during the test. The device X is created through inventory's
+    internal create carrying A's request id, the way execution creates an instance
+    device before it posts the provision result. A create of X over a window inside A's
+    is refused with the window-conflict 409 naming X; availability answers X busy over
+    A's window and names A to the admin; a create of X after A ends is kept."""
+    internal_token = os.getenv("INTERNAL_API_TOKEN", "")
+    if not internal_token:
+        pytest.skip("INTERNAL_API_TOKEN not available; cannot create an instance device")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    a_start, a_end = now + timedelta(hours=3), now + timedelta(hours=6)
+    booked = await admin_client.post(
+        "/reservations/",
+        json={
+            "device_ids": [fresh_device["id"]],
+            "purpose": "instance hold integration",
+            "start_time": a_start.isoformat(),
+            "end_time": a_end.isoformat(),
+            "dynamic_requests": [{"template_id": dynamic_template["id"]}],
+        },
+    )
+    assert booked.status_code == 201, booked.text
+    a = booked.json()
+    assert a["status"] == "PENDING"
+    request_id = a["dynamic_requests"][0]["id"]
+    kept_id = None
+    x = None
+    try:
+        made = await admin_client.post(
+            "/inventory/devices/internal",
+            headers={"X-Internal-Token": internal_token},
+            json={
+                "template_id": dynamic_template["id"],
+                "reservation_id": a["id"],
+                "request_id": request_id,
+            },
+        )
+        assert made.status_code == 201, made.text
+        x = made.json()["id"]
+        read = await admin_client.get(f"/inventory/devices/{x}")
+        assert read.status_code == 200, read.text
+        assert read.json()["request_id"] == request_id
+
+        refused = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [x],
+                "purpose": "instance hold integration",
+                "start_time": (a_start + timedelta(hours=1)).isoformat(),
+                "end_time": (a_start + timedelta(hours=2)).isoformat(),
+            },
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == (
+            f"Time conflict: devices ['{x}'] already reserved in the requested window"
+        )
+
+        answer = await admin_client.post(
+            "/reservations/availability",
+            json={
+                "device_ids": [x],
+                "start_time": (a_start + timedelta(hours=1)).isoformat(),
+                "end_time": (a_start + timedelta(hours=2)).isoformat(),
+            },
+        )
+        assert answer.status_code == 200, answer.text
+        [entry] = answer.json()["devices"]
+        assert entry["free"] is False
+        assert [run["reservation_ids"] for run in entry["busy"]] == [[a["id"]]]
+
+        kept = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [x],
+                "purpose": "instance hold integration",
+                "start_time": a_end.isoformat(),
+                "end_time": (a_end + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert kept.status_code == 201, kept.text
+        kept_id = kept.json()["id"]
+    finally:
+        # Teardown contract: release the bookings before the device goes.
+        for rid in (kept_id, a["id"]):
+            if rid is not None:
+                resp = await admin_client.delete(f"/reservations/{rid}")
+                assert resp.status_code in (204, 404), resp.text
+        if x is not None:
+            gone = await admin_client.delete(
+                f"/inventory/devices/{x}/internal",
+                headers={"X-Internal-Token": internal_token},
+            )
+            assert gone.status_code in (204, 404), gone.text

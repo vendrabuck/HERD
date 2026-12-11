@@ -1,5 +1,7 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
+from herd_common.jetstream import StreamMaxAgeSeconds
+from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 
 
 class Settings(HerdBaseSettings):
@@ -29,6 +31,19 @@ class Settings(HerdBaseSettings):
     minio_use_ssl: bool = False
     driver_max_size_bytes: int = 10_485_760
     driver_storage_path: str = "/data/drivers"
+    # Inventory's outbox producer (issue #1945): a committed config version stages its
+    # `device.activity` event in the outbox, and the relay publishes it to the
+    # HERD_INVENTORY stream, which inventory owns. The broker URL, the stream's
+    # retention cap, and the relay's four knobs are the variables reservations and
+    # execution read; the retention cap and the relay's three numbers carry the shared
+    # types, so one value is refused by all three services or by none (issue #1762,
+    # tests/unit/test_outbox_settings_wiring.py).
+    nats_url: str = "nats://nats:4222"
+    nats_stream_max_age_seconds: StreamMaxAgeSeconds = 7 * 24 * 3600
+    outbox_relay_tick_seconds: OutboxRelayTickSeconds = 5.0
+    outbox_batch_size: OutboxBatchSize = 100
+    outbox_retention_seconds: OutboxRetentionSeconds = 7 * 24 * 3600
+    outbox_wake_on_write: bool = True
 
     log_level: str = "INFO"
 
