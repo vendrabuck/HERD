@@ -1,10 +1,15 @@
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from herd_common.column_text import ColumnText, column_text
 from herd_common.json_depth import answer_stored_object
+from herd_common.reservation_window import (
+    check_duration,
+    check_start_bounds,
+    start_ahead_text,  # noqa: F401  (re-exported: the start-ahead tests read it here)
+)
 from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
@@ -72,27 +77,19 @@ def request_utc_instant(value: datetime, field: str) -> datetime:
 def check_max_duration(start: datetime, end: datetime) -> None:
     """Refuse a window longer than RESERVATION_MAX_DURATION_SECONDS (0 disables the cap).
 
-    The ONE implementation of the duration cap (issue #995): create's schema
+    Reservations' ONE entry to the duration cap (issue #995): create's schema
     validator, the PATCH path in update_reservation, and POST /availability's body
-    (issue #1939) all call it, so they cannot drift. A window of exactly the cap
-    passes; one second more fails.
+    (issue #1939) all call it, so they cannot drift. The check itself is
+    `herd_common.reservation_window.check_duration`, which ai-orchestrator's generate
+    window check calls too (issue #1948). A window of exactly the cap passes; one
+    second more fails.
     Naive datetimes are treated as UTC (SQLite drops tzinfo on read).
     """
-    max_duration = settings.reservation_max_duration_seconds
-    if max_duration and (_naive_as_utc(end) - _naive_as_utc(start)).total_seconds() > max_duration:
-        raise ValueError(f"reservation duration exceeds the maximum of {max_duration}s")
-
-
-def start_ahead_text(seconds: int) -> str:
-    """RESERVATION_MAX_START_AHEAD_SECONDS as the refusal names it (issue #1556).
-
-    A whole number of days is written in days ("365 days", "1 day"); any other
-    value in seconds, the setting's own unit ("90000s").
-    """
-    days, rest = divmod(seconds, 86400)
-    if rest:
-        return f"{seconds}s"
-    return "1 day" if days == 1 else f"{days} days"
+    check_duration(
+        _naive_as_utc(start),
+        _naive_as_utc(end),
+        max_duration_seconds=settings.reservation_max_duration_seconds,
+    )
 
 
 def _dedupe_preserve_order(values: list[uuid.UUID]) -> list[uuid.UUID]:
@@ -190,26 +187,20 @@ class ReservationCreate(BaseModel):
         older than now minus the grace is rejected. A start later than now plus
         RESERVATION_MAX_START_AHEAD_SECONDS is rejected (issue #1556): exactly
         the bound passes, one microsecond more fails, and 0 disables it. Both
-        checks read the one `now` below. The duration cap guards against
+        checks read the one `now` below, in
+        `herd_common.reservation_window.check_start_bounds`, which ai-orchestrator's
+        generate window check calls too (issue #1948). The duration cap guards against
         runaway or typo'd windows; 0 disables it. Both times are already aware
         UTC instants (as_utc_instant).
         """
         now = datetime.now(timezone.utc)
         start = self.start_time
-
-        grace = settings.reservation_start_grace_seconds
-        if (now - start).total_seconds() > grace:
-            raise ValueError(f"start_time is too far in the past (more than {grace}s before now)")
-
-        # Whole microseconds on both sides: exact at the boundary, and no
-        # timedelta overflow for a bound larger than timedelta can hold.
-        ahead = settings.reservation_max_start_ahead_seconds
-        if ahead and (start - now) // timedelta(microseconds=1) > ahead * 1_000_000:
-            raise ValueError(
-                f"start_time is too far in the future (more than {start_ahead_text(ahead)} "
-                "after now)"
-            )
-
+        check_start_bounds(
+            start,
+            now,
+            grace_seconds=settings.reservation_start_grace_seconds,
+            max_start_ahead_seconds=settings.reservation_max_start_ahead_seconds,
+        )
         check_max_duration(start, self.end_time)
         return self
 

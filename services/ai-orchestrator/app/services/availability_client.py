@@ -3,10 +3,13 @@
 With a window on `POST /generate`, a device is offered to the model and to the
 resolver only when reservations answers it free for the whole window, by the same
 predicate a reservation create judges (RES-AVAIL-2, RES-CONFLICT-7). The read fails
-CLOSED: a transport error, a timeout, any non-2xx, or a body that does not answer
-every asked device with a boolean `free` raises `AvailabilityUnavailableError`, and
-generation stops with a 503. It never falls back to the device's status now, which
-would offer a device a future booking already holds.
+CLOSED: a transport error, a timeout, any non-2xx but a 400 or a 422, or a body that
+does not answer every asked device with a boolean `free` raises
+`AvailabilityUnavailableError`, and generation stops with a 503 that says to retry. A
+400 or a 422 says the request itself is wrong, which a retry cannot mend, so it raises
+`AvailabilityWindowRefusedError` and generation stops with a 422 instead. Neither ever
+falls back to the device's status now, which would offer a device a future booking
+already holds.
 """
 
 import logging
@@ -23,6 +26,13 @@ AVAILABILITY_CHUNK = 200
 
 AVAILABILITY_TIMEOUT_SECONDS = 15.0
 
+# The statuses with which reservations says the request itself is wrong (its body
+# validation answers 422; 400 is the other client-error status for a malformed
+# request). The generate route has already refused every window a create would
+# refuse (AI-GEN-1), so one of these means the two services judge the window
+# differently, for example under different settings; asking again cannot help.
+REQUEST_REFUSED_STATUSES = frozenset({400, 422})
+
 
 class AvailabilityUnavailableError(Exception):
     """Reservations could not say which devices are free over the window.
@@ -35,6 +45,19 @@ class AvailabilityUnavailableError(Exception):
     def __init__(self, error_class: str, status_code: int | None = None) -> None:
         super().__init__(f"availability read failed: {error_class} (status {status_code})")
         self.error_class = error_class
+        self.status_code = status_code
+
+
+class AvailabilityWindowRefusedError(Exception):
+    """Reservations refused the availability request itself (a 400 or a 422).
+
+    Carries only the HTTP status, never the upstream text. Not an
+    AvailabilityUnavailableError, so no caller that maps that to "retry" catches it
+    by accident; callers map it to the pinned 422 of AI-GEN-19.
+    """
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"availability request refused (status {status_code})")
         self.status_code = status_code
 
 
@@ -101,6 +124,9 @@ async def free_device_ids(
         )
     except httpx.HTTPError as exc:
         raise _unavailable(type(exc).__name__) from exc
+    if resp.status_code in REQUEST_REFUSED_STATUSES:
+        logger.warning("availability_request_refused", extra={"status_code": resp.status_code})
+        raise AvailabilityWindowRefusedError(resp.status_code)
     if not 200 <= resp.status_code < 300:
         raise _unavailable("HTTPStatusError", resp.status_code)
     try:

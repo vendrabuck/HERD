@@ -3,7 +3,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from "vitest";
 
 beforeAll(() => {
   // jsdom does not implement these; emulate the open-state toggle so
@@ -28,11 +28,13 @@ vi.mock("react-hot-toast", () => ({
 import { server } from "../mocks/server";
 import { AIDialog } from "@/components/topology-editor/AIDialog";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
+import type { AIStatusResponse } from "@/types/ai.types";
 
-function renderDialog(onProposal = vi.fn(), onClose = vi.fn()) {
+function renderDialog(onProposal = vi.fn(), onClose = vi.fn(), status?: AIStatusResponse) {
   const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  if (status) client.setQueryData(["ai", "status"], status);
   const wrap = (children: ReactNode) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
@@ -50,6 +52,9 @@ const BREAK_ANYWHERE = { className: "[overflow-wrap:anywhere]" };
 beforeEach(() => {
   toastError.mockClear();
   toastSuccess.mockClear();
+  // A status from before issue #1948 by default: no window bounds, so the dialog
+  // judges only the order of the times and leaves the bounds to the service.
+  server.use(http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })));
 });
 
 describe("AIDialog", () => {
@@ -438,6 +443,181 @@ describe("AIDialog", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("starts fresh default times after a successful generate, even from typed ones (issue #1948)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2030, 4, 1, 9, 0, 0));
+      server.use(
+        http.post("/api/ai/generate", () =>
+          HttpResponse.json({
+            purpose: "p",
+            devices: [],
+            edges: [],
+            elements: [],
+            notes: "",
+            file_summaries: [],
+            window: null,
+          }),
+        ),
+      );
+      const client = createQueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const onProposal = vi.fn();
+      const ui = (open: boolean) => (
+        <QueryClientProvider client={client}>
+          <AIDialog open={open} onClose={vi.fn()} onProposal={onProposal} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(true));
+      fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+      fireEvent.change(screen.getByLabelText("Start time"), {
+        target: { value: "2030-06-01T08:00" },
+      });
+      fireEvent.change(screen.getByLabelText("End time"), {
+        target: { value: "2030-06-01T12:00" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+      await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+      rerender(ui(false));
+      vi.setSystemTime(new Date(2030, 4, 2, 15, 0, 0));
+      rerender(ui(true));
+      expect((screen.getByLabelText("Start time") as HTMLInputElement).value).toBe(
+        "2030-05-02T16:00",
+      );
+      expect((screen.getByLabelText("End time") as HTMLInputElement).value).toBe(
+        "2030-05-02T20:00",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("the bounds the service judges a window by (issue #1948)", () => {
+    const BOUNDS: AIStatusResponse = {
+      enabled: true,
+      generation_window: {
+        start_grace_seconds: 300,
+        max_start_ahead_seconds: 86400,
+        max_duration_seconds: 7200,
+      },
+    };
+    // Local wall times at minute precision, as the inputs hold them; now is fixed.
+    const NOW = new Date(2030, 4, 1, 9, 0, 0);
+
+    async function generateWith(startValue: string, endValue: string, status = BOUNDS) {
+      const sent: FormData[] = [];
+      server.use(
+        http.post("/api/ai/generate", async ({ request }) => {
+          sent.push(await request.formData());
+          return HttpResponse.json({
+            purpose: "p",
+            devices: [],
+            edges: [],
+            elements: [],
+            notes: "",
+            file_summaries: [],
+            window: null,
+          });
+        }),
+      );
+      const { onProposal } = renderDialog(vi.fn(), vi.fn(), status);
+      fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+      fireEvent.change(screen.getByLabelText("Start time"), { target: { value: startValue } });
+      fireEvent.change(screen.getByLabelText("End time"), { target: { value: endValue } });
+      fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+      return { sent, onProposal };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(NOW);
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      [
+        "a start more than the grace before now",
+        "2030-05-01T08:54",
+        "2030-05-01T10:00",
+        "start_time is too far in the past (more than 300s before now)",
+      ],
+      [
+        "a start later than now plus the ahead bound",
+        "2030-05-02T09:01",
+        "2030-05-02T10:00",
+        "start_time is too far in the future (more than 1 day after now)",
+      ],
+      [
+        "a window longer than the cap",
+        "2030-05-01T10:00",
+        "2030-05-01T12:01",
+        "reservation duration exceeds the maximum of 7200s",
+      ],
+    ])("refuses %s with the service's sentence and sends nothing", async (_name, s, e, text) => {
+      const { sent, onProposal } = await generateWith(s, e);
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+      expect(sent).toHaveLength(0);
+      expect(onProposal).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a start exactly the grace before now", "2030-05-01T08:55", "2030-05-01T10:00"],
+      ["a start exactly the ahead bound after now", "2030-05-02T09:00", "2030-05-02T11:00"],
+      ["a window exactly the cap long", "2030-05-01T10:00", "2030-05-01T12:00"],
+    ])("sends %s", async (_name, s, e) => {
+      const { sent, onProposal } = await generateWith(s, e);
+      await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+      expect(sent).toHaveLength(1);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("leaves the ahead bound and the cap to a status that disables them", async () => {
+      const { sent } = await generateWith("2031-05-01T10:00", "2031-09-01T10:00", {
+        enabled: true,
+        generation_window: {
+          start_grace_seconds: 300,
+          max_start_ahead_seconds: 0,
+          max_duration_seconds: 0,
+        },
+      });
+      await waitFor(() => expect(sent).toHaveLength(1));
+    });
+
+    it("names an ahead bound that is not whole days in seconds", async () => {
+      await generateWith("2030-05-02T10:01", "2030-05-02T11:00", {
+        enabled: true,
+        generation_window: {
+          start_grace_seconds: 300,
+          max_start_ahead_seconds: 90000,
+          max_duration_seconds: 0,
+        },
+      });
+      await waitFor(() =>
+        expect(toastError).toHaveBeenCalledWith(
+          "start_time is too far in the future (more than 90000s after now)",
+        ),
+      );
+    });
+  });
+
+  it("shows the service's 409 sentence as text instead of a generic failure (issue #1948)", async () => {
+    const detail =
+      "No device templates with available devices that you can see. Try another window, " +
+      "or an administrator can add devices or give you access to a device group. <b>x</b>";
+    server.use(
+      http.post("/api/ai/generate", () => HttpResponse.json({ detail }, { status: 409 })),
+    );
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe(detail);
+    expect(toastError.mock.calls[0][1]).toEqual(BREAK_ANYWHERE);
   });
 
   it("renders no time fields while closed, so the page holds one Start time (issue #1948)", () => {

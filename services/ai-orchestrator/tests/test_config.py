@@ -90,6 +90,8 @@ def test_no_warning_when_anthropic_key_blank(monkeypatch, caplog):
         ("ai_resolver_candidates_per_template", 51),
         ("ai_resolver_max_search_steps", 0),
         ("reservation_start_grace_seconds", -1),
+        ("reservation_max_duration_seconds", -1),
+        ("reservation_max_start_ahead_seconds", -1),
     ],
 )
 def test_generation_and_resolver_knobs_out_of_range_are_refused(field, bad_value):
@@ -107,6 +109,8 @@ def test_generation_and_resolver_knobs_out_of_range_are_refused(field, bad_value
         ("ai_resolver_candidates_per_template", 50),
         ("ai_resolver_max_search_steps", 1),
         ("reservation_start_grace_seconds", 0),
+        ("reservation_max_duration_seconds", 0),
+        ("reservation_max_start_ahead_seconds", 0),
     ],
 )
 def test_generation_and_resolver_knobs_accept_their_bounds(field, edge_value):

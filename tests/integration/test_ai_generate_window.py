@@ -15,10 +15,14 @@ the template.
 
 Teardown follows the contract (docs/specs/TESTING.md): the reservations are
 cancelled first, then the devices through `delete_devices_checked`, then the template.
+
+A window a create would refuse is refused by the generate route itself, with the
+create's sentence and before anything is read (AI-GEN-1); that test creates nothing.
 """
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -145,3 +149,16 @@ async def test_generate_for_a_window_skips_a_device_a_future_booking_holds(
                 await delete_devices_checked(admin_client, device_ids)
             finally:
                 await admin_client.delete(f"/inventory/templates/{template['id']}")
+
+
+async def test_generate_refuses_a_window_longer_than_the_duration_cap(base_url, admin_token):
+    """The cap is reservations' RESERVATION_MAX_DURATION_SECONDS, which compose passes
+    to ai-orchestrator from the same line: one second over it is a 422 with the
+    create's sentence, on any stack, since the check runs before the provider gate."""
+    cap = int(os.getenv("RESERVATION_MAX_DURATION_SECONDS") or 2592000)
+    if cap == 0:
+        pytest.skip("RESERVATION_MAX_DURATION_SECONDS is 0 on this stack: no cap")
+    start = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+    resp = await _generate(base_url, admin_token, start, start + timedelta(seconds=cap + 1))
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"] == f"reservation duration exceeds the maximum of {cap}s"

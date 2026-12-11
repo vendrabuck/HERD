@@ -27,6 +27,23 @@ interface AICommitDialogProps {
 export const WINDOW_CHANGED_NOTE =
   "Devices were chosen for the earlier window; the new window is checked when you commit.";
 
+// Issue #1948: each proposal object gets a number the first time the dialog sees it,
+// so the form below is keyed by the proposal it shows. A new proposal (a second
+// generation while the first is pending) mounts a new form, whose window starts from
+// that proposal's window, never from the one before.
+const proposalNumbers = new WeakMap<AIGenerateResponse, number>();
+let lastProposalNumber = 0;
+
+function proposalNumber(proposal: AIGenerateResponse): number {
+  let n = proposalNumbers.get(proposal);
+  if (n === undefined) {
+    lastProposalNumber += 1;
+    n = lastProposalNumber;
+    proposalNumbers.set(proposal, n);
+  }
+  return n;
+}
+
 interface FormProps {
   open: boolean;
   proposal: AIGenerateResponse;
@@ -58,6 +75,13 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
   const [endTime, setEndTime] = useState(initialWindow.end);
   const windowChanged =
     plannedWindow !== null && (startTime !== plannedWindow.start || endTime !== plannedWindow.end);
+  // The window asked about and committed: while the person has not changed the times,
+  // the proposal's own instants, so the reservation books exactly the window the
+  // devices were chosen for (the inputs hold minutes in the viewer's zone, which can
+  // lose seconds or name an ambiguous hour); otherwise the typed times.
+  const bookedStart =
+    proposal.window && !windowChanged ? proposal.window.start_time : startTime;
+  const bookedEnd = proposal.window && !windowChanged ? proposal.window.end_time : endTime;
   const [purpose, setPurpose] = useState(proposal.purpose ?? "");
   const [applyConfigs, setApplyConfigs] = useState(false);
 
@@ -75,8 +99,8 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
     [proposal.devices],
   );
   const availabilityRequest = useMemo(
-    () => createAvailabilityRequest(open, proposedIds, startTime, endTime),
-    [open, proposedIds, startTime, endTime],
+    () => createAvailabilityRequest(open, proposedIds, bookedStart, bookedEnd),
+    [open, proposedIds, bookedStart, bookedEnd],
   );
 
   const configCount = proposal.devices.filter(
@@ -97,8 +121,8 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
     const req: AICommitRequest = {
       topology_name: name.trim(),
       purpose: purpose.trim() || null,
-      start_time: new Date(startTime).toISOString(),
-      end_time: new Date(endTime).toISOString(),
+      start_time: new Date(bookedStart).toISOString(),
+      end_time: new Date(bookedEnd).toISOString(),
       devices: proposal.devices
         .filter((d) => d.device)
         .map((d) => ({
@@ -276,10 +300,26 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
 }
 
 export function AICommitDialog({ open, proposal, onClose, onCommitted }: AICommitDialogProps) {
+  // Issue #1948: the form belongs to one proposal and one opening. Keyed by both, so
+  // no state outlives either: each opening starts from the proposal's window (or,
+  // with none, from defaults counted from that moment) with the name, purpose, and
+  // config choice fresh, and what the person typed lasts until the dialog closes.
+  const [openings, setOpenings] = useState(open ? 1 : 0);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setOpenings((n) => n + 1);
+  }
   return (
     <Modal open={open} onClose={onClose} title="Commit AI proposal" className="max-w-xl">
       {proposal && (
-        <CommitForm open={open} proposal={proposal} onClose={onClose} onCommitted={onCommitted} />
+        <CommitForm
+          key={`${proposalNumber(proposal)}:${openings}`}
+          open={open}
+          proposal={proposal}
+          onClose={onClose}
+          onCommitted={onCommitted}
+        />
       )}
     </Modal>
   );

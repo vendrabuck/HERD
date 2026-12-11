@@ -115,7 +115,7 @@
       <li><b>Generate.</b> The AI reads your inventory, drafts a plan, and resolves it against real device ids. A few seconds of loading, then the preview appears.</li>
     </ol>
 
-    <p><b>The window.</b> Start time and End time say when you will book the lab; they default to now + 1 hour and now + 5 hours. The AI is offered only devices that are free for that whole window: a device someone has booked for part of it is left out, even when it is idle right now. For a window that starts now (within the reservation start grace, 5 minutes by default) only devices that are Available right now count. If HERD cannot check the bookings, nothing is generated and you are asked to retry.</p>
+    <p><b>The window.</b> Start time and End time say when you will book the lab; they default to now + 1 hour and now + 5 hours. The AI is offered only devices that are free for that whole window: a device someone has booked for part of it is left out, even when it is idle right now. For a window that starts now (within the reservation start grace, 5 minutes by default) only devices that are Available right now count. A window a booking could not have is refused before anything is generated, with the same message the booking would get: a start in the past (beyond the start grace), a start further ahead than bookings allow (365 days by default), or a window longer than the longest booking (30 days by default). If HERD cannot check the bookings, nothing is generated and you are asked to retry.</p>
 
     <h2 class="sec" id="ghost">Trust, but verify</h2>
     <p class="sectitle">Reviewing the proposal</p>
@@ -170,7 +170,7 @@
 
     <h2 class="sec" id="commit">Making it real</h2>
     <p class="sectitle">The commit dialog</p>
-    <p>Accept opens this. The times start from the window you generated for, so the reservation books the window the devices were chosen for. You can still change them; the dialog then says <em>Devices were chosen for the earlier window; the new window is checked when you commit.</em> and the commit checks the new window.</p>
+    <p>Accept opens this. Each time it opens, the times start from the window you generated for, so unless you change them the reservation books exactly the window the devices were chosen for. You can still change them; the dialog then says <em>Devices were chosen for the earlier window; the new window is checked when you commit.</em> and the commit checks the new window.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -224,7 +224,7 @@
       <div class="acc-body">
         <ul class="list">
           <li><b>"Inventory shifted during generation" (409):</b> a device became unavailable between the proposal and the commit. Just regenerate.</li>
-          <li><b>"No templates available":</b> your account has no device visibility, so the AI has nothing to propose. Same permissions fix as <a href="quickstart.html#empty">first boot</a>.</li>
+          <li><b>"No device templates with available devices that you can see":</b> nothing you can see is free for the window you gave. Try another window; if it happens for every window, your account has no device visibility, so the AI has nothing to propose. Same permissions fix as <a href="quickstart.html#empty">first boot</a>.</li>
         </ul>
       </div>
     </div>

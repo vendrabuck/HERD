@@ -14,7 +14,11 @@ import httpx
 import pytest
 from app import config as config_module
 from app.schemas.generate import GenerateWindow
-from app.services.availability_client import AvailabilityUnavailableError
+from app.services import availability_client as availability_module
+from app.services.availability_client import (
+    AvailabilityUnavailableError,
+    AvailabilityWindowRefusedError,
+)
 from app.services.inventory_client import (
     InventorySummary,
     InventoryUnavailableError,
@@ -230,8 +234,9 @@ FAILURES = {
     "500": _status(500),
     "503": _status(503),
     "403": _status(403),
-    "422": _status(422),
+    "401": _status(401),
     "404": _status(404),
+    "429": _status(429),
     "200 not json": lambda request: httpx.Response(200, text="<html>proxy</html>"),
     "200 a list": _status(200, []),
     "devices not a list": _answer(lambda d: {"devices": {"a": 1}}),
@@ -265,6 +270,82 @@ async def test_every_unusable_availability_read_fails_closed(monkeypatch, failur
     for exc in (summary_exc.value, draw_exc.value):
         assert "reservations:8000" not in str(exc)
         assert "refused" not in str(exc)
+
+
+@pytest.mark.parametrize("code", [400, 422])
+async def test_a_refusal_of_the_request_itself_is_its_own_error(monkeypatch, code):
+    """A 400 or a 422 says the request is wrong, which a retry cannot mend: both reads
+    raise AvailabilityWindowRefusedError, never AvailabilityUnavailableError (whose
+    503 says to retry), with no upstream text, and count or draw nothing."""
+    up = _upstream(monkeypatch, {"sw": ["AVAILABLE", "AVAILABLE"]})
+    up.availability_override = _status(
+        code, {"detail": [{"msg": "reservations:8000 says the window is too long"}]}
+    )
+    with pytest.raises(AvailabilityWindowRefusedError) as summary_exc:
+        await _summary()
+    with pytest.raises(AvailabilityWindowRefusedError) as draw_exc:
+        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    for exc in (summary_exc.value, draw_exc.value):
+        assert not isinstance(exc, AvailabilityUnavailableError)
+        assert exc.status_code == code
+        assert "reservations:8000" not in str(exc)
+
+
+async def test_a_failure_in_a_later_chunk_fails_the_whole_read(monkeypatch):
+    """300 devices are two availability requests; the first answers, the second
+    answers 500. The summary and the draw both fail closed: no count or candidate
+    is taken from the chunk that did answer."""
+    up = WindowUpstream(templates={"sw": ["AVAILABLE"] * 300})
+    honest = up.handler
+    seen = {"n": 0}
+
+    def second_chunk_fails(request):
+        if request.method == "POST":
+            seen["n"] += 1
+            if seen["n"] % 2 == 0:
+                up.requests.append(request)
+                return httpx.Response(500, json={"detail": "x"})
+        return honest(request)
+
+    up.install(monkeypatch, second_chunk_fails)
+    for i in range(200):
+        up.book(device_id("sw", i), START, END)
+    with pytest.raises(AvailabilityUnavailableError):
+        await _summary()
+    # The draw wants more than the first chunk holds free (none), so it asks the
+    # second chunk too, which fails.
+    with pytest.raises(AvailabilityUnavailableError):
+        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    assert [len(b["device_ids"]) for b in up.availability_requests()] == [200, 100, 200, 100]
+
+
+async def test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking(monkeypatch):
+    """The first chunk of 200 holds exactly 8 free devices and 8 are wanted: one
+    availability request, never a second."""
+    up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 300})
+    for i in range(8, 300):
+        up.book(device_id("sw", i), START, END)
+    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    assert [d["id"] for d in drawn] == [device_id("sw", i) for i in range(8)]
+    assert [len(b["device_ids"]) for b in up.availability_requests()] == [200]
+
+
+async def test_each_availability_request_carries_the_15_second_timeout(monkeypatch):
+    """Every POST /availability is bounded by AVAILABILITY_TIMEOUT_SECONDS, 15 s, set
+    on the request itself, so a hung reservations fails the read closed."""
+    up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 250})
+    await _summary()
+    await fetch_free_devices(TOKEN, "tpl-sw", 220, WINDOW, now=NOW)
+    asked = [r for r in up.requests if r.method == "POST"]
+    assert len(asked) == 4
+    assert availability_module.AVAILABILITY_TIMEOUT_SECONDS == 15.0
+    for request in asked:
+        assert request.extensions["timeout"] == {
+            "connect": 15.0,
+            "read": 15.0,
+            "write": 15.0,
+            "pool": 15.0,
+        }
 
 
 async def test_an_inventory_failure_with_a_window_is_still_inventory_unavailable(monkeypatch):

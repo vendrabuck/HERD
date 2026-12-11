@@ -1,10 +1,11 @@
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 from herd_common.auth import make_auth_dependencies
+from herd_common.reservation_window import check_duration, check_start_bounds
 from herd_common.timeutil import to_utc_instant
 from herd_common.validation_errors import extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +20,10 @@ from app.services.ai_client import (
     ai_is_configured,
     get_ai_client,
 )
-from app.services.availability_client import AvailabilityUnavailableError
+from app.services.availability_client import (
+    AvailabilityUnavailableError,
+    AvailabilityWindowRefusedError,
+)
 from app.services.extractor import (
     LIMIT_REFUSAL_CHARGE_TOKENS,
     ExtractionBusy,
@@ -30,6 +34,7 @@ from app.services.extractor import (
 )
 from app.services.generator import (
     AVAILABILITY_UNAVAILABLE_DETAIL,
+    AVAILABILITY_WINDOW_REFUSED_DETAIL,
     INVENTORY_UNAVAILABLE_DETAIL,
     GeneratorError,
     generate_topology,
@@ -95,7 +100,8 @@ def _window_inventory_provider(
     """The windowed summary's loader (issue #1948, AI-GEN-18): like
     `_inventory_provider`, invoked only after every gate passes. An inventory failure
     is the same pinned 503; a failed availability read is AI-GEN-19's pinned 503, and
-    either comes before any model call, with no upstream text.
+    a window reservations refuses as a request is AI-GEN-19's pinned 422; each comes
+    before any model call, with no upstream text.
     """
 
     async def _load(window: GenerateWindow) -> InventorySummary:
@@ -111,6 +117,11 @@ def _window_inventory_provider(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 AVAILABILITY_UNAVAILABLE_DETAIL,
             ) from e
+        except AvailabilityWindowRefusedError as e:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                AVAILABILITY_WINDOW_REFUSED_DETAIL,
+            ) from e
 
     return _load
 
@@ -121,14 +132,19 @@ UTC_RANGE_TEXT = "0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z"
 
 
 def _request_window(
-    start_time: datetime | None, end_time: datetime | None
+    start_time: datetime | None, end_time: datetime | None, now: datetime
 ) -> GenerateWindow | None:
     """The request's window as UTC instants, None without one, or a 422 (AI-GEN-1).
 
     Both times or neither; each converted with `to_utc_instant` (no offset taken as
     UTC), a value with no UTC equivalent refused with reservations' wording; the end
-    strictly after the start. Pure: it reads nothing, so a refused window makes no
-    inventory or availability call.
+    strictly after the start. Then what a reservation create refuses, in its order and
+    with its sentences, judged against `now` with reservations' settings read from the
+    same variables: a start older than now minus RESERVATION_START_GRACE_SECONDS, a
+    start later than now plus RESERVATION_MAX_START_AHEAD_SECONDS, and a window longer
+    than RESERVATION_MAX_DURATION_SECONDS (`herd_common.reservation_window`, the checks
+    reservations itself runs). Reads nothing, so a refused window makes no inventory
+    or availability call.
     """
     if start_time is None and end_time is None:
         return None
@@ -143,9 +159,20 @@ def _request_window(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 f"{field} must fall between {UTC_RANGE_TEXT} once converted to UTC",
             ) from None
-    if instants["end_time"] <= instants["start_time"]:
+    start, end = instants["start_time"], instants["end_time"]
+    if end <= start:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, WINDOW_ORDER_DETAIL)
-    return GenerateWindow(start_time=instants["start_time"], end_time=instants["end_time"])
+    try:
+        check_start_bounds(
+            start,
+            now,
+            grace_seconds=settings.reservation_start_grace_seconds,
+            max_start_ahead_seconds=settings.reservation_max_start_ahead_seconds,
+        )
+        check_duration(start, end, max_duration_seconds=settings.reservation_max_duration_seconds)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
+    return GenerateWindow(start_time=start, end_time=end)
 
 
 _UPLOAD_READ_CHUNK_BYTES = 64 * 1024
@@ -244,7 +271,7 @@ async def generate(
 ) -> GenerateResponse:
     # The window is checked first, with the form's own checks: a 422 here reads
     # nothing (issue #1948).
-    window = _request_window(start_time, end_time)
+    window = _request_window(start_time, end_time, datetime.now(timezone.utc))
 
     if not ai_is_configured():
         raise HTTPException(

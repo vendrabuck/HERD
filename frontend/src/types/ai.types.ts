@@ -66,6 +66,19 @@ export interface AIStatusResponse {
   // Optional so cached/fixture responses from before this field existed
   // still type-check; treat a missing value as false.
   purpose_classification?: boolean;
+  // The window bounds POST /generate judges a window by (issue #1948, AI-GEN-1),
+  // reservations' own settings read from the same variables. Optional for
+  // responses from before the field existed; without it the dialog leaves those
+  // checks to the server.
+  generation_window?: AIGenerationWindowBounds;
+}
+
+export interface AIGenerationWindowBounds {
+  start_grace_seconds: number;
+  // 0 disables the bound.
+  max_start_ahead_seconds: number;
+  // 0 disables the cap.
+  max_duration_seconds: number;
 }
 
 export interface RecipeValidationSection {

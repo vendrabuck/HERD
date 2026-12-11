@@ -3,7 +3,7 @@ import toast from "react-hot-toast";
 import { isAxiosError } from "axios";
 
 import { Modal } from "@/components/ui/Modal";
-import { useAIGenerate } from "@/api/ai";
+import { useAIGenerate, useAIStatus } from "@/api/ai";
 import {
   errorDetail,
   formatMixedTypesDetail,
@@ -13,6 +13,7 @@ import {
 } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
+import { generationWindowRefusal } from "@/lib/generationWindow";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 interface AIDialogProps {
@@ -40,6 +41,9 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
   const [wasOpen, setWasOpen] = useState(open);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const generate = useAIGenerate();
+  // The bounds the service judges a window by (issue #1948), so a window it would
+  // refuse is refused here first with its own sentence.
+  const { data: aiStatus } = useAIStatus();
 
   // On each opening, untouched default times start again from now, so a dialog
   // opened long after the page loaded does not offer a window already begun.
@@ -101,8 +105,9 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
       toast.error("Enter a start time and an end time");
       return;
     }
-    if (end <= start) {
-      toast.error("End time must be after start time");
+    const refusal = generationWindowRefusal(start, end, new Date(), aiStatus?.generation_window);
+    if (refusal) {
+      toast.error(refusal);
       return;
     }
     try {
@@ -151,6 +156,12 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
         } else if (err.response?.status === 502) {
           const detail = errorDetail(err, "Upstream error");
           toast.error(`AI proposal rejected: ${detail}`);
+        } else if (err.response?.status === 409) {
+          // Issue #1948: the service's own sentence (nothing available, or the
+          // inventory shifted), as text; it says what to try next.
+          toast.error(errorDetail(err, "Failed to generate topology"), {
+            className: BREAK_ANYWHERE_CLASS,
+          });
         } else {
           toast.error("Failed to generate topology");
         }

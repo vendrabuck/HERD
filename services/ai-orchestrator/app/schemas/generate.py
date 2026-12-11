@@ -65,7 +65,9 @@ class GenerateResponse(BaseModel):
     notes: str = ""
     file_summaries: list[dict[str, Any]] = Field(default_factory=list)
     # The request's window, or null without one (AI-GEN-20). Always set by the
-    # generator after validation, so a model answer carrying the key never decides it.
+    # generator after validation; a model answer's own `window` key is dropped before
+    # validation (generator.GENERATOR_OWNED_KEYS), so it can neither fail the proposal
+    # nor decide the echo.
     window: GenerateWindow | None = None
 
 

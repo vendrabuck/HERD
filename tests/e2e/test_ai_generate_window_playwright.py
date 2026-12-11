@@ -3,7 +3,10 @@
 The generate dialog sends a start and an end time with the prompt; the planner
 offers only devices free for that whole window (AI-GEN-18, AI-RESOLVE-16) and echoes
 the window (AI-GEN-20); the commit dialog starts from that window and, once a time
-is changed, says the devices were chosen for the earlier one (AI-UI-21).
+is changed, says the devices were chosen for the earlier one, and a cancelled change
+is gone on the next opening (AI-UI-21). Before that, a window longer than the cap
+`GET /ai/status` reports is refused in the dialog with the service's sentence and
+nothing is sent (AI-GEN-1).
 
 On the AI mock stack the proposal is the mock's: one device of the first template,
 in sorted order, that shows a device available over the window. The test does not
@@ -72,6 +75,20 @@ def test_the_generate_window_reaches_the_planner_and_the_commit_dialog(pw_page):
         expect(dialog).to_have_accessible_name("Generate topology with AI", timeout=WAIT_MS)
         dialog.locator("#ai-prompt").fill("one device for the window")
         dialog.locator("#ai-start").fill(start_local)
+        cap = (status.json().get("generation_window") or {}).get("max_duration_seconds") or 0
+        if cap:
+            sent: list[str] = []
+            page.on(
+                "request",
+                lambda r: sent.append(r.url) if r.url.endswith("/api/ai/generate") else None,
+            )
+            too_long = start + timedelta(seconds=cap + 60)
+            dialog.locator("#ai-end").fill(page.evaluate(_LOCAL_INPUT_JS, too_long.isoformat()))
+            dialog.get_by_role("button", name="Generate", exact=True).click()
+            expect(
+                page.get_by_text(f"reservation duration exceeds the maximum of {cap}s", exact=True)
+            ).to_be_visible(timeout=WAIT_MS)
+            assert sent == []
         dialog.locator("#ai-end").fill(end_local)
         with page.expect_response(
             lambda r: r.url.endswith("/api/ai/generate") and r.request.method == "POST",
@@ -111,6 +128,17 @@ def test_the_generate_window_reaches_the_planner_and_the_commit_dialog(pw_page):
         commit.locator("#ai-commit-end").fill(later_end)
         expect(commit.get_by_text(CHANGED_NOTE, exact=True)).to_be_visible()
         commit.locator("#ai-commit-end").fill(end_local)
+        expect(commit.get_by_text(CHANGED_NOTE, exact=True)).to_have_count(0)
+
+        # A change left behind by Cancel is gone on the next opening.
+        commit.locator("#ai-commit-end").fill(later_end)
+        expect(commit.get_by_text(CHANGED_NOTE, exact=True)).to_be_visible()
+        commit.get_by_role("button", name="Cancel", exact=True).click()
+        expect(page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
+        page.get_by_role("button", name="Accept", exact=True).click()
+        commit = page.locator("dialog[open]")
+        expect(commit).to_have_accessible_name("Commit AI proposal", timeout=WAIT_MS)
+        expect(commit.locator("#ai-commit-end")).to_have_value(end_local)
         expect(commit.get_by_text(CHANGED_NOTE, exact=True)).to_have_count(0)
         commit.get_by_role("button", name="Cancel", exact=True).click()
         expect(page.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)

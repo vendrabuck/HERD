@@ -332,14 +332,17 @@ async def test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock(
     )
     from httpx import ASGITransport, AsyncClient
 
+    # Two days ahead: inside every bound a create judges (AI-GEN-1).
+    start = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    end = start + timedelta(hours=4)
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 "/generate",
                 data={
                     "prompt": "a lab",
-                    "start_time": "2030-05-01T10:00:00Z",
-                    "end_time": "2030-05-01T14:00:00Z",
+                    "start_time": start.isoformat(),
+                    "end_time": end.isoformat(),
                 },
                 headers={"Authorization": f"Bearer {token}"},
             )
@@ -354,8 +357,8 @@ async def test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock(
         ("mock-device-1", "mock-template", "dev-1")
     ]
     assert body["window"] == {
-        "start_time": "2030-05-01T10:00:00Z",
-        "end_time": "2030-05-01T14:00:00Z",
+        "start_time": start.isoformat().replace("+00:00", "Z"),
+        "end_time": end.isoformat().replace("+00:00", "Z"),
     }
     assert len(seen_windows) == 1
 
@@ -401,6 +404,11 @@ async def test_stack_twin_status_reports_the_configured_provider_exactly(stack_s
         "degraded": False,
         "reason": None,
         "purpose_classification": environment["AI_PURPOSE_CLASSIFICATION_ENABLED"] == "true",
+        "generation_window": {
+            "start_grace_seconds": stack_settings.reservation_start_grace_seconds,
+            "max_start_ahead_seconds": stack_settings.reservation_max_start_ahead_seconds,
+            "max_duration_seconds": stack_settings.reservation_max_duration_seconds,
+        },
     }
     assert body["purpose_classification"] is True
 
