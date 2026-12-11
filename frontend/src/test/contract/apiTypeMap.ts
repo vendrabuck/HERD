@@ -158,6 +158,13 @@ export const API_TYPE_MAP: ApiTypeMap = {
     UserPurposeBucket: ["reservations.UserPurposeBucket"],
     DevicePurposeBucket: ["reservations.DevicePurposeBucket"],
     UtilizationReport: ["reservations.UtilizationReport"],
+    // The activity section of the report and the list item's figures (issue #1946).
+    ActivityReportRow: ["reservations.ActivityReportRow"],
+    ActivityReportSection: ["reservations.ActivityReportSection"],
+    ReservationActivitySummary: ["reservations.ReservationActivitySummary"],
+    // GET /reservations/{id}/activity (issue #1944), read by the detail modal.
+    ReservationActivity: ["reservations.ReservationActivity"],
+    DeviceActivity: ["reservations.DeviceActivity"],
     // POST /reservations/availability (issue #1939). The UI reads a
     // non-admin's shape for every caller; an admin's extra holder field is
     // listed under unmappedSchemas below.
@@ -405,10 +412,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "reservations.AvailabilityResponseWithHolders",
       "reservations.BusyRunWithHolders",
       "reservations.DeviceAvailabilityWithHolders",
-    ],
-    "The activity answer of one reservation (GET /reservations/{id}/activity, issue #1944): no page reads it yet; the surfaces that show reserved against active device-hours are issue #1946": [
-      "reservations.DeviceActivity",
-      "reservations.ReservationActivity",
     ],
     "Read outside the scanned folders: src/lib/sso.ts parses POST /auth/oidc/exchange from an unknown body, field by field": [
       "auth.OidcExchangeResponse",

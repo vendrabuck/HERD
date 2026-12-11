@@ -24,6 +24,8 @@ Exercises the reservation flow as an admin.
   - `query_calendar` (weight 2): `GET /api/reservations/calendar` with a 24-hour window
   - `check_availability` (weight 2, issue #1939): `POST /api/reservations/availability` for every listed device over the coming week
   - `read_activity` (weight 1): `GET /api/reservations/{id}/activity` for one of the cached reservations (issue #1944; row `/api/reservations/[id]/activity`, unbudgeted until the data are refreshed)
+  - `list_a_page_of_500_with_activity` (weight 1): `GET /api/reservations/?all=true&limit=500`, whose activity figures are one ledger read for the page (issue #1946; row `/api/reservations/ [all, 500]`, unbudgeted until the data are refreshed)
+  - `read_a_year_of_utilization` (weight 1): `GET /api/reservations/reports/utilization` over the last 365 days, whose activity section is one ledger read for the window (issue #1946; row `/api/reservations/reports/utilization [year]`, unbudgeted until the data are refreshed)
   - `create_and_release` (weight 1): `POST /api/reservations/` then `PUT /api/reservations/{id}/release`
 - Think time: 1 to 3 seconds between tasks.
 

@@ -254,6 +254,30 @@ class ReservationUser(HerdUser):
         )
 
     @task(1)
+    def list_a_page_of_500_with_activity(self):
+        """The admin list at its largest page (issue #1946): its activity figures are
+        one ledger read for the whole page, never one per row."""
+        self._auth_get(
+            "/api/reservations/",
+            params={"all": "true", "limit": 500},
+            name="/api/reservations/ [all, 500]",
+        )
+
+    @task(1)
+    def read_a_year_of_utilization(self):
+        """The utilization report over the last year (issue #1946): its activity
+        section reads the window's ledger in one grouped statement."""
+        now = datetime.now(timezone.utc)
+        self._auth_get(
+            "/api/reservations/reports/utilization",
+            params={
+                "start": (now - timedelta(days=365)).isoformat(),
+                "end": now.isoformat(),
+            },
+            name="/api/reservations/reports/utilization [year]",
+        )
+
+    @task(1)
     def create_and_release(self):
         if not self._device_ids:
             return

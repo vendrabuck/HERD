@@ -146,6 +146,39 @@
     ]
   ],
   "schemas": {
+    "ActivityReportRow": {
+      "properties": {
+        "active_device_hours": "integer",
+        "cancelled_device_hours": "integer",
+        "declared_long_running_device_hours": "integer",
+        "id": "anyOf",
+        "name": "string",
+        "reserved_device_hours": "integer"
+      },
+      "required": [
+        "active_device_hours",
+        "cancelled_device_hours",
+        "declared_long_running_device_hours",
+        "id",
+        "name",
+        "reserved_device_hours"
+      ],
+      "type": "object"
+    },
+    "ActivityReportSection": {
+      "properties": {
+        "by_device": "array",
+        "by_group": "array",
+        "by_user": "array",
+        "scope": "string",
+        "since": "anyOf"
+      },
+      "required": [
+        "scope",
+        "since"
+      ],
+      "type": "object"
+    },
     "AvailabilityRequest": {
       "properties": {
         "device_ids": "array",
@@ -592,6 +625,23 @@
       ],
       "type": "object"
     },
+    "ReservationActivitySummary": {
+      "properties": {
+        "active_device_hours": "integer",
+        "measured": "boolean",
+        "reserved_device_hours": "integer",
+        "scope": "string",
+        "since": "anyOf"
+      },
+      "required": [
+        "active_device_hours",
+        "measured",
+        "reserved_device_hours",
+        "scope",
+        "since"
+      ],
+      "type": "object"
+    },
     "ReservationCreate": {
       "properties": {
         "device_ids": "array",
@@ -630,6 +680,7 @@
     },
     "ReservationResponse": {
       "properties": {
+        "activity": "anyOf",
         "cancelled_by": "anyOf",
         "created_at": "string",
         "device_ids": "array",
@@ -734,6 +785,7 @@
     },
     "UtilizationReport": {
       "properties": {
+        "activity": "anyOf",
         "by_day": "array",
         "by_device": "array",
         "by_device_purpose": "array",
