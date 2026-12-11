@@ -293,7 +293,7 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     expect(list.closest('[role="status"]')).not.toBeNull();
     expect(bodies.at(-1)).toEqual({
       device_ids: ["d-1", "d-2"],
-      start_time: "2026-06-02T00:00:00.000Z",
+      start_time: "2026-06-02T00:00:00Z",
       end_time: new Date(laterLocal).toISOString(),
       exclude_reservation_id: BASE.id,
     });
