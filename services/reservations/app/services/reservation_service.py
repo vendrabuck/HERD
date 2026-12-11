@@ -352,6 +352,14 @@ HYPERVISOR_CHECK_UNAVAILABLE = (
     "Failed to contact inventory service while checking the hypervisor of a dynamic template"
 )
 
+# Issue #2016 (RES-DYN-10): the most seconds the hypervisor reads of one create, taken
+# together, may take; each read has its own 10-second timeout. The reads are one per
+# distinct hypervisor, one after another, before anything is written; a create names at
+# most 50 dynamic requests, so at most 50 hypervisors. At t seconds a read this holds
+# 10 / t reads: all 50 at 200 milliseconds each, and it is no shorter than one read's
+# own timeout.
+HYPERVISOR_CHECKS_DEADLINE_SECONDS = 10.0
+
 
 async def _fetch_hypervisor_internal(hypervisor_id: str) -> dict | None:
     """Read one hypervisor's internal record from inventory (issue #1033).
@@ -402,7 +410,10 @@ async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
 
     Raises ValueError (422) for a missing, hidden, wrong-type, or disabled
     template and RuntimeError (503) when inventory is unreachable, matching the
-    device-validation error-code conventions on the create path.
+    device-validation error-code conventions on the create path. The hypervisor
+    reads together have one deadline, `HYPERVISOR_CHECKS_DEADLINE_SECONDS` (issue
+    #2016); a read still in flight then is a check that cannot be answered, the same
+    503.
     """
     unique_ids = list(dict.fromkeys(req.template_id for req in dynamic_requests))
     try:
@@ -423,8 +434,18 @@ async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
         hypervisor_id = template.get("hypervisor_id")
         if hypervisor_id:
             by_hypervisor.setdefault(str(hypervisor_id), []).append(template)
+    # One deadline for every hypervisor read (issue #2016), set before the first.
+    deadline = asyncio.get_running_loop().time() + HYPERVISOR_CHECKS_DEADLINE_SECONDS
     for hypervisor_id, hv_templates in by_hypervisor.items():
-        hypervisor = await _fetch_hypervisor_internal(hypervisor_id)
+        try:
+            async with asyncio.timeout_at(deadline):
+                hypervisor = await _fetch_hypervisor_internal(hypervisor_id)
+        except TimeoutError:
+            logger.warning(
+                "inventory hypervisor checks were not answered within their deadline",
+                extra={"action": "hypervisor_checks_deadline_passed"},
+            )
+            raise UpstreamUnavailable(HYPERVISOR_CHECK_UNAVAILABLE) from None
         names = ", ".join(str(t.get("name") or t["id"]) for t in hv_templates)
         if hypervisor is None:
             raise ValueError(f"The hypervisor of these dynamic templates no longer exists: {names}")

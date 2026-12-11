@@ -13,6 +13,7 @@ would silently turn a cabling outage into a stream of bogus
 against an empty set.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -29,6 +30,14 @@ logger = logging.getLogger(__name__)
 PATHFIND_BATCH_CHUNK = 200
 
 PATHFIND_TIMEOUT_SECONDS = 20.0
+
+# Issue #2016 (AI-RESOLVE-7): the most seconds every chunk of one batch pathfind, taken
+# together, may take; each request has its own PATHFIND_TIMEOUT_SECONDS. A proposal has
+# no maximum number of roles, so at t seconds a chunk the deadline holds 60 / t chunks
+# of PATHFIND_BATCH_CHUNK pairs: 60 chunks (12,000 pairs) at one second. For example, an
+# honest proposal is one or two chunks, and ten roles at eight candidates each ask at
+# most 80 x 79 / 2 = 3,160 pairs, 16 chunks, 3.75 seconds each.
+PATHFIND_DEADLINE_SECONDS = 60.0
 
 
 class CablingUnavailableError(Exception):
@@ -56,6 +65,8 @@ async def fetch_pathfind_batch(
     url = f"{settings.cabling_service_url.rstrip('/')}/pathfind/batch"
     results: list[dict[str, Any]] = []
 
+    # One deadline for every chunk's request (issue #2016), set before the first.
+    deadline = asyncio.get_running_loop().time() + PATHFIND_DEADLINE_SECONDS
     async with httpx.AsyncClient(timeout=PATHFIND_TIMEOUT_SECONDS) as client:
         for start in range(0, len(pairs), PATHFIND_BATCH_CHUNK):
             chunk = pairs[start : start + PATHFIND_BATCH_CHUNK]
@@ -66,10 +77,16 @@ async def fetch_pathfind_batch(
                 ]
             }
             try:
-                resp = await client.post(url, json=body, headers=headers)
+                async with asyncio.timeout_at(deadline):
+                    resp = await client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
                 logger.warning("pathfind_batch_transport_error: %s", e)
                 raise CablingUnavailableError("pathfind request failed") from e
+            except TimeoutError:
+                logger.warning("pathfind_batch_deadline_passed")
+                raise CablingUnavailableError(
+                    "pathfind did not finish within its deadline"
+                ) from None
             if resp.status_code != 200:
                 logger.warning("pathfind_batch_status: %s", resp.status_code)
                 raise CablingUnavailableError(f"pathfind returned HTTP {resp.status_code}")
