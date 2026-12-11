@@ -540,6 +540,7 @@ async def test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exist
         )
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
+            "template_found": True,
             "driver_id": lab["template"]["driver_id"],
             "hypervisor_id": lab["hypervisor"],
             "hypervisor_found": found,
@@ -547,15 +548,29 @@ async def test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exist
 
 
 @pytest.mark.asyncio
-async def test_the_hold_read_of_a_deleted_template_is_404(client):
+async def test_the_hold_read_of_a_gone_template_says_so_in_a_200(client):
+    """A deleted template, and one that never existed, answer 200 with `template_found`
+    false and both ids null, never a 404: execution reads only this answer as "gone"
+    and any 404 as a route that is not there. Whether the hypervisor exists is still
+    answered."""
     lab = await _lab(client)
     with _execution(0):
         assert (await client.delete(f"/templates/{lab['template']['id']}")).status_code == 204
-    resp = await client.get(
-        f"/templates/{lab['template']['id']}/recipe-hold/{lab['hypervisor']}/internal",
-        headers=_TOKEN,
-    )
-    assert (resp.status_code, resp.json()) == (404, {"detail": "Template not found"})
+    for template_id in (lab["template"]["id"], str(uuid.uuid4())):
+        for hypervisor_id, found in ((lab["hypervisor"], True), (str(uuid.uuid4()), False)):
+            resp = await client.get(
+                f"/templates/{template_id}/recipe-hold/{hypervisor_id}/internal",
+                headers=_TOKEN,
+            )
+            assert (resp.status_code, resp.json()) == (
+                200,
+                {
+                    "template_found": False,
+                    "driver_id": None,
+                    "hypervisor_id": None,
+                    "hypervisor_found": found,
+                },
+            )
 
 
 @pytest.mark.asyncio

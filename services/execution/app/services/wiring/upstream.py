@@ -259,27 +259,51 @@ async def _fetch_template(template_id: str, client=None) -> dict | None:
 
 
 def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
-    """Judge inventory's answer to a hold read: None on a 404 (the template is gone),
-    the body on a 200 that holds `driver_id` and `hypervisor_id` (each a string or
-    null) and `hypervisor_found` (a boolean); every other answer raises
-    TransientUpstreamError ("<what>: upstream <status>", or "<what>: upstream answered
-    with a malformed body"), as `_inventory_record_or_none` does."""
-    body = _inventory_record_or_none(resp, what=what)
-    if body is None:
-        return None
-    ids_readable = all(
-        key in body and (body[key] is None or isinstance(body[key], str))
-        for key in ("driver_id", "hypervisor_id")
+    """Judge inventory's answer to a hold read (DYN-HOLD-3, issues #2004 and #2005).
+
+    Only the hold route's own answer is read: a 200 whose body is a JSON object holding
+    `template_found` and `hypervisor_found` (each a boolean) and `driver_id` and
+    `hypervisor_id` (each a string or null). `template_found` false returns None (the
+    template is gone); true returns the body. Every other answer raises
+    TransientUpstreamError: "<what>: upstream <status>" for any status but 200, and
+    "<what>: upstream answered with a malformed body" for any other 200.
+
+    A 404 is one of those other answers, whatever its body. The hold route says a
+    template is gone only inside its 200 body and never answers 404, so a 404 comes
+    from a server that does not have the route (an inventory older than it answers
+    FastAPI's `{"detail": "Not Found"}`, the gateway its own text) and says nothing
+    about the template. Read as gone, it would retire an unstarted row and dead-letter
+    every dynamic create while such an inventory runs; read as transient, the event is
+    redelivered with nothing run.
+    """
+    if resp.status_code != 200:
+        raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    readable = (
+        isinstance(body, dict)
+        and isinstance(body.get("template_found"), bool)
+        and isinstance(body.get("hypervisor_found"), bool)
+        and all(
+            key in body and (body[key] is None or isinstance(body[key], str))
+            for key in ("driver_id", "hypervisor_id")
+        )
     )
-    if not ids_readable or not isinstance(body.get("hypervisor_found"), bool):
+    if not readable:
         raise TransientUpstreamError(f"{what}: upstream answered with a malformed body")
-    return body
+    return body if body["template_found"] else None
 
 
-# The client's per-phase timeout of a hold read (issues #2004, #2005): above inventory's
-# lock wait for it (`RECIPE_HOLD_LOCK_TIMEOUT_MS`, 8 seconds), so inventory answers
-# before the client gives up, and under INTERNAL_READ_DEADLINE_SECONDS.
-RECIPE_HOLD_READ_TIMEOUT_SECONDS = 10.0
+# The client's per-phase timeout of a hold read (issues #2004, #2005). Inventory's hold
+# route waits for two row locks in turn, the template's and then the hypervisor's, each
+# for at most `RECIPE_HOLD_LOCK_TIMEOUT_MS` (8 seconds), so it answers within 16 seconds
+# plus its own statements; 18 seconds is above that, so a hold read that waits out both
+# locks is answered (a 200, or inventory's 503) rather than cut off by the client, and
+# below INTERNAL_READ_DEADLINE_SECONDS (20 seconds), which still bounds the whole read.
+# tests/unit/test_recipe_hold_timeouts.py pins all three relations.
+RECIPE_HOLD_READ_TIMEOUT_SECONDS = 18.0
 
 
 async def _fetch_recipe_hold(template_id: str, hypervisor_id: str, client=None) -> dict | None:
@@ -287,9 +311,10 @@ async def _fetch_recipe_hold(template_id: str, hypervisor_id: str, client=None) 
 
     `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` takes the
     template row and the hypervisor row `FOR SHARE`, so it waits for an admin write
-    that holds either one `FOR UPDATE` across its ask of execution, and answers the
-    template's `driver_id` and `hypervisor_id` and whether the hypervisor exists, or
-    404 when the template is gone (DYN-HOLD-3). Judged by `_recipe_hold_or_none`.
+    that holds either one locked across its ask of execution, and answers whether the
+    template exists (`template_found`), its `driver_id` and `hypervisor_id`, and whether
+    the hypervisor exists (DYN-HOLD-3). Judged by `_recipe_hold_or_none`: None only when
+    the route answers `template_found` false.
     """
     url = (
         f"{settings.inventory_service_url}/templates/{template_id}"

@@ -387,20 +387,28 @@ async def test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it(
     assert written
     if write == "driver change":
         assert held == {
+            "template_found": True,
             "driver_id": lab["other_driver"],
             "hypervisor_id": lab["hypervisor"],
             "hypervisor_found": True,
         }
     elif write == "hypervisor change":
         assert held == {
+            "template_found": True,
             "driver_id": lab["driver"],
             "hypervisor_id": lab["other_hypervisor"],
             "hypervisor_found": True,
         }
     elif write == "template delete":
-        assert held is None
+        assert held == {
+            "template_found": False,
+            "driver_id": None,
+            "hypervisor_id": None,
+            "hypervisor_found": True,
+        }
     else:
         assert held == {
+            "template_found": True,
             "driver_id": lab["driver"],
             "hypervisor_id": lab["hypervisor"],
             "hypervisor_found": False,
@@ -424,6 +432,7 @@ async def test_an_open_hold_read_makes_the_write_wait_then_count_the_row(
     async with session_factory() as hold_session:
         held = await hold_recipe(hold_session, lab["template"], _row_hypervisor(lab, write))
         assert held == {
+            "template_found": True,
             "driver_id": lab["driver"],
             "hypervisor_id": lab["hypervisor"],
             "hypervisor_found": True,

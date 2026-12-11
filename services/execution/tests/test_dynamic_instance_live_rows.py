@@ -10,9 +10,15 @@ another hypervisor, foreign rows in every status); the key named (template, hype
 both, neither, not a UUID); the token (right, wrong, missing).
 
 `retire_unstarted` retires exactly a `CREATING` row with no ref and no device, and
-leaves every other shape, and every other request's row, as it was.
+leaves every other shape, and every other request's row, as it was. Its space is the
+full product of status (`CREATING`, `ACTIVE`, `DESTROYED`), ref (none, set), and device
+(none, set), twelve shapes (`RETIRE_SHAPES`).
+
+The hold read's fetcher (`_fetch_recipe_hold`) reads "gone" only from the hold route's
+own 200 answer (`template_found` false); every 404, whatever its body, is transient.
 """
 
+import itertools
 import uuid
 
 import pytest
@@ -50,6 +56,11 @@ SHAPES = [
     ("DESTROYED", None, False),
 ]
 LIVE_SHAPES = sum(1 for status, _ref, _dev in SHAPES if status in LIVE_STATUSES)
+
+# Every (status, instance_ref, has device) a retire can meet: the full product.
+RETIRE_SHAPES = list(
+    itertools.product(("CREATING", "ACTIVE", "DESTROYED"), (None, "vm-r"), (False, True))
+)
 
 
 @pytest.fixture(autouse=True)
@@ -203,10 +214,11 @@ async def test_count_live_rows_takes_exactly_one_key(kwargs):
             await count_live_rows(s, **kwargs)
 
 
-@pytest.mark.parametrize("shape", SHAPES, ids=[f"{s}-{r}-{d}" for s, r, d in SHAPES])
+@pytest.mark.parametrize("shape", RETIRE_SHAPES, ids=[f"{s}-{r}-{d}" for s, r, d in RETIRE_SHAPES])
 async def test_retire_unstarted_retires_only_a_creating_row_with_no_ref_and_no_device(shape):
-    """The CAS matches CREATING with neither ref nor device; every other shape is left
-    unchanged and reported as not retired. Foreign rows are never touched."""
+    """The CAS matches CREATING with neither ref nor device; every other of the twelve
+    shapes is left unchanged and reported as not retired. Foreign rows are never
+    touched."""
     await _seed(OTHER_TEMPLATE, OTHER_HYPERVISOR)
     (request_id,) = await _seed(TEMPLATE, HYPERVISOR, [shape])
     foreign_before = [row for row in await _snapshot() if row[0] != str(request_id)]
@@ -238,6 +250,7 @@ async def test_retire_unstarted_of_an_unknown_request_writes_nothing():
 HOLD_TEMPLATE = str(uuid.uuid4())
 HOLD_HYPERVISOR = str(uuid.uuid4())
 GOOD_HOLD = {
+    "template_found": True,
     "driver_id": str(uuid.uuid4()),
     "hypervisor_id": HOLD_HYPERVISOR,
     "hypervisor_found": True,
@@ -261,7 +274,7 @@ def _hold_client(status, body, sent):
     [GOOD_HOLD, {**GOOD_HOLD, "driver_id": None, "hypervisor_found": False}],
     ids=["found", "no driver, hypervisor gone"],
 )
-async def test_the_hold_read_returns_a_200_body_holding_the_three_fields(body):
+async def test_the_hold_read_returns_a_200_body_holding_the_four_fields(body):
     from app.config import settings
     from app.services.wiring.upstream import RECIPE_HOLD_READ_TIMEOUT_SECONDS, _fetch_recipe_hold
 
@@ -274,17 +287,64 @@ async def test_the_hold_read_returns_a_200_body_holding_the_three_fields(body):
         f"/recipe-hold/{HOLD_HYPERVISOR}/internal"
     )
     assert request.headers["X-Internal-Token"] == settings.internal_api_token
-    assert request.extensions["timeout"]["read"] == RECIPE_HOLD_READ_TIMEOUT_SECONDS == 10.0
+    assert request.extensions["timeout"]["read"] == RECIPE_HOLD_READ_TIMEOUT_SECONDS == 18.0
 
 
-async def test_the_hold_read_of_a_missing_template_is_none():
+GONE_HOLD = {
+    "template_found": False,
+    "driver_id": None,
+    "hypervisor_id": None,
+    "hypervisor_found": True,
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [GONE_HOLD, {**GONE_HOLD, "hypervisor_found": False}],
+    ids=["hypervisor there", "hypervisor gone too"],
+)
+async def test_the_hold_routes_own_template_gone_answer_is_none(body):
+    """The route says the template is gone inside a 200 (`template_found` false); that
+    answer alone reads as None."""
     from app.services.wiring.upstream import _fetch_recipe_hold
 
-    async with _hold_client(404, {"detail": "Template not found"}, []) as client:
+    async with _hold_client(200, body, []) as client:
         assert await _fetch_recipe_hold(HOLD_TEMPLATE, HOLD_HYPERVISOR, client) is None
 
 
-@pytest.mark.parametrize("status", [401, 403, 409, 422, 500, 503])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"detail": "Not Found"},
+        {"detail": "Template not found"},
+        b"404 page not found\n",
+        b"",
+        GONE_HOLD,
+        GOOD_HOLD,
+    ],
+    ids=[
+        "FastAPI's missing route",
+        "the old route's own text",
+        "the gateway's text",
+        "empty",
+        "a gone body",
+        "a found body",
+    ],
+)
+async def test_a_404_is_transient_whatever_its_body(body):
+    """The hold route never answers 404, so a 404 says nothing about the template: an
+    inventory without the route (a split upgrade) answers FastAPI's `{"detail": "Not
+    Found"}`, and reading that as gone would retire the row and dead-letter the create.
+    Every 404 raises TransientUpstreamError, so the event is redelivered."""
+    from app.services.wiring.upstream import TransientUpstreamError, _fetch_recipe_hold
+
+    async with _hold_client(404, body, []) as client:
+        with pytest.raises(TransientUpstreamError) as excinfo:
+            await _fetch_recipe_hold(HOLD_TEMPLATE, HOLD_HYPERVISOR, client)
+    assert str(excinfo.value) == f"hold template {HOLD_TEMPLATE}: upstream 404"
+
+
+@pytest.mark.parametrize("status", [201, 204, 301, 401, 403, 409, 410, 422, 500, 503])
 async def test_every_other_status_of_the_hold_read_is_transient(status):
     from app.services.wiring.upstream import TransientUpstreamError, _fetch_recipe_hold
 
@@ -302,6 +362,12 @@ async def test_every_other_status_of_the_hold_read_is_transient(status):
         {k: v for k, v in GOOD_HOLD.items() if k != "driver_id"},
         {k: v for k, v in GOOD_HOLD.items() if k != "hypervisor_id"},
         {k: v for k, v in GOOD_HOLD.items() if k != "hypervisor_found"},
+        {k: v for k, v in GOOD_HOLD.items() if k != "template_found"},
+        {k: v for k, v in GONE_HOLD.items() if k != "hypervisor_found"},
+        {k: v for k, v in GONE_HOLD.items() if k != "driver_id"},
+        {**GOOD_HOLD, "template_found": "false"},
+        {**GOOD_HOLD, "template_found": None},
+        {**GOOD_HOLD, "template_found": 0},
         {**GOOD_HOLD, "driver_id": 7},
         {**GOOD_HOLD, "hypervisor_id": ["x"]},
         {**GOOD_HOLD, "hypervisor_found": "true"},
@@ -314,6 +380,12 @@ async def test_every_other_status_of_the_hold_read_is_transient(status):
         "no driver_id",
         "no hypervisor_id",
         "no hypervisor_found",
+        "no template_found",
+        "gone without hypervisor_found",
+        "gone without driver_id",
+        "template_found a string",
+        "template_found null",
+        "template_found a number",
         "driver_id a number",
         "hypervisor_id a list",
         "found a string",

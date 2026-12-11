@@ -165,10 +165,12 @@ async def get_template_recipe_hold_internal(
 
     Takes the template row, then the hypervisor row `hypervisor_id`, `FOR SHARE` for
     the request's transaction (`live_ledger.hold_recipe`), so it waits for an admin
-    write that holds either `FOR UPDATE` across its ask of execution, and answers the
-    template's `driver_id` and `hypervisor_id` and whether that hypervisor exists. An
-    unknown template answers 404 `Template not found`; a lock wait past
-    `RECIPE_HOLD_LOCK_TIMEOUT_MS` answers 503 `RECIPE_HOLD_BUSY_DETAIL`.
+    write that holds either locked across its ask of execution, and answers whether the
+    template exists (`template_found`), its `driver_id` and `hypervisor_id`, and whether
+    that hypervisor exists. An unknown template is a 200 with `template_found` false,
+    never a 404: execution reads only this route's own answer as "gone", and any 404
+    (an inventory without this route answers one) as a failure to retry. A lock wait
+    past `RECIPE_HOLD_LOCK_TIMEOUT_MS` answers 503 `RECIPE_HOLD_BUSY_DETAIL`.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
@@ -178,8 +180,6 @@ async def get_template_recipe_hold_internal(
         if is_lock_timeout(exc):
             raise HTTPException(status_code=503, detail=RECIPE_HOLD_BUSY_DETAIL) from exc
         raise
-    if hold is None:
-        raise HTTPException(status_code=404, detail="Template not found")
     return TemplateRecipeHoldResponse(**hold)
 
 

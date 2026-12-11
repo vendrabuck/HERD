@@ -12,7 +12,8 @@ already holds:
     query, as a prepared statement under a forced generic plan, is planned on one of
     those partial indexes, so it never reads the table's DESTROYED history;
   - `retire_unstarted` retires a CREATING row with no ref and no device, and leaves
-    every other shape as it was.
+    every other of the twelve shapes of status x ref x device (`RETIRE_SHAPES`) as it
+    was, and every other row of the lab with it.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): random template, hypervisor, request,
 and reservation ids; foreign rows seeded under other random ids; every row this test
@@ -26,6 +27,7 @@ HERD_TEST_PG_REQUIRED; herd_common.pg_live_suite).
 
 from __future__ import annotations
 
+import itertools
 import uuid
 
 import pytest
@@ -55,6 +57,11 @@ SHAPES = [
     ("DESTROYED", "vm-4", False),
     ("DESTROYED", None, False),
 ]
+
+# Every (status, instance_ref, has device) a retire can meet: the full product.
+RETIRE_SHAPES = list(
+    itertools.product(("CREATING", "ACTIVE", "DESTROYED"), (None, "vm-r"), (False, True))
+)
 
 
 @pytest.fixture(autouse=True)
@@ -212,10 +219,29 @@ async def test_the_count_statement_is_planned_on_the_partial_index(session_facto
     assert any(index in plan for index in INDEXES), plan
 
 
-@pytest.mark.parametrize("shape", SHAPES, ids=[f"{s}-{r}-{d}" for s, r, d in SHAPES])
+@pytest.mark.parametrize("shape", RETIRE_SHAPES, ids=[f"{s}-{r}-{d}" for s, r, d in RETIRE_SHAPES])
 async def test_retire_unstarted_retires_only_an_unstarted_creating_row(session_factory, lab, shape):
-    index = SHAPES.index(shape)
-    request_id = lab["rows"][index]
+    """A row of `shape` beside the lab's rows of every shape on the same template and
+    hypervisor: only a CREATING row with no ref and no device is retired, and no other
+    row of the lab changes (the foreign rows are held by the lab fixture)."""
+    [request_id] = await _seed(session_factory, lab["template"], lab["hypervisor"], [shape])
+    lab["rows"].append(request_id)
+
+    async def lab_rows():
+        async with session_factory() as s:
+            rows = (
+                await s.execute(
+                    select(DynamicInstance).where(
+                        DynamicInstance.request_id.in_(lab["rows"]),
+                        DynamicInstance.request_id != request_id,
+                    )
+                )
+            ).scalars()
+            return sorted(
+                (str(r.request_id), r.status, r.instance_ref, str(r.device_id)) for r in rows
+            )
+
+    before = await lab_rows()
     async with session_factory() as s:
         retired = await retire_unstarted(s, request_id)
     status, ref, has_device = shape
@@ -230,16 +256,4 @@ async def test_retire_unstarted_retires_only_an_unstarted_creating_row(session_f
         ref,
         has_device,
     )
-    # The other rows of this test are untouched too.
-    async with session_factory() as s:
-        others = (
-            await s.execute(
-                select(DynamicInstance.status).where(
-                    DynamicInstance.request_id.in_(lab["rows"]),
-                    DynamicInstance.request_id != request_id,
-                )
-            )
-        ).scalars()
-        assert sorted(others) == sorted(
-            status for i, (status, _r, _d) in enumerate(SHAPES) if i != index
-        )
+    assert await lab_rows() == before

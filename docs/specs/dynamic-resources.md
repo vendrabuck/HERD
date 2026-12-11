@@ -156,7 +156,11 @@ the hypervisor a row names, through an inventory route.
   read of the template and its row insert meets no row, and the create's hold read
   (DYN-HOLD-3) sees it before any recipe step. So every recipe step made for a live row
   runs with the template's one driver and on the row's one hypervisor, and neither
-  changes or is deleted while the row is live (issues #2004, #2005). \
+  changes or is deleted while the row is live (issues #2004, #2005). A hypervisor move
+  in that gap is accepted and still does not apply to that request: the delivery that
+  meets it nacks, and the next one keeps the row's hypervisor and runs every recipe
+  step, teardown included, with the template's current driver on the row's original
+  hypervisor, which stays undeletable until the instance is torn down (DYN-HOLD-3). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`insert_or_get_creating`, `set_instance_ref`, `mark_active`, `mark_destroyed`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`, `test_compensation_acts_on_and_records_under_the_rows_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`)
 
@@ -189,7 +193,7 @@ reads `reservation_id`, `user_id`, and `dynamic_requests[].id` and `.template_id
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
 | GET | `/internal/dynamic-instances/live-count?template_id=` or `?hypervisor_id=` (execution) | `X-Internal-Token` | inventory (a dynamic template's driver or hypervisor change, a dynamic template delete, a hypervisor delete) | `{live_rows}` | DYN-HOLD-1 |
-| GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (inventory) | `X-Internal-Token` | execution (the create's hold read) | `{driver_id, hypervisor_id, hypervisor_found}`, 404 when the template is gone | DYN-HOLD-3 |
+| GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (inventory) | `X-Internal-Token` | execution (the create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}`; a gone template is `template_found` false, never a 404 | DYN-HOLD-3 |
 
 Execution also calls two inventory routes that exist only for this area,
 `POST /devices/internal` and `DELETE /devices/{device_id}/internal`; their behavior,
@@ -1128,33 +1132,63 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
   create's or a teardown's first read, the editor) does not wait. By decision: these
   writes answer 503 while execution is down (`docs/TROUBLESHOOTING.md`). \
   Enforced in: `services/inventory/app/services/live_ledger.py` (`live_rows`, `refuse_while_live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `LIVE_ROWS_ASK_TIMEOUT_SECONDS`, `ADMIN_LOCK_TIMEOUT_MS`, `LIVE_ROWS_UNKNOWN_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`, `_lock_template_row`, `delete_template`); `services/inventory/app/services/hypervisor_service.py` (`_lock_hypervisor_row`, `delete_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_an_ask_past_its_timeout_fails_closed`, `test_a_dynamic_template_delete_asks_execution`, `test_a_hypervisor_delete_asks_execution`, `test_a_write_holds_its_row_for_less_than_a_hold_read_waits`, `test_a_lock_wait_past_the_timeout_answers_409_busy_after_a_rollback`, `test_another_database_error_is_left_to_the_caller`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_hold_read_outwaits_a_write_and_the_client_outwaits_the_lock`)
+  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_an_ask_past_its_timeout_fails_closed`, `test_a_dynamic_template_delete_asks_execution`, `test_a_hypervisor_delete_asks_execution`, `test_a_write_holds_its_row_for_less_than_a_hold_read_waits`, `test_a_lock_wait_past_the_timeout_answers_409_busy_after_a_rollback`, `test_another_database_error_is_left_to_the_caller`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`)
 - **DYN-HOLD-3.** Every create delivery that reaches its recipe steps, a new row or an
   existing one, makes the hold read after its row is committed and before the recipe
   package is loaded or any recipe step runs: `GET
   /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` with the row's
   hypervisor, which takes the template row and then that hypervisor row `FOR SHARE`
-  (inventory waits for each at most `RECIPE_HOLD_LOCK_TIMEOUT_MS`, 8 s, then answers 503
-  `The template or the hypervisor is held by a change in progress; try again`) and
-  answers the template's `driver_id` and `hypervisor_id` and `hypervisor_found`, or 404
-  `Template not found`. Execution's client waits `RECIPE_HOLD_READ_TIMEOUT_SECONDS`
-  (10 s) per phase. Either the hold read takes the locks first, and a write that
-  follows counts the committed row and is refused (DYN-HOLD-2), or it waits for a
-  write that holds a lock and reads what that write committed. The create then: on a
-  404, raises DYN-CREATE-8's `PermanentEventError`, and on `hypervisor_found` false
-  DYN-CREATE-9's for the row's hypervisor, each after DYN-HOLD-4; on a `driver_id` or
-  `hypervisor_id` that differs from the template this delivery read first, logs
+  and answers 200 `{template_found, driver_id, hypervisor_id, hypervisor_found}`; a
+  template that is gone is `template_found` false, never a 404 (`inventory.md`,
+  INV-DYN-12). Inventory waits for each of the two locks at most
+  `RECIPE_HOLD_LOCK_TIMEOUT_MS` (8 s), so at most 16 s for both, then answers 503 `The
+  template or the hypervisor is held by a change in progress; try again`. Execution's
+  client waits `RECIPE_HOLD_READ_TIMEOUT_SECONDS` (18 s) per phase, above those 16 s, so
+  a route that waits out both locks is heard, and below the read's 20 s deadline
+  (`INTERNAL_READ_DEADLINE_SECONDS`), which bounds the whole read. Either the hold read
+  takes the locks first, and a write that follows counts the committed row and is
+  refused (DYN-HOLD-2), or it waits for a write that holds a lock and reads what that
+  write committed. The create then: on `template_found` false, raises DYN-CREATE-8's
+  `PermanentEventError`, and on `hypervisor_found` false DYN-CREATE-9's for the row's
+  hypervisor, each after DYN-HOLD-4; on a `driver_id` or `hypervisor_id` that differs
+  from the template this delivery read first, logs
   `dynamic_instance_template_changed_before_create` (request id, template id) and
   raises `TransientUpstreamError` `template <id> changed after request <id> read it`,
   so the event is nacked with nothing run and the next delivery reads the template
-  again with its row in place; with the same values, goes on. A transport error, a 5xx,
-  a 401 or 403, any other status but 200 or 404, and a 200 without the three fields
-  (each id a string or null, `hypervisor_found` a boolean) raise
-  `TransientUpstreamError`. The comparison is with the delivery's own first read, not
-  with the row's hypervisor, so a row whose template moved before this rule existed
-  (DYN-CREATE-32) goes on, on the row's hypervisor. \
+  again with its row in place; with the same values, goes on.
+  Only that 200 says "gone". Every other answer raises `TransientUpstreamError`, so the
+  event is nacked with nothing run and no row retired: a transport error, a 5xx, a 401
+  or 403, any other status but 200 (`hold template <id>: upstream <status>`), and a 200
+  without the four fields, `template_found` and `hypervisor_found` booleans and each id
+  a string or null (`hold template <id>: upstream answered with a malformed body`). A
+  404 is one of them, whatever its body: the route never answers 404, so a 404 is a
+  server without the route (an inventory older than the hold route answers FastAPI's
+  `{"detail": "Not Found"}`) and says nothing about the template. So while execution
+  runs this rule beside an inventory without the route (a split upgrade, execution
+  first), every dynamic create is nacked at its hold read and redelivered on the NAK
+  schedule; at the default `NATS_NAK_BACKOFF_SECONDS` (`1,5,15,60,120`) and five
+  deliveries (`NATS_MAX_DELIVER`), the fifth delivery comes about 81 s (1 + 5 + 15 +
+  60) after the first, plus the time each delivery takes, and a create whose fifth
+  delivery still meets that inventory is dead-lettered (`nats_dlq_exhausted`, failure
+  callback) with its row `CREATING` and no recipe step run, and its reservation fails.
+  An inventory with the route beside an older execution is not this rule's case: that
+  execution makes no hold read.
+  The comparison is with the delivery's own first read, not with the row's hypervisor.
+  So a create whose template was moved to another hypervisor after its first read and
+  before its row insert, the gap no ask can count (the ask counts 0 and the move
+  commits; the row is then inserted naming the first hypervisor), keeps that first
+  hypervisor: the delivery's hold read sees the move and nacks, and the next delivery
+  reads the template on its new hypervisor, keeps the row's (DYN-CREATE-32), and its
+  hold read agrees with that read, so every recipe step of the row, its teardown
+  included, runs with the template's current driver on the row's original hypervisor.
+  The invariant holds (one driver and one hypervisor for the row, and that hypervisor
+  cannot be deleted while the row is live), but the admin's accepted move does not
+  apply to that request, and the original hypervisor's delete answers INV-HYP-7's 409
+  `Cannot delete hypervisor: execution still tracks an instance on it (one being
+  created, or one whose teardown has not finished)` until the instance is torn down.
+  A row whose template moved before this rule existed goes on the same way. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_hold_recipe`, `_same_id`); `services/execution/app/services/wiring/upstream.py` (`_fetch_recipe_hold`, `_recipe_hold_or_none`, `RECIPE_HOLD_READ_TIMEOUT_SECONDS`, `UpstreamReader`); `services/inventory/app/services/live_ledger.py` (`hold_recipe`, `RECIPE_HOLD_LOCK_TIMEOUT_MS`, `RECIPE_HOLD_BUSY_DETAIL`); `services/inventory/app/routers/templates.py` (`get_template_recipe_hold_internal`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_the_hold_read_follows_the_row_commit_and_precedes_every_recipe_step`, `test_a_redelivery_on_an_existing_row_makes_the_hold_read_on_the_rows_hypervisor`, `test_a_template_changed_before_the_hold_read_naks_before_any_recipe_step`, `test_the_redelivery_after_a_change_runs_every_step_with_one_driver_and_hypervisor`, `test_a_template_or_hypervisor_deleted_before_the_hold_read_stops_the_create`, `test_a_hold_read_that_fails_naks_before_any_recipe_step`); `services/execution/tests/test_dynamic_instance_live_rows.py` (`test_the_hold_read_returns_a_200_body_holding_the_three_fields`, `test_the_hold_read_of_a_missing_template_is_none`, `test_every_other_status_of_the_hold_read_is_transient`, `test_a_malformed_hold_body_is_transient`); `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_deleted_template_is_404`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `tests/integration/test_dynamic_resources.py` (`test_a_live_row_with_no_device_holds_its_templates_recipe`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_the_hold_read_follows_the_row_commit_and_precedes_every_recipe_step`, `test_a_redelivery_on_an_existing_row_makes_the_hold_read_on_the_rows_hypervisor`, `test_a_template_changed_before_the_hold_read_naks_before_any_recipe_step`, `test_the_redelivery_after_a_change_runs_every_step_with_one_driver_and_hypervisor`, `test_a_template_or_hypervisor_deleted_before_the_hold_read_stops_the_create`, `test_a_hold_read_that_fails_naks_before_any_recipe_step`, `test_a_hold_read_404_naks_with_nothing_run_then_the_next_delivery_creates`, `test_the_hold_routes_own_gone_answer_retires_the_row_and_dead_letters`); `services/execution/tests/test_dynamic_instance_live_rows.py` (`test_the_hold_read_returns_a_200_body_holding_the_four_fields`, `test_the_hold_routes_own_template_gone_answer_is_none`, `test_a_404_is_transient_whatever_its_body`, `test_every_other_status_of_the_hold_read_is_transient`, `test_a_malformed_hold_body_is_transient`); `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_gone_template_says_so_in_a_200`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `tests/unit/test_recipe_hold_timeouts.py` (`test_the_hold_routes_worst_case_is_below_the_clients_timeout`, `test_the_clients_timeout_is_below_its_read_deadline`); `tests/integration/test_dynamic_resources.py` (`test_a_live_row_with_no_device_holds_its_templates_recipe`)
 - **DYN-HOLD-4.** When the hold read finds the template or the row's hypervisor gone,
   the row is retired to `DESTROYED` by a compare-and-swap that matches only a
   `CREATING` row with no `instance_ref` and no `device_id` (`retire_unstarted`), and
@@ -1167,7 +1201,7 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
   delivery before this rule, is left as it was. A redelivery then finds the row
   `DESTROYED` and is refused (DYN-CREATE-6). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`retire_unstarted`); `services/execution/app/services/nats_consumer.py` (`_hold_recipe`) \
-  Pinned by: `services/execution/tests/test_dynamic_instance_live_rows.py` (`test_retire_unstarted_retires_only_a_creating_row_with_no_ref_and_no_device`, `test_retire_unstarted_of_an_unknown_request_writes_nothing`); `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (`test_retire_unstarted_retires_only_an_unstarted_creating_row`); `services/execution/tests/test_nats_consumer_dynamic.py` (`test_a_template_or_hypervisor_deleted_before_the_hold_read_stops_the_create`, `test_a_retired_row_refuses_the_redelivery_with_no_recipe_call`)
+  Pinned by: `services/execution/tests/test_dynamic_instance_live_rows.py` (`test_retire_unstarted_retires_only_a_creating_row_with_no_ref_and_no_device`, `test_retire_unstarted_of_an_unknown_request_writes_nothing`); `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (`test_retire_unstarted_retires_only_an_unstarted_creating_row`); `services/execution/tests/test_nats_consumer_dynamic.py` (`test_a_template_or_hypervisor_deleted_before_the_hold_read_stops_the_create`, `test_a_retired_row_refuses_the_redelivery_with_no_recipe_call`, `test_the_hold_routes_own_gone_answer_retires_the_row_and_dead_letters`)
 
 **Out of scope.** Inventory's refusal texts and the order of its own counts
 (`inventory.md`, INV-TPL-33, INV-TPL-19, INV-HYP-7); a driver package's file replaced
@@ -1190,8 +1224,9 @@ acknowledgement and the log action.
 | acked, nothing run | `nats_event_unverified` | `provision_requested` for a reservation not `PENDING_PROVISION` | DYN-CREATE-1 |
 | dead-lettered on first delivery, failure callback | `nats_dlq_permanent` | template, hypervisor, or secret missing; recipe package fails the load's checks (archive, `driver.py` parse, `Driver` class, required methods); inventory refused the device; create succeeded without a ref; create returned a `field_data` that cannot be sent (`dynamic_instance_create_field_data_refused` first) | DYN-CREATE-8, DYN-CREATE-9, DYN-CREATE-12, DYN-CREATE-19, DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31, DYN-DLQ-1 |
 | nacked with delay | `nats_message_nak` | 5xx or transport error, a 401 or 403 to the hypervisor or secret read, or any other non-404 answer to the template read; package download failure; failed login or create, including a recipe whose top-level code raises (the load parses `driver.py` and never runs it, so the first sandboxed `login` fails); reservations unreachable | DYN-CREATE-2, DYN-CREATE-10, DYN-CREATE-13, DYN-CREATE-16, DYN-CREATE-18 |
-| nacked with delay, nothing run | `dynamic_instance_template_changed_before_create`, then `nats_message_nak` | the hold read found the template's driver or hypervisor changed since the delivery read it (the read failing nacks with `nats_message_nak` alone) | DYN-HOLD-3 |
-| dead-lettered on first delivery, row retired | `dynamic_instance_recipe_gone_before_create`, then `nats_dlq_permanent` | the hold read found the template or the row's hypervisor deleted | DYN-HOLD-3, DYN-HOLD-4 |
+| nacked with delay, nothing run | `dynamic_instance_template_changed_before_create`, then `nats_message_nak` | the hold read found the template's driver or hypervisor changed since the delivery read it | DYN-HOLD-3 |
+| nacked with delay, nothing run, row left as it is | `nats_message_nak` | the hold read failed: any answer but the hold route's 200, a 404 included (an inventory without the route, during a split upgrade), or a 200 without its four fields; at the fifth delivery, dead-lettered as below | DYN-HOLD-3 |
+| dead-lettered on first delivery, row retired | `dynamic_instance_recipe_gone_before_create`, then `nats_dlq_permanent` | the hold route's 200 said the template (`template_found` false) or the row's hypervisor (`hypervisor_found` false) is gone | DYN-HOLD-3, DYN-HOLD-4 |
 | dead-lettered at the fifth delivery, failure callback | `nats_dlq_exhausted` | any nacked failure that persists | DYN-CREATE-2, DYN-CREATE-18, DYN-DLQ-1 |
 | acked, event abandoned, no callback | `dynamic_provision_abandoned` | a request refused or undone | DYN-CREATE-6, DYN-CREATE-26 |
 | acked, ledger row left live | `dynamic_instance_keyed_destroy_failed`, `dynamic_instance_teardown_contended`, or a plain error | teardown could not prove the instance gone | DYN-DESTROY-7, DYN-DESTROY-9, DYN-DESTROY-10, DYN-DESTROY-14 |
@@ -1213,7 +1248,7 @@ Browser refusals (toasts and inline alerts, no request sent):
 | In (from reservations, at booking) | inventory | `GET /templates/{id}` (caller's JWT) | template check (RES-DYN-1) | Fail closed: 503 to the user (`reservations.md`) |
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | corroborate `provision_requested` | Fail closed: nack, then dead-letter at the fifth delivery with no create (DYN-CREATE-2) |
 | In (from inventory) | inventory | `GET /internal/dynamic-instances/live-count` (internal token; inventory's whole-request timeout 3 s) | the live rows naming a template or a hypervisor, before four admin writes | Inventory fails closed: 503, nothing changed (DYN-HOLD-2) |
-| Out | inventory | `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (internal token, 10 s) | the create's hold read | 404 retires an unstarted row and dead-letters; any other non-200 and transport nack (DYN-HOLD-3, DYN-HOLD-4) |
+| Out | inventory | `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (internal token, 18 s) | the create's hold read | A 200 with `template_found` or `hypervisor_found` false retires an unstarted row and dead-letters; every other answer, a 404 included, and transport nack (DYN-HOLD-3, DYN-HOLD-4) |
 | Out | inventory | `GET /templates/{id}/internal` (internal token, 10 s) | template, recipe driver and checksum, hypervisor id, fields | Create: 404 dead-letters; any other non-200 (401, 403, 409, 422, 5xx) and transport nack. Teardown: 404 leaves the row live; any other non-200 and transport nack (DYN-CREATE-10, DYN-DESTROY-17) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx and transport nack. Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx and transport nack |
 | Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read; a 200 whose body is not an object reads as no keys |
@@ -1240,8 +1275,9 @@ Browser refusals (toasts and inline alerts, no request sent):
 Fixed in code, not configurable: five deliveries before a dead letter; three teardown
 passes per row (`DYNAMIC_TEARDOWN_MAX_ATTEMPTS`); three success-callback attempts with a
 0.5 s first delay doubling to a 10 s cap, and one failure-callback attempt; 10 s
-timeouts for reads, deletes, and callbacks and 30 s for the device create; at most 50
-requests per booking (RES-DYN-2) and per browser row.
+timeouts for reads, deletes, and callbacks, 18 s for the hold read (DYN-HOLD-3), and
+30 s for the device create; at most 50 requests per booking (RES-DYN-2) and per browser
+row.
 
 ## 12. Test coverage map
 
@@ -1279,6 +1315,13 @@ None at present. (#2004 and #2005 are resolved by DYN-HOLD-1 to DYN-HOLD-4.)
   hypervisor delete answer 503 while execution cannot count its live ledger rows
   (DYN-HOLD-2). Recorded in issues #2004 and #2005 (option 1, the owner's decision of
   2026-12-11) and `docs/TROUBLESHOOTING.md`.
+- A create whose template is moved to another hypervisor between its first read and its
+  row insert keeps the hypervisor of its first read: the move is accepted, and every
+  recipe step of that row runs with the template's current driver on the row's
+  original hypervisor, which stays undeletable until the instance is torn down
+  (DYN-HOLD-3, DYN-LEDGER-9). Whether such a row, with no recipe step run yet, should
+  instead take the template's new hypervisor is open for the owner; nothing does so
+  today.
 - A template's sections, and a driver package's file replaced in place, are not held
   while a live row needs them: teardown builds its context from the template's sections
   as they are then (DYN-CTX-5), and loads the package the template's driver holds then.

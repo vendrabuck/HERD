@@ -973,8 +973,11 @@ async def _hold_recipe(
       template keeps its driver and its hypervisor and neither it nor the row's
       hypervisor can be deleted, since every such write now counts the row.
 
-    A transport error, a 5xx, any status but a 200 or a 404, or a body without the three
-    fields raises `TransientUpstreamError` too (`_recipe_hold_or_none`).
+    The template is gone only when the hold route itself answers so (a 200 with
+    `template_found` false). A transport error, a 5xx, any other status, a 404 included
+    (an inventory without the route, during a split upgrade), or a body without the four
+    fields raises `TransientUpstreamError` too (`_recipe_hold_or_none`), so the event is
+    nacked with nothing run and the row left as it is.
     """
     from app.services.dynamic_instance_service import retire_unstarted
 

@@ -3323,8 +3323,10 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
 
 def _inventory_transport(denied: dict, unexpected: list):
     """Answer the template, hypervisor, and secret reads from the tables above; a path in
-    `denied` gets its status instead (or, for an exception value, raises it as a transport
-    error); anything else is recorded in `unexpected`."""
+    `denied` gets its status instead (with the token refusal's body, or for a
+    `(status, body)` value that body, JSON for a dict and raw bytes otherwise; for an
+    exception value, raises it as a transport error); anything else is recorded in
+    `unexpected`."""
     from app.config import settings
 
     template_path = f"/templates/{TEMPLATE_ID}/internal"
@@ -3335,6 +3337,7 @@ def _inventory_transport(denied: dict, unexpected: list):
     ).path
     # The create's hold read (DYN-HOLD-3): the template unchanged, the hypervisor there.
     hold = {
+        "template_found": True,
         "driver_id": TEMPLATE_DATA["driver_id"],
         "hypervisor_id": TEMPLATE_DATA["hypervisor_id"],
         "hypervisor_found": True,
@@ -3345,6 +3348,11 @@ def _inventory_transport(denied: dict, unexpected: list):
         if path in denied:
             if isinstance(denied[path], Exception):
                 raise denied[path]
+            if isinstance(denied[path], tuple):
+                status, body = denied[path]
+                if isinstance(body, dict):
+                    return httpx.Response(status, json=body)
+                return httpx.Response(status, content=body)
             return httpx.Response(denied[path], json={"detail": "Invalid internal token"})
         if path == template_path:
             return httpx.Response(200, json=TEMPLATE_DATA)
@@ -4593,3 +4601,139 @@ async def test_a_hold_read_that_fails_naks_before_any_recipe_step():
     assert excinfo.value is failure
     assert calls == []
     assert [(r.status, r.instance_ref) for r in await _rows()] == [("CREATING", None)]
+
+
+# The hold read through the consumer, on the real fetcher (DYN-HOLD-3): only the hold
+# route's own 200 answer says a template or a hypervisor is gone. A 404 is a route that
+# is not there (an inventory older than the hold route, during a split upgrade).
+
+HOLD_PATH = f"/templates/{TEMPLATE_ID}/recipe-hold/{HYPERVISOR_ID}/internal"
+
+
+def _row_columns(rows):
+    return [
+        {c.key: getattr(r, c.key) for c in DynamicInstance.__mapper__.column_attrs} for r in rows
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"detail": "Not Found"}, b"404 page not found\n"],
+    ids=["FastAPI's missing route", "the gateway's text"],
+)
+async def test_a_hold_read_404_naks_with_nothing_run_then_the_next_delivery_creates(body, caplog):
+    """A delivery whose hold read meets a 404 (inventory without the hold route) is
+    nacked with the backoff delay: no recipe call, no DLQ publish, no failure callback,
+    no retire, and the committed row exactly as it was (CREATING, no ref, no device).
+    The next delivery of the same message, against an inventory that has the route,
+    goes on with that row and creates the instance."""
+    from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS
+
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    posted = AsyncMock()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    unexpected: list = []
+    denied = {HOLD_PATH: (404, body)}
+
+    def run_patches():
+        patches = _create_patches(execute)
+        patches.append(_inventory_transport(denied, unexpected))
+        patches.append(patch("app.services.nats_consumer._post_provision_result", new=posted))
+        return patches
+
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in run_patches():
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "nak"
+    msg.nak.assert_awaited_once_with(delay=NATS_NAK_BACKOFF_SECONDS[0])
+    msg.ack.assert_not_awaited()
+    js.publish.assert_not_awaited()
+    posted.assert_not_awaited()
+    actions = [getattr(r, "action", None) for r in caplog.records]
+    assert "nats_dlq_permanent" not in actions
+    assert "dynamic_instance_recipe_gone_before_create" not in actions
+    [nak] = [r for r in caplog.records if getattr(r, "action", None) == "nats_message_nak"]
+    assert isinstance(nak.exc_info[1], TransientUpstreamError)
+    assert str(nak.exc_info[1]) == f"hold template {TEMPLATE_ID}: upstream 404"
+    assert calls == []
+    first = _row_columns(await _rows())
+    assert [(r["request_id"], r["status"], r["instance_ref"], r["device_id"]) for r in first] == [
+        (uuid.UUID(REQUEST_ID), "CREATING", None, None)
+    ]
+
+    denied.clear()
+    redelivery = _provision_msg(2)
+    with ExitStack() as stack:
+        for p in run_patches():
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            redelivery, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "ack"
+    redelivery.nak.assert_not_awaited()
+    js.publish.assert_not_awaited()
+    assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+    [row] = await _rows()
+    assert (row.request_id, row.status, row.instance_ref, str(row.device_id)) == (
+        uuid.UUID(REQUEST_ID),
+        "ACTIVE",
+        "vm-100",
+        DEVICE_ID,
+    )
+    assert row.created_at == first[0]["created_at"]
+    posted.assert_awaited_once()
+    assert posted.await_args.kwargs["succeeded"] is True
+    assert unexpected == []
+
+
+@pytest.mark.parametrize("gone", ["template", "hypervisor"])
+async def test_the_hold_routes_own_gone_answer_retires_the_row_and_dead_letters(gone, caplog):
+    """The hold route's 200 that says the template (`template_found` false) or the
+    row's hypervisor (`hypervisor_found` false) is gone, read by the real fetcher:
+    the row, which no recipe step ran for, is retired and the create is dead-lettered
+    on its first delivery with no recipe call."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    js = MagicMock()
+    js.publish = AsyncMock()
+    msg = _provision_msg(1)
+    unexpected: list = []
+    if gone == "template":
+        answer = {
+            "template_found": False,
+            "driver_id": None,
+            "hypervisor_id": None,
+            "hypervisor_found": True,
+        }
+    else:
+        answer = {
+            "template_found": True,
+            "driver_id": TEMPLATE_DATA["driver_id"],
+            "hypervisor_id": TEMPLATE_DATA["hypervisor_id"],
+            "hypervisor_found": False,
+        }
+    patches = _create_patches(execute)
+    patches.append(_inventory_transport({HOLD_PATH: (200, answer)}, unexpected))
+    patches.append(patch("app.services.nats_consumer._post_provision_result", new=AsyncMock()))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, handle_reservation_event, _db_session_factory()
+        )
+
+    assert result == "dlq"
+    msg.nak.assert_not_awaited()
+    assert calls == []
+    assert [(r.status, r.instance_ref, r.device_id) for r in await _rows()] == [
+        ("DESTROYED", None, None)
+    ]
+    [record] = _formatted(caplog, "dynamic_instance_recipe_gone_before_create")
+    assert record["retired"] is True
+    assert unexpected == []

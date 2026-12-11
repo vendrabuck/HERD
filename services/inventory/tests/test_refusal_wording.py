@@ -346,13 +346,6 @@ _UNKNOWN_ID_CASES = [
     ("port-delete", "DELETE", "/ports/{unknown}", {}, _PORT),
     ("template-get", "GET", "/templates/{unknown}", {}, _TEMPLATE),
     ("template-internal", "GET", "/templates/{unknown}/internal", {"headers": TOKEN}, _TEMPLATE),
-    (
-        "template-recipe-hold",
-        "GET",
-        "/templates/{unknown}/recipe-hold/{unknown}/internal",
-        {"headers": TOKEN},
-        _TEMPLATE,
-    ),
     ("template-put", "PUT", "/templates/{unknown}", {"json": {"name": "renamed"}}, _TEMPLATE),
     ("template-delete", "DELETE", "/templates/{unknown}", {}, _TEMPLATE),
     ("hypervisor-get", "GET", "/hypervisors/{unknown}", {}, _HYPERVISOR),
@@ -511,6 +504,8 @@ _UNKNOWN_ID_NOT_REFUSED = [
     ("GET", "/devices/{device_id}/ports", {}),
     ("GET", "/devices/{device_id}/apply-jobs/internal", {"headers": TOKEN}),
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", {"headers": TOKEN}),
+    # The hold read says a gone template in its 200 body (`template_found`), never 404.
+    ("GET", "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal", {"headers": TOKEN}),
 ]
 
 

@@ -295,8 +295,11 @@ class PaginatedTemplateResponse(BaseModel):
 
 class TemplateRecipeHoldResponse(BaseModel):
     """A dynamic template's recipe as execution's hold read sees it, with its row and
-    the named hypervisor's row held `FOR SHARE` (DYN-HOLD-3, issues #2004 and #2005)."""
+    the named hypervisor's row held `FOR SHARE` (DYN-HOLD-3, issues #2004 and #2005).
+    `template_found` false says the template is gone (both ids are then null); the
+    route never answers 404 for it."""
 
+    template_found: bool
     driver_id: uuid.UUID | None
     hypervisor_id: uuid.UUID | None
     hypervisor_found: bool

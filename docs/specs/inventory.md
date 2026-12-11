@@ -259,7 +259,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
 | DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5 |
-| GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
+| GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
 | GET | `/drivers/{id}/internal-download` | `X-Internal-Token` | execution (driver loader) | the archive bytes | INV-INT-1, INV-DRV-2 |
 | GET | `/hypervisors/{id}/internal` | `X-Internal-Token` | execution (dynamic provisioning) | `{id, name, endpoint, hypervisor_type, secret_id, enabled}` | INV-INT-1, INV-HYP-8 |
 | GET | `/hypervisors/by-secret/{secret_id}/internal` | `X-Internal-Token` | secrets (delete guard) | list of `{id, name}` | INV-INT-1, INV-HYP-9 |
@@ -2588,15 +2588,23 @@ instance lifecycle is `dynamic-resources.md`'s.
   execution's hold read of a create (`dynamic-resources.md`, DYN-HOLD-3; issues #2004,
   #2005), reads the template row and then the hypervisor row `FOR SHARE`, each lock wait
   bounded by a `lock_timeout` of 8 s (`RECIPE_HOLD_LOCK_TIMEOUT_MS`), held for the
-  request's transaction, and answers the template's `driver_id` and `hypervisor_id` and
-  `hypervisor_found`, whether that hypervisor exists. An unknown template answers 404
-  `Template not found`; a lock wait past its bound answers 503 `The template or the
-  hypervisor is held by a change in progress; try again`. The locks wait for a dynamic
-  template update or delete, or a hypervisor delete, that holds the row across its ask
-  of execution (INV-TPL-33, INV-TPL-19, INV-HYP-7), at most about 5 s, so the read
-  answers what such a write committed, or comes first and is counted by its ask. \
+  request's transaction, and answers 200 `{template_found, driver_id, hypervisor_id,
+  hypervisor_found}`: whether the template exists, its `driver_id` and `hypervisor_id`
+  (both null when it does not), and whether that hypervisor exists. A template that is
+  gone, deleted or never there, is `template_found` false, never a 404, so execution
+  reads "gone" only from this answer and any 404 (an inventory without this route
+  answers FastAPI's `{"detail": "Not Found"}`) as a failure to retry
+  (`dynamic-resources.md`, DYN-HOLD-3). A lock wait past its bound answers 503 `The
+  template or the hypervisor is held by a change in progress; try again`. The locks
+  wait for a dynamic template update or delete, or a hypervisor delete, that holds the
+  row across its ask of execution (INV-TPL-33, INV-TPL-19, INV-HYP-7), at most about
+  5 s, so the read answers what such a write committed, or comes first and is counted
+  by its ask. The arithmetic: a write holds its row at most its 3 s ask plus two lock
+  waits of 1 s plus its statements, under one 8 s lock wait here; the two lock waits
+  here take at most 16 s, under execution's 18 s per-phase timeout of the read, which
+  is under its 20 s deadline for the whole read. \
   Enforced in: `services/inventory/app/routers/templates.py` (`get_template_recipe_hold_internal`); `services/inventory/app/services/live_ledger.py` (`hold_recipe`, `set_lock_timeout`, `RECIPE_HOLD_LOCK_TIMEOUT_MS`, `RECIPE_HOLD_BUSY_DETAIL`); `services/inventory/app/schemas/template.py` (`TemplateRecipeHoldResponse`) \
-  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_deleted_template_is_404`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`)
+  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_gone_template_says_so_in_a_200`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`, `test_the_routes_that_do_not_refuse_an_unknown_id_answer_200`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`, `test_the_hold_routes_worst_case_is_below_the_clients_timeout`, `test_the_clients_timeout_is_below_its_read_deadline`)
 
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).
@@ -2823,7 +2831,7 @@ other error carries `detail` as a string or as the object shown.
 | 404 | `Device <id> not found` | the by-device group lookup on an unknown or hidden device | INV-GRP-10, INV-GRP-13 |
 | 404 | `{"error": "devices_not_found", "device_ids"}` | a status batch naming an id no device has; nothing written | INV-STATUS-10 |
 | 404 | `Port not found` | unknown port, or a port on a hidden device; a port deleted while an update of it was under way | INV-PORT-2, INV-PORT-7, INV-PORT-8 |
-| 404 | `Template not found` | unknown template on read, update, delete, or the hold read, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-TPL-1, INV-TPL-3, INV-TPL-15, INV-TPL-19, INV-DYN-12 |
+| 404 | `Template not found` | unknown template on read, update, or delete, one deleted while its create (before its read-back), an update, or a delete of it was under way included; never the hold read, which answers a gone template as a 200 with `template_found` false | INV-TPL-1, INV-TPL-3, INV-TPL-15, INV-TPL-19, INV-DYN-12 |
 | 404 | `Driver package not found` | unknown driver package, one deleted while its upload (before its read-back), a metadata update, a file replace, or a delete of it was under way included | INV-DRV-1, INV-DRV-8, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
 | 404 | `Hypervisor not found` | unknown hypervisor, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-HYP-2, INV-HYP-5, INV-HYP-7, INV-HYP-8 |
 | 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route; one deleted while its create (before its read-back), an update of it, or a device or grant bulk add to it was under way | INV-GRP-1, INV-GRP-2, INV-GRP-3, INV-GRP-4, INV-GRP-6, INV-GRP-7, INV-GRP-8, INV-GRP-9, INV-GRP-18 |

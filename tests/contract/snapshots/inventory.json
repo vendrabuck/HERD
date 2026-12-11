@@ -1181,12 +1181,14 @@
       "properties": {
         "driver_id": "anyOf",
         "hypervisor_found": "boolean",
-        "hypervisor_id": "anyOf"
+        "hypervisor_id": "anyOf",
+        "template_found": "boolean"
       },
       "required": [
         "driver_id",
         "hypervisor_found",
-        "hypervisor_id"
+        "hypervisor_id",
+        "template_found"
       ],
       "type": "object"
     },

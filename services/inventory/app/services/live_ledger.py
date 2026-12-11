@@ -52,10 +52,14 @@ LIVE_ROWS_ASK_TIMEOUT_SECONDS = 3.0
 # queues behind one that is asking. A Postgres `lock_timeout`, set for the transaction.
 ADMIN_LOCK_TIMEOUT_MS = 1000
 
-# How long the hold read waits for its two shared row locks before it answers 503. A
-# write holds its row at most LIVE_ROWS_ASK_TIMEOUT_SECONDS plus two lock waits of
-# ADMIN_LOCK_TIMEOUT_MS plus its own statements, about 5 seconds, so a hold read that
-# starts while a write asks waits for that write to commit and does not time out.
+# How long the hold read waits for EACH of its two shared row locks (the template's,
+# then the hypervisor's) before it answers 503. A write holds its row at most
+# LIVE_ROWS_ASK_TIMEOUT_SECONDS plus two lock waits of ADMIN_LOCK_TIMEOUT_MS plus its own
+# statements, about 5 seconds, so a hold read that starts while a write asks waits for
+# that write to commit and does not time out. The two waits together take at most
+# 16 seconds, under execution's per-phase timeout of the hold read (18 seconds,
+# RECIPE_HOLD_READ_TIMEOUT_SECONDS in its wiring/upstream.py), so the client hears the
+# answer; tests/unit/test_recipe_hold_timeouts.py pins these relations.
 RECIPE_HOLD_LOCK_TIMEOUT_MS = 8000
 
 # Postgres's SQLSTATE for a lock wait that reached `lock_timeout`.
@@ -169,17 +173,19 @@ async def refuse_while_live_rows(
         raise HTTPException(status_code=409, detail=detail)
 
 
-async def hold_recipe(
-    db: AsyncSession, template_id: uuid.UUID, hypervisor_id: uuid.UUID
-) -> dict | None:
-    """The template's `driver_id` and `hypervisor_id`, and whether the hypervisor
-    `hypervisor_id` exists, read with both rows held `FOR SHARE`, template first; None
-    when the template is gone (DYN-HOLD-3).
+async def hold_recipe(db: AsyncSession, template_id: uuid.UUID, hypervisor_id: uuid.UUID) -> dict:
+    """Whether the template exists (`template_found`), its `driver_id` and
+    `hypervisor_id` (both None when it does not), and whether the hypervisor
+    `hypervisor_id` exists, read with both rows held `FOR SHARE`, template first
+    (DYN-HOLD-3).
 
-    The locks wait for an admin write that holds either row `FOR UPDATE` across its ask
-    of execution, at most RECIPE_HOLD_LOCK_TIMEOUT_MS each; they end with the request's
-    transaction. A wait past that raises the lock timeout (`is_lock_timeout`), which
-    the route answers 503. SQLite has no row locks and ignores the clause.
+    "Gone" is said in this answer, never by a 404, so execution cannot mistake a route
+    that is not there (an older inventory's 404) for a deleted template. The locks wait
+    for an admin write that holds either row locked across its ask of execution, at
+    most RECIPE_HOLD_LOCK_TIMEOUT_MS each, so the read waits at most twice that; they
+    end with the request's transaction. A wait past the bound raises the lock timeout
+    (`is_lock_timeout`), which the route answers 503. SQLite has no row locks and
+    ignores the clause.
     """
     await set_lock_timeout(db, RECIPE_HOLD_LOCK_TIMEOUT_MS)
     template = (
@@ -189,15 +195,14 @@ async def hold_recipe(
             .with_for_update(read=True)
         )
     ).one_or_none()
-    if template is None:
-        return None
     hypervisor = (
         await db.execute(
             select(Hypervisor.id).where(Hypervisor.id == hypervisor_id).with_for_update(read=True)
         )
     ).one_or_none()
     return {
-        "driver_id": template.driver_id,
-        "hypervisor_id": template.hypervisor_id,
+        "template_found": template is not None,
+        "driver_id": None if template is None else template.driver_id,
+        "hypervisor_id": None if template is None else template.hypervisor_id,
         "hypervisor_found": hypervisor is not None,
     }
