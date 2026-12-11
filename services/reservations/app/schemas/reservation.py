@@ -769,10 +769,11 @@ class ActivityReportRow(BaseModel):
     OPS-REPORT-18 to OPS-REPORT-21). Each figure is a sum over the row's reservations,
     never an average of ratios: `reserved_device_hours` R, `active_device_hours` A,
     `declared_long_running_device_hours` (the R of those with a declared long-running
-    test), and `cancelled_device_hours` (the R of those cancelled after their start,
-    counted to the cancel; HERD does not record whether such a reservation was ever
-    active, so these hours may have been held and never activated). `id` is null only
-    for the `Ungrouped` group."""
+    test), and `cancelled_device_hours` (shown as "Of which cancelled": the part of R
+    that belongs to CANCELLED reservations, each counted up to the earlier of its
+    booked end and its recorded cancel, possibly held without ever being activated;
+    a part of R, never to be added to it). `id` is null only for the `Ungrouped`
+    group."""
 
     id: uuid.UUID | None
     name: str

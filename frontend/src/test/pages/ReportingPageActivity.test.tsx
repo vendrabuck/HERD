@@ -148,7 +148,7 @@ describe("the Reporting page's activity section (OPS-REPORT-16)", () => {
     );
   });
 
-  it("says since when, what HERD cannot see, and what the cancelled column holds, byte for byte", async () => {
+  it("says since when, what HERD cannot see, and what the Of which cancelled column holds, byte for byte", async () => {
     renderPage();
     const s = await section();
     expect(
@@ -159,7 +159,7 @@ describe("the Reporting page's activity section (OPS-REPORT-16)", () => {
     ).toBeInTheDocument();
     expect(
       s.getByText(
-        "Cancelled hours are the reserved hours of reservations cancelled after their start, counted to the cancel; a reservation cancelled before it became active held them and never activated.",
+        "Of which cancelled is the part of Reserved that belongs to cancelled reservations, counted up to the booked end or the recorded cancel, whichever came first; those hours may have been held without ever being activated.",
         { exact: true },
       ),
     ).toBeInTheDocument();
@@ -176,7 +176,7 @@ describe("the Reporting page's activity section (OPS-REPORT-16)", () => {
         "Active device-hours",
         "Reserved device-hours",
         "Declared long-running",
-        "Cancelled",
+        "Of which cancelled",
       ]);
       for (const th of headings) {
         expect(within(th).queryByRole("button")).toBeNull();

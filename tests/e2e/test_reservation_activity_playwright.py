@@ -106,6 +106,12 @@ def _activity_cell(page, reservation: dict):
     return row.locator("td").nth(column)
 
 
+def _rows_named(page, table, name: str):
+    """The rows of `table` with a cell whose whole text is `name`: an exact match, so
+    `admin` is not `admin12` and `edge - 10.0.1.25` is not `edge - 10.0.1.250`."""
+    return table.locator("tbody tr").filter(has=page.get_by_role("cell", name=name, exact=True))
+
+
 def test_the_list_the_reservation_and_the_report_show_an_execute(pw_page, booked):
     page = pw_page
     reservation, devices = booked
@@ -140,9 +146,9 @@ def test_the_list_the_reservation_and_the_report_show_an_execute(pw_page, booked
     # The list's Activity cell.
     page.goto(f"{HOST_BASE_URL}/reservations")
     expect(_open_button(page, reservation)).to_be_visible(timeout=WAIT_MS)
-    expect(_activity_cell(page, reservation)).to_contain_text(
-        f"{active} of {reserved} h", timeout=WAIT_MS
-    )
+    expect(
+        _activity_cell(page, reservation).get_by_text(f"{active} of {reserved} h", exact=True)
+    ).to_be_visible(timeout=WAIT_MS)
 
     # The Details tab.
     _open_button(page, reservation).click()
@@ -150,11 +156,13 @@ def test_the_list_the_reservation_and_the_report_show_an_execute(pw_page, booked
     expect(dialog).to_have_accessible_name("Reservation", timeout=WAIT_MS)
     group = dialog.get_by_role("group", name="Activity through HERD", exact=True)
     own = pw_api(page, "GET", f"/reservations/{rid}/activity").json()
-    expect(group).to_contain_text(
-        f"{own['active_device_hours']} of {own['reserved_device_hours']} device-hours had"
-        " activity through HERD",
-        timeout=WAIT_MS,
-    )
+    expect(
+        group.get_by_text(
+            f"{own['active_device_hours']} of {own['reserved_device_hours']} device-hours had"
+            " activity through HERD",
+            exact=True,
+        )
+    ).to_be_visible(timeout=WAIT_MS)
     expect(group).to_contain_text(
         "HERD sees only actions taken through HERD; sessions opened directly on a device"
         " are not seen.",
@@ -197,9 +205,7 @@ def test_the_list_the_reservation_and_the_report_show_an_execute(pw_page, booked
     assert user_row["declared_long_running_device_hours"] >= 1
     assert report["by_group"], report
     by_user = section.get_by_role("table", name="Activity by user", exact=True)
-    expect(by_user.locator("tbody tr").filter(has_text=user_row["name"])).to_have_count(
-        1, timeout=WAIT_MS
-    )
+    expect(_rows_named(page, by_user, user_row["name"])).to_have_count(1, timeout=WAIT_MS)
     by_group = section.get_by_role("table", name="Activity by group", exact=True)
     expect(by_group.locator("tbody tr")).to_have_count(len(report["by_group"]), timeout=WAIT_MS)
     by_device = section.get_by_role("table", name="Activity by device", exact=True)
@@ -207,8 +213,6 @@ def test_the_list_the_reservation_and_the_report_show_an_execute(pw_page, booked
     for device in devices:
         row = device_rows[device["id"]]
         assert row["name"] == device["name"]
-        expect(by_device.locator("tbody tr").filter(has_text=device["name"])).to_have_count(
-            1, timeout=WAIT_MS
-        )
+        expect(_rows_named(page, by_device, device["name"])).to_have_count(1, timeout=WAIT_MS)
     assert device_rows[acted["id"]]["active_device_hours"] >= 1
     assert device_rows[devices[1]["id"]]["active_device_hours"] == 0

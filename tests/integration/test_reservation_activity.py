@@ -185,7 +185,7 @@ async def test_the_list_item_and_the_report_rows_carry_an_execute(admin_client, 
         assert csv_resp.status_code == 200, csv_resp.text
         assert csv_resp.text.splitlines()[0] == (
             "scope,id,name,active_device_hours,reserved_device_hours,"
-            "declared_long_running_device_hours,cancelled_device_hours"
+            "declared_long_running_device_hours,of_which_cancelled_device_hours"
         )
         assert f"device,{untouched['id']}," in csv_resp.text
     finally:

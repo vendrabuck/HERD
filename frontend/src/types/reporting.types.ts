@@ -86,8 +86,9 @@ export interface DevicePurposeBucket {
 
 // One user, group, or device row of the report's activity section (issue #1946,
 // OPS-REPORT-18 to OPS-REPORT-21). Every figure is a sum over the row's
-// reservations; `cancelled_device_hours` is the R of those cancelled after their
-// start, counted to the cancel, which may have been held and never activated.
+// reservations; `cancelled_device_hours` (shown as Of which cancelled) is the part
+// of R that belongs to cancelled reservations, counted up to the booked end or the
+// recorded cancel, whichever came first; it may have been held and never activated.
 // `id` is null only for the Ungrouped group.
 export interface ActivityReportRow {
   id: string | null;

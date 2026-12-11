@@ -141,7 +141,7 @@ const NOTHING_SENT_TEXT =
 /**
  * The Activity column (issue #1946, RES-ACTIVITY-11): `<A> of <R> h`, the full
  * sentence in the title, a dash when the row is not measured, a cancelled row's
- * hours labelled as held to the cancel, and the holder's long-running test
+ * measured hours labelled (CANCELLED_HELD_SHORT, CANCELLED_HELD_TEXT), and the holder's long-running test
  * declaration (issue #1943, RES-LONGRUN-7) beside the figure, so a reservation
  * busy on purpose never reads as untouched.
  */

@@ -2279,8 +2279,8 @@ RES-ACTIVITY-11). The utilization report's activity section is `operations-and-o
   one for an exclusive device, possibly several for a non-exclusive one (RES-CONFLICT-3),
   each bounded by its own R (by decision, issue #1944 open question 2). The attribution
   is one read of `reservations` joined to `reservation_devices` in this schema, which
-  reaches `reservation_devices` by its device index and `reservations` by its primary
-  key; it calls no other service. \
+  reaches each of the two tables through an index, whichever index the planner
+  chooses, never by a sequential scan; it calls no other service. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`attributed_reservations`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`, `test_attribution_reads_one_statement_of_this_schema_only`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_write_is_served_by_indexes_on_a_dense_ledger`)
 - **RES-ACTIVITY-4.** An event's hour is its `occurred_at` converted to UTC
@@ -2344,9 +2344,9 @@ RES-ACTIVITY-11). The utilization report's activity section is `operations-and-o
   can leave measured hours and a cancel before it leaves none. The owner kept this on
   issue #1974: those hours count because the devices were held from others. Nothing
   records whether a `CANCELLED` row was ever `ACTIVE`, so the surfaces label every
-  cancelled reservation's measured hours as held to the cancel, and as held and never
-  activated when it was cancelled before it became active (RES-ACTIVITY-11,
-  OPS-REPORT-18). Eligibility (RES-ACTIVITY-1) reads the reservation's status when the
+  cancelled reservation's measured hours as counted up to the earlier of the booked
+  end and the recorded cancel and possibly held without ever being activated
+  (RES-ACTIVITY-11, OPS-REPORT-18). Eligibility (RES-ACTIVITY-1) reads the reservation's status when the
   event is consumed, not when the action happened. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`reservation_activity`, `activity_figures`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_removed_device_stops_counting_and_an_added_one_counts_every_hour`, `test_the_figures_count_only_the_current_device_set`)
@@ -2356,17 +2356,21 @@ RES-ACTIVITY-11). The utilization report's activity section is `operations-and-o
   values `GET /{id}/activity` answers for that reservation at the same clock
   (RES-ACTIVITY-7, RES-ACTIVITY-8). The page's figures are read after the
   visibility-scoped query chose its rows (RES-LIST-1), in one read of the ledger start
-  and ONE grouped read of the ledger over the page's measured reservation ids, joined
-  to `reservations` on its primary key to stop at each one's real end, never one read
-  per row; a page with no measured row reads no ledger. The read counts the rows from
-  the hour of `since` up to the request's clock; it applies no bound at `start_time`,
-  since no row is written before a reservation's start (RES-ACTIVITY-2,
-  RES-ACTIVITY-3) and `start_time` never changes (RES-PATCH-5). Every other route that
+  and ONE grouped read of the ledger joined to `reservations` on its primary key, with
+  the page's measured reservation ids bounding both sides of the join (an `IN` on the
+  ledger's `reservation_id` and on `reservations.id`), never one read per row, so the
+  planner can reach each table through its primary key and the read does not grow
+  with either table; on 100,000 reservations a page of 1, 50, or 500 is read that way,
+  with no sequential scan of either table. A page with no measured row reads no ledger. The
+  read counts the rows whose hour starts at or after the hour of `since` and before the
+  request's clock and meets the reservation's real window `[start_time, real_end)`
+  (the hour ends after `start_time` and starts before the real end), so A never
+  exceeds R whatever rows the ledger holds. Every other route that
   answers a reservation (create, `GET /{id}`, PATCH, release, the purpose category
   PATCH, the long-running routes, the purpose review's accept and dismiss, and the
   calendar, which shows a non-admin other users' reservations) answers `activity` null. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`); `services/reservations/app/services/activity_service.py` (`page_activity`, `_ledger_counts_query`); `services/reservations/app/schemas/reservation.py` (`ReservationActivitySummary`, `ReservationResponse`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_a_page_of_fifty_reads_the_ledger_once_and_matches_each_reservations_answer`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_page_with_no_measured_row_reads_no_ledger`, `test_a_user_lists_only_their_own_rows_and_an_admin_lists_every_row`, `test_without_a_ledger_start_no_item_is_measured`, `test_every_other_route_answering_a_reservation_leaves_activity_null`); `services/reservations/tests/test_activity_route.py` (`test_only_the_activity_route_answers_the_per_device_figures`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_a_list_page_reads_the_ledger_once_by_the_primary_key`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`); `services/reservations/app/services/activity_service.py` (`page_activity`, `_ledger_counts_query`, `_hour_ends_after`); `services/reservations/app/schemas/reservation.py` (`ReservationActivitySummary`, `ReservationResponse`) \
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_a_page_of_fifty_reads_the_ledger_once_and_matches_each_reservations_answer`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_list_counts_from_the_hour_of_since_not_from_since`, `test_the_list_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_a_page_with_no_measured_row_reads_no_ledger`, `test_a_user_lists_only_their_own_rows_and_an_admin_lists_every_row`, `test_without_a_ledger_start_no_item_is_measured`, `test_every_other_route_answering_a_reservation_leaves_activity_null`); `services/reservations/tests/test_activity_route.py` (`test_only_the_activity_route_answers_the_per_device_figures`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_a_list_page_reads_the_ledger_once_by_the_primary_key`, `test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
 - **RES-ACTIVITY-11.** The browser shows the figure to the holder and admins only. The
   Reservations list's Activity column (a plain heading, RES-LIST-3) shows `<A> of <R> h`
   with the title `<A> of <R> device-hours had activity through HERD`, a dash for an item
@@ -2380,12 +2384,16 @@ RES-ACTIVITY-11). The utilization report's activity section is `operations-and-o
   sentence alone when `since` is null), then a table of the devices (name, active
   hours, reserved hours, last activity in local time). By the owner's decision on
   issue #1974, a `CANCELLED` reservation's measured hours are labelled where the figure
-  shows: the list cell adds `Held to the cancel` and its title adds `Cancelled: these
-  hours run to the cancel. If the reservation was cancelled before it became active,
-  they were held and never activated.`, which the Details tab shows as its own line.
+  shows: the list cell adds `Cancelled; may never have been activated` and its title
+  adds `Cancelled: these hours count up to the booked end or the recorded cancel,
+  whichever came first, and may have been held without ever being activated.`, which
+  the Details tab shows as its own line. That sentence is true of every cancelled
+  reservation: a cancel recorded before `end_time` ends the hours there, while a
+  legacy row with no `ended_at` and a cancel after `end_time` count to `end_time`
+  (RES-ACTIVITY-1). A cancelled reservation that is not measured carries no label.
   No surface uses the words idle, inactive, unused, or wasted for a reservation. \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ActivityCell`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/activity.ts` (`activitySentence`, `activityCellText`, `measuredSinceText`, `CANCELLED_HELD_TEXT`, `CANCELLED_HELD_SHORT`); `frontend/src/api/reservations.ts` (`useReservationActivity`) \
-  Pinned by: `frontend/src/test/pages/ReservationsPageActivity.test.tsx` (`shows A of R h with the full sentence in the title`, `shows a dash for %s`, `shows the long-running test badge in the same cell as the figure, only when declared`, `labels a cancelled row's hours as held to the cancel, and says when they were never activated`, `never calls a reservation idle, inactive, unused, or wasted`); `frontend/src/test/components/ActivitySection.test.tsx` (`shows the figure, since when and what HERD cannot see, byte for byte, and the device table`, `puts a declared long-running test and its note directly beside the figure`, `labels a cancelled reservation's hours as held and, if never activated, never activated`, `says Not measured, with no table, for a reservation that is not measured`, `says only what HERD cannot see when the ledger start is unknown`, `an admin who does not own the reservation reads it`, `anyone else sees nothing of it, and nothing is asked`, `says when the figure could not be loaded`); `frontend/src/test/lib/activity.test.ts` (`writes the figure as a sentence and as the list cell's short form`, `says since when in the viewer's local date, then what HERD cannot see`, `labels a cancelled reservation's hours as held and, if never activated, never activated`, `uses none of the words that judge a reservation`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
+  Pinned by: `frontend/src/test/pages/ReservationsPageActivity.test.tsx` (`shows A of R h with the full sentence in the title`, `shows a dash for %s`, `shows the long-running test badge in the same cell as the figure, only when declared`, `labels a cancelled row's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled row that is not measured`, `never calls a reservation idle, inactive, unused, or wasted`); `frontend/src/test/components/ActivitySection.test.tsx` (`shows the figure, since when and what HERD cannot see, byte for byte, and the device table`, `puts a declared long-running test and its note directly beside the figure`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled reservation that is not measured`, `never shows an answer that belongs to another reservation`, `says Not measured, with no table, for a reservation that is not measured`, `says only what HERD cannot see when the ledger start is unknown`, `an admin who does not own the reservation reads it`, `anyone else sees nothing of it, and nothing is asked`, `says when the figure could not be loaded`); `frontend/src/test/lib/activity.test.ts` (`writes the figure as a sentence and as the list cell's short form`, `says since when in the viewer's local date, then what HERD cannot see`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `uses none of the words that judge a reservation`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
 
 **Out of scope.** Config versions and fork saves as activity (#1945); a device-read
 signal (sessions, counters) through the driver contract; a group-level view for

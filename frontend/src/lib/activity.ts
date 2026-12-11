@@ -28,16 +28,21 @@ export function measuredSinceText(since: string | null | undefined): string {
 }
 
 /**
- * The label of a cancelled reservation's hours (owner decision on issue #1974):
- * they run to the cancel, and HERD does not record whether the reservation was
- * ever active, so the label says when they were held and never activated.
+ * The label of a cancelled reservation's measured hours (owner decision on issue
+ * #1974). They count up to the earlier of the booked end and the recorded cancel
+ * (a cancel made before cancels were recorded, or after the booked end, counts to
+ * the booked end), and HERD does not record whether the reservation was ever
+ * active, so the label says they may have been held and never activated.
  */
 export const CANCELLED_HELD_TEXT =
-  "Cancelled: these hours run to the cancel. If the reservation was cancelled before it became active, they were held and never activated.";
+  "Cancelled: these hours count up to the booked end or the recorded cancel, whichever came first, and may have been held without ever being activated.";
 
 /** The list cell's short line for a cancelled reservation's measured hours. */
-export const CANCELLED_HELD_SHORT = "Held to the cancel";
+export const CANCELLED_HELD_SHORT = "Cancelled; may never have been activated";
 
-/** The Reporting section's sentence for the cancelled column. */
+/**
+ * The Reporting section's sentence for the Of which cancelled column: a part of
+ * Reserved, never to be added to it.
+ */
 export const REPORT_CANCELLED_SENTENCE =
-  "Cancelled hours are the reserved hours of reservations cancelled after their start, counted to the cancel; a reservation cancelled before it became active held them and never activated.";
+  "Of which cancelled is the part of Reserved that belongs to cancelled reservations, counted up to the booked end or the recorded cancel, whichever came first; those hours may have been held without ever being activated.";

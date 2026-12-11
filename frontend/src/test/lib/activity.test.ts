@@ -34,13 +34,13 @@ describe("activity wording", () => {
     expect(measuredSinceText(since)).toBe(ACTIVITY_SCOPE_SENTENCE);
   });
 
-  it("labels a cancelled reservation's hours as held and, if never activated, never activated", () => {
-    expect(CANCELLED_HELD_SHORT).toBe("Held to the cancel");
+  it("labels a cancelled reservation's hours as counted to the earlier end and maybe never activated", () => {
+    expect(CANCELLED_HELD_SHORT).toBe("Cancelled; may never have been activated");
     expect(CANCELLED_HELD_TEXT).toBe(
-      "Cancelled: these hours run to the cancel. If the reservation was cancelled before it became active, they were held and never activated.",
+      "Cancelled: these hours count up to the booked end or the recorded cancel, whichever came first, and may have been held without ever being activated.",
     );
     expect(REPORT_CANCELLED_SENTENCE).toBe(
-      "Cancelled hours are the reserved hours of reservations cancelled after their start, counted to the cancel; a reservation cancelled before it became active held them and never activated.",
+      "Of which cancelled is the part of Reserved that belongs to cancelled reservations, counted up to the booked end or the recorded cancel, whichever came first; those hours may have been held without ever being activated.",
     );
   });
 

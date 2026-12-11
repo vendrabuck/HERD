@@ -484,8 +484,8 @@ export function ReportingPage() {
  * The report's activity section (issue #1946, OPS-REPORT-16): the user, group,
  * and device rows in the order the server sent them (by name, never by a
  * figure), each figure a sum, with since when it counts, what HERD cannot see,
- * and what the cancelled column holds. The headings are plain text: no figure
- * column is a sort control.
+ * and what the Of which cancelled column holds (a part of Reserved, never added
+ * to it). The headings are plain text: no figure column is a sort control.
  */
 function ActivityReportCard({
   activity,
@@ -525,7 +525,7 @@ function ActivityReportCard({
                     <th scope="col" className="px-4 py-2 text-right">Active device-hours</th>
                     <th scope="col" className="px-4 py-2 text-right">Reserved device-hours</th>
                     <th scope="col" className="px-4 py-2 text-right">Declared long-running</th>
-                    <th scope="col" className="px-4 py-2 text-right">Cancelled</th>
+                    <th scope="col" className="px-4 py-2 text-right">Of which cancelled</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">

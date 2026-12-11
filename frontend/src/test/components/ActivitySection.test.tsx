@@ -152,9 +152,33 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-11)", () => {
     expect(lines.findIndex((el) => el.contains(note))).toBe(figureLine + 1);
   });
 
-  it("labels a cancelled reservation's hours as held and, if never activated, never activated", async () => {
+  it("labels a cancelled reservation's hours as counted to the earlier end and maybe never activated", async () => {
     renderModal({ ...BASE, status: "CANCELLED", ended_at: "2026-06-01T11:30:00Z" });
     await waitFor(() => expect(group().getByText(CANCELLED_HELD_TEXT, { exact: true })).toBeInTheDocument());
+  });
+
+  it("puts no cancelled label on a cancelled reservation that is not measured", async () => {
+    renderModal({ ...BASE, status: "CANCELLED", ended_at: "2026-06-01T09:00:00Z" }, {
+      measured: false,
+      reserved_device_hours: 0,
+      active_device_hours: 0,
+      window_start: null,
+      window_end: null,
+    });
+    await waitFor(() => expect(group().getByText("Not measured", { exact: true })).toBeInTheDocument());
+    expect(group().queryByText(CANCELLED_HELD_TEXT)).toBeNull();
+  });
+
+  it("never shows an answer that belongs to another reservation", async () => {
+    // The modal switched reservations while the read was in flight: the answer it
+    // holds names another id, and none of it is shown.
+    renderModal(BASE, { reservation_id: "99999999-8888-7777-6666-555555555555" });
+    await waitFor(() => expect(activityReads).toEqual([BASE.id]));
+    await waitFor(() => expect(group().queryByText("Loading...")).toBeNull());
+    expect(group().queryByText(/device-hours had activity/)).toBeNull();
+    expect(group().queryByText("Not measured")).toBeNull();
+    expect(group().queryByText(/HERD sees only actions/)).toBeNull();
+    expect(group().queryByRole("table")).toBeNull();
   });
 
   it("says Not measured, with no table, for a reservation that is not measured", async () => {

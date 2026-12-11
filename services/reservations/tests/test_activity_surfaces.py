@@ -75,7 +75,7 @@ CSV_HEADER = [
     "active_device_hours",
     "reserved_device_hours",
     "declared_long_running_device_hours",
-    "cancelled_device_hours",
+    "of_which_cancelled_device_hours",
 ]
 CALLER_BEARER = "Bearer activity-report-caller"
 
@@ -328,6 +328,91 @@ async def test_a_ledger_row_past_the_real_end_counts_on_neither_surface(make_cli
         ) == (reserved, 1)
     section = (await _report(T - HOUR, T + 24 * HOUR)).activity
     assert _figures(section.by_user) == {"booked": (1, 3, 0, 0), "released": (1, 1, 0, 0)}
+
+
+@pytest.mark.parametrize(
+    ("start", "reserved", "active"),
+    [(T, 3, 1), (T + timedelta(minutes=30), 4, 2)],
+    ids=["starts-on-the-hour", "starts-mid-hour"],
+)
+async def test_a_ledger_row_before_the_start_counts_on_no_surface(
+    make_client, start, reserved, active
+):
+    """A row whose hour ends at or before `start_time` is outside `H` (RES-ACTIVITY-7),
+    though the writer never leaves one: the list item, `GET /{id}/activity`, and the
+    report leave it out, so A never exceeds R. Rows at 09:00 (before the start's hour)
+    and at the start's own hour and the next; the 10:00 row counts for a start at
+    10:30, whose window meets that hour, and so does the 11:00 row."""
+    await _set_since()
+    device = uuid.uuid4()
+    offsets = [-1, 0] if start == T else [-1, 0, 1]
+    rid = await _seed(devices=[device], owner_name="early", start=start, ledger={device: offsets})
+    own = await _activity(make_client, rid)
+    assert (own["reserved_device_hours"], own["active_device_hours"]) == (reserved, active)
+    listed = {i["id"]: i["activity"] for i in (await _list(make_client, _payload(OWNER)))["items"]}
+    assert (
+        listed[str(rid)]["reserved_device_hours"],
+        listed[str(rid)]["active_device_hours"],
+    ) == (reserved, active)
+    section = (await _report(T - 3 * HOUR, T + 24 * HOUR)).activity
+    assert _figures(section.by_user) == {"early": (active, reserved, 0, 0)}
+
+
+async def test_the_list_counts_from_the_hour_of_since_not_from_since(make_client):
+    """`since` at 10:30, a reservation from 08:00 to 13:00: `W` starts at 10:30, so `H`
+    is 10:00, 11:00, and 12:00, and the 10:00 row counts though it starts before
+    `since`; the 09:00 row does not. The list item equals `GET /{id}/activity`."""
+    await _set_since(T + timedelta(minutes=30))
+    device = uuid.uuid4()
+    rid = await _seed(devices=[device], start=T - 2 * HOUR, hours=5, ledger={device: [1, 2, 3]})
+    (item,) = (await _list(make_client, _payload(OWNER)))["items"]
+    assert item["id"] == str(rid)
+    summary = item["activity"]
+    assert (summary["measured"], summary["reserved_device_hours"]) == (True, 3)
+    assert summary["active_device_hours"] == 2
+    own = await _activity(make_client, rid)
+    assert (own["reserved_device_hours"], own["active_device_hours"]) == (3, 2)
+
+
+async def test_the_list_counts_no_ledger_row_at_or_after_the_hour_past_now():
+    """An ACTIVE reservation from 08:00 to 15:00 read at 10:30: `H` is 08:00, 09:00, and
+    10:00, so R is 3, and of rows in every booked hour only those three count; the
+    rows from 11:00 on, past the read's clock, do not (RES-ACTIVITY-7)."""
+    from app.services.activity_service import page_activity
+
+    await _set_since()
+    device = uuid.uuid4()
+    rid = await _seed(
+        devices=[device],
+        status=ReservationStatus.ACTIVE,
+        start=T - 2 * HOUR,
+        hours=7,
+        ledger={device: list(range(7))},
+    )
+    async with TestSessionLocal() as s:
+        reservation = await s.get(Reservation, rid)
+        _since, figures = await page_activity(s, [reservation], now=T + timedelta(minutes=30))
+    got = figures[rid]
+    assert (got.reserved_device_hours, got.active_device_hours) == (3, 3)
+
+
+async def test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now():
+    """The report's clock is LATER (midnight); an ACTIVE reservation from 22:00 to
+    03:00 with a row in every booked hour, in a report window that runs past the clock:
+    `H` is 22:00 and 23:00, so A and R are both 2, never the five rows the ledger
+    holds before the booked end."""
+    await _set_since()
+    device = uuid.uuid4()
+    await _seed(
+        devices=[device],
+        owner_name="running",
+        status=ReservationStatus.ACTIVE,
+        start=LATER - 2 * HOUR,
+        hours=5,
+        ledger={device: list(range(5))},
+    )
+    section = (await _report(LATER - 3 * HOUR, LATER + 24 * HOUR)).activity
+    assert _figures(section.by_user) == {"running": (2, 2, 0, 0)}
 
 
 async def test_a_page_with_no_measured_row_reads_no_ledger(make_client):
@@ -920,6 +1005,29 @@ async def test_the_activity_csv_still_answers_when_inventory_and_auth_cannot(mak
         ("device", ""),
         ("device", ""),
     ]
+
+
+@pytest.mark.parametrize("path", ["/reports/utilization", "/reports/utilization.csv"])
+async def test_both_report_routes_pass_the_status_filter_to_the_section(make_client, network, path):
+    """`status=COMPLETED` on either route (OPS-REPORT-18): the section counts only the
+    COMPLETED reservation of `other`, not the ACTIVE one of `owner` the default
+    statuses would count."""
+    await _seed_report_rows(network)
+    async with make_client(_payload(OWNER, "admin")) as client:
+        resp = await client.get(
+            path,
+            params=_report_params(section="activity", status="COMPLETED"),
+            headers={"Authorization": CALLER_BEARER},
+        )
+    assert resp.status_code == 200, resp.text
+    if path.endswith(".csv"):
+        rows = list(csv.reader(io.StringIO(resp.text)))[1:]
+        users = [(r[2], r[4]) for r in rows if r[0] == "user"]
+    else:
+        users = [
+            (r["name"], r["reserved_device_hours"]) for r in resp.json()["activity"]["by_user"]
+        ]
+    assert users == ([("other", "2.0000")] if path.endswith(".csv") else [("other", 2)])
 
 
 @pytest.mark.parametrize("path", ["/reports/utilization", "/reports/utilization.csv"])

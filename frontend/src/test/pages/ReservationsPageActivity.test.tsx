@@ -21,7 +21,7 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import { ReservationsPage } from "@/pages/ReservationsPage";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
-import { CANCELLED_HELD_TEXT } from "@/lib/activity";
+import { CANCELLED_HELD_SHORT, CANCELLED_HELD_TEXT } from "@/lib/activity";
 import type { Reservation } from "@/types/reservation.types";
 import { server } from "../mocks/server";
 
@@ -73,7 +73,14 @@ const CANCELLED = row("55555555-6666-7777-8888-999999999999", {
   ended_at: "2026-06-01T02:30:00Z",
   activity: { ...BASE.activity!, reserved_device_hours: 6, active_device_hours: 0 },
 });
-const ROWS = [MEASURED, NOT_MEASURED, OLDER_BACKEND, DECLARED, CANCELLED];
+// Cancelled before its start: nothing measured, so nothing to label.
+const CANCELLED_UNMEASURED = row("66666666-7777-8888-9999-aaaaaaaaaaaa", {
+  purpose: "cancelled before start",
+  status: "CANCELLED",
+  ended_at: "2026-05-31T12:00:00Z",
+  activity: { ...BASE.activity!, measured: false, reserved_device_hours: 0, active_device_hours: 0 },
+});
+const ROWS = [MEASURED, NOT_MEASURED, OLDER_BACKEND, DECLARED, CANCELLED, CANCELLED_UNMEASURED];
 
 beforeEach(() => {
   useAuthStore.setState({
@@ -148,18 +155,26 @@ describe("the Activity column (RES-ACTIVITY-11)", () => {
     expect(within(await activityCell(MEASURED)).queryByText("Long-running test")).toBeNull();
   });
 
-  it("labels a cancelled row's hours as held to the cancel, and says when they were never activated", async () => {
+  it("labels a cancelled row's hours as counted to the earlier end and maybe never activated", async () => {
     renderPage();
     const cell = await activityCell(CANCELLED);
-    expect(within(cell).getByText("Held to the cancel", { exact: true })).toBeInTheDocument();
+    expect(within(cell).getByText("Cancelled; may never have been activated", { exact: true })).toBeInTheDocument();
     expect(within(cell).getByText("0 of 6 h")).toHaveAttribute(
       "title",
       `0 of 6 device-hours had activity through HERD. ${CANCELLED_HELD_TEXT}`,
     );
     expect(CANCELLED_HELD_TEXT).toBe(
-      "Cancelled: these hours run to the cancel. If the reservation was cancelled before it became active, they were held and never activated.",
+      "Cancelled: these hours count up to the booked end or the recorded cancel, whichever came first, and may have been held without ever being activated.",
     );
-    expect(within(await activityCell(MEASURED)).queryByText("Held to the cancel")).toBeNull();
+    expect(within(await activityCell(MEASURED)).queryByText("Cancelled; may never have been activated")).toBeNull();
+  });
+
+  it("puts no cancelled label on a cancelled row that is not measured", async () => {
+    renderPage();
+    const cell = await activityCell(CANCELLED_UNMEASURED);
+    expect(within(cell).getByText("-", { exact: true })).not.toHaveAttribute("title");
+    expect(within(cell).queryByText(CANCELLED_HELD_SHORT)).toBeNull();
+    expect(cell.textContent).toBe("-");
   });
 
   it("never calls a reservation idle, inactive, unused, or wasted", async () => {

@@ -2626,15 +2626,15 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   refused. The "Activity through HERD" section (issue #1946) shows the user, group, and
   device tables in the order the server sent them, each with the name and the four
   figures (`Active device-hours`, `Reserved device-hours`, `Declared long-running`,
-  `Cancelled`) under plain headings that are not sort controls, a device the server
+  `Of which cancelled`) under plain headings that are not sort controls, a device the server
   could not name taking inventory's name, then `Measured since <local date>. HERD sees
   only actions taken through HERD; sessions opened directly on a device are not seen.`
-  and `Cancelled hours are the reserved hours of reservations cancelled after their
-  start, counted to the cancel; a reservation cancelled before it became active held
-  them and never activated.`, and a CSV button for the `activity` section; a report
+  and `Of which cancelled is the part of Reserved that belongs to cancelled
+  reservations, counted up to the booked end or the recorded cancel, whichever came
+  first; those hours may have been held without ever being activated.`, and a CSV button for the `activity` section; a report
   without `activity` (an older backend) shows no section. \
   Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `ActivityReportCard`); `frontend/src/lib/activity.ts` (`measuredSinceText`, `REPORT_CANCELLED_SENTENCE`) \
-  Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`populates the headline stats and the per-user and per-device tables`, `rolls up by-device hours into a by-template table`, `filters the fleet table to idle devices with the toggle`, `shows an unavailable notice when the fleet section is null`, `shows an error strip when the report request fails`, `switches to the 7-day and 30-day presets, requesting a fresh window each time`, `warns when a custom range has an end before its start`); `frontend/src/test/pages/ReportingPageActivity.test.tsx` (`shows the user, group, and device tables in the server's order, with every figure`, `says since when, what HERD cannot see, and what the cancelled column holds, byte for byte`, `names the figure columns with plain headings, none of them a sort control`, `downloads the activity CSV section`, `shows an empty line for a list with no rows`, `hides the section cleanly when the field is %s (an older backend)`, `never calls a reservation idle, inactive, unused, or wasted`); `tests/e2e/test_reporting_page.py` (`test_reporting_page_shows_headline_cards`, `test_reporting_range_preset_buttons`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
+  Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`populates the headline stats and the per-user and per-device tables`, `rolls up by-device hours into a by-template table`, `filters the fleet table to idle devices with the toggle`, `shows an unavailable notice when the fleet section is null`, `shows an error strip when the report request fails`, `switches to the 7-day and 30-day presets, requesting a fresh window each time`, `warns when a custom range has an end before its start`); `frontend/src/test/pages/ReportingPageActivity.test.tsx` (`shows the user, group, and device tables in the server's order, with every figure`, `says since when, what HERD cannot see, and what the Of which cancelled column holds, byte for byte`, `names the figure columns with plain headings, none of them a sort control`, `downloads the activity CSV section`, `shows an empty line for a list with no rows`, `hides the section cleanly when the field is %s (an older backend)`, `never calls a reservation idle, inactive, unused, or wasted`); `tests/e2e/test_reporting_page.py` (`test_reporting_page_shows_headline_cards`, `test_reporting_range_preset_buttons`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
 - **OPS-REPORT-17.** The purpose section draws confirmed and suggested bars distinctly,
   shows transit columns, hides itself for a backend without `by_purpose`, and offers a
   CSV per section. \
@@ -2646,17 +2646,20 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   fixed text), and `by_user`, `by_group`, and `by_device`, each row an `id`, a `name`,
   `active_device_hours`, `reserved_device_hours`, `declared_long_running_device_hours`
   (the R of the row's reservations with a declared long-running test, RES-LONGRUN-1),
-  and `cancelled_device_hours` (the R of its `CANCELLED` reservations, counted to the
-  cancel; nothing records whether such a reservation was ever `ACTIVE`, so by the
-  owner's decision on issue #1974 these hours are labelled as held, and as held and
-  never activated for one cancelled before it became active). It counts the
+  and `cancelled_device_hours`, shown as `Of which cancelled` because it is a part of
+  R and never to be added to it: the R of the row's `CANCELLED` reservations, each
+  counted up to the earlier of its booked end and its recorded cancel (`ended_at`; a
+  legacy row with no `ended_at`, or a cancel after `end_time`, counts to `end_time`),
+  and, since nothing records whether such a reservation was ever `ACTIVE`, possibly
+  held without ever being activated, which is how the owner's decision on issue #1974
+  has the page label them (OPS-REPORT-16). It counts the
   reservations whose status counts activity (RES-ACTIVITY-1): `ACTIVE`, `COMPLETED`, and
   `CANCELLED` without `status` (open question 1 of issue #1946, the default taken), and
   the statuses of a given `status` list that count activity otherwise. Without the
   ledger start row `since` is null and every list is empty. The admin-only rule
   (OPS-REPORT-1) is unchanged. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`, `_add_activity`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`, `get_utilization_report_csv`); `services/reservations/app/schemas/reservation.py` (`ActivityReportSection`, `ActivityReportRow`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_the_declared_and_cancelled_columns_count_only_their_own_reservations`, `test_the_section_counts_the_given_statuses_that_count_activity`, `test_without_a_ledger_start_the_section_is_empty_and_says_so`, `test_the_json_report_answers_the_section_with_names_and_groups`, `test_a_non_admin_still_gets_403_on_both_report_routes`)
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_the_declared_and_cancelled_columns_count_only_their_own_reservations`, `test_the_section_counts_the_given_statuses_that_count_activity`, `test_without_a_ledger_start_the_section_is_empty_and_says_so`, `test_the_json_report_answers_the_section_with_names_and_groups`, `test_both_report_routes_pass_the_status_filter_to_the_section`, `test_a_non_admin_still_gets_403_on_both_report_routes`)
 - **OPS-REPORT-19.** An hour counts in the section when the instant it starts lies in
   `[start, end)`: of each counted reservation, the UTC hours of its measured window `H`
   at the request's clock (RES-ACTIVITY-7) that start in the window, so a bucket that
@@ -2664,9 +2667,16 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   one that starts at `end` is out; the same hours bound A and R, R being the device set
   times those hours and A the ledger rows of the device set in them. The ledger is read
   in ONE grouped statement over the window's hours (the `hour_start` index), joined to
-  `reservations` on its primary key for each row's status and real end. \
-  Enforced in: `services/reservations/app/services/activity_service.py` (`window_in_report`, `ceil_hour`, `report_ledger`, `_ledger_counts_query`); `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`)
+  `reservations` on its primary key for each row's status and real window (a row counts
+  only when its hour ends after `start_time` and starts before the real end, so A never
+  exceeds R), with the join also bounded by the window on the reservations side
+  (`end_time` after the first counted hour, `start_time` before the first hour
+  boundary at or after the last); a window that ends near the request's clock reaches
+  `reservations` through its `end_time` index, while one in the middle of a long
+  history, or one holding the whole ledger, may read the table whole, as the report's
+  own reservation query does. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`window_in_report`, `ceil_hour`, `report_ledger`, `_ledger_counts_query`, `_hour_ends_after`); `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`)
 - **OPS-REPORT-20.** Every figure of a row is a sum over the row's reservations, never an
   average of ratios: a user's over the user's reservations, a device's over the
   reservations that hold it (each adding its own hours of that device), and a group's
@@ -2687,7 +2697,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 - **OPS-REPORT-22.** The CSV `activity` section has the columns `scope` (`user`,
   `group`, `device`), `id` (empty for `Ungrouped`), `name` (neutralized, OPS-REPORT-15),
   `active_device_hours`, `reserved_device_hours`, `declared_long_running_device_hours`,
-  and `cancelled_device_hours`, the figures with four decimals; the user rows, then the
+  and `of_which_cancelled_device_hours` (the JSON `cancelled_device_hours`), the figures
+  with four decimals; the user rows, then the
   group rows, then the device rows, each in the section's order; a report without the
   section writes the header alone. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`) \

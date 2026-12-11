@@ -1195,7 +1195,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
                 "active_device_hours",
                 "reserved_device_hours",
                 "declared_long_running_device_hours",
-                "cancelled_device_hours",
+                "of_which_cancelled_device_hours",
             ]
         )
         activity = report.activity
