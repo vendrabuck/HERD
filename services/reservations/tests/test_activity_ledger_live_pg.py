@@ -17,9 +17,9 @@ Against a real Postgres, at the chain's head, with rows the test does not own:
 - The write's plans: on a dense ledger (3,000 reservations of their own, 30,000
   ledger rows, fresh statistics, the planner's settings untouched), the statements
   `record_activity` sends for one event, captured from the cursor and explained with
-  their own parameters: the attribution read reaches `reservation_devices` by its
-  device index and `reservations` by its primary key, the upsert reads no ledger row,
-  and no plan holds a sequential scan.
+  their own parameters: the attribution read reaches `reservation_devices` and
+  `reservations` through an index each (whichever the planner takes), the upsert reads
+  no ledger row, and no plan holds a sequential scan.
 - The cost (the issue's Load line): the consumer's per-event write (`handle_event`:
   the attribution read, one upsert, one commit) costs CPU time linear in the number of
   events, measured with the project's `growth_ratios` at 1,000 and 10,000 events and a
@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -128,6 +129,22 @@ def _run(step):
             step()
 
     return _sync
+
+
+_INDEX_SCANS = ("Index Scan ", "Index Only Scan ", "Bitmap Heap Scan ")
+
+
+def _assert_index_access(plan: str, table: str) -> None:
+    """Every scan node of `table` in `plan` reads through an index (an index, an
+    index-only, or a bitmap heap scan), and there is at least one."""
+    nodes = [
+        line.strip().removeprefix("->").strip()
+        for line in plan.splitlines()
+        if re.search(rf"Scan\b.* on {table}\b", line)
+    ]
+    assert nodes, plan
+    for node in nodes:
+        assert node.startswith(_INDEX_SCANS), plan
 
 
 async def test_migration_0024_on_a_used_database(pg_engine, monkeypatch):
@@ -390,11 +407,12 @@ async def test_the_write_is_served_by_indexes_on_a_dense_ledger(pg_engine):
     without one) are captured from the cursor and explained with their own parameters,
     the planner's statistics fresh (ANALYZE) and its settings untouched. No plan holds
     a sequential scan of any table; the attribution read reaches `reservation_devices`
-    through its device index and `reservations` through its primary key, so it reads
-    the rows of one device and of the reservations holding it, whatever the size of
-    either table; the upsert reads no ledger row, its only index use being its
-    arbiter, the primary key. Then the shape: exactly the attribution read and one
-    upsert per event."""
+    and `reservations` through an index each, every scan node of either table an
+    index, index-only, or bitmap scan, so it reads index ranges rather than either
+    whole table; which index is the planner's choice (the device index or the primary
+    key of `reservation_devices`), so no index name is pinned. The upsert reads no
+    ledger row, its only index use being its arbiter, the primary key. Then the shape:
+    exactly the attribution read and one upsert per event."""
     from sqlalchemy import event as sa_event
 
     sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
@@ -465,8 +483,11 @@ async def test_the_write_is_served_by_indexes_on_a_dense_ledger(pg_engine):
                 assert "Seq Scan" not in plan, plan
             plans.append(event_plans)
         for read, upsert in plans:
-            assert "using ix_reservation_devices_device_id on reservation_devices" in read, read
-            assert "using reservations_pkey on reservations" in read, read
+            # Each table is reached through an index; which one is the planner's call
+            # (it takes `reservation_devices`' primary key when the event names the
+            # reservation, and may take another index on a database holding other rows).
+            for table in ("reservation_devices", "reservations"):
+                _assert_index_access(read, table)
             assert "Insert on device_activity_hours" in upsert, upsert
             assert "Conflict Arbiter Indexes: device_activity_hours_pkey" in upsert, upsert
     finally:
@@ -549,3 +570,309 @@ def test_the_per_event_write_costs_cpu_time_linear_in_the_events():
         asyncio.run(_teardown())
     assert n == 1000
     assert max(ratios) <= 20, (times, ratios)
+
+
+async def _seed_dense(sessions, user_id, base, *, status=ReservationStatus.COMPLETED):
+    """_DENSE_RESERVATIONS reservations of `user_id`, back to back from `base`, each of
+    one device and _DENSE_HOURS hours, with a ledger row in every hour."""
+    rids = [uuid.uuid4() for _ in range(_DENSE_RESERVATIONS)]
+    async with sessions() as s:
+        s.add_all(
+            Reservation(
+                id=rid,
+                user_id=user_id,
+                owner_name="live",
+                device_ids=[uuid.uuid4()],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="activity live surfaces",
+                start_time=base + timedelta(hours=_DENSE_HOURS * i),
+                end_time=base + timedelta(hours=_DENSE_HOURS * (i + 1)),
+                status=status,
+            )
+            for i, rid in enumerate(rids)
+        )
+        await s.flush()
+        await s.execute(
+            text(
+                "INSERT INTO device_activity_hours (reservation_id, device_id,"
+                " hour_start, first_at, last_at) SELECT r.id, d.device_id, r.start_time"
+                " + g * interval '1 hour', r.start_time + g * interval '1 hour',"
+                " r.start_time + g * interval '1 hour' FROM reservations r JOIN"
+                " reservation_devices d ON d.reservation_id = r.id CROSS JOIN"
+                " generate_series(0, :last) g WHERE r.user_id = :u"
+            ),
+            {"u": user_id, "last": _DENSE_HOURS - 1},
+        )
+        await s.commit()
+    async with sessions() as s:
+        await s.execute(text("ANALYZE reservations, reservation_devices, device_activity_hours"))
+        await s.commit()
+    return rids
+
+
+async def _explain_ledger_reads(pg_engine, run, *, seqscan: bool = True) -> list[str]:
+    """Run `run(session)`, capture every statement it sends that reads the ledger, and
+    return each one's plan, explained with its own parameters; with `seqscan` false,
+    explained with sequential scans off (`SET LOCAL enable_seqscan = off`), which shows
+    whether an index can serve the statement whatever the table's size."""
+    from sqlalchemy import event as sa_event
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    sent: list[tuple[str, tuple]] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "device_activity_hours" in statement:
+            sent.append((statement, tuple(parameters)))
+
+    sa_event.listen(pg_engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        async with sessions() as s:
+            await run(s)
+            await s.rollback()
+    finally:
+        sa_event.remove(pg_engine.sync_engine, "before_cursor_execute", capture)
+    plans = []
+    async with pg_engine.connect() as conn:
+        if not seqscan:
+            await conn.execute(text("SET LOCAL enable_seqscan = off"))
+        for statement, parameters in sent:
+            rows = await conn.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+            plans.append("\n".join(r[0] for r in rows))
+        await conn.rollback()
+    return plans
+
+
+async def test_a_list_page_reads_the_ledger_once_by_the_primary_key(pg_engine):
+    """Issue #1946, RES-ACTIVITY-11, on the dense ledger: the list's figures for a page
+    of 50 reservations are ONE ledger read that the ledger's primary key (its leading
+    column is the reservation) and `reservations`' primary key can serve, shown with
+    sequential scans off: at 3,000 reservations and 30,000 ledger rows a sequential
+    scan of either table is a fair choice for the planner, so which access it picks at
+    this size is not pinned here; the plan at 100,000 reservations, with the planner's
+    settings untouched, is pinned by
+    `test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale`. Each
+    reservation's figures equal `reservation_activity`'s on the real `timestamptz`
+    and status enum."""
+    from app.services.activity_service import page_activity
+    from sqlalchemy import select
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2024, 1, 1, tzinfo=UTC)
+    now = base + timedelta(hours=_DENSE_HOURS * _DENSE_RESERVATIONS + 1)
+    since = None
+    try:
+        await _seed_dense(sessions, user_id, base)
+        async with sessions() as s:
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            page = (
+                await s.scalars(
+                    select(Reservation.id)
+                    .where(Reservation.user_id == user_id)
+                    .order_by(Reservation.start_time)
+                    .offset(1000)
+                    .limit(50)
+                )
+            ).all()
+            await s.commit()
+
+        async def _page(s):
+            rows = [await s.get(Reservation, rid) for rid in page]
+            return rows, await page_activity(s, rows, now=now)
+
+        plans = await _explain_ledger_reads(pg_engine, _page, seqscan=False)
+        assert len(plans) == 1, plans
+        (plan,) = plans
+        assert "Seq Scan" not in plan, plan
+        assert "device_activity_hours_pkey" in plan, plan
+        assert "reservations_pkey" in plan, plan
+        async with sessions() as s:
+            rows, (got_since, figures) = await _page(s)
+            assert got_since == base
+            assert len(rows) == 50
+            for row in rows:
+                _since, own = await reservation_activity(s, row, now=now)
+                mine = figures[row.id]
+                assert (mine.reserved_device_hours, mine.active_device_hours) == (
+                    own.reserved_device_hours,
+                    own.active_device_hours,
+                )
+                assert (mine.reserved_device_hours, mine.active_device_hours) == (
+                    _DENSE_HOURS,
+                    _DENSE_HOURS,
+                )
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)
+
+
+async def test_the_report_reads_a_windows_ledger_once_by_the_hour_index(pg_engine):
+    """Issue #1946, OPS-REPORT-19, on the dense ledger: the report's activity section
+    reads the ledger in ONE statement, served by `ix_device_activity_hours_hour_start`
+    over the window's hours, never a sequential scan of the ledger; and its user row
+    equals a count straight from the table: every hour of the window that starts in
+    `[start, end)`, here 50 whole reservations' hours."""
+    from app.services.reporting_service import build_utilization_report
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2023, 1, 1, tzinfo=UTC)
+    report_start = base + timedelta(hours=_DENSE_HOURS * 1500)
+    report_end = report_start + timedelta(hours=_DENSE_HOURS * 50)
+    now = base + timedelta(hours=_DENSE_HOURS * _DENSE_RESERVATIONS + 1)
+    since = None
+    try:
+        await _seed_dense(sessions, user_id, base)
+        async with sessions() as s:
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            await s.commit()
+
+        async def _report(s):
+            return await build_utilization_report(
+                s,
+                report_start,
+                report_end,
+                [ReservationStatus.COMPLETED],
+                include_transit=False,
+                now=now,
+            )
+
+        plans = await _explain_ledger_reads(pg_engine, _report)
+        assert len(plans) == 1, plans
+        (plan,) = plans
+        assert "Seq Scan on device_activity_hours" not in plan, plan
+        assert "ix_device_activity_hours_hour_start" in plan, plan
+        async with sessions() as s:
+            section = (await _report(s)).activity
+            expected = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM device_activity_hours h JOIN reservations r"
+                        " ON r.id = h.reservation_id WHERE r.user_id = :u AND h.hour_start"
+                        " >= :a AND h.hour_start < :b"
+                    ),
+                    {"u": user_id, "a": report_start, "b": report_end},
+                )
+            ).scalar()
+        (row,) = [r for r in section.by_user if r.id == user_id]
+        assert expected == _DENSE_HOURS * 50
+        assert (row.active_device_hours, row.reserved_device_hours) == (expected, expected)
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)
+
+
+# The list's plan check at scale (issue #1946, RES-ACTIVITY-11): reservations of its
+# own user, back to back, each of one device and _SCALE_HOURS hours, with a ledger row
+# in every hour and one in the hour before the start.
+_SCALE_RESERVATIONS = 100_000
+_SCALE_HOURS = 2
+
+
+async def test_a_list_page_reads_reservations_and_the_ledger_by_primary_key_at_scale(pg_engine):
+    """Issue #1946, RES-ACTIVITY-11, on 100,000 reservations and 300,000 ledger rows
+    of the test's own (fresh statistics, the planner's settings untouched): for a page
+    of 1, 50, and 500 reservations as `list_user_reservations` chooses them, the list's
+    figures are ONE ledger read whose plan holds no sequential scan of `reservations`
+    or of the ledger, reaches `reservations` through its primary key and the ledger
+    through its own. The page's ids bound both sides of the join, so the read does not
+    grow with the table. The figures: each reservation's two booked hours, both
+    active; the ledger row in the hour before the start is not counted, on the
+    real `timestamptz` (RES-ACTIVITY-7)."""
+    from app.services.activity_service import page_activity
+    from app.services.reservation_service import list_user_reservations
+
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+    user_id = uuid.uuid4()
+    base = datetime(2021, 1, 1, tzinfo=UTC)
+    now = base + timedelta(hours=_SCALE_HOURS * _SCALE_RESERVATIONS + 1)
+    since = None
+    try:
+        async with sessions() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO reservations (id, user_id, owner_name, topology_type,"
+                    " purpose, start_time, end_time, status, purpose_classify_attempts)"
+                    " SELECT gen_random_uuid(), :u, 'live', 'PHYSICAL', 'activity live scale',"
+                    " CAST(:b AS timestamptz) + g * :h * interval '1 hour',"
+                    " CAST(:b AS timestamptz) + (g + 1) * :h * interval '1 hour', 'COMPLETED', 0"
+                    " FROM generate_series(0, :n - 1) g"
+                ),
+                {"u": user_id, "b": base, "h": _SCALE_HOURS, "n": _SCALE_RESERVATIONS},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO reservation_devices (reservation_id, device_id)"
+                    " SELECT id, gen_random_uuid() FROM reservations WHERE user_id = :u"
+                ),
+                {"u": user_id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO device_activity_hours (reservation_id, device_id, hour_start,"
+                    " first_at, last_at) SELECT r.id, d.device_id, r.start_time + g *"
+                    " interval '1 hour', r.start_time + g * interval '1 hour', r.start_time +"
+                    " g * interval '1 hour' FROM reservations r JOIN reservation_devices d ON"
+                    " d.reservation_id = r.id CROSS JOIN generate_series(-1, :last) g"
+                    " WHERE r.user_id = :u"
+                ),
+                {"u": user_id, "last": _SCALE_HOURS - 1},
+            )
+            since = (await s.execute(text("SELECT started_at FROM activity_ledger_start"))).scalar()
+            await s.execute(text("UPDATE activity_ledger_start SET started_at = :b"), {"b": base})
+            await s.commit()
+        async with pg_engine.connect() as conn:
+            await conn.execute(
+                text("ANALYZE reservations, reservation_devices, device_activity_hours")
+            )
+            await conn.commit()
+
+        results = {}
+        for limit in (1, 50, 500):
+            pages = []
+
+            async def _page(s, limit=limit, pages=pages):
+                rows, _total = await list_user_reservations(
+                    s, user_id, skip=_SCALE_RESERVATIONS // 2, limit=limit, sort_by="start_time"
+                )
+                pages.append((rows, await page_activity(s, rows, now=now)))
+
+            plans = await _explain_ledger_reads(pg_engine, _page)
+            results[limit] = (plans, pages)
+        # Every page size's plan first, then the figures.
+        for limit, (plans, _pages) in results.items():
+            assert len(plans) == 1, (limit, plans)
+            (plan,) = plans
+            assert "Seq Scan on reservations" not in plan, (limit, plan)
+            assert "Seq Scan on device_activity_hours" not in plan, (limit, plan)
+            assert "reservations_pkey" in plan, (limit, plan)
+            assert "device_activity_hours_pkey" in plan, (limit, plan)
+            _assert_index_access(plan, "reservations")
+            _assert_index_access(plan, "device_activity_hours")
+        for limit, (_plans, pages) in results.items():
+            ((rows, (got_since, figures)),) = pages
+            assert got_since == base
+            assert len(rows) == limit
+            assert {(f.reserved_device_hours, f.active_device_hours) for f in figures.values()} == {
+                (_SCALE_HOURS, _SCALE_HOURS)
+            }
+    finally:
+        async with sessions() as s:
+            if since is not None:
+                await s.execute(
+                    text("UPDATE activity_ledger_start SET started_at = :b"), {"b": since}
+                )
+            await s.commit()
+        await _cleanup(sessions, user_id)

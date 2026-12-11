@@ -33,7 +33,8 @@ export type UtilizationCsvSection =
   | "purpose"
   | "user_purpose"
   | "device_purpose"
-  | "purpose_suggested";
+  | "purpose_suggested"
+  | "activity";
 
 export async function downloadUtilizationCsv(
   query: UtilizationQuery,

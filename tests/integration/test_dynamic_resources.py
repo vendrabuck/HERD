@@ -33,6 +33,7 @@ skips when unreachable, mirroring test_dlq_and_idempotency.py.
 import asyncio
 import io
 import json
+import os
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1402,3 +1403,106 @@ async def test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit(
         assert (await user_client.get(f"/inventory/devices/{instance_id}")).status_code == 200
     finally:
         await _cancel_and_drain(admin_client, reservation["id"], instance_id)
+
+
+@pytest.mark.timeout(120)
+async def test_an_instance_device_is_held_by_its_booking_before_its_provision_result(
+    admin_client, dynamic_template, fresh_device
+):
+    """Issue #1964 (RES-CONFLICT-9, INV-DYN-11): an instance device inventory answers
+    with the request id of a live booking is held by that booking over its window, even
+    before any provision result attaches it.
+
+    A is a dynamic booking that starts three hours ahead, so it stays PENDING and
+    nothing provisions it during the test. The device X is created through inventory's
+    internal create carrying A's request id, the way execution creates an instance
+    device before it posts the provision result. A create of X over a window inside A's
+    is refused with the window-conflict 409 naming X; availability answers X busy over
+    A's window and names A to the admin; a create of X after A ends is kept."""
+    internal_token = os.getenv("INTERNAL_API_TOKEN", "")
+    if not internal_token:
+        pytest.skip("INTERNAL_API_TOKEN not available; cannot create an instance device")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    a_start, a_end = now + timedelta(hours=3), now + timedelta(hours=6)
+    booked = await admin_client.post(
+        "/reservations/",
+        json={
+            "device_ids": [fresh_device["id"]],
+            "purpose": "instance hold integration",
+            "start_time": a_start.isoformat(),
+            "end_time": a_end.isoformat(),
+            "dynamic_requests": [{"template_id": dynamic_template["id"]}],
+        },
+    )
+    assert booked.status_code == 201, booked.text
+    a = booked.json()
+    assert a["status"] == "PENDING"
+    request_id = a["dynamic_requests"][0]["id"]
+    kept_id = None
+    x = None
+    try:
+        made = await admin_client.post(
+            "/inventory/devices/internal",
+            headers={"X-Internal-Token": internal_token},
+            json={
+                "template_id": dynamic_template["id"],
+                "reservation_id": a["id"],
+                "request_id": request_id,
+            },
+        )
+        assert made.status_code == 201, made.text
+        x = made.json()["id"]
+        read = await admin_client.get(f"/inventory/devices/{x}")
+        assert read.status_code == 200, read.text
+        assert read.json()["request_id"] == request_id
+
+        refused = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [x],
+                "purpose": "instance hold integration",
+                "start_time": (a_start + timedelta(hours=1)).isoformat(),
+                "end_time": (a_start + timedelta(hours=2)).isoformat(),
+            },
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == (
+            f"Time conflict: devices ['{x}'] already reserved in the requested window"
+        )
+
+        answer = await admin_client.post(
+            "/reservations/availability",
+            json={
+                "device_ids": [x],
+                "start_time": (a_start + timedelta(hours=1)).isoformat(),
+                "end_time": (a_start + timedelta(hours=2)).isoformat(),
+            },
+        )
+        assert answer.status_code == 200, answer.text
+        [entry] = answer.json()["devices"]
+        assert entry["free"] is False
+        assert [run["reservation_ids"] for run in entry["busy"]] == [[a["id"]]]
+
+        kept = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [x],
+                "purpose": "instance hold integration",
+                "start_time": a_end.isoformat(),
+                "end_time": (a_end + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert kept.status_code == 201, kept.text
+        kept_id = kept.json()["id"]
+    finally:
+        # Teardown contract: release the bookings before the device goes.
+        for rid in (kept_id, a["id"]):
+            if rid is not None:
+                resp = await admin_client.delete(f"/reservations/{rid}")
+                assert resp.status_code in (204, 404), resp.text
+        if x is not None:
+            gone = await admin_client.delete(
+                f"/inventory/devices/{x}/internal",
+                headers={"X-Internal-Token": internal_token},
+            )
+            assert gone.status_code in (204, 404), gone.text

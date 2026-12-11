@@ -700,6 +700,7 @@
         "modified_by_name": "anyOf",
         "name": "string",
         "poll_interval_seconds": "anyOf",
+        "request_id": "anyOf",
         "resolved_poll_interval_seconds": "anyOf",
         "status": "#/components/schemas/DeviceStatus",
         "template_icon": "anyOf",

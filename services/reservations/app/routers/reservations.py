@@ -45,6 +45,7 @@ from app.schemas.reservation import (
     PurposeCategoriesResponse,
     PurposeCategoryUpdate,
     ReservationActivity,
+    ReservationActivitySummary,
     ReservationCreate,
     ReservationInternalStatus,
     ReservationResponse,
@@ -53,6 +54,7 @@ from app.schemas.reservation import (
 )
 from app.services.activity_service import (
     ACTIVITY_SCOPE,
+    page_activity,
     record_fork_save_activity,
     reservation_activity,
 )
@@ -60,11 +62,13 @@ from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
     build_utilization_report,
+    device_names_from_fleet,
     fetch_execution_run_count,
     fetch_fleet_devices,
     fetch_health_poll_run_count,
     fetch_user_groups_map,
     report_to_csv,
+    rollup_activity_by_group,
     rollup_by_group,
 )
 from app.services.reservation_service import (
@@ -84,8 +88,8 @@ from app.services.reservation_service import (
     create_reservation,
     declare_long_running,
     device_holds,
-    exclusive_device_ids_or_all,
     get_reservation,
+    judged_devices_or_all_exclusive,
     list_all_reservations,
     list_calendar_reservations,
     list_user_reservations,
@@ -300,8 +304,25 @@ async def get_my_reservations(
             sort_dir=sort_dir,
             filters=filters,
         )
+    # The activity figures of the whole page (issue #1946, RES-ACTIVITY-11): one
+    # ledger read over the page's ids, after the visibility-scoped query above chose
+    # the rows, so the caller sees figures only of rows they may list. They are not a
+    # sort key or a filter (RES-LIST-3).
+    since, figures = await page_activity(db, reservations, now=datetime.now(timezone.utc))
+    items = []
+    for reservation in reservations:
+        item = ReservationResponse.model_validate(reservation)
+        f = figures[reservation.id]
+        item.activity = ReservationActivitySummary(
+            since=since,
+            measured=f.window is not None,
+            reserved_device_hours=f.reserved_device_hours,
+            active_device_hours=f.active_device_hours,
+            scope=ACTIVITY_SCOPE,
+        )
+        items.append(item)
     return PaginatedReservationResponse(
-        items=reservations,
+        items=items,
         total=total,
         skip=skip,
         limit=limit,
@@ -427,14 +448,15 @@ async def get_availability(
         excluded = await _load_owned_or_admin(db, body.exclude_reservation_id, user_id, role)
         if excluded is None:
             raise HTTPException(status_code=404, detail="Reservation not found")
-    exclusive_ids = await exclusive_device_ids_or_all(body.device_ids, credentials.credentials)
+    judged = await judged_devices_or_all_exclusive(body.device_ids, credentials.credentials)
     holds = await device_holds(
         db,
         body.device_ids,
         body.start_time,
         body.end_time,
-        exclusive_device_ids=exclusive_ids,
+        exclusive_device_ids=judged.exclusive_device_ids,
         exclude_id=body.exclude_reservation_id,
+        instance_request_ids=judged.instance_request_ids,
     )
     if is_admin:
         answer: AvailabilityResponse = AvailabilityResponseWithHolders(
@@ -520,6 +542,8 @@ async def get_utilization_report(
             fleet_status_filter=fleet_filter,
             fleet_devices=fleet_devices,
             include_transit=include_transit,
+            activity_status_filter=status,
+            device_names=device_names_from_fleet(fleet_devices),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -530,10 +554,20 @@ async def get_utilization_report(
         fetch_execution_run_count(start, end, auth_header),
         fetch_health_poll_run_count(start, end, auth_header),
     )
-    user_ids = [b.user_id for b in report.by_user]
+    await _roll_up_groups(report, auth_header)
+    return report
+
+
+async def _roll_up_groups(report: UtilizationReport, auth_header: str | None) -> None:
+    """Fill the hours section's and the activity section's group rows from ONE group
+    lookup over the users of both (OPS-REPORT-5, OPS-REPORT-20), failing soft the same
+    way: a user auth cannot place is Ungrouped."""
+    activity_users = [row.id for row in report.activity.by_user] if report.activity else []
+    user_ids = list(dict.fromkeys([b.user_id for b in report.by_user] + activity_users))
     user_groups = await fetch_user_groups_map(user_ids, auth_header)
     report.by_group = rollup_by_group(report.by_user, user_groups)
-    return report
+    if report.activity is not None:
+        report.activity.by_group = rollup_activity_by_group(report.activity.by_user, user_groups)
 
 
 @router.get("/reports/utilization.csv")
@@ -543,7 +577,9 @@ async def get_utilization_report_csv(
     end: datetime = Query(...),
     section: str = Query(
         "user",
-        pattern="^(user|device|fleet|purpose|user_purpose|device_purpose|purpose_suggested)$",
+        pattern=(
+            "^(user|device|fleet|purpose|user_purpose|device_purpose|purpose_suggested|activity)$"
+        ),
     ),
     status: list[ReservationStatus] | None = Query(None),
     include_transit: bool = Query(True),
@@ -555,15 +591,21 @@ async def get_utilization_report_csv(
     start = _as_utc(start, "start")
     end = _as_utc(end, "end")
     status_filter = status if status else [ReservationStatus.COMPLETED]
+    auth_header = request.headers.get("Authorization")
     fleet_devices = None
     fleet_filter = None
+    device_names = None
     if section == "fleet":
         # Only the fleet section needs the inventory join; skip the HTTP
         # round-trip for the other sections.
         fleet_filter = status if status else FLEET_DEFAULT_STATUS_FILTER
-        fleet_devices = await fetch_fleet_devices(request.headers.get("Authorization"))
+        fleet_devices = await fetch_fleet_devices(auth_header)
         if fleet_devices is None:
             raise HTTPException(status_code=503, detail="Inventory service is unreachable")
+    elif section == "activity":
+        # The activity section names its devices from inventory and fails soft: an
+        # inventory that cannot answer leaves the device names empty (OPS-REPORT-14).
+        device_names = device_names_from_fleet(await fetch_fleet_devices(auth_header))
     try:
         report = await build_utilization_report(
             db,
@@ -573,11 +615,15 @@ async def get_utilization_report_csv(
             fleet_status_filter=fleet_filter,
             fleet_devices=fleet_devices,
             include_transit=include_transit,
+            activity_status_filter=status,
+            device_names=device_names,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except TransitGearUnavailable:
         raise HTTPException(status_code=503, detail={"error": "transit_gear_unavailable"})
+    if section == "activity":
+        await _roll_up_groups(report, auth_header)
     body = report_to_csv(report, section)
     filename = f"utilization-{section}-{start.date().isoformat()}-to-{end.date().isoformat()}.csv"
     return Response(

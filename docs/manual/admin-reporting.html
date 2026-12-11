@@ -32,6 +32,7 @@
       <li><a href="#read">Reading the report</a></li>
       <li><a href="#window">Choosing a window</a></li>
       <li><a href="#tables">The fleet card and the five tables</a></li>
+      <li><a href="#activity">Activity through HERD</a></li>
       <li><a href="#csv">Exporting CSV</a></li>
     </ul>
     <p class="eyebrow">Admin track</p>
@@ -105,7 +106,7 @@
       <li><b>Window picker.</b> 7 days, 30 days, or Custom (two date pickers, UTC-anchored so the numbers match the backend regardless of your timezone).</li>
       <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. A reservation released or cancelled before its end counts only up to the moment it really ended, not its whole booking, where HERD recorded that moment (see below). The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted.</li>
       <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days correctly.</li>
-      <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, and Purpose tables.</li>
+      <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables.</li>
       <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>
     </ol>
 
@@ -134,10 +135,23 @@
       <div class="gcard" style="cursor:default;"><span class="num">07</span><h3>Purpose</h3><p>Device-hours by lab purpose category, plus the same breakdown by user and by device. A reservation with no category set and no AI suggestion reports under an explicit <code>Unclassified</code> bucket instead of vanishing from the numbers, so the answer to "why was the lab used" stays honest about what is still uncategorized. A reservation that has an AI suggestion but no confirmed category yet draws as its own hatched bar instead, labeled with the suggestion's top category; see <a href="admin-purpose-review.html">Purpose review</a>. Since phase 3, the by-device breakdown counts transit gear too: a switch or router a reservation's cabled path ran through, even though the reservation never booked it directly, inherits that reservation's category. Its row shows a <b>Transit</b> column with the transit share of its hours and a small transit tag when the row is transit-only.</p></div>
     </div>
 
+    <h2 class="sec" id="activity">Was the gear used?</h2>
+    <p class="sectitle">Activity through HERD</p>
+    <p>The <b>Activity through HERD</b> card answers a different question from the hour tables: of the device-hours people reserved, how many saw at least one action taken through HERD. A reserved device-hour is one booked device for one hour of a reservation's window (counted up to now for a reservation still running); it is active when at least one counted action touched that device in that hour: a run a person or an API token started, a scheduled config apply firing, or an admin's retry, failed and dry runs included. HERD's own work (health polls, wiring reconcile, dynamic-instance steps, device checks) never counts.</p>
+    <ul>
+      <li><b>Three tables</b>: by user, by group, and by device, each with <b>Active device-hours</b>, <b>Reserved device-hours</b>, <b>Declared long-running</b> (the reserved hours of reservations whose holder declared a long-running test, so you can see how much of a row was declared busy on purpose), and <b>Of which cancelled</b>.</li>
+      <li><b>Sums, not averages.</b> A row adds up the active hours and the reserved hours of its reservations; 1 of 10 and 1 of 2 make 2 of 12, never the average of the two ratios. A group's row adds up its members, a user in two groups counts in both, and a user in none lands in <code>Ungrouped</code>, as in By Group.</li>
+      <li><b>Which reservations.</b> Active, completed, and cancelled ones; an hour counts when it starts inside the window you picked.</li>
+      <li><b>Of which cancelled.</b> The part of <b>Reserved device-hours</b> that belongs to cancelled reservations, counted up to the booked end or the recorded cancel, whichever came first, and possibly held without ever being activated; it is already inside Reserved, so do not add it on top. They count because the devices were held from everyone else, and HERD does not record whether a cancelled reservation was ever active. In the CSV this column is <code>of_which_cancelled_device_hours</code>.</li>
+      <li><b>What is not seen.</b> The card says since when HERD has been counting (nothing before that is measured) and that sessions opened directly on a device, over SSH or a console cable, are not seen. A low figure is a prompt to ask, not proof that nobody used the gear.</li>
+      <li><b>No ranking.</b> Rows are in name order, never by a figure, the headings are not sort controls, and nothing compares people. The figure is shown only to admins here and to each holder on their own reservations.</li>
+    </ul>
+
     <h2 class="sec" id="csv">For the spreadsheet</h2>
     <p class="sectitle">Exporting CSV</p>
     <p>Each of <b>By User</b>, <b>By Device</b>, <b>By Template</b>, and <b>Purpose</b> has a <b>Download CSV</b> button. User, device, and purpose exports come straight from the server; the template export is built in your browser from the same data the table shows. Purpose exports as four separate files (purpose, user-purpose, device-purpose, purpose-suggested) rather than an extra column, since one user or device can span several categories in a window and a CSV row cannot hold more than one; the fourth file is the AI-suggested bucket described below, on its own so it never gets summed into the confirmed numbers by accident.</p>
-    <p>Every CSV puts a single leading quote on a free-text cell whose first character (ignoring leading spaces) is <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, a tab, or a carriage return, so a spreadsheet shows the text instead of running it as a formula. In this report that means the owner names and the fleet device names; hours and counts are untouched. The by-template file, built in the browser, follows the same rule.</p>
+    <p>The <b>Activity through HERD</b> card has one <b>Download CSV</b> button for all three of its tables: one file whose <code>scope</code> column says <code>user</code>, <code>group</code>, or <code>device</code>, then <code>id</code>, <code>name</code>, and the four figures with four decimals; the users come first, then the groups, then the devices.</p>
+    <p>Every CSV puts a single leading quote on a free-text cell whose first character (ignoring leading spaces) is <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, a tab, or a carriage return, so a spreadsheet shows the text instead of running it as a formula. In this report that means the owner names, the group names, and the device names; hours and counts are untouched. The by-template file, built in the browser, follows the same rule.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>

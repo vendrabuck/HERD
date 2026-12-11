@@ -154,6 +154,12 @@ NOT_IN_THE_DATA = {
     "GET /api/reservations/[id]/activity": (
         "ReservationUser's activity read, added by issue #1944 after every run in the store"
     ),
+    "GET /api/reservations/ [all, 500]": (
+        "ReservationUser's 500-row admin list, added by issue #1946 after every run in the store"
+    ),
+    "GET /api/reservations/reports/utilization [year]": (
+        "ReservationUser's year-long report, added by issue #1946 after every run in the store"
+    ),
 }
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
