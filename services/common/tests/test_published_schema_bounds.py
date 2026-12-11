@@ -189,13 +189,12 @@ def test_the_walk_stops_at_a_container_past_the_bound_without_reading_it():
     _assert_refused({"title": MARKER, "x-values": members}, SCHEMA_TOO_MANY_VALUES)
 
 
-# Every place an array sits: the keywords whose value is one (`type`, `enum`,
-# `required`, `examples`, the combinators, `prefixItems`), data, a key HERD does not
-# know, and inside `dependencies` and `dependentRequired`.
+# Every place an array other than an `enum` keyword's value sits: the keywords whose
+# value is one (`type`, `required`, `examples`, the combinators, `prefixItems`), data,
+# a key HERD does not know, and inside `dependencies` and `dependentRequired`.
 def _array_at(where: str, items: list) -> dict:
     places = {
         "type": {"type": items},
-        "enum": {"enum": items},
         "required": {"required": items},
         "examples": {"examples": items},
         "all-of": {"allOf": items},
@@ -210,7 +209,6 @@ def _array_at(where: str, items: list) -> dict:
 
 ARRAY_PLACES = [
     "type",
-    "enum",
     "required",
     "examples",
     "all-of",
@@ -225,7 +223,8 @@ ARRAY_PLACES = [
 @pytest.mark.parametrize("where", ARRAY_PLACES)
 def test_the_longest_array_reads_and_one_item_more_is_unusable(where):
     """An array of 256 items is within the bounds (and, where the meta-schema takes
-    it, the schema reads); one of 257, anywhere, is unusable before any other work.
+    it, the schema reads); one of 257, in any of these places, is unusable before any
+    other work.
     Under `allOf` and `prefixItems` the items are names, which are not schemas (each
     subschema there counts toward the object bound, so 256 of them are past it)."""
     items = [f"n{i}" for i in range(MAX_ARRAY + 1)]
@@ -237,10 +236,130 @@ def test_the_longest_array_reads_and_one_item_more_is_unusable(where):
 
 
 def test_an_array_past_its_bound_is_refused_for_its_length_whatever_it_holds():
-    """An `enum` of 2,001 values is past the array bound and, with the schema around
-    it, past the values bound too: the array's own bound is the one named."""
-    schema = {"title": MARKER, "properties": {"vlan": {"enum": list(range(MAX_VALUES + 1))}}}
+    """An `examples` list of 2,001 values is past the array bound and, with the schema
+    around it, past the values bound too: the array's own bound is the one named."""
+    schema = {"title": MARKER, "properties": {"vlan": {"examples": list(range(MAX_VALUES + 1))}}}
     _assert_refused(schema, SCHEMA_ARRAY_TOO_LONG)
+
+
+def _values_in(value: Any) -> int:
+    """The JSON values of `value`, itself included, counted the way CFG-SCHEMA-16
+    states."""
+    if isinstance(value, dict):
+        return 1 + sum(_values_in(member) for member in value.values())
+    if isinstance(value, list):
+        return 1 + sum(_values_in(item) for item in value)
+    return 1
+
+
+# Every position where `enum` is a keyword of a schema the library can enter: the
+# root, a property, a `$defs` member, a `patternProperties` member, a
+# `dependentSchemas` member, the value of `items` and `not`, an item of `anyOf` and
+# `prefixItems`. Each holds the list it is given; the rest of the schema is fixed.
+ENUM_KEYWORD_PLACES: dict[str, Any] = {
+    "root": lambda items: {"title": MARKER, "enum": items},
+    "property": lambda items: {"title": MARKER, "properties": {"vlan": {"enum": items}}},
+    "defs": lambda items: {
+        "title": MARKER,
+        "$defs": {"v": {"enum": items}},
+        "properties": {"vlan": {"$ref": "#/$defs/v"}},
+    },
+    "pattern-properties": lambda items: {
+        "title": MARKER,
+        "patternProperties": {"^vl": {"enum": items}},
+    },
+    "dependent-schemas": lambda items: {
+        "title": MARKER,
+        "dependentSchemas": {"vlan": {"properties": {"vlan": {"enum": items}}}},
+    },
+    "items": lambda items: {"title": MARKER, "properties": {"x": {"items": {"enum": items}}}},
+    "not": lambda items: {
+        "title": MARKER,
+        "properties": {"vlan": {"not": {"not": {"enum": items}}}},
+    },
+    "any-of": lambda items: {"title": MARKER, "properties": {"vlan": {"anyOf": [{"enum": items}]}}},
+    "prefix-items": lambda items: {
+        "title": MARKER,
+        "properties": {"x": {"prefixItems": [{"enum": items}]}},
+    },
+}
+
+
+def _largest_enum(build: Any) -> int:
+    """The most items the `enum` `build` places may hold: the values bound less the
+    schema's other values."""
+    return MAX_VALUES - _values_in(build([]))
+
+
+@pytest.mark.parametrize("where", list(ENUM_KEYWORD_PLACES))
+def test_an_enum_keyword_holds_up_to_the_values_bound(where):
+    """The value of an `enum` keyword is held by the values bound, not the array
+    bound: one of 257 items and one of the most the values bound leaves read whole,
+    and one item more is unusable with the values bound's text."""
+    build = ENUM_KEYWORD_PLACES[where]
+    largest = _largest_enum(build)
+    assert largest > 1_900
+    items = [f"v{i}" for i in range(largest + 1)]
+    for count in (MAX_ARRAY + 1, largest):
+        schema = build(items[:count])
+        assert published_schema_text(schema)[1] is None
+        assert _sanitize_published_schema(schema) == schema
+    _assert_refused(build(items), SCHEMA_TOO_MANY_VALUES)
+
+
+def test_an_enum_of_the_most_items_judges_its_config():
+    """An `enum` of the most items the values bound leaves judges a config with the
+    published schema: its last item is taken, a value outside it refused."""
+    build = ENUM_KEYWORD_PLACES["property"]
+    largest = _largest_enum(build)
+    schema = build([*range(largest - 1), "last"])
+    _judge(schema, {"vlan": "last"})
+    with pytest.raises(ConfigValidationError) as refused:
+        _judge(schema, {"vlan": "not-there"})
+    assert str(refused.value) == (
+        "device 'r1': config failed schema validation at vlan: "
+        "must be one of the values the schema allows"
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda items: {"title": MARKER, "enum": [items]},
+        lambda items: {"title": MARKER, "enum": ["a", {"nested": items}]},
+        lambda items: {"title": MARKER, "properties": {"vlan": {"enum": [1, [items]]}}},
+    ],
+    ids=["a-list-item", "a-list-in-an-object-item", "a-list-two-levels-down"],
+)
+def test_an_array_inside_an_enum_value_keeps_the_array_bound(build):
+    items = [f"n{i}" for i in range(MAX_ARRAY + 1)]
+    schema = build(items[:MAX_ARRAY])
+    assert published_schema_text(schema)[1] is None
+    assert _sanitize_published_schema(schema) == schema
+    _assert_refused(build(items), SCHEMA_ARRAY_TOO_LONG)
+
+
+# An `enum` key where it is data, not a keyword of a schema the library can enter by
+# position: a property NAMED `enum`, a key of a `const`, `default`, or `examples`
+# value, of an `enum` item, of an object under a key HERD does not know, and of a
+# `dependencies` member, which the judgment never enters.
+ENUM_DATA_PLACES: dict[str, Any] = {
+    "property-named-enum": lambda items: {"title": MARKER, "properties": {"enum": items}},
+    "const": lambda items: {"title": MARKER, "properties": {"vlan": {"const": {"enum": items}}}},
+    "default": lambda items: {"title": MARKER, "default": {"enum": items}},
+    "examples": lambda items: {"title": MARKER, "examples": [{"enum": items}]},
+    "enum-item": lambda items: {"title": MARKER, "enum": [{"enum": items}]},
+    "unknown-key": lambda items: {"title": MARKER, "x-defs": {"v": {"enum": items}}},
+    "dependencies": lambda items: {"title": MARKER, "dependencies": {"vlan": {"enum": items}}},
+}
+
+
+@pytest.mark.parametrize("where", list(ENUM_DATA_PLACES))
+def test_an_enum_key_that_is_data_keeps_the_array_bound(where):
+    build = ENUM_DATA_PLACES[where]
+    items = [f"n{i}" for i in range(MAX_ARRAY + 1)]
+    assert published_schema_text(build(items[:MAX_ARRAY]))[1] is None
+    _assert_refused(build(items), SCHEMA_ARRAY_TOO_LONG)
 
 
 # Every place a `true` or `false` is a subschema the schema check reads: the value of
@@ -419,7 +538,7 @@ def test_the_real_schemas_are_far_inside_every_bound():
     """The registry's schemas and the FRR driver's (read from its source in the budget
     tests) are inside every bound with room; this pins the room the spec states for the
     registry's largest, and the array bound's room: more than eight times the longest
-    array of any of them, and of a 30-value `enum` a vendor schema needs."""
+    array of any of them (an `enum` is held by the values bound instead)."""
     text, problem = published_schema_text(device_config.CONFIG_SCHEMAS["Layer 3 Switch"])
     assert problem is None
     assert len(text) * 50 < MAX_BYTES
@@ -430,7 +549,7 @@ def test_the_real_schemas_are_far_inside_every_bound():
     schemas = [module.Driver.config_schema(), *device_config.CONFIG_SCHEMAS.values()]
     longest = max(_longest_array(schema) for schema in schemas)
     assert longest == 3
-    assert max(longest, 30) * 8 < MAX_ARRAY
+    assert longest * 8 < MAX_ARRAY
     # Objects and `false` subschemas together: 6 for the FRR driver's, 27 at most for
     # the registry's (Layer 3).
     counted = [_objects_and_boolean_subschemas(schema) for schema in schemas]
@@ -479,7 +598,7 @@ def test_a_schema_past_a_bound_is_refused_before_any_other_work(nothing_else_run
     [
         (_with_objects(MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS),
         (_with_values(MAX_VALUES + 1), SCHEMA_TOO_MANY_VALUES),
-        (_array_at("enum", [0] * (MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG),
+        (_array_at("examples", [0] * (MAX_ARRAY + 1)), SCHEMA_ARRAY_TOO_LONG),
         ({"title": "a" * (MAX_STRING + 1)}, SCHEMA_STRING_TOO_LONG),
         ({"x-big": 2**MAX_INTEGER_BITS}, SCHEMA_INTEGER_TOO_LARGE),
         (_with_patterns(MAX_PATTERNS + 1), SCHEMA_TOO_MANY_PATTERNS),

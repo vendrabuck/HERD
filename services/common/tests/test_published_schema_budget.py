@@ -152,7 +152,7 @@ def _costing(steps: int) -> tuple[dict, dict]:
     assert _steps(_scaled_schema(1), {"vlan": 5, "x": [0, 0]}) == base + 2 * stride
     assert _steps(_scaled_schema(2), {"vlan": 5, "x": []}) == base + 1
     count, rest = divmod(steps - base, stride)
-    assert 1 + rest <= 256  # the longest array a published schema may hold
+    assert 1 + rest <= stride  # the `enum` holds at most one stride of items
     return _scaled_schema(1 + rest), {"vlan": 5, "x": [0] * count}
 
 
@@ -1154,6 +1154,37 @@ def test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted(buil
     short = _steps(*build("k"))
     long = _steps(*build("k" * (1 + LONG)))
     assert long - short == counted_places * LONG // 64
+
+
+def _list_enum(lists: int) -> dict:
+    """An `enum` of 5 and `lists` one-item lists: each list weighs 2 (itself and its
+    item) and is two of the schema's JSON values."""
+    return {"title": MARKER, "properties": {"vlan": {"enum": [5, *([[0]] * lists)]}}}
+
+
+def test_an_enum_at_the_values_bound_costs_its_weight_each_time_it_is_judged():
+    """An `enum` is charged the weight of its whole value each time it judges a config
+    value, at the most items the values bound leaves as at a few: a judgment of
+    {"vlan": 5} costs 2 more steps per one-item list, and one of {"vlan": [5, 5, 5]}
+    judged by `items` three times as many."""
+    # The schema's other values: the schema, `title`, `properties`, `vlan`, `enum`, 5.
+    most = (2_000 - 6) // 2
+    assert json.dumps(_list_enum(most)).count("[0]") == most
+    assert device_config.published_schema_text(_list_enum(most))[1] is None
+    assert device_config.published_schema_text(_list_enum(most + 1))[1] is not None
+    one = _steps(_list_enum(1), {"vlan": 5})
+    assert _steps(_list_enum(most), {"vlan": 5}) == one + 2 * (most - 1)
+
+    def under_items(lists: int) -> dict:
+        return {
+            "title": MARKER,
+            "properties": {"vlan": {"items": _list_enum(lists)["properties"]["vlan"]}},
+        }
+
+    # `items` is one value more, so its `enum` holds one list fewer.
+    assert device_config.published_schema_text(under_items(most - 1))[1] is None
+    judged = _steps(under_items(most - 1), {"vlan": [5, 5, 5]})
+    assert judged == _steps(under_items(1), {"vlan": [5, 5, 5]}) + 3 * 2 * (most - 2)
 
 
 # Every way the library enters a `false` subschema, and how many times it enters one

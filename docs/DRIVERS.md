@@ -1603,7 +1603,8 @@ registry judges instead.
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
 | JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`) | at most 200 |
 | JSON values in all, data included | at most 2,000 |
-| Items of every array, data included | at most 256 |
+| Items of every array, data included, except the value of an `enum` keyword | at most 256 |
+| Items of an `enum` keyword's value, in your schema itself or in a subschema under `properties`, `items`, `$defs`, `anyOf` and the other subschema keywords (an `enum` key inside a `const`, `default`, `examples`, or `dependencies` value, a property named `enum`, and a list inside an `enum` item keep the bound above) | within the 2,000 JSON values |
 | Length of every string, object keys included | at most 1,024 characters |
 | Integers | at most 64 bits in magnitude |
 | Floats | finite |
@@ -1613,7 +1614,8 @@ registry judges instead.
 The FRR management driver's schema is 424 bytes with 5 objects (6 counting its one
 `false` subschema) and 19 values; the largest registry schema is 1,216 bytes with 23
 objects (27 counting its `false` subschemas) and 79 values; the longest array in
-either holds 3 items.
+either holds 3 items. An `enum` of the IANA time zones (about 600 values) or of
+interface types (about 290) fits within the values bound.
 
 What a published schema may use, and what judging a config with it may cost
 (CFG-SCHEMA-15):

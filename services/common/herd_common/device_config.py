@@ -229,9 +229,15 @@ PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the 
 # of them is 64
 # characters, the largest integer 4094, and the one pattern (`^.+$`, Layer 2) is 4
 # characters. The longest array in any of them holds 3 items (the Layer 3 `zone`
-# `enum`; the FRR driver's schema holds none), and a vendor-style switch schema
-# needs an `enum` of about 30 values (interface speeds):
-# PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS leaves more than eight times that.
+# `enum`; the FRR driver's schema holds none): PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS
+# leaves more than eight times that. The value of an `enum` keyword is held by
+# PUBLISHED_SCHEMA_MAX_VALUES instead (`_member_place`), so a list of the IANA time
+# zones (about 600 values) or of interface types (about 290) can be one; the
+# draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items. Measured on
+# 2026-12-11 on the development host, pinned to one core: reading a schema whose
+# `enum` holds the most items the values bound leaves (strings, mixed scalars,
+# 1,024-character strings up to the size bound, lists and objects nested to 60
+# levels) took at most about 3 milliseconds.
 PUBLISHED_SCHEMA_MAX_BYTES = 65_536
 PUBLISHED_SCHEMA_MAX_OBJECTS = 200
 PUBLISHED_SCHEMA_MAX_VALUES = 2_000
@@ -266,6 +272,35 @@ SCHEMA_PATTERN_TOO_LONG = (
 )
 
 
+# Where `_structural_problem` finds a value, by JSON Schema position: data (any value
+# whose keys are not keywords), a schema the library can enter by its position (the
+# root, a value under `_SUBSCHEMA_VALUE_KEYWORDS`, an item under
+# `_SUBSCHEMA_LIST_KEYWORDS`, a member value under `_SUBSCHEMA_MAP_KEYWORDS`), a list
+# or an object of such schemas, and the list an `enum` keyword of such a schema holds.
+_DATA = 0
+_SCHEMA = 1
+_SCHEMA_LIST = 2
+_SCHEMA_MAP = 3
+_ENUM_VALUES = 4
+
+
+def _member_place(place: int, key: Any, value: Any) -> int:
+    """The position of `value`, found under `key` in an object at `place`."""
+    if place == _SCHEMA_MAP:
+        return _SCHEMA
+    if place != _SCHEMA:
+        return _DATA
+    if key == "enum" and isinstance(value, list):
+        return _ENUM_VALUES
+    if key in _SUBSCHEMA_VALUE_KEYWORDS:
+        return _SCHEMA
+    if key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, list):
+        return _SCHEMA_LIST
+    if key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+        return _SCHEMA_MAP
+    return _DATA
+
+
 def _structural_problem(schema: Any) -> str | None:
     """The fixed text of the first structural bound `schema` exceeds, or None.
 
@@ -278,8 +313,13 @@ def _structural_problem(schema: Any) -> str | None:
     counted toward PUBLISHED_SCHEMA_MAX_OBJECTS, wherever it sits, since a `$ref`
     can make any of them a schema, and so is every `true` or `false` in a place
     that holds a subschema (`_holds_boolean_subschemas`), which the schema check
-    reads as a schema too; every array, data included, is held to
-    PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted. A
+    reads as a schema too. Every array, data included, is held to
+    PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted,
+    except the value of an `enum` keyword of a schema the library can enter by its
+    position (`_member_place`), which only PUBLISHED_SCHEMA_MAX_VALUES holds, with
+    every other bound; an array inside one of its values, and the value of an
+    `enum` key that is data (a property named `enum`, a key of a `const` or
+    `default` value), keep the array bound. A
     pattern is every string value of a `pattern` key and every key of an object
     under a `patternProperties` key, in any object of the schema, so the count and
     the length bound cover every pattern the read compiles, wherever it sits, and
@@ -289,11 +329,11 @@ def _structural_problem(schema: Any) -> str | None:
     patterns = 0
     values = 1
     size = 0
-    # Each entry: a value, and whether it is a list or an object whose items or
-    # member values sit where subschemas sit.
-    stack: list[tuple[Any, bool]] = [(schema, False)]
+    # Each entry: a value, whether it is a list or an object whose items or member
+    # values sit where subschemas sit, and its position (`_member_place`).
+    stack: list[tuple[Any, bool, int]] = [(schema, False, _SCHEMA)]
     while stack:
-        node, holds_subschemas = stack.pop()
+        node, holds_subschemas, place = stack.pop()
         if isinstance(node, str):
             if len(node) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                 return SCHEMA_STRING_TOO_LONG
@@ -342,9 +382,11 @@ def _structural_problem(schema: Any) -> str | None:
                     for name in names:
                         if isinstance(name, str) and len(name) > PUBLISHED_SCHEMA_MAX_PATTERN_CHARS:
                             return SCHEMA_PATTERN_TOO_LONG
-                stack.append((value, _holds_boolean_subschemas(key, value)))
+                stack.append(
+                    (value, _holds_boolean_subschemas(key, value), _member_place(place, key, value))
+                )
         elif isinstance(node, (list, tuple)):
-            if len(node) > PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS:
+            if place != _ENUM_VALUES and len(node) > PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS:
                 return SCHEMA_ARRAY_TOO_LONG
             values += len(node)
             if values > PUBLISHED_SCHEMA_MAX_VALUES:
@@ -355,7 +397,7 @@ def _structural_problem(schema: Any) -> str | None:
                     objects += 1
                     if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
                         return SCHEMA_TOO_MANY_OBJECTS
-                stack.append((item, False))
+                stack.append((item, False, _SCHEMA if place == _SCHEMA_LIST else _DATA))
         else:
             size += 1
         if size > PUBLISHED_SCHEMA_MAX_BYTES:
@@ -827,11 +869,16 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # PATTERN_MATCH_STEP_CAP, about 75 milliseconds (inside the judgment's time); the
 # longest refusal text about 45 milliseconds; so one call is bounded by about 0.97
 # seconds (the slowest call measured took 0.90). The most processor time per step
-# measured was about 2.2 microseconds. One judgment's peak memory was at most about
-# 43 MiB, the error objects it keeps, and none of it was held after the call; the
-# compiled-pattern cache took about 15 MiB with 64 programs each searched over 256
-# KiB, and the read memo holds at most 64 schema texts of at most
-# PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
+# measured was about 2.2 microseconds. `const` and `enum` compare a config value
+# with the library's `equal`; an `enum` of the most items the values bound leaves
+# is charged its weight, about 2,000 steps, each time it judges a value, before the
+# comparison runs, and one comparison of a value with all its items took 0.13 to
+# 1.2 milliseconds (measured on 2026-12-11; the longest judgment with such an `enum`
+# took about 0.31 seconds and at most about 3 MiB at its peak). One judgment's peak
+# memory was at most about 43 MiB, the error objects it keeps, and none of it was
+# held after the call; the compiled-pattern cache took about 15 MiB with 64
+# programs each searched over 256 KiB, and the read memo holds at most 64 schema
+# texts of at most PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
 PUBLISHED_SCHEMA_STEP_BUDGET = 400_000
 PUBLISHED_SCHEMA_CPU_SECONDS = 2.0
 PATTERN_MATCH_STEP_CAP = 32_768
