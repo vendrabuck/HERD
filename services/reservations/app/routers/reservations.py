@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -50,7 +51,11 @@ from app.schemas.reservation import (
     ReservationUpdate,
     UtilizationReport,
 )
-from app.services.activity_service import ACTIVITY_SCOPE, reservation_activity
+from app.services.activity_service import (
+    ACTIVITY_SCOPE,
+    record_fork_save_activity,
+    reservation_activity,
+)
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
@@ -1415,6 +1420,9 @@ async def save_reservation_fork(
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
+    # One clock read when cabling's answer arrives: the save's time in the activity
+    # ledger (issue #1945, RES-ACTIVITY-10).
+    saved_at = datetime.now(timezone.utc)
 
     # Relay first: this raises the mapped user-facing error on a cabling 4xx/5xx (the
     # ARCHIVED 409, a port-conflict 409, or a 503), so nothing is staged when the save
@@ -1443,13 +1451,15 @@ async def save_reservation_fork(
             },
         )
         return data
+    released = data.get("released") or []
+    built = data.get("built") or []
     try:
         await stage_wiring_changed(
             db,
             reservation_id,
             data["version_number"],
-            released=data.get("released") or [],
-            built=data.get("built") or [],
+            released=released,
+            built=built,
         )
     except Exception:
         await db.rollback()
@@ -1459,7 +1469,46 @@ async def save_reservation_fork(
             extra={"action": "wiring_changed_stage_failed", "reservation_id": str(reservation_id)},
             exc_info=True,
         )
+    await _record_fork_save_activity_best_effort(
+        db, reservation_id, released=released, built=built, at=saved_at
+    )
     return data
+
+
+FORK_SAVE_ACTIVITY_FAILED_ACTION = "fork_save_activity_failed"
+
+
+async def _record_fork_save_activity_best_effort(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    *,
+    released: list[dict],
+    built: list[dict],
+    at: datetime,
+) -> None:
+    """Record a save cabling accepted as activity (issue #1945, RES-ACTIVITY-10), in its
+    own transaction after the wiring staging, whichever way that went. Never raises: a
+    failure is rolled back and logged once at ERROR with `action`
+    `fork_save_activity_failed`, the reservation id, and the exception's class name
+    only, so recording activity can never turn a durable save into an error."""
+    try:
+        await record_fork_save_activity(db, reservation_id, released=released, built=built, at=at)
+        await db.commit()
+    except Exception as exc:
+        # A rollback that fails too (a broken connection) is left to the session's
+        # close; the line below names the recording's own failure.
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        logger.error(
+            "fork save activity not recorded for reservation %s (%s)",
+            reservation_id,
+            type(exc).__name__,
+            extra={
+                "action": FORK_SAVE_ACTIVITY_FAILED_ACTION,
+                "reservation_id": str(reservation_id),
+                "error_class": type(exc).__name__,
+            },
+        )
 
 
 @router.get("/{reservation_id}/fork/versions/{version_id}")

@@ -21,6 +21,10 @@ a real Postgres, through the production functions:
     the listing's row locks when it fails (a failure that is not a statement error,
     so the transaction is open) does not leave the crash write or the next claim
     waiting on them.
+  - #1945, rule CFG-VER-16: concurrent creates whose numbers collide each commit
+    with exactly one `device.activity` outbox event; the rolled-back attempts leave
+    none. The suite deletes its own device's events, which have no foreign key to go
+    with the device.
   - #1834, rule CFG-STATE-7: the real stale sweep re-queues a job while its execute
     call is out. Left unclaimed, the execute's outcome is stored (job row, version
     run, device pointer) and a second fire of the job executes nothing; claimed again
@@ -49,12 +53,14 @@ import pytest
 from app.models.device import Device, DeviceStatus
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
+from app.models.outbox import OutboxEvent
 from app.models.template import DeviceTemplate
 from app.routers import device_configs
 from app.routers.apply_jobs import cancel_apply_job
 from app.services import apply_scheduler
 from app.services.apply_scheduler import fire_job
 from fastapi import HTTPException
+from herd_common.activity import ActivityKind, parse_activity_event
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select, text, update
@@ -145,6 +151,13 @@ async def device_id(session_factory):
         yield device.id
     finally:
         async with session_factory() as s:
+            # The device's config versions stage activity events (issue #1945), which
+            # have no foreign key to go with the device.
+            await s.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.payload["device_id"].as_string() == str(device.id)
+                )
+            )
             await s.execute(delete(Device).where(Device.id == device.id))
             await s.execute(delete(DeviceTemplate).where(DeviceTemplate.id == template.id))
             await s.commit()
@@ -194,6 +207,55 @@ async def test_concurrent_creates_get_distinct_numbers(session_factory, device_i
         ).all()
     assert sorted(r.version_number for r in rows) == [1, 2]
     assert sorted(r.config["tag"] for r in rows) == [1, 2]
+
+
+async def test_concurrent_creates_each_commit_with_exactly_one_activity_event(
+    session_factory, device_id
+):
+    """Issue #1945, CFG-VER-16: four writers read the same max+1 at once, so all but
+    one collide on the real unique index, roll back (their staged event with them),
+    and retry. Each committed version has exactly one outbox event, at its
+    `created_at`, and no event exists without a version. On PostgreSQL the staging's
+    `pg_notify` statement autoflushes the session, so this also pins that a collision
+    is raised at the commit, inside the retry, not at the staging. The `device_id`
+    fixture deletes the events after."""
+    writers = 4
+    all_read = asyncio.Barrier(writers)
+    real_next = device_configs._next_version_number
+    reads: list[int] = []
+
+    async def next_after_all_read(db, dev):
+        number = await real_next(db, dev)
+        reads.append(number)
+        if len(reads) <= writers:
+            await all_read.wait()
+        return number
+
+    async def create(tag: int) -> None:
+        async with session_factory() as db:
+            await device_configs._commit_new_version(db, device_id, _new_version(device_id, tag))
+
+    with patch.object(device_configs, "_next_version_number", new=next_after_all_read):
+        await asyncio.wait_for(asyncio.gather(*(create(tag) for tag in range(writers))), timeout=30)
+    assert reads[:writers] == [1] * writers
+    assert len(reads) > writers
+    mine = OutboxEvent.payload["device_id"].as_string() == str(device_id)
+    async with session_factory() as s:
+        versions = (
+            await s.execute(
+                select(DeviceConfigVersion.version_number, DeviceConfigVersion.created_at).where(
+                    DeviceConfigVersion.device_id == device_id
+                )
+            )
+        ).all()
+        events = (await s.execute(select(OutboxEvent).where(mine))).scalars().all()
+    assert sorted(v.version_number for v in versions) == list(range(1, writers + 1))
+    parsed = [parse_activity_event(e.payload) for e in events]
+    assert {(p.kind, p.reservation_id, p.device_id) for p in parsed} == {
+        (ActivityKind.CONFIG_VERSION, None, device_id)
+    }
+    assert sorted(p.occurred_at for p in parsed) == sorted(v.created_at for v in versions)
+    assert {e.subject for e in events} == {"herd.inventory.activity"}
 
 
 async def _pending_job(session_factory, device_id) -> uuid.UUID:

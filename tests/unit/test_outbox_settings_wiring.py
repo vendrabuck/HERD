@@ -3,10 +3,10 @@ outbox and stream settings declares it with herd_common's shared type, so one `.
 value is refused by every such reader or by none (issue #1762).
 
 `NATS_STREAM_MAX_AGE_SECONDS`, `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and
-`OUTBOX_RETENTION_SECONDS` are read by reservations and execution from the same
-variables. Each has one type in herd_common (`SHARED`): a bound in one service's
-Settings alone would let a value stop that service at startup while the other starts
-and runs with it.
+`OUTBOX_RETENTION_SECONDS` are read by reservations, execution, and inventory (issue
+#1945) from the same variables. Each has one type in herd_common (`SHARED`): a bound
+in one service's Settings alone would let a value stop that service at startup while
+the others start and run with it.
 
 Two checks, nothing imported into this process:
 
@@ -71,7 +71,7 @@ SHARED: dict[str, tuple[str, str]] = {
 
 # The services that read the four variables. A new reader is added here once its
 # Settings declare each with the shared type.
-READERS = frozenset({"reservations", "execution"})
+READERS = frozenset({"reservations", "execution", "inventory"})
 
 _DUMMY_ENV = {
     "DATABASE_URL": "postgresql+asyncpg://dummy:dummy@dummy-host:5432/dummy",
