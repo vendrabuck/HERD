@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -25,6 +25,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { AICommitDialog } from "@/components/topology-editor/AICommitDialog";
+import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 const PROPOSAL: AIGenerateResponse = {
@@ -409,6 +410,77 @@ describe("AICommitDialog availability (issue #1939)", () => {
     expect(calls).toBe(0);
     rerender(dialog(true));
     await waitFor(() => expect(calls).toBe(1));
+  });
+
+  // Issue #1968: the window the dialog opens with is asked about at once, with
+  // no pause, and a window typed after that only once it has settled. Only
+  // setTimeout and clearTimeout are faked; the clock moves only when the test
+  // moves it.
+  it("asks about the window it opens with at once, and about a typed window once it has settled", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    const bodies: Body[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: true,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [],
+          })),
+        });
+      }),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <AICommitDialog open={open} proposal={PROPOSAL} onClose={vi.fn()} onCommitted={vi.fn()} />
+      </QueryClientProvider>
+    );
+    // Date is faked too, at a fixed local midday in June, far from any zone's
+    // daylight saving change: near a fall-back change the default end plus an
+    // hour can read as the same local time, which would change nothing.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date(2026, 5, 10, 12, 0));
+    try {
+      const { rerender } = render(dialog(false));
+      await flush();
+      expect(bodies).toHaveLength(0);
+      rerender(dialog(true));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      const end = screen.getByLabelText("End time") as HTMLInputElement;
+      expect(bodies[0].end_time).toBe(new Date(end.value).toISOString());
+
+      const later = new Date(new Date(end.value).getTime() + 3600 * 1000);
+      const laterLocal = new Date(later.getTime() - later.getTimezoneOffset() * 60000)
+        .toISOString()
+        .slice(0, 16);
+      fireEvent.change(end, { target: { value: laterLocal } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS - 1));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1].end_time).toBe(new Date(laterLocal).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a failed check is said and does not block Commit", async () => {

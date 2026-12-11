@@ -1,4 +1,4 @@
-import type { AvailabilityRequest, Reservation } from "@/types/reservation.types";
+import type { AvailabilityRequest, DeviceAvailability, Reservation } from "@/types/reservation.types";
 
 // The availability question each reservation dialog asks (issue #1939,
 // RES-AVAIL): which devices, over which half-open window, and whose booking
@@ -29,8 +29,16 @@ export function createAvailabilityRequest(
  * devices `askIds` names that the reservation does not already hold, deduped
  * and sorted, over the window a device add is judged in, `[max(now, start),
  * end)` (RES-PATCH-9), with the reservation itself excluded (RES-AVAIL-6).
- * Null when no such device is left or the window is empty (an end already
- * past), so nothing is asked.
+ * Null when no such device is left, a stored time cannot be read, or the
+ * window is empty (the end, read to the millisecond, not after its start), so
+ * nothing is asked.
+ *
+ * Each bound the reservation supplies is sent as the server stored it, never
+ * through a `Date` (issue #1970): a stored time can carry microseconds, which
+ * a `Date` drops, and a start sent a fraction of a millisecond early would
+ * meet a booking that ends exactly at it. The start is the stored one while
+ * it is not before `now` to the millisecond (so it is not before `now` at
+ * all), and `now` otherwise.
  */
 export function editDevicesAvailabilityRequest(
   reservation: Pick<Reservation, "id" | "device_ids" | "start_time" | "end_time">,
@@ -39,15 +47,48 @@ export function editDevicesAvailabilityRequest(
 ): AvailabilityRequest | null {
   const held = new Set(reservation.device_ids);
   const ids = [...new Set(askIds)].filter((id) => !held.has(id)).sort();
-  const start = new Date(Math.max(now.getTime(), new Date(reservation.start_time).getTime()));
-  const end = new Date(reservation.end_time);
-  if (ids.length === 0 || !(end.getTime() > start.getTime())) return null;
+  const storedStart = Date.parse(reservation.start_time);
+  if (Number.isNaN(storedStart)) return null;
+  const fromStoredStart = storedStart >= now.getTime();
+  const start = fromStoredStart ? storedStart : now.getTime();
+  if (ids.length === 0 || !(Date.parse(reservation.end_time) > start)) return null;
   return {
     device_ids: ids,
-    start_time: start.toISOString(),
-    end_time: end.toISOString(),
+    start_time: fromStoredStart ? reservation.start_time : now.toISOString(),
+    end_time: reservation.end_time,
     exclude_reservation_id: reservation.id,
   };
+}
+
+/** The longest delay `setTimeout` keeps; a longer one fires at once. */
+export const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/**
+ * When an Edit devices dialog must read the clock again (issue #1970): one
+ * millisecond past the earliest `free_at` of a busy answer that is still
+ * ahead of `now` and before the reservation's end, or null when there is
+ * none. From a busy device's `free_at` to the window's end no holding window
+ * exists (RES-AVAIL-2), so once the clock passes it the window that starts at
+ * the new `now` finds the device free; the millisecond covers a `free_at` with
+ * microseconds, which a `Date` reads a fraction early. A `free_at` at or after
+ * the end (a lower bound included, which is always past the end) is never
+ * passed inside the window, so it is not followed.
+ */
+export function nextAvailabilityRecheck(
+  answers: readonly DeviceAvailability[],
+  now: Date,
+  endTime: string,
+): number | null {
+  const end = Date.parse(endTime);
+  let next: number | null = null;
+  for (const answer of answers) {
+    if (answer.free || answer.free_at === null) continue;
+    const freeAt = Date.parse(answer.free_at);
+    if (!(freeAt < end)) continue;
+    const at = freeAt + 1;
+    if (at > now.getTime() && (next === null || at < next)) next = at;
+  }
+  return next;
 }
 
 /**
@@ -67,7 +108,8 @@ export function extensionAvailabilityRequest(
   if (!(newEnd.getTime() > oldEnd.getTime())) return null;
   return {
     device_ids: reservation.device_ids,
-    start_time: oldEnd.toISOString(),
+    // The stored end as the server stored it, microseconds included (#1970).
+    start_time: reservation.end_time,
     end_time: newEnd.toISOString(),
     exclude_reservation_id: reservation.id,
   };
