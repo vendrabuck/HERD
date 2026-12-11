@@ -969,8 +969,12 @@ BAD_FLEET_PAGES = {
     **EVERY_BAD_BODY,
     **objects({}, {"items": None}, {"items": "ab"}, {"items": 5}, {"items": {"id": "x"}}),
 }
-# Execution bodies that are not an object: each was a 500 before #1577.
-BAD_RUN_COUNTS = EVERY_BAD_BODY
+# Execution bodies that are not an object, each a 500 before #1577, and objects whose
+# `total` is not a JSON integer at or above 0, a negative one counted before #1990.
+BAD_RUN_COUNTS = {
+    **EVERY_BAD_BODY,
+    **objects({"total": -1}, {"total": True}, {"total": "5"}, {"total": 5.0}, {}),
+}
 
 
 async def _report(admin_client, route: str):

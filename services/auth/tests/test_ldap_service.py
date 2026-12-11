@@ -40,7 +40,14 @@ from ldap3.core.results import (
 )
 from ldap3.utils.conv import escape_filter_chars
 
-from tests._fake_directory import USER_DN, FakeDirectory, FakeEntry, alice_entry
+from tests._fake_directory import (
+    USER_DN,
+    EndlessPagedListing,
+    FakeDirectory,
+    FakeEntry,
+    RunawayListingError,
+    alice_entry,
+)
 
 _USER_DN = USER_DN
 
@@ -677,6 +684,174 @@ def test_present_emails_raises_on_ldap_exception(monkeypatch):
 
     with pytest.raises(ldap_service.LdapUnavailableError):
         ldap_service._present_emails_sync()
+
+
+# ---------------------------------------------------------------------------
+# Issue #2020: the paged enumeration asks for at most 2,000 pages. The fake
+# listing below never ends by itself unless told to, and answers at most
+# hard_stop searches: a walk with no page bound fails the test with
+# RunawayListingError instead of spinning.
+# ---------------------------------------------------------------------------
+
+_PAGE_BOUND = 2000
+
+# (enumeration function, its fixed description, the disabled filter it needs).
+_PAGED_ENUMERATIONS = [
+    pytest.param(ldap_service._present_emails_sync, "present-emails enumeration", "", id="present"),
+    pytest.param(
+        ldap_service._disabled_emails_sync,
+        "disabled-emails enumeration",
+        "(pwdAccountLockedTime=*)",
+        id="disabled",
+    ),
+]
+
+
+def _install_listing(monkeypatch, listing: EndlessPagedListing) -> None:
+    monkeypatch.setattr(ldap_service, "Connection", listing.connection)
+    monkeypatch.setattr(ldap_service, "_build_server", lambda: object())
+
+
+@pytest.mark.parametrize(("enumerate_sync", "description", "disabled_filter"), _PAGED_ENUMERATIONS)
+def test_paged_enumeration_raises_at_the_page_bound_when_the_listing_never_ends(
+    monkeypatch, caplog, enumerate_sync, description, disabled_filter
+):
+    monkeypatch.setattr(settings, "ldap_disabled_filter", disabled_filter, raising=False)
+    listing = EndlessPagedListing(hard_stop=_PAGE_BOUND + 5)
+    _install_listing(monkeypatch, listing)
+
+    with caplog.at_level("WARNING", logger="app.services.ldap_service"):
+        with pytest.raises(ldap_service.LdapUnavailableError) as raised:
+            enumerate_sync()
+
+    assert len(listing.sent_cookies) == _PAGE_BOUND
+    assert listing.sent_cookies[0] is None
+    assert listing.sent_cookies[-1] == f"page-{_PAGE_BOUND - 1}".encode()
+    assert str(raised.value) == f"{description} did not end within {_PAGE_BOUND} pages"
+    # A fresh error, not a transport failure: _call_with_connection never
+    # retries it, and the sweep records it as enumeration_unavailable.
+    assert raised.value.__cause__ is None
+    bound = [
+        r for r in caplog.records if getattr(r, "action", None) == "ldap_enumeration_page_bound"
+    ]
+    assert len(bound) == 1, [r.getMessage() for r in caplog.records]
+    assert bound[0].levelname == "ERROR"
+    assert bound[0].getMessage() == (
+        "LDAP paged enumeration reached its page bound before the directory ended it"
+    )
+    assert (bound[0].enumeration, bound[0].max_pages) == (description, _PAGE_BOUND)
+    # The fake lists one entry a page: every entry walked is counted.
+    assert bound[0].entries_seen == _PAGE_BOUND
+    # Fixed text only: nothing the directory sent, and no configured DN or filter.
+    for record in caplog.records:
+        logged = record.getMessage() + str(record.__dict__)
+        for directory_text in ("example.com", "page-", "OU=Users", "pwdAccountLockedTime"):
+            assert directory_text not in logged
+
+
+@pytest.mark.parametrize("pages", [_PAGE_BOUND - 1, _PAGE_BOUND])
+@pytest.mark.parametrize(("enumerate_sync", "description", "disabled_filter"), _PAGED_ENUMERATIONS)
+def test_paged_enumeration_that_ends_within_the_bound_is_returned_whole(
+    monkeypatch, caplog, enumerate_sync, description, disabled_filter, pages
+):
+    # The boundary from below: a listing whose last page is the 2,000th (or
+    # the 1,999th) is a whole listing, never refused.
+    monkeypatch.setattr(settings, "ldap_disabled_filter", disabled_filter, raising=False)
+    listing = EndlessPagedListing(hard_stop=_PAGE_BOUND + 5, end_after=pages)
+    _install_listing(monkeypatch, listing)
+
+    with caplog.at_level("WARNING", logger="app.services.ldap_service"):
+        result = enumerate_sync()
+
+    assert result == frozenset(f"user{n}@example.com" for n in range(1, pages + 1))
+    assert len(listing.sent_cookies) == pages
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_paged_enumeration_repeated_cookie_is_not_a_stop(monkeypatch):
+    # 389 Directory Server answers every page of one search but the last with
+    # the same cookie (its paged-results slot number); the walk sends it back
+    # and reads on until the directory sends an empty cookie.
+    listing = EndlessPagedListing(hard_stop=10, end_after=4, cookie=b"0")
+    _install_listing(monkeypatch, listing)
+
+    result = ldap_service._present_emails_sync()
+
+    assert result == frozenset(f"user{n}@example.com" for n in range(1, 5))
+    assert listing.sent_cookies == [None, b"0", b"0", b"0"]
+
+
+def test_paged_enumeration_bound_on_a_shared_connection_is_not_retried(monkeypatch):
+    # On a run's live shared connection a transport failure is retried once on
+    # a fresh connection; the bound is not a transport failure, so the walk
+    # stops after one bound's worth of searches, never two (a retry would run
+    # past the hard stop and raise RunawayListingError instead).
+    listing = EndlessPagedListing(hard_stop=_PAGE_BOUND + 5)
+    _install_listing(monkeypatch, listing)
+    holder = ldap_service.RunConnection()
+    try:
+        holder.get()
+        with pytest.raises(ldap_service.LdapUnavailableError):
+            ldap_service._present_emails_sync(holder)
+    finally:
+        holder.close()
+
+    assert len(listing.sent_cookies) == _PAGE_BOUND
+
+
+def test_paged_enumeration_restarted_by_a_transport_failure_sends_at_most_two_bounds(
+    monkeypatch, caplog
+):
+    # The bound is per walk. A transport failure on a run's live shared
+    # connection restarts the walk once from page one on a fresh connection
+    # (IAM-SYNC-17), so one enumeration sends at most 4,000 searches: here
+    # 1,999 answered, the 2,000th attempt failing, then a whole bound's worth.
+    listing = EndlessPagedListing(
+        hard_stop=2 * _PAGE_BOUND + 5,
+        fail_at={_PAGE_BOUND: LDAPSocketReceiveError("connection dropped")},
+    )
+    _install_listing(monkeypatch, listing)
+    holder = ldap_service.RunConnection()
+    try:
+        holder.get()
+        with caplog.at_level("WARNING", logger="app.services.ldap_service"):
+            with pytest.raises(ldap_service.LdapUnavailableError) as raised:
+                ldap_service._present_emails_sync(holder)
+    finally:
+        holder.close()
+
+    assert str(raised.value) == f"present-emails enumeration did not end within {_PAGE_BOUND} pages"
+    assert listing.attempts == 2 * _PAGE_BOUND
+    assert len(listing.sent_cookies) == 2 * _PAGE_BOUND - 1
+    # The second walk starts again from the first page, with no cookie.
+    assert listing.sent_cookies[_PAGE_BOUND - 1] is None
+    bound = [
+        r for r in caplog.records if getattr(r, "action", None) == "ldap_enumeration_page_bound"
+    ]
+    assert [r.entries_seen for r in bound] == [_PAGE_BOUND]
+
+
+def test_paged_enumeration_empty_page_with_a_cookie_is_not_the_end(monkeypatch):
+    # A page with no entry that still carries a cookie is a page like any
+    # other: only an empty cookie or a missing paging control ends the walk.
+    listing = EndlessPagedListing(hard_stop=10, end_after=4, empty_pages=frozenset({2}))
+    _install_listing(monkeypatch, listing)
+
+    result = ldap_service._present_emails_sync()
+
+    assert result == frozenset({"user1@example.com", "user3@example.com", "user4@example.com"})
+    assert len(listing.sent_cookies) == 4
+
+
+def test_endless_listing_fake_stops_a_walk_with_no_bound():
+    # The fake's own guarantee, which the bound tests rely on to fail rather
+    # than spin when the bound is gone.
+    listing = EndlessPagedListing(hard_stop=3)
+    conn = listing.connection(object())
+    for _ in range(3):
+        assert conn.search(paged_cookie=None) is True
+    with pytest.raises(RunawayListingError):
+        conn.search(paged_cookie=None)
 
 
 def test_disabled_emails_conjoins_filter_with_presence(monkeypatch):
