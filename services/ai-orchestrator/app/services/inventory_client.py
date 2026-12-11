@@ -46,8 +46,8 @@ START_NOW_STATUSES = frozenset({"AVAILABLE"})
 # 2,001 requests with a window (one `GET /templates`, then per template one
 # `GET /devices` of up to WINDOW_SCAN_LIMIT devices and up to 500 / AVAILABILITY_CHUNK,
 # rounded up, = 3 `POST /availability`) and 1 + 500 = 501 without, so the largest
-# inventory the read accepts still answers at 60 milliseconds a request (2,001 x 60 ms
-# is about 120 seconds).
+# inventory the read accepts still answers at about 60 milliseconds a request (2,001 x
+# 60 ms is about 120 seconds).
 SUMMARY_DEADLINE_SECONDS = 120.0
 
 
