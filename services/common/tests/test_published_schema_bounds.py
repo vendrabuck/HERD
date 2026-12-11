@@ -437,6 +437,88 @@ def test_a_boolean_that_is_data_is_not_a_subschema():
     _sanitize_published_schema(schema)
 
 
+# Every keyword holding a map of subschemas, as the schema check reads them. A list is
+# a member value the meta-schema takes only under `dependencies` (as an array of
+# strings); under the others it refuses one.
+SUBSCHEMA_MAPS = ["$defs", "definitions", "dependentSchemas", "patternProperties"]
+SUBSCHEMA_MAPS += ["properties", "dependencies"]
+NOT_A_VALID_SCHEMA = "published schema is not a valid JSON Schema (draft 2020-12)"
+
+
+def _lists_booleans_and_objects(where: str, total: int) -> dict:
+    """A schema whose objects, `true`/`false` subschemas, and lists sitting where a
+    member of a subschema map sits come to `total`: under `where`, 30 lists, 15
+    booleans, and 15 empty objects (60 names, inside the pattern bound when they are
+    `patternProperties` keys); empty objects under a key HERD does not know for the
+    rest."""
+    members: dict[str, Any] = {}
+    for i in range(60):
+        name = f"^m{i}$" if where == "patternProperties" else f"m{i}"
+        members[name] = ["vlan"] if i < 30 else (i % 2 == 0) if i < 45 else {}
+    schema = {"title": MARKER, "properties": {"vlan": {where: members}}}
+    schema["x-objects"] = []
+    schema["x-objects"] = [{} for _ in range(total - _objects_and_boolean_subschemas(schema))]
+    assert _objects_and_boolean_subschemas(schema) == total
+    return schema
+
+
+@pytest.mark.parametrize("where", SUBSCHEMA_MAPS)
+def test_a_list_where_a_subschema_map_member_sits_counts_as_an_object(where):
+    """A list where a member of a subschema map sits counts toward the object bound
+    as an object does, with the objects and booleans: 200 are within the bound and 201
+    are unusable with the object bound's text. Within the bound the read answers as
+    before: a schema holding lists of strings under `dependencies` reads, and one
+    holding a list under another map is not a valid schema."""
+    at_bound = _lists_booleans_and_objects(where, MAX_OBJECTS)
+    assert published_schema_text(at_bound)[1] is None
+    if where == "dependencies":
+        _sanitize_published_schema(at_bound)
+    else:
+        with pytest.raises(PublishedSchemaError) as exc:
+            _sanitize_published_schema(at_bound)
+        assert str(exc.value) == NOT_A_VALID_SCHEMA
+    _assert_refused(_lists_booleans_and_objects(where, MAX_OBJECTS + 1), SCHEMA_TOO_MANY_OBJECTS)
+
+
+def test_a_list_anywhere_else_counts_as_values_only():
+    """A list that is not a member value of a subschema map (`required`, `type`, an
+    `enum`, an `examples`, `allOf` itself, a member of `dependentRequired`, a `const`
+    value, a list under a key HERD does not know) counts as values only: with 200
+    objects besides, a schema holding 40 of them reads."""
+    schema = {
+        "title": MARKER,
+        "properties": {
+            "vlan": {
+                "type": ["integer", "null"],
+                "enum": [1, 2],
+                "examples": [1],
+                "const": [1],
+                "allOf": [{"type": "integer"}],
+                "dependentRequired": {f"d{i}": ["vlan"] for i in range(32)},
+                "x-list": [1],
+            }
+        },
+        "required": ["vlan"],
+    }
+    schema["x-objects"] = []
+    schema["x-objects"] = [{} for _ in range(MAX_OBJECTS - _dicts_in(schema))]
+    assert _dicts_in(schema) == MAX_OBJECTS
+    assert published_schema_text(schema)[1] is None
+    _sanitize_published_schema(schema)
+
+
+def test_lists_under_dependencies_below_deep_nesting_count_toward_the_object_bound():
+    """61 levels of `not` over a `dependencies` of 1,937 empty lists: within every other
+    bound, and past the object bound counted as CFG-SCHEMA-16 states, so it is unusable
+    with that bound's text before any other work."""
+    schema: dict[str, Any] = {"dependencies": {f"{i:x}": [] for i in range(1937)}}
+    for _ in range(61):
+        schema = {"not": schema}
+    assert not nested_deeper_than(schema, MAX_DEPTH)
+    assert len(json.dumps(schema)) <= MAX_BYTES
+    _assert_refused(schema, SCHEMA_TOO_MANY_OBJECTS)
+
+
 @pytest.mark.parametrize("where", ["value", "key", "pattern-key-data"])
 def test_the_longest_string_reads_and_one_character_more_is_unusable(where):
     def schema(length: int) -> dict:
@@ -511,8 +593,9 @@ def _longest_array(value: Any) -> int:
 
 
 def _objects_and_boolean_subschemas(value: Any, holds_subschemas: bool = False) -> int:
-    """The objects of `value` and the `true`/`false` subschemas it holds, counted the
-    way CFG-SCHEMA-16 states."""
+    """The objects of `value`, the `true`/`false` subschemas it holds, and the lists
+    sitting where a member of a subschema map sits, counted the way CFG-SCHEMA-16
+    states."""
     value_keywords = {"not", "items", "additionalProperties", "contains", "if", "then"}
     value_keywords |= {"else", "propertyNames", "unevaluatedItems", "unevaluatedProperties"}
     value_keywords |= {"contentSchema"}
@@ -533,6 +616,7 @@ def _objects_and_boolean_subschemas(value: Any, holds_subschemas: bool = False) 
         if isinstance(member, bool):
             total += holds_subschemas or key in value_keywords
         else:
+            total += holds_subschemas and isinstance(member, list)
             total += _objects_and_boolean_subschemas(
                 member, key in (lists if isinstance(member, list) else maps)
             )

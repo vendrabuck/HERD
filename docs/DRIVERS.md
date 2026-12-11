@@ -1601,7 +1601,7 @@ registry judges instead.
 | Bound | Limit |
 |---|---|
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
-| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`) | at most 200 |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`), and every list written as a member of one of those six (a list of property names under `dependencies`, for example) | at most 200 |
 | JSON values in all, data included | at most 2,000 |
 | Items of every array, data included, except the value of an `enum` keyword | at most 256 |
 | Items of an `enum` keyword's value, in your schema itself or in a subschema under `properties`, `items`, `$defs`, `anyOf` and the other subschema keywords (an `enum` key inside a `const`, `default`, `examples`, or `dependencies` value, a property named `enum`, and a list inside an `enum` item keep the bound above) | within the 2,000 JSON values |
@@ -1640,9 +1640,14 @@ What a published schema may use, and what judging a config with it may cost
   plus the longest stretch between two readings, and a read by the work before its
   first reading plus its ceiling plus the longest stretch between two readings plus
   the work after its last; as measured on the development host and stated with
-  margin (CFG-SCHEMA-15), a read ends within 1.5 seconds, a judgment within 2.25
+  margin (CFG-SCHEMA-15), a read ends within 2 seconds, a judgment within 2.25
   seconds, and one call (reading your schema, judging, releasing the errors made, and
-  writing the refusal) within 4 seconds.
+  writing the refusal) within 4.5 seconds. The check of your schema against the draft
+  2020-12 meta-schemas runs once per read, after the cleaning and the compiles: the
+  read's clock is read before it and after it, and inside it only after each pattern
+  it compiles that the read had not compiled already; between two of those readings
+  the check is not interrupted, and its work is bounded by the structural bounds in
+  the table above.
   A step is roughly one subschema entered, one
   keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
   more for a long reference or one with many `/` segments), or one error it reports,
@@ -1691,11 +1696,9 @@ What a published schema may use, and what judging a config with it may cost
   - `{,n}` is literal text in RE2 and a repetition in Python's `re`. Write `{0,n}`.
 - A match costs 4 steps plus steps in proportion to (1 + the text's length in bytes)
   times the pattern's compiled size, and one match may cost at most 32,768 steps, so bound a
-  string's length with `maxLength` rather than with a counted repetition:
-  `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters is judged (about
-  142,500 steps), while `.{1,500}` over 100 lines of 512 characters costs about
-  906,500 and is judged by the registry. A command-line pattern with `[ -~]{0,480}`
-  costs about 2,200 steps on a line of 512 characters.
+  string's length with `maxLength` rather than with a counted repetition. A
+  command-line pattern with `[ -~]{0,480}` costs about 2,200 steps on a line of 512
+  characters.
 - Keywords are cleaned where they are keywords: a property NAMED `$id` or `$ref`, or
   `$ref` inside a `const`, `enum`, `default`, or `examples` value, is your data and is
   kept as it is. A `$ref` may point anywhere in the schema (`#/$defs/x`, or a key

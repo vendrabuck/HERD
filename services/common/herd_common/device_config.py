@@ -316,7 +316,12 @@ def _structural_problem(schema: Any) -> str | None:
     counted toward PUBLISHED_SCHEMA_MAX_OBJECTS, wherever it sits, since a `$ref`
     can make any of them a schema, and so is every `true` or `false` in a place
     that holds a subschema (`_holds_boolean_subschemas`), which the schema check
-    reads as a schema too. Every array, data included, is held to
+    reads as a schema too, and every list that is a member value of an object
+    whose member values are subschemas (under `_CHECKED_SUBSCHEMA_MAP_KEYWORDS`),
+    which the schema check reads as a schema too (a member of `dependencies` also as
+    an array of strings); such a list is also an array, its items counted as values.
+    Every array,
+    data included, is held to
     PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted,
     except the value of an `enum` keyword of a schema the library can enter by its
     position (`_member_place`), which only PUBLISHED_SCHEMA_MAX_VALUES holds, with
@@ -369,9 +374,10 @@ def _structural_problem(schema: Any) -> str | None:
                     if len(key) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                         return SCHEMA_STRING_TOO_LONG
                     size += len(key) + 4
-                if isinstance(value, bool) and (
-                    holds_subschemas or key in _SUBSCHEMA_VALUE_KEYWORDS
-                ):
+                if (
+                    isinstance(value, bool)
+                    and (holds_subschemas or key in _SUBSCHEMA_VALUE_KEYWORDS)
+                ) or (holds_subschemas and isinstance(value, (list, tuple))):
                     objects += 1
                     if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
                         return SCHEMA_TOO_MANY_OBJECTS
@@ -769,7 +775,8 @@ def _schema_to_check(cleaned: dict[str, Any]) -> dict[str, Any]:
 def _holds_boolean_subschemas(key: Any, value: Any) -> bool:
     """Whether `value`, found under `key`, is a list or an object whose items or
     member values sit where subschemas sit, so that a `true` or `false` among them
-    is a subschema the schema check reads (`_structural_problem` counts each)."""
+    is a subschema the schema check reads (`_structural_problem` counts each), and so
+    is a list among the member values of such an object (counted the same way)."""
     if isinstance(value, (list, tuple)):
         return key in _SUBSCHEMA_LIST_KEYWORDS
     if isinstance(value, dict):
@@ -882,6 +889,14 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # after the schema check, and refuses at the first reading past the ceiling
 # (`_read_published_uncached`, READ_CEILING_TEXT), a refusal memoized like any other
 # (a text read again after the memo has dropped it is read, and timed, again).
+# The library's check of the schema against the draft 2020-12 meta-schemas
+# (`check_schema`) runs once per read, after the cleaning and the compiles: the read's
+# clock is read before it and after it, and inside it only after each pattern it
+# compiles that the read had not compiled already (`_schema_check_formats`; a reading
+# there past the ceiling ends the check and the read with READ_CEILING_TEXT); between
+# two of those readings the check is not interrupted, and its work is bounded by the
+# structural bounds of CFG-SCHEMA-16 (the JSON text, objects, values, array, string,
+# nesting, and pattern bounds, `_structural_problem`).
 # The judgment is bounded by three lines. The first is the structural bounds: the
 # schema is read only when it is within them, so every keyword value, pattern,
 # reference, number, and string of the schema is small. The second is the step
@@ -996,12 +1011,12 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # the calling thread, pinned to one core, quiet and with the other thread of that
 # core busy, within the structural bounds (measurements with their conditions, not
 # guarantees): the read's three parts outside its ceiling (the work before its first
-# reading, its longest stretch, and the work after its last) together under 0.5
-# seconds, stated at three times the most measured or more, so a read ends within 1.5
+# reading, its longest stretch, and the work after its last) together under 1
+# second, stated at six times the most measured or more, so a read ends within 2
 # seconds; and, each stated at one and a half times the most any measurement found
 # or more, the judgment's longest stretch under 0.25 seconds, so a judgment ends
 # within 2.25 seconds; the release of up to PUBLISHED_SCHEMA_MAX_ERRORS errors under
-# 0.05 seconds; and the refusal text under 0.2 seconds; so one call ends within 4
+# 0.05 seconds; and the refusal text under 0.2 seconds; so one call ends within 4.5
 # seconds of processor time, the sum of these. Typical for the measured schemas, not
 # bounds: the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest
 # config (100 commands of 512 characters) in 819 steps and refuses 100 commands of
