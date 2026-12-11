@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import logging
@@ -66,6 +67,24 @@ _TRANSIT_BATCH_CHUNK_SIZE = 500
 
 # The fixed message of a transit lookup whose call to cabling raised.
 TRANSIT_GEAR_CALL_FAILED = "cabling /internal/forks/devices/batch could not be called"
+# The fixed message of a transit lookup that passed its deadline (issue #2016).
+TRANSIT_GEAR_DEADLINE_PASSED = "cabling /internal/forks/devices/batch passed the lookup deadline"
+
+# Issue #2016: each of the report's three walks over another service has one deadline
+# over all its requests, since a request's own timeout bounds that request only, and a
+# walk of slow but answering requests would hold the report for their sum. Each is
+# sized from the honest walk and is two of its per-request timeouts, so an honest walk
+# that its own request timeouts would let through is not cut short by its deadline:
+# - transit devices: one request per 500 reservations in the window, one for an honest
+#   report, at 10 seconds each, so 20 seconds; reaching it is OPS-REPORT-8's 503.
+# - the fleet: one page per 500 devices, two for 1,000, at 10 seconds each, so 20
+#   seconds; reaching it nulls the fleet as any other failed read (OPS-REPORT-10).
+# - user groups: one request per 500 users of the report, one for an honest report, at
+#   5 seconds each, so 10 seconds; reaching it leaves every user Ungrouped
+#   (OPS-REPORT-5).
+TRANSIT_LOOKUP_DEADLINE_SECONDS = 20.0
+FLEET_DEVICE_WALK_DEADLINE_SECONDS = 20.0
+USER_GROUPS_LOOKUP_DEADLINE_SECONDS = 10.0
 
 
 class TransitGearUnavailable(RuntimeError):
@@ -150,7 +169,9 @@ async def _fetch_transit_devices(
     Fails CLOSED: a transport failure, any non-200 response, or a 200 whose body
     is not a JSON object holding a ``devices`` object (issue #1553), from any
     chunk, raises TransitGearUnavailable rather than degrading to an empty
-    transit set for the reservations in that chunk (D4). A reservation absent
+    transit set for the reservations in that chunk (D4). So does a lookup whose
+    chunks have not all answered within ``TRANSIT_LOOKUP_DEADLINE_SECONDS`` of its
+    start (issue #2016). A reservation absent
     from a successful response's ``devices`` map has no fork and contributes
     nothing.
 
@@ -167,12 +188,17 @@ async def _fetch_transit_devices(
     devices: dict[uuid.UUID, list[uuid.UUID]] = {}
     skipped_lists = 0
     skipped_ids = 0
+    # One deadline for every chunk's request (issue #2016), set before the first.
+    deadline = asyncio.get_running_loop().time() + TRANSIT_LOOKUP_DEADLINE_SECONDS
     for i in range(0, len(reservation_ids), _TRANSIT_BATCH_CHUNK_SIZE):
         chunk = reservation_ids[i : i + _TRANSIT_BATCH_CHUNK_SIZE]
         try:
-            resp = await _cabling_fork_devices_batch(chunk)
+            async with asyncio.timeout_at(deadline):
+                resp = await _cabling_fork_devices_batch(chunk)
         except RuntimeError as exc:
             raise TransitGearUnavailable(TRANSIT_GEAR_CALL_FAILED) from exc
+        except TimeoutError:
+            raise TransitGearUnavailable(TRANSIT_GEAR_DEADLINE_PASSED) from None
         if resp.status_code != 200:
             raise TransitGearUnavailable(
                 f"cabling /internal/forks/devices/batch returned {resp.status_code}"
@@ -843,15 +869,19 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     well-formed list stay lenient (`_build_fleet_section` skips one without a
     usable id). It asks for at most `LIST_WALK_MAX_PAGES` pages (200 of 500, so
     100,000 devices; `list_walk_pages`, issue #1991): when the last is full and does
-    not reach `total`, it returns None.
+    not reach `total`, it returns None. A walk not finished within
+    `FLEET_DEVICE_WALK_DEADLINE_SECONDS` is cancelled and returns None too (issue
+    #2016), never the devices read so far.
     """
     if not auth_header:
         return None
     devices: list[dict] = []
     skip = 0
     limit = 500
+    # Read when the walk starts, so the log line names the deadline in force.
+    deadline = FLEET_DEVICE_WALK_DEADLINE_SECONDS
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with asyncio.timeout(deadline), httpx.AsyncClient(timeout=10.0) as client:
             for _page in list_walk_pages():
                 resp = await client.get(
                     f"{settings.inventory_service_url}/devices",
@@ -897,6 +927,13 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
             failure_label(exc),
         )
         return None
+    except TimeoutError:
+        logger.warning(
+            "inventory /devices was not read within %s seconds while building the fleet report",
+            deadline,
+            extra={"action": "fleet_inventory_deadline_passed"},
+        )
+        return None
     return devices
 
 
@@ -912,14 +949,19 @@ async def fetch_user_groups_map(
 
     Returns a dict mapping user_id to a list of (group_id, group_name) tuples.
     Missing or unreachable users resolve to an empty list so the caller can
-    bucket them under "Ungrouped" rather than fail the whole report.
+    bucket them under "Ungrouped" rather than fail the whole report. So does a
+    lookup whose batches have not all answered within
+    `USER_GROUPS_LOOKUP_DEADLINE_SECONDS` (issue #2016): every user, never the
+    groups of the batches that answered.
     """
     empty = {uid: [] for uid in user_ids}
     if not auth_header or not user_ids:
         return empty
     out: dict[uuid.UUID, list[tuple[uuid.UUID, str]]] = {}
+    # Read when the lookup starts, so the log line names the deadline in force.
+    deadline = USER_GROUPS_LOOKUP_DEADLINE_SECONDS
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with asyncio.timeout(deadline), httpx.AsyncClient(timeout=5.0) as client:
             # In batches of auth's own cap (issue #1466): the users of a report are
             # not bounded, and one body naming them all could pass the request body
             # limit or the route's 500-id cap.
@@ -951,6 +993,9 @@ async def fetch_user_groups_map(
         logger.warning(
             "auth service unreachable while fetching user groups (%s)", failure_label(exc)
         )
+        return empty
+    except TimeoutError:
+        logger.warning("auth user groups were not read within %s seconds", deadline)
         return empty
     except Exception as exc:
         logger.warning("unexpected error in fetch_user_groups_map (%s)", type(exc).__name__)

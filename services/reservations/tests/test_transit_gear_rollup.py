@@ -742,3 +742,61 @@ async def test_the_pinned_leniency_logs_nothing(caplog):
         devices = await _fetch_with_answers([rid, null_rid], [httpx.Response(200, json=body)])
     assert devices == {rid: [switch], null_rid: []}
     assert _skip_records(caplog) == []
+
+
+# --- issue #2016: one deadline over every chunk of the transit lookup ---
+
+
+def _slow_batches(delay: float) -> AsyncMock:
+    """cabling's batch answering every chunk after `delay` seconds with no forks."""
+    import asyncio
+
+    async def _batch(reservation_ids):
+        await asyncio.sleep(delay)
+        return httpx.Response(200, json={"devices": {}})
+
+    return AsyncMock(side_effect=_batch)
+
+
+def test_the_transit_lookup_deadline_is_twenty_seconds():
+    """OPS-REPORT-8 (issue #2016): two of the lookup's 10-second request timeouts."""
+    from app.services import reporting_service
+
+    assert reporting_service.TRANSIT_LOOKUP_DEADLINE_SECONDS == 20.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_transit_lookup_past_its_deadline_is_unavailable(monkeypatch):
+    """OPS-REPORT-8 (issue #2016): 2,001 reservations are five chunks; cabling answers
+    each after 40 ms, and with the deadline set to 100 ms the lookup raises
+    TransitGearUnavailable with its fixed message before the fifth chunk, never the
+    transit devices of the chunks that answered. Without the deadline all five answer
+    (about 0.2 s) and the lookup returns."""
+    from app.services import reporting_service
+    from app.services.reporting_service import TRANSIT_GEAR_DEADLINE_PASSED
+
+    monkeypatch.setattr(reporting_service, "TRANSIT_LOOKUP_DEADLINE_SECONDS", 0.1)
+    fake = _slow_batches(0.04)
+    with patch("app.services.reporting_service._cabling_fork_devices_batch", new=fake):
+        with pytest.raises(TransitGearUnavailable) as exc:
+            await _real_fetch_transit_devices([uuid.uuid4() for _ in range(2001)])
+
+    assert str(exc.value) == TRANSIT_GEAR_DEADLINE_PASSED
+    assert TRANSIT_GEAR_DEADLINE_PASSED == (
+        "cabling /internal/forks/devices/batch passed the lookup deadline"
+    )
+    assert 1 <= fake.await_count < 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_transit_lookup_under_its_deadline_is_unchanged():
+    """The control (issue #2016): the same five chunks answered at once, under the
+    default deadline, are all asked and the lookup returns."""
+    fake = _slow_batches(0)
+    with patch("app.services.reporting_service._cabling_fork_devices_batch", new=fake):
+        result = await _real_fetch_transit_devices([uuid.uuid4() for _ in range(2001)])
+
+    assert result == {}
+    assert [len(c.args[0]) for c in fake.await_args_list] == [500, 500, 500, 500, 1]

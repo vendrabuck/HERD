@@ -637,3 +637,125 @@ async def test_include_transit_false_makes_no_cabling_call_on_both_routes(
 
     assert rows == {str(reserved): (2.0, 1, 0, 0.0)}
     assert batch.call_count == 0
+
+
+# --- issue #2016: each of the report's walks has one deadline -------------------------
+
+# What each slow peer waits before it answers; every deadline below is set far under it,
+# so a route that waited for the peer instead of its deadline takes at least this long.
+SLOW_PEER_SECONDS = 0.3
+SHORT_DEADLINE = 0.05
+
+
+def _slow(response: httpx.Response, asked: list[httpx.Request]):
+    """Answer `response` after SLOW_PEER_SECONDS, recording each request in `asked`
+    when it arrives (respx counts a call only once it is answered)."""
+    import asyncio
+
+    async def _answer_late(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        await asyncio.sleep(SLOW_PEER_SECONDS)
+        return response
+
+    return _answer_late
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("route", ROUTES)
+async def test_a_slow_transit_lookup_is_503_within_its_deadline_on_both_routes(
+    network, make_client, real_transit_lookup, monkeypatch, route
+):
+    """OPS-REPORT-8 and OPS-REPORT-9 (issue #2016): cabling answers the transit batch
+    only after 0.3 s; with the lookup's deadline at 50 ms both routes answer the 503
+    `transit_gear_unavailable` before cabling's answer would have come."""
+    import time
+
+    from app.services import reporting_service
+
+    monkeypatch.setattr(reporting_service, "TRANSIT_LOOKUP_DEADLINE_SECONDS", SHORT_DEADLINE)
+    await _insert(
+        status=ReservationStatus.COMPLETED, device_ids=[uuid.uuid4()], hours=2, owner_name="ann"
+    )
+    asked: list[httpx.Request] = []
+    network.post(CABLING_BATCH_URL).mock(
+        side_effect=_slow(httpx.Response(200, json={"devices": {}}), asked)
+    )
+
+    started = time.monotonic()
+    async with make_client(ADMIN) as client:
+        resp = await _get(client, route, None, section="device")
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": {"error": "transit_gear_unavailable"}}
+    assert len(asked) == 1
+    assert elapsed < SLOW_PEER_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv(
+    network, make_client, monkeypatch
+):
+    """OPS-REPORT-10, OPS-REPORT-11, and OPS-REPORT-14 (issue #2016): inventory answers
+    the device list only after 0.3 s; with the fleet walk's deadline at 50 ms the JSON
+    report answers 200 with `fleet` null and the fleet CSV answers its 503, each before
+    inventory's answer would have come."""
+    import time
+
+    from app.services import reporting_service
+
+    monkeypatch.setattr(reporting_service, "FLEET_DEVICE_WALK_DEADLINE_SECONDS", SHORT_DEADLINE)
+    devices = [{"id": str(uuid.uuid4()), "name": "slow-dev", "status": "AVAILABLE"}]
+    asked: list[httpx.Request] = []
+    network.get(url__startswith=f"{settings.inventory_service_url}/devices").mock(
+        side_effect=_slow(httpx.Response(200, json={"items": devices, "total": 1}), asked)
+    )
+
+    started = time.monotonic()
+    async with make_client(ADMIN) as client:
+        report = await _get(client, "json", None)
+        fleet_csv = await _get(client, "csv", None, section="fleet", include_transit=False)
+    elapsed = time.monotonic() - started
+
+    assert report.status_code == 200, report.text
+    assert report.json()["fleet"] is None
+    assert fleet_csv.status_code == 503
+    assert fleet_csv.json() == {"detail": "Inventory service is unreachable"}
+    assert len(asked) == 2
+    assert elapsed < 2 * SLOW_PEER_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_slow_user_group_lookup_leaves_every_user_ungrouped(
+    network, make_client, monkeypatch
+):
+    """OPS-REPORT-5 (issue #2016): auth answers the group lookup only after 0.3 s,
+    placing the report's one user in a group; with the lookup's deadline at 50 ms the
+    report answers 200 with that user Ungrouped, before auth's answer would have
+    come."""
+    import time
+
+    from app.services import reporting_service
+
+    monkeypatch.setattr(reporting_service, "USER_GROUPS_LOOKUP_DEADLINE_SECONDS", SHORT_DEADLINE)
+    row = await _insert(
+        status=ReservationStatus.COMPLETED, device_ids=[uuid.uuid4()], hours=2, owner_name="ann"
+    )
+    placed = {str(row.user_id): [{"id": str(uuid.uuid4()), "name": "Platform"}]}
+    asked: list[httpx.Request] = []
+    network.post(f"{settings.auth_service_url}/groups/users/groups").mock(
+        side_effect=_slow(httpx.Response(200, json=placed), asked)
+    )
+
+    started = time.monotonic()
+    async with make_client(ADMIN) as client:
+        resp = await _get(client, "json", None, include_transit=False)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 200, resp.text
+    assert [g["group_name"] for g in resp.json()["by_group"]] == ["Ungrouped"]
+    assert len(asked) == 1
+    assert elapsed < SLOW_PEER_SECONDS

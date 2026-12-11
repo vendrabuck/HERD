@@ -1149,3 +1149,67 @@ async def test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it
         (None, POLL_COUNT_TOTAL) if failing == "exclude" else (RUN_COUNT_TOTAL, None)
     )
     assert body["fleet"]["device_count"] == 1
+
+
+# --- issue #2016: one deadline over every page of the fleet walk ---
+
+
+def _slow_inventory(router, delay: float, full_pages: int) -> list[httpx.Request]:
+    """inventory's GET /devices answering every page after `delay` seconds:
+    `full_pages` full pages with no `total`, then a short page of one device."""
+    import asyncio
+
+    seen: list[httpx.Request] = []
+    page = [_inventory_device(uuid.UUID(int=i + 1), f"dev-{i:03d}") for i in range(500)]
+    last = [_inventory_device(uuid.UUID(int=10**9), "dev-last")]
+
+    async def _page(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        await asyncio.sleep(delay)
+        index = int(request.url.params["skip"]) // 500
+        return httpx.Response(200, json={"items": page if index < full_pages else last})
+
+    router.get(url__startswith=INVENTORY_DEVICES_URL).mock(side_effect=_page)
+    return seen
+
+
+def test_the_fleet_walk_deadline_is_twenty_seconds():
+    """OPS-REPORT-10 (issue #2016): two of the walk's 10-second request timeouts."""
+    from app.services import reporting_service
+
+    assert reporting_service.FLEET_DEVICE_WALK_DEADLINE_SECONDS == 20.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read(monkeypatch, caplog):
+    """OPS-REPORT-10 (issue #2016): inventory answers every page, each after 20 ms, and
+    the list ends on page 31; with the deadline set to 100 ms the walk is cancelled
+    after a few pages and the fleet is None, as for any other failed read, never the
+    devices of the pages read. Without the deadline the walk reads all 31 pages (about
+    0.6 s) and lists 15,001 devices."""
+    import logging
+
+    from app.services import reporting_service
+
+    monkeypatch.setattr(reporting_service, "FLEET_DEVICE_WALK_DEADLINE_SECONDS", 0.1)
+    with caplog.at_level(logging.WARNING), respx.mock(assert_all_called=False) as router:
+        requests = _slow_inventory(router, 0.02, full_pages=30)
+        result = await fetch_fleet_devices(CALLER_BEARER)
+
+    assert result is None
+    assert 1 <= len(requests) < 31
+    assert "was not read within 0.1 seconds" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_fleet_walk_under_its_deadline_is_unchanged():
+    """The control (issue #2016): the same 31 pages answered at once, under the default
+    deadline, list every device."""
+    with respx.mock(assert_all_called=False) as router:
+        requests = _slow_inventory(router, 0, full_pages=30)
+        result = await fetch_fleet_devices(CALLER_BEARER)
+
+    assert result is not None and len(result) == 30 * 500 + 1
+    assert len(requests) == 31

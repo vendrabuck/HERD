@@ -1,5 +1,6 @@
 """Orchestrates inventory fetch + AI call + validation + resolution."""
 
+import asyncio
 import logging
 from collections import Counter, defaultdict
 from typing import Any
@@ -171,6 +172,15 @@ class TopologyMixedTypesError(GeneratorError):
         )
         self.groups = groups
         self.repair_feedback = repair_feedback
+
+
+# Issue #2016 (AI-RESOLVE-17): the most seconds one resolution's candidate reads, every
+# request of them, may take. Each request has its own 15-second timeout, so a proposal
+# of many templates read slowly but within it would hold the request for minutes. A
+# proposal of ten templates costs at most 40 requests (per template one
+# `GET /devices`, and with a window up to three `POST /availability`), so 30 seconds
+# is 750 milliseconds for each; an honest read takes tens of milliseconds.
+RESOLVER_CANDIDATES_DEADLINE_SECONDS = 30.0
 
 
 # How many times to re-prompt the model after a repairable validation failure
@@ -489,6 +499,9 @@ async def _resolve_devices(
         by_template[proposed.template_name].append(idx)
 
     devices_by_template: dict[str, list[dict[str, Any]]] = {}
+    # One deadline for every candidate read of this resolution (issue #2016), set before
+    # the first; reaching it is AI-RESOLVE-3's 503, never a repair.
+    deadline = asyncio.get_running_loop().time() + RESOLVER_CANDIDATES_DEADLINE_SECONDS
     for template_name, indices in by_template.items():
         template_id = inventory.template_ids.get(template_name)
         if not template_id:
@@ -501,10 +514,16 @@ async def _resolve_devices(
         # into a bogus "inventory shifted" 409 on a large proposal.
         wanted = max(len(indices), settings.ai_resolver_candidates_per_template)
         try:
-            if window is None:
-                devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
-            else:
-                devices = await fetch_free_devices(user_bearer_token, template_id, wanted, window)
+            async with asyncio.timeout_at(deadline):
+                if window is None:
+                    devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
+                else:
+                    devices = await fetch_free_devices(
+                        user_bearer_token, template_id, wanted, window
+                    )
+        except TimeoutError as e:
+            logger.warning("candidate_reads_deadline_passed")
+            raise GeneratorError(503, INVENTORY_UNAVAILABLE_DETAIL) from e
         except InventoryUnavailableError as e:
             # Not about the proposal, so not repairable: it propagates out of
             # the repair loop untouched, like the cabling outage below.

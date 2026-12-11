@@ -306,7 +306,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   `InventoryUnavailableError`, which carries the operation, the exception class, and the
   status but never the upstream text. A request without a window makes exactly these
   calls, as before issue #1948, by decision (its open question 1): an API client that
-  sends no window sees no change; the browser always sends one (AI-UI-21). \
+  sends no window sees no change; the browser always sends one (AI-UI-21). The calls
+  together have AI-GEN-21's deadline. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`)
 - **AI-GEN-4.** When no template has an available device, the route answers 409
@@ -422,7 +423,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   template line keeps its `- <name>: <n> available` shape, and one sentence before the
   lines says `Available means free for the whole requested window, <start> to <end>
   (UTC).` A template of 300 devices costs two availability requests, so fifty such
-  templates cost at most 100. \
+  templates cost at most 100. The read as a whole has AI-GEN-21's deadline. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary_for_window`, `_free_devices_of_template`, `offered_for_window`, `starts_within_grace`, `window_sentence`, `to_prompt_block`, `WINDOW_SCAN_LIMIT`, `WINDOW_STATUSES`, `START_NOW_STATUSES`); `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `AVAILABILITY_CHUNK`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`); `services/ai-orchestrator/app/config.py` (`Settings`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_reservations_grace`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`)
 - **AI-GEN-19.** Every `POST /availability` of AI-GEN-18 and AI-RESOLVE-16 fails closed:
@@ -440,7 +441,9 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   not a UUID, for one). A failure in any request of the read, a later chunk's included,
   fails the whole read; no count or candidate is taken from the chunks that answered. On the
   summary either answer comes before any model call; during resolution neither is
-  repaired. Generation never falls back to the devices' status now. \
+  repaired. Generation never falls back to the devices' status now. A read cut by a
+  deadline (AI-GEN-21, AI-RESOLVE-17) answers the inventory 503 instead, whichever
+  request was in flight. \
   Enforced in: `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `_free_ids_from`, `AvailabilityUnavailableError`, `AvailabilityWindowRefusedError`, `REQUEST_REFUSED_STATUSES`); `services/ai-orchestrator/app/services/generator.py` (`AVAILABILITY_UNAVAILABLE_DETAIL`, `AVAILABILITY_WINDOW_REFUSED_DETAIL`, `_resolve_devices`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_every_unusable_availability_read_fails_closed`, `test_a_refusal_of_the_request_itself_is_its_own_error`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`, `test_an_inventory_failure_with_a_window_is_still_inventory_unavailable`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_availability_failure_on_the_summary_is_503_before_any_model_call`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`, `test_generate_availability_refusing_the_request_is_422_not_retry`, `test_generate_availability_refusing_the_request_while_resolving_is_422`)
 - **AI-GEN-20.** The response carries `window`: `{start_time, end_time}`, the request's
@@ -451,6 +454,18 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   time) fails the proposal or reaches the response. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `_propose_until_valid`, `GENERATOR_OWNED_KEYS`); `services/ai-orchestrator/app/schemas/generate.py` (`GenerateResponse`, `GenerateWindow`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_without_a_window_ignores_any_model_window`, `test_generate_ignores_a_model_file_summaries_key`, `test_generate_with_a_window_and_a_file_echoes_the_window`, `test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`)
+- **AI-GEN-21.** The summary read, with a window (AI-GEN-18) or without (AI-GEN-3), has
+  one deadline over all its requests, `SUMMARY_DEADLINE_SECONDS` (60), since each
+  request's own 15 second timeout bounds that request only (issue #2016). Fifty
+  templates cost at most 201 requests with a window and 51 without, so the deadline
+  leaves about 300 milliseconds for each of the 201, where an honest read from a
+  sibling service on one host takes tens of milliseconds. A read not finished by then
+  is cancelled and raises `InventoryUnavailableError` (operation `summary`, class
+  `TimeoutError`), so the route answers AI-GEN-2's 503 `Could not read inventory; no
+  topology was generated. Retry the request.`, before any model call: no summary of
+  the templates read so far is used. \
+  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`SUMMARY_DEADLINE_SECONDS`, `fetch_inventory_summary`, `fetch_inventory_summary_for_window`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_the_summary_deadline_is_sixty_seconds`, `test_a_summary_read_past_its_deadline_is_inventory_unavailable`, `test_a_summary_read_under_its_deadline_is_unchanged`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_summary_past_its_deadline_is_503_before_any_model_call`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -912,7 +927,7 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_returns_409_when_inventory_shifts`)
 - **AI-RESOLVE-3.** A transport error, a non-2xx, or an unreadable body during the
-  candidate fetch answers 503
+  candidate fetch, or the fetch passing AI-RESOLVE-17's deadline, answers 503
   `Could not read inventory; no topology was generated. Retry the request.`; it is not
   repaired. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_available_devices`, `InventoryUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`, `INVENTORY_UNAVAILABLE_DETAIL`) \
@@ -933,9 +948,13 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_pathfind_batch`, `CablingUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`CABLING_UNAVAILABLE_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`)
 - **AI-RESOLVE-7.** Pairs are sent in chunks of 200 per request with the caller's JWT and a
-  20 second timeout. \
-  Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`PATHFIND_BATCH_CHUNK`, `PATHFIND_TIMEOUT_SECONDS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_pathfind_batch_chunks_at_200_with_the_callers_jwt`)
+  20 second timeout. The chunks of one batch share one deadline, `PATHFIND_DEADLINE_SECONDS`
+  (60; issue #2016): an honest proposal is one or two chunks, and one of ten roles at
+  eight candidates each asks at most 3,160 pairs, 16 chunks, 3.75 seconds each. A batch
+  not finished by then fails closed as AI-RESOLVE-6, with none of the chunks that
+  answered used. \
+  Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`PATHFIND_BATCH_CHUNK`, `PATHFIND_TIMEOUT_SECONDS`, `PATHFIND_DEADLINE_SECONDS`, `fetch_pathfind_batch`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_pathfind_batch_chunks_at_200_with_the_callers_jwt`, `test_the_generate_path_deadlines_are_the_sizes_their_rules_state`, `test_pathfind_batch_past_its_deadline_fails_closed`, `test_pathfind_batch_under_its_deadline_is_unchanged`, `test_generate_pathfind_past_its_deadline_is_the_cabling_503`)
 - **AI-RESOLVE-8.** A pair result carrying `error`, or without `reachable: true`, counts as
   not reachable. Cabling answers a pair naming a device the caller cannot see with the
   same per-pair error as an unknown device (`topology.md`). \
@@ -985,9 +1004,20 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   `AI_RESOLVER_CANDIDATES_PER_TEMPLATE`) are answered free for the whole window. Those
   are the candidates, in inventory order, and AI-RESOLVE-2 to AI-RESOLVE-15 apply to them
   unchanged; fewer than the roles is AI-RESOLVE-2's 409. An inventory failure is
-  AI-RESOLVE-3's 503 and an availability failure AI-GEN-19's. \
+  AI-RESOLVE-3's 503 and an availability failure AI-GEN-19's. The reads have
+  AI-RESOLVE-17's deadline. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_free_devices`, `_free_devices_of_template`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_candidates_stop_asking_once_enough_are_free`, `test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking`, `test_candidates_short_of_the_count_return_what_is_free`, `test_the_start_now_line_is_reservations_grace`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`)
+- **AI-RESOLVE-17.** One resolution's candidate reads, with a window (AI-RESOLVE-16) or
+  without (AI-RESOLVE-1), share one deadline set before the first,
+  `RESOLVER_CANDIDATES_DEADLINE_SECONDS` (30; issue #2016), since each request's own 15
+  second timeout bounds that request only. A proposal of ten templates costs at most 40
+  requests, 750 milliseconds each. A read in flight at the deadline is cancelled and
+  the route answers AI-RESOLVE-3's 503 at once: no repair, no further model call, and
+  no candidate of the templates read so far is used. Each repair attempt's resolution
+  has its own deadline. \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`RESOLVER_CANDIDATES_DEADLINE_SECONDS`, `_resolve_devices`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_the_generate_path_deadlines_are_the_sizes_their_rules_state`, `test_generate_candidate_reads_past_their_deadline_are_503_and_not_repaired`, `test_generate_candidate_reads_under_their_deadline_are_unchanged`)
 
 **Out of scope.** What makes two devices reachable, and the batch pathfinder's own limits
 (`topology.md`).
