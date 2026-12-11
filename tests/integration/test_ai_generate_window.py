@@ -9,9 +9,13 @@ The scripted mock proposes one device of the first template, in sorted order, wh
 summary line shows a device available. The test's template is named
 `000-int-ai-window-<hex>` so it sorts before the seeded templates; with both of its
 devices free it is that first template, and the resolver then picks among its free
-devices. A leftover template of the same prefix from an interrupted run, with an
-available device, could sort first and fail the template assertion; teardown deletes
-the template.
+devices, trying them in inventory order (AI-RESOLVE-16). The test books the device
+inventory lists FIRST, so a planner that ignored the window would pick the booked
+one, and over a window that starts where the hold ends it expects that first device
+back, so a planner that read the hold as a closed interval would not pick it. A
+leftover template of the same prefix from an interrupted run, with an available
+device, could sort first and fail the template assertion; teardown deletes the
+template.
 
 Teardown follows the contract (docs/specs/TESTING.md): the reservations are
 cancelled first, then the devices through `delete_devices_checked`, then the template.
@@ -58,6 +62,10 @@ async def test_generate_for_a_window_skips_a_device_a_future_booking_holds(
             "name": f"000-int-ai-window-{suffix}",
             "template_type": "device",
             "driver_id": mgmt_driver["id"],
+            # A device template needs both (inventory's TemplateCreate refuses it
+            # without either); the conftest seed template sends the same pair.
+            "vendor": "IntegrationVendor",
+            "model": "IntegrationModel",
             "sections": [
                 {
                     "name": "General",
@@ -84,7 +92,14 @@ async def test_generate_for_a_window_skips_a_device_a_future_booking_holds(
             )
             assert device_resp.status_code == 201, device_resp.text
             device_ids.append(device_resp.json()["id"])
-        booked, other = device_ids
+        # The order the planner reads the template's devices in: the same listing,
+        # newest first (AI-RESOLVE-16 tries candidates in inventory order).
+        listed = await admin_client.get(
+            "/inventory/devices", params={"template_id": template["id"], "dut_only": "true"}
+        )
+        assert listed.status_code == 200, listed.text
+        booked, other = [d["id"] for d in listed.json()["items"]]
+        assert {booked, other} == set(device_ids), listed.json()
 
         start = (datetime.now(timezone.utc) + timedelta(days=3)).replace(microsecond=0)
         end = start + timedelta(hours=4)
@@ -113,12 +128,13 @@ async def test_generate_for_a_window_skips_a_device_a_future_booking_holds(
             "end_time": end.isoformat().replace("+00:00", "Z"),
         }
 
-        # A window that starts where the hold ends is free for both (half-open).
+        # A window that starts where the hold ends is free for both (half-open), so
+        # the first device inventory lists, the booked one, is picked again.
         later = await _generate(base_url, admin_token, end, end + timedelta(hours=2))
         assert later.status_code == 200, later.text
-        [proposed] = later.json()["devices"]
-        assert proposed["template_name"] == template["name"]
-        assert proposed["device"]["id"] in {booked, other}
+        assert [(d["template_name"], d["device"]["id"]) for d in later.json()["devices"]] == [
+            (template["name"], booked)
+        ]
 
         # With both held over the window, neither is offered: the template's line
         # shows none available, so whatever the mock proposes is not one of them.
