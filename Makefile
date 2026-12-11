@@ -1648,7 +1648,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-nine today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -1702,6 +1702,13 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # 10); it runs no tick itself. The test stops one party inside its transaction
 # with a gate, holding its row lock, and the other party waits on that lock for
 # well under a second before the gate lets the first go.
+# The execution suite added for issue #1976 (a redelivered dynamic-instance
+# create keeps the ledger row's hypervisor) needs the migrated execution schema
+# too. It commits its own dynamic_instances rows under random request,
+# reservation, template, and hypervisor ids plus seeded foreign rows of other
+# reservations, asserts every dynamic_instances row it does not own unchanged and
+# no execution_runs row written for a foreign reservation, and deletes its own and
+# its seeded rows, and its own execution_runs rows, in a finally.
 # The auth suite added for ADR 0016 phase 2 (the OIDC flow store and JIT
 # provisioning races) needs the migrated auth schema with migration 0010's two
 # tables. It commits its own users, identities, and flows under random tags,
@@ -1829,6 +1836,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_driver_cache_unchecked_entries_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_run_initiator_migration_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_dynamic_instance_hypervisor_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

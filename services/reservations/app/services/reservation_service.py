@@ -28,6 +28,7 @@ from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
+    is_page_total,
     read_json_body,
 )
 from sqlalchemy import (
@@ -1543,7 +1544,11 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     `total` (issue #710): a short page is definitive proof no more rows exist,
     cheaper than one extra round-trip to confirm it via `total`, and does not
     depend on `total` staying consistent across pages for a set that a concurrent
-    save or archive can mutate mid-walk.
+    save or archive can mutate mid-walk. A `total` that is present but is not a
+    non-negative JSON integer (`is_page_total`) is an unusable answer (issue #1977):
+    a negative one would otherwise end the walk after the first full page. An
+    absent `total` leaves only a short page to end the walk (it used to stand in as
+    the count read so far, which ended the walk after the first full page too).
     """
     if not settings.internal_api_token:
         return []
@@ -1575,11 +1580,12 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
                 for entry in entries
             ]
             forks.extend(page)
-            total = body.get("total", len(forks))
-            if not _is_json_integer(total):
+            has_total = "total" in body
+            total = body.get("total")
+            if has_total and not is_page_total(total):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             skip += limit
-            if not page or len(page) < limit or skip >= total:
+            if not page or len(page) < limit or (has_total and skip >= total):
                 break
     return forks
 

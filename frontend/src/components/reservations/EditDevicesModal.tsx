@@ -8,7 +8,11 @@ import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
-import { editDevicesAvailabilityRequest } from "@/lib/availability";
+import {
+  MAX_TIMER_DELAY_MS,
+  editDevicesAvailabilityRequest,
+  nextAvailabilityRecheck,
+} from "@/lib/availability";
 import { freeFromText } from "@/lib/errors";
 import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
 import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
@@ -71,7 +75,12 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
   // candidates on screen and the devices added so far. The answer is advice:
   // while it is loading or after it failed, every candidate stays addable and
   // Save stays enabled, since the server judges the save.
-  const [now] = useState(() => new Date());
+  //
+  // Issue #1970: the server judges an add from its own clock at save time, so
+  // `now` moves on while the dialog is open: whenever the clock passes a busy
+  // answer's `free_at` inside the window (`nextAvailabilityRecheck`), `now` is
+  // read again, the window starts there, and the device is asked about anew.
+  const [now, setNow] = useState(() => new Date());
   const availabilityRequest = useMemo(
     () =>
       editDevicesAvailabilityRequest(
@@ -82,6 +91,18 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     [reservation, availableDevices, selectedIds, now],
   );
   const availability = useAvailability(availabilityRequest);
+  const recheckAt = useMemo(
+    () => nextAvailabilityRecheck(availability.data ?? [], now, reservation.end_time),
+    [availability.data, now, reservation.end_time],
+  );
+  useEffect(() => {
+    if (recheckAt === null) return;
+    // A timer that fires before the clock reaches `recheckAt` sets an earlier
+    // `now`, which runs this effect again for the time left.
+    const delay = Math.min(Math.max(recheckAt - Date.now(), 0), MAX_TIMER_DELAY_MS);
+    const timer = setTimeout(() => setNow(new Date()), delay);
+    return () => clearTimeout(timer);
+  }, [recheckAt, now]);
   const answerById = useMemo(() => {
     const map = new Map<string, DeviceAvailability>();
     for (const d of availability.data ?? []) map.set(d.device_id, d);

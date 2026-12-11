@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import { CanceledError } from "axios";
 import toast from "react-hot-toast";
 import type {
   AvailabilityRequest,
@@ -33,7 +34,7 @@ import type {
 } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
-import apiClient from "./client";
+import apiClient, { withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import {
@@ -305,6 +306,14 @@ export function useUpdateReservation() {
 /** The most `device_ids` one POST /reservations/availability takes (RES-AVAIL-1). */
 export const AVAILABILITY_MAX_DEVICES = 200;
 
+/**
+ * The client-side limit on one availability check (issue #1971): the bound of
+ * the refresh, login, and canvas batch calls. The API client has no timeout of
+ * its own, so without this a request that never answers would leave the
+ * dialog checking for as long as it stays open.
+ */
+export const AVAILABILITY_TIMEOUT_MS = 15000;
+
 const isRun = (run: unknown) =>
   hasFields(run, { start_time: isInstantString, end_time: isInstantString });
 
@@ -353,28 +362,54 @@ export function answersEachAskedDevice(devices: DeviceAvailability[], asked: str
  * an answer is never shown as the whole. An answer that is not the expected
  * shape, or that does not hold exactly one entry per device it was asked
  * about, fails the read too, which the dialogs show as a check that could not
- * be made, never as a free device.
+ * be made, never as a free device. A read that has not answered within
+ * AVAILABILITY_TIMEOUT_MS, or whose `signal` fires, fails as one that got no
+ * answer.
  */
-export async function fetchAvailability(request: AvailabilityRequest): Promise<DeviceAvailability[]> {
+export async function fetchAvailability(
+  request: AvailabilityRequest,
+  signal?: AbortSignal,
+): Promise<DeviceAvailability[]> {
   const ids = [...new Set(request.device_ids)];
   const chunks: string[][] = [];
   for (let i = 0; i < ids.length; i += AVAILABILITY_MAX_DEVICES) {
     chunks.push(ids.slice(i, i + AVAILABILITY_MAX_DEVICES));
   }
-  const answers = await Promise.all(
-    chunks.map(async (device_ids) => {
-      const resp = await apiClient.post<unknown>("/reservations/availability", {
-        ...request,
-        device_ids,
-      });
-      if (
-        !isAvailabilityResponse(resp.data) ||
-        !answersEachAskedDevice(resp.data.devices, device_ids)
-      ) {
-        throw new Error("Unusable availability answer");
-      }
-      return resp.data.devices;
-    }),
+  // One bound over the whole read (issue #1971): its requests are sent side by
+  // side, so a read that has not answered within AVAILABILITY_TIMEOUT_MS, or
+  // whose `signal` fired (a superseded query), aborts every request of it and
+  // fails as a request that got no answer. The wait is raced with the abort as
+  // in `hydrateCanvasNodes`: a request that got a 401 waits on the token
+  // refresh, which the signal does not reach. The race rejects with a
+  // CanceledError, the error an aborted axios request rejects with, so
+  // `loadFailureDetail` says the server did not answer.
+  const answers = await withClientTimeout(
+    AVAILABILITY_TIMEOUT_MS,
+    (bound) =>
+      Promise.race([
+        Promise.all(
+          chunks.map(async (device_ids) => {
+            const resp = await apiClient.post<unknown>(
+              "/reservations/availability",
+              { ...request, device_ids },
+              { signal: bound },
+            );
+            if (
+              !isAvailabilityResponse(resp.data) ||
+              !answersEachAskedDevice(resp.data.devices, device_ids)
+            ) {
+              throw new Error("Unusable availability answer");
+            }
+            return resp.data.devices;
+          }),
+        ),
+        new Promise<never>((_, reject) => {
+          const fail = () => reject(new CanceledError());
+          if (bound.aborted) fail();
+          else bound.addEventListener("abort", fail, { once: true });
+        }),
+      ]),
+    signal,
   );
   return answers.flat();
 }
@@ -385,14 +420,17 @@ export async function fetchAvailability(request: AvailabilityRequest): Promise<D
  * to ask about). Keyed under `["reservations"]`, so every reservation
  * mutation reads it again. Not retried: every failure it can meet (a 403,
  * 404, 422, or 503 of RES-AVAIL, or no answer) is the same on a second try,
- * and the dialog offers Retry. The previous answer is kept as placeholder
- * data while the next window or device set is asked about: Edit devices keeps
- * it on its rows, and `WindowAvailability` shows its checking line instead.
+ * and the dialog offers Retry. The query's signal reaches the requests, so a
+ * request whose query lost its last observer (a dialog that moved on to
+ * another window or device set, or closed) is aborted. The previous answer is
+ * kept as placeholder data while the next window or device set is asked
+ * about: Edit devices keeps it on its rows, and `WindowAvailability` shows its
+ * checking line instead.
  */
 export function useAvailability(request: AvailabilityRequest | null) {
   return useQuery({
     queryKey: ["reservations", "availability", request],
-    queryFn: () => fetchAvailability(request!),
+    queryFn: ({ signal }) => fetchAvailability(request!, signal),
     enabled: request !== null && request.device_ids.length > 0,
     retry: false,
     placeholderData: keepPreviousData,
