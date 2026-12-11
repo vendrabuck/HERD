@@ -309,6 +309,88 @@ async def test_fetch_device_ports_transport_failure_raises_commit_error(caplog):
     assert any(r.message == "ai_commit_device_ports_fetch_failed" for r in caplog.records)
 
 
+# --- issue #2016: one deadline over every port read of a commit (AI-COMMIT-6) ---
+
+
+def _attaching_req(count: int) -> CommitRequest:
+    """`count` devices, each attached to one shared element, so the canvas build reads
+    `count` devices' ports one after another."""
+    devices = [
+        CommitDevice(role=f"dev-{i:02d}", device_id=str(uuid.UUID(int=i + 1))) for i in range(count)
+    ]
+    return _req(
+        devices=devices,
+        elements=[CommitElement(role="seg", element_type="vlan_segment", label="S", attrs={})],
+        edges=[CommitEdge(source_role=d.role, target_role="seg", layer="L2") for d in devices],
+    )
+
+
+def _slow_ports(mock, req: CommitRequest, delay: float, asked: list[str]) -> None:
+    """Every device's ports answered after `delay` seconds, each read recorded in
+    `asked` by device id as it arrives."""
+    import asyncio
+
+    base = config_module.settings.inventory_service_url.rstrip("/")
+    for device in req.devices:
+
+        async def _answer(request: httpx.Request, device_id: str = device.device_id):
+            asked.append(device_id)
+            await asyncio.sleep(delay)
+            return httpx.Response(200, json=[{"id": f"port-{device_id}", "name": "eth1"}])
+
+        mock.get(f"{base}/devices/{device.device_id}/ports").mock(side_effect=_answer)
+
+
+def test_the_port_reads_deadline_is_twenty_seconds():
+    """AI-COMMIT-6 (issue #2016): 200 reads (the most devices a reservation books) at
+    100 ms each, and longer than one read's 15-second timeout."""
+    assert committer.PORT_READS_DEADLINE_SECONDS == 20.0
+    assert committer.HTTP_TIMEOUT < committer.PORT_READS_DEADLINE_SECONDS
+
+
+@pytest.mark.timeout(30)
+async def test_port_reads_past_their_deadline_fail_the_commit_closed(monkeypatch, caplog):
+    """AI-COMMIT-6 (issue #2016): ten attaching devices, each port read answered after
+    20 ms; with the deadline set to 100 ms the build stops after at most
+    100 / 20 + 1 = 6 reads (the last one in flight; under load fewer) and raises the
+    transport failure's 503 for the device whose read was in flight, never a canvas
+    of the devices read so far. Without the deadline all ten are read; a read run
+    again after the deadline makes more than 6 or asks one device twice."""
+    import logging
+
+    monkeypatch.setattr(committer, "PORT_READS_DEADLINE_SECONDS", 0.1)
+    req = _attaching_req(10)
+    asked: list[str] = []
+    with respx.mock(assert_all_called=False) as mock, caplog.at_level(logging.WARNING):
+        _slow_ports(mock, req, 0.02, asked)
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(CommitError) as exc:
+                await _build_canvas_data(client, {"Authorization": "Bearer t"}, req)
+
+    assert 1 <= len(asked) <= 6
+    # Each device is asked once: a read run again after the deadline asks one twice.
+    assert len(set(asked)) == len(asked)
+    assert exc.value.status_code == 503
+    assert exc.value.message == f"Failed to fetch ports for device {asked[-1]}"
+    failures = [r for r in caplog.records if r.message == "ai_commit_device_ports_fetch_failed"]
+    assert [r.error_class for r in failures] == ["TimeoutError"]
+
+
+@pytest.mark.timeout(30)
+async def test_port_reads_under_their_deadline_are_unchanged():
+    """The control (issue #2016): the same ten reads answered at once, under the default
+    deadline, each give their device its attachment."""
+    req = _attaching_req(10)
+    asked: list[str] = []
+    with respx.mock(assert_all_called=True) as mock:
+        _slow_ports(mock, req, 0, asked)
+        async with httpx.AsyncClient() as client:
+            canvas = await _build_canvas_data(client, {"Authorization": "Bearer t"}, req)
+
+    assert asked == [d.device_id for d in req.devices]
+    assert len(canvas["edges"]) == 10
+
+
 # --- _delete_topology: rollback delete swallows its own failure (127-128) ---
 
 

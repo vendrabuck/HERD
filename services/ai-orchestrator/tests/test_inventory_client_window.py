@@ -379,3 +379,70 @@ def test_a_windowed_block_says_what_available_means_and_keeps_each_line():
         "- b-sw: 2 available",
     ]
     assert InventorySummary({"b-sw": 2}).to_prompt_block() == "- b-sw: 2 available"
+
+
+# --- Issue #2016: one deadline over the whole summary read (AI-GEN-21) ------------
+
+
+def _slow_upstream(monkeypatch, delay: float, templates: int) -> WindowUpstream:
+    """`templates` templates of one AVAILABLE device each, every request answered
+    after `delay` seconds."""
+    import asyncio
+
+    up = WindowUpstream(templates={f"t{i:02d}": ["AVAILABLE"] for i in range(templates)})
+
+    async def late(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(delay)
+        return up.handler(request)
+
+    up.install(monkeypatch, late)
+    return up
+
+
+def test_the_summary_deadline_is_one_hundred_twenty_seconds():
+    """AI-GEN-21: the size its rule states, from the read's own cap: 2,001 requests at
+    60 ms each."""
+    from app.services import inventory_client
+
+    assert inventory_client.SUMMARY_DEADLINE_SECONDS == 120.0
+    assert inventory_client.TEMPLATES_PAGE_SIZE == 500
+    assert inventory_client.WINDOW_SCAN_LIMIT == 500
+    assert availability_module.AVAILABILITY_CHUNK == 200
+
+
+@pytest.mark.parametrize("windowed", [True, False], ids=["window", "no-window"])
+@pytest.mark.timeout(30)
+async def test_a_summary_read_past_its_deadline_is_inventory_unavailable(monkeypatch, windowed):
+    """AI-GEN-21 (issue #2016): thirty templates, every request answered after 20 ms;
+    with the deadline set to 100 ms the read is cancelled after at most
+    100 / 20 + 1 = 6 requests (the last one in flight; under load fewer) and raises
+    InventoryUnavailableError for the summary, never a summary of the templates read so
+    far. Without the deadline the read makes all its requests (31 without a window, 61
+    with one) and returns thirty counts; a read run again after its deadline makes more
+    than 6."""
+    from app.services import inventory_client
+
+    monkeypatch.setattr(inventory_client, "SUMMARY_DEADLINE_SECONDS", 0.1)
+    up = _slow_upstream(monkeypatch, 0.02, templates=30)
+    with pytest.raises(InventoryUnavailableError) as exc:
+        if windowed:
+            await _summary()
+        else:
+            await fetch_inventory_summary(TOKEN)
+    assert (exc.value.operation, exc.value.error_class, exc.value.status_code) == (
+        "summary",
+        "TimeoutError",
+        None,
+    )
+    assert 1 <= len(up.requests) <= 6
+
+
+@pytest.mark.parametrize("windowed", [True, False], ids=["window", "no-window"])
+@pytest.mark.timeout(30)
+async def test_a_summary_read_under_its_deadline_is_unchanged(monkeypatch, windowed):
+    """The control (issue #2016): the same thirty templates answered at once, under the
+    default deadline, are all counted."""
+    up = _slow_upstream(monkeypatch, 0, templates=30)
+    summary = await _summary() if windowed else await fetch_inventory_summary(TOKEN)
+    assert summary.template_counts == {f"t{i:02d}": 1 for i in range(30)}
+    assert len(up.requests) == (61 if windowed else 31)

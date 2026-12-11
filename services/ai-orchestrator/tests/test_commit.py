@@ -5,6 +5,7 @@ drive the endpoint through the real committer to verify happy path,
 rollback on canvas save failure, and rollback on reservation failure.
 """
 
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -449,6 +450,54 @@ async def test_commit_aborts_with_503_when_ports_fetch_hits_5xx(async_client):
     assert resp.json()["detail"].endswith(": inventory answered HTTP 503")
     assert resp.json()["detail"].startswith("Failed to fetch ports for device ")
     assert "inventory unavailable" not in resp.text
+
+
+@pytest.mark.timeout(30)
+async def test_commit_port_reads_past_their_deadline_are_503_before_any_write(
+    async_client, monkeypatch
+):
+    """AI-COMMIT-6 through the route (issue #2016): inventory answers each of three
+    attaching devices' port reads only after 5 s; with the port-read deadline at 50 ms
+    the commit answers the transport failure's 503 for the first device after one read,
+    before inventory's answer would have come, and nothing reaches cabling or
+    reservations (no route of theirs is registered, so respx would raise on a call)."""
+    import asyncio
+    import time
+
+    from app.services import committer
+
+    monkeypatch.setattr(committer, "PORT_READS_DEADLINE_SECONDS", 0.05)
+    slow_seconds = 5.0
+    device_ids = [str(uuid.UUID(int=i + 1)) for i in range(3)]
+    body = _commit_body(
+        devices=[{"role": f"dev-{i}", "device_id": d} for i, d in enumerate(device_ids)],
+        elements=[{"role": "seg", "element_type": "vlan_segment", "label": "S", "attrs": {}}],
+        edges=[
+            {"source_role": f"dev-{i}", "target_role": "seg", "layer": "L2"}
+            for i in range(len(device_ids))
+        ],
+    )
+    inventory_url = config_module.settings.inventory_service_url.rstrip("/")
+    asked: list[httpx.Request] = []
+
+    async def _late(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        await asyncio.sleep(slow_seconds)
+        return httpx.Response(200, json=[{"id": "port-1", "name": "eth1"}])
+
+    started = time.monotonic()
+    with respx.mock(assert_all_called=False) as mock:
+        for device_id in device_ids:
+            mock.get(f"{inventory_url}/devices/{device_id}/ports").mock(side_effect=_late)
+        headers = {"Authorization": f"Bearer {_user_token()}"}
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": f"Failed to fetch ports for device {device_ids[0]}"}
+    assert len(asked) == 1
+    assert elapsed < slow_seconds
 
 
 async def test_commit_apply_configs_calls_execution_per_device(async_client):

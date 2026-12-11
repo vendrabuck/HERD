@@ -862,3 +862,69 @@ def test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name():
     csv_text = report_to_csv(report, "user")
     lines = csv_text.strip().splitlines()
     assert lines[1] == f"{uid},'-1+1,1.0000,1"
+
+
+# --- issue #2016: one deadline over every batch of the user-group lookup ---
+
+
+def _slow_group_batches(delay: float, gid: uuid.UUID) -> AsyncMock:
+    """auth's POST /groups/users/groups answering every batch after `delay` seconds,
+    putting each asked user in group `gid`."""
+    import asyncio
+
+    async def _post(url, json, headers):
+        await asyncio.sleep(delay)
+        return httpx.Response(
+            200, json={uid: [{"id": str(gid), "name": "Platform"}] for uid in json["user_ids"]}
+        )
+
+    return AsyncMock(side_effect=_post)
+
+
+def test_the_user_groups_lookup_deadline_is_ten_seconds():
+    """OPS-REPORT-5 (issue #2016): 100 batches (50,000 users) at 100 ms each."""
+    from app.services import reporting_service
+
+    assert reporting_service.USER_GROUPS_LOOKUP_DEADLINE_SECONDS == 10.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_fetch_user_groups_map_past_its_deadline_leaves_every_user_ungrouped(
+    monkeypatch, caplog
+):
+    """OPS-REPORT-5 (issue #2016): 2,001 users are five batches; auth answers each after
+    40 ms, and with the deadline set to 100 ms the lookup stops after at most
+    100 / 40 + 1 = 3 batches (rounded down, the last one in flight; under load fewer)
+    and every user is Ungrouped, the users of the batches that answered included.
+    Without the deadline all five answer and every user is in the group."""
+    import logging
+
+    from app.services import reporting_service
+
+    monkeypatch.setattr(reporting_service, "USER_GROUPS_LOOKUP_DEADLINE_SECONDS", 0.1)
+    users = [uuid.UUID(int=i + 1) for i in range(2001)]
+    post = _slow_group_batches(0.04, uuid.uuid4())
+    with caplog.at_level(logging.WARNING), patch("httpx.AsyncClient") as mock_client_cls:
+        mock_client_cls.return_value.__aenter__.return_value.post = post
+        result = await fetch_user_groups_map(users, "Bearer tok")
+
+    assert result == {uid: [] for uid in users}
+    assert 1 <= post.await_count <= 3
+    assert "were not read within 0.1 seconds" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_fetch_user_groups_map_under_its_deadline_is_unchanged():
+    """The control (issue #2016): the same five batches answered at once, under the
+    default deadline, place every user."""
+    gid = uuid.uuid4()
+    users = [uuid.UUID(int=i + 1) for i in range(2001)]
+    post = _slow_group_batches(0, gid)
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        mock_client_cls.return_value.__aenter__.return_value.post = post
+        result = await fetch_user_groups_map(users, "Bearer tok")
+
+    assert result == {uid: [(gid, "Platform")] for uid in users}
+    assert post.await_count == 5

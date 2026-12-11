@@ -16,6 +16,7 @@ does not end up with a dangling empty topology. All upstream calls use the
 caller's JWT so existing RBAC and device-visibility rules apply.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -39,6 +40,14 @@ from app.services.config_validator import (
 logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 15.0
+
+# Issue #2016 (AI-COMMIT-6): the most seconds every port read of one commit, taken
+# together, may take; each read has its own HTTP_TIMEOUT. The reads are one per device
+# that attaches to an element, before anything is written. A commit can book at most
+# 200 devices (reservations' `device_ids` bound), so this holds 200 reads at 100
+# milliseconds each (12 seconds at 60 milliseconds), and it is longer than one read's
+# 15-second timeout. At t seconds a read it holds 20 / t reads.
+PORT_READS_DEADLINE_SECONDS = 20.0
 
 # The canvas a commit builds is larger than the commit request that describes it (a
 # node carries generated ids and fixed keys for each proposed device, an edge for each
@@ -121,7 +130,10 @@ def _natural_port_key(name: str) -> tuple[Any, ...]:
 
 
 async def _fetch_device_ports(
-    client: httpx.AsyncClient, headers: dict[str, str], device_id: str
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    device_id: str,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch a device's ports, sorted in natural name order.
 
@@ -135,11 +147,14 @@ async def _fetch_device_ports(
     same thing: silently treating it as portless would drop a user-approved
     element attachment on a mere blip (issue #717), so it raises
     CommitError(503) instead, failing the whole commit closed before any
-    topology is created.
+    topology is created. So does a read still in flight at `deadline`, the loop
+    time `_build_canvas_data` set for every port read of the commit (issue #2016):
+    the timeout's TimeoutError takes the transport failure's path.
     """
     url = f"{settings.inventory_service_url.rstrip('/')}/devices/{device_id}/ports"
     try:
-        resp = await client.get(url, headers=headers)
+        async with asyncio.timeout_at(deadline):
+            resp = await client.get(url, headers=headers)
     except Exception as e:
         # Issue #1036: the detail names the HERD device id, never the
         # transport error's text (which names the internal URL).
@@ -180,6 +195,7 @@ async def _select_element_port(
     device_id: str,
     ports_cache: dict[str, list[dict[str, Any]]],
     claimed_ports: dict[str, set[str]],
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Pick the next free port for one device's element attachment (D2).
 
@@ -190,7 +206,7 @@ async def _select_element_port(
     attachments triggers one HTTP fetch, not one per edge.
     """
     if device_role not in ports_cache:
-        ports_cache[device_role] = await _fetch_device_ports(client, headers, device_id)
+        ports_cache[device_role] = await _fetch_device_ports(client, headers, device_id, deadline)
     claimed = claimed_ports.setdefault(device_role, set())
     for port in ports_cache[device_role]:
         if port["id"] not in claimed:
@@ -267,6 +283,8 @@ async def _build_canvas_data(
     edges: list[dict[str, Any]] = []
     ports_cache: dict[str, list[dict[str, Any]]] = {}
     claimed_ports: dict[str, set[str]] = {}
+    # One deadline for every port read of this commit (issue #2016), set before the first.
+    deadline = asyncio.get_running_loop().time() + PORT_READS_DEADLINE_SECONDS
 
     for edge in req.edges:
         source_is_device = edge.source_role in device_node_id_by_role
@@ -296,6 +314,7 @@ async def _build_canvas_data(
                 device_id_by_role[device_role],
                 ports_cache,
                 claimed_ports,
+                deadline,
             )
             if port is None:
                 # No port left to attach with (zero ports on the device, or
