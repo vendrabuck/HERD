@@ -1149,15 +1149,22 @@ internal delete checks no reservation by decision (`inventory.md`, INV-DEL-9).
 
 ### Open defects
 
-- Not yet filed, what #1988 and #1989 leave (`inventory.md`, INV-TPL-33): inventory
+- Issue #2004, what #1988 and #1989 leave (`inventory.md`, INV-TPL-33): inventory
   refuses a change of a dynamic template's driver or hypervisor only while an instance
   device of it exists, so a live ledger row with no device is not covered: a create in
-  flight (from the row's insert until the instance device is committed, redeliveries
-  included), a row left `CREATING` without a device until its teardown succeeds, and a
-  row whose device an admin deleted after its reservation ended. A driver change then
-  makes a later create attempt and the row's teardown run the new recipe (teardown
-  loads the template's current driver, DYN-DESTROY-4), and a hypervisor change lets the
-  hypervisor the row names be deleted, after which the row stays live (DYN-DESTROY-7).
+  flight (from the create's read of the template, which comes before it inserts its row,
+  until the instance device is committed, redeliveries included), a row left `CREATING`
+  without a device until its teardown succeeds, a row whose device an admin deleted after
+  its reservation ended, and an `ACTIVE` row left without a device by a crash or a
+  database error in teardown between its device delete and `mark_destroyed`. A driver
+  change then makes a later create attempt and the row's teardown run the new recipe
+  (teardown loads the template's current driver, DYN-DESTROY-4), and a hypervisor change
+  lets the hypervisor the row names be deleted, after which the row stays live
+  (DYN-DESTROY-7).
+- Issue #2005 (`inventory.md`, INV-TPL-19): a template delete counts devices and ports
+  only, so a dynamic template that a live ledger row names, and that has no instance
+  device, can be deleted; that row's teardown then finds no template and leaves the row
+  live (DYN-DESTROY-7).
 
 ### Limits by decision
 

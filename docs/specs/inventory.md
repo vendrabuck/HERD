@@ -407,7 +407,10 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   `Referenced hypervisor or driver does not exist`, never a name conflict, on create
   and on an update whether or not its body names the template (issue #1654: an
   update that did not name it answered 500). The refusal is classified by its
-  SQLSTATE, or SQLite's extended error code, never by its text. \
+  SQLSTATE, or SQLite's extended error code, never by its text. The one exception: an
+  update of a `dynamic` template that has an instance device and names an unknown
+  `driver_id` or `hypervisor_id` is a change, so it answers INV-TPL-33's 409 before
+  this check is reached. \
   Enforced in: `services/inventory/app/services/template_service.py` (`_integrity_kind`, `_integrity_http_error`, `update_template`) \
   Pinned by: `services/inventory/tests/test_template_integrity_errors.py` (`test_create_fk_violation_is_422_not_name_conflict`, `test_update_fk_violation_without_a_name_is_422_not_a_500`, `test_integrity_kind_postgres_sqlstates`, `test_integrity_kind_sqlite_error_codes`, `test_integrity_kind_never_reads_a_class_from_the_text`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_dynamic_template_naming_a_deleted_hypervisor_answers_422`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_hypervisor_deleted_before_the_template_create_inserts_answers_422`)
 - **INV-TPL-15.** `PUT /templates/{id}` changes only the fields the body names: an
@@ -454,7 +457,10 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   again, find them, and devices when the reference was already removed again. Only a
   foreign-key refusal (SQLSTATE 23503, through `db_refusal.sqlstate_of`) answers the
   409; any other refusal is not reported as a reference and answers 500. A DELETE that
-  matches no row (another delete committed first) answers 404 `Template not found`. \
+  matches no row (another delete committed first) answers 404 `Template not found`. Only
+  devices and ports are counted: a live ledger row of execution (`CREATING` or `ACTIVE`)
+  that names a dynamic template and has no instance device does not stop the delete.
+  Known gap, see #2005. \
   Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`)
 - **INV-TPL-20.** A template read returns the driver's name, SHA256, filename, and
@@ -641,17 +647,20 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   references it. Issues #1988 and #1989. What the rule does not cover: inventory cannot
   read execution's ledger, so it holds the driver and the hypervisor only while an
   instance DEVICE exists, and a live ledger row with no device is not counted. That is
-  a create in flight, from the row's insert until inventory commits the instance device
-  (the recipe's login and `create_instance` run in between, and a failed attempt waits
-  for its redelivery with the row still `CREATING`); a row left `CREATING` with no device
+  a create in flight, from the create's read of the template (it inserts its row after
+  that read, so a change between the two meets no row at all) until inventory commits
+  the instance device (the recipe's login and `create_instance` run in between, and a
+  failed attempt waits for its redelivery with the row still `CREATING`); a row left
+  `CREATING` with no device
   (a create that failed for good or was dead-lettered, a disabled hypervisor, a
   reservation that ended first) until teardown retires it, and for good when that
   teardown fails; and a row whose instance device an admin deleted (INV-DEL-3 asks only
   about live reservations) after its reservation ended and before teardown retired the
-  row. A driver change in that window makes a later create attempt and the teardown of
+  row; and an `ACTIVE` row left with no device by a crash or a database error in
+  teardown between its device delete and `mark_destroyed`. A driver change in that window makes a later create attempt and the teardown of
   that row run the new driver; a hypervisor change leaves the hypervisor the row names
   free to be deleted (INV-HYP-7), after which that row's teardown cannot load it and
-  leaves the row live (DYN-DESTROY-7). \
+  leaves the row live (DYN-DESTROY-7). Known gap, see #2004. \
   Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_a_recipe_change_is_refused_exactly_while_an_instance_of_the_template_exists`, `test_the_change_is_allowed_once_the_instances_are_torn_down`, `test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`, `test_the_refusals_come_after_the_body_checks_and_before_the_password_rule`, `test_a_template_import_row_that_moves_the_recipe_is_rejected`, `test_the_refusal_texts_are_the_ones_the_service_raises`); `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_a_recipe_change_wait_and_then_refuse_it`, `test_an_open_recipe_change_makes_the_instance_create_wait_and_commits_first`, `test_a_recipe_change_that_waited_judges_the_value_stored_while_it_waited`); `tests/integration/test_dynamic_resources.py` (`test_a_live_instance_holds_its_templates_driver_and_hypervisor`)
 
@@ -1941,7 +1950,7 @@ under `/hypervisors`.
   delete refused, until those instances are torn down. That covers the hypervisor a live
   ledger row names when the template named it at the instance device's create; a row
   whose template moved before then, or a row with no instance device, is the part
-  INV-TPL-33 does not cover. \
+  INV-TPL-33 does not cover. Known gap, see #2004. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`, `test_a_hypervisor_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_hypervisor_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_hypervisor_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`); `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`)
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
