@@ -1548,9 +1548,28 @@ turned off earlier once they reappear. A circuit breaker stops a mass deactivati
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_disabled_when_setting_off`)
 - **IAM-SWEEP-2.** Presence is one paged enumeration of every email attribute value
   that is text (lowercased, IAM-LDAP-15) under `LDAP_USER_BASE_DN`; a failed page or a non-success result raises
-  instead of returning a partial set. \
-  Enforced in: `services/auth/app/services/ldap_service.py` (`present_emails`, `_paged_user_emails_sync`) \
-  Pinned by: `services/auth/tests/test_ldap_service.py` (`test_present_emails_collects_across_multiple_pages_lowercased`, `test_present_emails_collects_multivalued_attribute`, `test_present_emails_missing_control_after_success_ends_pages`, `test_present_emails_raises_on_non_success_page`, `test_present_emails_raises_on_ldap_exception`)
+  instead of returning a partial set. Each walk of the enumeration, and of the
+  disabled-account one (IAM-SWEEP-3), asks for at most 2,000 pages of 500
+  (`_PAGED_SEARCH_MAX_PAGES`, issue #2020); a transport failure on a run's shared
+  connection restarts the walk once from its first page (IAM-SYNC-17), so one enumeration
+  sends at most 4,000 searches. When the directory still sends a paging cookie with a
+  walk's 2,000th page, the walk raises `LdapUnavailableError` (`present-emails
+  enumeration did not end within 2000 pages`, or `disabled-emails`), which is not itself
+  retried, and logs one ERROR of fixed text (action `ldap_enumeration_page_bound`, with
+  the enumeration, the bound, and `entries_seen`, the count of entries that walk read;
+  no directory text); the sweep then takes IAM-SWEEP-5. A listing that ends on its
+  2,000th page is whole, and a page with no entry that carries a cookie does not end it.
+  A cookie equal to the one just sent is not a stop: 389 Directory Server sends the same
+  cookie on every page of one search but the last. A directory that pages fewer than 500
+  entries lists at most 2,000 times its page size before the bound (200,000 at 100 a
+  page). The bound counts searches, not time: the 30 s receive timeout
+  (`_RECEIVE_TIMEOUT_SECONDS`) applies to each receive, so a directory that answers each
+  page just inside it keeps one walk going for about 16 h 40 min (2,000 times 30 s), and
+  longer when a page arrives in several receives; an overall time bound for a run is not
+  built (out of scope of issue #2020). What an operator does when an honest directory
+  reaches the bound is in `docs/TROUBLESHOOTING.md`. \
+  Enforced in: `services/auth/app/services/ldap_service.py` (`present_emails`, `_paged_user_emails_sync`, `_PAGED_SEARCH_MAX_PAGES`) \
+  Pinned by: `services/auth/tests/test_ldap_service.py` (`test_present_emails_collects_across_multiple_pages_lowercased`, `test_present_emails_collects_multivalued_attribute`, `test_present_emails_missing_control_after_success_ends_pages`, `test_present_emails_raises_on_non_success_page`, `test_present_emails_raises_on_ldap_exception`, `test_paged_enumeration_raises_at_the_page_bound_when_the_listing_never_ends`, `test_paged_enumeration_that_ends_within_the_bound_is_returned_whole`, `test_paged_enumeration_repeated_cookie_is_not_a_stop`, `test_paged_enumeration_bound_on_a_shared_connection_is_not_retried`, `test_paged_enumeration_restarted_by_a_transport_failure_sends_at_most_two_bounds`, `test_paged_enumeration_empty_page_with_a_cookie_is_not_the_end`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_on_a_listing_that_never_ends_is_partial_and_releases_the_lock`)
 - **IAM-SWEEP-3.** When `LDAP_DISABLED_FILTER` is set it must start with `(`, and the
   emails it matches (with an email attribute) form the disabled set. \
   Enforced in: `services/auth/app/services/ldap_service.py` (`disabled_emails`, `_disabled_emails_sync`) \
@@ -1564,7 +1583,7 @@ turned off earlier once they reappear. A circuit breaker stops a mass deactivati
 - **IAM-SWEEP-5.** A failed enumeration changes no account in either direction and
   marks the run `partial` (`enumeration_unavailable`). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_run_deactivation_sweep`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_enumeration_failure_touches_no_one`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_enumeration_failure_touches_no_one`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_on_a_listing_that_never_ends_is_partial_and_releases_the_lock`)
 - **IAM-SWEEP-6.** Candidates are every LDAP account, active or inactive, whatever its
   role; active ones not present are to be deactivated, and inactive ones with sync
   provenance that are present are to be reactivated. \
@@ -3033,7 +3052,7 @@ Fixed in code: relink candidates live 24 hours, at most 5 per account and 1000 i
 (IAM-OIDC-36); a rewrite lists at most 50 colliding pairs (IAM-OIDC-30). LDAP connect timeout 10 s and receive timeout 30 s on the service
 connection and on the login user bind (IAM-LDAP-12); the hashing wait of 5 s, its
 `Retry-After` of 5, and 25 waiting requests per hashing thread (IAM-HASH-7); 10,000
-tracked sources and the IPv6 /64 key (IAM-LOGIN-7); paged search size 500; detail
+tracked sources and the IPv6 /64 key (IAM-LOGIN-7); paged search size 500, at most 2,000 pages (IAM-SWEEP-2); detail
 cap 20 per category; prune cadence 24 hours; bulk and batch caps 500.
 
 ## 12. Test coverage map

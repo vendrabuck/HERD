@@ -1509,6 +1509,19 @@ async def user_present_by_email(email: str, *, run_holder: "RunConnection | None
 
 _PAGED_SEARCH_SIZE = 500
 _PAGED_COOKIE_OID = "1.2.840.113556.1.4.319"
+# The most pages one walk asks for (issue #2020): 2,000 pages of
+# _PAGED_SEARCH_SIZE entries is 1,000,000 matching entries (fewer when the
+# directory caps its pages below the size asked for), and at 20 to 100 ms a
+# page a walk of that length takes 40 to 200 seconds. A directory that keeps
+# answering a paging cookie is stopped after this many searches per walk: the
+# walk raises LdapUnavailableError, so the sweep changes no account
+# (IAM-SWEEP-5), instead of holding the run lock forever. A transport failure
+# on a run's shared connection restarts the walk once (_call_with_connection,
+# IAM-SYNC-17), so one enumeration sends at most twice this many searches. A
+# repeated cookie is NOT a stop: 389 Directory Server answers every page of one
+# search but the last with the same cookie (its paged-results slot number), so
+# only the page count ends a walk the directory never ends.
+_PAGED_SEARCH_MAX_PAGES = 2000
 
 
 def _paged_user_emails_sync(
@@ -1525,7 +1538,11 @@ def _paged_user_emails_sync(
     IAM-SWEEP-10).
 
     Loops the paged-results cookie, held on ONE connection for the whole
-    enumeration, until the directory reports it exhausted. A missing paging
+    enumeration, until the directory reports it exhausted, for at most
+    _PAGED_SEARCH_MAX_PAGES searches per walk: a directory still sending a
+    cookie after the last of them makes the walk raise LdapUnavailableError
+    (issue #2020), with one ERROR log of fixed text, the bound, and the count
+    of entries walked. A missing paging
     control is treated as end-of-pages ONLY once this page's result has
     already been proven success below; any other outcome (a failed search,
     a non-success result code, an LDAP exception mid-page) raises
@@ -1548,8 +1565,10 @@ def _paged_user_emails_sync(
         unreadable_entries = 0
         unidentified_entries = 0
         held_usernames: set[str] = set()
+        entries_seen = 0
         cookie: bytes = b""
-        while True:
+        # Read when the walk starts, like herd_common's list_walk_pages.
+        for _ in range(_PAGED_SEARCH_MAX_PAGES):
             try:
                 # ldap3's boolean return is NOT a success signal: for a
                 # SUBTREE search it is True only when entries were found, so
@@ -1571,6 +1590,7 @@ def _paged_user_emails_sync(
             if result_code != RESULT_SUCCESS:
                 raise LdapUnavailableError(f"{description} failed: {conn.result}")
             for entry in conn.entries:
+                entries_seen += 1
                 texts, entry_refused = _text_values(_attr_values(entry, email_attr))
                 emails.update(text.lower() for text in texts)
                 refused.extend(entry_refused)
@@ -1594,6 +1614,24 @@ def _paged_user_emails_sync(
             cookie = (page_control.get("value") or {}).get("cookie") or b""
             if not cookie:
                 break
+        else:
+            # The bound reached with the directory still sending a cookie: what
+            # was collected is not the whole listing, so nothing of it is used.
+            logger.error(
+                "LDAP paged enumeration reached its page bound before the directory ended it",
+                extra={
+                    "action": "ldap_enumeration_page_bound",
+                    "enumeration": description,
+                    "max_pages": _PAGED_SEARCH_MAX_PAGES,
+                    # A count only, for the operator to set against the
+                    # directory's size: a large directory walks about
+                    # _PAGED_SEARCH_SIZE entries a page.
+                    "entries_seen": entries_seen,
+                },
+            )
+            raise LdapUnavailableError(
+                f"{description} did not end within {_PAGED_SEARCH_MAX_PAGES} pages"
+            )
         if refused:
             # One line per enumeration, not per entry (issue #1448).
             _log_values_not_text(email_attr, settings.ldap_user_base_dn, refused)
