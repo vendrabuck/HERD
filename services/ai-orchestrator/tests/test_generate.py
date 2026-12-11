@@ -50,6 +50,7 @@ from herd_common.bounded_tar import MAX_TAR_READ_BYTES
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._json_depth import deep_array, deep_object, past_the_parser_here
 from tests._tgz_helpers import address_space_past_the_childs_start, child_wrapper
 from tests._window_upstream import WindowUpstream, device_id
 
@@ -843,13 +844,17 @@ class _TextProposalProvider:
 async def test_generate_answers_502_for_a_text_proposal_past_the_json_parser_and_meters_it(
     async_client, monkeypatch
 ):
-    """Issue #1914 (AI-GEN-17): text nested 20000 levels deep, past what the JSON
-    parser can read, is no usable answer, a 502 with the tokens metered, never the
-    bare `AI call failed` with nothing metered that its RecursionError gave."""
+    """Issue #1914 (AI-GEN-17): text nested past what the JSON parser can read is no
+    usable answer, a 502 with the tokens metered, never the bare `AI call failed` with
+    nothing metered that its RecursionError gave.
+
+    The depth is found here, on the event loop's thread, where the product parses the
+    reply deeper in the same stack (tests/_json_depth.py): 20000 levels, the depth this
+    once used, parses on Python 3.14."""
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1000)
     _override_inventory({"EX3400": 1})
     _override_resolver(monkeypatch)
-    provider = _TextProposalProvider('{"k":' * 20000 + "{}" + "}" * 20000)
+    provider = _TextProposalProvider(past_the_parser_here(deep_object))
     app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
@@ -1921,23 +1926,36 @@ async def test_generate_hostile_pdf_answers_400_with_the_fixed_reason(async_clie
 
 
 async def test_generate_json_nested_past_the_recursion_limit_answers_200(async_client, monkeypatch):
-    """Issue #1202: a JSON upload of 100,000 nested arrays raised RecursionError in the
-    parse, which the route did not catch, and answered 500. It is now read as text that
-    is not JSON, cut to the budget, and the request proceeds."""
+    """Issue #1202: a JSON upload nested past what the parser can read raised
+    RecursionError in the parse, which the route did not catch, and answered 500. It is
+    now read as text that is not JSON, cut to the budget, and the request proceeds.
+
+    The depth is found in a worker of the event loop's default executor, where the
+    route parses the upload (tests/_json_depth.py): 100,000 levels, the depth this once
+    used, parses on Python 3.14 with an unlimited stack. The model is handed the raw
+    text, which a parse would have printed one level to a line."""
     _override_inventory({"EX3400": 4})
     _override_resolver(monkeypatch)
-    _override_ai(
-        {
-            "purpose": "pair",
-            "devices": [
-                {"role": "a", "template_name": "EX3400"},
-                {"role": "b", "template_name": "EX3400"},
-            ],
-            "edges": [{"source_role": "a", "target_role": "b", "layer": "L2"}],
-            "notes": "",
-        }
-    )
-    deep = b"[" * 100_000 + b"]" * 100_000
+    proposal = {
+        "purpose": "pair",
+        "devices": [
+            {"role": "a", "template_name": "EX3400"},
+            {"role": "b", "template_name": "EX3400"},
+        ],
+        "edges": [{"source_role": "a", "target_role": "b", "layer": "L2"}],
+        "notes": "",
+    }
+    contexts: list[str] = []
+
+    class RecordingAI:
+        async def propose_topology(self, *, file_context: str = "", **kwargs: Any):
+            contexts.append(file_context)
+            return proposal, Usage(input_tokens=10, output_tokens=20)
+
+    app.dependency_overrides[get_ai_client] = lambda: RecordingAI()
+    loop = asyncio.get_running_loop()
+    budget = config_module.settings.upload_max_extracted_chars
+    deep = await loop.run_in_executor(None, past_the_parser_here, deep_array, budget)
     files = [("files", ("deep.json", deep, "application/json"))]
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
@@ -1945,6 +1963,8 @@ async def test_generate_json_nested_past_the_recursion_limit_answers_200(async_c
     assert resp.status_code == 200, resp.text
     (summary,) = resp.json()["file_summaries"]
     assert summary["truncated"] is True
+    (context,) = contexts
+    assert "[" * 1000 in context, context[:200]
 
 
 async def test_generate_tgz_member_name_that_is_not_utf8_reaches_the_provider(
