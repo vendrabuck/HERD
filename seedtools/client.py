@@ -22,7 +22,7 @@ import os
 import httpx
 import urllib3
 
-from .pool import expect
+from .pool import SeedRequestError, expect
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -82,6 +82,25 @@ EMAIL, PASSWORD = resolve_credentials()
 # Items per page of a listing: the routes' cap on `limit`.
 PAGE_SIZE = 500
 
+# The most pages one listing walk asks for (issue #1991): the seed's one copy of the
+# services' shared bound, `herd_common.upstream_body.LIST_WALK_MAX_PAGES` (200). The
+# seed does not import herd_common, so the number is kept here, and
+# tests/unit/test_seed_failures.py fails when the two differ. Every listing walk in
+# seedtools loops over `range(LISTING_MAX_PAGES)`.
+LISTING_MAX_PAGES = 200
+
+
+def listing_unended(method: str, url: str) -> SeedRequestError:
+    """The error for a listing still not ended after LISTING_MAX_PAGES pages: the seed
+    stops (`python -m seedtools` exits 1 with its failure line) rather than build on a
+    cut or repeated list."""
+    return SeedRequestError(
+        method,
+        httpx.URL(url).path,
+        200,
+        f"the listing did not end within {LISTING_MAX_PAGES} pages",
+    )
+
 
 def fetch_all_items(
     client: httpx.Client,
@@ -95,20 +114,24 @@ def fetch_all_items(
     A page answered with anything but 200 raises SeedRequestError naming the
     route and the status (issue #1753): a partial list would read as a complete
     one, and a caller would then skip or recreate what it did not see.
+
+    The walk ends on a page shorter than `page_size` or once the next `skip` reaches
+    `total`, and asks for at most LISTING_MAX_PAGES pages (issue #1991): a listing
+    not ended by then raises SeedRequestError (`listing_unended`).
     """
     page_size = PAGE_SIZE if page_size is None else page_size
     params = dict(params or {})
     items: list[dict] = []
     skip = 0
-    while True:
+    for _page in range(LISTING_MAX_PAGES):
         params["skip"] = skip
         params["limit"] = page_size
         data = expect(client.get(url, params=params), {200}).json()
         items.extend(data["items"])
-        if skip + page_size >= data["total"]:
-            break
+        if len(data["items"]) < page_size or skip + page_size >= data["total"]:
+            return items
         skip += page_size
-    return items
+    raise listing_unended("GET", url)
 
 
 def login(client: httpx.Client) -> str:
