@@ -97,12 +97,12 @@ These seven rows are every transition into a terminal status, and the only write
 
 **Concurrency.** Every transition except the sweep's `PENDING` to `PENDING_PROVISION`
 claim is a compare-and-swap through `_claim_status_transition` (RES-STATUS-1). The
-sweep's claim relies on a row lock instead (RES-STATUS-3). The three booking writers (a
-create, a PATCH that adds a device, a PATCH that extends the end time) take the devices'
-advisory locks in one sorted pass before their conflict check and hold them to their
-commit (RES-CONFLICT-4). One writer widens a hold outside them: the provision result of
-a dynamic booking attaches its materialized instance devices to the row with no device
-lock and no window check (section 8.4). Every PATCH that sets the end time or changes
+sweep's claim relies on a row lock instead (RES-STATUS-3). The four booking writers (a
+create, a PATCH that adds a device, a PATCH that extends the end time, and the provision
+result of a dynamic booking attaching its materialized instance devices) take the
+devices' advisory locks in one sorted pass before their conflict check and before any
+reservation row lock of their own, and hold them to their commit (RES-CONFLICT-4,
+RES-DYN-11); no other writer creates or widens a hold. Every PATCH that sets the end time or changes
 the device set, widening or not, locks its own row (`FOR UPDATE`) and re-reads it before
 it writes, so every write of `end_time` or of the device set is made against the row
 as confirmed under its lock (RES-PATCH-15).
@@ -160,7 +160,8 @@ as confirmed under its lock (RES-PATCH-15).
   Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_callback_repeat_success_is_noop`, `test_callback_after_cancel_does_not_retransition`, `test_callback_after_failed_does_not_resurrect`)
 - **RES-DYN-7.** A successful callback attaches the reported `device_ids` (skipping ones
   already booked), moves to `ACTIVE` with `reservation.created` in that transaction, then
-  creates the fork best-effort. The ids are parsed by pydantic's UUID type and compared
+  creates the fork best-effort, once the reported devices passed the booking gate
+  (RES-DYN-11). The ids are parsed by pydantic's UUID type and compared
   as UUIDs, never by spelling: two spellings of one id that it accepts (case, braces,
   `urn:uuid:`, 32 hex digits without dashes), or a spelling of an id already booked,
   attach it once (issue #1552). A callback, success or failure, whose `device_ids` is not
@@ -171,6 +172,25 @@ as confirmed under its lock (RES-PATCH-15).
   backstop owns it (RES-SWEEP-6). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ProvisionResultRequest`); `services/reservations/app/services/reservation_service.py` (`apply_provision_result`) \
   Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_callback_success_activates_and_attaches_devices`, `test_dynamic_only_callback_success_attaches_instances`, `test_callback_success_with_repeated_device_ids_attaches_each_once`, `test_callback_success_attaches_each_spelling_of_one_id_once`, `test_callback_success_attaches_every_spelling_together_once`, `test_callback_with_a_malformed_device_id_is_422_and_changes_nothing`)
+- **RES-DYN-11.** Attaching is a booking write (RES-CONFLICT-4, issue #1964). Before its
+  status claim, a successful callback that reports devices reads which of them are
+  exclusive through inventory's internal per-device route (a device it cannot read,
+  gone included, is judged exclusive) and passes `_claim_device_windows` with the
+  reported devices over the reservation's whole window, the reservation excluded: the
+  device locks first, then the row lock of the status claim. When another reservation
+  in RES-CONFLICT-1's statuses holds a reported exclusive device over an overlapping
+  window, the callback takes RES-DYN-8's branch instead of attaching: `FAILED` with the
+  callback's clock as `ended_at`, `reservation.failed` and the purpose marker in that
+  transaction (so execution tears the instances down), the exclusive devices released
+  holder-aware, the fork archived; it logs `reservation_provision_result_conflict` at
+  ERROR with the reservation, the refused device ids, and the holding reservation ids,
+  and answers 200 `{reservation_id, status: "FAILED", applied: true}`. Under
+  RES-CONFLICT-9 no writer can commit such a hold once the device exists, so this is
+  the backstop for a hold committed before that rule shipped. A failed callback, or a
+  successful one that reports no device, reads and locks nothing. A status claim lost
+  after the gate rolls back, so its locks end there. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`apply_provision_result`, `_exclusive_read_as_system`, `_claim_device_windows`) \
+  Pinned by: `services/reservations/tests/test_instance_device_holds.py` (`test_a_result_whose_device_another_booking_holds_fails_the_booking`, `test_a_result_with_no_overlapping_holder_activates`, `test_a_device_the_result_cannot_read_is_judged_exclusive`, `test_the_result_locks_its_devices_once_before_its_status_claim`, `test_a_result_that_attaches_nothing_reads_and_locks_nothing`, `test_a_result_that_loses_its_status_claim_after_the_gate_keeps_nothing`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_a_result_fails_its_booking_over_a_hold_committed_before_the_rule`, `test_a_create_waits_on_the_results_device_lock_and_is_refused`)
 - **RES-DYN-8.** A failed callback moves to `FAILED`, with the callback's clock as
   `ended_at` (RES-STATUS-4), with `reservation.failed` and the
   purpose marker in that transaction, then releases exclusive devices (holder-aware) and
@@ -531,10 +551,12 @@ check ahead of a booking (section 8.18).
 - **RES-CONFLICT-3.** Non-exclusive devices are never conflict-checked. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_check_conflicts`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_non_exclusive_device_no_conflict`, `test_mixed_exclusive_non_exclusive`)
-- **RES-CONFLICT-4.** Three writers create or widen a reservation's hold on a device: a
+- **RES-CONFLICT-4.** Four writers create or widen a reservation's hold on a device: a
   create (every requested device over the requested window), a PATCH that adds devices
-  (the added devices over RES-PATCH-9's window), and a PATCH that extends the end time
-  (every device the reservation holds over the added span, RES-PATCH-4). Each passes one
+  (the added devices over RES-PATCH-9's window), a PATCH that extends the end time
+  (every device the reservation holds over the added span, RES-PATCH-4), and a
+  successful provision result attaching a dynamic booking's instance devices (the
+  reported devices over the reservation's whole window, RES-DYN-11). Each passes one
   gate, `_claim_device_windows`, after every inventory and cabling call it makes and
   before its first conflict read: one transaction-scoped Postgres advisory lock per
   distinct device that any of its claims names, all taken in one pass in ascending
@@ -545,22 +567,27 @@ check ahead of a booking (section 8.18).
   ledger only after the first committed (or rolled back), and refuses a window the
   first now holds, so no race among these writers leaves two reservations in
   RES-CONFLICT-1's statuses holding one exclusive device over overlapping windows (two
-  edits of one reservation are RES-PATCH-15's). Attaching a dynamic booking's instance
-  devices on its provision result (section 8.4) is not one of these writers: it judges
-  no window and takes no lock. The
-  order cannot deadlock: a writer waiting on a device lock holds only locks of devices
+  edits of one reservation are RES-PATCH-15's). The exclusive flags each writer judges
+  by are read before the locks (section 13, Open defects). The
+  order is: device locks in ascending order, then at most one reservation row lock,
+  the writer's own. It
+  cannot deadlock: a writer waiting on a device lock holds only locks of devices
   earlier in the order, and takes no row lock until it holds all of them; after that
   a create writes only rows of its own new reservation, which no other transaction
-  can see, and a PATCH locks only its own reservation's row (RES-PATCH-15), which no
-  writer waiting on a device lock holds: a PATCH takes its row lock only after every
-  device lock it takes, and no transaction that holds a reservation row's lock (a
-  PATCH, a status transition) takes a device lock after it. A PATCH that only changes
+  can see, a PATCH locks only its own reservation's row (RES-PATCH-15), and the
+  provision result locks only its own reservation's row (its status compare-and-swap,
+  then the device memberships it inserts under that row), none of which a writer
+  waiting on a device lock holds: each takes its row lock only after every device lock
+  it takes, and no transaction that holds a reservation row's lock (a PATCH, a status
+  transition, a cancel, a release, the sweep) takes a device lock after it. So a
+  provision result and a PATCH or a create that share a device serialize on its lock,
+  and the one that waits holds no row lock the other needs. A PATCH that only changes
   the purpose, shortens or keeps the end, or removes devices takes no device lock. A
   create's
   locks release at its first commit, which writes the row. On SQLite the lock is a
   no-op. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_device_windows`, `WindowClaim`, `_acquire_device_locks`, `create_reservation`, `update_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_an_extend_and_add_edit_holds_both_claims_devices_against_a_create`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_locks_once_after_its_http_calls_and_before_its_checks`, `test_a_create_locks_its_devices_once_after_its_http_call_and_before_its_check`, `test_a_request_refused_twice_answers_the_device_set_refusal_before_the_extension`, `test_an_edit_that_widens_no_hold_takes_no_lock`, `test_a_writer_locks_every_device_it_claims_exclusive_or_not`, `test_only_the_gate_takes_device_locks_or_judges_a_window_for_a_write`, `test_the_scan_fails_each_bypass_by_the_place_it_names`, `test_an_honest_extraction_of_the_gate_call_fails_only_as_the_guard_says`); `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`, `test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`)
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_device_windows`, `WindowClaim`, `_acquire_device_locks`, `create_reservation`, `update_reservation`, `apply_provision_result`) \
+  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_an_extend_and_add_edit_holds_both_claims_devices_against_a_create`, `test_random_booking_writers_never_overlap`, `test_a_create_waits_on_the_results_device_lock_and_is_refused`, `test_random_creates_racing_a_provision_result_never_overlap`); `services/reservations/tests/test_instance_device_holds.py` (`test_the_result_locks_its_devices_once_before_its_status_claim`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_locks_once_after_its_http_calls_and_before_its_checks`, `test_a_create_locks_its_devices_once_after_its_http_call_and_before_its_check`, `test_a_request_refused_twice_answers_the_device_set_refusal_before_the_extension`, `test_an_edit_that_widens_no_hold_takes_no_lock`, `test_a_writer_locks_every_device_it_claims_exclusive_or_not`, `test_only_the_gate_takes_device_locks_or_judges_a_window_for_a_write`, `test_the_scan_fails_each_bypass_by_the_place_it_names`, `test_an_honest_extraction_of_the_gate_call_fails_only_as_the_guard_says`); `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`, `test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`)
 - **RES-CONFLICT-5.** A committed `PENDING_PROVISION` row blocks a second create for the
   same exclusive device while the first is still flipping inventory. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_check_conflicts`) \
@@ -580,11 +607,15 @@ check ahead of a booking (section 8.18).
   these routes, the lost status guard of RES-PATCH-10 included, keeps its plain body. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`_window_conflict_response`, `create_new_reservation`, `update_reservation_by_id`); `services/reservations/app/services/reservation_service.py` (`WindowConflict`, `_assert_no_window_conflicts`) \
   Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_for_several_devices_at_once`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_lost_status_guard_still_answers_its_plain_409`, `test_a_creates_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_adds_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_extensions_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_conflict_check_is_judged_by_the_instant_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`); `services/integration/tests/test_facade.py` (`test_a_window_conflict_create_is_relayed_as_its_sentence_alone`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_detail_reads_a_window_conflict_409_as_its_sentence`); `frontend/src/test/lib/errors.test.ts` (`shows a window conflict's sentence whatever the conflicts list beside it holds (issue #1939)`)
-- **RES-CONFLICT-7.** The conflict check of create and both PATCH paths, the 409's
-  `conflicts`, and `POST /availability` read one answer, `device_holds`, built from at
-  most two statements, neither recursive, each over the `reservation_devices` join to
-  `reservations` for the whole device set, never one per device, so their count does
-  not grow with the number of devices asked. The first, `_overlapping_device_ids`, is
+- **RES-CONFLICT-7.** The conflict check of create, both PATCH paths, and the provision
+  result, the 409's `conflicts`, and `POST /availability` read one answer,
+  `device_holds`, built from at most two statements, neither recursive, each over the
+  `reservation_devices` join to `reservations` for the whole device set, never one per
+  device, so their count does not grow with the number of devices asked; when a judged
+  device carries a dynamic-request id (RES-CONFLICT-9) one more statement,
+  `_instance_holding_windows`, over the `reservation_dynamic_requests` join to
+  `reservations` for all such devices at once, runs between them, and the devices
+  whose request's window overlaps the requested one are named busy too. The first, `_overlapping_device_ids`, is
   the conflict query as it was before issue #1939: the requested devices held by a
   reservation in RES-CONFLICT-1's statuses (the excluded reservation left out) whose
   window overlaps the requested one. It names the busy devices; when it names none,
@@ -621,8 +652,8 @@ check ahead of a booking (section 8.18).
   It is always false for a free device and when the span has no end. Only the first run can start at or before the span's
   start, and it may then have begun earlier than its `start_time`; that side carries
   no flag. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_overlapping_device_ids`, `_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
-  Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_at_most_two_statements_read_the_devices_however_many_are_asked`, `test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free`, `test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_overlapping_device_ids`, `_instance_holding_windows`, `_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
+  Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_at_most_two_statements_read_the_devices_however_many_are_asked`, `test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free`, `test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_instance_device_holds.py` (`test_the_request_read_is_one_statement_and_only_when_a_device_carries_an_id`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
 
 - **RES-CONFLICT-8.** The user interface reads the window-conflict 409 through ONE
   narrower, `windowConflictDetail`, which checks every field it types (`detail` a string,
@@ -642,6 +673,26 @@ check ahead of a booking (section 8.18).
   before the commit instead (RES-AVAIL-8). \
   Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
   Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `is the sentence, then one line per refused device, in the server's order, by name`, `names no holder: nothing but the sentence, names, and times reaches the text`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`)
+
+- **RES-CONFLICT-9.** An instance device is held by the booking that requested it from
+  the moment it exists (issue #1964). Inventory answers an instance device with the
+  dynamic-request id it was created for (`request_id`, `inventory.md` INV-DYN-11); a
+  judged (exclusive) device whose request belongs to a reservation in RES-CONFLICT-1's
+  statuses, other than the excluded one, is held by that reservation over that
+  reservation's window, whether or not the provision result has attached it yet. A
+  create, a PATCH-add, and a PATCH extension take the ids from their inventory read
+  (`_instance_request_ids`), `POST /availability` from its own
+  (`judged_devices_or_all_exclusive`), so a create or an add of another live booking's
+  instance device over an overlapping window is refused with RES-CONFLICT-6's body and
+  availability answers it busy, the requesting reservation named to an admin. Its
+  window counts once when the result has attached the device. A request whose
+  reservation has ended holds nothing, and a device answered without a request id is
+  judged by the ledger alone. When the extension's or availability's read fails,
+  every device is judged exclusive and no request id is known, so only the ledger is
+  read for those devices. An answer whose `request_id` is neither absent, null, nor a
+  UUID string is unusable (503, RES-CREATE-9). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`device_holds`, `_instance_holding_windows`, `_instance_request_ids`, `_usable_device_record`, `judged_devices_or_all_exclusive`, `JudgedDevices`, `create_reservation`, `update_reservation`); `services/reservations/app/routers/reservations.py` (`get_availability`) \
+  Pinned by: `services/reservations/tests/test_instance_device_holds.py` (`test_an_instance_device_is_held_over_its_requesters_window_while_it_is_live`, `test_an_ended_requester_holds_nothing`, `test_a_window_that_only_touches_the_requesters_is_free`, `test_the_requester_itself_is_never_its_own_holder`, `test_a_shared_instance_device_is_never_busy`, `test_a_device_with_no_known_request_is_judged_by_the_ledger_alone`, `test_an_attached_instance_device_counts_its_requester_once`, `test_a_requesters_window_joins_a_ledger_run_on_the_device`, `test_a_create_of_another_bookings_instance_device_is_refused`, `test_a_create_outside_the_requesters_window_is_kept`, `test_a_create_of_a_shared_instance_device_is_kept`, `test_an_add_of_another_bookings_instance_device_is_refused`, `test_an_extension_over_another_bookings_instance_device_is_refused`, `test_an_inventory_answer_with_a_malformed_request_id_is_unusable`, `test_an_inventory_answer_with_a_null_absent_or_uuid_request_id_is_usable`, `test_the_create_route_answers_the_409_with_the_requesters_run`, `test_availability_answers_the_instance_device_busy_with_its_requester`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_a_create_of_an_instance_device_before_its_result_is_refused`, `test_random_creates_racing_a_provision_result_never_overlap`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_device_is_held_by_its_booking_before_its_provision_result`)
 
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
@@ -1016,7 +1067,7 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   every device the reservation holds, taken with any added devices' in one pass
   (RES-CONFLICT-4), so a create or a device add racing the extension cannot book a
   device over the added span. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `exclusive_device_ids_or_all`, `_claim_device_windows`) \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `judged_devices_or_all_exclusive`, `_claim_device_windows`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_conflict_on_extension`, `test_update_reservation_inventory_unreachable_on_extension`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_extend_fetch_failure_falls_back_to_exclusive`); `services/reservations/tests/test_reservation_service_unit.py` (`test_update_reservation_extend_non_exclusive_skips_conflict`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_patch_end_time_is_judged_by_its_instant`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`, `test_extension_check_receives_aware_utc_bounds`, `test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_random_booking_writers_never_overlap`); `tests/integration/test_reservation_patch.py` (`test_patch_extension_into_another_booking_is_refused_in_every_offset_form`, `test_concurrent_extension_and_create_of_one_device_never_both_hold_it`)
 - **RES-PATCH-5.** A new `end_time` is judged against `RESERVATION_MAX_DURATION_SECONDS`
   over the effective window (the stored `start_time` to the new end) by the same check
@@ -2141,12 +2192,13 @@ booked reservations and books nothing, so it does not ask.
   always false; it is false for a free device too. Every time is UTC. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `held_runs`, `DeviceHolds`) \
   Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_non_admin_answer_carries_no_holder_field`, `test_a_run_reaches_past_the_window_and_free_at_says_when_it_ends`, `test_a_gap_inside_the_window_gives_two_runs_and_free_at_is_the_last_end`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`, `test_with_the_cap_disabled_any_window_is_answered_and_never_flagged`); `services/reservations/tests/test_availability_runs.py` (`test_held_runs_case_by_case`, `test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`)
-- **RES-AVAIL-3.** Which devices are exclusive is read from inventory's device batch
-  with the caller's token (`exclusive`, true when the key is absent, as on create); a
+- **RES-AVAIL-3.** Which devices are exclusive, and each instance device's
+  dynamic-request id (RES-CONFLICT-9), are read from inventory's device batch with the
+  caller's token (`exclusive`, true when the key is absent, as on create); a
   non-exclusive device is always free with no runs (RES-CONFLICT-3). When that read
   fails for any reason, a device missing from its answer included, every requested
-  device is judged exclusive, as RES-PATCH-4 does. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`exclusive_device_ids_or_all`); `services/reservations/app/routers/reservations.py` (`get_availability`) \
+  device is judged exclusive, as RES-PATCH-4 does, and no request id is known. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`judged_devices_or_all_exclusive`); `services/reservations/app/routers/reservations.py` (`get_availability`) \
   Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_every_device_is_judged_exclusive_when_inventory_cannot_say`, `test_a_device_missing_from_inventorys_answer_makes_every_device_exclusive`, `test_a_non_exclusive_device_is_free_whatever_holds_it`, `test_inventory_is_asked_with_the_callers_token`, `test_the_answer_equals_a_creates_verdict_when_inventory_cannot_say`)
 - **RES-AVAIL-4.** For a non-admin, visibility is read through
   `_fetch_visible_device_ids_strict` with the caller's JWT before any other lookup. An id
@@ -2524,7 +2576,7 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/windowConflict.test.ts`, `frontend/src/test/api/reservations.test.tsx`, `frontend/src/test/components/EditDevicesModal.test.tsx`, `frontend/src/test/components/CreateReservationModal.test.tsx`, `frontend/src/test/components/ReservationStatusTab.test.tsx`, `frontend/src/test/components/AICommitDialog.test.tsx` (the availability check and the window-conflict 409 in the dialogs, RES-AVAIL-8 and RES-CONFLICT-8: the request builders, the answer checks of shape, window, and one entry per device asked, a read that fails whole when one of its requests fails, the status region the answer is announced in, the busy row's accessible name, no holder in the markup, no answer from a previous window, and no request from a closed AI commit dialog), `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
-| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py`, `test_activity_route.py` (httpx against the app), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py`, `test_reservation_booking_race_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py`, `test_activity_route.py`, `test_instance_device_holds.py` (the instance hold and the provision result's gate) (httpx against the app), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py`, `test_reservation_booking_race_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py`, `test_reservation_long_running.py`, `test_reservation_availability.py`, `test_reservation_activity.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
 | Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, availability of every listed device over a week, create, release, a three-device create and release, `create_and_release_several`, and the activity read, `read_activity`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time of the test process at 1,000 and 10,000 events, and the write's plans on a dense ledger) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes, so the cost of the device locks a PATCH extension takes (RES-CONFLICT-4) under contention is not measured; the activity read's row has no p95 budget until the nightly data are refreshed |
 | Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py`, `test_reservation_availability_playwright.py` (a device booked later in the window, busy in Edit devices and the create dialog) | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
@@ -2546,7 +2598,7 @@ than an integration test's bound.
 
 ### Open defects
 
-- Not yet filed, found in the review of #1952 (RES-CONFLICT-4): every booking writer
+- Issue #1965, found in the review of #1952 (RES-CONFLICT-4): every booking writer
   reads which of its devices are exclusive from inventory before it takes their locks,
   so a device that becomes exclusive between one writer's read and its lock can be
   judged shared by that writer and end up held by two reservations over overlapping

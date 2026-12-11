@@ -79,8 +79,8 @@ from app.services.reservation_service import (
     create_reservation,
     declare_long_running,
     device_holds,
-    exclusive_device_ids_or_all,
     get_reservation,
+    judged_devices_or_all_exclusive,
     list_all_reservations,
     list_calendar_reservations,
     list_user_reservations,
@@ -422,14 +422,15 @@ async def get_availability(
         excluded = await _load_owned_or_admin(db, body.exclude_reservation_id, user_id, role)
         if excluded is None:
             raise HTTPException(status_code=404, detail="Reservation not found")
-    exclusive_ids = await exclusive_device_ids_or_all(body.device_ids, credentials.credentials)
+    judged = await judged_devices_or_all_exclusive(body.device_ids, credentials.credentials)
     holds = await device_holds(
         db,
         body.device_ids,
         body.start_time,
         body.end_time,
-        exclusive_device_ids=exclusive_ids,
+        exclusive_device_ids=judged.exclusive_device_ids,
         exclude_id=body.exclude_reservation_id,
+        instance_request_ids=judged.instance_request_ids,
     )
     if is_admin:
         answer: AvailabilityResponse = AvailabilityResponseWithHolders(

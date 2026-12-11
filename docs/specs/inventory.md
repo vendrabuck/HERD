@@ -2446,6 +2446,17 @@ instance lifecycle is `dynamic-resources.md`'s.
   Enforced in: `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `_holder_of_request_id`, `_device_write_refused`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_a_refusal_that_is_not_a_unique_violation_answers_at_once`, `test_internal_create_name_collision_retry_with_request_id_set`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_dynamic_instance_refused_for_anything_but_a_unique_violation_answers_at_once`, `test_a_dynamic_instance_whose_generated_name_is_taken_tries_the_next`)
 
+- **INV-DYN-11.** Every device answer carries `request_id`: for a dynamic-instance device
+  the dynamic-request id it was created with, and null for every other device (one
+  created without a `request_id`, and every device made through `POST /devices` or an
+  import). It is answered by the one device answer builder, so the list, the batch,
+  the single read, its internal form, and the internal create all carry it.
+  Reservations reads it to judge an instance device held by the booking that requested
+  it from the moment the device exists (`reservations.md`, RES-CONFLICT-9, issue
+  #1964). It never reaches a driver's context (INV-TPL-5). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`) \
+  Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_every_device_answer_carries_the_instance_devices_request_id`)
+
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).
 
