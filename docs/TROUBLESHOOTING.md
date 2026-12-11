@@ -280,7 +280,7 @@ A 503 `Directory unavailable, credentials not checked` on every login means HERD
 - Service-account bind is failing: double-check `LDAP_BIND_DN` and `LDAP_BIND_PASSWORD`. The auth service also logs `ldap_bind_failure` with the DN that refused.
 - The server cannot be reached, or answers too slowly (connect timeout 10 s, receive timeout 30 s): check `LDAP_SERVER_URL`, the port, and the network path from the auth container.
 - TLS handshake fails. Start with `LDAP_USE_TLS=false` and a plain `ldap://` URL against a lab server to confirm the rest of the config, then re-enable TLS once the DN / filter are known good.
-- `LDAP_USER_BASE_DN` does not exist in the directory (the search answers `noSuchObject`), or the search is refused (access rights, a referral to another server).
+- `LDAP_USER_BASE_DN` does not exist in the directory (the search answers `noSuchObject`), or the search is refused (access rights, or a referral to another server, which HERD does not follow: see "HERD reads the configured LDAP server only" below).
 - The login search stopped at a directory time or administrative limit (`timeLimitExceeded`, `adminLimitExceeded` in the message), with or without an entry: an entry from a search that did not finish does not prove it is the only match (issue #1447), so nothing is signed in. Raise the directory's limit for the service account, or narrow `LDAP_USER_BASE_DN`.
 - `LDAP_SERVER_URL` or `LDAP_USER_BASE_DN` is empty: auth logs the ERROR `LDAP not fully configured; login cannot be checked`.
 - `LDAP_USER_FILTER` is not a usable template: auth logs the ERROR `ldap_user_filter_invalid` once at startup and at every login, with the defect in `reason` (`unknown_field` for a placeholder other than `{username}`, such as `{user}` or `{0}`; `unbalanced_brace` for a single `{` or `}`, write a literal brace as `{{` or `}}`; `no_username_field` when `{username}` is missing; `too_long` over 4096 characters; `invalid_filter` when the result is not an LDAP filter, such as an unbalanced parenthesis or `({username})`, with the class in `exception_class`; `username_outside_value` when `{username}` is an attribute or matching rule, as in `({username}=x)`; `username_negated` for `{username}` inside `(!...)`; `or_branch_without_username` for an `(|...)` with a branch that does not hold `{username}`). No directory call is made. Fix the value and restart auth.
@@ -324,6 +324,21 @@ On an honest directory this means one of two things:
 - More than 1,000,000 email-bearing entries sit under `LDAP_USER_BASE_DN` (`entries_seen` near 1,000,000). Narrow `LDAP_USER_BASE_DN` to the part of the tree that holds HERD's users.
 
 An `entries_seen` far below either (a few, or none, per page) points at a directory that keeps sending a paging cookie it never ends: a fault to take to the directory's owner.
+
+### HERD reads the configured LDAP server only, and auth logs `ldap_referral_not_followed`
+
+HERD reads users and groups from the server `LDAP_SERVER_URL` names only; it does not follow referrals or search references (IAM-LDAP-17). There is no setting to change that. When the server answers an operation with a referral, the answer names another server instead of giving one, and auth logs the WARNING `LDAP answer was a referral to another server, which auth does not follow` (action `ldap_referral_not_followed`, with `operation`: `search`, `paged_search`, `service_bind`, `start_tls`, or `user_bind`), without the server it named. What follows:
+
+- Login answers the 503 `Directory unavailable, credentials not checked` for a referral to the login search, the service-account bind, or StartTLS, and the 401 `Invalid credentials` for a referral to the user's own bind.
+- A sync run skips the group as `directory_unavailable` or `member_resolution_unavailable`, changes nothing in it, and holds back the deactivation of its members (`group_unread` in the run's `sweep` detail, IAM-SWEEP-11); a referral to the presence listing is `enumeration_unavailable`, which changes no account.
+- Creating a mapping answers 503 `Directory unavailable, mapping not validated`.
+
+A search result reference (a pointer, inside a search's answer, to part of the tree another server holds; Active Directory sends them from a domain root) is skipped without a log line: HERD reads the entries the configured server sent. A person whose entry lies behind one is not found at login (`ldap_user_not_found`), and with the deactivation sweep on their account counts as absent unless a mapped group that HERD can read lists them.
+
+What to do when your users or groups live on more than one server:
+
+- Point `LDAP_SERVER_URL` at a server that holds the whole tree you search. In an Active Directory forest that is a Global Catalog (port 3268, or 3269 for `ldaps://`), which answers for every domain; it holds a partial set of attributes (`mail`, `sAMAccountName`, and `userPrincipalName` among them), and it lists the members of another domain's group only for universal groups.
+- Or set `LDAP_USER_BASE_DN` to the part of the tree the configured server holds, and map only groups that server holds.
 
 ### `/register` returns 409 "Local registration is disabled"
 

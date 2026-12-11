@@ -1331,3 +1331,129 @@ async def test_execute_run_cancelled_with_broken_finalize_commit_still_raises_ca
         # Never reached its terminal status: the finalize commit that would
         # have written "failed" itself raised.
         assert reloaded.status == "running"
+
+
+# ---------------------------------------------------------------------------
+# IAM-SWEEP-11: a mapped group this pass could not read holds back the
+# deactivation of its members.
+# ---------------------------------------------------------------------------
+
+_UNREAD_GROUP = {
+    "fetch_unavailable": (
+        lambda: _install_unread(ldap_service.LdapUnavailableError("down"), None),
+        ldap_sync_service.GROUP_SKIP_DIRECTORY_UNAVAILABLE,
+    ),
+    "member_resolution_unavailable": (
+        lambda: _install_unread(_entry([_dn(1)]), ldap_service.LdapUnavailableError("down")),
+        ldap_sync_service.GROUP_SKIP_MEMBER_RESOLUTION_UNAVAILABLE,
+    ),
+}
+
+
+def _install_unread(group_answer, member_answer):
+    return {_GROUP_DN: group_answer}, {_dn(1): member_answer}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answers", "reason"), _UNREAD_GROUP.values(), ids=_UNREAD_GROUP.keys())
+async def test_an_unread_group_holds_back_its_members_deactivation(
+    db, monkeypatch, answers, reason
+):
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    returning_id = await _mk_user(db, 2)
+    outsider_id = await _mk_user(db, 3)
+    await _put_in_group(db, group_id, member_id)
+    await _put_in_group(db, group_id, returning_id)
+    await _deactivate(db, returning_id, by_sync=True)
+    groups, resolutions = answers()
+    _install_directory(monkeypatch, groups, resolutions)
+    # The listing proves the returning account present and nobody else.
+    _install_presence(monkeypatch, present={_identity(2).email})
+
+    run = await ldap_sync_service.run_sync(db)
+
+    assert [g["reason"] for g in run.detail["skipped_groups"]] == [reason]
+    assert run.status == "partial"
+    # The member is held; the outsider, in no unread group, is still
+    # deactivated; the reactivation still applies.
+    assert (run.users_deactivated, run.users_reactivated) == (1, 1)
+    assert run.detail["sweep"] == [
+        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1}
+    ]
+    assert (await db.get(User, member_id)).is_active is True
+    assert (await db.get(User, outsider_id)).is_active is False
+    assert (await db.get(User, returning_id)).is_active is True
+    assert await _member_ids(db, group_id) == {member_id, returning_id}
+
+
+@pytest.mark.asyncio
+async def test_an_unread_group_does_not_hold_a_deactivation_the_disabled_filter_proved(
+    db, monkeypatch
+):
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100, disabled_filter="(x=1)")
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    await _put_in_group(db, group_id, member_id)
+    _install_directory(monkeypatch, {_GROUP_DN: ldap_service.LdapUnavailableError("down")}, {})
+    _install_presence(monkeypatch, present={_identity(1).email}, disabled={_identity(1).email})
+
+    run = await ldap_sync_service.run_sync(db)
+
+    assert run.users_deactivated == 1
+    assert "sweep" not in run.detail
+    assert (await db.get(User, member_id)).is_active is False
+
+
+@pytest.mark.asyncio
+async def test_a_dangling_group_holds_back_nothing(db, monkeypatch):
+    """dangling_dn is an answer: the group's DN resolves nothing, so its members
+    lose their credit and are swept like anyone the listing leaves out."""
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    await _put_in_group(db, group_id, member_id)
+    _install_directory(monkeypatch, {_GROUP_DN: None}, {})
+    _install_presence(monkeypatch, present=set())
+
+    run = await ldap_sync_service.run_sync(db)
+
+    assert [g["reason"] for g in run.detail["skipped_groups"]] == [
+        ldap_sync_service.GROUP_SKIP_DANGLING_DN
+    ]
+    assert run.users_deactivated == 1
+    assert "sweep" not in run.detail
+    assert (await db.get(User, member_id)).is_active is False
+
+
+@pytest.mark.asyncio
+async def test_an_unread_group_holds_only_its_own_members(db, monkeypatch):
+    """Two mappings, one read and one not: only the unread group's member is
+    held; the read group's member the listing leaves out and the directory no
+    longer lists in its group is deactivated."""
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    other_dn = "cn=herd-ops,ou=groups,dc=company,dc=local"
+    unread_group = await _mk_group(db, "Engineering")
+    read_group = await _mk_group(db, "Operations")
+    await _mk_mapping(db, unread_group)
+    await _mk_mapping(db, read_group, group_dn=other_dn, name="herd-ops")
+    held_id = await _mk_user(db, 1)
+    swept_id = await _mk_user(db, 2)
+    await _put_in_group(db, unread_group, held_id)
+    await _put_in_group(db, read_group, swept_id)
+    _install_directory(
+        monkeypatch,
+        {_GROUP_DN: ldap_service.LdapUnavailableError("down"), other_dn: _entry([], dn=other_dn)},
+        {},
+    )
+    _install_presence(monkeypatch, present=set())
+
+    run = await ldap_sync_service.run_sync(db)
+
+    assert run.users_deactivated == 1
+    assert (await db.get(User, held_id)).is_active is True
+    assert (await db.get(User, swept_id)).is_active is False

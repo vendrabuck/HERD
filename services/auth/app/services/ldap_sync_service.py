@@ -104,6 +104,9 @@ PROVISION_RACE_RECOVERED = "provision_race_recovered"
 SWEEP_REASON_ENUMERATION_UNAVAILABLE = "enumeration_unavailable"
 SWEEP_REASON_BREAKER_TRIPPED = "breaker_tripped"
 SWEEP_REASON_EMAIL_UNREADABLE = "email_unreadable"
+# IAM-SWEEP-11: deactivations held back because a mapped group the account is a
+# member of could not be read this pass.
+SWEEP_REASON_GROUP_UNREAD = "group_unread"
 
 # C4: a member the directory still lists but could not identify makes the
 # whole group's removal set unprovable, since the unresolvable entry could
@@ -615,6 +618,21 @@ async def _reverify_still_present(
     return out
 
 
+async def _ldap_member_ids(db: AsyncSession, herd_group_id: uuid.UUID) -> set[uuid.UUID]:
+    """The ids of the HERD group's members whose accounts are LDAP accounts."""
+    return set(
+        (
+            await db.execute(
+                select(GroupMember.user_id)
+                .join(User, GroupMember.user_id == User.id)
+                .where(GroupMember.group_id == herd_group_id, User.auth_source == "ldap")
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 async def _reconcile_mapping(
     db: AsyncSession,
     *,
@@ -625,6 +643,7 @@ async def _reconcile_mapping(
     tally: _Tally,
     identity_cache: dict[str, _RunIdentityOutcome],
     not_grouped: "auth_service.NotGroupedResolver",
+    unread_member_ids: set[uuid.UUID],
     run_holder: "ldap_service.RunConnection | None" = None,
 ) -> set[uuid.UUID]:
     """Reconcile one mapped group; returns the desired_ids resolved this
@@ -632,6 +651,13 @@ async def _reconcile_mapping(
     fail-closed skip. Accumulated by execute_run across all mappings so the
     deactivation sweep can treat "resolved as a member this run" as proof of
     presence without a second directory search.
+
+    unread_member_ids (IAM-SWEEP-11): when the group is skipped because the
+    directory could not be read (directory_unavailable,
+    member_resolution_unavailable), its HERD group's LDAP members are added
+    here, so the sweep holds back their deactivation: the pass proved nothing
+    about them, and the credit the group would have given is missing. A
+    dangling_dn skip adds nothing; the directory answered that one.
 
     identity_cache and not_grouped are run-level state threaded through
     from execute_run (issue #513 items 2, 4, 6): identity_cache lets a user
@@ -648,6 +674,7 @@ async def _reconcile_mapping(
         entry = await ldap_service.fetch_group(group_dn, run_holder=run_holder)
     except ldap_service.LdapUnavailableError as exc:
         tally.skip_group(group_dn, GROUP_SKIP_DIRECTORY_UNAVAILABLE, str(exc))
+        unread_member_ids |= await _ldap_member_ids(db, herd_group_id)
         return set()
     if entry is None:
         # The directory answered: the DN resolves nothing (rename or OU
@@ -672,6 +699,7 @@ async def _reconcile_mapping(
         # A raise mid-batch discarded the whole batch; a half-resolved
         # desired set must never drive removals.
         tally.skip_group(group_dn, GROUP_SKIP_MEMBER_RESOLUTION_UNAVAILABLE, str(exc))
+        unread_member_ids |= await _ldap_member_ids(db, herd_group_id)
         return set()
 
     desired_ids: set[uuid.UUID] = set()
@@ -833,6 +861,7 @@ async def _run_deactivation_sweep(
     tally: _Tally,
     credited_user_ids: set[uuid.UUID],
     run_holder: "ldap_service.RunConnection | None" = None,
+    unread_member_ids: frozenset[uuid.UUID] | set[uuid.UUID] = frozenset(),
 ) -> None:
     """ADR 0011 phase 4: absence-proof deactivation, disabled-filter, and the
     two-term circuit breaker, with an abort-exempt reactivation pass.
@@ -846,6 +875,10 @@ async def _run_deactivation_sweep(
     present_emails/disabled_emails exactly like _reconcile_mapping's
     fetch_group/resolve_members calls, so a run with mappings AND an
     enabled sweep pays only ONE connect+TLS+bind cycle for the whole run.
+
+    unread_member_ids (IAM-SWEEP-11): the LDAP members of the mapped groups
+    this run could not read; their deactivation is held back
+    (_hold_unread_groups). Reactivations are unaffected.
     """
     if not settings.ldap_sync_deactivation_enabled:
         return
@@ -886,6 +919,8 @@ async def _run_deactivation_sweep(
 
     if present.unreadable_entries:
         to_deactivate = await _hold_unreadable(db, tally, present, disabled, to_deactivate)
+    if unread_member_ids:
+        to_deactivate = _hold_unread_groups(tally, disabled, to_deactivate, unread_member_ids)
 
     # Breaker check BEFORE applying anything: neither list has been touched
     # yet. STRICT exceeds on both terms; boundary-equal never aborts.
@@ -946,6 +981,25 @@ def _held_candidates(
     if present.unidentified_entries:
         return unproven
     return [u for u in unproven if u.username.casefold() in present.held_usernames]
+
+
+def _hold_unread_groups(
+    tally: _Tally,
+    disabled: frozenset[str],
+    to_deactivate: list[User],
+    unread_member_ids: frozenset[uuid.UUID] | set[uuid.UUID],
+) -> list[User]:
+    """IAM-SWEEP-11: hold back the deactivation of every member of a mapped
+    group this pass could not read (_reconcile_mapping's unread_member_ids),
+    except one the disabled filter proved; return the deactivations that stand.
+    A pass that holds any records one `sweep` record (group_unread, the count
+    held); the run is partial already through the skipped group."""
+    held_ids = {
+        u.id for u in to_deactivate if u.id in unread_member_ids and u.email.lower() not in disabled
+    }
+    if held_ids:
+        tally.sweep_note(SWEEP_REASON_GROUP_UNREAD, held=len(held_ids))
+    return [u for u in to_deactivate if u.id not in held_ids]
 
 
 async def _previous_hold_passes(db: AsyncSession) -> int:
@@ -1125,6 +1179,8 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         # deactivation sweep below treats as proven present without a
         # second directory search.
         credited_user_ids: set[uuid.UUID] = set()
+        # IAM-SWEEP-11: members of the mapped groups this run could not read.
+        unread_member_ids: set[uuid.UUID] = set()
         # Item 2: memoizes _ensure_ldap_user's classification per email for
         # the whole run. Items 4/6: auth_service.NotGroupedResolver resolves "Not
         # Grouped" LAZILY, on whichever of _reconcile_mapping's explicit
@@ -1152,10 +1208,17 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
                     tally=tally,
                     identity_cache=identity_cache,
                     not_grouped=not_grouped,
+                    unread_member_ids=unread_member_ids,
                     run_holder=run_holder,
                 )
                 credited_user_ids |= desired_ids
-            await _run_deactivation_sweep(db, tally, credited_user_ids, run_holder=run_holder)
+            await _run_deactivation_sweep(
+                db,
+                tally,
+                credited_user_ids,
+                run_holder=run_holder,
+                unread_member_ids=unread_member_ids,
+            )
         status = "partial" if tally.degraded else "success"
         if tally.aborted:
             # Overrides success/partial; a later exception in this try block
