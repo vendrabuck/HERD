@@ -740,6 +740,8 @@ def test_paged_enumeration_raises_at_the_page_bound_when_the_listing_never_ends(
         "LDAP paged enumeration reached its page bound before the directory ended it"
     )
     assert (bound[0].enumeration, bound[0].max_pages) == (description, _PAGE_BOUND)
+    # The fake lists one entry a page: every entry walked is counted.
+    assert bound[0].entries_seen == _PAGE_BOUND
     # Fixed text only: nothing the directory sent, and no configured DN or filter.
     for record in caplog.records:
         logged = record.getMessage() + str(record.__dict__)
@@ -767,9 +769,9 @@ def test_paged_enumeration_that_ends_within_the_bound_is_returned_whole(
 
 
 def test_paged_enumeration_repeated_cookie_is_not_a_stop(monkeypatch):
-    # 389 Directory Server answers every page of one search with the same
-    # cookie (its paged-results slot number); the walk sends it back and reads
-    # on until the directory sends an empty cookie.
+    # 389 Directory Server answers every page of one search but the last with
+    # the same cookie (its paged-results slot number); the walk sends it back
+    # and reads on until the directory sends an empty cookie.
     listing = EndlessPagedListing(hard_stop=10, end_after=4, cookie=b"0")
     _install_listing(monkeypatch, listing)
 
@@ -795,6 +797,50 @@ def test_paged_enumeration_bound_on_a_shared_connection_is_not_retried(monkeypat
         holder.close()
 
     assert len(listing.sent_cookies) == _PAGE_BOUND
+
+
+def test_paged_enumeration_restarted_by_a_transport_failure_sends_at_most_two_bounds(
+    monkeypatch, caplog
+):
+    # The bound is per walk. A transport failure on a run's live shared
+    # connection restarts the walk once from page one on a fresh connection
+    # (IAM-SYNC-17), so one enumeration sends at most 4,000 searches: here
+    # 1,999 answered, the 2,000th attempt failing, then a whole bound's worth.
+    listing = EndlessPagedListing(
+        hard_stop=2 * _PAGE_BOUND + 5,
+        fail_at={_PAGE_BOUND: LDAPSocketReceiveError("connection dropped")},
+    )
+    _install_listing(monkeypatch, listing)
+    holder = ldap_service.RunConnection()
+    try:
+        holder.get()
+        with caplog.at_level("WARNING", logger="app.services.ldap_service"):
+            with pytest.raises(ldap_service.LdapUnavailableError) as raised:
+                ldap_service._present_emails_sync(holder)
+    finally:
+        holder.close()
+
+    assert str(raised.value) == f"present-emails enumeration did not end within {_PAGE_BOUND} pages"
+    assert listing.attempts == 2 * _PAGE_BOUND
+    assert len(listing.sent_cookies) == 2 * _PAGE_BOUND - 1
+    # The second walk starts again from the first page, with no cookie.
+    assert listing.sent_cookies[_PAGE_BOUND - 1] is None
+    bound = [
+        r for r in caplog.records if getattr(r, "action", None) == "ldap_enumeration_page_bound"
+    ]
+    assert [r.entries_seen for r in bound] == [_PAGE_BOUND]
+
+
+def test_paged_enumeration_empty_page_with_a_cookie_is_not_the_end(monkeypatch):
+    # A page with no entry that still carries a cookie is a page like any
+    # other: only an empty cookie or a missing paging control ends the walk.
+    listing = EndlessPagedListing(hard_stop=10, end_after=4, empty_pages=frozenset({2}))
+    _install_listing(monkeypatch, listing)
+
+    result = ldap_service._present_emails_sync()
+
+    assert result == frozenset({"user1@example.com", "user3@example.com", "user4@example.com"})
+    assert len(listing.sent_cookies) == 4
 
 
 def test_endless_listing_fake_stops_a_walk_with_no_bound():

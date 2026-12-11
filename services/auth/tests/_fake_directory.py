@@ -163,13 +163,21 @@ class EndlessPagedListing:
     `hard_stop` is the most searches it answers; the next one raises
     `RunawayListingError`, so a missing bound fails the test at once.
     `end_after`, when set, makes that page's cookie empty, so the listing ends
-    there (a long listing that does end)."""
+    there (a long listing that does end). A page in `empty_pages` holds no
+    entry but still carries its cookie. `fail_at` maps a search attempt's
+    number (counting every attempt, the failed ones too, from 1) to an
+    exception that attempt raises instead of answering; a failed attempt sends
+    no page, so it is not in `sent_cookies` and does not advance the pages."""
 
     hard_stop: int
     end_after: int | None = None
     cookie: bytes | None = None
-    # The paged_cookie each search sent, in order (None for the first page).
+    empty_pages: frozenset[int] = frozenset()
+    fail_at: dict[int, BaseException] = field(default_factory=dict)
+    # The paged_cookie each answered search sent, in order (None on a first page).
     sent_cookies: list[bytes | None] = field(default_factory=list)
+    # Every search attempt, answered or failed.
+    attempts: int = 0
 
     def connection(self, _server, **_kwargs) -> _PagedConnection:
         return _PagedConnection(self)
@@ -191,16 +199,23 @@ class _PagedConnection:
 
     def search(self, *, paged_cookie=None, **_kwargs) -> bool:
         listing = self._listing
+        listing.attempts += 1
+        if listing.attempts in listing.fail_at:
+            raise listing.fail_at[listing.attempts]
         page = len(listing.sent_cookies) + 1
         if page > listing.hard_stop:
             raise RunawayListingError(f"search {page} past the hard stop {listing.hard_stop}")
         listing.sent_cookies.append(paged_cookie)
-        self.entries = [
-            FakeEntry(
-                f"CN=user{page},OU=Users,DC=example,DC=com",
-                {"mail": [f"user{page}@example.com"], "sAMAccountName": [f"user{page}"]},
-            )
-        ]
+        self.entries = (
+            []
+            if page in listing.empty_pages
+            else [
+                FakeEntry(
+                    f"CN=user{page},OU=Users,DC=example,DC=com",
+                    {"mail": [f"user{page}@example.com"], "sAMAccountName": [f"user{page}"]},
+                )
+            ]
+        )
         if listing.end_after is not None and page >= listing.end_after:
             cookie = b""
         else:
