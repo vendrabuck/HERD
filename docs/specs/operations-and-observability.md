@@ -1513,7 +1513,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Enforced in: `services/execution/app/main.py` (`_ensure_health_stream`, `_start_consumer_and_streams`) \
   Pinned by: `services/execution/tests/test_main.py` (`test_lifespan_starts_consumer_immediately_when_schema_ready`, `test_ensure_health_stream_failure_says_health_events_wait_in_the_outbox`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
 - **OPS-NATS-15.** Reservations owns `HERD_RESERVATIONS` (`herd.reservations.*`) and
-  declares it with `ensure_stream` right after connecting; a failed declaration is logged
+  declares it with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS` right after a
+  successful connect (a failed connect declares nothing); a failed declaration is logged
   with the exception class name only and the service keeps running with the connection
   it has: `JetStream stream HERD_RESERVATIONS could not be created or updated (<class>);
   the connection is kept; while the stream is missing, the outbox relay stops at the
@@ -1523,7 +1524,7 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   and that outbox holds only `herd.reservations.*` events, so while the stream is missing
   the relay retries only the oldest of them each tick and every other waits behind it. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
-  Pinned by: none
+  Pinned by: `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_declares_herd_reservations_with_the_configured_max_age`, `test_lifespan_declares_no_stream_when_the_connect_fails`, `test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect`)
 - **OPS-NATS-18.** Execution owns `HERD_EXECUTION` (`herd.execution.*`, issue #1944),
   which carries the `device.activity` event on `herd.execution.activity`, and declares it
   with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS`, as `HERD_HEALTH`, once its
@@ -3902,4 +3903,3 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - OPS-SET-9: settings read once at import.
 - OPS-OUTBOX-14: the relay does not republish an acknowledged event.
 - OPS-NATS-13: JetStream store durability under `make prod`.
-- OPS-NATS-15: reservations' declaration of `HERD_RESERVATIONS`.

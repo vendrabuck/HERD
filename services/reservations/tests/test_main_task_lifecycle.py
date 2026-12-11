@@ -13,10 +13,12 @@ every wait by event-loop iterations.
 """
 
 import asyncio
+import inspect
 import logging
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import herd_common.jetstream
 import pytest
 from app.config import settings
 
@@ -230,6 +232,73 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
     assert "Connected to NATS" in caplog.text
     _assert_no_broker_userinfo(caplog)
     nc.close.assert_awaited_once()
+
+
+# OPS-NATS-15 (issue #1973): the declaration's arguments, and that it follows only a
+# successful connect. Bound to the real signature, so a positional or a keyword call
+# reads the same.
+_ENSURE_STREAM_SIGNATURE = inspect.signature(herd_common.jetstream.ensure_stream)
+
+
+async def _run_lifespan_recording_nats(connect: AsyncMock, ensure: AsyncMock) -> None:
+    from app.main import lifespan
+
+    async def fake_loop(interval_seconds=60):
+        return None
+
+    with (
+        patch("app.main.create_all_and_stamp", new=AsyncMock()),
+        patch("app.main.connect_nats", new=connect),
+        patch("app.main.ensure_stream", new=ensure),
+        patch("app.main.run_outbox_relay", new=AsyncMock()),
+        patch("app.tasks.expiration.expiration_loop", new=fake_loop),
+        patch("app.tasks.expiration.purpose_classify_loop", new=fake_loop),
+    ):
+        async with lifespan(MagicMock()):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_age", [7 * 24 * 3600, 3_600], ids=["default", "configured"])
+async def test_lifespan_declares_herd_reservations_with_the_configured_max_age(
+    monkeypatch, max_age
+):
+    """OPS-NATS-15: after the connect succeeds, the lifespan calls `ensure_stream` once,
+    on that connection's JetStream context, with the name `HERD_RESERVATIONS`, the
+    subjects `["herd.reservations.*"]`, and `max_age_seconds` from
+    `NATS_STREAM_MAX_AGE_SECONDS` (the 7-day default and a configured hour)."""
+    monkeypatch.setattr(settings, "nats_stream_max_age_seconds", max_age)
+    order: list[str] = []
+    nc = MagicMock()
+    nc.close = AsyncMock()
+    connect = AsyncMock(side_effect=lambda *a, **k: order.append("connect") or nc)
+    ensure = AsyncMock(side_effect=lambda *a, **k: order.append("ensure"))
+
+    await asyncio.wait_for(_run_lifespan_recording_nats(connect, ensure), timeout=10)
+
+    assert order == ["connect", "ensure"]
+    ensure.assert_awaited_once()
+    call = _ENSURE_STREAM_SIGNATURE.bind(*ensure.await_args.args, **ensure.await_args.kwargs)
+    call.apply_defaults()
+    assert call.arguments["js"] is nc.jetstream.return_value
+    assert call.arguments["name"] == "HERD_RESERVATIONS"
+    assert call.arguments["subjects"] == ["herd.reservations.*"]
+    assert call.arguments["max_age_seconds"] == max_age
+
+
+@pytest.mark.asyncio
+async def test_lifespan_declares_no_stream_when_the_connect_fails(caplog):
+    """OPS-NATS-15: the declaration runs only after a successful connect; a connect
+    that raises leaves `ensure_stream` uncalled and logs the connect warning."""
+    connect = AsyncMock(side_effect=RuntimeError("connect refused"))
+    ensure = AsyncMock()
+    caplog.set_level(logging.WARNING)
+
+    await asyncio.wait_for(_run_lifespan_recording_nats(connect, ensure), timeout=10)
+
+    connect.assert_awaited_once()
+    ensure.assert_not_awaited()
+    assert "NATS unavailable (RuntimeError)" in caplog.text
 
 
 # Shutdown (issue #1527). The tests below never read a clock: every wait, the
