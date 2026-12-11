@@ -26,12 +26,17 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from app import database
 from app.config import settings
+from app.models.group import GroupMember, UserGroup
+from app.models.ldap_group_mapping import LdapGroupMapping
 from app.models.ldap_sync_run import LdapSyncRun
 from app.models.user import Role, User
-from app.routers.ldap_sync import NO_MEMBERS_WARNING
+from app.routers.ldap_sync import MAPPING_DIRECTORY_UNAVAILABLE_DETAIL, NO_MEMBERS_WARNING
 from app.services import ldap_service, ldap_sync_service
 from herd_common.logging import JSONFormatter
+from ldap3.core.results import RESULT_REFERRAL
+from sqlalchemy import select
 
+from tests import _wire_directory as wire_lib
 from tests._fake_directory import EndlessPagedListing
 from tests._harness import TestSessionLocal, mock_user
 
@@ -590,3 +595,180 @@ async def test_list_runs_paginates_newest_first(admin_client):
 async def test_get_missing_run_is_404(admin_client):
     resp = await admin_client.get(f"/admin/ldap-sync/runs/{uuid.uuid4()}")
     assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# IAM-LDAP-17: a referral answer, under the real ldap3 client on the test wire
+# (tests/_wire_directory.py), changes no group and no account.
+# ---------------------------------------------------------------------------
+
+_WIRE_PEOPLE = "ou=people,dc=example,dc=com"
+_WIRE_GROUP_DN = "cn=herd-eng,ou=groups,dc=example,dc=com"
+
+
+def _wire_settings(monkeypatch) -> None:
+    for name, value in {
+        "ldap_server_url": f"ldap://{wire_lib.CONFIGURED_HOST}",
+        "ldap_bind_dn": "cn=svc,dc=example,dc=com",
+        "ldap_bind_password": "svc-pw",
+        "ldap_user_base_dn": _WIRE_PEOPLE,
+        "ldap_email_attribute": "mail",
+        "ldap_username_attribute": "uid",
+        "ldap_group_name_attribute": "cn",
+        "ldap_group_member_attribute": "member",
+        "ldap_use_tls": False,
+        "ldap_sync_deactivation_enabled": True,
+        # Permissive breaker: a misread would apply, not be held by the breaker.
+        "ldap_sync_deactivation_max_percent": 100,
+        "ldap_sync_deactivation_min_count": 100,
+        "ldap_disabled_filter": "",
+    }.items():
+        monkeypatch.setattr(settings, name, value, raising=False)
+
+
+async def _wire_accounts() -> dict:
+    """A mapped HERD group with one LDAP member, one LDAP account outside it,
+    and one account deactivated by an earlier sync; returns their ids."""
+    async with TestSessionLocal() as session:
+        member = User(email="member@example.com", username="member", auth_source="ldap")
+        outsider = User(email="outsider@example.com", username="outsider", auth_source="ldap")
+        returning = User(
+            email="returning@example.com",
+            username="returning",
+            auth_source="ldap",
+            is_active=False,
+            deactivated_by_sync=True,
+        )
+        group = UserGroup(name="Engineering")
+        session.add_all([member, outsider, returning, group])
+        await session.flush()
+        session.add(GroupMember(group_id=group.id, user_id=member.id))
+        session.add(
+            LdapGroupMapping(
+                group_dn=_WIRE_GROUP_DN, directory_name="herd-eng", herd_group_id=group.id
+            )
+        )
+        await session.commit()
+        return {
+            "member": member.id,
+            "outsider": outsider.id,
+            "returning": returning.id,
+            "group": group.id,
+        }
+
+
+async def _wire_state(ids: dict) -> tuple:
+    async with TestSessionLocal() as session:
+        rows = {
+            name: await session.get(User, ids[name]) for name in ("member", "outsider", "returning")
+        }
+        members = set(
+            (
+                await session.execute(
+                    select(GroupMember.user_id).where(GroupMember.group_id == ids["group"])
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {name: row.is_active for name, row in rows.items()}, members
+
+
+@pytest.mark.asyncio
+async def test_sync_run_whose_searches_are_answered_with_referrals_changes_nothing(
+    monkeypatch, admin_client
+):
+    _wire_settings(monkeypatch)
+    wire = wire_lib.install(monkeypatch)
+    wire.script().search = lambda base, scope: [
+        wire_lib.search_done(RESULT_REFERRAL, (wire_lib.OTHER_URI,))
+    ]
+    wire.script(wire_lib.OTHER_HOST).search = lambda base, scope: [
+        wire_lib.search_entry(
+            f"uid=returning,{_WIRE_PEOPLE}", {"mail": ["returning@example.com"], "uid": ["x"]}
+        ),
+        wire_lib.search_done(),
+    ]
+    ids = await _wire_accounts()
+    before = await _wire_state(ids)
+
+    first = await admin_client.post("/admin/ldap-sync/run")
+    assert first.status_code == 202, first.text
+    await _await_background()
+
+    run = (await admin_client.get(f"/admin/ldap-sync/runs/{first.json()['run_id']}")).json()
+    assert run["status"] == "partial"
+    assert run["error"] is None
+    assert (run["users_deactivated"], run["users_reactivated"]) == (0, 0)
+    assert (run["members_added"], run["members_removed"]) == (0, 0)
+    assert [g["reason"] for g in run["detail"]["skipped_groups"]] == [
+        ldap_sync_service.GROUP_SKIP_DIRECTORY_UNAVAILABLE
+    ]
+    assert [s["reason"] for s in run["detail"]["sweep"]] == [
+        ldap_sync_service.SWEEP_REASON_ENUMERATION_UNAVAILABLE
+    ]
+    assert wire_lib.OTHER_HOST not in json.dumps(run)
+    assert await _wire_state(ids) == before
+    assert set(wire.opened_hosts) == {wire_lib.CONFIGURED_HOST}
+
+    # The lock was released: the next sync-now is accepted, not 409.
+    assert not ldap_sync_service._sync_lock.locked()
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False, raising=False)
+    second = await admin_client.post("/admin/ldap-sync/run")
+    assert second.status_code == 202, second.text
+
+
+@pytest.mark.asyncio
+async def test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members(
+    monkeypatch, admin_client
+):
+    """IAM-SWEEP-11 through the real client: the group fetch is answered with a
+    referral, the presence listing is read whole and lists only the returning
+    account. The group's member, absent from the listing, is held, not
+    deactivated; the outsider, absent and in no unread group, is deactivated;
+    the returning account is reactivated."""
+    _wire_settings(monkeypatch)
+    wire = wire_lib.install(monkeypatch)
+
+    def search(base, scope):
+        if base == _WIRE_GROUP_DN:
+            return [wire_lib.search_done(RESULT_REFERRAL, (wire_lib.OTHER_URI,))]
+        return [
+            wire_lib.search_entry(
+                f"uid=returning,{_WIRE_PEOPLE}",
+                {"mail": ["returning@example.com"], "uid": ["returning"]},
+            ),
+            wire_lib.search_done(),
+        ]
+
+    wire.script().search = search
+    ids = await _wire_accounts()
+
+    first = await admin_client.post("/admin/ldap-sync/run")
+    assert first.status_code == 202, first.text
+    await _await_background()
+
+    run = (await admin_client.get(f"/admin/ldap-sync/runs/{first.json()['run_id']}")).json()
+    assert run["status"] == "partial"
+    assert (run["users_deactivated"], run["users_reactivated"]) == (1, 1)
+    assert run["detail"]["sweep"] == [
+        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1, "held_passes": 1}
+    ]
+    active, members = await _wire_state(ids)
+    assert active == {"member": True, "outsider": False, "returning": True}
+    assert members == {ids["member"]}
+    assert set(wire.opened_hosts) == {wire_lib.CONFIGURED_HOST}
+
+
+@pytest.mark.asyncio
+async def test_create_mapping_answered_with_a_referral_is_the_fixed_503(monkeypatch, admin_client):
+    _wire_settings(monkeypatch)
+    wire = wire_lib.install(monkeypatch)
+    wire.script().search = lambda base, scope: [
+        wire_lib.search_done(RESULT_REFERRAL, (wire_lib.OTHER_URI,))
+    ]
+    group_id = await _create_herd_group(admin_client)
+    resp = await _create_mapping(admin_client, group_id, _WIRE_GROUP_DN)
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": MAPPING_DIRECTORY_UNAVAILABLE_DETAIL}
+    assert set(wire.opened_hosts) == {wire_lib.CONFIGURED_HOST}
