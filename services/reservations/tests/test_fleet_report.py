@@ -529,6 +529,33 @@ async def test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_
 
 
 @pytest.mark.asyncio
+async def test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant(monkeypatch):
+    """Issue #1991: the fleet fetch's page bound is herd_common's `LIST_WALK_MAX_PAGES`,
+    the one place it is set. With it set to 3, an inventory answering full pages with
+    no `total` gets exactly 3 requests and the fleet is None; a bound of the site's own
+    (a local `range(200)`) makes request 4, which raises _RunawayPaging."""
+    from herd_common import upstream_body
+
+    monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
+    page = [_inventory_device(uuid.uuid4(), f"dev-{i:03d}") for i in range(500)]
+    with respx.mock(assert_all_called=False) as router:
+        requests: list[httpx.Request] = []
+
+        def _full_page(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) > 3:
+                raise _RunawayPaging(f"request {len(requests)} past the shared bound of 3")
+            return httpx.Response(200, json={"items": page})
+
+        router.get(url__startswith=INVENTORY_DEVICES_URL).mock(side_effect=_full_page)
+        result = await fetch_fleet_devices(CALLER_BEARER)
+
+    assert result is None
+    assert len(requests) == 3
+    _assert_paged_by_500_with_the_callers_token(requests)
+
+
+@pytest.mark.asyncio
 async def test_fetch_fleet_devices_stops_at_100_000_devices():
     """OPS-REPORT-10's "stopping at 100,000": an inventory that answers a full page to
     every request and never reports a total gets exactly 200 requests, the last at

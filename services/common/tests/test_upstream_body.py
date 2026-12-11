@@ -11,7 +11,10 @@ import json
 
 import httpx
 import pytest
+from herd_common import upstream_body
 from herd_common.upstream_body import (
+    LIST_UNENDED,
+    LIST_WALK_MAX_PAGES,
     NOT_JSON,
     REASONS,
     TOO_DEEP,
@@ -19,6 +22,7 @@ from herd_common.upstream_body import (
     WRONG_TYPE,
     UpstreamBodyUnusable,
     is_page_total,
+    list_walk_pages,
     read_json_body,
 )
 
@@ -90,9 +94,10 @@ def test_a_parsed_body_is_returned_or_wrong_type_by_expect(value_name, expect_na
     _assert_carries_nothing(caught.value)
 
 
-def test_the_reasons_are_the_four_fixed_codes_and_no_other_is_accepted():
-    assert REASONS == {NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD}
+def test_the_reasons_are_the_five_fixed_codes_and_no_other_is_accepted():
+    assert REASONS == {NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED}
     assert UpstreamBodyUnusable(WRONG_FIELD).reason == WRONG_FIELD
+    assert str(UpstreamBodyUnusable(LIST_UNENDED)) == "upstream body unusable: list_unended"
     with pytest.raises(ValueError):
         UpstreamBodyUnusable(MARKER)
 
@@ -186,3 +191,20 @@ def test_only_a_non_negative_json_integer_is_a_page_total(raw, usable):
     goes through `json.dumps` and `json.loads` first, so the table is what a parsed
     body holds (a boolean stays a bool, `500.0` stays a float)."""
     assert is_page_total(json.loads(json.dumps(raw))) is usable
+
+
+# --- issue #1991: the one page bound of every walk over another service's list ---
+
+
+def test_the_page_bound_is_200_pages():
+    """The bound the specs state (RES-FORK-15, INV-GRP-12, OPS-REPORT-10): 200 pages,
+    40,000 active forks at cabling's 200 a page and 100,000 rows at 500 a page."""
+    assert LIST_WALK_MAX_PAGES == 200
+    assert list(list_walk_pages()) == list(range(200))
+
+
+def test_the_walk_reads_the_bound_when_it_starts(monkeypatch):
+    """`list_walk_pages` reads the module's constant on each call, so the constant is
+    the one place every walk's bound is set; a copy taken at import would not move."""
+    monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
+    assert list(list_walk_pages()) == [0, 1, 2]

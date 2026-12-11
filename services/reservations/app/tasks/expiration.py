@@ -621,6 +621,18 @@ async def _run_expiration_cycle() -> None:
 # leaves the ACTIVE set) does not leak its entry forever.
 _unknown_reservation_warned: set[uuid.UUID] = set()
 
+# Issue #1991: the most seconds one tick waits for cabling's active-fork listing.
+# The page bound (LIST_WALK_MAX_PAGES) caps the requests, not the time: each request
+# has its own 10-second timeouts, so 200 slow pages could hold the sweep for over
+# half an hour, and an answer that trickles in keeps one request's read timeout
+# from ever firing. A stalled listing delays activation, auto-completion, the
+# backstops, the reminders, and the prune by at most these 60 seconds, which equal
+# the default tick interval (EXPIRATION_INTERVAL_SECONDS, 60; at a shorter interval
+# the same 60 seconds span more ticks). An honest listing (a few pages of an indexed
+# query) takes well under a second, and even 200 pages would have 300 milliseconds
+# each.
+ACTIVE_FORK_LISTING_DEADLINE_SECONDS = 60.0
+
 
 async def _run_fork_archive_reconcile() -> None:
     """Reconcile ACTIVE forks against reservation state each tick (ADR 0006, ADR 0007).
@@ -653,10 +665,13 @@ async def _run_fork_archive_reconcile() -> None:
     A reservation_id cabling reports that this DB does not know is logged and skipped,
     never touched blind: reservations is the lifecycle authority. The cabling fetch is
     non-fatal to the rest of the sweep: a failure returns early here and the loop also
-    guards the call.
+    guards the call. A listing that has not finished within
+    `ACTIVE_FORK_LISTING_DEADLINE_SECONDS` is cancelled and is such a failure (a
+    `TimeoutError`; issue #1991), so the sweep's other steps never wait on it longer.
     """
     try:
-        forks = await _fetch_active_forks()
+        async with asyncio.timeout(ACTIVE_FORK_LISTING_DEADLINE_SECONDS):
+            forks = await _fetch_active_forks()
     except Exception as exc:
         logger.error(
             "Fork archive reconcile: could not fetch active forks from cabling (%s)",

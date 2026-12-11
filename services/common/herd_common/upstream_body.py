@@ -23,10 +23,15 @@ ONE exception, `UpstreamBodyUnusable`, whose `reason` is a fixed code:
   `expect` (a list, a string, a number, a boolean, or JSON `null` where an
   object is expected, and so on).
 
+`read_json_body` itself raises only those three; `wrong_field` and
+`list_unended` are raised by callers, as below.
+
 A caller that checks the fields it needs raises the same exception with
 `wrong_field` for a missing or wrongly typed field, so each site maps one type
 to its documented failure path (a fixed 503, a closed or open answer, a
-skipped and logged row).
+skipped and logged row). A paging loop that reaches `LIST_WALK_MAX_PAGES`
+pages before the list ended raises it with `list_unended` (issue #1991; see
+`list_walk_pages`).
 
 The exception never carries body text: its message is the fixed reason, and it
 is raised outside the decoder's `except` block, so neither `__cause__` nor
@@ -46,8 +51,18 @@ NOT_JSON = "not_json"
 TOO_DEEP = "too_deep"
 WRONG_TYPE = "wrong_type"
 WRONG_FIELD = "wrong_field"
+LIST_UNENDED = "list_unended"
 
-REASONS = frozenset({NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD})
+REASONS = frozenset({NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED})
+
+# The most pages one walk over another HERD service's list may request (issue
+# #1991). Every such walk loops over `list_walk_pages()`, so this is the one bound.
+# Sized from the walks it covers: cabling's active forks at 200 a page is 40,000
+# forks, and inventory's devices and auth's groups at 500 a page are 100,000 each,
+# against a seeded demo of 1,000 devices (two pages of devices) and a handful of
+# groups. The fleet report held the same 100,000-device cap before this constant
+# (OPS-REPORT-10), and the frontend's `LIST_MAX_PAGES` is the same 200.
+LIST_WALK_MAX_PAGES = 200
 
 
 class UpstreamBodyUnusable(Exception):
@@ -103,6 +118,19 @@ def is_page_total(value: object) -> bool:
     caller does with any other value (treat the page as unusable, or ignore the
     field and page until a short page) is the caller's documented choice."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def list_walk_pages() -> range:
+    """The page indexes one walk over another service's list may request: 0 up to
+    `LIST_WALK_MAX_PAGES` (read when called), never more (issue #1991).
+
+    A walk loops `for _ in list_walk_pages():`, leaves the loop (`break` or
+    `return`) when the list ended, and takes its failure path in the loop's `else`,
+    which runs only when the last allowed page did not end the list. A peer that
+    ignores `skip`, or keeps answering full pages with no `total` that ends the walk,
+    then costs at most `LIST_WALK_MAX_PAGES` requests, and the rows read so far are
+    never handed back as the whole list."""
+    return range(LIST_WALK_MAX_PAGES)
 
 
 def _refuse_constant(name: str) -> Any:
