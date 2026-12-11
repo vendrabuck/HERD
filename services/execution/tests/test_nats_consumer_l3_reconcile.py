@@ -1666,6 +1666,136 @@ async def test_teardown_releases_a_failed_build_with_no_routes_without_a_driver_
     assert [r.status for r in await _rows()] == ["RELEASED"]
 
 
+# --- a key holding an ACTIVE and a FAILED pin (issue #1987) ---
+#
+# The one-pin index covers ACTIVE rows only, so (reservation, switch) can hold an ACTIVE
+# pin and a FAILED one, each recording its own routes. Each case is run with the ACTIVE
+# pin written first and with the FAILED pin written first (older, smaller id), so no
+# answer can come from the order the rows were written in.
+
+ACTIVE_ROUTES = [{"destination": ROUTE_A, "next_hop": "192.0.2.1", "interface": "eth1"}]
+FAILED_ROUTES = [{"destination": ROUTE_B, "next_hop": "192.0.2.2", "interface": "eth5"}]
+TWO_PIN_ORDERS = pytest.mark.parametrize(
+    "active_first", [True, False], ids=["active-written-first", "failed-written-first"]
+)
+
+
+async def _seed_two_pins(active_first, *, failed_intended, failed_routes=FAILED_ROUTES):
+    """Write an ACTIVE pin and a FAILED pin for (RES_ID, SW_L3); answer their ids."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    low = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    high = uuid.UUID("ffffffff-ffff-4fff-bfff-fffffffffffe")
+    pins = [
+        ("active", "ACTIVE", "ACTIVE", ACTIVE_ROUTES),
+        ("failed", "FAILED", failed_intended, failed_routes),
+    ]
+    if not active_first:
+        pins.reverse()
+    ids = {}
+    async with TestSessionLocal() as s:
+        for (name, status, intended, routes), (at, row_id) in zip(
+            pins, [(t0, low), (t0 + timedelta(minutes=1), high)], strict=True
+        ):
+            s.add(
+                RouteAssignment(
+                    id=row_id,
+                    reservation_id=uuid.UUID(RES_ID),
+                    device_id=uuid.UUID(SW_L3),
+                    routes=routes,
+                    status=status,
+                    intended=intended,
+                    attempts=1 if status == "FAILED" else 0,
+                    last_error="seeded failure" if status == "FAILED" else None,
+                    created_at=at,
+                )
+            )
+            ids[name] = row_id
+        await s.commit()
+    return ids
+
+
+async def _frozen_teardown(execute_fn):
+    from app.services.l1_assignment_service import freeze_reservation_wiring
+
+    async with TestSessionLocal() as s:
+        await freeze_reservation_wiring(s, RES_ID)
+    await _teardown(execute_fn)
+
+
+async def _pin(row_id):
+    async with TestSessionLocal() as s:
+        row = await s.get(RouteAssignment, row_id)
+        return row.status, row.intended, row.last_error, row.routes
+
+
+@TWO_PIN_ORDERS
+async def test_teardown_of_a_key_with_an_active_and_a_failed_pin_removes_both_pins_routes(
+    active_first,
+):
+    """The ACTIVE pin's deprovision removes the routes it installed (before #1987 the
+    effective pin read answered the FAILED pin's, so the ACTIVE pin's routes stayed on
+    the switch while its row was released); the parked FAILED pin's removes its own."""
+    ids = await _seed_two_pins(active_first, failed_intended="ACTIVE")
+    execute_fn, calls = _l3_recorder()
+    await _frozen_teardown(execute_fn)
+    removes = [d for a, d in calls if a == "remove_route"]
+    assert removes == [ROUTE_A, ROUTE_B], "the ACTIVE pin's deprovision runs first"
+    assert not any(a == "configure_route" for a, _d in calls)
+    assert (await _pin(ids["active"]))[0] == "RELEASED"
+    assert (await _pin(ids["failed"]))[0] == "RELEASED"
+
+
+@TWO_PIN_ORDERS
+async def test_teardown_releases_a_parked_pin_with_no_routes_by_its_id_not_the_active_pin(
+    active_first,
+):
+    """A FAILED build that records no routes is released at its park with no driver
+    call, by its own id: the ACTIVE pin of the same key stays for its deprovision, so
+    when that removal fails the ACTIVE pin is the one left owing it (FAILED intended
+    RELEASED with its routes), never the empty pin."""
+    ids = await _seed_two_pins(active_first, failed_intended="ACTIVE", failed_routes=[])
+    execute_fn, calls = _l3_recorder(fail={"remove_route"})
+    await _frozen_teardown(execute_fn)
+    assert {d for a, d in calls if a == "remove_route"} == {ROUTE_A}
+    assert (await _pin(ids["failed"]))[:2] == ("RELEASED", "RELEASED")
+    status, intended, last_error, routes = await _pin(ids["active"])
+    assert (status, intended, last_error, routes) == ("FAILED", "RELEASED", "boom", ACTIVE_ROUTES)
+
+
+@TWO_PIN_ORDERS
+async def test_teardown_releases_the_parked_pin_its_removal_was_for_when_the_active_pins_failed(
+    active_first,
+):
+    """The ACTIVE pin's removal fails (that pin is left FAILED intended RELEASED with
+    its routes) and the parked FAILED pin's removal succeeds: the release after it is
+    the parked pin's, by its id, never the other FAILED pin the key now also holds."""
+    ids = await _seed_two_pins(active_first, failed_intended="ACTIVE")
+    execute_fn, calls = _l3_recorder(fail={("remove_route", ROUTE_A)})
+    await _frozen_teardown(execute_fn)
+    assert {d for a, d in calls if a == "remove_route"} == {ROUTE_A, ROUTE_B}
+    assert (await _pin(ids["failed"]))[:2] == ("RELEASED", "RELEASED")
+    assert await _pin(ids["active"]) == ("FAILED", "RELEASED", "boom", ACTIVE_ROUTES)
+
+
+@TWO_PIN_ORDERS
+async def test_a_release_retry_on_a_key_that_also_holds_an_active_pin_releases_the_retried_pin(
+    active_first,
+):
+    """The retry tick removes a FAILED intended-RELEASED pin's routes and releases that
+    pin by its id; the ACTIVE pin of the same key is not released (its routes were not
+    removed) and is left exactly as it was."""
+    ids = await _seed_two_pins(active_first, failed_intended="RELEASED")
+    before = await _pin(ids["active"])
+    execute_fn, calls = _l3_recorder()
+    stats = await _retry_tick(execute_fn)
+    assert [d for a, d in calls if a == "remove_route"] == [ROUTE_B]
+    assert stats["released"] == 1
+    assert (await _pin(ids["failed"]))[:2] == ("RELEASED", "RELEASED")
+    assert await _pin(ids["active"]) == before
+
+
 async def test_save_after_failed_delta_removes_the_routes_its_intent_drops():
     """Issue #1001 sequence 2: a later save rebuilds the switch. It removes the route the
     failed delta could not remove before configuring the intent, pins only the intent,

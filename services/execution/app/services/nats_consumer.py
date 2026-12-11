@@ -5238,7 +5238,15 @@ async def _apply_l3_adjacency(
                 if direction == "provision":
                     await record_route_active(db, res_uuid, switch_id, routes)
                 else:
-                    await release_route_membership(db, res_uuid, switch_id)
+                    # Issue #1987: the pin this removal was driven for when the item
+                    # names one (a pin the teardown parked, a retry's pin), so a key that
+                    # also holds another pin never has that one released instead.
+                    await release_route_membership(
+                        db,
+                        res_uuid,
+                        switch_id,
+                        row_id=item.get("row_id") or retry_ids.get(switch_id),
+                    )
             else:
                 # A failed provision keeps its own routes plus any residue whose removal
                 # did not confirm (issue #1001); a failed deprovision drives no residue,
@@ -6114,7 +6122,8 @@ async def _teardown_ledger_rows(
             if parked is None or parked.status != "FAILED":
                 continue
             if not parked.routes:
-                await release_route_membership(db, res_str, str(row.device_id))
+                # Issue #1987: this parked pin, never an ACTIVE pin of the same key.
+                await release_route_membership(db, res_str, str(row.device_id), row_id=parked.id)
                 continue
         deprovisions.append(
             {"device_id": str(row.device_id), "routes": parked.routes, "row_id": parked.id}
