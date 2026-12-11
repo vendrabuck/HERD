@@ -24,8 +24,9 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
-import { AICommitDialog } from "@/components/topology-editor/AICommitDialog";
+import { AICommitDialog, WINDOW_CHANGED_NOTE } from "@/components/topology-editor/AICommitDialog";
 import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
+import { toLocalInputValue } from "@/lib/localDateTimeInput";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 const PROPOSAL: AIGenerateResponse = {
@@ -497,5 +498,168 @@ describe("AICommitDialog availability (issue #1939)", () => {
       await screen.findByText(/Could not check availability for this window\. Could not verify device visibility/),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  describe("the generation's window (issue #1948)", () => {
+    const WINDOW = { start_time: "2030-05-01T10:00:00Z", end_time: "2030-05-01T14:30:00Z" };
+    const PLANNED = { ...PROPOSAL, window: WINDOW };
+    const plannedStart = toLocalInputValue(new Date(WINDOW.start_time));
+    const plannedEnd = toLocalInputValue(new Date(WINDOW.end_time));
+
+    it("starts the times from the window the devices were chosen for", () => {
+      renderDialog(PLANNED);
+      expect((screen.getByLabelText("Start time") as HTMLInputElement).value).toBe(plannedStart);
+      expect((screen.getByLabelText("End time") as HTMLInputElement).value).toBe(plannedEnd);
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+    });
+
+    it("says the devices were chosen for the earlier window while either time differs", () => {
+      renderDialog(PLANNED);
+      const start = screen.getByLabelText("Start time");
+      const end = screen.getByLabelText("End time");
+      fireEvent.change(end, { target: { value: "2030-05-02T14:30" } });
+      expect(screen.getByText(WINDOW_CHANGED_NOTE)).toBeInTheDocument();
+      expect(WINDOW_CHANGED_NOTE).toBe(
+        "Devices were chosen for the earlier window; the new window is checked when you commit.",
+      );
+      fireEvent.change(end, { target: { value: plannedEnd } });
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+      fireEvent.change(start, { target: { value: "2030-04-30T10:00" } });
+      expect(screen.getByText(WINDOW_CHANGED_NOTE)).toBeInTheDocument();
+    });
+
+    it("commits the changed window as instants", async () => {
+      let body: { start_time?: string; end_time?: string } = {};
+      server.use(
+        http.post("/api/ai/commit", async ({ request }) => {
+          body = (await request.json()) as typeof body;
+          return HttpResponse.json({ topology_id: "t", reservation_id: "r", config_results: [] });
+        }),
+      );
+      const { onCommitted } = renderDialog(PLANNED);
+      fireEvent.change(screen.getByLabelText("End time"), {
+        target: { value: "2030-05-02T14:30" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+      await waitFor(() => expect(onCommitted).toHaveBeenCalled());
+      expect(body.start_time).toBe(new Date(WINDOW.start_time).toISOString());
+      expect(body.end_time).toBe(new Date("2030-05-02T14:30").toISOString());
+    });
+
+    it("a proposal with no window starts from the defaults and never shows the note", () => {
+      renderDialog({ ...PROPOSAL, window: null });
+      const end = screen.getByLabelText("End time") as HTMLInputElement;
+      fireEvent.change(end, { target: { value: "2031-01-01T00:00" } });
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+    });
+
+    it("commits the proposal's own instants while the times are untouched", async () => {
+      // Seconds the minute inputs cannot hold: the booking is still exactly the
+      // window the devices were chosen for.
+      const precise = { start_time: "2030-05-01T10:00:30Z", end_time: "2030-05-01T14:30:45Z" };
+      const asked: Body[] = [];
+      let body: { start_time?: string; end_time?: string } = {};
+      server.use(
+        http.post("/api/reservations/availability", async ({ request }) => {
+          const b = (await request.json()) as Body;
+          asked.push(b);
+          return HttpResponse.json({ start_time: b.start_time, end_time: b.end_time, devices: [] });
+        }),
+        http.post("/api/ai/commit", async ({ request }) => {
+          body = (await request.json()) as typeof body;
+          return HttpResponse.json({ topology_id: "t", reservation_id: "r", config_results: [] });
+        }),
+      );
+      const { onCommitted } = renderDialog({ ...PROPOSAL, window: precise });
+      fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+      await waitFor(() => expect(onCommitted).toHaveBeenCalled());
+      expect(body.start_time).toBe("2030-05-01T10:00:30.000Z");
+      expect(body.end_time).toBe("2030-05-01T14:30:45.000Z");
+      await waitFor(() => expect(asked.length).toBeGreaterThan(0));
+      expect(asked[0].start_time).toBe("2030-05-01T10:00:30.000Z");
+      expect(asked[0].end_time).toBe("2030-05-01T14:30:45.000Z");
+    });
+  });
+
+  // Issue #1948: the form's state belongs to the proposal it shows and to one
+  // opening of the dialog; none of it may outlive either.
+  describe("state that belongs to one proposal and one opening (issue #1948)", () => {
+    const W1 = { start_time: "2030-05-01T10:00:00Z", end_time: "2030-05-01T14:00:00Z" };
+    const W2 = { start_time: "2030-06-02T08:00:00Z", end_time: "2030-06-02T12:00:00Z" };
+
+    function harness() {
+      const client = createQueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const dialog = (open: boolean, proposal: AIGenerateResponse | null) => (
+        <QueryClientProvider client={client}>
+          <AICommitDialog open={open} proposal={proposal} onClose={vi.fn()} onCommitted={vi.fn()} />
+        </QueryClientProvider>
+      );
+      return dialog;
+    }
+    const start = () => screen.getByLabelText("Start time") as HTMLInputElement;
+    const end = () => screen.getByLabelText("End time") as HTMLInputElement;
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("a second proposal arriving while the first is pending shows its own window, untouched", () => {
+      const dialog = harness();
+      const first = { ...PROPOSAL, window: W1 };
+      const second = { ...PROPOSAL, window: W2 };
+      const { rerender } = render(dialog(false, first));
+      rerender(dialog(false, second));
+      rerender(dialog(true, second));
+      expect(start().value).toBe(toLocalInputValue(new Date(W2.start_time)));
+      expect(end().value).toBe(toLocalInputValue(new Date(W2.end_time)));
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+    });
+
+    it("a second proposal arriving while the dialog is open replaces the window and drops the note", () => {
+      const dialog = harness();
+      const first = { ...PROPOSAL, window: W1 };
+      const { rerender } = render(dialog(true, first));
+      fireEvent.change(end(), { target: { value: "2030-05-03T09:00" } });
+      expect(screen.getByText(WINDOW_CHANGED_NOTE)).toBeInTheDocument();
+      rerender(dialog(true, { ...PROPOSAL, window: W2 }));
+      expect(start().value).toBe(toLocalInputValue(new Date(W2.start_time)));
+      expect(end().value).toBe(toLocalInputValue(new Date(W2.end_time)));
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+    });
+
+    it("a window changed and then cancelled is the proposal's window again on the next opening", () => {
+      const dialog = harness();
+      const proposal = { ...PROPOSAL, window: W1 };
+      const { rerender } = render(dialog(true, proposal));
+      fireEvent.change(start(), { target: { value: "2030-04-30T10:00" } });
+      fireEvent.change(screen.getByLabelText("Topology name"), { target: { value: "mine" } });
+      fireEvent.change(screen.getByLabelText("Purpose"), { target: { value: "typed" } });
+      expect(screen.getByText(WINDOW_CHANGED_NOTE)).toBeInTheDocument();
+      rerender(dialog(false, proposal));
+      rerender(dialog(true, proposal));
+      expect(start().value).toBe(toLocalInputValue(new Date(W1.start_time)));
+      expect(screen.queryByText(WINDOW_CHANGED_NOTE)).not.toBeInTheDocument();
+      expect((screen.getByLabelText("Topology name") as HTMLInputElement).value).toMatch(/^AI: ha pair \(/);
+      expect((screen.getByLabelText("Purpose") as HTMLInputElement).value).toBe("ha pair");
+    });
+
+    it("a proposal with no window counts its defaults from each opening, not the first", () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 2, 10, 10, 0));
+      const dialog = harness();
+      const proposal = { ...PROPOSAL, window: null };
+      const { rerender } = render(dialog(true, proposal));
+      expect(start().value).toBe("2026-03-10T11:00");
+      rerender(dialog(false, proposal));
+      vi.setSystemTime(new Date(2026, 2, 10, 13, 30));
+      rerender(dialog(true, proposal));
+      expect(start().value).toBe("2026-03-10T14:30");
+      expect(end().value).toBe("2026-03-10T18:30");
+      expect((screen.getByLabelText("Topology name") as HTMLInputElement).value).toBe(
+        "AI: ha pair (2026-03-10 13:30)",
+      );
+    });
   });
 });

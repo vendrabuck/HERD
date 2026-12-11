@@ -41,6 +41,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     AIProposedElement: ["ai.ProposedElement"],
     RecipeDraftResponse: ["ai.DraftResponse"],
     AIGenerateResponse: ["ai.GenerateResponse"],
+    AIGenerateWindow: ["ai.GenerateWindow"],
     DeviceConfigResult: ["ai.DeviceConfigResult"],
     AICommitResponse: ["ai.CommitResponse"],
     IdentitySuggestion: ["ai.SuggestIdentityResponse"],
@@ -274,6 +275,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
     AIFileSummary:
       "an item of GenerateResponse.file_summaries, which the backend types as list[dict], so no schema exists",
     AIStatusResponse: "ai-orchestrator GET /status declares no response_model, so no schema exists",
+    AIGenerationWindowBounds:
+      "the generation_window object inside ai-orchestrator GET /status, which declares no response_model, so no schema exists",
     ConfigField: "config GET /schema declares no response_model, so no schema exists",
     ConfigStatus: "config GET /status declares no response_model, so no schema exists",
     RestartResult: "a config apply-and-restart reply with no response_model, so no schema exists",

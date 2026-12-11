@@ -6,16 +6,31 @@ create path so the AI cannot propose something the user is not allowed to use.
 """
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from app.config import settings
+from app.schemas.generate import GenerateWindow
+from app.services.availability_client import AVAILABILITY_CHUNK, free_device_ids
 
 logger = logging.getLogger(__name__)
 
 TEMPLATES_PAGE_SIZE = 500
 DEVICES_PAGE_SIZE = 1
+
+# With a window (issue #1948): at most this many of a template's listable devices
+# are read and judged, in inventory order, per summary count or candidate draw. A
+# known limit: a template with more devices is counted over its first 500 only.
+WINDOW_SCAN_LIMIT = 500
+
+# The statuses a device may have now to be offered for a window. A window that starts
+# within reservations' start-now grace needs AVAILABLE, as RES-CREATE-11 demands of an
+# exclusive device; a later one also takes RESERVED (held now, maybe free by then) and
+# never OFFLINE or MAINTENANCE. A status outside these sets is never offered.
+WINDOW_STATUSES = frozenset({"AVAILABLE", "RESERVED"})
+START_NOW_STATUSES = frozenset({"AVAILABLE"})
 
 
 class InventoryUnavailableError(Exception):
@@ -49,27 +64,40 @@ def _unavailable(operation: str, exc: Exception) -> InventoryUnavailableError:
 
 
 class InventorySummary:
-    """Template name -> available count, plus name -> id and name -> (vendor, model) maps."""
+    """Template name -> available count, plus name -> id and name -> (vendor, model) maps.
+
+    `window` is the generation window the counts were taken over (issue #1948), or None
+    for counts of the devices AVAILABLE now.
+    """
 
     def __init__(
         self,
         template_counts: dict[str, int],
         template_ids: dict[str, str] | None = None,
         template_identity: dict[str, tuple[str, str]] | None = None,
+        window: GenerateWindow | None = None,
     ):
         self.template_counts = template_counts
         self.template_ids = template_ids or {}
         self.template_identity = template_identity or {}
+        self.window = window
 
     @property
     def template_names(self) -> set[str]:
         return set(self.template_counts.keys())
 
     def to_prompt_block(self) -> str:
-        """Render as a compact bulleted list for the system prompt."""
+        """Render as a compact bulleted list for the system prompt.
+
+        With a window, one sentence before the list says what "available" means; every
+        template line keeps its `- <name>: <n> available` shape, which the model and the
+        test stacks' scripted mock both read.
+        """
         if not self.template_counts:
             return "(no templates available)"
         lines: list[str] = []
+        if self.window is not None:
+            lines.append(window_sentence(self.window))
         for name, count in sorted(self.template_counts.items()):
             identity = self.template_identity.get(name)
             if identity and identity[0] != "unknown" and identity[1] != "unknown":
@@ -78,6 +106,14 @@ class InventorySummary:
             else:
                 lines.append(f"- {name}: {count} available")
         return "\n".join(lines)
+
+
+def window_sentence(window: GenerateWindow) -> str:
+    """The one sentence of the system prompt that says a windowed count's meaning."""
+    return (
+        "Available means free for the whole requested window, "
+        f"{window.start_time.isoformat()} to {window.end_time.isoformat()} (UTC)."
+    )
 
 
 async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
@@ -164,4 +200,128 @@ async def fetch_available_devices(
             resp.raise_for_status()
             return list(resp.json().get("items", []))
     except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+        raise _unavailable("candidates", exc) from exc
+
+
+def starts_within_grace(window: GenerateWindow, now: datetime) -> bool:
+    """Whether a booking of `window` would start now by reservations' rule: its start
+    is no more than RESERVATION_START_GRACE_SECONDS after `now` (the complement of
+    create's `is_future`, RES-CREATE-11)."""
+    return (window.start_time - now).total_seconds() <= settings.reservation_start_grace_seconds
+
+
+def offered_for_window(device: dict[str, Any], start_now: bool) -> bool:
+    """Whether a listed device's status now lets it be offered for the window."""
+    allowed = START_NOW_STATUSES if start_now else WINDOW_STATUSES
+    return device.get("status") in allowed
+
+
+async def _free_devices_of_template(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    template_id: str,
+    window: GenerateWindow,
+    start_now: bool,
+    want: int | None,
+) -> list[dict[str, Any]]:
+    """The template's devices that may be offered for `window`, in inventory order.
+
+    One `GET /devices` of up to WINDOW_SCAN_LIMIT `dut_only` devices with the caller's
+    JWT, filtered by status (`offered_for_window`), then reservations' availability in
+    chunks of AVAILABILITY_CHUNK; only devices answered free for the whole window are
+    kept. With `want`, stops asking once that many are found and returns that many.
+    """
+    base = settings.inventory_service_url.rstrip("/")
+    resp = await client.get(
+        f"{base}/devices",
+        params={"template_id": template_id, "dut_only": "true", "limit": WINDOW_SCAN_LIMIT},
+        headers=headers,
+    )
+    resp.raise_for_status()
+    items = resp.json().get("items", [])
+    if not isinstance(items, list):
+        raise TypeError("devices items is not a list")
+    offered = [d for d in items if offered_for_window(d, start_now)]
+    free: list[dict[str, Any]] = []
+    for start in range(0, len(offered), AVAILABILITY_CHUNK):
+        chunk = offered[start : start + AVAILABILITY_CHUNK]
+        free_ids = await free_device_ids(
+            client, headers, [str(d["id"]) for d in chunk], window.start_time, window.end_time
+        )
+        free.extend(d for d in chunk if str(d["id"]) in free_ids)
+        if want is not None and len(free) >= want:
+            return free[:want]
+    return free
+
+
+async def fetch_inventory_summary_for_window(
+    user_bearer_token: str, window: GenerateWindow, *, now: datetime | None = None
+) -> InventorySummary:
+    """The summary for a window (issue #1948, AI-GEN-18): one `/templates` call as in
+    `fetch_inventory_summary`, then per template the number of its devices that may be
+    offered for the window (`_free_devices_of_template`).
+
+    Raises InventoryUnavailableError when inventory cannot answer and
+    AvailabilityUnavailableError when reservations cannot; neither falls back to the
+    devices' status now.
+    """
+    start_now = starts_within_grace(window, now or datetime.now(timezone.utc))
+    headers = {"Authorization": f"Bearer {user_bearer_token}"}
+    base = settings.inventory_service_url.rstrip("/")
+    template_counts: dict[str, int] = {}
+    template_ids: dict[str, str] = {}
+    template_identity: dict[str, tuple[str, str]] = {}
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            t_resp = await client.get(
+                f"{base}/templates",
+                params={"template_type": "device", "limit": TEMPLATES_PAGE_SIZE},
+                headers=headers,
+            )
+            t_resp.raise_for_status()
+            templates = t_resp.json().get("items", [])
+
+            for tpl in templates:
+                tpl_id = tpl["id"]
+                tpl_name = tpl["name"]
+                free = await _free_devices_of_template(
+                    client, headers, tpl_id, window, start_now, want=None
+                )
+                template_counts[tpl_name] = len(free)
+                template_ids[tpl_name] = tpl_id
+                template_identity[tpl_name] = (
+                    tpl.get("vendor") or "unknown",
+                    tpl.get("model") or "unknown",
+                )
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise _unavailable("summary", exc) from exc
+
+    return InventorySummary(template_counts, template_ids, template_identity, window=window)
+
+
+async def fetch_free_devices(
+    user_bearer_token: str,
+    template_id: str,
+    count: int,
+    window: GenerateWindow,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Up to `count` of the template's devices that may be offered for `window`, in
+    inventory order (issue #1948, AI-RESOLVE-16): the resolver's candidates, drawn the
+    way the windowed summary counts.
+
+    Raises InventoryUnavailableError or AvailabilityUnavailableError, as the summary.
+    """
+    if count <= 0:
+        return []
+    start_now = starts_within_grace(window, now or datetime.now(timezone.utc))
+    headers = {"Authorization": f"Bearer {user_bearer_token}"}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            return await _free_devices_of_template(
+                client, headers, template_id, window, start_now, want=count
+            )
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise _unavailable("candidates", exc) from exc

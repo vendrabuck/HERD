@@ -408,6 +408,11 @@ _CONFIG_VERSIONS = ("inventory", "POST", "/devices/{device_id}/config-versions")
 _ENVELOPE = "envelope"
 FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
+        "services/ai-orchestrator/app/services/availability_client.py",
+        "free_device_ids",
+        'post POST f"{settings.reservations_service_url.rstrip("/")}/availability"',
+    ): ("bounded", (8300, "AVAILABILITY_CHUNK (200) device ids and two timestamps")),
+    (
         "services/ai-orchestrator/app/services/cabling_client.py",
         "fetch_pathfind_batch",
         'post POST f"{settings.cabling_service_url.rstrip("/")}/pathfind/batch"',

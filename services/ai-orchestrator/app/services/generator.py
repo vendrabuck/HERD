@@ -7,12 +7,16 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.config import settings
-from app.schemas.generate import ExtractedFile, GenerateResponse
+from app.schemas.generate import ExtractedFile, GenerateResponse, GenerateWindow
 from app.services.ai_client import (
     AI_PROVIDER_UNREACHABLE_DETAIL,
     AIClient,
     AIError,
     AIProviderUnavailableError,
+)
+from app.services.availability_client import (
+    AvailabilityUnavailableError,
+    AvailabilityWindowRefusedError,
 )
 from app.services.cabling_client import CablingUnavailableError, fetch_pathfind_batch
 from app.services.extractor import render_file_context
@@ -20,6 +24,7 @@ from app.services.inventory_client import (
     InventorySummary,
     InventoryUnavailableError,
     fetch_available_devices,
+    fetch_free_devices,
 )
 from app.services.llm_provider import Usage
 from app.services.resolver import (
@@ -59,6 +64,23 @@ INVENTORY_UNAVAILABLE_DETAIL = (
     "Could not read inventory; no topology was generated. Retry the request."
 )
 
+# Pinned 503 detail when reservations cannot say which devices are free over the
+# requested window (issue #1948, AI-GEN-19). Fails closed like the two above: the
+# summary and the resolver never fall back to the devices' status now, which would
+# offer a device a future booking already holds. No upstream text.
+AVAILABILITY_UNAVAILABLE_DETAIL = (
+    "Could not check device availability for the requested window; no topology was "
+    "generated. Retry the request."
+)
+
+# Pinned 422 detail when reservations refuses the availability request itself, a 400
+# or a 422 (issue #1948, AI-GEN-19): the request is wrong, so retrying cannot help and
+# the detail says to change the window instead. No upstream text.
+AVAILABILITY_WINDOW_REFUSED_DETAIL = (
+    "Reservations refused the requested window; no topology was generated. Change the "
+    "start or end time."
+)
+
 # Pinned 409 detail when no template the caller can see has an available
 # device (AI-GEN-4). The summary is read with the caller's own JWT, so for a
 # non-admin it covers only their device groups' devices; the text is true for
@@ -67,6 +89,21 @@ NO_AVAILABLE_TEMPLATES_DETAIL = (
     "No device templates with available devices that you can see. "
     "An administrator can add devices or give you access to a device group."
 )
+
+# The same 409 for a generation with a window (issue #1948): "available" means free
+# for the whole window there, so a fixed second sentence says to try another window
+# first; adding devices or access still helps, so it keeps that advice too.
+NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL = (
+    "No device templates with available devices that you can see. "
+    "Try another window, or an administrator can add devices or give you access to a "
+    "device group."
+)
+
+# The keys of a generation response the generator sets itself after validation:
+# the request's window (AI-GEN-20) and the uploads' summaries. A model answer's own
+# value for either is dropped before validation, so a malformed one can neither fail
+# the proposal nor decide the answer.
+GENERATOR_OWNED_KEYS = frozenset({"window", "file_summaries"})
 
 
 class GeneratorError(Exception):
@@ -150,7 +187,15 @@ async def generate_topology(
     ai: AIClient,
     user_bearer_token: str,
     extracted_files: list[ExtractedFile] | None = None,
+    window: GenerateWindow | None = None,
 ) -> tuple[GenerateResponse, Usage]:
+    """Propose, validate, and resolve a topology for `prompt`.
+
+    `window`, when given, is the half-open window the inventory summary was counted
+    over; the resolver draws its candidates over the same window (AI-RESOLVE-16) and
+    the response echoes it (AI-GEN-20). Without one, both read the devices AVAILABLE
+    now, as before issue #1948.
+    """
     extracted_files = extracted_files or []
     file_context = render_file_context(extracted_files)
     template_names = sorted(inventory.template_names)
@@ -160,7 +205,9 @@ async def generate_topology(
     # returns nothing usable, and the failure surfaces as an opaque empty
     # result (or a downstream 409 from _resolve_devices). Fail loudly instead.
     if not any(count > 0 for count in inventory.template_counts.values()):
-        raise GeneratorError(409, NO_AVAILABLE_TEMPLATES_DETAIL)
+        if window is None:
+            raise GeneratorError(409, NO_AVAILABLE_TEMPLATES_DETAIL)
+        raise GeneratorError(409, NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL)
 
     # Propose, schema-validate, inventory-validate, then resolve to concrete
     # devices, retrying with corrective feedback when the model produces a
@@ -182,6 +229,7 @@ async def generate_topology(
             file_context=file_context,
             template_names=template_names,
             total_usage=total_usage,
+            window=window,
         )
     except GeneratorError as e:
         # Issue #1034: carry what the failed request spent, so the route
@@ -193,6 +241,9 @@ async def generate_topology(
         {"filename": f.filename, "chars": len(f.text), "truncated": f.truncated}
         for f in extracted_files
     ]
+    # Set here, never read from the model's answer: the model's own `window` key was
+    # dropped before validation (GENERATOR_OWNED_KEYS), and the echo is the request's.
+    response.window = window
     return response, total_usage
 
 
@@ -205,6 +256,7 @@ async def _propose_until_valid(
     file_context: str,
     template_names: list[str],
     total_usage: Usage,
+    window: GenerateWindow | None = None,
 ) -> GenerateResponse:
     """The propose, validate, resolve, repair loop. Adds every provider call's
     usage to `total_usage` as it goes (the caller reads it on success and on
@@ -243,6 +295,8 @@ async def _propose_until_valid(
             logger.exception("ai_call_failed")
             raise GeneratorError(502, AI_CALL_FAILED_DETAIL) from e
 
+        if isinstance(raw, dict):
+            raw = {key: value for key, value in raw.items() if key not in GENERATOR_OWNED_KEYS}
         try:
             candidate = GenerateResponse.model_validate(raw)
         except ValidationError as e:
@@ -277,7 +331,7 @@ async def _propose_until_valid(
         # are not about the proposal at all and propagate untouched, which is
         # why they are not caught here.
         try:
-            await _resolve_devices(candidate, inventory, user_bearer_token)
+            await _resolve_devices(candidate, inventory, user_bearer_token, window)
         except TopologyUnconnectableError as e:
             if attempt >= max_repairs:
                 raise
@@ -408,8 +462,10 @@ async def _resolve_devices(
     response: GenerateResponse,
     inventory: InventorySummary,
     user_bearer_token: str,
+    window: GenerateWindow | None = None,
 ) -> None:
-    """Assign a concrete AVAILABLE device to every proposed role.
+    """Assign a concrete device to every proposed role: one AVAILABLE now, or, with a
+    `window`, one reservations answers free for the whole window (issue #1948).
 
     Mutates `response.devices[i].device` in place. Three steps:
 
@@ -445,11 +501,21 @@ async def _resolve_devices(
         # into a bogus "inventory shifted" 409 on a large proposal.
         wanted = max(len(indices), settings.ai_resolver_candidates_per_template)
         try:
-            devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
+            if window is None:
+                devices = await fetch_available_devices(user_bearer_token, template_id, wanted)
+            else:
+                devices = await fetch_free_devices(user_bearer_token, template_id, wanted, window)
         except InventoryUnavailableError as e:
             # Not about the proposal, so not repairable: it propagates out of
             # the repair loop untouched, like the cabling outage below.
             raise GeneratorError(503, INVENTORY_UNAVAILABLE_DETAIL) from e
+        except AvailabilityUnavailableError as e:
+            # Fails closed for the same reason (AI-GEN-19): never a fallback to
+            # the status now, never a repair.
+            raise GeneratorError(503, AVAILABILITY_UNAVAILABLE_DETAIL) from e
+        except AvailabilityWindowRefusedError as e:
+            # The request is wrong, not the proposal: not repairable either.
+            raise GeneratorError(422, AVAILABILITY_WINDOW_REFUSED_DETAIL) from e
         if len(devices) < len(indices):
             raise GeneratorError(
                 409,

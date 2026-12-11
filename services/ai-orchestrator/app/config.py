@@ -157,6 +157,18 @@ class Settings(HerdBaseSettings):
     # reports the proposal infeasible rather than running longer: a bounded
     # wrong answer the user can act on beats an unbounded request.
     ai_resolver_max_search_steps: int = Field(default=5000, ge=1)
+    # Reservations' start-now grace (RESERVATION_START_GRACE_SECONDS, the same
+    # variable reservations reads): a generation window starting within it of now
+    # offers only devices that are AVAILABLE now, since a create that starts now
+    # refuses an exclusive device in any other status (RES-CREATE-11, issue #1948).
+    reservation_start_grace_seconds: int = Field(default=300, ge=0)
+    # Reservations' other two window bounds, read from the same variables so a
+    # generate window a create would refuse is refused before anything is read,
+    # with the create's sentence (AI-GEN-1, issue #1948): the longest window
+    # (RES-CREATE-5) and how far ahead of now a start may be (RES-CREATE-19). 0
+    # disables either, as in reservations.
+    reservation_max_duration_seconds: int = Field(default=30 * 24 * 3600, ge=0)
+    reservation_max_start_ahead_seconds: int = Field(default=365 * 24 * 3600, ge=0)
 
     inventory_service_url: str = "http://inventory:8000"
     cabling_service_url: str = "http://cabling:8000"

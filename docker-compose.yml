@@ -1011,6 +1011,13 @@ services:
       AI_GENERATE_MAX_REPAIRS: ${AI_GENERATE_MAX_REPAIRS:-2}
       AI_RESOLVER_CANDIDATES_PER_TEMPLATE: ${AI_RESOLVER_CANDIDATES_PER_TEMPLATE:-8}
       AI_RESOLVER_MAX_SEARCH_STEPS: ${AI_RESOLVER_MAX_SEARCH_STEPS:-5000}
+      # Reservations' window bounds, read here too (issue #1948): a generation window
+      # starting within the grace offers only devices AVAILABLE now, and a window a
+      # create would refuse (a start before the grace or past the ahead bound, or
+      # longer than the duration cap) is refused before anything is read.
+      RESERVATION_START_GRACE_SECONDS: ${RESERVATION_START_GRACE_SECONDS:-300}
+      RESERVATION_MAX_DURATION_SECONDS: ${RESERVATION_MAX_DURATION_SECONDS:-2592000}
+      RESERVATION_MAX_START_AHEAD_SECONDS: ${RESERVATION_MAX_START_AHEAD_SECONDS:-31536000}
       AI_TLS_VERIFY: ${AI_TLS_VERIFY:-true}
       AI_CA_CERT: ${AI_CA_CERT:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
