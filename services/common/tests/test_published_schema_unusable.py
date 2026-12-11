@@ -192,6 +192,96 @@ def test_the_bound_decides_whose_recursion_it_is_on_both_sides():
         _judge(CYCLES["ref-to-root"], _nested(BOUND + 1))
 
 
+def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch):
+    """The suite's `_judgments_run_with_the_collector_off` fixture, on a judgment of
+    `{"$ref": "#"}`, which walks to the interpreter's recursion limit. Deep in the walk
+    a closed event loop is left waiting in a reference cycle and an object whose
+    finalizer raises is dropped; then, one frame above the deepest frame the
+    interpreter allows, the youngest generation's threshold is set to 1 and new lists
+    are made, which runs a collection at that frame when the collector is on. The
+    collector is off there and the loop is still waiting; the finalizer's ValueError
+    reached `sys.unraisablehook` during the walk; and each judgment leaves the
+    collector as it found it, on or off."""
+    import asyncio
+    import gc
+    import sys
+    import weakref
+
+    class AtTheLimit(Exception):
+        pass
+
+    class RaisesWhenFinalized:
+        def __del__(self):
+            raise ValueError("raised on purpose")
+
+    seen_there: list[bool] = []
+    waiting: list[weakref.ref] = []
+
+    def frames():
+        frame, count = sys._getframe(), 0
+        while frame is not None:
+            frame, count = frame.f_back, count + 1
+        return count
+
+    def one_frame_above_the_limit():
+        try:
+            one_frame_above_the_limit()
+        except RecursionError:
+            raise AtTheLimit from None
+        except AtTheLimit:
+            # Only builtins are called from here, and a builtin takes no frame.
+            seen_there.append(gc.isenabled())
+            thresholds = gc.get_threshold()
+            gc.set_threshold(1)
+            made: list[list] = []
+            while len(made) < 8:
+                made.append([])
+            gc.set_threshold(*thresholds)
+            seen_there.append(waiting[0]() is not None)
+
+    library_spend = device_config._spend
+
+    def spend(steps: int):
+        if not waiting and frames() > sys.getrecursionlimit() - 100:
+            loop = asyncio.new_event_loop()
+            loop.close()
+            cycle = {"loop": loop}
+            cycle["cycle"] = cycle
+            waiting.append(weakref.ref(loop))
+            del loop, cycle
+            RaisesWhenFinalized()
+            one_frame_above_the_limit()
+        library_spend(steps)
+
+    reported: list = []
+    monkeypatch.setattr(device_config, "_spend", spend)
+    monkeypatch.setattr(sys, "unraisablehook", reported.append)
+
+    def judge():
+        with pytest.raises(PublishedSchemaError) as exc:
+            validate_device_config_with_schema(
+                "Management", {"vlan": 10}, schema={"$ref": "#"}, role="r1"
+            )
+        assert str(exc.value) == "published schema could not judge the config (RecursionError)"
+
+    assert gc.isenabled()
+    judge()
+    assert seen_there == [False, True]
+    assert [(type(r.exc_value), str(r.exc_value)) for r in reported] == [
+        (ValueError, "raised on purpose")
+    ]
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        judge()
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+    gc.collect()
+    assert waiting[0]() is None
+    assert len(reported) == 1
+
+
 # A $ref the library cannot follow, or one that lands on something that is not a
 # schema: the library raises its own classes, each read as an unusable schema. A class
 # name is the only thing of the failure the message keeps.

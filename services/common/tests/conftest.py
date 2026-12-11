@@ -1,5 +1,6 @@
 import gc
 
+import jsonschema
 import pytest
 from herd_common import device_config
 
@@ -31,6 +32,33 @@ def _schema_clocks_stand_still(request, monkeypatch):
     if request.node.get_closest_marker("real_schema_clocks") is None:
         monkeypatch.setattr(device_config, "_cpu_clock", _still_clock)
         monkeypatch.setattr(device_config, "_read_cpu_clock", _still_clock)
+
+
+@pytest.fixture(autouse=True)
+def _judgments_run_with_the_collector_off(monkeypatch):
+    """Every judgment in this suite runs with the cyclic garbage collector off. The
+    schema library's walk runs inside `jsonschema.exceptions.best_match`, the call
+    both of `herd_common.device_config`'s judgments make (the published schema's and
+    the registry's), so the fixture wraps that name: the collector is turned off when
+    the walk starts and put back as it was when the walk ends, however it ends. Some
+    tests here judge to the interpreter's recursion limit (CFG-SCHEMA-5); no automatic
+    collection runs there, so no finalizer of garbage an earlier test left is called
+    where it gets no frame. A finalizer the walk itself sets off still runs, and its
+    exception still reaches `sys.unraisablehook`; garbage waits for the next
+    collection after the walk. Every test gets it, so a judgment of any shape needs
+    nothing of its own."""
+    library_best_match = jsonschema.exceptions.best_match
+
+    def best_match(*args, **kwargs):
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            return library_best_match(*args, **kwargs)
+        finally:
+            if was_enabled:
+                gc.enable()
+
+    monkeypatch.setattr(jsonschema.exceptions, "best_match", best_match)
 
 
 @pytest.fixture(autouse=True)
