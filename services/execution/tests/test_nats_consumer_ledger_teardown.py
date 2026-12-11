@@ -1050,3 +1050,66 @@ async def test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it(cre
         ).scalar_one()
     assert row.status == "RELEASED"
     assert (row.defined_switch_ids, row.created_switch_ids) == ([] if created else [SW_L2], [])
+
+
+# --- an L1 key holding an ACTIVE and a FAILED row (issue #2009) ---
+#
+# The active-pair index covers ACTIVE rows only, so one (reservation, switch, pair) key can
+# hold an ACTIVE row and a FAILED build beside it. Each case runs with each row written
+# first (the FAILED one also older with the smaller id), so no answer can come from the
+# order the rows were written in, which is the order SQLite answers an unordered SELECT.
+
+
+@pytest.mark.parametrize("active_first", [True, False], ids=["active-first", "failed-first"])
+async def test_l1_teardown_of_a_key_with_an_active_and_a_failed_row_disconnects_the_active_row(
+    active_first,
+):
+    """The release gate judges the ACTIVE row (the FAILED build beside it alone answers
+    that nothing is connected), so the disconnect is driven; when it fails, the failure is
+    written on the ACTIVE row, and the FAILED build (not parked: its key has an ACTIVE
+    row) is left exactly as it was. A successful disconnect is not run here: the ACTIVE
+    row's release then raises MultipleResultsFound on such a key, a separate decision."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    low = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    high = uuid.UUID("ffffffff-ffff-4fff-bfff-fffffffffffe")
+    rows = [("active", "ACTIVE", 0, None), ("failed", "FAILED", 2, "driver timeout")]
+    if not active_first:
+        rows.reverse()
+    ids = {}
+    async with TestSessionLocal() as s:
+        for (name, status, attempts, err), (at, row_id) in zip(
+            rows, [(t0, low), (t0 + timedelta(minutes=1), high)], strict=True
+        ):
+            s.add(
+                L1ConnectionAssignment(
+                    id=row_id,
+                    reservation_id=uuid.UUID(RES_ID),
+                    switch_device_id=uuid.UUID(SW_L1),
+                    port_a="0/0/1",
+                    port_b="0/0/2",
+                    status=status,
+                    intended="ACTIVE",
+                    attempts=attempts,
+                    last_error=err,
+                    created_at=at,
+                )
+            )
+            ids[name] = row_id
+        await s.commit()
+
+    execute_fn, calls = _recorder(fail={"disconnect_ports"})
+    await _teardown(execute_fn)
+
+    assert "disconnect_ports" in calls, "the gate answered nothing connected"
+    async with TestSessionLocal() as s:
+        active = await s.get(L1ConnectionAssignment, ids["active"])
+        failed = await s.get(L1ConnectionAssignment, ids["failed"])
+    assert (active.status, active.intended) == ("FAILED", "RELEASED")
+    assert (failed.status, failed.intended, failed.attempts, failed.last_error) == (
+        "FAILED",
+        "ACTIVE",
+        2,
+        "driver timeout",
+    )

@@ -60,6 +60,26 @@ PIN_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=RouteAssignment.status,
 KEY_PIN_ORDER = (PIN_STATUS_RANK, RouteAssignment.created_at.asc(), RouteAssignment.id.asc())
 
 
+def _key_pin_for_write(res_uuid: uuid.UUID, dev_uuid: uuid.UUID, row_id: uuid.UUID | None = None):
+    """The read of the one pin a key-based writer writes (issue #2008): the key's first
+    non-RELEASED pin in `KEY_PIN_ORDER` (or the pin `row_id` names), taken `FOR UPDATE`.
+
+    The row lock is held to the writer's commit or rollback (nothing on SQLite), so no
+    other writer moves the pin between this read and the write decided on it: a writer
+    that holds it commits first and the read then sees the pin as committed, and a pin
+    released meanwhile is not loaded. LIMIT 1 locks the one pin taken, not every live
+    pin of the key, so two writers of one key never wait on each other in two orders.
+    """
+    stmt = select(RouteAssignment).where(
+        RouteAssignment.reservation_id == res_uuid,
+        RouteAssignment.device_id == dev_uuid,
+        RouteAssignment.status != "RELEASED",
+    )
+    if row_id is not None:
+        stmt = stmt.where(RouteAssignment.id == row_id)
+    return stmt.order_by(*KEY_PIN_ORDER).limit(1).with_for_update()
+
+
 def _route_key(route: dict) -> str:
     return route_identity_key(
         route.get("destination"),
@@ -172,6 +192,10 @@ async def record_route_active(
     Issue #1987: with more than one FAILED pin for the key (or, frozen, more than one
     non-RELEASED one), the pin flipped or parked is the first in `KEY_PIN_ORDER`, the
     oldest; the others are left as they are.
+
+    Issue #2008: the frozen park reads its pin `FOR UPDATE` (`_key_pin_for_write`) and
+    holds the lock to its commit, so a pin released meanwhile is not loaded (a fresh row
+    records the park) and a writer holding the pin commits first.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -190,21 +214,9 @@ async def record_route_active(
 
     state = await get_wiring_state(db, res_uuid)
     if state is not None and state.frozen:
-        row = (
-            (
-                await db.execute(
-                    select(RouteAssignment)
-                    .where(
-                        RouteAssignment.reservation_id == res_uuid,
-                        RouteAssignment.device_id == dev_uuid,
-                        RouteAssignment.status != "RELEASED",
-                    )
-                    .order_by(*KEY_PIN_ORDER)
-                )
-            )
-            .scalars()
-            .first()
-        )
+        # Issue #2008: the pin parked is read under its row lock, held to the commit
+        # below (nothing on SQLite), so the park is written on the pin as read.
+        row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid))).scalars().first()
         if row is None:
             row = RouteAssignment(
                 reservation_id=res_uuid,
@@ -651,6 +663,49 @@ async def _record_route_failed_for_row(
     ).scalar_one_or_none()
 
 
+async def _write_key_pin_failure(
+    db: AsyncSession,
+    row: RouteAssignment,
+    values: dict,
+    intended: str,
+    res_uuid: uuid.UUID,
+    dev_uuid: uuid.UUID,
+) -> RouteAssignment | None:
+    """The write of record_route_failed's key path (issue #2008): one `UPDATE` matching
+    the pin's id and the status it was read in.
+
+    The pin was read under its row lock, so on PostgreSQL the status cannot have moved
+    and the compare matches. Where no row lock is taken (SQLite) a pin another writer
+    flipped (ACTIVE) or released since the read matches nothing: nothing is written,
+    the session is rolled back, the stale writer is logged as on the row-id path, and
+    the pin is answered as it stands.
+    """
+    row_id, status_read = row.id, row.status
+    result = await db.execute(
+        update(RouteAssignment)
+        .where(RouteAssignment.id == row_id, RouteAssignment.status == status_read)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if (result.rowcount or 0) != 1:
+        await db.rollback()
+        logger.warning(
+            "Ignoring stale L3 %s failure for switch %s, reservation %s: "
+            "row %s is no longer %s (a concurrent writer won)",
+            "build" if intended == "ACTIVE" else "release",
+            dev_uuid,
+            res_uuid,
+            row_id,
+            status_read,
+        )
+        return (
+            await db.execute(select(RouteAssignment).where(RouteAssignment.id == row_id))
+        ).scalar_one_or_none()
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
 async def record_route_failed(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
@@ -721,6 +776,19 @@ async def record_route_failed(
     written on the ACTIVE pin, whose routes are the ones installed. The FAILED pin is
     left as it is either way. Before #1987 the pin taken was whichever the database
     returned first.
+
+    Issue #2008, the key-based path: the pin is read `FOR UPDATE` (`_key_pin_for_write`)
+    and the lock is held to this call's commit or rollback, the record_l2_failed shape.
+    A writer that flips the pin ACTIVE or releases it either commits before the read,
+    which then sees the ACTIVE pin (a build failure changes nothing) or does not load the
+    released one (the failure is inserted on a fresh row, as for a key with no live pin),
+    or waits for this commit and then acts on the pin as written. The write itself is one
+    `UPDATE` matching the pin's id and the status it was read in, with the attempts added
+    in the statement (`_write_key_pin_failure`): where no row lock is taken (SQLite) a pin
+    that moved since the read is not written, the stale writer is logged, and the pin is
+    answered as it stands. Before #2008 the read took no lock and the write matched the
+    id only, so a pin flipped ACTIVE or released between the read and the commit was
+    written over with this failure's values.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -740,21 +808,9 @@ async def record_route_failed(
             holder_or_unclaimed=holder_or_unclaimed,
         )
 
-    row = (
-        (
-            await db.execute(
-                select(RouteAssignment)
-                .where(
-                    RouteAssignment.reservation_id == res_uuid,
-                    RouteAssignment.device_id == dev_uuid,
-                    RouteAssignment.status != "RELEASED",
-                )
-                .order_by(*KEY_PIN_ORDER)
-            )
-        )
-        .scalars()
-        .first()
-    )
+    # Issue #2008: the pin is read under its row lock and written by a compare-and-swap
+    # on the status it was read in (see the docstring).
+    row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid))).scalars().first()
     if row is not None:
         if row.status == "ACTIVE" and intended == "ACTIVE":
             logger.warning(
@@ -763,30 +819,28 @@ async def record_route_failed(
                 dev_uuid,
                 res_uuid,
             )
+            # Nothing is written: end the transaction so the row lock is not held.
+            await db.commit()
             return row
-        row.status = "FAILED"
+        values: dict = {
+            "status": "FAILED",
+            "intended": intended,
+            "attempts": func.coalesce(RouteAssignment.attempts, 0) + attempts,
+            "last_error": last_error,
+            # The drive this failure records is over, so release the claim (issue #817).
+            "claimed_until": None,
+        }
         if intended == "ACTIVE":
             # Issue #1501: decided in this UPDATE's own statement.
-            frozen_values = frozen_build_failure_values(
+            values |= frozen_build_failure_values(
                 RouteAssignment,
-                func.coalesce(RouteAssignment.attempts, 0) + attempts,
+                values["attempts"],
                 last_error=last_error,
                 frozen_last_error=TEARDOWN_PENDING_REMOVAL,
             )
-            row.intended = frozen_values["intended"]
-            row.attempts = frozen_values["attempts"]
-            row.last_error = frozen_values["last_error"]
-        else:
-            row.intended = intended
-            row.attempts = (row.attempts or 0) + attempts
-            row.last_error = last_error
-        # The drive this failure records is over, so release the claim (issue #817).
-        row.claimed_until = None
         if routes is not None:
-            row.routes = routes
-        await db.commit()
-        await db.refresh(row)
-        return row
+            values["routes"] = routes
+        return await _write_key_pin_failure(db, row, values, intended, res_uuid, dev_uuid)
 
     row = RouteAssignment(
         reservation_id=res_uuid,
@@ -835,18 +889,16 @@ async def release_route_membership(
     (a retry's pin, or a pin the terminal teardown parked); without it the key resolves
     to its first non-RELEASED pin in `KEY_PIN_ORDER`, the ACTIVE one when the key holds
     an ACTIVE and a FAILED pin. Either way exactly one pin is released.
+
+    Issue #2008: the pin is read `FOR UPDATE` (`_key_pin_for_write`, the
+    release_l2_membership shape) and the lock is held to this call's commit, so a pin
+    released meanwhile is not loaded (None, nothing written) and a writer holding the pin
+    commits first.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
 
-    stmt = select(RouteAssignment).where(
-        RouteAssignment.reservation_id == res_uuid,
-        RouteAssignment.device_id == dev_uuid,
-        RouteAssignment.status != "RELEASED",
-    )
-    if row_id is not None:
-        stmt = stmt.where(RouteAssignment.id == row_id)
-    row = (await db.execute(stmt.order_by(*KEY_PIN_ORDER))).scalars().first()
+    row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid, row_id))).scalars().first()
     if row is None:
         return None
     row.status = "RELEASED"

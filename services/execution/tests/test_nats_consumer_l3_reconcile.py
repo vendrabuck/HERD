@@ -2966,3 +2966,57 @@ async def test_drive_time_revalidation_judges_a_route_against_the_declared_vrfs(
             "ACTIVE",
             refusal,
         )
+
+
+# --- a key-based failure write racing the retry tick (issue #2008) ---
+
+
+async def test_a_failed_provision_whose_pin_the_tick_flips_active_after_its_read_stays_active():
+    """The consumer's provision of a FAILED build pin fails and records it by key; right
+    after that write reads the pin (under its row lock, FOR UPDATE), the retry tick drives
+    the same pin successfully and flips it ACTIVE. The failure then writes nothing: the
+    pin stays ACTIVE with no reason and the attempts the tick left, as the retry's routes
+    are on the switch. SQLite takes no row lock, so it is the write's compare on the
+    status it read that refuses here; on PostgreSQL the tick's flip waits for the lock
+    (test_wiring_ledger_key_writes_live_pg.py). Before #2008 the failure's reason and
+    attempts were written on the ACTIVE pin."""
+    from app.services import route_service
+
+    intent = {SW_L3: [_intent_route(ROUTE_A, "eth1")]}
+    fail_fn, _calls = _l3_recorder(fail={"configure_route"})
+    await _reconcile(L3_WIRES, fork_version=1, execute_fn=fail_fn, l3_routes=intent)
+    [pin] = await _rows()
+    assert (pin.status, pin.intended) == ("FAILED", "ACTIVE")
+    attempts_before = pin.attempts
+
+    real = route_service.record_route_failed
+    tick: dict = {}
+
+    async def _failure_write_with_the_tick_after_its_read(db, *args, **kwargs):
+        if kwargs.get("row_id") is None and not tick:
+            real_execute = db.execute
+
+            async def _execute(statement, *a, **k):
+                result = await real_execute(statement, *a, **k)
+                if getattr(statement, "_for_update_arg", None) is not None and not tick:
+                    ok_fn, ok_calls = _l3_recorder()
+                    tick["stats"] = await _retry_tick(ok_fn, l3_routes=intent)
+                    tick["calls"] = ok_calls
+                return result
+
+            db.execute = _execute
+        return await real(db, *args, **kwargs)
+
+    fail_fn, calls = _l3_recorder(fail={"configure_route"})
+    with patch.object(
+        route_service, "record_route_failed", new=_failure_write_with_the_tick_after_its_read
+    ):
+        await _reconcile(L3_WIRES, fork_version=2, execute_fn=fail_fn, l3_routes=intent)
+
+    assert ("configure_route", ROUTE_A) in calls, "the consumer's provision was driven"
+    assert tick, "the failure write never read its pin FOR UPDATE"
+    assert ("configure_route", ROUTE_A) in tick["calls"], "the tick drove the pin"
+    [pin] = await _rows()
+    assert (pin.status, pin.intended, pin.last_error) == ("ACTIVE", "ACTIVE", None)
+    assert [r["destination"] for r in pin.routes] == [ROUTE_A]
+    assert pin.attempts == attempts_before

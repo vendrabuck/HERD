@@ -12,7 +12,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +45,47 @@ FROZEN_BUILD_PENDING_RELEASE = "connect landed after wiring freeze; pending rele
 # to intended RELEASED and is disconnected, and, should that fail, the release-direction
 # retry channels (which run while frozen) finish it. Outside the non-retryable prefixes.
 TEARDOWN_PENDING_DISCONNECT = "reservation ended; pending disconnect"
+
+# Issue #2009, the route_service.KEY_PIN_ORDER shape for L1: the one order the live rows
+# of an L1 key (reservation, switch, canonical port pair) are ranked in wherever a reader
+# or a key-based writer takes one of them. The active-pair index covers ACTIVE rows only,
+# so one key can hold an ACTIVE and a FAILED row, or two FAILED rows; this order decides
+# which one is meant: the ACTIVE row, then a FAILED row, then a row in any other status,
+# by an explicit rank rather than the string order of the status names; rows of one rank
+# oldest first by `created_at`, then by `id`, which is unique, so the same row is taken
+# on every run.
+ROW_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=L1ConnectionAssignment.status, else_=2)
+KEY_ROW_ORDER = (
+    ROW_STATUS_RANK,
+    L1ConnectionAssignment.created_at.asc(),
+    L1ConnectionAssignment.id.asc(),
+)
+
+
+def _key_rows(res_uuid: uuid.UUID, switch_uuid: uuid.UUID, port_a: str, port_b: str):
+    """The WHERE clauses of one L1 key's live (non-RELEASED) rows; ports canonical."""
+    return (
+        L1ConnectionAssignment.reservation_id == res_uuid,
+        L1ConnectionAssignment.switch_device_id == switch_uuid,
+        L1ConnectionAssignment.port_a == port_a,
+        L1ConnectionAssignment.port_b == port_b,
+        L1ConnectionAssignment.status != "RELEASED",
+    )
+
+
+def _key_row_for_write(res_uuid: uuid.UUID, switch_uuid: uuid.UUID, port_a: str, port_b: str):
+    """The read of the one row an L1 key-based writer writes (issue #2008): the key's
+    first live row in `KEY_ROW_ORDER`, taken `FOR UPDATE` (nothing on SQLite) and held to
+    the writer's commit or rollback, so no other writer moves it between the read and the
+    write decided on it, and a row released meanwhile is not loaded. LIMIT 1 locks only
+    the row taken (route_service._key_pin_for_write)."""
+    return (
+        select(L1ConnectionAssignment)
+        .where(*_key_rows(res_uuid, switch_uuid, port_a, port_b))
+        .order_by(*KEY_ROW_ORDER)
+        .limit(1)
+        .with_for_update()
+    )
 
 
 def canonical_port_pair(port_a: str, port_b: str) -> tuple[str, str]:
@@ -231,19 +272,22 @@ async def release_l1_connection(
     not confirm success (intended RELEASED), reattempted through the retry
     channel; a successful reattempt flips it RELEASED in place, the release-side
     mirror of record_l1_connect's reusable-FAILED flip for the build direction.
+
+    Issue #2008: the row is read `FOR UPDATE` and the lock is held to the commit. The
+    read takes the key's one live row (`scalar_one_or_none`, no order): on a key holding
+    two live rows it raises MultipleResultsFound, a separate decision left out of #2009.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
     ca, cb = canonical_port_pair(port_a, port_b)
 
+    # Issue #2008: read under the row lock (nothing on SQLite), held to the commit below,
+    # the release_l2_membership shape: a row released meanwhile is not loaded, and a
+    # writer holding the row commits first.
     result = await db.execute(
-        select(L1ConnectionAssignment).where(
-            L1ConnectionAssignment.reservation_id == res_uuid,
-            L1ConnectionAssignment.switch_device_id == switch_uuid,
-            L1ConnectionAssignment.port_a == ca,
-            L1ConnectionAssignment.port_b == cb,
-            L1ConnectionAssignment.status != "RELEASED",
-        )
+        select(L1ConnectionAssignment)
+        .where(*_key_rows(res_uuid, switch_uuid, ca, cb))
+        .with_for_update()
     )
     row = result.scalar_one_or_none()
     if row is None:
@@ -289,16 +333,19 @@ async def _find_reusable_failed(
     """This reservation's non-RELEASED (FAILED) row for a pair, if any.
 
     The candidate a successful (re)connect flips to ACTIVE in place. RELEASED rows
-    are excluded so a torn-down cross-connect is never resurrected.
+    are excluded so a torn-down cross-connect is never resurrected. Of two FAILED rows
+    the first in `KEY_ROW_ORDER`, the oldest (issue #2009).
     """
     result = await db.execute(
-        select(L1ConnectionAssignment).where(
+        select(L1ConnectionAssignment)
+        .where(
             L1ConnectionAssignment.reservation_id == reservation_id,
             L1ConnectionAssignment.switch_device_id == switch_uuid,
             L1ConnectionAssignment.port_a == port_a,
             L1ConnectionAssignment.port_b == port_b,
             L1ConnectionAssignment.status == "FAILED",
         )
+        .order_by(*KEY_ROW_ORDER)
     )
     return result.scalars().first()
 
@@ -320,16 +367,14 @@ async def _park_frozen_build(
     disconnect. attempts are NOT incremented: the release direction has not failed yet,
     and inflating the counter would push the pending disconnect toward the auto-retry
     cap for no reason. Ports arrive already canonical from record_l1_connect.
+
+    The row parked is the key's first live row in `KEY_ROW_ORDER` (issue #2009), read
+    `FOR UPDATE` and held to the commit (issue #2008, `_key_row_for_write`); a row
+    released meanwhile is not loaded, and a fresh row records the park.
     """
-    result = await db.execute(
-        select(L1ConnectionAssignment).where(
-            L1ConnectionAssignment.reservation_id == res_uuid,
-            L1ConnectionAssignment.switch_device_id == switch_uuid,
-            L1ConnectionAssignment.port_a == port_a,
-            L1ConnectionAssignment.port_b == port_b,
-            L1ConnectionAssignment.status != "RELEASED",
-        )
-    )
+    # Issue #2008: the row parked is the key's first live row in KEY_ROW_ORDER (#2009),
+    # read under its row lock and held to the commit below.
+    result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, port_a, port_b))
     row = result.scalars().first()
     if row is None:
         row = L1ConnectionAssignment(
@@ -627,18 +672,17 @@ async def pair_needs_release(
     a release-direction retry a silent no-op, never reaching the driver. A FAILED
     row whose intended is ACTIVE (a build that never connected) is correctly
     excluded: there is nothing live to release.
+
+    The row judged is the key's first live row in `KEY_ROW_ORDER` (issue #2009), so a
+    key holding an ACTIVE row answers true whatever FAILED row it also holds.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
     ca, cb = canonical_port_pair(port_a, port_b)
     result = await db.execute(
-        select(L1ConnectionAssignment.status, L1ConnectionAssignment.intended).where(
-            L1ConnectionAssignment.reservation_id == res_uuid,
-            L1ConnectionAssignment.switch_device_id == switch_uuid,
-            L1ConnectionAssignment.port_a == ca,
-            L1ConnectionAssignment.port_b == cb,
-            L1ConnectionAssignment.status != "RELEASED",
-        )
+        select(L1ConnectionAssignment.status, L1ConnectionAssignment.intended)
+        .where(*_key_rows(res_uuid, switch_uuid, ca, cb))
+        .order_by(*KEY_ROW_ORDER)
     )
     row = result.first()
     if row is None:
@@ -860,6 +904,16 @@ async def record_l1_failed(
     frozen reservation. `last_error` keeps the failure's own reason. A pinned-reason
     failure, a release failure, and every write on a reservation that is not frozen
     are unchanged. The row-id path is unchanged.
+
+    Issue #2008, the key-based path, the record_route_failed rule: the key's first live
+    row in `KEY_ROW_ORDER` (#2009) is read `FOR UPDATE` and the lock is held to this
+    call's commit or rollback, so a writer that flips the row ACTIVE or releases it
+    either commits before the read (an ACTIVE row then meets the guard above; a released
+    row is not loaded and the failure is inserted on a fresh row) or waits for this
+    commit. The write is one `UPDATE` matching the row's id and the status it was read in,
+    with the attempts added and an unset physical connection filled in the statement:
+    where no row lock is taken (SQLite) a row that moved since the read is not written,
+    the stale writer is logged, and the row is answered as it stands.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -890,15 +944,9 @@ async def record_l1_failed(
     # cannot load, #1199) cannot be driven, and stays as before.
     frozen_parks = intended == "ACTIVE" and is_retryable_failure(last_error)
 
-    result = await db.execute(
-        select(L1ConnectionAssignment).where(
-            L1ConnectionAssignment.reservation_id == res_uuid,
-            L1ConnectionAssignment.switch_device_id == switch_uuid,
-            L1ConnectionAssignment.port_a == ca,
-            L1ConnectionAssignment.port_b == cb,
-            L1ConnectionAssignment.status != "RELEASED",
-        )
-    )
+    # Issue #2008: the row is read under its row lock and written by a compare-and-swap
+    # on the status it was read in (see the docstring).
+    result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
     row = result.scalars().first()
     if row is not None:
         if row.status == "ACTIVE" and intended == "ACTIVE":
@@ -925,27 +973,57 @@ async def record_l1_failed(
                 cb,
                 res_uuid,
             )
+            # Nothing is written: end the transaction so the row lock is not held.
+            await db.commit()
             return row
-        row.status = "FAILED"
+        values: dict = {
+            "status": "FAILED",
+            "intended": intended,
+            "attempts": func.coalesce(L1ConnectionAssignment.attempts, 0) + attempts,
+            "last_error": last_error,
+            # The drive this failure records is over, so release the claim (issue #817).
+            "claimed_until": None,
+        }
         if frozen_parks:
             # Issue #1501: decided in this UPDATE's own statement.
-            frozen_values = frozen_build_failure_values(
-                L1ConnectionAssignment,
-                func.coalesce(L1ConnectionAssignment.attempts, 0) + attempts,
+            values |= frozen_build_failure_values(L1ConnectionAssignment, values["attempts"])
+        if physical_connection_id:
+            # Filled only while the row records none.
+            values["physical_connection_id"] = func.coalesce(
+                L1ConnectionAssignment.physical_connection_id, _as_uuid(physical_connection_id)
             )
-            row.intended = frozen_values["intended"]
-            row.attempts = frozen_values["attempts"]
-        else:
-            row.intended = intended
-            row.attempts = (row.attempts or 0) + attempts
-        row.last_error = last_error
-        # The drive this failure records is over, so release the claim (issue #817).
-        row.claimed_until = None
-        if physical_connection_id and row.physical_connection_id is None:
-            row.physical_connection_id = _as_uuid(physical_connection_id)
+        row_id, status_read = row.id, row.status
+        result = await db.execute(
+            update(L1ConnectionAssignment)
+            .where(
+                L1ConnectionAssignment.id == row_id,
+                L1ConnectionAssignment.status == status_read,
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        if (result.rowcount or 0) != 1:
+            # Issue #2008: the row moved since the read (only where no row lock is
+            # taken): nothing is written, and the row is answered as it stands.
+            await db.rollback()
+            logger.warning(
+                "Ignoring stale L1 %s failure for switch %s pair (%s, %s), reservation %s: "
+                "row %s is no longer %s (a concurrent writer won)",
+                "build" if intended == "ACTIVE" else "release",
+                switch_uuid,
+                ca,
+                cb,
+                res_uuid,
+                row_id,
+                status_read,
+            )
+            return (
+                await db.execute(
+                    select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == row_id)
+                )
+            ).scalar_one_or_none()
         await db.commit()
-        if frozen_parks:
-            await db.refresh(row)
+        await db.refresh(row)
         return row
 
     row = L1ConnectionAssignment(
