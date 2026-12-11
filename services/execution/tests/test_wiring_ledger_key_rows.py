@@ -66,8 +66,10 @@ async def setup_db():
 
 RES = uuid.uuid4()
 RES_2 = uuid.uuid4()
+RES_3 = uuid.uuid4()
 SW = uuid.uuid4()
 SW_2 = uuid.uuid4()
+SW_3 = uuid.uuid4()
 CA, CB = "1/1", "1/2"
 PORT = "0/0/1"
 ROUTES = [{"destination": "10.1.0.0/24", "next_hop": "192.0.2.1", "interface": "eth1"}]
@@ -216,6 +218,11 @@ class _Ledger:
                 return await self.insert(res, sw, status)
             finally:
                 self.va = saved
+        if self.layer == "l3" and status == "FAILED":
+            # One key holds one live pin (issue #2007, `uq_route_live_per_res_device`):
+            # the FAILED foreign pin goes on a key of its own, still another
+            # reservation on the same switch, or the same reservation on another switch.
+            res, sw = (RES_3, sw) if res == RES_2 else (res, SW_3)
         return await self.insert(res, sw, status)
 
     async def row(self, name_or_id) -> tuple:

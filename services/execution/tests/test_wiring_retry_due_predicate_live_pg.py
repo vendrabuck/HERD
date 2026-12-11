@@ -659,7 +659,12 @@ async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory
     out, the plan of the rows the read counts reaches each ledger through its
     `ix_<table>_unreleased_reservation` index, so Postgres proves the read's status
     test implies each index's predicate. With sequential scans allowed the planner may
-    still prefer them on a small table; that is its cost choice, not a missing index."""
+    still prefer them on a small table; that is its cost choice, not a missing index.
+
+    `route_assignments` has a second index of that predicate leading with
+    `reservation_id` since issue #2007, the one-live-pin unique index
+    `uq_route_live_per_res_device` (migration 0028), and the planner may take either;
+    both prove the read's status test implies the predicate."""
     now = datetime.now(timezone.utc)
     cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER
     sql = str(
@@ -673,5 +678,8 @@ async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory
             plan = "\n".join(row[0] for row in (await db.execute(text(f"EXPLAIN {sql}"))).all())
         finally:
             await db.rollback()
+    either = {"route_assignments": "uq_route_live_per_res_device"}
     for _, model in frozen_wiring.LAYERS:
-        assert f"ix_{model.__tablename__}_unreleased_reservation" in plan, plan
+        table = model.__tablename__
+        served = {f"ix_{table}_unreleased_reservation", either.get(table)} - {None}
+        assert any(name in plan for name in served), plan

@@ -9,22 +9,26 @@ from app.database import Base
 
 _schema = settings.db_schema or None
 
-# Partial-unique index: at most one ACTIVE route assignment per
-# (reservation, L3 switch). The predicate is ACTIVE-only so RELEASED rows from
-# earlier reservations on the same switch never block a new assignment. This is
-# the DB-level guard that makes record_route_active idempotent under concurrent NATS
-# redelivery: the second insert trips IntegrityError and the service re-reads
-# the winner's row, so one reservation can never pin two route sets for one
-# switch. Declared here (not only in the migration) so Base.metadata.create_all
-# builds it for the SQLite unit-test DB. SQLite and Postgres both honor partial
+# Partial-unique index (issue #2007, WIRE-LEDGER-3): at most one live route pin, one
+# row that is not RELEASED, per (reservation, L3 switch). RELEASED rows are the audit
+# trail and never block a new pin. This is the database's guard of the invariant every
+# writer keeps (a FAILED pin is flipped or written in place, a new row is inserted only
+# when the key holds no live pin): an insert that loses a race to another writer's
+# insert of the key, whatever the status of either, is refused (SQLSTATE 23505), and
+# each insert branch in route_service rolls back and goes through its update branch
+# against the winner. It replaced `uq_route_active_per_res_device`, which covered
+# ACTIVE rows only and so let a key hold an ACTIVE and a FAILED pin, or two FAILED
+# pins (migration 0028 settles such keys before it builds this index). Declared here
+# (not only in the migration) so Base.metadata.create_all builds it for a fresh
+# install and for the SQLite unit-test DB; SQLite and Postgres both enforce partial
 # unique indexes.
-_active_route_unique = Index(
-    "uq_route_active_per_res_device",
+_live_route_unique = Index(
+    "uq_route_live_per_res_device",
     "reservation_id",
     "device_id",
     unique=True,
-    sqlite_where=text("status = 'ACTIVE'"),
-    postgresql_where=text("status = 'ACTIVE'"),
+    sqlite_where=text("status <> 'RELEASED'"),
+    postgresql_where=text("status <> 'RELEASED'"),
 )
 
 # Partial index for the retry tick's frozen-wiring warning (issue #1501,
@@ -75,9 +79,9 @@ class RouteAssignment(Base):
 
     __tablename__ = "route_assignments"
     __table_args__ = (
-        (_active_route_unique, _unreleased_route_reservation, {"schema": _schema})
+        (_live_route_unique, _unreleased_route_reservation, {"schema": _schema})
         if _schema
-        else (_active_route_unique, _unreleased_route_reservation)
+        else (_live_route_unique, _unreleased_route_reservation)
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

@@ -13,6 +13,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from herd_common.db_refusal import UNIQUE_VIOLATION, sqlstate_of
 from herd_common.l3_route_identity import route_identity_key
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -48,9 +49,12 @@ FROZEN_PROVISION_PENDING_REMOVAL = "routes landed after wiring freeze; pending r
 TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
 
 # Issue #1987: the one order a key's (reservation, switch) pins are ranked in wherever a
-# reader or a key-based writer takes one of them. One key can hold an ACTIVE and a
-# FAILED pin at once (the one-pin index covers ACTIVE rows only), and this order decides
-# which one is meant: the ACTIVE pin, then a FAILED pin, then a pin in any other status,
+# reader or a key-based writer takes one of them. Before issue #2007 one key could hold
+# an ACTIVE and a FAILED pin at once (the one-pin index covered ACTIVE rows only); since
+# then `uq_route_live_per_res_device` holds a key to one live pin and migration 0028
+# settled the keys that held more, so every pick below meets at most one pin. The order
+# is kept as it was, and decides which one is meant should a key ever hold more than
+# one: the ACTIVE pin, then a FAILED pin, then a pin in any other status,
 # by an explicit rank rather than the string order of the status names, so a status
 # added or renamed later cannot reorder ACTIVE and FAILED. Pins of one rank go oldest
 # first (`created_at`, the order every reservation listing here uses), then by `id`,
@@ -58,6 +62,55 @@ TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
 # one second (SQLite's clock) or in one transaction (Postgres's `now()`).
 PIN_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=RouteAssignment.status, else_=2)
 KEY_PIN_ORDER = (PIN_STATUS_RANK, RouteAssignment.created_at.asc(), RouteAssignment.id.asc())
+
+# Issue #2007: how many times one call of an insert writer (`record_route_active`,
+# `record_route_failed` by key) decides and writes before it gives up. A key holds at
+# most one live pin (`uq_route_live_per_res_device`, WIRE-LEDGER-3), so an insert is
+# refused only when another writer committed a live pin of the key after this call
+# read the key; the call then goes round once more and finds that pin, which it writes
+# through its update branch, so a second refusal needs that pin released and yet
+# another pin inserted between the two reads. Each refusal is a concurrent writer's
+# commit; nothing here waits or sleeps.
+LIVE_PIN_INSERT_ATTEMPTS = 3
+
+# What one round of an insert writer answers when the one-live-pin index refused its
+# insert (#2007): the session is rolled back and the writer goes round again.
+_INSERT_REFUSED = object()
+
+
+class LivePinInsertRefused(RuntimeError):
+    """Every one of `LIVE_PIN_INSERT_ATTEMPTS` inserts of a call was refused by the
+    one-live-pin index (issue #2007). The session is rolled back and nothing was
+    written; the caller's pass fails as on any database error (the consumer's message
+    is redelivered, a retry pass logs the batch failure)."""
+
+
+async def _insert_live_pin(db: AsyncSession, row: RouteAssignment) -> bool:
+    """Add `row` and commit (issue #2007). True when the row was committed. False when
+    the one-live-pin index refused it (SQLSTATE 23505, `herd_common.db_refusal`): the
+    session is rolled back, so the transaction PostgreSQL aborted is ended and the row
+    is not written, and the caller reads the key again to find the winner. Any other
+    refusal is rolled back and raised.
+
+    The L1 and L2 ACTIVE inserts' pattern for their unique indexes (WIRE-LEDGER-3): the
+    whole transaction is rolled back, not a savepoint, so no write of this call
+    survives a refusal. Every caller here has written nothing before its insert."""
+    dev_uuid, res_uuid = row.device_id, row.reservation_id
+    db.add(row)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if sqlstate_of(exc) != UNIQUE_VIOLATION:
+            raise
+        logger.info(
+            "L3 route pin insert for switch %s, reservation %s lost to a concurrent "
+            "writer's live pin; writing on that pin instead",
+            dev_uuid,
+            res_uuid,
+        )
+        return False
+    return True
 
 
 def _key_pin_for_write(res_uuid: uuid.UUID, dev_uuid: uuid.UUID, row_id: uuid.UUID | None = None):
@@ -154,8 +207,9 @@ async def record_route_active(
 
     Idempotent under redelivery, mirroring record_l2_membership_active: an existing
     ACTIVE row for (reservation, device) short-circuits and returns it, and a concurrent
-    provision that pinned the switch first trips the active-unique index, whereupon we
-    roll back and return the winner's row. A prior non-RELEASED FAILED row for this
+    provision that pinned the switch first trips the one-live-pin index, whereupon we
+    roll back and go round again (see issue #2007 below), which returns the winner's
+    row. A prior non-RELEASED FAILED row for this
     reservation's switch is flipped ACTIVE in place, and its `routes` are SET to the
     `routes` argument (ADR 0014 phase 3, issue #34): for a config-derived switch this
     is a no-op, since the only caller of a reattempt for one of those always re-passes
@@ -196,10 +250,36 @@ async def record_route_active(
     Issue #2008: the frozen park reads its pin `FOR UPDATE` (`_key_pin_for_write`) and
     holds the lock to its commit, so a pin released meanwhile is not loaded (a fresh row
     records the park) and a writer holding the pin commits first.
+
+    Issue #2007: both inserts, the ACTIVE pin and the frozen park's fresh row, are
+    refused by the one-live-pin index (`uq_route_live_per_res_device`, WIRE-LEDGER-3)
+    when another writer committed a live pin of the key, ACTIVE or FAILED, after this
+    call read the key. The session is rolled back and the whole decision runs again
+    against that pin, as if it had been there before the first read: an ACTIVE pin is
+    returned unchanged, a FAILED pin is flipped ACTIVE by the compare-and-swap below (or,
+    frozen, parked with this provision's routes added). At most
+    `LIVE_PIN_INSERT_ATTEMPTS` rounds; then `LivePinInsertRefused` is raised, nothing
+    written. Before #2007 the index covered ACTIVE pins only, so an ACTIVE insert beside
+    a concurrent writer's FAILED pin was not refused and left the key with two live pins,
+    and a refused ACTIVE insert answered None when the winner was FAILED.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
+    for _ in range(LIVE_PIN_INSERT_ATTEMPTS):
+        row = await _record_route_active_once(db, res_uuid, dev_uuid, routes)
+        if row is not _INSERT_REFUSED:
+            return row
+    raise LivePinInsertRefused("route pin insert refused on every attempt")
 
+
+async def _record_route_active_once(
+    db: AsyncSession,
+    res_uuid: uuid.UUID,
+    dev_uuid: uuid.UUID,
+    routes: list[dict],
+) -> RouteAssignment | None | object:
+    """One round of `record_route_active` (see its docstring): the row it answers, or
+    `_INSERT_REFUSED` when its insert was refused and the session rolled back."""
     existing = (
         await db.execute(
             select(RouteAssignment).where(
@@ -227,7 +307,10 @@ async def record_route_active(
                 attempts=0,
                 last_error=FROZEN_PROVISION_PENDING_REMOVAL,
             )
-            db.add(row)
+            # Issue #2007: refused when another writer committed a live pin of the
+            # key since the read; the next round parks that pin.
+            if not await _insert_live_pin(db, row):
+                return _INSERT_REFUSED
         else:
             # Keep the row's existing pinned routes on a flip, widened by the routes
             # this provision just configured (issue #1001): the release channel must
@@ -240,7 +323,7 @@ async def record_route_active(
             row.last_error = FROZEN_PROVISION_PENDING_REMOVAL
             # This write finalizes the row for the release channel (issue #817).
             row.claimed_until = None
-        await db.commit()
+            await db.commit()
         await db.refresh(row)
         logger.warning(
             "Route provision for frozen reservation %s landed on switch %s; "
@@ -315,20 +398,11 @@ async def record_route_active(
         status="ACTIVE",
         intended="ACTIVE",
     )
-    db.add(row)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        return (
-            await db.execute(
-                select(RouteAssignment).where(
-                    RouteAssignment.reservation_id == res_uuid,
-                    RouteAssignment.device_id == dev_uuid,
-                    RouteAssignment.status == "ACTIVE",
-                )
-            )
-        ).scalar_one_or_none()
+    # Issue #2007: refused when another writer committed a live pin of the key, ACTIVE
+    # or FAILED, since the reads above; the next round returns an ACTIVE winner
+    # unchanged and flips a FAILED one by the compare-and-swap.
+    if not await _insert_live_pin(db, row):
+        return _INSERT_REFUSED
     await db.refresh(row)
     logger.info(
         "Pinned %d route(s) ACTIVE for L3 switch %s in reservation %s",
@@ -789,6 +863,17 @@ async def record_route_failed(
     answered as it stands. Before #2008 the read took no lock and the write matched the
     id only, so a pin flipped ACTIVE or released between the read and the commit was
     written over with this failure's values.
+
+    Issue #2007, the key-based path: the insert for a key with no live pin is refused by
+    the one-live-pin index (`uq_route_live_per_res_device`, WIRE-LEDGER-3) when another
+    writer committed a live pin of the key after the read: a provision's ACTIVE pin, a
+    frozen park, or another failure's FAILED pin, including the one WIRE-LEDGER-19
+    describes, where two failure writes waited on one pin that was then released and
+    both read no pin. The session is rolled back and the read runs again: the winner is
+    taken under its lock and the failure is written on it as above (a build failure over
+    an ACTIVE pin writes nothing). At most `LIVE_PIN_INSERT_ATTEMPTS` rounds; then
+    `LivePinInsertRefused` is raised, nothing written. Before #2007 such an insert was
+    not refused and the key was left with two live pins.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -808,6 +893,27 @@ async def record_route_failed(
             holder_or_unclaimed=holder_or_unclaimed,
         )
 
+    for _ in range(LIVE_PIN_INSERT_ATTEMPTS):
+        row = await _record_route_failed_by_key_once(
+            db, res_uuid, dev_uuid, routes, attempts, last_error, intended
+        )
+        if row is not _INSERT_REFUSED:
+            return row
+    raise LivePinInsertRefused("route pin insert refused on every attempt")
+
+
+async def _record_route_failed_by_key_once(
+    db: AsyncSession,
+    res_uuid: uuid.UUID,
+    dev_uuid: uuid.UUID,
+    routes: list[dict] | None,
+    attempts: int,
+    last_error: str | None,
+    intended: str,
+) -> RouteAssignment | None | object:
+    """One round of `record_route_failed`'s key path (see its docstring): the row it
+    answers, or `_INSERT_REFUSED` when its insert was refused and the session rolled
+    back."""
     # Issue #2008: the pin is read under its row lock and written by a compare-and-swap
     # on the status it was read in (see the docstring).
     row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid))).scalars().first()
@@ -863,8 +969,11 @@ async def record_route_failed(
         row.intended = frozen_values["intended"]
         row.attempts = frozen_values["attempts"]
         row.last_error = frozen_values["last_error"]
-    db.add(row)
-    await db.commit()
+    # Issue #2007: refused when another writer committed a live pin of the key since the
+    # read; the next round reads that pin and writes this failure on it (or, for a build
+    # failure over an ACTIVE pin, nothing).
+    if not await _insert_live_pin(db, row):
+        return _INSERT_REFUSED
     await db.refresh(row)
     return row
 
