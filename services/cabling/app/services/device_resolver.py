@@ -12,9 +12,11 @@ bound (OPS-VALID-10), so they are sent in batches whose JSON body stays under
 (issue #1466): no import can make inventory refuse a batch for its size. A name
 longer than a device name may be (`DEVICE_NAME_MAX_LENGTH`), or one holding a NUL
 character (which no database column takes, so no device name holds one), cannot name a
-device, so it is not sent and stays unresolved.
+device, so it is not sent and stays unresolved. The batches are sent one after another,
+and all of them share one deadline, `RESOLVE_DEADLINE_SECONDS` (issue #2016).
 """
 
+import asyncio
 import json
 import logging
 
@@ -30,6 +32,13 @@ DEVICE_NAME_MAX_LENGTH = 255
 RESOLVE_BATCH_BYTES = 32 * 1024
 # `{"names":[` and `]}`.
 _ENVELOPE_BYTES = len(b'{"names":[]}')
+# Issue #2016 (TOPO-BULK-9): the most seconds every batch of one resolution, taken
+# together, may take; each batch's request has its own 10-second timeout. A name takes
+# more bytes in the import file than in a batch, so the import route's 10 MiB file
+# bound (IMPORT_UPLOAD_BYTES) makes at most about 10 MiB / RESOLVE_BATCH_BYTES = 320
+# batches. At t seconds a batch this holds 40 / t batches: all 320 at 125 milliseconds
+# each. An honest import is one batch, which holds about 990 names of 30 characters.
+RESOLVE_DEADLINE_SECONDS = 40.0
 
 
 def _encoded_length(name: str) -> int:
@@ -64,7 +73,9 @@ async def resolve_device_names(names: list[str]) -> dict[str, str]:
     Names with no matching device are omitted from the returned map, so the
     caller treats a missing key as an unresolved reference. Raises on transport
     failure so the import surfaces the inventory outage rather than silently
-    dropping every device reference.
+    dropping every device reference, and raises TimeoutError when the batches have
+    not all answered within `RESOLVE_DEADLINE_SECONDS` of the first, never the names
+    resolved so far.
     """
     batches = name_batches(names)
     if not batches:
@@ -72,7 +83,10 @@ async def resolve_device_names(names: list[str]) -> dict[str, str]:
     url = f"{settings.inventory_service_url.rstrip('/')}/devices/resolve-by-name"
     headers = {"X-Internal-Token": settings.internal_api_token}
     resolved: dict[str, str] = {}
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with (
+        asyncio.timeout(RESOLVE_DEADLINE_SECONDS),
+        httpx.AsyncClient(timeout=10.0) as client,
+    ):
         for batch in batches:
             resp = await client.post(url, json={"names": batch}, headers=headers)
             resp.raise_for_status()

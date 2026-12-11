@@ -1868,27 +1868,65 @@ _UNJUDGEABLE_SCHEMAS = {
     },
     "ref-to-a-missing-target": {"title": _UNJUDGEABLE_MARKER, "$ref": "#/$defs/missing"},
     "ref-to-a-list": {"title": _UNJUDGEABLE_MARKER, "required": ["x"], "$ref": "#/required"},
-    "uncompilable-pattern": {
+    # Under `dependencies`, which only the schema check reads; it tests the pattern
+    # with RE2.
+    "pattern-outside-the-syntax-under-dependencies": {
         "title": _UNJUDGEABLE_MARKER,
-        "properties": {"hostname": {"type": "string", "pattern": "a{4294967296}"}},
+        "dependencies": {"hostname": {"pattern": "(a)\\1"}},
     },
-    "uncompilable-pattern-property": {
+    # Past the step budget for every config (PUBLISHED_SCHEMA_STEP_BUDGET): 15 levels
+    # of `allOf` over two `$ref`s to the next level, which makes no error.
+    "past-the-step-budget": {
         "title": _UNJUDGEABLE_MARKER,
-        "patternProperties": {"a{4294967296}": {}},
+        "$defs": {
+            **{
+                f"d{i}": {"allOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(15)
+            },
+            "d15": {},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    # Past the cap on errors for every config (PUBLISHED_SCHEMA_MAX_ERRORS): 15 levels
+    # of `anyOf` over two `$ref`s to the next level, each leaf refusing the config.
+    "past-the-error-cap": {
+        "title": _UNJUDGEABLE_MARKER,
+        "$defs": {
+            **{
+                f"d{i}": {"anyOf": [{"$ref": f"#/$defs/d{i + 1}"}, {"$ref": f"#/$defs/d{i + 1}"}]}
+                for i in range(15)
+            },
+            "d15": {"type": "string"},
+        },
+        "$ref": "#/$defs/d0",
+    },
+    "pattern-outside-the-syntax": {
+        "title": _UNJUDGEABLE_MARKER,
+        "properties": {"hostname": {"type": "string", "pattern": "(a)\\1"}},
+    },
+    "patterns-past-the-limit": {
+        "title": _UNJUDGEABLE_MARKER,
+        "patternProperties": {f"{c}{{996}}": {} for c in "abcdefghijklmnopqrstu"},
     },
 }
 # The fixed text each shape falls back with. The class is pinned only where HERD's own
-# rule names it (CFG-SCHEMA-5): a RecursionError for a cyclic `$ref`, an OverflowError
-# for a pattern the check cannot compile. Elsewhere the library picks the class, so
-# None means "a bare class name", whichever.
+# rule names it (CFG-SCHEMA-5): a RecursionError for a cyclic `$ref`. Elsewhere the
+# library picks the class, so None means "a bare class name", whichever.
 _UNJUDGEABLE_TEXT = {
     "ref-to-root": "published schema could not judge the config (RecursionError)",
     "allof-ref-to-root": "published schema could not judge the config (RecursionError)",
     "defs-a-to-b-to-a": "published schema could not judge the config (RecursionError)",
     "ref-to-a-missing-target": None,
     "ref-to-a-list": None,
-    "uncompilable-pattern": "published schema could not be read (OverflowError)",
-    "uncompilable-pattern-property": "published schema could not be read (OverflowError)",
+    "pattern-outside-the-syntax-under-dependencies": (
+        "published schema uses a pattern outside the supported syntax"
+    ),
+    "past-the-step-budget": "published schema could not judge the config within 400000 steps",
+    "past-the-error-cap": "published schema could not judge the config within 16384 errors",
+    "pattern-outside-the-syntax": "published schema uses a pattern outside the supported syntax",
+    "patterns-past-the-limit": (
+        "published schema's patterns compile to more than 20000 instructions"
+    ),
 }
 _COULD_NOT_JUDGE_A_CLASS = re.compile(
     r"published schema could not judge the config \([A-Za-z_][A-Za-z0-9_]*\)"
@@ -2020,6 +2058,153 @@ async def test_restore_with_a_cyclic_published_schema_is_judged_by_the_registry(
     assert _fallback_texts(caplog.records, name) == [
         "published schema could not judge the config (RecursionError)"
     ]
+
+
+@pytest.mark.asyncio
+async def test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15 on the restore: the stored config is judged again, the published
+    schema spends its budget, and the registry takes the config."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(monkeypatch, _UNJUDGEABLE_SCHEMAS["past-the-step-budget"])
+    created = await client.post(
+        f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+    )
+    assert created.status_code == 201, created.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        restored = await client.post(
+            f"/devices/{device_id}/config-versions/{created.json()['id']}/restore", json={}
+        )
+    assert restored.status_code == 201, restored.text
+    assert restored.json()["config"] == {"vlan": 10}
+    assert _fallback_texts(caplog.records, name) == [
+        "published schema could not judge the config within 400000 steps"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
+
+
+class _JumpingClock:
+    """A processor-time clock three seconds later at each read: every judgment that
+    reads it after its deadline is past the two-second ceiling."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def __call__(self) -> float:
+        self.reads += 1
+        return 3.0 * self.reads
+
+
+@pytest.mark.asyncio
+async def test_create_past_the_processor_time_ceiling_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's ceiling, through the route: a judgment that reads its clock past
+    the ceiling ends as a spent budget does, with its own fixed text, and the registry
+    judges the config (it takes `vlan` 10 and refuses 0)."""
+    from herd_common import device_config
+
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    # More than 256 steps for any config: the clock is read again past 256.
+    _execution_publishes(
+        monkeypatch,
+        {
+            "title": _UNJUDGEABLE_MARKER,
+            "not": {"anyOf": [{"enum": list(range(200))}, {"enum": list(range(200, 400))}]},
+        },
+    )
+    clock = _JumpingClock()
+    monkeypatch.setattr(device_config, "_cpu_clock", clock)
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 0}}
+        )
+    assert taken.status_code == 201, taken.text
+    assert refused.status_code == 422, refused.text
+    assert clock.reads >= 4
+    assert _fallback_texts(caplog.records, name) == 2 * [
+        "published schema could not judge the config within 2000 milliseconds of processor time"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + taken.text + refused.text
+
+
+@pytest.mark.asyncio
+async def test_create_past_the_read_ceiling_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's read ceiling, through the route: a read whose clock passes one
+    second of processor time makes the schema unusable with its own fixed text, and
+    the registry judges every config (it takes `vlan` 10 and refuses the field
+    `bogus`, which the published schema allows); the refusal is the read's answer for
+    that schema, so the second config logs the same text."""
+    from herd_common import device_config
+
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(
+        monkeypatch,
+        {"title": _UNJUDGEABLE_MARKER + " read", "properties": {"vlan": {"type": "integer"}}},
+    )
+    clock = _JumpingClock()
+    monkeypatch.setattr(device_config, "_read_cpu_clock", clock)
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"bogus": 1}}
+        )
+    assert taken.status_code == 201, taken.text
+    assert refused.status_code == 422, refused.text
+    assert clock.reads == 2
+    assert _fallback_texts(caplog.records, name) == 2 * [
+        "published schema could not be read within 1000 milliseconds of processor time"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + taken.text + refused.text
+
+
+@pytest.mark.asyncio
+async def test_create_with_a_match_past_the_cap_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's per-match cap, through the route: a `hostname` whose one match
+    would cost more than 32,768 steps ends the judgment before the match runs, and the
+    registry judges the config (it refuses a hostname past 128 characters); a short
+    hostname is judged by the published schema."""
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(
+        monkeypatch,
+        {
+            "title": _UNJUDGEABLE_MARKER,
+            "properties": {"hostname": {"type": "string", "pattern": "^[a-z]{0,1000}$"}},
+        },
+    )
+    with caplog.at_level("WARNING"):
+        judged = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"hostname": "abc"}}
+        )
+        assert _fallback_texts(caplog.records, name) == []
+        long = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"hostname": "a" * 5000}}
+        )
+    assert judged.status_code == 201, judged.text
+    assert long.status_code == 422, long.text
+    assert _fallback_texts(caplog.records, name) == [
+        "published schema could not judge the config within 32768 steps for one pattern match"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + long.text
 
 
 @pytest.mark.asyncio

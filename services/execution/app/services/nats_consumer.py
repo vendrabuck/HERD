@@ -5965,9 +5965,9 @@ async def _teardown_ledger_rows(
     # endpoints, or a switch whose driver package cannot load (#1199); neither can be
     # driven. FAILED intended-RELEASED rows are already release-direction work. A pair
     # that also has an ACTIVE row is not parked: the skip only stops the FAILED twin
-    # from being parked. Such a twin (only a concurrent-insert race creates one) makes
-    # the ACTIVE row's own release_l1_connection raise MultipleResultsFound, which
-    # aborts the teardown before L2 and L3, as before #1501. A row a retry pass holds a live
+    # from being parked. Such a twin (only a concurrent-insert race creates one) is left
+    # as it is: the ACTIVE row's own release_l1_connection takes the key's first row in
+    # KEY_ROW_ORDER, the ACTIVE row (issue #2009). A row a retry pass holds a live
     # claim on is left as it is (the holder's own record settles it, as before #1501):
     # the park runs only inside write_guard with an empty claim ledger, which locks the
     # row only while it is unclaimed, so a claim taken after the read is respected too.

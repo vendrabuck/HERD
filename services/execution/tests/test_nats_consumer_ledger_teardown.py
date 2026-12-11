@@ -1050,3 +1050,213 @@ async def test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it(cre
         ).scalar_one()
     assert row.status == "RELEASED"
     assert (row.defined_switch_ids, row.created_switch_ids) == ([] if created else [SW_L2], [])
+
+
+# --- an L1 key holding an ACTIVE and a FAILED row (issue #2009) ---
+#
+# The active-pair index covers ACTIVE rows only, so one (reservation, switch, pair) key can
+# hold an ACTIVE row and a FAILED build beside it. Each case runs with each row written
+# first (the FAILED one also older with the smaller id), so no answer can come from the
+# order the rows were written in, which is the order SQLite answers an unordered SELECT.
+
+
+async def _seed_l1_active_and_failed_twin(active_first: bool) -> dict:
+    """One L1 key holding an ACTIVE row and a FAILED build beside it, written in the
+    given order; the FAILED one is the older with the smaller id when written first.
+    Returns the two row ids by name."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    low = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    high = uuid.UUID("ffffffff-ffff-4fff-bfff-fffffffffffe")
+    rows = [("active", "ACTIVE", 0, None), ("failed", "FAILED", 2, "driver timeout")]
+    if not active_first:
+        rows.reverse()
+    ids = {}
+    async with TestSessionLocal() as s:
+        for (name, status, attempts, err), (at, row_id) in zip(
+            rows, [(t0, low), (t0 + timedelta(minutes=1), high)], strict=True
+        ):
+            s.add(
+                L1ConnectionAssignment(
+                    id=row_id,
+                    reservation_id=uuid.UUID(RES_ID),
+                    switch_device_id=uuid.UUID(SW_L1),
+                    port_a="0/0/1",
+                    port_b="0/0/2",
+                    status=status,
+                    intended="ACTIVE",
+                    attempts=attempts,
+                    last_error=err,
+                    created_at=at,
+                )
+            )
+            ids[name] = row_id
+        await s.commit()
+    return ids
+
+
+async def _l1_row(row_id) -> tuple:
+    async with TestSessionLocal() as s:
+        r = await s.get(L1ConnectionAssignment, row_id)
+        return (r.status, r.intended, r.attempts, r.last_error)
+
+
+@pytest.mark.parametrize("active_first", [True, False], ids=["active-first", "failed-first"])
+async def test_l1_teardown_of_a_key_with_an_active_and_a_failed_row_disconnects_the_active_row(
+    active_first,
+):
+    """The release gate judges the ACTIVE row (the FAILED build beside it alone answers
+    that nothing is connected), so the disconnect is driven; when it fails, the failure is
+    written on the ACTIVE row, and the FAILED build (not parked: its key has an ACTIVE
+    row) is left exactly as it was."""
+    ids = await _seed_l1_active_and_failed_twin(active_first)
+
+    execute_fn, calls = _recorder(fail={"disconnect_ports"})
+    await _teardown(execute_fn)
+
+    assert "disconnect_ports" in calls, "the gate answered nothing connected"
+    async with TestSessionLocal() as s:
+        active = await s.get(L1ConnectionAssignment, ids["active"])
+        failed = await s.get(L1ConnectionAssignment, ids["failed"])
+    assert (active.status, active.intended) == ("FAILED", "RELEASED")
+    assert (failed.status, failed.intended, failed.attempts, failed.last_error) == (
+        "FAILED",
+        "ACTIVE",
+        2,
+        "driver timeout",
+    )
+
+
+@pytest.mark.parametrize("active_first", [True, False], ids=["active-first", "failed-first"])
+async def test_l1_teardown_of_an_active_row_with_a_failed_twin_releases_it_and_goes_on(
+    active_first,
+):
+    """The disconnect succeeds: the ACTIVE row's release takes the key's first row in
+    KEY_ROW_ORDER, the ACTIVE row, and releases it; the FAILED build is left exactly as
+    it was; and the teardown goes on to L2 and L3, whose removals are driven and whose
+    rows end RELEASED. Before, the release read the key's one live row and raised
+    MultipleResultsFound, which left the ACTIVE row ACTIVE over a disconnected pair and
+    never reached L2 and L3."""
+    ids = await _seed_l1_active_and_failed_twin(active_first)
+    await _seed_l2()
+    await _seed_l3()
+
+    execute_fn, calls = _recorder()
+    await _teardown(execute_fn)
+
+    assert calls.count("disconnect_ports") == 1
+    assert "remove_from_vlan" in calls
+    assert "remove_route" in calls
+    assert (await _l1_row(ids["active"]))[:2] == ("RELEASED", "RELEASED")
+    assert await _l1_row(ids["failed"]) == ("FAILED", "ACTIVE", 2, "driver timeout")
+    assert await _statuses(L2PortAssignment) == ["RELEASED"]
+    assert await _statuses(RouteAssignment) == ["RELEASED"]
+
+
+# Each layout: the two live rows of one key, (status, intended) in creation order, the
+# number of removals the teardown drives for that key, and each row's end state.
+TWO_LIVE_ROW_LAYOUTS = {
+    "active-and-failed-build": (
+        [("ACTIVE", "ACTIVE"), ("FAILED", "ACTIVE")],
+        1,
+        [("RELEASED", "RELEASED"), ("FAILED", "ACTIVE")],
+    ),
+    "active-and-failed-release": (
+        [("ACTIVE", "ACTIVE"), ("FAILED", "RELEASED")],
+        1,
+        [("RELEASED", "RELEASED"), ("FAILED", "RELEASED")],
+    ),
+    "two-failed-builds": (
+        [("FAILED", "ACTIVE"), ("FAILED", "ACTIVE")],
+        2,
+        [("RELEASED", "RELEASED"), ("RELEASED", "RELEASED")],
+    ),
+    "two-failed-releases": (
+        [("FAILED", "RELEASED"), ("FAILED", "RELEASED")],
+        0,
+        [("FAILED", "RELEASED"), ("FAILED", "RELEASED")],
+    ),
+}
+
+
+@pytest.mark.parametrize("newest_first", [False, True], ids=["oldest-first", "newest-first"])
+@pytest.mark.parametrize("layout", list(TWO_LIVE_ROW_LAYOUTS), ids=list(TWO_LIVE_ROW_LAYOUTS))
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+async def test_a_teardown_over_a_key_with_two_live_rows_reaches_every_layer(
+    layer, layout, newest_first
+):
+    """One L1 key (switch and pair) or one L2 key (switch, port, and allocation) holds two
+    live rows, written in either order, beside one ACTIVE row on each other layer. The
+    teardown raises nothing and reaches every layer: the other layers' removals are
+    driven and their rows end RELEASED. On the key itself, a FAILED build beside an
+    ACTIVE row is left as it is (WIRE-TEARDOWN-6), two FAILED builds are parked and each
+    removed, and a FAILED release is left to the retry channels, as a single one is."""
+    from datetime import datetime, timedelta, timezone
+
+    rows, removals, ends = TWO_LIVE_ROW_LAYOUTS[layout]
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    order = [1, 0] if newest_first else [0, 1]
+    model = L1ConnectionAssignment if layer == "l1" else L2PortAssignment
+    ids: list = [None, None]
+    va_id = None
+    if layer == "l1":
+        await _seed_l2()
+    else:
+        await _seed_l1()
+        async with TestSessionLocal() as s:
+            va = VlanAssignment(
+                reservation_id=uuid.UUID(RES_ID),
+                fabric_id=FABRIC,
+                vlan_id=100,
+                switch_device_ids=[SW_L2],
+                status="ACTIVE",
+            )
+            s.add(va)
+            await s.commit()
+            va_id = va.id
+    await _seed_l3()
+    async with TestSessionLocal() as s:
+        for i in order:
+            status, intended = rows[i]
+            key = (
+                {"switch_device_id": uuid.UUID(SW_L1), "port_a": "0/0/1", "port_b": "0/0/2"}
+                if layer == "l1"
+                else {
+                    "switch_device_id": uuid.UUID(SW_L2),
+                    "port": "0/0/5",
+                    "vlan_assignment_id": va_id,
+                }
+            )
+            row = model(
+                reservation_id=uuid.UUID(RES_ID),
+                status=status,
+                intended=intended,
+                attempts=1 if status == "FAILED" else 0,
+                last_error="driver timeout" if status == "FAILED" else None,
+                created_at=t0 + timedelta(minutes=i),
+                **key,
+            )
+            s.add(row)
+            await s.flush()
+            ids[i] = row.id
+        await s.commit()
+
+    execute_fn, calls = _recorder()
+    await _teardown(execute_fn)
+
+    own, other = ("disconnect_ports", "remove_from_vlan")
+    if layer == "l2":
+        own, other = other, own
+    assert calls.count(own) == removals
+    assert calls.count(other) == 1
+    assert calls.count("remove_route") == 1
+    async with TestSessionLocal() as s:
+        got = [
+            ((await s.get(model, row_id)).status, (await s.get(model, row_id)).intended)
+            for row_id in ids
+        ]
+    assert got == ends
+    other_model = L2PortAssignment if layer == "l1" else L1ConnectionAssignment
+    assert await _statuses(other_model) == ["RELEASED"]
+    assert await _statuses(RouteAssignment) == ["RELEASED"]

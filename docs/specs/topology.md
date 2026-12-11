@@ -1340,13 +1340,19 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   per row carrying `layer`, `sourcePort`, and `targetPort`. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`parse_csv_topologies`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_parse_csv_groups_rows_into_topologies`, `test_parse_csv_merges_same_name_topology_rows`); `services/cabling/tests/test_bulk.py` (`test_import_csv_roundtrip`)
-- **TOPO-BULK-9.** All device names in the file are resolved in one inventory call with
-  the internal token (10 s); a failure of that call is 503 `Could not resolve device
-  names; the import was not processed. Retry the request.` for the whole request before
-  any row is processed. The answer names nothing of the failure; the warning logged for
-  it names the exception's class only. \
-  Enforced in: `services/cabling/app/services/device_resolver.py` (`resolve_device_names`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `IMPORT_RESOLVE_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_resolver_failure_raises_503`, `test_device_resolver_returns_resolved_map`, `test_device_resolver_raises_on_transport_failure`, `test_device_resolver_empty_names_short_circuits`); `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`)
+- **TOPO-BULK-9.** All device names in the file are resolved, before any row is
+  processed, by inventory's resolve-by-name with the internal token, in batches of at
+  most 32 KiB sent one after another, each with a 10 s timeout; one honest batch holds
+  about 990 names of 30 characters. All the batches share one deadline,
+  `RESOLVE_DEADLINE_SECONDS` (40; issue #2016): a name takes more bytes in the file than
+  in a batch, so the 10 MiB file bound makes at most about 320 batches, and at t
+  seconds a batch the deadline holds 40 / t batches, all 320 at 125 milliseconds each.
+  A failure of any batch, or the deadline passing (class `TimeoutError`), is 503 `Could
+  not resolve device names; the import was not processed. Retry the request.` for the
+  whole request, with no name resolved so far used. The answer names nothing of the
+  failure; the warning logged for it names the exception's class only. \
+  Enforced in: `services/cabling/app/services/device_resolver.py` (`resolve_device_names`, `RESOLVE_DEADLINE_SECONDS`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `IMPORT_RESOLVE_UNAVAILABLE_DETAIL`) \
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_resolver_failure_raises_503`, `test_device_resolver_returns_resolved_map`, `test_device_resolver_raises_on_transport_failure`, `test_device_resolver_empty_names_short_circuits`, `test_the_resolve_deadline_is_forty_seconds`, `test_device_resolver_past_its_deadline_raises_timeout`, `test_device_resolver_under_its_deadline_is_unchanged`); `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_import_whose_name_resolution_passes_its_deadline_is_503`)
 - **TOPO-BULK-10.** A row with no name is rejected `missing required field: name`; a row
   naming devices that did not resolve is rejected `unresolved device names: <names>`. A
   device name longer than 255 characters or holding a NUL character cannot name a

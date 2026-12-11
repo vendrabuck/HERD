@@ -988,10 +988,15 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/device_group_service.py` (`get_visible_device_ids`); `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`) \
   Pinned by: `services/inventory/tests/test_device_group_service_unit.py` (`test_get_visible_device_ids_with_permissions`, `test_get_visible_device_ids_empty`, `test_get_visible_device_ids_no_permissions`, `test_visibility_reads_only_the_grants_of_the_named_user_groups`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_visibility_requires_device_group_permission`)
 - **INV-VIS-2.** The user groups are read from auth's `GET /groups/user/{id}` with the
-  caller's own JWT. A transport error or a non-200 answer fails closed with 503; it
-  never falls back to showing every device. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
+  caller's own JWT. A transport error, a non-200 answer, or a 200 whose body is unusable
+  fails closed with 503; it never falls back to showing every device. The body is read
+  through `read_json_body` and is unusable when it is not JSON, is not a list, or holds
+  an item that is not an object with an `id` that is a UUID string; that 503's detail is
+  `auth service answered an unusable body when fetching user groups` (issue #1992). A
+  log line names auth's status code or the body's fixed reason (`not_json`, `too_deep`,
+  `wrong_type`, `wrong_field`), never anything auth sent. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `_group_id`, `_unusable_body`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_raises_on_auth_service_5xx`, `test_fetch_user_group_ids_raises_on_connection_error`, `test_fetch_user_group_ids_unusable_200_is_503_logged_by_reason`, `test_auth_group_reads_log_a_non_200_without_auths_body`, `test_device_list_for_a_non_admin_answers_503_when_auth_answers_an_unusable_200`); `services/inventory/tests/test_devices.py` (`test_device_list_fails_closed_on_auth_outage`)
 - **INV-VIS-3.** A visibility lookup, or a user-group name lookup that has user groups
   to name, without an Authorization header to forward answers 500. A name lookup with
   no user group to name answers no names and asks auth nothing, so it needs no header. \
@@ -1509,9 +1514,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_nonexistent_device_returns_404`, `test_device_groups_for_device_ungrouped_device_returns_empty_list`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-GRP-11.** It lists each group the device is in, by group name (group names are
   unique, so the order is total), with its granted user groups, whose names are read
-  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. \
-  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_groups_for_a_device_are_only_the_groups_holding_it`)
+  from auth's `GET /groups` with the caller's JWT; an auth failure answers 503. An auth
+  failure is a transport error, a non-200, a walk past INV-GRP-12's deadline, or a 200
+  page whose body is unusable (issue #1992): read through `read_json_body`, it must be an
+  object holding an `items` list (or such a list itself) whose every item is an object
+  with an `id` that is a UUID string, and a wanted group's item must have a string
+  `name`; else the detail is `auth service answered an unusable body when fetching group
+  names`. A log line names auth's status code or the body's fixed reason, never anything
+  auth sent. \
+  Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`); `services/inventory/app/services/device_group_service.py` (`get_device_groups_for_device`); `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `_group_id`, `_unusable_body`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_device_groups_for_device_resolves_names`, `test_device_groups_for_device_returns_503_when_auth_service_down`, `test_fetch_user_group_names_success_maps_wanted_ids`, `test_fetch_user_group_names_unusable_200_is_503_logged_by_reason`, `test_fetch_user_group_names_unwanted_group_without_a_name_is_still_read`, `test_auth_group_reads_log_a_non_200_without_auths_body`, `test_device_groups_route_answers_503_when_auth_answers_an_unusable_200`); `services/inventory/tests/test_list_bounds.py` (`test_a_devices_groups_are_listed_by_name`); `services/inventory/tests/test_device_group_service_unit.py` (`test_groups_for_a_device_are_only_the_groups_holding_it`)
 - **INV-GRP-12.** The name lookup pages through auth's group list at auth's maximum
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
@@ -1522,9 +1534,18 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   most 200 pages (100,000 groups; `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th
   page leaves a wanted user group unnamed, is full, and does not bring the groups read
   to such a `total`, it answers 503 `auth service group list did not end within 200
-  pages when fetching group names`, never a null name for the groups it did not read. \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
+  pages when fetching group names`, never a null name for the groups it did not read.
+  The whole walk has one deadline, `GROUP_NAME_WALK_DEADLINE_SECONDS` (20; issue
+  #2016), since each page's own 10 second timeout bounds that page only. It is sized
+  from the page bound: the 200 pages fit in 20 seconds at up to 100 milliseconds a
+  page (12 seconds at the 60 milliseconds a request AI-GEN-21 is sized at), and at t
+  seconds a page the deadline holds 20 / t pages, so past 100 milliseconds a page the
+  longest lists the bound accepts answer this 503. An honest walk is one page for a few
+  groups and two for 1,000. A walk not finished by then is cancelled and answers 503
+  `auth service did not answer the group list within 20 seconds when fetching group
+  names`, never the names read so far. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `AUTH_GROUP_PAGE_SIZE`, `GROUP_NAME_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \

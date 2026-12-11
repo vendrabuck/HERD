@@ -2,7 +2,8 @@
 
 Flow (when settings.auth_method == "ldap"):
 
-1. Open a connection to settings.ldap_server_url with TLS as configured.
+1. Open a connection to settings.ldap_server_url with TLS as configured, and
+   to no other server: auth follows no referral (IAM-LDAP-17).
 2. Bind as the service account (settings.ldap_bind_dn + bind_password).
 3. Search settings.ldap_user_base_dn with the configured filter to resolve the
    full user DN and the email/username attributes. Exactly one entry must
@@ -41,10 +42,12 @@ from ldap3.core.exceptions import (
     LDAPInvalidDnError,
     LDAPPasswordIsMandatoryError,
     LDAPSASLPrepError,
+    LDAPStartTLSError,
 )
 from ldap3.core.results import (
     RESULT_INVALID_DN_SYNTAX,
     RESULT_NO_SUCH_OBJECT,
+    RESULT_REFERRAL,
     RESULT_SIZE_LIMIT_EXCEEDED,
     RESULT_SUCCESS,
 )
@@ -201,8 +204,21 @@ class LdapMemberResolution:
 _CONNECT_TIMEOUT_SECONDS = 10
 _RECEIVE_TIMEOUT_SECONDS = 30
 
+# The text of the LdapUnavailableError an answer that was a referral raises
+# (IAM-LDAP-17): fixed, so no URI or host from the answer reaches a log line, a
+# sync run's detail, or a response.
+_REFERRAL_TEXT = "the directory answered with a referral, which auth does not follow"
+
 
 def _build_server() -> Server:
+    """The ONE place an ldap3 Server is built (IAM-LDAP-17; a guard test fails
+    on a Server( call anywhere else in services/auth/app).
+
+    allowed_referral_hosts=[]: no host is a referral target, so ldap3 never
+    opens a connection to a server a referral names.
+    _build_connection's auto_referrals=False says the same from the connection
+    side; each is enough on its own, and tests pin each one alone.
+    """
     use_tls = settings.ldap_use_tls
     # ldap3 auto-negotiates TLS for ldaps:// URLs; for plain ldap:// with
     # use_tls=True we rely on the Connection.start_tls() call below. The Tls
@@ -216,7 +232,82 @@ def _build_server() -> Server:
         get_info=NONE,
         tls=tls,
         connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+        allowed_referral_hosts=[],
     )
+
+
+def _build_connection(*, user: str | None, password: str | None, authentication) -> Connection:
+    """The ONE place an ldap3 Connection is built (IAM-LDAP-17), on a server
+    from _build_server; every connection auth opens, the service connection,
+    a run's shared connection, and the user bind, comes from here (a guard test
+    fails on a Connection( call anywhere else in services/auth/app).
+
+    auto_referrals=False: an answer that names another server is returned to
+    the caller as it came (result code referral), never repeated there; the
+    callers read it as the directory being unavailable (_refuse_referral).
+    Search result references are not followed either way (ldap3's synchronous
+    search never follows them); conn.entries holds the entries alone.
+    """
+    return Connection(
+        _build_server(),
+        user=user,
+        password=password,
+        authentication=authentication,
+        auto_bind=False,
+        read_only=True,
+        receive_timeout=_RECEIVE_TIMEOUT_SECONDS,
+        auto_referrals=False,
+    )
+
+
+def _log_referral(operation: str) -> None:
+    """One WARNING of fixed text for an answer that was a referral: the
+    operation code only, never the referral's URI, host, or any directory text."""
+    logger.warning(
+        "LDAP answer was a referral to another server, which auth does not follow",
+        extra={"action": "ldap_referral_not_followed", "operation": operation},
+    )
+
+
+def _refuse_referral(conn: Connection, operation: str) -> None:
+    """Raise LdapUnavailableError when the operation just run on conn was
+    answered with a referral (IAM-LDAP-17), with fixed text and one WARNING
+    (_log_referral). Nothing follows the referral, so the directory gave no
+    answer for the operation: it is unavailable for it, never an empty answer.
+    The error has no __cause__, so a run's shared connection never retries it
+    (_is_transport_failure)."""
+    if (conn.result or {}).get("result") != RESULT_REFERRAL:
+        return
+    _log_referral(operation)
+    raise LdapUnavailableError(f"{operation}: {_REFERRAL_TEXT}")
+
+
+def _start_tls_and_bind(conn: Connection) -> bool:
+    """StartTLS when the configuration asks for it, then the bind; returns
+    what bind() returns. A StartTLS answered with a referral raises
+    LdapUnavailableError (_refuse_referral); any other StartTLS failure raises
+    LDAPStartTLSError, which the caller converts.
+
+    Both run with ldap3's pyasn1 decoder: ldap3's fast decoder (the one
+    every search on this connection uses) raises
+    KeyError on a bind or StartTLS answer that carries a referral list, where
+    pyasn1 reads it, so that answer reaches the caller as its result code
+    (IAM-LDAP-17). A bind and a StartTLS are one small answer each, so the
+    slower decoder costs nothing that matters.
+    """
+    conn.fast_decoder = False
+    try:
+        if settings.ldap_use_tls and not settings.ldap_server_url.lower().startswith("ldaps://"):
+            try:
+                conn.start_tls()
+            except LDAPStartTLSError:
+                # A StartTLS answered with a referral is one more answer that
+                # names another server: unavailable, with the fixed text.
+                _refuse_referral(conn, "start_tls")
+                raise
+        return conn.bind()
+    finally:
+        conn.fast_decoder = True
 
 
 def _close_connection(conn: Connection) -> None:
@@ -273,25 +364,17 @@ def _open_service_connection(require_service_account: bool = False) -> Connectio
         # malformed URL (bad scheme, invalid port), so it must sit inside
         # the converting try or the sync-facing contract leaks raw ldap3
         # exceptions.
-        server = _build_server()
-        conn = Connection(
-            server,
+        conn = _build_connection(
             user=settings.ldap_bind_dn or None,
             password=settings.ldap_bind_password or None,
             authentication=SIMPLE if settings.ldap_bind_dn else None,
-            auto_bind=False,
-            read_only=True,
-            receive_timeout=_RECEIVE_TIMEOUT_SECONDS,
         )
     except LDAPException as exc:
         raise LdapUnavailableError(f"LDAP connection setup failed: {exc}") from exc
     try:
         try:
-            if settings.ldap_use_tls and not settings.ldap_server_url.lower().startswith(
-                "ldaps://"
-            ):
-                conn.start_tls()
-            if not conn.bind():
+            if not _start_tls_and_bind(conn):
+                _refuse_referral(conn, "service_bind")
                 logger.warning(
                     "LDAP service-account bind failed",
                     extra={"action": "ldap_bind_failure", "dn": settings.ldap_bind_dn},
@@ -777,7 +860,7 @@ def _search_user(username: str) -> tuple[str, dict[str, list]] | None:
     Every other outcome raises LdapUnavailableError: the service connection
     could not be opened, TLS-negotiated, or bound; the search raised; it found
     no entry and ended with any result code but success (noSuchObject on a
-    misconfigured base DN, a referral that could not be followed, busy, access
+    misconfigured base DN, a referral, which is never followed, busy, access
     denied); or it returned one entry and ended with any result code but success
     or sizeLimitExceeded (a time limit, say): the search stopped before it
     finished, so it does not prove the entry is the only match. Like the presence
@@ -839,8 +922,9 @@ def _bind_as_user(user_dn: str, password: str) -> bool:
 
     True when the directory accepted the bind. False for every answer the
     directory gave, whatever the result code (invalidCredentials, the codes
-    directories use for a disabled, locked, or expired account, and busy or
-    unavailable too), and for a password ldap3 refuses client-side
+    directories use for a disabled, locked, or expired account, busy or
+    unavailable, and a referral, which is not followed and logs one WARNING,
+    IAM-LDAP-17), and for a password ldap3 refuses client-side
     (_USER_BIND_INPUT_REFUSALS). Only an existing user reaches this bind, so any
     answer here but the refusal would tell an existing account from an unknown
     one (the #1403 review). Raises LdapUnavailableError only when the bind could
@@ -850,29 +934,21 @@ def _bind_as_user(user_dn: str, password: str) -> bool:
     holding the worker thread.
     """
     try:
-        server = _build_server()
-        conn = Connection(
-            server,
-            user=user_dn,
-            password=password,
-            authentication=SIMPLE,
-            auto_bind=False,
-            read_only=True,
-            receive_timeout=_RECEIVE_TIMEOUT_SECONDS,
-        )
+        conn = _build_connection(user=user_dn, password=password, authentication=SIMPLE)
     except LDAPException as exc:
         raise LdapUnavailableError(f"user bind setup failed: {exc}") from exc
     try:
         try:
-            if settings.ldap_use_tls and not settings.ldap_server_url.lower().startswith(
-                "ldaps://"
-            ):
-                conn.start_tls()
-            return bool(conn.bind())
+            bound = bool(_start_tls_and_bind(conn))
         except _USER_BIND_INPUT_REFUSALS:
             return False
         except LDAPException as exc:
             raise LdapUnavailableError(f"user bind failed: {exc}") from exc
+        if not bound and (conn.result or {}).get("result") == RESULT_REFERRAL:
+            # A referral is an answer like any other refusal here (IAM-LDAP-5,
+            # IAM-LDAP-17): nothing follows it.
+            _log_referral("user_bind")
+        return bound
     finally:
         _close_connection(conn)
 
@@ -1089,7 +1165,9 @@ def _checked_search(
 
     True: the search matched (conn.entries holds the results). False: the
     directory PROVED absence (no entries and the result code is in the
-    caller's proven_absent_codes). Anything else raises LdapUnavailableError.
+    caller's proven_absent_codes). Anything else raises LdapUnavailableError,
+    a referral result first, whatever entries came with it (_refuse_referral,
+    IAM-LDAP-17). conn.entries never holds a search result reference.
     This ladder is the module's load-bearing safety logic; every directory
     search with proof semantics must route through it so the benign-code set
     is a conscious per-call-site choice rather than a re-implementation.
@@ -1107,6 +1185,8 @@ def _checked_search(
         )
     except LDAPException as exc:
         raise LdapUnavailableError(f"{description} failed: {exc}") from exc
+    # A referral result is no answer, with or without entries (IAM-LDAP-17).
+    _refuse_referral(conn, "search")
     if ok and conn.entries:
         return True
     result_code = (conn.result or {}).get("result")
@@ -1586,6 +1666,7 @@ def _paged_user_emails_sync(
                 )
             except LDAPException as exc:
                 raise LdapUnavailableError(f"{description} failed: {exc}") from exc
+            _refuse_referral(conn, "paged_search")
             result_code = (conn.result or {}).get("result")
             if result_code != RESULT_SUCCESS:
                 raise LdapUnavailableError(f"{description} failed: {conn.result}")

@@ -1580,10 +1580,21 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   store; the helper names the durable and fills the filter subject only when none is set. \
   Enforced in: `services/common/herd_common/jetstream.py` (`ensure_consumer`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_ensure_consumer_sets_name_durable_name_filter_subject_and_calls_add_consumer`, `test_ensure_consumer_does_not_overwrite_an_already_set_filter_subject`, `test_ensure_consumer_tolerates_a_config_double_missing_filter_subject_attrs`); `services/execution/tests/test_nats_consumer_full.py` (`test_start_nats_consumer_success`); `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_wires_both_subscriptions`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_wires_both_subscriptions`)
-- **OPS-NATS-7.** No durable carries `backoff`; against a running stack all five durables
-  report the configured `ack_wait` and no `backoff`. By decision; issue #895. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`) \
-  Pinned by: `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
+- **OPS-NATS-7.** No durable carries `backoff`; against a running stack every durable the
+  services declare reports its service's configured `ack_wait` and no `backoff`. The live
+  check reads its own list of durables, and a repository guard holds that list, in both
+  directions, to the durables the services declare: each `DurableSubscription(...)` and
+  each direct `ensure_consumer(...)` call under `services/*/app/` (the helper under its
+  own name, an alias imported from any module, or a module attribute), read by an AST
+  scan that also refuses a consumer bound by `pull_subscribe`, `pull_subscribe_bind`,
+  `subscribe_bind`, or a `subscribe` given a `durable=`, on a durable its module does
+  not declare, or on another stream than the one it declares it on when the call names
+  one, and a `replace(...)` that changes a `durable` or a `stream`; the same guard holds
+  the live check's expected `ack_wait` of each service to that service's
+  `NATS_ACK_WAIT_SECONDS` in the test stack's compose files. The guard's
+  module docstring lists what the scan does not see. By decision; issues #895, #1997. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`) \
+  Pinned by: `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`); `tests/unit/test_live_durable_list.py` (`test_the_live_check_reads_every_declared_durable`, `test_the_scan_finds_every_consumer_service`, `test_the_scan_refuses_a_value_it_cannot_follow`, `test_a_pull_consumer_on_an_undeclared_durable_is_refused`, `test_a_push_consumer_on_an_undeclared_durable_is_refused`, `test_a_consumer_on_another_stream_than_its_declaration_is_refused`, `test_a_replace_that_changes_a_durable_or_stream_is_refused`, `test_the_live_lists_are_compared_both_ways`, `test_the_expected_ack_wait_is_held_to_the_services_and_the_stack`)
 - **OPS-NATS-8.** A NAK's delay for delivery n is entry n of the schedule, clamped to the
   last entry; a missing or non-positive count takes the first entry, and an empty
   schedule raises. \
@@ -2566,9 +2577,16 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   Pinned by: `services/reservations/tests/test_reporting_edges.py` (`test_split_hours_across_midnight`, `test_split_hours_three_days_full_middle`, `test_build_report_day_buckets_count_unique_reservations_per_day`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_aggregates_by_day_across_midnight`); `services/reservations/tests/test_report_utc_days.py` (`test_split_hours_negative_offset_start_late_in_local_day`, `test_split_hours_positive_offset_labels_the_utc_dates`, `test_split_hours_mixed_offsets_crossing_several_utc_midnights`, `test_split_hours_start_exactly_at_utc_midnight_in_an_offset`, `test_split_hours_naive_bounds_are_utc_under_a_minus_eight_host_zone`, `test_split_hours_last_representable_day_has_no_next_midnight`, `test_split_hours_labels_a_year_before_1000_with_four_digits`, `test_split_hours_naive_start_with_an_offset_end`, `test_split_hours_property_any_offsets_any_window`, `test_build_report_by_day_sums_to_total_for_any_offset_window`, `test_build_report_takes_a_naive_and_an_offset_bound_and_echoes_utc`, `test_report_route_by_day_is_split_at_utc_midnight_for_any_offset`, `test_report_route_hands_utc_bounds_downstream`, `test_report_routes_take_a_naive_bound_as_utc_not_the_host_zone`, `test_report_routes_answer_a_window_at_the_edges_of_the_range`); `tests/integration/test_reporting.py` (`test_utilization_report_by_day_sums_to_total_with_an_offset_start`)
 - **OPS-REPORT-5.** The group section rolls each user's hours into every group the user
   belongs to (a user in two groups counts in both) and a user in none into `Ungrouped`;
-  when auth cannot answer, every user is `Ungrouped` and the report still answers 200. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_user_groups_map`, `rollup_by_group`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_rollup_by_group_buckets_users_into_groups`, `test_rollup_by_group_counts_multi_group_user_against_each_group`, `test_fetch_user_groups_map_uses_single_batch_call`, `test_fetch_user_groups_map_fails_soft_on_non_200`, `test_fetch_user_groups_map_fails_soft_on_unreachable`)
+  when auth cannot answer, every user is `Ungrouped` and the report still answers 200.
+  The lookup asks auth in batches of 500 users with a 5 second timeout each, and all
+  its batches share one deadline, `USER_GROUPS_LOOKUP_DEADLINE_SECONDS` (10; issue
+  #2016): at t seconds a batch it holds 10 / t batches, so 100 batches (50,000 users)
+  at 100 milliseconds each and 166 at the 60 milliseconds a request AI-GEN-21 is sized
+  at, where an honest report is one batch. A lookup not finished by then is one auth
+  could not answer, every user `Ungrouped`, the users of the batches that answered
+  included. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_user_groups_map`, `rollup_by_group`, `USER_GROUPS_LOOKUP_DEADLINE_SECONDS`) \
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_rollup_by_group_buckets_users_into_groups`, `test_rollup_by_group_counts_multi_group_user_against_each_group`, `test_fetch_user_groups_map_uses_single_batch_call`, `test_fetch_user_groups_map_fails_soft_on_non_200`, `test_fetch_user_groups_map_fails_soft_on_unreachable`, `test_the_user_groups_lookup_deadline_is_ten_seconds`, `test_fetch_user_groups_map_past_its_deadline_leaves_every_user_ungrouped`, `test_fetch_user_groups_map_under_its_deadline_is_unchanged`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_user_group_lookup_leaves_every_user_ungrouped`)
 - **OPS-REPORT-6.** The purpose sections count device-hours; a reservation with a
   confirmed category counts under it, one with neither a category nor a suggestion
   counts as `unclassified`, and one with only an AI suggestion counts only in
@@ -2598,9 +2616,15 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   boolean, a number, null, an object without `devices`, or `devices` that is not an
   object) from any chunk
   fails the report closed with 503 `{"error": "transit_gear_unavailable"}`, and
-  `include_transit=false` makes no cabling call. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`_fetch_transit_devices`, `_TRANSIT_BATCH_CHUNK_SIZE`, `TransitGearUnavailable`) \
-  Pinned by: `services/reservations/tests/test_transit_gear_rollup.py` (`test_chunking_splits_into_500_and_1`, `test_transport_failure_raises_transit_gear_unavailable`, `test_non_200_raises_transit_gear_unavailable`, `test_include_transit_false_skips_the_cabling_call`, `test_transit_devices_of_every_chunk_are_merged`, `test_a_failure_from_any_chunk_raises_transit_gear_unavailable`, `test_a_200_that_is_not_an_object_with_a_devices_object_is_unavailable`, `test_a_200_that_is_not_json_is_unavailable_without_its_text`, `test_a_wrongly_shaped_body_in_any_chunk_is_unavailable`); `services/reservations/tests/test_utilization_report_routes.py` (`test_transit_devices_come_from_one_internal_cabling_call_for_the_counted_rows`, `test_a_cabling_failure_is_503_transit_gear_unavailable_on_both_routes`, `test_a_200_of_the_wrong_shape_is_503_transit_gear_unavailable_on_both_routes`, `test_a_cabling_outage_fails_every_csv_section_closed`, `test_include_transit_false_makes_no_cabling_call_on_both_routes`)
+  `include_transit=false` makes no cabling call. Each chunk's request has a 10 second
+  timeout, and all of them share one deadline set before the first,
+  `TRANSIT_LOOKUP_DEADLINE_SECONDS` (20; issue #2016): at t seconds a chunk it holds
+  20 / t chunks, so 200 chunks (100,000 reservations in the window) at 100 milliseconds
+  each and 333 at the 60 milliseconds a request AI-GEN-21 is sized at, where an honest
+  report is one chunk. A lookup not finished by then fails the report closed the same
+  way, with none of the chunks that answered used. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`_fetch_transit_devices`, `_TRANSIT_BATCH_CHUNK_SIZE`, `TransitGearUnavailable`, `TRANSIT_LOOKUP_DEADLINE_SECONDS`, `TRANSIT_GEAR_DEADLINE_PASSED`) \
+  Pinned by: `services/reservations/tests/test_transit_gear_rollup.py` (`test_chunking_splits_into_500_and_1`, `test_transport_failure_raises_transit_gear_unavailable`, `test_non_200_raises_transit_gear_unavailable`, `test_include_transit_false_skips_the_cabling_call`, `test_transit_devices_of_every_chunk_are_merged`, `test_a_failure_from_any_chunk_raises_transit_gear_unavailable`, `test_a_200_that_is_not_an_object_with_a_devices_object_is_unavailable`, `test_a_200_that_is_not_json_is_unavailable_without_its_text`, `test_a_wrongly_shaped_body_in_any_chunk_is_unavailable`, `test_the_transit_lookup_deadline_is_twenty_seconds`, `test_a_transit_lookup_past_its_deadline_is_unavailable`, `test_a_transit_lookup_under_its_deadline_is_unchanged`); `services/reservations/tests/test_utilization_report_routes.py` (`test_transit_devices_come_from_one_internal_cabling_call_for_the_counted_rows`, `test_a_cabling_failure_is_503_transit_gear_unavailable_on_both_routes`, `test_a_200_of_the_wrong_shape_is_503_transit_gear_unavailable_on_both_routes`, `test_a_cabling_outage_fails_every_csv_section_closed`, `test_include_transit_false_makes_no_cabling_call_on_both_routes`, `test_a_slow_transit_lookup_is_503_within_its_deadline_on_both_routes`)
 - **OPS-REPORT-9.** The routes map that failure to 503 `{"error":
   "transit_gear_unavailable"}`. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report`, `get_utilization_report_csv`) \
@@ -2620,9 +2644,17 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   multiple of 500, reported in `total`, takes no extra request. The fetch asks for at
   most 200 pages (100,000 devices); when the 200th page is full and does not reach
   `total`, the fleet is null as if inventory could not answer. The 200 is the shared
-  page bound of every walk over another service's list (issue #1991). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  page bound of every walk over another service's list (issue #1991). Each page's
+  request has a 10 second timeout, and the whole walk has one deadline,
+  `FLEET_DEVICE_WALK_DEADLINE_SECONDS` (20; issue #2016), sized from the page bound:
+  the 200 pages fit in 20 seconds at up to 100 milliseconds a page (12 seconds at the
+  60 milliseconds a request AI-GEN-21 is sized at), and at t seconds a page it holds
+  20 / t pages, so past 100 milliseconds a page the largest fleets the bound accepts
+  are null. An honest fleet of 1,000 devices is two pages. A walk not finished by then
+  is cancelled and the fleet is null as if inventory could not answer, never the
+  devices of the pages read. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`, `FLEET_DEVICE_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`, `test_the_fleet_walk_deadline_is_twenty_seconds`, `test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read`, `test_a_fleet_walk_under_its_deadline_is_unchanged`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or
@@ -2665,7 +2697,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   fails soft: when inventory cannot answer, its device names are empty and it still
   answers 200 (issue #1946). The other sections make no inventory call. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`); `services/reservations/app/services/reporting_service.py` (`device_names_from_fleet`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`)
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`)
 - **OPS-REPORT-15.** Free-text CSV cells (owner names, device names, group names, and
   the browser's template names) are neutralized against spreadsheet formulas; numbers and enumerations
   are not. \
@@ -2718,17 +2750,25 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   starts one microsecond before `start` is out, one that starts at `start` is in, and
   one that starts at `end` is out; the same hours bound A and R, R being the device set
   times those hours and A the ledger rows of the device set in them. The ledger is read
-  in ONE grouped statement over the window's hours (the `hour_start` index), joined to
-  `reservations` on its primary key for each row's status and real window (a row counts
+  in ONE grouped statement over the window's hours (through the `hour_start` index for
+  a window in the middle of the history), joined to `reservations` on its primary key
+  for each row's status and real window (a row counts
   only when its hour ends after `start_time` and starts before the real end, so A never
   exceeds R), with the join also bounded by the window on the reservations side
   (`end_time` after the first counted hour, `start_time` before the first hour
-  boundary at or after the last); a window that ends near the request's clock reaches
-  `reservations` through its `end_time` index, while one in the middle of a long
-  history, or one holding the whole ledger, may read the table whole, as the report's
-  own reservation query does. \
+  boundary at or after the last). Those two bounds change no figure; they let a window
+  at either end of a long history reach `reservations` through a time index: one that
+  ends near the request's clock through its `end_time` index, and one that starts at
+  the oldest reservations through its `start_time` index (the planner's choice on
+  100,000 reservations with fresh statistics and its settings untouched; without the
+  bound it reaches `reservations` through its primary key once per ledger row of the
+  window). For such a window the ledger side is the planner's choice of either ledger
+  index: the `hour_start` index under a hash join, or the ledger's primary key in a
+  nested loop from the time index's rows. One in the middle of a long history, or one
+  holding the whole ledger, may read the table whole, as the report's own reservation
+  query does. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`window_in_report`, `ceil_hour`, `report_ledger`, `_ledger_counts_query`, `_hour_ends_after`); `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`)
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`, `test_a_report_window_at_either_end_of_a_long_history_reaches_reservations_by_a_time_index`)
 - **OPS-REPORT-20.** Every figure of a row is a sum over the row's reservations, never an
   average of ratios: a user's over the user's reservations, a device's over the
   reservations that hold it (each adding its own hours of that device), and a group's
