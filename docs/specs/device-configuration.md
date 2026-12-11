@@ -713,12 +713,19 @@ both services.
   Enforced in: `services/execution/app/services/driver_loader.py` (`CONFIG_SCHEMA_MAX_DEPTH`, `extract_config_schema_json`, `get_driver_config_schema`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
   Pinned by: `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to`, `test_a_schema_at_the_bound_is_captured_whole`, `test_a_schema_past_the_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bound_whole`, `test_the_reader_answers_a_stored_schema_past_the_bound_as_none_with_one_warning`, `test_the_route_answers_a_stored_schema_at_the_bound`, `test_the_route_answers_a_stored_schema_past_the_bound_as_no_schema`, `test_a_load_through_the_real_sandbox_captures_a_schema_only_within_the_bound`, `test_a_configure_on_a_driver_whose_stored_schema_is_too_deep_is_judged_by_the_registry`); `tests/integration/test_deep_values.py` (`test_a_driver_publishing_a_schema_past_the_bound_is_answered_the_registry`)
 - **CFG-SCHEMA-15.** One call of `validate_device_config_with_schema` with a published
-  schema is a read of the schema, a judgment of the config, and the refusal text, and
-  each is bounded in processor time and in memory, for every schema the read accepts
-  and every config the routes accept. The read is bounded by the structural bounds of
-  CFG-SCHEMA-16 and by one count of the RE2 instructions of every pattern it compiles
-  (below), and is done once per schema text (memoized, CFG-SCHEMA-16). The judgment is
-  held by three lines: the structural bounds, so every keyword value, pattern,
+  schema is a read of the schema, a judgment of the config, the release of the errors
+  the judgment made, and the refusal text, and each is bounded in processor time and
+  in memory, for every schema the read accepts and every config the routes accept.
+  The read is bounded by the structural bounds of CFG-SCHEMA-16, by one count of the
+  RE2 instructions of every pattern it compiles (below), and by its own ceiling,
+  `PUBLISHED_SCHEMA_READ_CPU_SECONDS` (1 second) of the processor time of its thread:
+  it reads that clock after cleaning the schema, after each pattern it compiles, and
+  after the schema check, and at the first reading past the ceiling the schema is
+  unusable for every config with `published schema could not be read within 1000
+  milliseconds of processor time` (a step that fails on its own answers with its own
+  text); it is done once per schema text, a refusal included (memoized,
+  CFG-SCHEMA-16), so a text read again after the memo has dropped it is read, and
+  timed, again. The judgment is held by three lines: the structural bounds, so every keyword value, pattern,
   reference, number, and string in the schema is small; a count of its work in steps
   that stops at `PUBLISHED_SCHEMA_STEP_BUDGET` (400,000 steps), in which every pattern
   match is priced before it runs and one priced over `PATTERN_MATCH_STEP_CAP` (32,768
@@ -726,12 +733,13 @@ both services.
   counted and it stops past `PUBLISHED_SCHEMA_MAX_ERRORS` (16,384 errors); and,
   whatever the count, a read of the processor time of its own thread every 256 steps
   that stops it once `PUBLISHED_SCHEMA_CPU_SECONDS` (2 seconds) have passed since it
-  began, also read while `uniqueItems` compares items that do not sort, every 4,096
-  units of that work (a comparison being the weight of the later item), counting no
-  step. The clock is read only between charges and those comparisons, so it cannot
-  stop one library call already running: the judgment ends by the ceiling plus the
-  longest stretch between two readings, which the cap on one match keeps short. A
-  config that
+  began, also read after each pattern's first use in the judgment (which compiles it
+  again when the compiled-pattern cache has dropped it) and while `uniqueItems`
+  compares items that do not sort, every 4,096 units of that work (a comparison being
+  the weight of the later item), counting no step. Either clock is read only between
+  pieces of work, so it cannot stop one already running: the judgment ends by its
+  ceiling plus the longest stretch between two of its readings, and the read by its
+  ceiling plus the longest stretch between two of its readings. A config that
   needs more than the budget, either cap, or the ceiling makes the schema unusable for
   that config (CFG-SCHEMA-5's per-config rule), with
   `published schema could not judge the config within 400000 steps`,
@@ -771,25 +779,28 @@ both services.
   judgment made is held after the call. Not counted in steps: the read; the scan
   of a schema's keys once per schema per judgment; compiling a pattern again in a
   judgment when the compiled-pattern cache has dropped it, at most once per pattern
-  per judgment; the message a keyword writes before its error is counted (one config
-  value at most, which the route bounds); and the refusal text, which matches no
+  per judgment, a reading of the clock following; the message a keyword writes
+  before its error is counted (one config value at most, which the route bounds); the
+  release of the errors, at most 16,384; and the refusal text, which matches no
   pattern (the fields `additionalProperties` refused are carried on the judgment's
   error), shows at most 16 path parts and 10 field names, and masks each name it
   shows (CFG-SCHEMA-13) in time linear in the name. The bounds of one call follow
   from what holds, not from a price per step (the processor time of a step varies;
-  the time bound is the ceiling): the judgment ends by the ceiling plus the longest
-  stretch between two readings of its clock, and one call is the read plus that
-  judgment plus the refusal text. Measured on 2026-12-11 on the development host
-  (processor time of the calling thread, pinned to one core; measurements with their
-  conditions, not guarantees; with another busy thread on the same physical core the
-  times were up to 1.9 times these), within the structural bounds: the longest read
-  took about 0.05 seconds; the longest stretch between two readings of the clock (one
-  pattern match priced at the cap with the work before the next charge) about 0.1
-  seconds, the most measured being 95 milliseconds and the longest comparison of two
-  items by `uniqueItems` 22 milliseconds; so a judgment ends within about 2.1 seconds
-  (the latest measured ended 70 milliseconds past the ceiling); the longest refusal
-  text took about 45 milliseconds; so one call is bounded by about 2.2 seconds (the
-  slowest call measured took 2.07). Typical for the measured schemas, not bounds: the
+  the time bounds are the two ceilings): the read ends by its ceiling plus the longest
+  stretch between two of its readings, with the structural walk and the JSON text
+  before its first reading and the cleaned text read back after its last; the
+  judgment ends by its ceiling plus the longest stretch between two of its readings;
+  then come the release of the errors and the refusal text, which read no clock.
+  Measured on 2026-12-11 on the development host (processor time of the calling
+  thread, pinned to one core, quiet and with the other thread of that core busy,
+  within the structural bounds; measurements with their conditions, not guarantees),
+  and stated at one and a half times the most any measurement found or more: the
+  read's longest stretch, with the work before its first reading and after its last,
+  under 0.15 seconds, so a read ends within 1.15 seconds; the judgment's longest
+  stretch under 0.25 seconds, so a judgment ends within 2.25 seconds; the release of
+  up to 16,384 errors under 0.05 seconds; and the refusal text under 0.2 seconds; so
+  one call ends within 3.65 seconds of processor time, the sum of these. Typical for
+  the measured schemas, not bounds: the
   FRR management driver's largest config, 100 commands of 512 characters, costs 819
   steps (its refusal of 100 commands of 513 characters, 2,119); the registry's own
   schemas judged as published ones cost 35 steps (Management, every field at its
@@ -797,24 +808,23 @@ both services.
   4,778 (Layer 3, 50 interfaces and 50 routes with every field set), each on the
   config `test_the_stated_step_counts_of_the_driver_and_registry_schemas` holds;
   five vendor-style switch schemas of under 1 to 7 KB judged configs near the 256 KiB
-  body (measured on 2026-12-10) at 0.7 to 1.0 microseconds a step: three judge their largest configs in
+  body (step counts, the same on any host): three judge their largest configs in
   227,617 to 308,571 steps, at least 1.29 times inside the budget, making at most
   3,834 errors, a command-list schema judges a 56 KB config in 247,966 steps and its
   configs past about 90 KB are judged by the registry, and so is the largest config
   (527,419 steps) of a schema choosing among interface kinds with `oneOf`; a
   `pattern` `^(ip|ipv6) route .{1,200}$` over 100 lines of 199 characters costs
-  142,509 steps and is judged, while `^(ip|ipv6) route .{1,500}$` over 100 lines of
-  512 characters costs 906,509 and is judged by the registry, so a long line is
+  about 142,500 steps and is judged, while `^(ip|ipv6) route .{1,500}$` over 100 lines
+  of 512 characters costs about 906,500 and is judged by the registry, so a long line is
   better bounded by `maxLength` than by a counted repetition. `const` and `enum`
   compare a config value with the library's `equal`, and an `enum` of the most items
   the values bound leaves is charged its weight, about 2,000 steps, each time it
-  judges a value, before the comparison runs (one comparison of a value with all its
-  items took 0.13 to 1.2 milliseconds). Memory: one judgment's peak was at most about
-  43 MiB (the error objects it keeps), none of it held after the call; the
-  compiled-pattern cache holds at most 64 programs, each with up to 1 MiB of RE2's
-  working memory (`_RE2_MAX_MEM`) plus the program itself (64 programs each searched
-  over texts up to 256 KiB took at most about 25 MiB in all); and the read memo holds
-  at most 64 schema texts and their cleaned forms. Patterns of a published schema (`pattern` values,
+  judges a value, before the comparison runs. Memory, measured and stated as the
+  times above: one judgment's peak (the error objects it keeps) under 80 MiB, and none
+  of those objects is held after the call; the compiled-pattern cache holds at most
+  64 programs, each with up to 1 MiB of RE2's working memory (`_RE2_MAX_MEM`) plus
+  the program itself; and the read memo holds at most 64 schema texts and their
+  cleaned forms. Patterns of a published schema (`pattern` values,
   `patternProperties` names) are compiled with RE2 when the schema is read and matched
   with RE2, never with Python's `re`; the schema check compiles every pattern it reads
   with RE2 too, through the same count, so Python's `re` compiles no published
@@ -846,8 +856,8 @@ both services.
   lone surrogate cannot be matched by RE2, so the schema cannot judge that config
   (`... (UnicodeEncodeError)`). Which schemas a load stores is decided by
   CFG-SCHEMA-11, CFG-SCHEMA-14, and CFG-SCHEMA-16. \
-  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_STEP_BUDGET`, `PATTERN_INSTRUCTION_LIMIT`, `_MATCH_UNITS_PER_STEP`, `_RE2_OPTIONS`, `PUBLISHED_SCHEMA_CPU_SECONDS`, `_CLOCK_CHECK_STEPS`, `_cpu_clock`, `_spend`, `_read_clock`, `_unique`, `_UNIQUE_WORK_PER_CLOCK_READ`, `_published_judgment`, `_published_best_match`, `_PublishedValidator`, `_false_error`, `_iter_errors`, `_descend`, `PATTERN_MATCH_STEP_CAP`, `_MATCH_BASE_STEPS`, `_counted_match`, `_weight`, `_errors_counted`, `PUBLISHED_SCHEMA_MAX_ERRORS`, `_made`, `_release_errors`, `_detached`, `_ref_steps`, `_ReadPatterns`, `_schema_check_formats`, `_RE2_PATTERN_CLASS`, `_published_pattern`, `_sanitize_published_schema`, `_FieldsRefused`, `_disallowed_keys`, `validate_device_config_with_schema`); `services/common/pyproject.toml` (`google-re2`, `jsonschema`) \
-  Pinned by: `services/common/tests/test_published_schema_budget.py` (`test_the_budget_and_its_texts_are_the_documented_ones`, `test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable`, `test_the_judgment_stops_at_its_budget_on_both_sides`, `test_the_published_validator_refuses_to_run_outside_a_judgment`, `test_the_clock_is_read_every_256_steps`, `test_a_judgment_judges_until_the_clock_passes_the_ceiling_and_stops_after`, `test_a_judgment_past_the_ceiling_is_unusable_and_one_under_it_judges`, `test_a_judgment_making_the_most_errors_judges_and_one_more_is_unusable`, `test_the_cap_on_errors_ends_a_judgment_inside_its_budget`, `test_a_judgment_shorter_than_one_check_never_reads_the_clock_again`, `test_a_schema_past_the_budget_for_one_config_still_judges_another`, `test_the_fan_out_family_costs_its_derived_step_count`, `test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it`, `test_entering_a_false_subschema_costs_the_same_whatever_the_value`, `test_a_false_subschema_error_has_a_fixed_message_and_the_librarys_fields`, `test_entering_a_subschema_costs_one_step_and_true_none`, `test_a_ref_costs_its_pointer_segments_and_their_square`, `test_a_match_costs_steps_linear_in_the_text_and_the_program`, `test_the_match_charge_grows_with_the_program_on_the_same_text`, `test_a_match_is_charged_by_the_texts_utf8_bytes`, `test_a_match_costs_at_least_four_steps`, `test_an_empty_text_pays_for_the_program`, `test_capture_groups_add_nothing_to_a_program`, `test_a_repeated_group_judges_long_texts_both_ways`, `test_a_match_priced_at_the_cap_runs_and_one_priced_above_it_ends_the_judgment`, `test_a_match_is_charged_before_it_runs`, `test_realistic_patterns_stay_far_under_the_cap`, `test_every_pattern_keyword_matches_with_re2_and_never_with_python_re`, `test_no_published_pattern_is_compiled_by_python_re`, `test_every_pattern_a_key_matches_applies_and_any_one_covers_it`, `test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re`, `test_the_refusal_text_names_the_refused_fields_without_matching_again`, `test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable`, `test_patterns_up_to_the_instruction_limit_judge_and_one_more_is_unusable`, `test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax`, `test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns`, `test_no_other_cache_holds_a_published_pattern`, `test_one_instruction_count_covers_every_pattern_the_read_compiles`, `test_one_instruction_count_covers_patterns_behind_a_ref_and_under_dependencies`, `test_reading_a_pattern_re2_refuses_writes_nothing_to_stderr`, `test_the_read_compiles_nothing_past_the_count`, `test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config`, `test_work_that_grows_with_a_value_is_counted`, `test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted`, `test_an_enum_at_the_values_bound_costs_its_weight_each_time_it_is_judged`, `test_an_integer_in_the_config_weighs_by_its_bit_length_and_its_square`, `test_unique_items_costs_the_list_times_its_weight_only_when_true`, `test_unique_items_reads_the_clock_while_it_compares_items_that_do_not_sort`, `test_unique_items_stops_at_the_ceiling_while_it_compares`, `test_unique_items_answers_as_the_library_does`, `test_an_ordinary_line_pattern_judges_100_lines_of_199_characters`, `test_a_counted_repetition_judges_a_field_at_the_registrys_length`, `test_each_schema_the_unevaluated_walks_visit_costs_steps`, `test_the_unevaluated_walks_charge_each_boolean_subschema_they_visit`, `test_the_unevaluated_walks_are_counted`, `test_the_counted_unevaluated_walks_answer_as_the_library_does`, `test_ordinary_schemas_judge_exactly_as_the_library_does`, `test_the_stated_step_counts_of_the_driver_and_registry_schemas`, `test_a_judgment_keeps_no_message_that_writes_the_value_out`, `test_nothing_a_judgment_makes_outlives_the_call`, `test_the_combinator_error_at_the_cap_on_errors_is_released`, `test_a_refusal_reads_the_same_path_once_the_errors_are_released`, `test_every_error_a_judgment_keeps_has_an_empty_message`, `test_two_reference_shapes_judge_within_two_seconds`); `services/common/tests/test_published_schema_bounds.py` (`test_the_installed_jsonschema_is_the_minor_the_copied_walks_follow`, `test_the_installed_google_re2_is_the_minor_herd_reads_its_pattern_class_from`, `test_a_google_re2_without_its_pattern_class_fails_at_import`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`); `services/inventory/tests/test_device_configs.py` (`test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry`, `test_create_past_the_processor_time_ceiling_is_judged_by_the_registry`, `test_create_with_a_match_past_the_cap_is_judged_by_the_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_registry`, `test_a_configure_with_a_match_past_the_cap_is_judged_by_the_registry`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
+  Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_STEP_BUDGET`, `PATTERN_INSTRUCTION_LIMIT`, `_MATCH_UNITS_PER_STEP`, `_RE2_OPTIONS`, `PUBLISHED_SCHEMA_CPU_SECONDS`, `PUBLISHED_SCHEMA_READ_CPU_SECONDS`, `READ_CEILING_TEXT`, `_read_cpu_clock`, `_read_published_uncached`, `_CLOCK_CHECK_STEPS`, `_cpu_clock`, `_spend`, `_read_clock`, `_unique`, `_UNIQUE_WORK_PER_CLOCK_READ`, `_published_judgment`, `_published_best_match`, `_PublishedValidator`, `_false_error`, `_iter_errors`, `_descend`, `PATTERN_MATCH_STEP_CAP`, `_MATCH_BASE_STEPS`, `_counted_match`, `_weight`, `_errors_counted`, `PUBLISHED_SCHEMA_MAX_ERRORS`, `_made`, `_release_errors`, `_detached`, `_ref_steps`, `_ReadPatterns`, `_schema_check_formats`, `_RE2_PATTERN_CLASS`, `_published_pattern`, `_sanitize_published_schema`, `_FieldsRefused`, `_disallowed_keys`, `validate_device_config_with_schema`); `services/common/pyproject.toml` (`google-re2`, `jsonschema`) \
+  Pinned by: `services/common/tests/test_published_schema_budget.py` (`test_the_budget_and_its_texts_are_the_documented_ones`, `test_a_schema_that_costs_exactly_the_budget_judges_and_one_step_more_is_unusable`, `test_the_judgment_stops_at_its_budget_on_both_sides`, `test_the_published_validator_refuses_to_run_outside_a_judgment`, `test_the_clock_is_read_every_256_steps`, `test_a_judgment_judges_until_the_clock_passes_the_ceiling_and_stops_after`, `test_a_judgment_past_the_ceiling_is_unusable_and_one_under_it_judges`, `test_a_judgment_making_the_most_errors_judges_and_one_more_is_unusable`, `test_the_cap_on_errors_ends_a_judgment_inside_its_budget`, `test_a_judgment_shorter_than_one_check_never_reads_the_clock_again`, `test_the_clock_is_read_after_each_patterns_first_use_in_a_judgment`, `test_a_judgment_stops_at_the_reading_after_a_compile_past_the_ceiling`, `test_a_schema_past_the_budget_for_one_config_still_judges_another`, `test_the_fan_out_family_costs_its_derived_step_count`, `test_the_fan_out_family_judges_below_the_budget_and_is_unusable_above_it`, `test_entering_a_false_subschema_costs_the_same_whatever_the_value`, `test_a_false_subschema_error_has_a_fixed_message_and_the_librarys_fields`, `test_entering_a_subschema_costs_one_step_and_true_none`, `test_a_ref_costs_its_pointer_segments_and_their_square`, `test_a_match_costs_steps_linear_in_the_text_and_the_program`, `test_the_match_charge_grows_with_the_program_on_the_same_text`, `test_a_match_is_charged_by_the_texts_utf8_bytes`, `test_a_match_costs_at_least_four_steps`, `test_an_empty_text_pays_for_the_program`, `test_capture_groups_add_nothing_to_a_program`, `test_a_repeated_group_judges_long_texts_both_ways`, `test_a_match_priced_at_the_cap_runs_and_one_priced_above_it_ends_the_judgment`, `test_a_match_is_charged_before_it_runs`, `test_realistic_patterns_stay_far_under_the_cap`, `test_every_pattern_keyword_matches_with_re2_and_never_with_python_re`, `test_no_published_pattern_is_compiled_by_python_re`, `test_every_pattern_a_key_matches_applies_and_any_one_covers_it`, `test_the_refusal_text_names_the_keys_re2_refuses_and_the_registry_keeps_re`, `test_the_refusal_text_names_the_refused_fields_without_matching_again`, `test_a_pattern_outside_the_supported_syntax_makes_the_schema_unusable`, `test_patterns_up_to_the_instruction_limit_judge_and_one_more_is_unusable`, `test_a_pattern_whose_program_needs_more_than_a_mebibyte_is_outside_the_syntax`, `test_the_compiled_pattern_cache_keeps_the_64_most_recent_patterns`, `test_no_other_cache_holds_a_published_pattern`, `test_one_instruction_count_covers_every_pattern_the_read_compiles`, `test_one_instruction_count_covers_patterns_behind_a_ref_and_under_dependencies`, `test_reading_a_pattern_re2_refuses_writes_nothing_to_stderr`, `test_the_read_compiles_nothing_past_the_count`, `test_a_read_past_its_ceiling_is_unusable_and_compiles_nothing_after`, `test_the_read_ceiling_counts_from_the_reads_start`, `test_the_read_reads_its_clock_after_the_cleaning_and_after_the_schema_check`, `test_a_read_refused_on_its_own_step_keeps_that_steps_text`, `test_nothing_a_read_past_its_ceiling_makes_is_held_after_the_call`, `test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config`, `test_work_that_grows_with_a_value_is_counted`, `test_a_longer_text_costs_one_step_per_64_characters_where_it_is_counted`, `test_an_enum_at_the_values_bound_costs_its_weight_each_time_it_is_judged`, `test_an_integer_in_the_config_weighs_by_its_bit_length_and_its_square`, `test_unique_items_costs_the_list_times_its_weight_only_when_true`, `test_unique_items_reads_the_clock_while_it_compares_items_that_do_not_sort`, `test_unique_items_stops_at_the_ceiling_while_it_compares`, `test_unique_items_answers_as_the_library_does`, `test_unique_items_judges_only_a_list_and_only_when_true`, `test_a_comparison_weighs_the_later_item`, `test_unique_items_reads_the_clock_at_exactly_4096_units`, `test_a_comparison_reading_must_pass_the_ceiling_not_reach_it`, `test_unique_items_compares_only_inside_a_judgment`, `test_an_ordinary_line_pattern_judges_100_lines_of_199_characters`, `test_a_counted_repetition_judges_a_field_at_the_registrys_length`, `test_each_schema_the_unevaluated_walks_visit_costs_steps`, `test_the_unevaluated_walks_charge_each_boolean_subschema_they_visit`, `test_the_unevaluated_walks_are_counted`, `test_the_counted_unevaluated_walks_answer_as_the_library_does`, `test_ordinary_schemas_judge_exactly_as_the_library_does`, `test_the_stated_step_counts_of_the_driver_and_registry_schemas`, `test_a_judgment_keeps_no_message_that_writes_the_value_out`, `test_nothing_a_judgment_makes_outlives_the_call`, `test_the_combinator_error_at_the_cap_on_errors_is_released`, `test_a_refusal_reads_the_same_path_once_the_errors_are_released`, `test_every_error_a_judgment_keeps_has_an_empty_message`, `test_two_reference_shapes_judge_within_two_seconds`); `services/common/tests/test_published_schema_bounds.py` (`test_the_installed_jsonschema_is_the_minor_the_copied_walks_follow`, `test_the_installed_google_re2_is_the_minor_herd_reads_its_pattern_class_from`, `test_a_google_re2_without_its_pattern_class_fails_at_import`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`); `services/inventory/tests/test_device_configs.py` (`test_create_with_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_restore_with_a_published_schema_past_the_step_budget_is_judged_by_the_registry`, `test_create_past_the_processor_time_ceiling_is_judged_by_the_registry`, `test_create_past_the_read_ceiling_is_judged_by_the_registry`, `test_create_with_a_match_past_the_cap_is_judged_by_the_registry`); `services/execution/tests/test_config_schema_unjudgeable.py` (`test_a_configure_on_an_unjudgeable_published_schema_is_judged_by_the_registry`, `test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_registry`, `test_a_configure_past_the_read_ceiling_is_judged_by_the_registry`, `test_a_configure_with_a_match_past_the_cap_is_judged_by_the_registry`); `tests/integration/test_unjudgeable_published_schema.py` (`test_an_unusable_published_schema_is_answered_by_the_registry`)
 - **CFG-SCHEMA-16.** A published schema is within its structural bounds when its JSON
   text, as `json.dumps` writes it (the form execution stores), is at most 65,536 bytes
   (`PUBLISHED_SCHEMA_MAX_BYTES`); it holds at most 200 JSON objects
@@ -913,20 +923,13 @@ both services.
   subschemas) and 79 values, more than fifty times inside the size bound;
   the longest string in any of them is 64 characters and the one pattern 4, and the
   longest array 3 items, so the array bound leaves more than eight times room over
-  it. The array bound keeps the schema check's own uniqueness checks small: with it,
-  measured on 2026-12-10, a read of a schema holding the most arrays of 256 items any
-  keyword allows took at most about 46 milliseconds. The draft 2020-12 meta-schema
-  checks no uniqueness of an `enum`'s items, so an `enum` keyword's value is held by
-  the values bound instead, and a list of the IANA time zones (about 600 values) or
-  of interface types (about 290) can be one: measured on 2026-12-11, pinned to one
-  core, a read of a schema whose `enum` holds the most items the values bound leaves
-  (strings, mixed scalars with `true` and numbers, 1,024-character strings up to the
-  size bound, lists and objects, lists nested to 60 levels) took at most about 3
-  milliseconds, and the judgments of configs near the 256 KiB body measured with it
-  took at most about 0.31 seconds and 3 MiB at their peak (typical for those schemas;
-  CFG-SCHEMA-15 states the bounds of a judgment). The object bound counts every subschema the schema check
-  reads, `true` and `false` included; with it, measured on 2026-12-10, the longest
-  read of a schema within the bounds took about 0.05 seconds (CFG-SCHEMA-15). \
+  it. The array bound keeps the schema check's own uniqueness checks small. The
+  draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items, so an `enum`
+  keyword's value is held by the values bound instead, and a list of the IANA time
+  zones (about 600 values) or of interface types (about 290) can be one. The object
+  bound counts every subschema the schema check reads, `true` and `false` included.
+  Within these bounds a read is held to its processor-time ceiling and a judgment to
+  its own (CFG-SCHEMA-15). \
   Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_MAX_BYTES`, `PUBLISHED_SCHEMA_MAX_OBJECTS`, `PUBLISHED_SCHEMA_MAX_VALUES`, `PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS`, `PUBLISHED_SCHEMA_MAX_STRING_CHARS`, `PUBLISHED_SCHEMA_MAX_INTEGER_BITS`, `PUBLISHED_SCHEMA_MAX_PATTERNS`, `PUBLISHED_SCHEMA_MAX_PATTERN_CHARS`, `_structural_problem`, `_member_place`, `_holds_boolean_subschemas`, `published_schema_text`, `_read_published_text`, `_read_published_uncached`, `_sanitize_published_schema`); `services/execution/app/services/driver_loader.py` (`extract_config_schema_json`, `get_driver_config_schema`); `services/execution/app/services/package_validator.py` (`_extract_schema_section`); `services/inventory/app/services/published_schema.py` (`_fetch_published_schema`) \
   Pinned by: `services/common/tests/test_published_schema_bounds.py` (`test_the_bounds_and_their_texts_are_the_documented_ones`, `test_a_schema_of_the_largest_size_reads_and_one_byte_more_is_unusable`, `test_the_size_counts_the_json_text_with_its_escapes`, `test_the_most_objects_read_and_one_more_is_unusable`, `test_every_object_counts_wherever_it_sits`, `test_a_boolean_subschema_counts_as_an_object`, `test_a_boolean_that_is_data_is_not_a_subschema`, `test_the_most_values_read_and_one_more_is_unusable`, `test_the_walk_stops_at_a_container_past_the_bound_without_reading_it`, `test_the_longest_array_reads_and_one_item_more_is_unusable`, `test_an_array_past_its_bound_is_refused_for_its_length_whatever_it_holds`, `test_an_enum_keyword_holds_up_to_the_values_bound`, `test_an_enum_of_the_most_items_judges_its_config`, `test_an_array_inside_an_enum_value_keeps_the_array_bound`, `test_an_enum_key_that_is_data_keeps_the_array_bound`, `test_the_longest_string_reads_and_one_character_more_is_unusable`, `test_the_largest_integer_reads_and_one_bit_more_is_unusable`, `test_a_number_that_is_not_finite_is_unusable`, `test_the_most_patterns_read_and_one_more_is_unusable`, `test_the_longest_pattern_reads_and_one_character_more_is_unusable`, `test_the_real_schemas_are_far_inside_every_bound`, `test_a_schema_past_a_bound_is_refused_before_any_other_work`, `test_the_json_text_is_written_only_for_a_schema_the_walk_passed`, `test_a_schema_text_is_read_once`, `test_texts_of_the_same_length_are_read_apart`, `test_a_refusal_is_read_once`, `test_the_memo_holds_the_most_recent_texts`, `test_each_read_returns_a_schema_of_its_own`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`, `test_an_invalid_schema_is_refused_with_fixed_text`); `services/execution/tests/test_config_schema_bounds.py` (`test_a_schema_at_the_bounds_is_captured_whole`, `test_a_schema_past_a_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bounds_whole`, `test_the_reader_answers_a_stored_schema_past_a_bound_as_none_with_one_warning`, `test_a_stored_text_past_the_size_bound_is_not_parsed`, `test_the_route_answers_a_stored_schema_past_a_bound_as_no_schema`); `services/execution/tests/test_package_validator.py` (`test_a_config_schema_is_reported_only_within_the_structural_bounds`); `services/inventory/tests/test_published_schema.py` (`test_a_schema_past_a_bound_is_refused_once_where_it_is_received`, `test_a_schema_at_the_bounds_is_received_whole`)
 

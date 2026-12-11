@@ -235,11 +235,7 @@ PATTERN_OUTSIDE_SUPPORTED_SYNTAX = "published schema uses a pattern outside the 
 # leaves more than eight times that. The value of an `enum` keyword is held by
 # PUBLISHED_SCHEMA_MAX_VALUES instead (`_member_place`), so a list of the IANA time
 # zones (about 600 values) or of interface types (about 290) can be one; the
-# draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items. Measured on
-# 2026-12-11 on the development host, pinned to one core: reading a schema whose
-# `enum` holds the most items the values bound leaves (strings, mixed scalars,
-# 1,024-character strings up to the size bound, lists and objects nested to 60
-# levels) took at most about 3 milliseconds.
+# draft 2020-12 meta-schema checks no uniqueness of an `enum`'s items.
 PUBLISHED_SCHEMA_MAX_BYTES = 65_536
 PUBLISHED_SCHEMA_MAX_OBJECTS = 200
 PUBLISHED_SCHEMA_MAX_VALUES = 2_000
@@ -465,21 +461,30 @@ class _PatternRefused(Exception):
 
 
 class _ReadPatterns:
-    """The patterns one read of a published schema has compiled with RE2, and the
-    instructions of their programs together: ONE count per read, shared by the
+    """One read of a published schema: the patterns it has compiled with RE2, the
+    instructions of their programs together (ONE count per read, shared by the
     patterns the judgment can match and the patterns only the schema check reads,
-    each distinct pattern counted once."""
+    each distinct pattern counted once), and its processor-time clock, read from the
+    read's start against PUBLISHED_SCHEMA_READ_CPU_SECONDS."""
 
-    __slots__ = ("instructions", "seen")
+    __slots__ = ("clock", "deadline", "instructions", "seen")
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self.deadline = clock() + PUBLISHED_SCHEMA_READ_CPU_SECONDS
         self.instructions = 0
         self.seen: set[str] = set()
 
+    def past_the_ceiling(self) -> str | None:
+        """READ_CEILING_TEXT once the read's clock has passed its ceiling, else None."""
+        if self.clock() > self.deadline:
+            return READ_CEILING_TEXT
+        return None
+
     def add(self, pattern: str) -> str | None:
-        """Compile `pattern` (once per read) and count its program; the fixed text
-        of the refusal when RE2 cannot compile it or the count passes
-        PATTERN_INSTRUCTION_LIMIT, else None."""
+        """Compile `pattern` (once per read), count its program, and read the clock;
+        the fixed text of the refusal when RE2 cannot compile it, the count passes
+        PATTERN_INSTRUCTION_LIMIT, or the read has passed its ceiling, else None."""
         if pattern in self.seen:
             return None
         self.seen.add(pattern)
@@ -489,7 +494,7 @@ class _ReadPatterns:
             return PATTERN_OUTSIDE_SUPPORTED_SYNTAX
         if self.instructions > PATTERN_INSTRUCTION_LIMIT:
             return PATTERNS_PAST_THE_LIMIT
-        return None
+        return self.past_the_ceiling()
 
 
 def _schema_check_formats(read: _ReadPatterns) -> jsonschema.FormatChecker:
@@ -522,16 +527,26 @@ def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
     `dependencies`, which the judgment never enters) and compiles each with RE2
     through the same count (`_ReadPatterns`), never with Python's `re`, so no
     published pattern is compiled by Python's `re` and the programs one read compiles
-    come to at most PATTERN_INSTRUCTION_LIMIT instructions."""
+    come to at most PATTERN_INSTRUCTION_LIMIT instructions.
+
+    The read's processor-time clock (`_read_cpu_clock`) starts here and is read after
+    the cleaning, after each pattern compiled (`_ReadPatterns.add`), and after the
+    schema check; at the first reading past PUBLISHED_SCHEMA_READ_CPU_SECONDS the read
+    refuses with READ_CEILING_TEXT, so it ends by the ceiling plus the work between
+    two readings. A step that fails on its own (a refusal of the cleaning, a pattern,
+    or the check) refuses with that step's text."""
     # Each failure is recorded and returned after its `except` clause, so nothing
     # that could carry the library's text is kept.
     failure: str | None = None
+    read = _ReadPatterns(_read_cpu_clock)
     try:
         cleaned, schemas = _clean_published_schema(json.loads(text))
     except PublishedSchemaError as exc:
         failure = str(exc)
     except Exception as exc:
         failure = f"published schema could not be read ({type(exc).__name__})"
+    if failure is None:
+        failure = read.past_the_ceiling()
     if failure is not None:
         return None, failure
     patterns: set[str] = set()
@@ -542,7 +557,6 @@ def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
         properties = node.get("patternProperties")
         if isinstance(properties, dict):
             patterns.update(name for name in properties if isinstance(name, str))
-    read = _ReadPatterns()
     for pattern in sorted(patterns):
         failure = read.add(pattern)
         if failure is not None:
@@ -558,6 +572,8 @@ def _read_published_uncached(text: str) -> tuple[str | None, str | None]:
         failure = "published schema is not a valid JSON Schema (draft 2020-12)"
     except Exception as exc:
         failure = f"published schema could not be read ({type(exc).__name__})"
+    if failure is None:
+        failure = read.past_the_ceiling()
     if failure is not None:
         return None, failure
     return cleaned_text, None
@@ -592,10 +608,13 @@ def _sanitize_published_schema(schema: Any) -> dict[str, Any]:
     compile it and PATTERNS_PAST_THE_LIMIT when it takes the count past the limit,
     the programs one read compiles come to at most PATTERN_INSTRUCTION_LIMIT
     instructions wherever their patterns sit, and Python's `re` compiles no
-    published pattern. Any other error a step raises is the schema's too, since no
-    config is involved yet: a schema nested too deeply to write, read, or check
-    (RecursionError) raises PublishedSchemaError with the fixed text
-    `published schema could not be read (<ClassName>)`.
+    published pattern. The cleaning, the compiles, and the check are held to
+    PUBLISHED_SCHEMA_READ_CPU_SECONDS of the thread's processor time, read after the
+    cleaning, after each compile, and after the check: a read past it raises
+    PublishedSchemaError with READ_CEILING_TEXT. Any other error a step raises is the
+    schema's too, since no config is involved yet: a schema nested too deeply to
+    write, read, or check (RecursionError) raises PublishedSchemaError with the fixed
+    text `published schema could not be read (<ClassName>)`.
 
     Returns a NEW sanitized dict; the input is not mutated.
     """
@@ -753,9 +772,15 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #
 # A published schema is a program a driver wrote, and the schema library runs it
 # against a config inside the inventory and execution processes. One call of
-# `validate_device_config_with_schema` is a read of the schema, a judgment, and the
-# refusal text, and each is bounded. The read is bounded by the structural bounds
-# above and the one instruction count of its patterns (PATTERN_INSTRUCTION_LIMIT).
+# `validate_device_config_with_schema` is a read of the schema, a judgment, the
+# release of the errors the judgment made, and the refusal text, and each is
+# bounded. The read is bounded by the structural bounds above, the one instruction
+# count of its patterns (PATTERN_INSTRUCTION_LIMIT), and its own processor-time
+# ceiling (PUBLISHED_SCHEMA_READ_CPU_SECONDS): it reads the processor time of its
+# thread (`_read_cpu_clock`) after the cleaning, after each pattern it compiles, and
+# after the schema check, and refuses at the first reading past the ceiling
+# (`_read_published_uncached`, READ_CEILING_TEXT), a refusal memoized like any other
+# (a text read again after the memo has dropped it is read, and timed, again).
 # The judgment is bounded by three lines. The first is the structural bounds: the
 # schema is read only when it is within them, so every keyword value, pattern,
 # reference, number, and string of the schema is small. The second is the step
@@ -767,13 +792,15 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # them (`_made`). The count is deterministic: the same schema and config spend the
 # same steps on any host. The third does not depend on the count being complete:
 # every _CLOCK_CHECK_STEPS steps the judgment reads the processor time of its thread
-# (`_cpu_clock`) and stops once
-# PUBLISHED_SCHEMA_CPU_SECONDS have passed since it began; `uniqueItems` also reads
-# it while it compares items that do not sort (`_unique`). It is read only between
-# charges and those comparisons, so it cannot stop one library call that is already
-# running: a judgment ends at the latest when the longest such call after the last
-# reading under the ceiling has ended, which is why one match is capped. What a step
-# is:
+# (`_cpu_clock`) and stops once PUBLISHED_SCHEMA_CPU_SECONDS have passed since it
+# began; it also reads it after each pattern's first use in the judgment
+# (`_counted_match`) and while `uniqueItems` compares items that do not sort
+# (`_unique`). A clock that is read only between pieces of work cannot stop one that
+# is already running, so a judgment ends by the ceiling plus the longest stretch
+# between two readings, and a read by its ceiling plus the longest stretch between
+# two of its readings; each piece of work in a stretch is held small by the bounds
+# here (the structural bounds, the cap on one match, the route's limit on a config).
+# What a step is:
 #
 # - entering a subschema costs 1 step (the library sets up a validator and a
 #   resolver for it), wherever the library enters one (`iter_errors`, `descend`);
@@ -824,13 +851,14 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # after the call.
 #
 # Work not counted in steps: the read, once per schema text and memoized
-# (`_sanitize_published_schema`); the scan of a schema's keys, once per schema per
-# judgment (`_published_keywords_of`), linear in the schema; compiling a pattern
-# again in a judgment when the compiled-pattern cache has dropped it, at most once
-# per pattern per judgment, its program within the read's instruction count; the
-# message a keyword writes before its error is charged (at most one config value,
-# which the route bounds); and the refusal text, which matches no pattern (the
-# fields `additionalProperties: false` refused travel on its error,
+# (`_sanitize_published_schema`), held by its own ceiling; the scan of a schema's
+# keys, once per schema per judgment (`_published_keywords_of`), linear in the
+# schema; compiling a pattern again in a judgment when the compiled-pattern cache has
+# dropped it, at most once per pattern per judgment, followed by a reading of the
+# clock; the message a keyword writes before its error is charged (at most one config
+# value, which the route bounds); the release of the errors, at most
+# PUBLISHED_SCHEMA_MAX_ERRORS of them; and the refusal text, which matches no pattern
+# (the fields `additionalProperties: false` refused travel on its error,
 # `_FieldsRefused`), shows at most 16 path parts and 10 field names, and masks each
 # field name it shows (`config_redaction.redact_command_text`), in time linear in
 # the name, so in all at most linear in the config's keys.
@@ -855,48 +883,48 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # repetition in Python's `re`. A config string holding a lone surrogate cannot be
 # matched by RE2: the schema then cannot judge that config.
 #
-# The bounds of one call, from what holds rather than from a price per step: the
-# judgment ends by the ceiling, PUBLISHED_SCHEMA_CPU_SECONDS, plus the longest
-# stretch between two readings of its clock, and one call is the read, that
-# judgment, and the refusal text. The steps bound the work by a price, not the time:
-# the processor time of a step varies, and the time bound is the ceiling. Measured
-# on 2026-12-11 on the development host (CPU time
-# of the calling thread, pinned to one core; measurements, not guarantees; with
-# another busy thread on the same physical core the times were up to 1.9 times
-# these), within the structural bounds: the longest read took about 0.05 seconds;
-# the longest stretch between two readings of the clock, one pattern match priced at
-# PATTERN_MATCH_STEP_CAP with the work before the next charge, about 0.1 seconds
-# (the most measured was 95 milliseconds; the longest comparison of two items by
-# `uniqueItems` 22 milliseconds); so a judgment ends within about 2.1 seconds (the
-# latest measured ended 70 milliseconds past the ceiling); the longest refusal text
-# took about 45 milliseconds; so one call is bounded by about 2.2 seconds (the
-# slowest call measured took 2.07). Typical for the measured schemas, not bounds:
-# the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest config
-# (100 commands of 512 characters) in 819 steps and refuses 100 commands of 513
-# characters in 2,119; the registry's schemas, judged as published ones, take 35
+# The bounds of one call, from what holds rather than from a price per step (the
+# processor time of a step varies; the time bounds are the two ceilings): the read
+# ends by PUBLISHED_SCHEMA_READ_CPU_SECONDS plus the longest stretch between two of
+# its readings, with the structural walk and the JSON text before its first reading
+# and the cleaned text read back after its last; the judgment ends by
+# PUBLISHED_SCHEMA_CPU_SECONDS plus the longest stretch between two of its readings;
+# then come the release of the errors it made and the refusal text, which read no
+# clock. Measured on 2026-12-11 on the development host, processor time of the
+# calling thread, pinned to one core, quiet and with the other thread of that core
+# busy, within the structural bounds, and stated here at one and a half times the
+# most any measurement found or more (measurements with their conditions, not
+# guarantees): the read's longest stretch, with the work before its first reading
+# and after its last, under 0.15 seconds, so a read ends within 1.15 seconds; the
+# judgment's longest stretch under 0.25 seconds, so a judgment ends within 2.25
+# seconds; the release of up to PUBLISHED_SCHEMA_MAX_ERRORS errors under 0.05
+# seconds; and the refusal text under 0.2 seconds; so one call ends within 3.65
+# seconds of processor time, the sum of these. Typical for the measured schemas, not
+# bounds: the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest
+# config (100 commands of 512 characters) in 819 steps and refuses 100 commands of
+# 513 characters in 2,119; the registry's schemas, judged as published ones, take 35
 # steps (Management, every field at its longest), 3,020 (Layer 2, 200 assignments
 # and a 500-character description), and 4,778 (Layer 3, 50 interfaces and 50
 # routes with every field set), the configs of
 # `test_the_stated_step_counts_of_the_driver_and_registry_schemas`. Five
 # vendor-style switch schemas of under 1 to 7 KB judged configs near the 256 KiB body
-# (measured on 2026-12-10) at 0.7 to 1.0 microseconds a step: three judge their
-# largest configs in 227,617 to 308,571 steps, at least 1.29 times inside the
-# budget, making at most 3,834 errors; a command-list schema judges a 56 KB config
-# in 247,966 steps and sends its configs
-# past about 90 KB to the registry, and so does a schema choosing among three
-# interface kinds with `oneOf` for its largest config (527,419 steps). `const` and
-# `enum` compare a config value with the library's `equal`; an `enum` of the most
-# items the values bound leaves is charged its weight, about 2,000 steps, each time
-# it judges a value, before the comparison runs, and one comparison of a value with
-# all its items took 0.13 to 1.2 milliseconds. Memory: one judgment's peak was at
-# most about 43 MiB, the error objects it keeps, and none of it was held after the
-# call; the compiled-pattern cache holds at most _PATTERN_CACHE_ENTRIES programs, each
-# with up to _RE2_MAX_MEM of RE2's working memory plus the program itself (64
-# programs each searched over texts up to 256 KiB took at most about 25 MiB in all);
-# and the read memo holds at most 64 schema texts of at most
-# PUBLISHED_SCHEMA_MAX_BYTES each with their cleaned forms.
+# (step counts, the same on any host): three judge their largest configs in 227,617
+# to 308,571 steps, at least 1.29 times inside the budget, making at most 3,834
+# errors; a command-list schema judges a 56 KB config in 247,966 steps and sends its
+# configs past about 90 KB to the registry, and so does a schema choosing among
+# three interface kinds with `oneOf` for its largest config (527,419 steps). `const`
+# and `enum` compare a config value with the library's `equal`; an `enum` of the
+# most items the values bound leaves is charged its weight, about 2,000 steps, each
+# time it judges a value, before the comparison runs. Memory, measured and stated as
+# the times above: one judgment's peak, the error objects it keeps, under 80 MiB, and
+# none of those objects is held after the call (`_release_errors`); the
+# compiled-pattern cache holds at most _PATTERN_CACHE_ENTRIES programs, each with up
+# to _RE2_MAX_MEM of RE2's working memory plus the program itself; and the read memo
+# holds at most 64 schema texts of at most PUBLISHED_SCHEMA_MAX_BYTES each with their
+# cleaned forms.
 PUBLISHED_SCHEMA_STEP_BUDGET = 400_000
 PUBLISHED_SCHEMA_CPU_SECONDS = 2.0
+PUBLISHED_SCHEMA_READ_CPU_SECONDS = 1.0
 PATTERN_MATCH_STEP_CAP = 32_768
 _CLOCK_CHECK_STEPS = 256
 PATTERN_INSTRUCTION_LIMIT = 20_000
@@ -921,6 +949,10 @@ _RE2_OPTIONS.max_mem = _RE2_MAX_MEM
 
 PATTERNS_PAST_THE_LIMIT = (
     f"published schema's patterns compile to more than {PATTERN_INSTRUCTION_LIMIT} instructions"
+)
+READ_CEILING_TEXT = (
+    "published schema could not be read within "
+    f"{round(PUBLISHED_SCHEMA_READ_CPU_SECONDS * 1000)} milliseconds of processor time"
 )
 
 
@@ -957,9 +989,11 @@ def _published_search(pattern: str, text: str) -> bool:
     return _published_pattern(pattern).search(text) is not None
 
 
-# The processor time of the calling thread, read by every judgment: a judgment runs
-# on one thread, and a busy host does not add to it.
+# The processor time of the calling thread, read by every judgment (`_cpu_clock`)
+# and by every read of a schema text (`_read_cpu_clock`): each runs on one thread,
+# and a busy host does not add to it.
 _cpu_clock: Callable[[], float] = time.thread_time
+_read_cpu_clock: Callable[[], float] = time.thread_time
 
 
 class _Judgment:
@@ -1020,9 +1054,10 @@ def _spend(steps: int) -> None:
 
 
 def _read_clock() -> None:
-    """Read the judgment's processor-time clock inside one keyword's work, between
-    its own parts (`_unique`), counting no step; past the ceiling the judgment
-    stops."""
+    """Read the judgment's processor-time clock between charges, counting no step:
+    inside one keyword's work, between its own parts (`_unique`), and after a
+    pattern's first use in the judgment (`_counted_match`); past the ceiling the
+    judgment stops."""
     judgment = _JUDGMENT.get()
     if judgment is None:
         raise _StepBudgetSpent
@@ -1072,10 +1107,13 @@ def _counted_match(pattern: str, text: str) -> bool:
     if judgment is None:
         raise _StepBudgetSpent
     # Each pattern is compiled at most once per judgment, whatever the shared
-    # cache holds; reading the schema held their programs to the limit.
+    # cache holds; reading the schema held their programs to the limit. The clock is
+    # read after each pattern's first use in the judgment, which compiles it when the
+    # cache has dropped it.
     compiled = judgment.patterns.get(pattern)
     if compiled is None:
         compiled = judgment.patterns[pattern] = _published_pattern(pattern)
+        _read_clock()
     units = (1 + len(text.encode("utf-8", "surrogatepass"))) * compiled.programsize
     steps = _MATCH_BASE_STEPS + units // _MATCH_UNITS_PER_STEP
     # Priced and charged before RE2 runs: a match past the cap ends the judgment
@@ -2118,13 +2156,15 @@ def validate_device_config_with_schema(
     HTTP boundary, keeps the SSRF guard right next to where the schema is used.
     It either judges the config or raises PublishedSchemaError, with one
     exception: a RecursionError while judging a config nested deeper than
-    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it. Judging
-    stops at PUBLISHED_SCHEMA_STEP_BUDGET steps of the library's work, at
-    PUBLISHED_SCHEMA_CPU_SECONDS of processor time (read between charges), and
+    JSON_OBJECT_MAX_DEPTH is re-raised unchanged, whatever caused it. Reading the
+    schema stops at PUBLISHED_SCHEMA_READ_CPU_SECONDS of processor time
+    (READ_CEILING_TEXT). Judging stops at PUBLISHED_SCHEMA_STEP_BUDGET steps of the
+    library's work, past PUBLISHED_SCHEMA_MAX_ERRORS errors, at
+    PUBLISHED_SCHEMA_CPU_SECONDS of processor time (read between pieces of work), and
     before a pattern match priced over PATTERN_MATCH_STEP_CAP steps; a config that
-    needs more raises PublishedSchemaError (BUDGET_SPENT_TEXT, CPU_CEILING_TEXT, or
-    MATCH_PAST_THE_CAP_TEXT), and the published schema's patterns are compiled and
-    matched with RE2, never Python's `re`.
+    needs more raises PublishedSchemaError (BUDGET_SPENT_TEXT, ERRORS_PAST_THE_CAP_TEXT,
+    CPU_CEILING_TEXT, or MATCH_PAST_THE_CAP_TEXT), and the published schema's patterns
+    are compiled and matched with RE2, never Python's `re`.
     """
     if schema is None:
         validate_device_config(connection_type, config, role=role)

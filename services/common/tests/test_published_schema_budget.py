@@ -51,7 +51,9 @@ from herd_common.device_config import (
     PATTERNS_PAST_THE_LIMIT,
     PUBLISHED_SCHEMA_CPU_SECONDS,
     PUBLISHED_SCHEMA_MAX_ERRORS,
+    PUBLISHED_SCHEMA_READ_CPU_SECONDS,
     PUBLISHED_SCHEMA_STEP_BUDGET,
+    READ_CEILING_TEXT,
     ConfigValidationError,
     PublishedSchemaError,
     _CpuCeilingPassed,
@@ -71,6 +73,7 @@ MARKER = "drv-marker-b7d3"
 BUDGET = 400_000
 INSTRUCTIONS = 20_000
 CPU_SECONDS = 2.0
+READ_CPU_SECONDS = 1.0
 CLOCK_CHECK_STEPS = 256
 MATCH_CAP = 32_768
 MAX_ERRORS = 16_384
@@ -117,15 +120,24 @@ def test_the_budget_and_its_texts_are_the_documented_ones():
     assert ERRORS_PAST_THE_CAP_TEXT == (
         "published schema could not judge the config within 16384 errors"
     )
-    assert (
-        len(
-            {BUDGET_SPENT_TEXT, CPU_CEILING_TEXT, MATCH_PAST_THE_CAP_TEXT, ERRORS_PAST_THE_CAP_TEXT}
-        )
-        == 4
+    assert PUBLISHED_SCHEMA_READ_CPU_SECONDS == READ_CPU_SECONDS
+    assert READ_CEILING_TEXT == (
+        "published schema could not be read within 1000 milliseconds of processor time"
     )
+    texts = {
+        BUDGET_SPENT_TEXT,
+        CPU_CEILING_TEXT,
+        MATCH_PAST_THE_CAP_TEXT,
+        ERRORS_PAST_THE_CAP_TEXT,
+        READ_CEILING_TEXT,
+        PATTERNS_PAST_THE_LIMIT,
+        PATTERN_OUTSIDE_SUPPORTED_SYNTAX,
+    }
+    assert len(texts) == 7
     assert device_config._CLOCK_CHECK_STEPS == CLOCK_CHECK_STEPS
     # The thread's processor time: a busy host adds nothing to it.
     assert device_config._cpu_clock is time.thread_time
+    assert device_config._read_cpu_clock is time.thread_time
 
 
 # --- The budget, on both sides ----------------------------------------------------
@@ -300,6 +312,39 @@ def test_a_judgment_shorter_than_one_check_never_reads_the_clock_again():
     """Fewer than 256 steps: the clock is read once, for the deadline."""
     clock = _checks({"properties": {"vlan": {"type": "integer"}}}, {"vlan": 5}, 5.0)
     assert clock.reads == 1
+
+
+FIRST_USE_SCHEMA = {
+    "title": MARKER,
+    "properties": {f"p{i}": {"items": {"pattern": f"^first-use-{i}$"}} for i in range(5)},
+}
+
+
+def test_the_clock_is_read_after_each_patterns_first_use_in_a_judgment(compiles):
+    """A judgment compiles a pattern again when the compiled-pattern cache has dropped
+    it, and reads its clock after each pattern's first use: five patterns, each used
+    twice, in a judgment of fewer than 256 steps, read it five times after the
+    deadline, and compile each pattern once."""
+    config = {f"p{i}": [f"first-use-{i}"] * 2 for i in range(5)}
+    assert _steps(FIRST_USE_SCHEMA, config) < CLOCK_CHECK_STEPS
+    device_config._published_pattern.cache_clear()
+    compiles.clear()
+    clock = _checks(FIRST_USE_SCHEMA, config, 0.0)
+    assert clock.reads == 1 + 5
+    assert sorted(compiles) == [f"^first-use-{i}$" for i in range(5)]
+
+
+def test_a_judgment_stops_at_the_reading_after_a_compile_past_the_ceiling(compiles):
+    """With the clock a second later at each reading and a ceiling of 2.5 seconds, the
+    third pattern's first use reads it past the ceiling: the judgment stops there and
+    the last two patterns are never compiled."""
+    config = {f"p{i}": [f"first-use-{i}"] for i in range(5)}
+    schema = _sanitize_published_schema(FIRST_USE_SCHEMA)
+    device_config._published_pattern.cache_clear()
+    compiles.clear()
+    with pytest.raises(_CpuCeilingPassed):
+        _published_judgment(config, schema, budget=10**9, cpu_seconds=2.5, clock=_Clock(1.0))
+    assert compiles == [f"^first-use-{i}$" for i in range(3)]
 
 
 # --- The cap on errors ------------------------------------------------------------
@@ -1011,6 +1056,184 @@ def test_the_read_compiles_nothing_past_the_count(compiles):
     assert len(compiles) == 21
 
 
+# --- The read's processor-time ceiling ----------------------------------------------
+
+
+class _ReadClock:
+    """A read's processor-time clock the test drives: it stands still, and moves on
+    by `cost` each time RE2 compiles a pattern for HERD and by whatever a step the
+    test wraps adds. `compiled` lists the patterns compiled, in order. Every reading
+    is a multiple of a power of two, so it is exact."""
+
+    def __init__(self, cost: float) -> None:
+        self.now = 0.0
+        self.cost = cost
+        self.compiled: list[str] = []
+        self.reads = 0
+
+    def __call__(self) -> float:
+        self.reads += 1
+        return self.now
+
+
+@pytest.fixture
+def read_clock(monkeypatch):
+    """Install a `_ReadClock` whose compiles cost `cost` seconds each, with no
+    compiled program and no read in the caches."""
+
+    def install(cost: float) -> _ReadClock:
+        clock = _ReadClock(cost)
+        real = device_config._RE2_PATTERN_CLASS
+
+        def _compiling(pattern: str, options: Any) -> Any:
+            clock.compiled.append(pattern)
+            clock.now += clock.cost
+            return real(pattern, options)
+
+        monkeypatch.setattr(device_config, "_RE2_PATTERN_CLASS", _compiling)
+        monkeypatch.setattr(device_config, "_read_cpu_clock", clock)
+        device_config._published_pattern.cache_clear()
+        device_config._READ_MEMO.clear()
+        return clock
+
+    yield install
+    device_config._published_pattern.cache_clear()
+    device_config._READ_MEMO.clear()
+
+
+def _judged_patterns(count: int) -> dict:
+    return {
+        "title": MARKER,
+        "properties": {f"p{i:02d}": {"pattern": f"^read-{i:02d}$"} for i in range(count)},
+    }
+
+
+def _checked_patterns(count: int) -> dict:
+    return {
+        "title": MARKER,
+        "dependencies": {f"d{i:02d}": {"pattern": f"^read-{i:02d}$"} for i in range(count)},
+    }
+
+
+@pytest.mark.parametrize(
+    "build", [_judged_patterns, _checked_patterns], ids=["judged", "only-checked"]
+)
+def test_a_read_past_its_ceiling_is_unusable_and_compiles_nothing_after(read_clock, build):
+    """With each compile costing an eighth of the one-second ceiling, a schema of 8
+    patterns reads (its last reading is the ceiling itself, which the clock must
+    pass), and one of 20 is unusable with the read ceiling's fixed text: the 9th
+    compile passes the ceiling and is the last, whether the judgment or only the
+    schema check reads the patterns (the check reads them in no fixed order). The
+    refusal is the read's answer for that text, as every read refusal is: read
+    again, it compiles nothing."""
+    clock = read_clock(READ_CPU_SECONDS / 8)
+    _judge(build(8), {"vlan": 1})
+    assert len(clock.compiled) == 8
+    device_config._published_pattern.cache_clear()
+    clock.compiled.clear()
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(build(20), {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+    assert len(set(clock.compiled)) == len(clock.compiled) == 9
+    assert set(clock.compiled) <= {f"^read-{i:02d}$" for i in range(20)}
+    device_config._published_pattern.cache_clear()
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(build(20), {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+    assert len(clock.compiled) == 9
+
+
+def test_the_read_ceiling_counts_from_the_reads_start(read_clock):
+    """A thread clock already far along changes nothing: the ceiling counts from the
+    reading the read starts with."""
+    clock = read_clock(READ_CPU_SECONDS / 8)
+    clock.now = 2.0**30
+    _judge(_judged_patterns(8), {"vlan": 1})
+    device_config._published_pattern.cache_clear()
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_judged_patterns(9), {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+
+
+@pytest.mark.parametrize("step", ["cleaning", "check"])
+def test_the_read_reads_its_clock_after_the_cleaning_and_after_the_schema_check(
+    read_clock, monkeypatch, step
+):
+    """A step that brings the clock exactly to the ceiling reads on; one that takes
+    it past refuses the schema with the read ceiling's text. Past the ceiling after
+    the cleaning, nothing is compiled and the schema check never runs."""
+    clock = read_clock(0.0)
+    checks: list[Any] = []
+    real_clean = device_config._clean_published_schema
+    real_check = jsonschema.Draft202012Validator.check_schema
+    spent = {"cleaning": 0.0, "check": 0.0}
+
+    def _cleaning(schema: Any) -> Any:
+        cleaned = real_clean(schema)
+        clock.now += spent["cleaning"]
+        return cleaned
+
+    def _checking(schema: Any, format_checker: Any = None) -> None:
+        checks.append(schema)
+        real_check(schema, format_checker=format_checker)
+        clock.now += spent["check"]
+
+    monkeypatch.setattr(device_config, "_clean_published_schema", _cleaning)
+    monkeypatch.setattr(jsonschema.Draft202012Validator, "check_schema", staticmethod(_checking))
+    schema = _judged_patterns(3)
+    spent[step] = READ_CPU_SECONDS
+    _judge(schema, {"vlan": 1})
+    assert len(checks) == 1
+    device_config._READ_MEMO.clear()
+    device_config._published_pattern.cache_clear()
+    clock.now, clock.compiled, checks[:] = 0.0, [], []
+    spent[step] = READ_CPU_SECONDS + 2.0**-10
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"vlan": 1})
+    _assert_fixed(exc, READ_CEILING_TEXT)
+    if step == "cleaning":
+        assert (clock.compiled, checks) == ([], [])
+    else:
+        assert len(clock.compiled) == 3
+        assert len(checks) == 1
+
+
+def test_a_read_refused_on_its_own_step_keeps_that_steps_text(read_clock):
+    """A compile that takes the clock past the ceiling and fails on its own answers
+    with its own text: a pattern RE2 refuses, and the 21st pattern of 1,000
+    instructions, which passes the instruction limit as its compile passes the
+    ceiling (each compile costing 25/512 of a second: 20 come to under the ceiling,
+    21 to over it). The clock is read after a step that succeeds."""
+    read_clock(READ_CPU_SECONDS * 2)
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(_pattern_schema("(?<=a)b"), {"hostname": "a"})
+    _assert_fixed(exc, PATTERN_OUTSIDE_SUPPORTED_SYNTAX)
+    clock = read_clock(READ_CPU_SECONDS * 25 / 512)
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge({"title": MARKER, "patternProperties": _patterns_of([1000] * 21)}, {"vlan": 1})
+    _assert_fixed(exc, PATTERNS_PAST_THE_LIMIT)
+    assert len(clock.compiled) == 21
+    assert clock.now > READ_CPU_SECONDS
+
+
+def test_nothing_a_read_past_its_ceiling_makes_is_held_after_the_call(read_clock):
+    """With the cycle collector off, a read the ceiling ends, inside the schema check
+    or between compiles, leaves nothing for the collector to find."""
+    read_clock(READ_CPU_SECONDS / 8)
+    gc.collect()
+    gc.disable()
+    try:
+        for build in (_judged_patterns, _checked_patterns):
+            with pytest.raises(PublishedSchemaError) as exc:
+                _judge(build(20), {"vlan": 1})
+            _assert_fixed(exc, READ_CEILING_TEXT)
+            del exc
+        found = gc.collect()
+    finally:
+        gc.enable()
+    assert found == 0
+
+
 def test_a_config_string_re2_cannot_read_makes_the_schema_unusable_for_that_config():
     """A lone surrogate has no UTF-8 form, so RE2 cannot match it; other configs
     still judge."""
@@ -1124,6 +1347,17 @@ UNIQUE_CASES = [
     [{"a": {"b": None}}, {"a": {"b": 0}}],
     [True, False, None, "x", 0, 1],
     [[None], [0], [None]],
+    # A boolean among numbers does not sort with them, so it is told apart from 1 and
+    # 0 on the path that compares pair by pair, and the repeated item is found.
+    [1, True, 1],
+    [True, 1, True],
+    [0, False, 0],
+    [False, 0, False],
+    [1.0, True, 1],
+    # Lists that sort, whose repeated items are an adjacent pair after the first.
+    [1, 2, 2],
+    ["a", "b", "b"],
+    [[1], [2], [2]],
 ]
 
 
@@ -1135,6 +1369,115 @@ def test_unique_items_answers_as_the_library_does(items):
     assert _published_verdict(UNIQUE_SCHEMA, {"x": items}) == (
         None if jsonschema._utils.uniq(items) else "at x: must not repeat an item"
     )
+
+
+# `uniqueItems` judges only a list, and only when true: each of these is taken.
+UNIQUE_KEYWORD_CASES = {
+    "a-string-with-a-repeated-character": (True, "aa"),
+    "an-object": (True, {"a": 1, "b": 1}),
+    "a-number": (True, 5),
+    "null": (True, None),
+    "false-over-repeated-numbers": (False, [1, 1]),
+    "false-over-repeated-lists": (False, [[1], [1]]),
+    "false-over-items-that-do-not-sort": (False, [None, 0, None]),
+}
+
+
+@pytest.mark.parametrize("case", list(UNIQUE_KEYWORD_CASES))
+def test_unique_items_judges_only_a_list_and_only_when_true(case):
+    unique, value = UNIQUE_KEYWORD_CASES[case]
+    schema = {"properties": {"x": {"uniqueItems": unique}}}
+    assert _library_verdict(schema, {"x": value}) is None
+    assert _published_verdict(schema, {"x": value}) is None
+
+
+def _comparison_readings(weights: list[int]) -> int:
+    """The clock readings the documented rule gives a list that does not sort and
+    repeats no item: each item is compared with every item before it, a comparison
+    weighing the later item, and the clock is read every 4,096 units."""
+    work = readings = 0
+    for index, weight in enumerate(weights):
+        for _ in range(index):
+            work += weight
+            if work >= 4096:
+                work, readings = 0, readings + 1
+    return readings
+
+
+HEAVY = [0] * 999  # weighs 1,000; each one-item list weighs 2
+UNIQUE_WEIGHED = {
+    # (a list that sorts, its twin of the same weights that does not, their weights)
+    "heavy-item-first": (
+        [HEAVY] + [[i] for i in range(1, 101)],
+        [HEAVY, [None]] + [[i] for i in range(2, 101)],
+        [1000] + [2] * 100,
+    ),
+    "heavy-item-last": (
+        [[i] for i in range(1, 101)] + [HEAVY],
+        [[None]] + [[i] for i in range(1, 100)] + [HEAVY],
+        [2] * 100 + [1000],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(UNIQUE_WEIGHED))
+def test_a_comparison_weighs_the_later_item(case):
+    """With one heavy item among light ones, weighing the later item of each
+    comparison gives 2 readings when the heavy item comes first and 22 when it comes
+    last; weighing the earlier item would give 24 and 2."""
+    sorts, unsorted, weights = UNIQUE_WEIGHED[case]
+    assert _steps(UNIQUE_SCHEMA, {"x": sorts}) == _steps(UNIQUE_SCHEMA, {"x": unsorted})
+    expected = _comparison_readings(weights)
+    assert expected == {"heavy-item-first": 2, "heavy-item-last": 22}[case]
+    by_charges = _checks(UNIQUE_SCHEMA, {"x": sorts}, 0.0).reads
+    compared = _checks(UNIQUE_SCHEMA, {"x": unsorted}, 0.0).reads
+    assert compared - by_charges == expected
+
+
+# 91 items that do not sort make 4,095 comparisons of weight 1; the 92nd, equal to
+# the second, is compared once more with the first (the 4,096th unit) and then finds
+# its twin. Its sorting twin answers the same with the same steps.
+AT_4096_SORTS = [0, *range(1, 91), 1]
+AT_4096_UNSORTED = [None, *range(1, 91), 1]
+
+
+def test_unique_items_reads_the_clock_at_exactly_4096_units():
+    assert _steps(UNIQUE_SCHEMA, {"x": AT_4096_SORTS}) == _steps(
+        UNIQUE_SCHEMA, {"x": AT_4096_UNSORTED}
+    )
+    by_charges = _checks(UNIQUE_SCHEMA, {"x": AT_4096_SORTS}, 0.0).reads
+    compared = _checks(UNIQUE_SCHEMA, {"x": AT_4096_UNSORTED}, 0.0).reads
+    assert compared - by_charges == 1
+
+
+def test_a_comparison_reading_must_pass_the_ceiling_not_reach_it():
+    """Every reading after the deadline's at exactly the ceiling: the judgment
+    judges (the list repeats an item); a hair past it, the comparisons' reading
+    stops it."""
+    schema = _sanitize_published_schema(UNIQUE_SCHEMA)
+
+    def clock_at(later: float) -> Callable[[], float]:
+        readings = iter([0.0])
+        return lambda: next(readings, later)
+
+    error, _ = _published_judgment(
+        {"x": AT_4096_UNSORTED}, schema, budget=10**9, cpu_seconds=1.0, clock=clock_at(1.0)
+    )
+    assert error is not None and error.validator == "uniqueItems"
+    with pytest.raises(_CpuCeilingPassed):
+        _published_judgment(
+            {"x": AT_4096_UNSORTED},
+            schema,
+            budget=10**9,
+            cpu_seconds=1.0,
+            clock=clock_at(1.0 + 2.0**-10),
+        )
+
+
+def test_unique_items_compares_only_inside_a_judgment():
+    """Outside a judgment the comparisons' first reading refuses, as a charge does."""
+    with pytest.raises(_StepBudgetSpent):
+        device_config._unique([None, *range(100)])
 
 
 # Each case: a schema builder and a config builder over one text `t`, and the steps a

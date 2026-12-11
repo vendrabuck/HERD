@@ -299,6 +299,41 @@ async def test_a_configure_past_the_processor_time_ceiling_is_judged_by_the_regi
     assert MARKER not in taken.text + refused.text + _log_text(caplog)
 
 
+async def test_a_configure_past_the_read_ceiling_is_judged_by_the_registry(
+    client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's read ceiling, through the route: a read whose clock passes one
+    second of processor time makes the schema unusable with its own fixed text, and
+    the registry judges the arguments (it refuses the field `bogus`, which the
+    published schema allows); the refusal is the read's answer for that schema, so
+    the second configure logs the same text."""
+    from herd_common import device_config
+
+    driver_id = await _seed({"title": MARKER + " read", "properties": {"vlan": {}}})
+    sandbox = _wire(monkeypatch, driver_id)
+    device_id = ex_router.fetch_device.return_value["id"]
+    clock = _JumpingClock()
+    monkeypatch.setattr(device_config, "_read_cpu_clock", clock)
+    caplog.set_level(logging.INFO)
+
+    taken = await _configure(client, device_id, {"hostname": "mgmt"})
+    refused = await _configure(client, device_id, {"bogus": 1})
+
+    assert taken.status_code == 201, taken.text
+    assert sandbox.call_count == 1
+    assert refused.status_code == 422, refused.text
+    assert clock.reads == 2
+    texts = [
+        r.getMessage()[len(FALLBACK_PREFIX) :]
+        for r in caplog.records
+        if r.getMessage().startswith(FALLBACK_PREFIX) and r.levelno == logging.WARNING
+    ]
+    assert texts == 2 * [
+        "published schema could not be read within 1000 milliseconds of processor time"
+    ]
+    assert MARKER not in taken.text + refused.text + _log_text(caplog)
+
+
 async def test_a_configure_with_a_match_past_the_cap_is_judged_by_the_registry(
     client, monkeypatch, caplog
 ):

@@ -1624,11 +1624,18 @@ What a published schema may use, and what judging a config with it may cost
   the schema library's work (`PUBLISHED_SCHEMA_STEP_BUDGET`), to 32,768 steps for any
   one pattern match (`PATTERN_MATCH_STEP_CAP`), to 16,384 errors made, those the
   library drops at once included (`PUBLISHED_SCHEMA_MAX_ERRORS`), and to two seconds
-  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). The time bound is that ceiling:
-  the steps price the work, they do not time it. The ceiling is read between steps,
-  so a judgment ends within about 0.1 seconds after it, about 2.1 seconds in all, and
-  one call (reading your schema, judging, and writing the refusal) within about 2.2
-  seconds, as measured on the development host (CFG-SCHEMA-15). A step is roughly one subschema entered, one
+  of processor time (`PUBLISHED_SCHEMA_CPU_SECONDS`). Reading your schema (cleaning
+  it, compiling its patterns, checking it against the draft 2020-12 meta-schema) is
+  held to one second of processor time (`PUBLISHED_SCHEMA_READ_CPU_SECONDS`); a schema
+  whose read passes it is unusable for every config
+  (`published schema could not be read within 1000 milliseconds of processor time`).
+  The time bounds are those two ceilings: the steps price the work, they do not time
+  it. Each clock is read between pieces of work, so a read and a judgment each end
+  by their ceiling plus the longest stretch between two readings; as measured on the
+  development host and stated with margin (CFG-SCHEMA-15), a read ends within 1.15
+  seconds, a judgment within 2.25 seconds, and one call (reading your schema,
+  judging, releasing the errors made, and writing the refusal) within 3.65 seconds.
+  A step is roughly one subschema entered, one
   keyword evaluated, one entry of a list or object it walks, one `$ref` followed (and
   more for a long reference or one with many `/` segments), or one error it reports,
   which also costs the size of the config value and of the keyword's value it can

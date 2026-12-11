@@ -2138,6 +2138,42 @@ async def test_create_past_the_processor_time_ceiling_is_judged_by_the_registry(
 
 
 @pytest.mark.asyncio
+async def test_create_past_the_read_ceiling_is_judged_by_the_registry(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-15's read ceiling, through the route: a read whose clock passes one
+    second of processor time makes the schema unusable with its own fixed text, and
+    the registry judges every config (it takes `vlan` 10 and refuses the field
+    `bogus`, which the published schema allows); the refusal is the read's answer for
+    that schema, so the second config logs the same text."""
+    from herd_common import device_config
+
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    _execution_publishes(
+        monkeypatch,
+        {"title": _UNJUDGEABLE_MARKER + " read", "properties": {"vlan": {"type": "integer"}}},
+    )
+    clock = _JumpingClock()
+    monkeypatch.setattr(device_config, "_read_cpu_clock", clock)
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"bogus": 1}}
+        )
+    assert taken.status_code == 201, taken.text
+    assert refused.status_code == 422, refused.text
+    assert clock.reads == 2
+    assert _fallback_texts(caplog.records, name) == 2 * [
+        "published schema could not be read within 1000 milliseconds of processor time"
+    ]
+    assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records) + taken.text + refused.text
+
+
+@pytest.mark.asyncio
 async def test_create_with_a_match_past_the_cap_is_judged_by_the_registry(
     answering_client, monkeypatch, caplog
 ):
