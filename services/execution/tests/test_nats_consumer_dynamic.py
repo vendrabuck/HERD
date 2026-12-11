@@ -3762,3 +3762,422 @@ async def test_teardown_recipe_digest_mismatch_is_transient_and_leaves_the_row(t
     assert list(cache_root.iterdir()) == []
     assert [r.status for r in await _rows()] == ["CREATING"]
     assert _formatted(caplog, "dynamic_instance_keyed_destroy_failed") == []
+
+
+# --- a redelivered create acts on the row's hypervisor (issue #1976) -------------
+# Invariant: a ledger row names the hypervisor its instance was, or may have been,
+# created on, and every recipe call for the row (create, compensation, teardown) acts
+# on that hypervisor. The template's current hypervisor only names the hypervisor of
+# a row being inserted; an admin who points the template at another hypervisor
+# between two deliveries moves nothing that already has a row.
+
+MOVED_HV_ID = str(uuid.uuid4())
+MOVED_SECRET_ID = str(uuid.uuid4())
+MOVED_HV_DATA = {
+    **HYPERVISOR_DATA,
+    "id": MOVED_HV_ID,
+    "name": "pve-2",
+    "endpoint": "https://pve2.example:8006",
+    "secret_id": MOVED_SECRET_ID,
+}
+# The template after the admin's edit: it now names the other hypervisor.
+MOVED_TEMPLATE = {**TEMPLATE_DATA, "hypervisor_id": MOVED_HV_ID}
+
+
+def _two_hypervisors(*, template=MOVED_TEMPLATE, row_hv=HYPERVISOR_DATA, moved_hv=MOVED_HV_DATA):
+    """Reads that tell the two hypervisors apart: a mapping per kind, so a read of an
+    id the test did not expect raises, and `reads_of` shows which one was asked."""
+    return StubUpstreamReader(
+        templates=always(template),
+        hypervisors={HYPERVISOR_ID: row_hv, MOVED_HV_ID: moved_hv},
+        secrets={SECRET_ID: SECRET_DATA, MOVED_SECRET_ID: SECRET_DATA},
+    )
+
+
+async def _seed_on_row_hypervisor(state):
+    """Seed REQUEST_ID's row on HYPERVISOR_ID in the named ledger state."""
+    if state == "CREATING with ref":
+        await _seed_status("CREATING")
+        async with TestSessionLocal() as db:
+            assert await set_instance_ref(db, REQUEST_ID, "vm-100")
+        return
+    await _seed_status(state)
+
+
+@pytest.mark.parametrize(
+    "state, expected_hv, expected_endpoint, expected_calls, expected_status",
+    [
+        (
+            "absent",
+            MOVED_HV_ID,
+            MOVED_HV_DATA["endpoint"],
+            ["login", "create_instance", "logout"],
+            "ACTIVE",
+        ),
+        (
+            "CREATING",
+            HYPERVISOR_ID,
+            HYPERVISOR_DATA["endpoint"],
+            ["login", "create_instance", "logout"],
+            "ACTIVE",
+        ),
+        (
+            "CREATING with ref",
+            HYPERVISOR_ID,
+            HYPERVISOR_DATA["endpoint"],
+            ["login", "create_instance", "logout"],
+            "ACTIVE",
+        ),
+        (
+            "ACTIVE without device",
+            HYPERVISOR_ID,
+            HYPERVISOR_DATA["endpoint"],
+            ["login", "create_instance", "logout"],
+            "ACTIVE",
+        ),
+        ("ACTIVE with device", None, None, [], "ACTIVE"),
+        ("DESTROYED", None, None, [], "DESTROYED"),
+    ],
+    ids=[
+        "absent",
+        "CREATING",
+        "CREATING with ref",
+        "ACTIVE without device",
+        "ACTIVE with device",
+        "DESTROYED",
+    ],
+)
+async def test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state(
+    state, expected_hv, expected_endpoint, expected_calls, expected_status
+):
+    """The template now names MOVED_HV_ID. A request with no row takes it; a request
+    whose row names HYPERVISOR_ID logs in to that one, sends it every recipe call, keys
+    every run on it, and never reads the template's new hypervisor; a finished or
+    destroyed row reads no hypervisor at all. The row's hypervisor never changes."""
+    await _seed_on_row_hypervisor(state)
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors()
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+        )
+
+    assert [c[0] for c in calls] == expected_calls
+    assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == (
+        {expected_endpoint} if expected_calls else set()
+    )
+    assert reader.reads_of("hypervisor") == ([expected_hv] if expected_hv else [])
+    runs = await _runs()
+    assert {str(r.device_id) for r in runs} == ({expected_hv} if expected_hv else set())
+    [row] = await _rows()
+    assert row.status == expected_status
+    assert str(row.hypervisor_id) == (HYPERVISOR_ID if state != "absent" else MOVED_HV_ID)
+
+
+async def test_redelivered_create_whose_row_hypervisor_is_gone_is_permanent():
+    """The row's hypervisor answers missing while the template names a live one: the
+    create is a missing-config error (dead-lettered), naming the row's hypervisor, with
+    no recipe call, and it never falls back to the template's hypervisor."""
+    await _seed_on_row_hypervisor("CREATING")
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors(row_hv=None)
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(PermanentEventError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+
+    assert str(excinfo.value) == (
+        f"hypervisor {HYPERVISOR_ID} of the ledger row not found for request {REQUEST_ID}"
+    )
+    assert calls == []
+    assert reader.reads_of("hypervisor") == [HYPERVISOR_ID]
+    [row] = await _rows()
+    assert (row.status, str(row.hypervisor_id), row.instance_ref) == (
+        "CREATING",
+        HYPERVISOR_ID,
+        None,
+    )
+
+
+async def test_new_request_whose_template_hypervisor_is_gone_keeps_its_message():
+    """With no row the template's hypervisor is the one read, and a missing one still
+    raises the template wording, before any row is written (DYN-CREATE-9)."""
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors(moved_hv=None)
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(PermanentEventError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+
+    assert str(excinfo.value) == (
+        f"hypervisor for template {TEMPLATE_ID} not found for request {REQUEST_ID}"
+    )
+    assert calls == []
+    assert reader.reads_of("hypervisor") == [MOVED_HV_ID]
+    assert await _rows() == []
+
+
+@pytest.mark.parametrize("state", ["absent", "CREATING"])
+async def test_a_missing_hypervisor_secret_on_create_is_permanent(state):
+    """The secret of the hypervisor the create acts on answers missing: permanent, no
+    recipe call, and no row written for a request that had none (DYN-CREATE-9)."""
+    await _seed_on_row_hypervisor(state)
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors().replace(secrets={SECRET_ID: None, MOVED_SECRET_ID: None})
+    with ExitStack() as stack:
+        for p in _create_patches(execute):
+            stack.enter_context(p)
+        with pytest.raises(PermanentEventError) as excinfo:
+            await _handle_provision_requested(
+                _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+            )
+
+    assert str(excinfo.value) == f"hypervisor secret not found for request {REQUEST_ID}"
+    assert calls == []
+    expected_secret = MOVED_SECRET_ID if state == "absent" else SECRET_ID
+    assert reader.reads_of("secret_value") == [expected_secret]
+    assert [(r.status, str(r.hypervisor_id)) for r in await _rows()] == (
+        [] if state == "absent" else [("CREATING", HYPERVISOR_ID)]
+    )
+
+
+@pytest.mark.parametrize(
+    "row_enabled, moved_enabled, expect_refused",
+    [(False, True, True), (True, False, False)],
+    ids=["row hypervisor disabled", "template hypervisor disabled"],
+)
+async def test_the_disabled_check_reads_the_rows_hypervisor(
+    row_enabled, moved_enabled, expect_refused, caplog
+):
+    """DYN-CREATE-29 judges the hypervisor the create would act on: the row's. A
+    disabled row hypervisor is refused (naming it) even though the template's new one
+    is enabled; a disabled template hypervisor does not stop a create on the row's."""
+    await _seed_on_row_hypervisor("CREATING")
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors(
+        row_hv={**HYPERVISOR_DATA, "enabled": row_enabled},
+        moved_hv={**MOVED_HV_DATA, "enabled": moved_enabled},
+    )
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+        )
+
+    [row] = await _rows()
+    if expect_refused:
+        assert calls == []
+        assert row.status == "CREATING"
+        [record] = _formatted(caplog, _DISABLED)
+        assert record["hypervisor_id"] == HYPERVISOR_ID
+    else:
+        assert [c[0] for c in calls] == ["login", "create_instance", "logout"]
+        assert row.status == "ACTIVE"
+        assert _formatted(caplog, _DISABLED) == []
+    assert {str(r.device_id) for r in await _runs()} == (
+        set() if expect_refused else {HYPERVISOR_ID}
+    )
+    assert str(row.hypervisor_id) == HYPERVISOR_ID
+
+
+@pytest.mark.parametrize(
+    "winner_after_read", [1, 2], ids=["before the insert's read", "inside the insert"]
+)
+async def test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor(winner_after_read):
+    """The race the first read cannot see: this delivery finds no row, so it reads the
+    template's hypervisor (MOVED_HV_ID), and a concurrent delivery that read the template
+    before the admin's edit commits the row on HYPERVISOR_ID before this one inserts.
+    Either way (the insert's own read finds that row, or the insert trips the unique
+    request id and re-reads it) the create acts on the row's hypervisor."""
+    real_get = dynamic_instance_service_module.get_by_request_id
+    count = {"n": 0}
+
+    async def _winner_commits_meanwhile(db, request_id, *, reservation_id=None):
+        count["n"] += 1
+        found = await real_get(db, request_id, reservation_id=reservation_id)
+        if count["n"] == winner_after_read:
+            async with TestSessionLocal() as other:
+                await insert_or_get_creating(other, REQUEST_ID, RES_ID, TEMPLATE_ID, HYPERVISOR_ID)
+        return found
+
+    calls, execute = _recipe_execute({"create_instance": CREATE_OK})
+    reader = _two_hypervisors()
+    patches = _create_patches(execute)
+    patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        stack.enter_context(
+            patch.object(
+                dynamic_instance_service_module,
+                "get_by_request_id",
+                side_effect=_winner_commits_meanwhile,
+            )
+        )
+        await _handle_provision_requested(
+            _event(), _db_session_factory(), dedupe_key="s:1", reader=reader
+        )
+
+    assert reader.reads_of("hypervisor") == [MOVED_HV_ID, HYPERVISOR_ID]
+    assert {c[2]["HERD_hypervisor_endpoint"] for c in calls} == {HYPERVISOR_DATA["endpoint"]}
+    assert {str(r.device_id) for r in await _runs()} == {HYPERVISOR_ID}
+    [row] = await _rows()
+    assert (row.status, str(row.hypervisor_id)) == ("ACTIVE", HYPERVISOR_ID)
+
+
+# A stateful double that keeps one record per hypervisor, chosen by the endpoint host
+# in the context, so a test reads where each instance really lives.
+_PER_HYPERVISOR_RECIPE = """
+import json
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+        host = urlparse(context["HERD_hypervisor_endpoint"]).hostname
+        self.state = Path(context["HERD_state_dir"]) / (host + ".json")
+        self.mode = context.get("HERD_double_mode") or ""
+
+    def _load(self):
+        return json.loads(self.state.read_text()) if self.state.exists() else {}
+
+    def _save(self, vms):
+        self.state.write_text(json.dumps(vms))
+
+    def _name(self):
+        return "vm-" + self.context["HERD_request_id"]
+
+    def login(self):
+        return {"success": True}
+
+    def logout(self):
+        return {"success": True}
+
+    def status(self):
+        return {"reachable": True}
+
+    def create_instance(self, **_):
+        vms = self._load()
+        vms[self._name()] = "id-" + self._name()
+        self._save(vms)
+        if self.mode == "fail_after_create":
+            return {"success": False, "error": "power-on failed after the VM was created"}
+        return {"success": True, "instance_ref": vms[self._name()], "field_data": {}}
+
+    def destroy_instance(self, instance_ref=None, **_):
+        vms = self._load()
+        name = self._name() if instance_ref is None else instance_ref.removeprefix("id-")
+        vms.pop(name, None)
+        self._save(vms)
+        return {"success": True}
+"""
+
+
+def _per_hypervisor_template(state_dir, hypervisor_id, mode):
+    return {
+        **TEMPLATE_DATA,
+        "hypervisor_id": hypervisor_id,
+        "sections": [
+            {
+                "name": "Double",
+                "fields": [
+                    {"key": "state_dir", "type": "string", "default": str(state_dir)},
+                    {"key": "double_mode", "type": "string", "default": mode},
+                ],
+            }
+        ],
+    }
+
+
+def _vms_on(state_dir, hypervisor):
+    path = state_dir / f"{hypervisor['endpoint'].split('//')[1].split(':')[0]}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _delivery(num_delivered):
+    msg = MagicMock()
+    msg.data = json.dumps(_event()).encode()
+    msg.metadata = SimpleNamespace(num_delivered=num_delivered)
+    msg.ack = AsyncMock()
+    msg.nak = AsyncMock()
+    return msg
+
+
+async def test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor(
+    tmp_path,
+):
+    """Issue #1976 end to end through the consumer and the real sandbox. Delivery 1
+    creates the VM on the first hypervisor, then fails (NAK, row CREATING). The admin
+    points the template at the second hypervisor and fixes the recipe's knob. Delivery 2
+    creates on the row's hypervisor (the same VM, by the determinism contract), never on
+    the new one; teardown destroys it there, and the second hypervisor's record was
+    never written. Before the fix delivery 2 created on the second hypervisor and
+    teardown destroyed on the first, so the second's VM survived."""
+    recipe_dir = tmp_path / "recipe"
+    recipe_dir.mkdir()
+    (recipe_dir / "driver.py").write_text(_PER_HYPERVISOR_RECIPE)
+    state_dir = tmp_path / "hypervisors"
+    state_dir.mkdir()
+    vm = f"vm-{REQUEST_ID}"
+
+    def reader(template):
+        return _two_hypervisors(template=template).replace(client=AsyncMock())
+
+    before = _per_hypervisor_template(state_dir, HYPERVISOR_ID, "fail_after_create")
+    after = _per_hypervisor_template(state_dir, MOVED_HV_ID, "")
+
+    with ExitStack() as stack:
+        for p in _stateful_patches(recipe_dir):
+            stack.enter_context(p)
+        first = await process_reservation_message(
+            _delivery(1),
+            MagicMock(),
+            partial(handle_reservation_event, reader=reader(before)),
+            _db_session_factory(),
+        )
+        assert first == "nak"
+        assert _vms_on(state_dir, HYPERVISOR_DATA) == {vm: f"id-{vm}"}
+        [row] = await _rows()
+        assert (row.status, str(row.hypervisor_id), row.instance_ref) == (
+            "CREATING",
+            HYPERVISOR_ID,
+            None,
+        )
+
+        second = await process_reservation_message(
+            _delivery(2),
+            MagicMock(),
+            partial(handle_reservation_event, reader=reader(after)),
+            _db_session_factory(),
+        )
+        assert second == "ack"
+        assert _vms_on(state_dir, HYPERVISOR_DATA) == {vm: f"id-{vm}"}
+        assert _vms_on(state_dir, MOVED_HV_DATA) is None
+        [row] = await _rows()
+        assert (row.status, str(row.hypervisor_id), row.instance_ref) == (
+            "ACTIVE",
+            HYPERVISOR_ID,
+            f"id-{vm}",
+        )
+
+        await _execute_dynamic_teardown(RES_ID, USER_ID, _db_session_factory(), reader(after))
+
+    assert _vms_on(state_dir, HYPERVISOR_DATA) == {}
+    assert _vms_on(state_dir, MOVED_HV_DATA) is None
+    assert (await _rows())[0].status == "DESTROYED"
+    assert {str(r.device_id) for r in await _runs()} == {HYPERVISOR_ID}
