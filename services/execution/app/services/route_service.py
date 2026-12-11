@@ -943,14 +943,23 @@ async def record_route_failed(
     the winner is taken under its lock, and since its writer never saw this failure's
     routes nor this failure the winner's, the pin keeps both (`union_routes`, the pin's
     first; `routes` None adds nothing). The failure is written on the winner as above
-    with that union, except that a build failure changes nothing but the routes of an
-    ACTIVE winner (WIRE-LEDGER-7) or of a winner that is a pending removal, FAILED
-    intended RELEASED, whose intent, attempts, and reason it keeps (a pending removal
-    beats a pending build, the rule of migration 0029's settle step); both through
-    `_widen_pin`. A compare-and-swap of a lost round that matches nothing goes round
-    again. At most `LIVE_PIN_INSERT_ATTEMPTS` rounds; then `LivePinInsertRefused` is
-    raised, nothing written. The first round is the serial order's, unchanged. Before
-    #2007 such an insert was not refused and the key was left with two live pins.
+    with that union, with two exceptions for a build failure. On a winner that is a
+    pending removal, FAILED intended RELEASED, it changes nothing but the routes, and
+    the pin keeps its intent, attempts, and reason (a pending removal beats a pending
+    build, the rule of migration 0029's settle step), through `_widen_pin`. On an
+    ACTIVE winner that already records every one of `routes` it writes nothing, as the
+    first round does; on an ACTIVE winner missing any of them it is written as on a
+    FAILED pin: FAILED intended ACTIVE with the union, its attempts added and its
+    reason, so the build is driven again (on a frozen reservation the park of
+    WIRE-LEDGER-17), the settle step's rule for an ACTIVE pin beside a pending build.
+    The failed build may not have installed those routes, and an ACTIVE pin naming
+    them would make every later reconcile skip them. So in a lost round WIRE-LEDGER-7,
+    the #412 rule above, is narrowed: it holds for an ACTIVE winner that records every
+    route of the failure, not for one it would widen. A compare-and-swap of a lost
+    round that matches nothing goes round again. At most `LIVE_PIN_INSERT_ATTEMPTS`
+    rounds; then `LivePinInsertRefused` is raised, nothing written. The first round is
+    the serial order's, unchanged. Before #2007 such an insert was not refused and the
+    key was left with two live pins.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
@@ -1008,13 +1017,22 @@ async def _record_route_failed_by_key_once(
         if (
             lost_race
             and intended == "ACTIVE"
-            and (row.status == "ACTIVE" or row.intended == "RELEASED")
+            and row.status != "ACTIVE"
+            and row.intended == "RELEASED"
         ):
-            # Issue #2007: a build failure that lost the race records its routes on an
-            # ACTIVE winner (WIRE-LEDGER-7: nothing else) or on a pending removal,
-            # which stays one (a pending removal beats a pending build).
+            # Issue #2007: a build failure that lost the race to a pending removal
+            # records its routes on it, and it stays one (a pending removal beats a
+            # pending build).
             return await _widen_pin(db, row, routes, res_uuid, dev_uuid)
-        if row.status == "ACTIVE" and intended == "ACTIVE":
+        if (
+            row.status == "ACTIVE"
+            and intended == "ACTIVE"
+            and not (lost_race and routes_not_in(routes, row.routes))
+        ):
+            # In a lost round only an ACTIVE winner that already records every one of
+            # the failure's routes is left as it is (#2007); one missing a route the
+            # failed build may not have installed falls through and is written FAILED
+            # intended ACTIVE with the union, so the build is driven again.
             logger.warning(
                 "Ignoring stale L3 build failure for switch %s, reservation %s: "
                 "row is ACTIVE (a concurrent writer won)",
@@ -1070,8 +1088,8 @@ async def _record_route_failed_by_key_once(
         row.last_error = frozen_values["last_error"]
     # Issue #2007: refused when another writer committed a live pin of the key since the
     # read; the next round reads that pin and writes this failure on it with the pin's
-    # routes kept (for a build failure over an ACTIVE pin or a pending removal, only
-    # this failure's routes added).
+    # routes kept (for a build failure over a pending removal, only this failure's
+    # routes added; over an ACTIVE pin that records all of them, nothing written).
     if not await _insert_live_pin(db, row):
         return _ROUND_LOST
     await db.refresh(row)

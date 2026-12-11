@@ -12,8 +12,10 @@ PostgreSQL is the arbiter of it (`uq_route_live_per_res_device`). Here:
     orders of every pair (tests/_route_pin_races.py), on two sessions: PostgreSQL
     refuses the loser's insert, the loser rolls back and writes on the winner's pin in
     a lost round, and the key ends with one live pin recording the routes of both
-    writers, its other values the serial order's but for the direction rule RACES
-    names; the same pairs run serially end as SERIAL, the serial order unchanged; a
+    writers, its other values the serial order's but for the direction rules RACES
+    names; a build failure whose routes an ACTIVE winner already records writes
+    nothing (SUBSET); the same pairs run serially end as SERIAL, the serial order
+    unchanged; a
     no-op UPDATE of the winner's pin from another connection waits on the lost round's
     read that loaded the pin (the ACTIVE read before a widening, the FAILED read before
     a flip), so the round writes the union of the routes the pin holds;
@@ -288,6 +290,22 @@ async def test_the_same_writers_run_serially_end_as_the_serial_order(scratch, lo
     assert len(live) == 1 and len(await scratch.pins()) == 1, live
     assert live[0][1:] == races.SERIAL[(loser, winner)]
     assert row is not None and row.id == live[0][0]
+    assert await scratch.foreign_unchanged(foreign)
+
+
+async def test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing(scratch):
+    """A lost round of a build failure over an ACTIVE pin that already records every
+    route of the failure leaves the pin as the winner wrote it (WIRE-LEDGER-7)."""
+    foreign = await scratch.seed_foreign()
+    loser, winner, routes, expect = races.SUBSET
+    row, inserts = await races.race(
+        scratch.sf, loser, winner, scratch.res, scratch.sw, routes=routes
+    )
+    live = await scratch.live()
+    assert len(live) == 1 and len(await scratch.pins()) == 1, live
+    assert live[0][1:] == expect
+    assert row.id == live[0][0]
+    assert inserts == [False], "the loser's one insert was refused by PostgreSQL"
     assert await scratch.foreign_unchanged(foreign)
 
 

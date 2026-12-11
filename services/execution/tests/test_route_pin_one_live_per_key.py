@@ -12,9 +12,10 @@ PostgreSQL does:
    writer's pin of the key, committed between the branch's reads and its insert, is
    refused by the index for real, rolls back, and writes on the winner's pin in a lost
    round: the key ends with one live pin recording the routes of both writers, its
-   other values the serial order's but for the direction rule RACES names, written out
-   per pair; the same pairs run serially (the winner first, then the loser) end as
-   SERIAL, the serial order unchanged by #2007; and a lost round whose compare-and-swap
+   other values the serial order's but for the direction rules RACES names, written out
+   per pair; a build failure whose routes an ACTIVE winner already records writes
+   nothing (SUBSET); the same pairs run serially (the winner first, then the loser) end
+   as SERIAL, the serial order unchanged by #2007; and a lost round whose compare-and-swap
    matches nothing, the winner's pin moved since its read (simulated: SQLite takes no
    row lock), goes round again and keeps its routes on the pin as moved;
 3. a call whose every insert is refused raises `LivePinInsertRefused` having written
@@ -164,6 +165,18 @@ async def test_the_same_writers_run_serially_end_as_the_serial_order(loser, winn
     assert row is not None and row.id == live[0][0]
 
 
+async def test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing():
+    """A lost round of a build failure over an ACTIVE pin that already records every
+    route of the failure leaves the pin as the winner wrote it (WIRE-LEDGER-7)."""
+    loser, winner, routes, expect = races.SUBSET
+    row, inserts = await races.race(TestSessionLocal, loser, winner, RES, SW, routes=routes)
+    live = await _live()
+    assert len(live) == 1 and len(await _pins()) == 1, live
+    assert live[0][1:] == expect
+    assert row.id == live[0][0]
+    assert inserts == [False]
+
+
 MOVED_ROUTES = [{"destination": "10.7.0.0/24", "next_hop": "192.0.2.7", "interface": "eth7"}]
 # (loser, winner, the write that moves the winner's pin, what the pin ends as): the
 # winner's pin moves after the loser's lost round read it and before that round's
@@ -186,6 +199,13 @@ MOVED = {
     ("release-failure", "build-failure"): (
         races._active,
         ("FAILED", "RELEASED", 5, "loser removal", MOVED_ROUTES + races.LOSE_ROUTES),
+    ),
+    # The widening of a pending removal; the pin's intent went ACTIVE (a build failure)
+    # while its status stayed FAILED, so a widening matching the status alone would
+    # land on a pending build. The third round writes the build failure on it.
+    ("build-failure", "release-failure"): (
+        races._failure("ACTIVE", 1, "moved"),
+        ("FAILED", "ACTIVE", 6, "loser build", MOVED_ROUTES + races.LOSE_ROUTES),
     ),
 }
 

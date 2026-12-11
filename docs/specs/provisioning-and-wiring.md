@@ -72,7 +72,8 @@ Four small state machines live here. Only this section states their transitions.
 |---|---|---|---|---|---|
 | (none) | `ACTIVE` | `record_l1_connect`, `record_l2_membership_active`, `record_route_active` after a successful build | wiring not frozen; no FAILED row of this reservation for the key; L2: the row's VLAN allocation is `ACTIVE`, under its share lock; L3: no live pin of the key, held by the one-live-pin index (a refused insert takes the winner instead, WIRE-LEDGER-3) | nothing | WIRE-LEDGER-1, WIRE-LEDGER-2, WIRE-LEDGER-3, WIRE-VLAN-4 |
 | `FAILED` | `ACTIVE` | the same three functions | compare-and-swap on status `FAILED`; wiring not frozen; L2: the allocation is `ACTIVE`, under its share lock, and the row does not owe a lost join's undo; L3 in a lost round (#2007): the pin read `FOR UPDATE`, routes the union of its own and the provision's | nothing | WIRE-LEDGER-2, WIRE-LEDGER-3, WIRE-VLAN-4 |
-| `ACTIVE`, or `FAILED` intended `RELEASED` (L3) | unchanged, routes the union of its own and the writer's | `record_route_active` (an `ACTIVE` pin), `record_route_failed` for a build failure (either), in a lost round (#2007) | the pin read `FOR UPDATE`; one UPDATE matching its id, status, and intent | nothing | WIRE-LEDGER-3 |
+| `ACTIVE`, or `FAILED` intended `RELEASED` (L3) | unchanged, routes the union of its own and the writer's | `record_route_active` (an `ACTIVE` pin), `record_route_failed` for a build failure (a `FAILED` intended `RELEASED` pin), in a lost round (#2007) | the pin read `FOR UPDATE`; one UPDATE matching its id, status, and intent | nothing | WIRE-LEDGER-3 |
+| `ACTIVE` (L3) | `FAILED`, intended `ACTIVE`, routes the union of its own and the failure's | `record_route_failed` for a build failure, in a lost round (#2007) | wiring not frozen; the failure records a route the pin does not; the pin read `FOR UPDATE`; one UPDATE matching its id and status `ACTIVE` | nothing | WIRE-LEDGER-3, WIRE-LEDGER-7 |
 | (none) or `FAILED` | `FAILED`, intended `ACTIVE` | `record_l2_membership_active` after a successful build | wiring not frozen; the allocation is not `ACTIVE` (the join lost to its release), and its add was undone or a live membership holds the number on the port | nothing | WIRE-VLAN-4 |
 | (none), `FAILED`, or `ACTIVE` | `FAILED`, intended `RELEASED` (`JOIN_UNDO_PENDING_REMOVAL`), on the allocation the add used | `record_l2_membership_active` after a successful build | wiring not frozen; the allocation is not `ACTIVE`, and the undo of the add answered that it failed or ended by an `Exception` or `asyncio.CancelledError`; by key (the reconcile) this reservation's row for the port as it finds it, so also a row another pass recorded `ACTIVE`, or a plain failed leave, on another allocation meanwhile | nothing | WIRE-VLAN-4 |
 | `FAILED`, intended `RELEASED` (`JOIN_UNDO_PENDING_REMOVAL`) | `FAILED`, intended `ACTIVE`, attempts 0 | `settle_undone_join` after a successful `remove_from_vlan` | the row still owes the undo, on the allocation the removal drove; wiring not frozen, read in the same statement | nothing | WIRE-VLAN-4 |
@@ -83,7 +84,7 @@ Four small state machines live here. Only this section states their transitions.
 | `ACTIVE` | `FAILED`, intended `RELEASED` | `record_l2_membership_active` of another reservation | the row read `FOR UPDATE` while `ACTIVE`; the row's own reservation is frozen | nothing | WIRE-LEDGER-12 |
 | `ACTIVE` | `FAILED`, intended `RELEASED` | `record_route_reconciled` | routes unchanged since the delta was computed; wiring frozen | nothing | WIRE-LEDGER-14 |
 | `ACTIVE` | `FAILED`, intended `ACTIVE` | `record_route_reconcile_failed` | routes unchanged since the delta was computed; wiring not frozen | nothing | WIRE-LEDGER-15 |
-| (none), `ACTIVE`, or `FAILED` | `FAILED`, intended `RELEASED`, attempts 0 | a build failure written by `record_l1_failed`, `record_l2_failed`, `record_route_failed` (reconcile path) or `record_route_reconcile_failed` | wiring frozen, read in the write's own statement; L1 and L2: a retryable reason; L2: a real allocation; from `ACTIVE` only `record_route_reconcile_failed`; the key-based writes read the row `FOR UPDATE` and match its id and the status read | nothing | WIRE-LEDGER-17, WIRE-LEDGER-19 |
+| (none), `ACTIVE`, or `FAILED` | `FAILED`, intended `RELEASED`, attempts 0 | a build failure written by `record_l1_failed`, `record_l2_failed`, `record_route_failed` (reconcile path) or `record_route_reconcile_failed` | wiring frozen, read in the write's own statement; L1 and L2: a retryable reason; L2: a real allocation; from `ACTIVE` only `record_route_reconcile_failed`, and `record_route_failed` in a lost round when the failure records a route the pin does not (WIRE-LEDGER-3); the key-based writes read the row `FOR UPDATE` and match its id and the status read | nothing | WIRE-LEDGER-17, WIRE-LEDGER-19 |
 | `FAILED`, intended `ACTIVE` | `FAILED`, intended `RELEASED` | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` at terminal teardown | the row is still `FAILED`; L2: still intended `ACTIVE`, read under its row lock | nothing | WIRE-TEARDOWN-6 |
 | `ACTIVE` | `ACTIVE` (new route list) | `record_route_reconciled` | routes unchanged since the delta was computed; wiring not frozen | nothing | WIRE-LEDGER-14 |
 | `ACTIVE` or `FAILED` | `RELEASED` | `release_l1_connection`, `release_l2_membership`, `release_route_membership` after a successful removal or a settlement | row is this reservation's, not RELEASED, read `FOR UPDATE` (WIRE-LEDGER-19); L3: given the pin its caller drove, only that pin, otherwise the key's first pin in the WIRE-L3-21 order; L1 and L2: the key's first row in the WIRE-L1-8 and WIRE-L2-7 orders; after a removal, not a row `settle_undone_join` took; given the allocation the caller acted on, only a row on that allocation; with no driver call, only a `FAILED` row | nothing | WIRE-LEDGER-9, WIRE-LEDGER-19, WIRE-VLAN-4, WIRE-L3-23 |
@@ -177,10 +178,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   (`_widen_pin`), flips a FAILED one ACTIVE with the union by the compare-and-swap of
   WIRE-LEDGER-2, and on a frozen reservation parks the winner with its routes added, as
   WIRE-LEDGER-4 always does; `record_route_failed` writes its failure on the winner
-  with the union (WIRE-LEDGER-6, WIRE-LEDGER-17, WIRE-LEDGER-19), except that a build
-  failure only widens an ACTIVE winner (WIRE-LEDGER-7) or a pending removal (`FAILED`
-  intended `RELEASED`), which keeps its intent, attempts, and reason: a pending removal
-  beats a pending build, the rule of WIRE-LEDGER-20. A lost round reads the pin it
+  with the union (WIRE-LEDGER-6, WIRE-LEDGER-17, WIRE-LEDGER-19), with two exceptions
+  for a build failure. A build failure only widens a pending removal (`FAILED` intended
+  `RELEASED`), which keeps its intent, attempts, and reason: a pending removal beats a
+  pending build, the rule of WIRE-LEDGER-20. On an ACTIVE winner that already records
+  every route of the failure, a build failure writes nothing (WIRE-LEDGER-7); on an
+  ACTIVE winner missing any of them it is written as on a FAILED pin, `FAILED` intended
+  `ACTIVE` with the union, its attempts added and its reason (on a frozen reservation
+  the park of WIRE-LEDGER-17), so the build is driven again, the rule of WIRE-LEDGER-20
+  for an ACTIVE pin beside a pending build: the failed build may not have installed
+  those routes, and an ACTIVE pin naming them would leave every later reconcile
+  configuring nothing for them. A lost round reads the pin it
   writes `FOR UPDATE`, and its write is one `UPDATE` matching the pin's id and the
   status it read (a widening also the intent); one that matches nothing, which only an
   engine without row locks allows, goes round again. So after a race for one key its
@@ -191,11 +199,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   pass removed, and a release failure always leaves a pending removal, where removing
   them again is idempotent by driver contract. A route the winner recorded and the
   loser's pass removed is kept, since the loser cannot tell whether the winner
-  installed it after that removal: on an ACTIVE pin it is then recorded as installed
-  when it may not be, so a later intent delta that names it does not configure it
-  again, and the teardown removes it. The race differs from the serial order (the
+  installed it after that removal. Where the pin ends ACTIVE such a route is recorded
+  as installed when it may not be, so a later intent delta that names it does not
+  configure it again, and the teardown removes it. Two cases leave that: a provision
+  (`record_route_active`) that widens an ACTIVE winner or flips a FAILED one, with a
+  route of the winner's that the provision's pass removed; and a build failure whose
+  routes the ACTIVE winner already records, which writes nothing, as in the serial
+  order, so a route of the winner's that the failed pass removed stays on the ACTIVE
+  pin. A build failure never widens an ACTIVE pin: one that would is written `FAILED`
+  intended `ACTIVE` and driven again. The race differs from the serial order (the
   winner committed before the loser's first read) only in those routes and in the
-  pending-removal rule: the first round is the serial order's, unchanged, where an
+  build-failure rules above: the first round is the serial order's, unchanged, where an
   ACTIVE pin is returned unchanged and a flip or a failure write replaces the routes.
   A widening that lands while another pass drives the removal of the pin's earlier
   routes is not driven by that pass, which then releases the pin: the stale-content
@@ -210,7 +224,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   The SQLite unit suites enforce the same index; the tests of a key holding more than
   one pin (WIRE-L3-21) seed it below the index. \
   Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `_widen_pin`, `union_routes`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_returns_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_returns_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`)
 - **WIRE-LEDGER-4.** A successful build recorded after the reservation's wiring froze is
   not recorded ACTIVE: the row is inserted, or this reservation's FAILED row flipped, as
   `FAILED` intended `RELEASED` with a fixed reason (`FROZEN_BUILD_PENDING_RELEASE`,
@@ -242,9 +256,14 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_accumulates_attempts_on_failed_row`, `test_failed_record_creates_fresh_row_when_none_exists`); `services/execution/tests/test_l2_membership_service.py` (`test_record_failed_accumulates_attempts`, `test_record_failed_present_key_falsy_is_a_failure_semantics`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_key_writes_only_its_own_row`, `test_a_repeat_failure_by_key_accumulates_and_fills_only_an_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_release_failure_by_key_writes_only_its_own_pin_with_its_values`, `test_a_repeat_release_failure_by_key_accumulates_its_attempts`)
 - **WIRE-LEDGER-7.** A build-direction failure write never changes an ACTIVE row: a
   concurrent writer already proved the change. A release-direction failure write flips an
-  ACTIVE row to `FAILED` intended `RELEASED`. \
+  ACTIVE row to `FAILED` intended `RELEASED`. On L3 a lost round (#2007) narrows the
+  first rule: `record_route_failed` for a build failure whose insert lost to an ACTIVE
+  pin leaves the pin as it is only when the pin already records every route of the
+  failure; otherwise the pin is written `FAILED` intended `ACTIVE` with the union of the
+  routes, so the routes the failed build may not have installed are built again
+  (WIRE-LEDGER-3). \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_failed`); `services/execution/app/services/route_service.py` (`record_route_failed`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_never_downgrades_active_row`, `test_failed_release_direction_does_flip_an_active_row`); `services/execution/tests/test_l2_membership_service.py` (`test_412_guard_active_row_immutable_to_build_failure`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_record_route_failed_ignores_stale_build_failure_on_active_row`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_never_downgrades_active_row`, `test_failed_release_direction_does_flip_an_active_row`); `services/execution/tests/test_l2_membership_service.py` (`test_412_guard_active_row_immutable_to_build_failure`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_record_route_failed_ignores_stale_build_failure_on_active_row`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`)
 - **WIRE-LEDGER-8.** A retry channel's failure write is one `UPDATE` matching the row id
   it loaded and status `FAILED`; when the row has moved (flipped ACTIVE, or RELEASED by a
   save), nothing is written and nothing is inserted. \
@@ -376,7 +395,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   matching the row's id and the status it read. Before #2008, on L1 and L3 a row
   released between the read and the `UPDATE` (which matched the row id only) kept
   status `RELEASED` but took the write's `last_error` and attempts 0. An ACTIVE row is still
-  immutable to a build failure (WIRE-LEDGER-7), and on L2 so is a row parked for an
+  immutable to a build failure (WIRE-LEDGER-7, but for the L3 lost round it names,
+  which on a frozen reservation parks the pin as here), and on L2 so is a row parked for an
   add that landed on its number (`JOIN_UNDO_PENDING_REMOVAL`,
   `FROZEN_JOIN_PENDING_REMOVAL`, WIRE-VLAN-4), which is left as it is. The other
   writes are unchanged: a release failure, every write on a reservation that is not

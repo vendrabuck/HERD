@@ -5,7 +5,8 @@ suite (test_route_pin_one_live_per_key_live_pg.py), so one table is judged on bo
 databases. The writers are the three insert branches: `record_route_active`'s ACTIVE
 insert ("active") and its frozen park's insert ("frozen-park", on a frozen
 reservation), and `record_route_failed`'s key insert for a build ("build-failure") and
-a removal ("release-failure"). `race` runs the loser in one session; the first time it
+a removal ("release-failure"); one winner more, "active-then-frozen", leaves an ACTIVE
+pin on a frozen reservation. `race` runs the loser in one session; the first time it
 commits, the winner first runs to its own commit in another session, so the winner's
 pin lands between the loser's reads and its insert, and the loser's insert is refused
 by the one-live-pin index. `serial` runs the same two writers one after the other, the
@@ -32,6 +33,14 @@ async def _active(s, res, sw, routes):
     return await record_route_active(s, res, sw, routes)
 
 
+async def _active_then_frozen(s, res, sw, routes):
+    """A provision, then the reservation's wiring frozen: an ACTIVE pin on a frozen
+    reservation, as a terminal teardown finds it before its park."""
+    row = await record_route_active(s, res, sw, routes)
+    await freeze_reservation_wiring(s, res)
+    return row
+
+
 def _failure(intended, attempts, error):
     async def write(s, res, sw, routes):
         return await record_route_failed(s, res, sw, routes, attempts, error, intended=intended)
@@ -50,6 +59,7 @@ WINNERS = {
     "frozen-park": _active,
     "build-failure": _failure("ACTIVE", 2, "winner build"),
     "release-failure": _failure("RELEASED", 2, "winner removal"),
+    "active-then-frozen": _active_then_frozen,
 }
 
 UNION = WIN_ROUTES + LOSE_ROUTES
@@ -114,6 +124,8 @@ SERIAL = {
         LOSE_ROUTES,
     ),
     ("release-failure", "frozen-park"): ("FAILED", "RELEASED", 3, "loser removal", LOSE_ROUTES),
+    # An ACTIVE pin on a frozen reservation: a build failure never changes it.
+    ("build-failure", "active-then-frozen"): ("ACTIVE", "ACTIVE", 0, None, WIN_ROUTES),
 }
 
 # (loser, winner): what the key's one live pin holds after the race (issue #2007). The
@@ -121,9 +133,21 @@ SERIAL = {
 # the loser's, so the pin records the routes of both, the winner's first (`UNION`):
 # the loser's lost round widens an ACTIVE winner, flips a FAILED one with the union,
 # and writes its failure with the union. Every other value is the serial order's, but
-# for one direction rule: a build failure that loses to a pending removal (FAILED
-# intended RELEASED) leaves it a pending removal with its own attempts and reason.
+# for two direction rules of a build failure: one that loses to a pending removal
+# (FAILED intended RELEASED) leaves it a pending removal with its own attempts and
+# reason; one that loses to an ACTIVE pin missing any of its routes writes the pin
+# FAILED intended ACTIVE, its attempts added and its reason, so the build is driven
+# again (on a frozen reservation, the park of WIRE-LEDGER-17). The case of an ACTIVE
+# pin that already records all of them, which writes nothing, is SUBSET.
 RACES = {key: (*values[:4], UNION) for key, values in SERIAL.items()}
+RACES[("build-failure", "active")] = ("FAILED", "ACTIVE", 3, "loser build", UNION)
+RACES[("build-failure", "active-then-frozen")] = (
+    "FAILED",
+    "RELEASED",
+    0,
+    TEARDOWN_PENDING_REMOVAL,
+    UNION,
+)
 RACES[("build-failure", "release-failure")] = ("FAILED", "RELEASED", 2, "winner removal", UNION)
 RACES[("build-failure", "frozen-park")] = (
     "FAILED",
@@ -132,13 +156,22 @@ RACES[("build-failure", "frozen-park")] = (
     FROZEN_PROVISION_PENDING_REMOVAL,
     UNION,
 )
+# (loser, winner, the loser's routes): a build failure whose routes the ACTIVE winner
+# already records loses the race and writes nothing, as the first round does
+# (WIRE-LEDGER-7): the pin ends as the winner left it.
+SUBSET = (
+    "build-failure",
+    "active",
+    WIN_ROUTES,
+    ("ACTIVE", "ACTIVE", 0, None, WIN_ROUTES),
+)
 FROZEN = {"frozen-park"}
 
 
-async def race(session_factory, loser: str, winner: str, res, sw):
-    """Run `loser`; the first time it commits, `winner` first runs to its commit in a
-    session of its own: the winner's pin lands between the loser's reads and its
-    insert. Answer (the loser's answer, what each of its inserts answered)."""
+async def race(session_factory, loser: str, winner: str, res, sw, routes=LOSE_ROUTES):
+    """Run `loser` with `routes`; the first time it commits, `winner` first runs to its
+    commit in a session of its own: the winner's pin lands between the loser's reads
+    and its insert. Answer (the loser's answer, what each of its inserts answered)."""
     if loser in FROZEN or winner in FROZEN:
         async with session_factory() as s:
             await freeze_reservation_wiring(s, res)
@@ -166,7 +199,7 @@ async def race(session_factory, loser: str, winner: str, res, sw):
             patch.object(s, "commit", new=commit_after_the_winner),
             patch.object(route_service, "_insert_live_pin", new=recorded_insert),
         ):
-            row = await WRITERS[loser](s, res, sw, LOSE_ROUTES)
+            row = await WRITERS[loser](s, res, sw, routes)
     return row, inserts
 
 
