@@ -12,6 +12,7 @@ against genuine IntegrityErrors rather than mocks.
 """
 
 import asyncio
+import logging
 import uuid
 
 import pytest
@@ -1381,7 +1382,7 @@ async def test_an_unread_group_holds_back_its_members_deactivation(
     # deactivated; the reactivation still applies.
     assert (run.users_deactivated, run.users_reactivated) == (1, 1)
     assert run.detail["sweep"] == [
-        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1}
+        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1, "held_passes": 1}
     ]
     assert (await db.get(User, member_id)).is_active is True
     assert (await db.get(User, outsider_id)).is_active is False
@@ -1433,8 +1434,8 @@ async def test_a_dangling_group_holds_back_nothing(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_an_unread_group_holds_only_its_own_members(db, monkeypatch):
     """Two mappings, one read and one not: only the unread group's member is
-    held; the read group's member the listing leaves out and the directory no
-    longer lists in its group is deactivated."""
+    held; the read group's member, whom neither the listing nor the directory's
+    group lists, is deactivated."""
     _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
     other_dn = "cn=herd-ops,ou=groups,dc=company,dc=local"
     unread_group = await _mk_group(db, "Engineering")
@@ -1457,3 +1458,147 @@ async def test_an_unread_group_holds_only_its_own_members(db, monkeypatch):
     assert run.users_deactivated == 1
     assert (await db.get(User, held_id)).is_active is True
     assert (await db.get(User, swept_id)).is_active is False
+
+
+def _unread(monkeypatch) -> None:
+    _install_directory(monkeypatch, {_GROUP_DN: ldap_service.LdapUnavailableError("down")}, {})
+
+
+def _read(monkeypatch) -> None:
+    _install_directory(monkeypatch, {_GROUP_DN: _entry([_dn(1)])}, {_dn(1): _resolved(1)})
+
+
+def _group_unread_records(run) -> list[dict]:
+    return [
+        record
+        for record in run.detail.get("sweep", [])
+        if record.get("reason") == ldap_sync_service.SWEEP_REASON_GROUP_UNREAD
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_group_unread_hold_comes_before_the_breaker_counts(db, monkeypatch):
+    """Four candidates, none in the listing: two are members of the unread
+    group, one is not. Counted with the two held, one deactivation stands, under
+    the breaker (1 is not over 50% of 4); counted without the hold, three would
+    trip it (3 > 2 and 3 > 1) and deactivate no one."""
+    _enable_deactivation(monkeypatch, max_percent=50, min_count=1)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    first_member, second_member, outsider, _present = await _mk_candidates(db, 4)
+    await _put_in_group(db, group_id, first_member)
+    await _put_in_group(db, group_id, second_member)
+    _unread(monkeypatch)
+    _install_presence(monkeypatch, present={_identity(4).email})
+
+    run = await ldap_sync_service.run_sync(db)
+
+    assert run.status == "partial"
+    assert run.error is None
+    assert run.users_deactivated == 1
+    assert [r["reason"] for r in run.detail["sweep"]] == [
+        ldap_sync_service.SWEEP_REASON_GROUP_UNREAD
+    ]
+    assert _group_unread_records(run) == [
+        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 2, "held_passes": 1}
+    ]
+    assert (await db.get(User, outsider)).is_active is False
+    assert (await db.get(User, first_member)).is_active is True
+    assert (await db.get(User, second_member)).is_active is True
+
+
+@pytest.mark.asyncio
+async def test_a_group_unread_hold_that_lasts_counts_its_passes(db, monkeypatch):
+    """held_passes counts the passes in a row that held for this reason: three
+    unread passes count 1, 2, 3; a pass that reads the group holds nothing and
+    records nothing; the next unread pass counts from 1 again."""
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    await _put_in_group(db, group_id, member_id)
+    _install_presence(monkeypatch, present=set())
+
+    passes = []
+    for read in (False, False, False, True, False):
+        (_read if read else _unread)(monkeypatch)
+        run = await ldap_sync_service.run_sync(db)
+        passes.append([r["held_passes"] for r in _group_unread_records(run)])
+
+    assert passes == [[1], [2], [3], [], [1]]
+    assert (await db.get(User, member_id)).is_active is True
+
+
+@pytest.mark.asyncio
+async def test_the_group_unread_count_is_its_own(db, monkeypatch):
+    """Each hold counts its own passes: a pass that held only for an unreadable
+    email (IAM-SWEEP-10) does not count toward the group_unread passes, and the
+    other way round. user2, in no group, is the one the unreadable entry holds."""
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    await _mk_user(db, 2)
+    await _put_in_group(db, group_id, member_id)
+    unreadable = ldap_service.PresentEmails((), 1, held_usernames={_identity(2).username})
+
+    _read(monkeypatch)
+    _install_presence(monkeypatch, present=unreadable)
+    first = await ldap_sync_service.run_sync(db)
+    _unread(monkeypatch)
+    _install_presence(monkeypatch, present={_identity(2).email})
+    second = await ldap_sync_service.run_sync(db)
+    _read(monkeypatch)
+    _install_presence(monkeypatch, present=unreadable)
+    third = await ldap_sync_service.run_sync(db)
+
+    email_unreadable = ldap_sync_service.SWEEP_REASON_EMAIL_UNREADABLE
+    assert [(r["reason"], r["held"], r["held_passes"]) for r in first.detail["sweep"]] == [
+        (email_unreadable, 1, 1)
+    ]
+    assert [(r["held"], r["held_passes"]) for r in second.detail["sweep"]] == [(1, 1)]
+    assert _group_unread_records(second) == second.detail["sweep"]
+    assert [(r["reason"], r["held"], r["held_passes"]) for r in third.detail["sweep"]] == [
+        (email_unreadable, 1, 1)
+    ]
+    assert first.users_deactivated == second.users_deactivated == third.users_deactivated == 0
+
+
+@pytest.mark.asyncio
+async def test_a_group_unread_hold_logs_one_error_of_counts_only(db, monkeypatch, caplog):
+    _enable_deactivation(monkeypatch, max_percent=100, min_count=100)
+    group_id = await _mk_group(db)
+    await _mk_mapping(db, group_id)
+    member_id = await _mk_user(db, 1)
+    await _put_in_group(db, group_id, member_id)
+    _install_presence(monkeypatch, present=set())
+
+    for _ in range(2):
+        _unread(monkeypatch)
+        with caplog.at_level(logging.INFO, logger="app.services.ldap_sync_service"):
+            caplog.clear()
+            await ldap_sync_service.run_sync(db)
+    _read(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="app.services.ldap_sync_service"):
+        await ldap_sync_service.run_sync(db)
+
+    held = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "ldap_sync_deactivation_held_group_unread"
+    ]
+    assert [(r.levelname, r.getMessage(), r.held, r.held_passes) for r in held] == [
+        (
+            "ERROR",
+            "LDAP deactivation sweep held back 1 deactivation(s): a mapped group they "
+            "belong to could not be read this pass; held 2 pass(es) in a row",
+            1,
+            2,
+        )
+    ]
+    for record in held:
+        text = record.getMessage() + repr(record.__dict__)
+        assert _GROUP_DN not in text
+        assert "herd-eng" not in text
+        assert _identity(1).email not in text
+        assert _identity(1).username not in text

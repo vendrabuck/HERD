@@ -655,9 +655,12 @@ async def _reconcile_mapping(
     unread_member_ids (IAM-SWEEP-11): when the group is skipped because the
     directory could not be read (directory_unavailable,
     member_resolution_unavailable), its HERD group's LDAP members are added
-    here, so the sweep holds back their deactivation: the pass proved nothing
-    about them, and the credit the group would have given is missing. A
-    dangling_dn skip adds nothing; the directory answered that one.
+    here, so the sweep holds back their deactivation: the credit the group
+    would have given is missing, and for a member outside LDAP_USER_BASE_DN
+    the pass proved nothing. HERD stores no DN, so it cannot tell such a
+    member from one the presence listing covers, and adds every LDAP member
+    of the HERD group. A dangling_dn skip adds nothing; the directory answered
+    that one.
 
     identity_cache and not_grouped are run-level state threaded through
     from execute_run (issue #513 items 2, 4, 6): identity_cache lets a user
@@ -920,7 +923,9 @@ async def _run_deactivation_sweep(
     if present.unreadable_entries:
         to_deactivate = await _hold_unreadable(db, tally, present, disabled, to_deactivate)
     if unread_member_ids:
-        to_deactivate = _hold_unread_groups(tally, disabled, to_deactivate, unread_member_ids)
+        to_deactivate = await _hold_unread_groups(
+            db, tally, disabled, to_deactivate, unread_member_ids
+        )
 
     # Breaker check BEFORE applying anything: neither list has been touched
     # yet. STRICT exceeds on both terms; boundary-equal never aborts.
@@ -983,7 +988,8 @@ def _held_candidates(
     return [u for u in unproven if u.username.casefold() in present.held_usernames]
 
 
-def _hold_unread_groups(
+async def _hold_unread_groups(
+    db: AsyncSession,
     tally: _Tally,
     disabled: frozenset[str],
     to_deactivate: list[User],
@@ -992,19 +998,37 @@ def _hold_unread_groups(
     """IAM-SWEEP-11: hold back the deactivation of every member of a mapped
     group this pass could not read (_reconcile_mapping's unread_member_ids),
     except one the disabled filter proved; return the deactivations that stand.
-    A pass that holds any records one `sweep` record (group_unread, the count
-    held); the run is partial already through the skipped group."""
+
+    A pass that holds any records one `sweep` record (group_unread, with held,
+    the count held, and held_passes, the number of consecutive passes, this one
+    included, that held something back for this reason) and logs one ERROR of
+    fixed text with those counts (action ldap_sync_deactivation_held_group_unread);
+    the run is partial already through the skipped group. The hold has no bound:
+    a held member stays active for as long as the group stays unread."""
     held_ids = {
         u.id for u in to_deactivate if u.id in unread_member_ids and u.email.lower() not in disabled
     }
     if held_ids:
-        tally.sweep_note(SWEEP_REASON_GROUP_UNREAD, held=len(held_ids))
+        held_passes = await _previous_hold_passes(db, SWEEP_REASON_GROUP_UNREAD) + 1
+        tally.sweep_note(SWEEP_REASON_GROUP_UNREAD, held=len(held_ids), held_passes=held_passes)
+        logger.error(
+            "LDAP deactivation sweep held back %d deactivation(s): a mapped group they "
+            "belong to could not be read this pass; held %d pass(es) in a row",
+            len(held_ids),
+            held_passes,
+            extra={
+                "action": "ldap_sync_deactivation_held_group_unread",
+                "held": len(held_ids),
+                "held_passes": held_passes,
+            },
+        )
     return [u for u in to_deactivate if u.id not in held_ids]
 
 
-async def _previous_hold_passes(db: AsyncSession) -> int:
-    """How many passes in a row before this one held deactivations back: the
-    `held_passes` of the latest finished run's email_unreadable sweep record
+async def _previous_hold_passes(db: AsyncSession, reason: str) -> int:
+    """How many passes in a row before this one held deactivations back for
+    reason (email_unreadable, IAM-SWEEP-10, or group_unread, IAM-SWEEP-11):
+    the `held_passes` of the latest finished run's sweep record of that reason
     that held anything, or 0 (one indexed read of the newest finished row)."""
     detail = (
         await db.execute(
@@ -1015,7 +1039,7 @@ async def _previous_hold_passes(db: AsyncSession) -> int:
         )
     ).scalar_one_or_none()
     for record in (detail or {}).get("sweep") or []:
-        if record.get("reason") == SWEEP_REASON_EMAIL_UNREADABLE and record.get("held"):
+        if record.get("reason") == reason and record.get("held"):
             return int(record.get("held_passes") or 0)
     return 0
 
@@ -1040,7 +1064,9 @@ async def _hold_unreadable(
     """
     held = _held_candidates(present, disabled, to_deactivate)
     held_ids = {u.id for u in held}
-    held_passes = (await _previous_hold_passes(db)) + 1 if held else 0
+    held_passes = (
+        (await _previous_hold_passes(db, SWEEP_REASON_EMAIL_UNREADABLE)) + 1 if held else 0
+    )
     tally.sweep_note(
         SWEEP_REASON_EMAIL_UNREADABLE,
         unreadable_entries=present.unreadable_entries,

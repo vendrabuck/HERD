@@ -12,7 +12,7 @@ that carries them holds the configured server's entries alone.
 These run the real ldap3 client over tests/_wire_directory.py, which replaces
 only the socket: ldap3's own referral handling runs, so a second connection the
 library opened on its own would show in `wire.opened`. The first test proves
-the wire does show one, with ldap3's defaults.
+the wire does show one, with a client built to follow referrals.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from app.config import settings
 from app.models.user import User
 from app.services import ldap_service
 from ldap3 import NONE, SIMPLE, SUBTREE, Connection, Server
-from ldap3.core.results import RESULT_INVALID_CREDENTIALS, RESULT_REFERRAL, RESULT_SUCCESS
+from ldap3.core.results import RESULT_INVALID_CREDENTIALS, RESULT_REFERRAL
 from sqlalchemy import func, select
 
 from tests import _wire_directory as wire_lib
@@ -117,24 +117,20 @@ def _assert_no_referral_text_logged(caplog) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ldap3_defaults_repeat_a_referred_search_on_the_named_server(wire):
-    """With ldap3's defaults (no allowed_referral_hosts, auto_referrals on), a
-    search answered with a referral is repeated on the server it names, on a
-    connection of the library's own, and that server's entries come back as the
-    answer. This is what the builders turn off; it also proves the wire shows a
-    connection the library opens on its own."""
+def test_the_wire_records_a_connection_ldap3_opens_on_its_own(wire):
+    """The wire records every connection ldap3 opens, including one the library
+    opens itself when a client is built to follow referrals."""
     _answer_searches_with_a_referral(wire)
     conn = Connection(
-        Server(f"ldap://{CONFIGURED_HOST}", get_info=NONE),
+        Server(f"ldap://{CONFIGURED_HOST}", get_info=NONE, allowed_referral_hosts=[("*", True)]),
         user=SERVICE_DN,
         password=SERVICE_PASSWORD,
         authentication=SIMPLE,
+        auto_referrals=True,
     )
     assert conn.bind()
     conn.search(USER_BASE, "(uid=alice)", SUBTREE, attributes=["mail"])
     assert wire.opened_hosts == [CONFIGURED_HOST, OTHER_HOST]
-    assert conn.result["result"] == RESULT_SUCCESS
-    assert [e.mail.value for e in conn.entries] == ["other@example.com"]
     conn.unbind()
 
 
@@ -352,11 +348,11 @@ def _undo_in_builder(monkeypatch, undo) -> None:
     monkeypatch.setattr(ldap_service, "_build_connection", build_then_undo)
 
 
-def _library_auto_referrals(conn) -> None:
+def _auto_referrals_on(conn) -> None:
     conn.auto_referrals = True
 
 
-def _library_referral_hosts(conn) -> None:
+def _any_referral_host(conn) -> None:
     conn.server.allowed_referral_hosts = [("*", True)]
 
 
@@ -396,8 +392,8 @@ _REFERRAL_ANSWERS = {
     "service_bind": _service_bind_referral,
 }
 _ONE_OPTION_UNDONE = {
-    "server_option_alone": _library_auto_referrals,
-    "connection_option_alone": _library_referral_hosts,
+    "server_option_alone": _auto_referrals_on,
+    "connection_option_alone": _any_referral_host,
 }
 
 

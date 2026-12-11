@@ -856,9 +856,13 @@ account automatically.
   sync run's shared connection, and the user bind) is built by `_build_server`, with
   `allowed_referral_hosts=[]` (no host is a referral target), and `_build_connection`,
   with `auto_referrals=False` (an answer that names another server is returned as it
-  came); each option alone keeps the connection on the configured server, and a guard
-  fails on an ldap3 `Server(`, `Connection(`, or `ServerPool(` call anywhere else in
-  `services/auth/app/`. An answer whose result code is referral is read as the
+  came); each option alone keeps the connection on the configured server. A guard
+  fails on a call named `Server(`, `Connection(`, or `ServerPool(` anywhere else in
+  `services/auth/app/`, whatever library it comes from, and there on a class that
+  subclasses one of those names, a call of `from_definition`, and a write, a `del`, a
+  `setattr`, or a method call on an attribute named `auto_referrals` or
+  `allowed_referral_hosts`; its module docstring lists what it cannot see. An answer
+  whose result code is referral is read as the
   directory being unavailable for that operation, whatever entries came with it: a
   search (the login search, a group fetch, member resolution, the presence probe, and
   each page of the presence and disabled enumerations), a service-account bind, and a
@@ -872,16 +876,17 @@ account automatically.
   Each referral answer logs one WARNING of fixed text (action
   `ldap_referral_not_followed`, the operation in `operation`), never the referral's URI
   or host. The bind and the StartTLS are read with ldap3's pyasn1 decoder, since its
-  default fast decoder raises `KeyError` on a bind or StartTLS answer that carries a
+  fast decoder raises `KeyError` on a bind or StartTLS answer that carries a
   referral list; searches keep the fast decoder, which reads one. Search result
   references (continuations into another server's part of the tree) are not followed
   either: a search returns the configured server's entries alone, so a login name whose
   only match lies behind a reference is not found (IAM-LDAP-16), and the presence
   enumeration lists only the configured server's entries. Following referrals is not a
   setting; what an operator whose users live behind one does is in
-  `docs/TROUBLESHOOTING.md`. \
+  `docs/TROUBLESHOOTING.md`. A continuation of a ranged attribute that the library
+  reads by itself is not checked by this rule; see issue #2030. \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_build_server`, `_build_connection`, `_refuse_referral`, `_log_referral`, `_start_tls_and_bind`, `_REFERRAL_TEXT`, `_checked_search`, `_paged_user_emails_sync`, `_open_service_connection`, `_bind_as_user`) \
-  Pinned by: `services/auth/tests/test_ldap_referrals.py` (`test_ldap3_defaults_repeat_a_referred_search_on_the_named_server`, `test_every_connection_kind_follows_no_referral`, `test_a_search_answered_with_a_referral_is_unavailable_at_every_caller`, `test_a_base_search_with_an_entry_and_a_referral_result_is_unavailable`, `test_a_service_bind_answered_with_a_referral_is_unavailable`, `test_a_user_bind_answered_with_a_referral_is_refused_on_the_configured_server`, `test_a_user_bind_refused_without_a_referral_logs_no_referral`, `test_a_start_tls_answered_with_a_referral_is_unavailable`, `test_each_option_alone_opens_nothing_elsewhere`, `test_a_login_search_with_a_reference_signs_in_the_configured_servers_entry`, `test_an_enumeration_with_references_lists_the_configured_servers_entries`, `test_a_name_whose_only_match_is_behind_a_reference_is_not_found`, `test_the_login_route_answers_a_referral_without_a_session_or_an_account`, `test_the_login_route_still_signs_in_through_the_wire`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_searches_are_answered_with_referrals_changes_nothing`, `test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`, `test_create_mapping_answered_with_a_referral_is_the_fixed_503`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`)
+  Pinned by: `services/auth/tests/test_ldap_referrals.py` (`test_the_wire_records_a_connection_ldap3_opens_on_its_own`, `test_every_connection_kind_follows_no_referral`, `test_a_search_answered_with_a_referral_is_unavailable_at_every_caller`, `test_a_base_search_with_an_entry_and_a_referral_result_is_unavailable`, `test_a_service_bind_answered_with_a_referral_is_unavailable`, `test_a_user_bind_answered_with_a_referral_is_refused_on_the_configured_server`, `test_a_user_bind_refused_without_a_referral_logs_no_referral`, `test_a_start_tls_answered_with_a_referral_is_unavailable`, `test_each_option_alone_opens_nothing_elsewhere`, `test_a_login_search_with_a_reference_signs_in_the_configured_servers_entry`, `test_an_enumeration_with_references_lists_the_configured_servers_entries`, `test_a_name_whose_only_match_is_behind_a_reference_is_not_found`, `test_the_login_route_answers_a_referral_without_a_session_or_an_account`, `test_the_login_route_still_signs_in_through_the_wire`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_searches_are_answered_with_referrals_changes_nothing`, `test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`, `test_create_mapping_answered_with_a_referral_is_the_fixed_503`); `tests/unit/test_ldap_connection_builders.py` (`test_auth_builds_every_ldap_server_and_connection_in_its_builders`, `test_a_server_or_connection_changed_after_its_builder_is_reported`, `test_honest_code_near_those_names_is_not_reported`, `test_the_builders_pass_the_change_checks`)
 
 **Out of scope.** Roles never come from the directory (ADR 0011, Blast radius). SAML and
 OIDC do not exist (issue #37).
@@ -1664,20 +1669,31 @@ turned off earlier once they reappear. A circuit breaker stops a mass deactivati
   provisioned from a binary email was deactivated by the first sweep. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_run_deactivation_sweep`, `_hold_unreadable`, `_held_candidates`, `_previous_hold_passes`, `SWEEP_REASON_EMAIL_UNREADABLE`); `services/auth/app/services/ldap_service.py` (`PresentEmails`, `_paged_user_emails_sync`) \
   Pinned by: `services/auth/tests/test_ldap_attribute_text.py` (`test_an_unreadable_email_holds_back_only_the_account_of_that_username`, `test_an_unreadable_value_beside_a_readable_one_still_holds`, `test_an_entry_with_neither_attribute_readable_holds_every_unproven_one`, `test_a_disabled_proven_deactivation_applies_under_a_narrow_hold`, `test_a_hold_that_lasts_counts_its_passes`, `test_an_unreadable_entry_that_holds_no_one_is_still_recorded`, `test_a_readable_directory_still_deactivates_the_absent`, `test_reactivations_still_apply_when_deactivations_are_suppressed`, `test_an_enumeration_with_every_email_readable_counts_none`); `services/auth/tests/test_ldap_service_live.py` (`test_present_emails_leaves_out_a_binary_value`)
-
 - **IAM-SWEEP-11.** When a pass skips a mapped group because the directory could not be
   read (`directory_unavailable` or `member_resolution_unavailable`, IAM-SYNC-2; a
   referral answer included, IAM-LDAP-17), the sweep holds back the deactivation of every
-  LDAP account that is a member of that group's HERD group: the pass proved nothing about
-  them, and the presence credit the group would have given (IAM-SWEEP-4) is missing, so a
-  member outside `LDAP_USER_BASE_DN`, whom the enumeration never lists, would otherwise
-  be deactivated. A deactivation the disabled filter proved (IAM-SWEEP-3) is never held,
-  a `dangling_dn` skip holds nothing (the directory answered), and reactivations are
-  unaffected. The hold comes before the breaker (IAM-SWEEP-7) counts. A pass that holds
-  any records one `sweep` record (`group_unread`, `held` the count); the run is
-  `partial` already through the skipped group. \
-  Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`, `_ldap_member_ids`, `_hold_unread_groups`, `_run_deactivation_sweep`, `SWEEP_REASON_GROUP_UNREAD`, `execute_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_an_unread_group_holds_back_its_members_deactivation`, `test_an_unread_group_does_not_hold_a_deactivation_the_disabled_filter_proved`, `test_a_dangling_group_holds_back_nothing`, `test_an_unread_group_holds_only_its_own_members`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`)
+  LDAP account that is a member of that group's HERD group. The presence credit the
+  group would have given (IAM-SWEEP-4) is missing, and for a member outside
+  `LDAP_USER_BASE_DN`, whom the presence enumeration never lists, the pass proved
+  nothing; a member inside it whom the enumeration did not list is proven absent. HERD
+  stores no DN, so it cannot tell the two apart, and holds every LDAP-source member of
+  the HERD group, including one an admin added by hand and one who belongs through
+  another mapping to the same HERD group. A deactivation the disabled filter proved
+  (IAM-SWEEP-3) is never held, a `dangling_dn` skip holds nothing (the directory
+  answered), and reactivations are unaffected. The hold is applied before the breaker
+  (IAM-SWEEP-7) counts, so held accounts are not in its count. A pass that holds any
+  records one `sweep` record (`group_unread`: `held`, the count held, and
+  `held_passes`, the number of consecutive passes, this one included, that held
+  something back for this reason; the IAM-SWEEP-10 hold counts its own) and logs one
+  ERROR of fixed text with those two counts and no group or account name (action
+  `ldap_sync_deactivation_held_group_unread`); the run is `partial` already through the
+  skipped group. Residual: while the group stays unread, a member whose directory entry
+  is gone stays active, API tokens included; only a member the disabled filter matches
+  is deactivated. The hold has no bound, and the signal is the run's `group_unread`
+  record and the ERROR. Whether the hold should end after some number of passes is the owner's
+  decision. \
+  Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`, `_ldap_member_ids`, `_hold_unread_groups`, `_previous_hold_passes`, `_run_deactivation_sweep`, `SWEEP_REASON_GROUP_UNREAD`, `execute_run`) \
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_an_unread_group_holds_back_its_members_deactivation`, `test_an_unread_group_does_not_hold_a_deactivation_the_disabled_filter_proved`, `test_a_dangling_group_holds_back_nothing`, `test_an_unread_group_holds_only_its_own_members`, `test_the_group_unread_hold_comes_before_the_breaker_counts`, `test_a_group_unread_hold_that_lasts_counts_its_passes`, `test_the_group_unread_count_is_its_own`, `test_a_group_unread_hold_logs_one_error_of_counts_only`); `services/auth/tests/test_ldap_sync.py` (`test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_members`)
 
 **Out of scope.** Deactivation never deletes an account and never revokes tokens; the
 inactive checks of IAM-ACCT-5 do the blocking.

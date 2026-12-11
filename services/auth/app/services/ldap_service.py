@@ -215,8 +215,7 @@ def _build_server() -> Server:
     on a Server( call anywhere else in services/auth/app).
 
     allowed_referral_hosts=[]: no host is a referral target, so ldap3 never
-    opens a connection to a server a referral names (its default, None, allows
-    every host).
+    opens a connection to a server a referral names.
     _build_connection's auto_referrals=False says the same from the connection
     side; each is enough on its own, and tests pin each one alone.
     """
@@ -287,10 +286,10 @@ def _start_tls_and_bind(conn: Connection) -> bool:
     """StartTLS when the configuration asks for it, then the bind; returns
     what bind() returns. A StartTLS answered with a referral raises
     LdapUnavailableError (_refuse_referral); any other StartTLS failure raises
-    as before.
+    LDAPStartTLSError, which the caller converts.
 
-    Both run with ldap3's pyasn1 decoder: ldap3's own fast decoder (its
-    default, and what every search on this connection uses afterwards) raises
+    Both run with ldap3's pyasn1 decoder: ldap3's fast decoder (the one
+    every search on this connection uses) raises
     KeyError on a bind or StartTLS answer that carries a referral list, where
     pyasn1 reads it, so that answer reaches the caller as its result code
     (IAM-LDAP-17). A bind and a StartTLS are one small answer each, so the
@@ -947,7 +946,7 @@ def _bind_as_user(user_dn: str, password: str) -> bool:
             raise LdapUnavailableError(f"user bind failed: {exc}") from exc
         if not bound and (conn.result or {}).get("result") == RESULT_REFERRAL:
             # A referral is an answer like any other refusal here (IAM-LDAP-5,
-            # IAM-LDAP-17): nothing follows it, and the password went nowhere else.
+            # IAM-LDAP-17): nothing follows it.
             _log_referral("user_bind")
         return bound
     finally:

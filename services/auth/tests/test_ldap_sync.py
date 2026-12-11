@@ -752,7 +752,7 @@ async def test_sync_run_whose_group_is_answered_with_a_referral_keeps_its_member
     assert run["status"] == "partial"
     assert (run["users_deactivated"], run["users_reactivated"]) == (1, 1)
     assert run["detail"]["sweep"] == [
-        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1}
+        {"reason": ldap_sync_service.SWEEP_REASON_GROUP_UNREAD, "held": 1, "held_passes": 1}
     ]
     active, members = await _wire_state(ids)
     assert active == {"member": True, "outsider": False, "returning": True}
