@@ -1,7 +1,11 @@
 """Integration tests for the utilization report endpoints against a running HERD stack."""
 
+import asyncio
+import os
+import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 pytestmark = pytest.mark.asyncio
@@ -51,6 +55,44 @@ async def test_utilization_report_reflects_reservation(admin_client, fresh_devic
         assert len(data["by_group"]) >= 1
         assert all("group_name" in b and "hours" in b for b in data["by_group"])
     finally:
+        await admin_client.delete(f"/reservations/{reservation['id']}")
+
+
+async def test_an_early_release_counts_to_its_real_end_in_the_report(admin_client, fresh_device):
+    """Issue #1938, RES-STATUS-4 and OPS-REPORT-2: a three-hour booking released at once
+    records its real end and counts only up to it, not for the booked three hours."""
+    reservation = await _create_short_reservation(admin_client, fresh_device["id"], hours=3)
+    try:
+        released = await admin_client.put(f"/reservations/{reservation['id']}/release")
+        assert released.status_code == 200, released.text
+        body = released.json()
+        assert body["status"] == "COMPLETED"
+        assert body["ended_at"] is not None
+        ended_at = datetime.fromisoformat(body["ended_at"])
+        assert ended_at < datetime.fromisoformat(reservation["end_time"])
+
+        read_back = await admin_client.get(f"/reservations/{reservation['id']}")
+        assert read_back.status_code == 200
+        assert datetime.fromisoformat(read_back.json()["ended_at"]) == ended_at
+
+        start = datetime.fromisoformat(reservation["start_time"])
+        resp = await admin_client.get(
+            "/reservations/reports/utilization",
+            params={
+                "start": (start - timedelta(hours=1)).isoformat(),
+                "end": (start + timedelta(hours=4)).isoformat(),
+                "status": "COMPLETED",
+                "include_transit": "false",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        hours = {b["device_id"]: b["hours"] for b in resp.json()["by_device"]}
+        # The booking ended within seconds of its start: far below the booked 3 hours. A
+        # release in the same second as the start counts no hours and has no bucket.
+        assert hours.get(fresh_device["id"], 0.0) < 0.05
+    finally:
+        # A no-op on a row the release already ended; it ends the booking when an
+        # assertion above failed first, before the device fixture's teardown.
         await admin_client.delete(f"/reservations/{reservation['id']}")
 
 
@@ -231,3 +273,103 @@ async def test_utilization_report_csv_rejects_unknown_section(admin_client):
         },
     )
     assert resp.status_code == 422
+
+
+async def _run_total(client, start: str, end: str, **filters) -> int:
+    resp = await client.get(
+        "/execution/runs",
+        params={"created_after": start, "created_before": end, "limit": 500, **filters},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["total"]
+
+
+async def test_the_run_count_leaves_out_health_polls(admin_client, fresh_device, base_url):
+    """Issue #1937, OPS-REPORT-12, CFG-RUN-10, CFG-RUN-2: a manual execute is recorded
+    as `user` and a device check as `device_check`; over a window that holds them, the
+    report's `execution_run_count` is every run of the window but the health polls' and
+    the device checks', and `health_poll_run_count` the polls'. The window is closed in
+    the past before the report is read, but a run's `created_at` is execution's clock
+    read before the transaction that writes it commits (issue #1944, CFG-RUN-11), so a
+    health poll that read it inside the window can commit after the reads start. Every
+    count and the report are therefore read in passes until two passes in a row agree
+    (at most ten, a second apart), and the comparison is made on that pass."""
+    internal_token = os.getenv("INTERNAL_API_TOKEN")
+    if not internal_token:
+        pytest.skip("INTERNAL_API_TOKEN not set in the test environment")
+    start = datetime.now(timezone.utc).isoformat()
+    execute = await admin_client.post(
+        "/execution/execute",
+        json={"device_id": fresh_device["id"], "action": "status", "user_id": str(uuid.uuid4())},
+    )
+    assert execute.status_code == 201, execute.text
+    assert (execute.json()["initiator"], execute.json()["retried_by"]) == ("user", None)
+    me = await admin_client.get("/auth/me")
+    me.raise_for_status()
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        verify=False,
+        headers={"X-Internal-Token": internal_token},
+        timeout=30.0,
+    ) as internal_client:
+        check = await internal_client.post(
+            "/execution/device-check",
+            json={"device_id": fresh_device["id"], "user_id": me.json()["id"]},
+        )
+    assert check.status_code == 200, check.text
+    end = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+    await asyncio.sleep(1.5)
+
+    on_device = await admin_client.get(
+        "/execution/runs", params={"device_id": fresh_device["id"], "limit": 500}
+    )
+    assert on_device.status_code == 200, on_device.text
+    by_initiator: dict[str, int] = {}
+    for item in on_device.json()["items"]:
+        by_initiator[item["initiator"]] = by_initiator.get(item["initiator"], 0) + 1
+    assert by_initiator.get("user") == 1
+    assert by_initiator.get("device_check", 0) >= 1
+
+    polls = await admin_client.get(
+        "/execution/runs", params={"initiator": "health_poll", "limit": 500}
+    )
+    assert polls.status_code == 200, polls.text
+    assert {i["initiator"] for i in polls.json()["items"]} <= {"health_poll"}
+    refused = await admin_client.get("/execution/runs", params={"initiator": "operator"})
+    assert refused.status_code == 422, refused.text
+
+    async def one_pass() -> tuple[int, int, int, int, int | None, int | None]:
+        every = await _run_total(admin_client, start, end)
+        poll_total = await _run_total(admin_client, start, end, initiator="health_poll")
+        check_total = await _run_total(admin_client, start, end, initiator="device_check")
+        kept = await _run_total(
+            admin_client, start, end, exclude_initiator=["health_poll", "device_check"]
+        )
+        report = await admin_client.get(
+            "/reservations/reports/utilization", params={"start": start, "end": end}
+        )
+        assert report.status_code == 200, report.text
+        data = report.json()
+        return (
+            every,
+            poll_total,
+            check_total,
+            kept,
+            data["execution_run_count"],
+            data["health_poll_run_count"],
+        )
+
+    previous = await one_pass()
+    for _ in range(10):
+        await asyncio.sleep(1.0)
+        current = await one_pass()
+        if current == previous:
+            break
+        previous = current
+    else:
+        pytest.fail(f"the window's run counts did not settle in ten passes: {current}")
+    every, poll_total, check_total, kept, report_kept, report_polls = current
+    assert check_total >= 1
+    assert kept == every - poll_total - check_total >= 1
+    assert report_kept == kept
+    assert report_polls == poll_total

@@ -13,10 +13,12 @@ every wait by event-loop iterations.
 """
 
 import asyncio
+import inspect
 import logging
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import herd_common.jetstream
 import pytest
 from app.config import settings
 
@@ -25,6 +27,26 @@ from app.config import settings
 BROKER_SENTINEL = "brokerpw-sentinel-0d1f"
 BROKER_USER = "brokeruser-sentinel-7a2c"
 BROKER_URL_WITH_USERINFO = f"nats://{BROKER_USER}:{BROKER_SENTINEL}@127.0.0.1:1"
+
+
+_REAL_CONSUMER_WIRING = "test_the_lifespan_starts_the_activity_consumer"
+
+
+@pytest.fixture(autouse=True)
+def _no_activity_consumer(request):
+    """The activity consumer's start and stop (issue #1944) are replaced in every test
+    here but the ones that pin them, so the loops these tests fake are the only tasks
+    the lifespan starts and no test reaches a broker through the consumer's own
+    connection."""
+    if request.node.name.startswith(_REAL_CONSUMER_WIRING):
+        yield
+        return
+    with (
+        patch("app.main.start_consumer_when_schema_ready", new=AsyncMock()),
+        patch("app.main.stop_consumer_schema_gate", new=AsyncMock()),
+        patch("app.main.stop_activity_consumer", new=AsyncMock()),
+    ):
+        yield
 
 
 def _assert_no_broker_userinfo(caplog) -> None:
@@ -167,7 +189,8 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
 ):
     """Issue #1337: when the connect succeeds but ensuring HERD_RESERVATIONS fails,
     the connection is kept and the relay publishes: at once if the stream exists
-    (an update failed), every tick while it is missing (a create failed). The
+    (an update failed); while it is missing (a create failed) the relay stops at the
+    oldest unpublished event and every later one waits behind it (issue #1972). The
     warning must not say the broker is unavailable or that a restart is needed."""
     from app.main import lifespan
 
@@ -199,9 +222,9 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
 
     assert (
         "JetStream stream HERD_RESERVATIONS could not be created or updated "
-        "(RuntimeError); the connection is kept, so events publish if the stream "
-        "exists, and while it is missing they wait in the outbox and the relay retries "
-        "them every tick"
+        "(RuntimeError); the connection is kept; while the stream is missing, the outbox "
+        "relay stops at the oldest unpublished event and retries it every tick, and every "
+        "later event waits behind it"
     ) in caplog.text
     assert "NATS unavailable" not in caplog.text
     assert "restarted" not in caplog.text
@@ -209,6 +232,73 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
     assert "Connected to NATS" in caplog.text
     _assert_no_broker_userinfo(caplog)
     nc.close.assert_awaited_once()
+
+
+# OPS-NATS-15 (issue #1973): the declaration's arguments, and that it follows only a
+# successful connect. Bound to the real signature, so a positional or a keyword call
+# reads the same.
+_ENSURE_STREAM_SIGNATURE = inspect.signature(herd_common.jetstream.ensure_stream)
+
+
+async def _run_lifespan_recording_nats(connect: AsyncMock, ensure: AsyncMock) -> None:
+    from app.main import lifespan
+
+    async def fake_loop(interval_seconds=60):
+        return None
+
+    with (
+        patch("app.main.create_all_and_stamp", new=AsyncMock()),
+        patch("app.main.connect_nats", new=connect),
+        patch("app.main.ensure_stream", new=ensure),
+        patch("app.main.run_outbox_relay", new=AsyncMock()),
+        patch("app.tasks.expiration.expiration_loop", new=fake_loop),
+        patch("app.tasks.expiration.purpose_classify_loop", new=fake_loop),
+    ):
+        async with lifespan(MagicMock()):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_age", [7 * 24 * 3600, 3_600], ids=["default", "configured"])
+async def test_lifespan_declares_herd_reservations_with_the_configured_max_age(
+    monkeypatch, max_age
+):
+    """OPS-NATS-15: after the connect succeeds, the lifespan calls `ensure_stream` once,
+    on that connection's JetStream context, with the name `HERD_RESERVATIONS`, the
+    subjects `["herd.reservations.*"]`, and `max_age_seconds` from
+    `NATS_STREAM_MAX_AGE_SECONDS` (the 7-day default and a configured hour)."""
+    monkeypatch.setattr(settings, "nats_stream_max_age_seconds", max_age)
+    order: list[str] = []
+    nc = MagicMock()
+    nc.close = AsyncMock()
+    connect = AsyncMock(side_effect=lambda *a, **k: order.append("connect") or nc)
+    ensure = AsyncMock(side_effect=lambda *a, **k: order.append("ensure"))
+
+    await asyncio.wait_for(_run_lifespan_recording_nats(connect, ensure), timeout=10)
+
+    assert order == ["connect", "ensure"]
+    ensure.assert_awaited_once()
+    call = _ENSURE_STREAM_SIGNATURE.bind(*ensure.await_args.args, **ensure.await_args.kwargs)
+    call.apply_defaults()
+    assert call.arguments["js"] is nc.jetstream.return_value
+    assert call.arguments["name"] == "HERD_RESERVATIONS"
+    assert call.arguments["subjects"] == ["herd.reservations.*"]
+    assert call.arguments["max_age_seconds"] == max_age
+
+
+@pytest.mark.asyncio
+async def test_lifespan_declares_no_stream_when_the_connect_fails(caplog):
+    """OPS-NATS-15: the declaration runs only after a successful connect; a connect
+    that raises leaves `ensure_stream` uncalled and logs the connect warning."""
+    connect = AsyncMock(side_effect=RuntimeError("connect refused"))
+    ensure = AsyncMock()
+    caplog.set_level(logging.WARNING)
+
+    await asyncio.wait_for(_run_lifespan_recording_nats(connect, ensure), timeout=10)
+
+    connect.assert_awaited_once()
+    ensure.assert_not_awaited()
+    assert "NATS unavailable (RuntimeError)" in caplog.text
 
 
 # Shutdown (issue #1527). The tests below never read a clock: every wait, the
@@ -752,3 +842,67 @@ async def test_each_real_loop_ends_when_cancelled_in_a_step_or_in_its_sleep(
                 task.cancel()
                 await _spin()
             _retrieve(task)
+
+
+# --- the activity consumer (issue #1944, RES-ACTIVITY-6) ------------------------------
+
+
+@pytest.mark.parametrize("missing", [frozenset(), frozenset({"device_activity_hours"})])
+async def test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate(missing):
+    """The consumer starts inline on a ready schema and is deferred behind the gate on
+    a managed schema missing a table; shutdown stops the gate, then the consumer, then
+    closes the relay's own connection, which the consumer never replaced."""
+    from types import SimpleNamespace
+
+    from app.main import lifespan
+    from herd_common.consumer_schema_gate import (
+        start_consumer_when_schema_ready,
+        stop_consumer_schema_gate,
+    )
+    from herd_common.schema_init import SchemaInitOutcome, SchemaInitResult
+
+    order: list[str] = []
+    nc = MagicMock()
+    nc.close = AsyncMock(side_effect=lambda: order.append("close relay connection"))
+    start = AsyncMock(return_value=True)
+    outcome = SchemaInitOutcome(SchemaInitResult.ALREADY_MANAGED, missing)
+
+    async def fake_loop(interval_seconds=60):
+        return None
+
+    async def stop_gate(app):
+        order.append("stop gate")
+        await stop_consumer_schema_gate(app)
+
+    async def stop_consumer(app):
+        order.append("stop consumer")
+
+    with (
+        patch("app.main.create_all_and_stamp", new=AsyncMock(return_value=outcome)),
+        patch("app.main.connect_nats", new=AsyncMock(return_value=nc)),
+        patch("app.main.ensure_stream", new=AsyncMock()),
+        patch("app.main.run_outbox_relay", new=AsyncMock()),
+        patch("app.main.start_activity_consumer", new=start),
+        patch("app.main.stop_consumer_schema_gate", new=stop_gate),
+        patch("app.main.stop_activity_consumer", new=stop_consumer),
+        patch("app.tasks.expiration.expiration_loop", new=fake_loop),
+        patch("app.tasks.expiration.purpose_classify_loop", new=fake_loop),
+        patch(
+            "app.main.start_consumer_when_schema_ready", wraps=start_consumer_when_schema_ready
+        ) as gate,
+    ):
+        app = SimpleNamespace(state=SimpleNamespace())
+        async with lifespan(app):
+            kwargs = gate.call_args.kwargs
+            assert gate.call_args.args == (app, outcome)
+            assert (kwargs["service"], kwargs["schema"]) == ("reservations", settings.db_schema)
+            assert kwargs["start_consumer"] is start
+            if missing:
+                start.assert_not_awaited()
+                assert not app.state.consumer_schema_gate_task.done()
+            else:
+                start.assert_awaited_once_with(app)
+            assert app.state.nats is nc
+    assert order == ["stop gate", "stop consumer", "close relay connection"]
+    if missing:
+        assert app.state.consumer_schema_gate_task.cancelled()

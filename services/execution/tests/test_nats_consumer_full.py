@@ -449,7 +449,7 @@ async def test_a_cancelled_start_propagates_the_cancellation(caplog, step):
 async def test_setup_failure_keeps_the_connection_for_the_stream_ensures(caplog, monkeypatch):
     """Issue #1418, the lifespan's consumer step: after a setup failure the
     connection is kept, so `_start_consumer_and_streams` still ensures
-    HERD_HEALTH and HERD_DLQ on it (the outbox relay reads the same
+    HERD_HEALTH, HERD_EXECUTION (issue #1944), and HERD_DLQ on it (the outbox relay reads the same
     app.state.nats), which is what the warning's "the connection is kept"
     promises."""
     mock_nats_module, mock_nc = _connect_then_fail_setup("add_consumer")
@@ -467,6 +467,7 @@ async def test_setup_failure_keeps_the_connection_for_the_stream_ensures(caplog,
     assert app.state.nats is mock_nc
     assert [call.kwargs["name"] for call in ensure_stream_mock.await_args_list] == [
         "HERD_HEALTH",
+        "HERD_EXECUTION",
         "HERD_DLQ",
     ]
 
@@ -489,6 +490,7 @@ async def _seed_success_run(action, port_a=None, port_b=None, *, dedupe_key, dev
                 port_a=port_a,
                 port_b=port_b,
                 dedupe_key=dedupe_key,
+                initiator="user",
             )
         )
         await session.commit()
@@ -536,6 +538,7 @@ async def test_action_already_succeeded_ignores_failed_run():
                 port_a="0/0/1",
                 port_b="0/0/2",
                 dedupe_key=key,
+                initiator="user",
             )
         )
         await session.commit()

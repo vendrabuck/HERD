@@ -30,6 +30,7 @@ is issued with the lower role.
 | List every user's reservations (`GET /reservations/?all=true`) | | yes | yes |
 | Cancel any user's reservation | | yes | yes |
 | View reservation calendar | yes | yes | yes |
+| Ask whether devices are free over a window (`POST /reservations/availability`) | yes | yes | yes |
 | View backend connections | yes | yes | yes |
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
@@ -1385,6 +1386,45 @@ and no rows (issue #1000). Admins are unfiltered and are never refused for this.
 
 ---
 
+## Device Availability over a Window
+
+Before booking, any authenticated user can ask whether devices are free over a window
+and, for each busy one, when it is free again (issue #1939). A device answered busy is
+one a booking's time-conflict check would refuse for that window. It is not a
+booking's only check: a start-now booking of a device that is not `AVAILABLE` is
+refused before it, so a free answer does not promise the booking succeeds. A window
+longer than `RESERVATION_MAX_DURATION_SECONDS` is refused with 422, as on create: the
+cap bounds the cost of the read, which looks that far past each side of the window.
+It does not bound every window a booking is judged over. Adding a device to an
+existing reservation judges its whole remaining window without the cap, so for a
+reservation booked under a larger cap, previewing that edit here gets the 422 while
+the edit itself is answered. When a device's bookings run on to the end of what was
+read, `free_at_is_lower_bound` is true and the device may stay held after `free_at`;
+when it is false, `free_at` is exact.
+
+```
+POST /api/reservations/availability
+Authorization: Bearer <any-authenticated-token>
+{"device_ids": ["<id>", ...], "start_time": "...", "end_time": "...", "exclude_reservation_id": null}
+```
+
+A non-admin must be able to see every named device: an id outside their device group
+visibility, or one no device has, is 403 `You do not have access to one or more
+requested devices`, and when visibility cannot be verified the request fails closed
+with 503 and no device facts. `exclude_reservation_id` must be the caller's own
+reservation (any reservation for an admin), else 404 `Reservation not found`. Only an
+admin's answer names the reservations that hold a busy span (`reservation_ids`); a
+non-admin's names no reservation, user, owner, or purpose. A booking refused for a
+time conflict (409) carries the same per-device facts as `conflicts`, beside the
+unchanged `detail` sentence, with no holder named for anyone.
+
+The web UI asks this before saving in the create dialog, the Edit devices dialog, the
+end-time edit, and the AI commit dialog, and shows each busy device with when it is
+free again and never who holds it, for admins too; a check that fails never blocks the
+save.
+
+---
+
 ## Lab Purpose Classification (ADR 0013, issue #646)
 
 The configured taxonomy, open to any authenticated user:
@@ -1459,8 +1499,11 @@ Authorization: Bearer <token>
 ```
 
 Supports query params: `device_id`, `reservation_id`, `status`, `created_after`,
-`created_before` (ISO 8601 timestamps bounding the run's creation time), `skip`, and
-`limit` (default 50, at most 500).
+`created_before` (ISO 8601 timestamps bounding the run's creation time), `initiator`
+and `exclude_initiator` (each repeatable; what started the run, one of `user`,
+`api_token`, `scheduled_apply`, `retry`, `health_poll`, `device_check`, `wiring`,
+`dynamic_instance`, `unknown`; any other value is 422), `skip`, and `limit` (default
+50, at most 500).
 
 Auth: admin or superadmin can list with any combination of filters (including
 the unscoped form with no `reservation_id`). Non-admin callers must supply a
@@ -1979,6 +2022,9 @@ Authorization: Bearer <admin-token>
 | `/api/reservations/{id}` | PATCH | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}` | DELETE | yes (owner only) | any reservation | any reservation |
 | `/api/reservations/{id}/release` | PUT | yes (owner only) | yes (owner only) | yes (owner only) |
+| `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
+| `/api/reservations/{id}/long-running` | DELETE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
+| `/api/reservations/{id}/activity` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/fork` | GET | owner only | owner or admin | owner or admin |
 | `/api/reservations/{id}/fork/canvas` | PUT | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
 | `/api/reservations/{id}/fork/save` | POST | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
@@ -2090,6 +2136,17 @@ same `reservation.cancelled` event as an owner self-cancel.
 `PUT /api/reservations/{id}/release` is owner-only for every role: it passes only the
 caller's id, so an admin who does not own the reservation gets 404 (issue #843 mirrors
 this in the UI through `canReleaseAs`).
+`PUT` and `DELETE /api/reservations/{id}/long-running` (issue #1943) are owner-only for
+every role too: the holder declares and clears a long-running test, and anyone else, an
+admin or superadmin included, gets the 404 an unknown id gets. Both answer 409 on a
+reservation that is not `PENDING` or `ACTIVE`. Anyone who can read the reservation
+(its owner by id, and everyone a list or the calendar shows it to) reads the declaration;
+the purpose review LIST does not carry it, and only the review's accept and dismiss
+answers do.
+`GET /api/reservations/{id}/activity` (issue #1944) answers reserved and active
+device-hours through HERD to the owner or any admin, the fork routes' rule; anyone else
+gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
+the calendar carries the figures.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

@@ -63,6 +63,7 @@ from app.routers.reservations import bearer_scheme
 from app.services.reporting_service import (
     fetch_execution_run_count,
     fetch_fleet_devices,
+    fetch_health_poll_run_count,
     fetch_user_groups_map,
 )
 from app.services.reservation_service import (
@@ -942,4 +943,12 @@ async def test_the_run_count_read_logs_only_the_class_or_status(network, caplog)
     route.mock(return_value=_error_status(502))
     assert await fetch_execution_run_count(start, end, "Bearer t") is None
     assert "execution run-count returned 502" in caplog.text
+    route.mock(side_effect=httpx.ConnectError(EXC_TEXT))
+    assert await fetch_health_poll_run_count(start, end, "Bearer t") is None
+    assert "execution service unreachable for health-poll run-count lookup (ConnectError)" in (
+        caplog.text
+    )
+    route.mock(return_value=_error_status(502))
+    assert await fetch_health_poll_run_count(start, end, "Bearer t") is None
+    assert "execution health-poll run-count returned 502" in caplog.text
     _assert_absent(caplog)

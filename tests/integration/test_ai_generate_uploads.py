@@ -241,11 +241,13 @@ def on_the_mock():
 # --- The requests ----------------------------------------------------------------------
 
 
-async def _generate(base_url, admin_token, files: list[tuple[str, bytes, str]]):
+async def _generate(
+    base_url, admin_token, files: list[tuple[str, bytes, str]], prompt="herd-ai-mock upload test"
+):
     async with httpx.AsyncClient(verify=False, timeout=60.0) as client:
         return await client.post(
             f"{base_url}/ai/generate",
-            data={"prompt": "herd-ai-mock upload test"},
+            data={"prompt": prompt},
             files=[("files", f) for f in files],
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -296,6 +298,19 @@ async def test_a_generate_without_files_gets_the_scripted_proposal(
     on_the_mock, base_url, admin_token, fresh_device
 ):
     resp = await _generate(base_url, admin_token, [])
+    body = _assert_scripted_proposal(resp, [], [])
+    assert body["file_summaries"] == []
+
+
+async def test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal(
+    on_the_mock, base_url, admin_token, fresh_device
+):
+    """Issue #1950 (AI-PROV-21): the prompt asks the mock to refuse the forced tool
+    choice with the 400 Anthropic documents for Claude Opus 5.5 and its siblings; the
+    service asks again under a tool choice of auto and answers the same proposal."""
+    resp = await _generate(
+        base_url, admin_token, [], prompt="herd-ai-mock upload test herd-ai-mock:refuse-forced"
+    )
     body = _assert_scripted_proposal(resp, [], [])
     assert body["file_summaries"] == []
 

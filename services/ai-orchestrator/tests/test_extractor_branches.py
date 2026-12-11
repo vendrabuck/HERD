@@ -432,9 +432,22 @@ def _gzip_of_stored_blocks(payload: bytes, tail: bytes) -> bytes:
     return b"".join(out)
 
 
+# The cut streams below hold this many bytes of a member's data before they stop. The
+# gzip layer decompresses ahead of what tarfile asks for, io.DEFAULT_BUFFER_SIZE at a
+# time (8 KiB on 3.12 and 3.13, 128 KiB on 3.14), so a stream that stops inside that
+# read-ahead fails while the archive opens and its first header is read, never inside
+# the member's data or while the member is skipped; there tarfile's next() turns a
+# zlib.error into a ReadError with no cause (issue #1895). Four times the read-ahead
+# keeps the stop where each case's name puts it, on every interpreter measured.
+_CUT_MEMBER_DATA_BYTES = 512 * 1024
+
+
 def _tgz_cut_inside_member_data(name: str, tail: bytes) -> bytes:
-    """A member declaring 100,000 bytes whose stream holds 50,000 of them, then `tail`."""
-    return _gzip_of_stored_blocks(_member_bytes(name, _numbered_lines(100_000))[:50_512], tail)
+    """A member declaring twice _CUT_MEMBER_DATA_BYTES whose stream holds
+    _CUT_MEMBER_DATA_BYTES of them, then `tail`."""
+    assert _CUT_MEMBER_DATA_BYTES >= 4 * io.DEFAULT_BUFFER_SIZE, "the stop is in the read-ahead"
+    member = _member_bytes(name, _numbered_lines(2 * _CUT_MEMBER_DATA_BYTES))
+    return _gzip_of_stored_blocks(member[: 512 + _CUT_MEMBER_DATA_BYTES], tail)
 
 
 def _tgz_with_a_wrong_checksum() -> bytes:

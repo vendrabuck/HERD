@@ -18,7 +18,9 @@ from unittest.mock import patch
 import pytest
 from app.config import settings
 from app.database import Base
+from app.models.outbox import OutboxEvent
 from app.services.nats_consumer import _run_recipe_step
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._driver_audit import (
@@ -109,6 +111,8 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
         run.driver_id,
         run.driver_sha256,
         run.user_id,
+        run.initiator,
+        run.retried_by,
         run.reservation_id,
         run.port_a,
         run.port_b,
@@ -118,6 +122,8 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
         DRIVER_ID,
         "sha256-recipe",
         USER_ID,
+        "dynamic_instance",
+        None,
         RES_ID,
         None,
         None,
@@ -138,6 +144,9 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
         password_keys={"HERD_password"},
         install_dependencies=True,
     )
+    # A recipe step is provisioning, never a counted action (issue #1944, CFG-RUN-11).
+    async with TestSessionLocal() as db:
+        assert (await db.execute(select(OutboxEvent))).scalars().all() == []
 
 
 async def _raising_step(db, recorder):

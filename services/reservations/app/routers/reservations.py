@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -5,7 +7,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
@@ -26,18 +28,33 @@ from app.dependencies.auth import get_current_user_payload, require_admin
 from app.models.reservation import Reservation, ReservationDevice, ReservationStatus
 from app.schemas.reservation import (
     UTC_RANGE_TEXT,
+    AvailabilityRequest,
+    AvailabilityResponse,
+    AvailabilityResponseWithHolders,
+    BusyRun,
+    BusyRunWithHolders,
+    ConflictingDevice,
+    DeviceAvailability,
+    DeviceAvailabilityWithHolders,
     HeldDevicesResponse,
+    LongRunningDeclaration,
     OwnsActiveResponse,
     PaginatedReservationResponse,
     ProvisionResultRequest,
     ProvisionResultResponse,
     PurposeCategoriesResponse,
     PurposeCategoryUpdate,
+    ReservationActivity,
     ReservationCreate,
     ReservationInternalStatus,
     ReservationResponse,
     ReservationUpdate,
     UtilizationReport,
+)
+from app.services.activity_service import (
+    ACTIVITY_SCOPE,
+    record_fork_save_activity,
+    reservation_activity,
 )
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
@@ -45,6 +62,7 @@ from app.services.reporting_service import (
     build_utilization_report,
     fetch_execution_run_count,
     fetch_fleet_devices,
+    fetch_health_poll_run_count,
     fetch_user_groups_map,
     report_to_csv,
     rollup_by_group,
@@ -52,15 +70,21 @@ from app.services.reporting_service import (
 from app.services.reservation_service import (
     _FORK_SAVE_TIMEOUT_SECONDS,
     PURPOSE_CATEGORY_NONE,
+    LongRunningStatusRefused,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
+    WindowConflict,
     _cabling_fork_call,
     _execution_wiring_call,
     _lazy_create_reservation_fork,
     apply_provision_result,
     cancel_reservation,
+    clear_long_running,
     create_reservation,
+    declare_long_running,
+    device_holds,
+    exclusive_device_ids_or_all,
     get_reservation,
     list_all_reservations,
     list_calendar_reservations,
@@ -167,6 +191,8 @@ async def create_new_reservation(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except WindowConflict as exc:
+        return _window_conflict_response(exc)
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
@@ -332,6 +358,129 @@ async def get_calendar_reservations(
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
+    """The 409 of a window conflict on create, PATCH-add, or the PATCH extension
+    (RES-CONFLICT-6, issue #1939).
+
+    `detail` is the refusal sentence, a string byte for byte as before, because the
+    frontend's `detailText`, the v1 facade, and the AI commit read it as text;
+    `conflicts` beside it says, per refused device, when it is free again and the runs
+    that hold it, with no holder identity for any caller.
+    """
+    conflicts = [
+        ConflictingDevice(
+            device_id=h.device_id,
+            free_at=h.free_at,
+            free_at_is_lower_bound=h.free_at_is_lower_bound,
+            busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+        ).model_dump(mode="json")
+        for h in exc.conflicts
+    ]
+    return JSONResponse(status_code=409, content={"detail": exc.detail, "conflicts": conflicts})
+
+
+AVAILABILITY_VISIBILITY_UNAVAILABLE = (
+    "Could not verify device visibility; availability was not checked. Retry the request."
+)
+
+
+@router.post(
+    "/availability",
+    response_model=AvailabilityResponse | AvailabilityResponseWithHolders,
+)
+async def get_availability(
+    body: AvailabilityRequest,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    """May these devices be booked over [start_time, end_time)? (issue #1939, RES-AVAIL)
+
+    For each device: `free`, false exactly for the devices a booking's time-conflict
+    check would refuse over the window, since both read `device_holds`; that is not a
+    booking's only check (RES-CREATE-11 refuses a start-now booking of a device that
+    is not AVAILABLE before it), so a free device can still be refused, and a busy one
+    refused first for another reason; `busy`, the runs that hold it; `free_at`, when
+    the last run ends; and `free_at_is_lower_bound`, true when that run reaches the
+    end of the read, so the device may stay held past `free_at`. A window longer than
+    the duration cap is a 422 with create's sentence. A non-admin must see every named
+    device (403 otherwise, through the strict lookup, 503 when it cannot be answered)
+    and never sees who holds a run; an admin sees each run's reservation ids. Reads
+    only.
+    """
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    is_admin = role in ("admin", "superadmin")
+    if not is_admin:
+        try:
+            visible = await _fetch_visible_device_ids_strict(user_id, credentials.credentials)
+        except VisibleDevicesUnavailable:
+            raise HTTPException(
+                status_code=503, detail=AVAILABILITY_VISIBILITY_UNAVAILABLE
+            ) from None
+        if any(str(d) not in visible for d in body.device_ids):
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have access to one or more requested devices",
+            )
+    if body.exclude_reservation_id is not None:
+        excluded = await _load_owned_or_admin(db, body.exclude_reservation_id, user_id, role)
+        if excluded is None:
+            raise HTTPException(status_code=404, detail="Reservation not found")
+    exclusive_ids = await exclusive_device_ids_or_all(body.device_ids, credentials.credentials)
+    holds = await device_holds(
+        db,
+        body.device_ids,
+        body.start_time,
+        body.end_time,
+        exclusive_device_ids=exclusive_ids,
+        exclude_id=body.exclude_reservation_id,
+    )
+    if is_admin:
+        answer: AvailabilityResponse = AvailabilityResponseWithHolders(
+            start_time=body.start_time,
+            end_time=body.end_time,
+            devices=[
+                DeviceAvailabilityWithHolders(
+                    device_id=h.device_id,
+                    exclusive=h.exclusive,
+                    free=h.free,
+                    free_at=h.free_at,
+                    free_at_is_lower_bound=h.free_at_is_lower_bound,
+                    busy=[
+                        BusyRunWithHolders(
+                            start_time=r.start_time,
+                            end_time=r.end_time,
+                            reservation_ids=list(r.reservation_ids),
+                        )
+                        for r in h.busy
+                    ],
+                )
+                for h in holds
+            ],
+        )
+    else:
+        answer = AvailabilityResponse(
+            start_time=body.start_time,
+            end_time=body.end_time,
+            devices=[
+                DeviceAvailability(
+                    device_id=h.device_id,
+                    exclusive=h.exclusive,
+                    free=h.free,
+                    free_at=h.free_at,
+                    free_at_is_lower_bound=h.free_at_is_lower_bound,
+                    busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+                )
+                for h in holds
+            ],
+        )
+    # Returned as built: the two shapes are distinct models, so a non-admin's answer
+    # has no field a holder could be written into, and no union validation can pick
+    # the other shape for it.
+    return JSONResponse(content=answer.model_dump(mode="json"))
+
+
 @router.get("/reports/utilization", response_model=UtilizationReport)
 async def get_utilization_report(
     request: Request,
@@ -376,7 +525,11 @@ async def get_utilization_report(
         raise HTTPException(status_code=422, detail=str(exc))
     except TransitGearUnavailable:
         raise HTTPException(status_code=503, detail={"error": "transit_gear_unavailable"})
-    report.execution_run_count = await fetch_execution_run_count(start, end, auth_header)
+    # The two run counts are asked of execution at once (OPS-REPORT-12, issue #1937).
+    report.execution_run_count, report.health_poll_run_count = await asyncio.gather(
+        fetch_execution_run_count(start, end, auth_header),
+        fetch_health_poll_run_count(start, end, auth_header),
+    )
     user_ids = [b.user_id for b in report.by_user]
     user_groups = await fetch_user_groups_map(user_ids, auth_header)
     report.by_group = rollup_by_group(report.by_user, user_groups)
@@ -775,6 +928,8 @@ async def update_reservation_by_id(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except WindowConflict as exc:
+        return _window_conflict_response(exc)
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
@@ -853,6 +1008,87 @@ async def set_reservation_purpose_category(
             detail="Only the reservation owner or an admin may set its purpose category",
         )
     return reservation
+
+
+@router.put("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def declare_reservation_long_running(
+    reservation_id: uuid.UUID,
+    body: LongRunningDeclaration,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Declare, or re-declare, that the reservation runs a long unattended test
+    (issue #1943, RES-LONGRUN-1 to RES-LONGRUN-4). Owner only, every role: anyone
+    else, an admin included, gets the 404 an unknown id gets. PENDING or ACTIVE only
+    (409 otherwise)."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await declare_long_running(db, reservation_id, user_id, body.note)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    return reservation
+
+
+@router.delete("/{reservation_id}/long-running", response_model=ReservationResponse)
+async def clear_reservation_long_running(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Clear the long-running declaration (issue #1943, RES-LONGRUN-5): the same
+    owner and status rules as the declaration; clearing an undeclared reservation
+    answers 200 and changes nothing."""
+    user_id = uuid.UUID(payload["sub"])
+    try:
+        reservation = await clear_long_running(db, reservation_id, user_id)
+    except LongRunningStatusRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    return reservation
+
+
+@router.get("/{reservation_id}/activity", response_model=ReservationActivity)
+async def get_reservation_activity(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+):
+    """Reserved and active device-hours through HERD for one reservation (issue
+    #1944, RES-ACTIVITY-7, RES-ACTIVITY-8). The owner or any admin, as the fork
+    routes (`_load_owned_or_admin`); anyone else, and an unknown id, gets 404
+    `Reservation not found`."""
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    reservation = await _load_owned_or_admin(db, reservation_id, user_id, role)
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    since, figures = await reservation_activity(db, reservation, now=datetime.now(timezone.utc))
+    window = figures.window
+    declared = reservation.long_running_declared_at
+    return ReservationActivity(
+        reservation_id=reservation.id,
+        since=since,
+        measured=window is not None,
+        window_start=window.start if window is not None else None,
+        window_end=window.end if window is not None else None,
+        reserved_device_hours=figures.reserved_device_hours,
+        active_device_hours=figures.active_device_hours,
+        devices=[
+            {
+                "device_id": d.device_id,
+                "reserved_hours": d.reserved_hours,
+                "active_hours": d.active_hours,
+                "last_activity_at": d.last_activity_at,
+            }
+            for d in figures.devices
+        ],
+        long_running_declared_at=None if declared is None else to_utc_instant(declared),
+        long_running_note=reservation.long_running_note,
+        scope=ACTIVITY_SCOPE,
+    )
 
 
 # Pinned 409 wordings when a fork mutation targets a non-ACTIVE reservation. A fork
@@ -1183,6 +1419,9 @@ async def save_reservation_fork(
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
+    # One clock read when cabling's answer arrives: the save's time in the activity
+    # ledger (issue #1945, RES-ACTIVITY-10).
+    saved_at = datetime.now(timezone.utc)
 
     # Relay first: this raises the mapped user-facing error on a cabling 4xx/5xx (the
     # ARCHIVED 409, a port-conflict 409, or a 503), so nothing is staged when the save
@@ -1211,13 +1450,15 @@ async def save_reservation_fork(
             },
         )
         return data
+    released = data.get("released") or []
+    built = data.get("built") or []
     try:
         await stage_wiring_changed(
             db,
             reservation_id,
             data["version_number"],
-            released=data.get("released") or [],
-            built=data.get("built") or [],
+            released=released,
+            built=built,
         )
     except Exception:
         await db.rollback()
@@ -1227,7 +1468,46 @@ async def save_reservation_fork(
             extra={"action": "wiring_changed_stage_failed", "reservation_id": str(reservation_id)},
             exc_info=True,
         )
+    await _record_fork_save_activity_best_effort(
+        db, reservation_id, released=released, built=built, at=saved_at
+    )
     return data
+
+
+FORK_SAVE_ACTIVITY_FAILED_ACTION = "fork_save_activity_failed"
+
+
+async def _record_fork_save_activity_best_effort(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    *,
+    released: list[dict],
+    built: list[dict],
+    at: datetime,
+) -> None:
+    """Record a save cabling accepted as activity (issue #1945, RES-ACTIVITY-10), in its
+    own transaction after the wiring staging, whichever way that went. Never raises: a
+    failure is rolled back and logged once at ERROR with `action`
+    `fork_save_activity_failed`, the reservation id, and the exception's class name
+    only, so recording activity can never turn a durable save into an error."""
+    try:
+        await record_fork_save_activity(db, reservation_id, released=released, built=built, at=at)
+        await db.commit()
+    except Exception as exc:
+        # A rollback that fails too (a broken connection) is left to the session's
+        # close; the line below names the recording's own failure.
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        logger.error(
+            "fork save activity not recorded for reservation %s (%s)",
+            reservation_id,
+            type(exc).__name__,
+            extra={
+                "action": FORK_SAVE_ACTIVITY_FAILED_ACTION,
+                "reservation_id": str(reservation_id),
+                "error_class": type(exc).__name__,
+            },
+        )
 
 
 @router.get("/{reservation_id}/fork/versions/{version_id}")
@@ -1391,7 +1671,8 @@ async def _fetch_visible_device_ids_strict(user_id: uuid.UUID, token: str) -> se
     authenticates this call and lets inventory resolve the user's groups as the
     real user. A transport error, a non-200, and a body that is not
     `{"device_ids": [<str>, ...]}` all raise: none of them is an answer. The
-    calendar route uses this directly and fails closed (issue #1000).
+    calendar route and POST /availability use this directly and fail closed
+    (issues #1000, #1939).
     """
     try:
         async with httpx.AsyncClient() as client:
@@ -1427,9 +1708,9 @@ async def _fetch_visible_device_ids(user_id: uuid.UUID, token: str) -> set[str] 
     fetch that follows goes through inventory's POST /devices/batch with the
     caller's token, which omits every device outside a non-admin's visibility and
     fails closed, so an invisible device is still refused as not found
-    (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations may use this
-    lenient form: the calendar uses `_fetch_visible_device_ids_strict` and fails
-    closed (issue #1000).
+    (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations, or facts about
+    them, may use this lenient form: the calendar and POST /availability use
+    `_fetch_visible_device_ids_strict` and fail closed (issues #1000, #1939).
     """
     try:
         return await _fetch_visible_device_ids_strict(user_id, token)

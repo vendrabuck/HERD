@@ -19,6 +19,7 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import ForwardedAuth, call_service
+from herd_common.upstream_body import is_page_total
 
 from app.config import settings
 
@@ -135,11 +136,15 @@ async def fetch_user_group_names(
                 name_map[gid] = g["name"]
 
         skip += len(groups)
+        # Only a non-negative JSON integer `total` can end the walk (issue #1977):
+        # a boolean (1 or 0 to Python) or a negative number would end it after the
+        # first full page and leave every later group unnamed. Any other `total` is
+        # ignored, so the short page ends the walk.
         total = data.get("total") if isinstance(data, dict) else None
         if (
             len(name_map) == len(wanted)
             or not isinstance(data, dict)
             or len(groups) < AUTH_GROUP_PAGE_SIZE
-            or (isinstance(total, int) and skip >= total)
+            or (is_page_total(total) and skip >= total)
         ):
             return name_map

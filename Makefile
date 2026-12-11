@@ -1648,7 +1648,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-three today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (forty-nine today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -1702,6 +1702,13 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # 10); it runs no tick itself. The test stops one party inside its transaction
 # with a gate, holding its row lock, and the other party waits on that lock for
 # well under a second before the gate lets the first go.
+# The execution suite added for issue #1976 (a redelivered dynamic-instance
+# create keeps the ledger row's hypervisor) needs the migrated execution schema
+# too. It commits its own dynamic_instances rows under random request,
+# reservation, template, and hypervisor ids plus seeded foreign rows of other
+# reservations, asserts every dynamic_instances row it does not own unchanged and
+# no execution_runs row written for a foreign reservation, and deletes its own and
+# its seeded rows, and its own execution_runs rows, in a finally.
 # The auth suite added for ADR 0016 phase 2 (the OIDC flow store and JIT
 # provisioning races) needs the migrated auth schema with migration 0010's two
 # tables. It commits its own users, identities, and flows under random tags,
@@ -1730,6 +1737,18 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # reservations schema. It commits nothing: it inserts its rows, runs the
 # upgrade inside one REPEATABLE READ transaction, and rolls it back; the
 # upgrade row-locks any foreign row holding an unusable suggestion until then.
+# The reservations suite added for issue #1944 (the activity ledger) needs the
+# migrated reservations schema at 0024. Its migration test commits nothing: it
+# drops and re-creates the two ledger tables inside one transaction and rolls it
+# back, holding their ACCESS EXCLUSIVE locks until then (lock_timeout 5 s). Its
+# other tests commit reservations of their own under a random user id, with their
+# ledger rows, compare every foreign ledger row before and after, and delete their
+# reservations (and with them their ledger rows) in a finally (the write-path plan
+# check seeds 3,000 reservations and 30,000 ledger rows of its own and runs ANALYZE
+# on the three tables); the cost test sends 24,000 events through the consumer's
+# write (two probe runs of 1,000, then 1,000 and 10,000 twice each; a bound it
+# exceeds is measured once more), about 70 seconds on one development host against
+# a Postgres 16 with fsync on, the default (35 with fsync off).
 # The inventory suite for the request bounds and the bulk importers' row reasons
 # (INV-COL-1 to INV-COL-3, INV-BULK-28) needs the migrated inventory schema. It
 # calls the real routes with the request session on that database, commits its
@@ -1815,6 +1834,10 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_ledger_port_width_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_driver_cache_unchecked_entries_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_run_initiator_migration_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_dynamic_instance_hypervisor_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -1823,6 +1846,10 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_reservation_patch_race_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_reservation_patch_end_time_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_availability_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_reservation_booking_race_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_reservation_sort_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -1833,6 +1860,10 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_pending_fork_prune_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_reservation_ended_at_migration_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_activity_ledger_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

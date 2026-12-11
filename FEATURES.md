@@ -258,6 +258,10 @@ one per area; all ten areas are written.
 ## Reservations
 
 - **Conflict detection** (Shipped): time-window conflict checks for exclusive devices.
+- **Availability over a window** (Shipped, issue #1939): before a booking or an edit is
+  saved, the create, Edit devices, end-time, and AI commit dialogs show each device
+  another booking holds in the window and when it is free again, never who holds it;
+  a create or edit refused for its window names the devices and their free times.
 - **Automatic expiration** (Shipped): pending reservations activate and active
   reservations complete on schedule.
 - **Reservations list sorting** (Shipped, issues #844 and #902): the Owner, Status,

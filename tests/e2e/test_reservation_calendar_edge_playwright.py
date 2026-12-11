@@ -60,6 +60,9 @@ _WEEK_END_JS = """
 # whether the timeline scrolls sideways.
 _GEOMETRY_JS = """
 (b) => {
+  // Scrolled and measured in ONE script call, so no render of the page can come
+  // between the scroll and the probe of the block's centre (issue #1962).
+  b.scrollIntoView({ block: "center", inline: "nearest" });
   const track = b.parentElement.getBoundingClientRect();
   const r = b.getBoundingClientRect();
   const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -72,6 +75,8 @@ _GEOMETRY_JS = """
     style: b.getAttribute("style"),
     centreIsBlock: b.contains(hit),
     hit: hit ? hit.outerHTML.slice(0, 200) : "nothing",
+    rect: [r.left, r.top, r.right, r.bottom],
+    viewport: [window.innerWidth, window.innerHeight],
     scrollWidth: timeline.scrollWidth,
     clientWidth: timeline.clientWidth,
   };
@@ -139,7 +144,6 @@ def test_a_block_in_the_last_minutes_of_the_week_is_drawn_inside_its_track(pw_pa
 
         block = pw_page.locator(f"button[title$=': {purpose}']")
         expect(block).to_be_visible(timeout=WAIT_MS)
-        block.evaluate("(b) => b.scrollIntoView({ block: 'center', inline: 'nearest' })")
         g = block.evaluate(_GEOMETRY_JS)
 
         # Drawn at the minimum width, ending at the right edge (RES-CAL-5).
@@ -148,7 +152,10 @@ def test_a_block_in_the_last_minutes_of_the_week_is_drawn_inside_its_track(pw_pa
         assert g["left"] >= g["trackLeft"] - 0.5, g
         assert g["right"] <= g["trackRight"] + 0.5, g
         assert g["right"] >= g["trackRight"] - 1.5, g
-        assert g["centreIsBlock"], f"the block is covered at its centre: {g['hit']}"
+        assert g["centreIsBlock"], (
+            f"the block is covered at its centre: {g['hit']} "
+            f"(block rectangle {g['rect']}, viewport {g['viewport']})"
+        )
         assert g["scrollWidth"] <= g["clientWidth"], (
             f"the timeline scrolls sideways: {g['scrollWidth']} > {g['clientWidth']}"
         )

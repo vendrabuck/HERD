@@ -502,7 +502,7 @@ def test_validate_ack_wait_refuses_below_the_minimum_with_pinned_wording(bad):
     with pytest.raises(ValueError) as exc:
         validate_ack_wait_seconds(bad)
 
-    assert str(exc.value) == f"NATS_ACK_WAIT_SECONDS must be at least 2 seconds, got {bad}"
+    assert str(exc.value) == "NATS_ACK_WAIT_SECONDS must be at least 2 seconds"
 
 
 @pytest.mark.parametrize(

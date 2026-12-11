@@ -442,8 +442,6 @@ def _assert_paged_by_500_with_the_callers_token(requests: list[httpx.Request]) -
         (1001, 1001),
         (700, 1200),
         (700, "absent"),
-        (700, "700"),
-        (700, None),
     ],
     ids=[
         "empty",
@@ -455,15 +453,14 @@ def _assert_paged_by_500_with_the_callers_token(requests: list[httpx.Request]) -
         "one-past-two-pages",
         "total-larger-than-held",
         "total-absent",
-        "total-not-an-int",
-        "total-null",
     ],
 )
 async def test_fetch_fleet_devices_lists_every_device_inventory_returns(held, total):
     """OPS-REPORT-10: every device inventory returns, in its order, paged by 500 with
     the caller's token. The boundaries are an empty fleet, a page edge on each side,
-    and an inventory whose `total` is larger than what it holds, absent, not an int,
-    or null: there a short page is the only sign the list is done. A fetch that stopped
+    and an inventory whose `total` is larger than what it holds or absent: there a
+    short page is the only sign the list is done (a `total` of any other kind is
+    refused, as the next tests pin). A fetch that stopped
     early lists too few devices; one that never stopped reaches the 100,000 stop and
     returns no list, or, with that stop broken too, raises _RunawayPaging. Each request
     is also checked for a 10 second timeout and for no `X-Internal-Token` header; those
@@ -505,19 +502,13 @@ async def test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_i
         (300, 1, 500),
         (500, 1, 500),
         (501, 2, 1000),
-        (True, 1, 500),
-        (False, 1, 500),
-        ("500", 3, 1000),
-        (500.0, 3, 1000),
+        (0, 1, 500),
     ],
     ids=[
         "total-below-the-first-page",
         "total-at-the-first-page",
         "total-one-past",
-        "boolean-true",
-        "boolean-false",
-        "string",
-        "with-a-fraction",
+        "total-zero",
     ],
 )
 async def test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total(
@@ -525,10 +516,8 @@ async def test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_
 ):
     """OPS-REPORT-10: with a JSON integer `total`, the fetch stops after the page that
     brings the devices held to at least `total`, even when inventory holds more (1,000
-    here) and the page is full; the devices past that page are not asked for. A
-    boolean reads as 1 or 0, so it stops the fetch after the first page. A `total` that
-    is a string, or a number written with a fraction (`500.0`), is ignored, so only the
-    short (empty) third page ends the fetch."""
+    here) and the page is full; the devices past that page are not asked for. Zero is
+    a JSON integer too, so it stops the fetch after the first page."""
     devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(1000)]
     with respx.mock(assert_all_called=False) as router:
         requests = _fake_inventory(router, devices, total)
@@ -569,14 +558,12 @@ async def test_fetch_fleet_devices_stops_at_100_000_devices():
     [
         (500, "absent", True),
         (500, 100_001, True),
-        (500, "100000", True),
         (500, 100_000, False),
         (499, "absent", False),
     ],
     ids=[
         "full-no-total",
         "full-short-of-total",
-        "full-string-total",
         "full-reaches-total",
         "short-no-total",
     ],
@@ -611,6 +598,69 @@ async def test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_int
         assert result is None
     else:
         assert result == page * (MAX_PAGES - 1) + page[:last_page_size]
+
+
+# Issue #1977: a `total` that is present but is not a non-negative JSON integer. Each
+# would have ended the walk after the first full page (a boolean reads as 1 or 0, a
+# negative number is below any count) or been ignored; now each makes the page
+# unusable, like a missing `items` list.
+UNUSABLE_TOTALS = {
+    "true": True,
+    "false": False,
+    "minus-one": -1,
+    "with-a-fraction": 500.0,
+    "string": "500",
+    "null": None,
+    "list": [500],
+    "object": {"total": 500},
+}
+
+
+def _unusable_answer_reasons(caplog) -> list[str]:
+    return [
+        r.__dict__.get("reason")
+        for r in caplog.records
+        if r.__dict__.get("action") == "fleet_inventory_answer_unusable"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", UNUSABLE_TOTALS.values(), ids=UNUSABLE_TOTALS.keys())
+async def test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable(caplog, total):
+    """OPS-REPORT-10 and OPS-REPORT-11: inventory holds 1,000 devices and answers a
+    full first page with this `total`. The fetch returns None after that one request
+    (no second page asked for, no partial fleet) and logs the unusable-answer warning
+    with reason `wrong_field`."""
+    caplog.set_level("DEBUG")
+    devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(1000)]
+    with respx.mock(assert_all_called=False) as router:
+        requests = _fake_inventory(router, devices, total)
+        result = await fetch_fleet_devices(CALLER_BEARER)
+
+    assert result is None
+    assert len(requests) == 1
+    assert _unusable_answer_reasons(caplog) == ["wrong_field"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [True, -1], ids=["true", "minus-one"])
+async def test_a_later_page_with_an_unusable_total_makes_the_fleet_unusable(caplog, total):
+    """Every page's `total` is checked, not only the first: a first page with an
+    honest `total` of 1,000 and a second page with this one returns None after the
+    two requests, never the 1,000 devices the two pages held."""
+    caplog.set_level("DEBUG")
+    devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(1000)]
+    answers = [
+        httpx.Response(200, json={"items": devices[:500], "total": 1000}),
+        httpx.Response(200, json={"items": devices[500:], "total": total}),
+    ]
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(url__startswith=INVENTORY_DEVICES_URL).mock(side_effect=answers)
+        result = await fetch_fleet_devices(CALLER_BEARER)
+
+    assert result is None
+    assert route.call_count == 2
+    assert _unusable_answer_reasons(caplog) == ["wrong_field"]
 
 
 @pytest.mark.asyncio
@@ -939,6 +989,32 @@ async def test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["json", "csv"])
+@pytest.mark.parametrize("total", [True, False, -1], ids=["true", "false", "minus-one"])
+async def test_a_full_page_with_an_unusable_total_nulls_the_fleet_through_the_routes(
+    admin_client, route, total
+):
+    """Issue #1977 through both routes, with respx as inventory: a full first page of
+    a 1,000-device inventory with this `total` gives the JSON report `fleet` null
+    (OPS-REPORT-11) and the fleet CSV 503 `Inventory service is unreachable`
+    (OPS-REPORT-14), never a fleet of the first 500 devices."""
+    devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(1000)]
+    with respx.mock(assert_all_called=False) as router:
+        requests = _fake_inventory(router, devices, total)
+        router.get(url__startswith=EXECUTION_RUNS_URL).mock(
+            return_value=httpx.Response(200, json={"total": 0})
+        )
+        resp = await _report(admin_client, route)
+    assert len(requests) == 1
+    if route == "json":
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["fleet"] is None
+    else:
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == "Inventory service is unreachable"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", BAD_RUN_COUNTS.values(), ids=BAD_RUN_COUNTS.keys())
 async def test_an_execution_answer_the_report_cannot_use_is_a_null_run_count(
     admin_client, caplog, body
@@ -950,8 +1026,99 @@ async def test_an_execution_answer_the_report_cannot_use_is_a_null_run_count(
         _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
         runs = router.get(url__startswith=EXECUTION_RUNS_URL).mock(return_value=answer(200, body))
         resp = await _report(admin_client, "json")
-    assert runs.call_count == 1
+    assert runs.call_count == 2
     assert resp.status_code == 200, resp.text
     assert resp.json()["execution_run_count"] is None
+    assert resp.json()["health_poll_run_count"] is None
     assert resp.json()["fleet"]["device_count"] == 1
     assert_nothing_leaked(resp.text, caplog.text)
+
+
+# --- Issue #1937: the run count leaves out HERD's own polls and device checks --------
+
+RUN_COUNT_TOTAL = 5
+POLL_COUNT_TOTAL = 1440
+
+
+def _runs_by_initiator_filter(seen: list[httpx.Request], fail: str | None = None, how=None):
+    """Answer execution's GET /runs by which initiator filter the request carries:
+    `exclude` (the headline count) or `polls` (the health-poll count). The one named in
+    `fail` answers `how` (an httpx.Response, or an exception to raise)."""
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        params = request.url.params
+        kind = "polls" if params.get_list("initiator") else "exclude"
+        if kind == fail:
+            if isinstance(how, Exception):
+                raise how
+            return how
+        total = POLL_COUNT_TOTAL if kind == "polls" else RUN_COUNT_TOTAL
+        return httpx.Response(200, json={"items": [], "total": total, "skip": 0, "limit": 1})
+
+    return _answer
+
+
+@pytest.mark.asyncio
+async def test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own(
+    admin_client,
+):
+    """OPS-REPORT-12: `execution_run_count` is execution's total for the window with
+    `exclude_initiator=health_poll&exclude_initiator=device_check`, and
+    `health_poll_run_count` its total with `initiator=health_poll`, both asked with the
+    caller's token over the window in UTC, one run per page."""
+    seen: list[httpx.Request] = []
+    with respx.mock(assert_all_called=False) as router:
+        _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
+        router.get(url__startswith=EXECUTION_RUNS_URL).mock(
+            side_effect=_runs_by_initiator_filter(seen)
+        )
+        resp = await _report(admin_client, "json")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["execution_run_count"] == RUN_COUNT_TOTAL
+    assert resp.json()["health_poll_run_count"] == POLL_COUNT_TOTAL
+    sent = sorted((sorted(r.url.params.multi_items()) for r in seen), key=lambda items: len(items))
+    window = [
+        ("created_after", WINDOW_START.isoformat()),
+        ("created_before", WINDOW_END.isoformat()),
+        ("limit", "1"),
+    ]
+    assert sent == [
+        sorted([*window, ("initiator", "health_poll")]),
+        sorted(
+            [*window, ("exclude_initiator", "health_poll"), ("exclude_initiator", "device_check")]
+        ),
+    ]
+    assert all(r.headers["Authorization"] == CALLER_BEARER for r in seen)
+    assert all(str(r.url).startswith(f"{EXECUTION_RUNS_URL}?") for r in seen)
+
+
+FAILED_COUNT_ANSWERS = {
+    "transport": httpx.ConnectError("refused"),
+    "non_200": httpx.Response(503, text="down"),
+    "not_an_object": httpx.Response(200, json=[1]),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["exclude", "polls"])
+@pytest.mark.parametrize("how", FAILED_COUNT_ANSWERS.values(), ids=FAILED_COUNT_ANSWERS.keys())
+async def test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it(
+    admin_client, failing, how
+):
+    """OPS-REPORT-12: each count is null when its own read fails, the other count and
+    the rest of the report unaffected."""
+    seen: list[httpx.Request] = []
+    with respx.mock(assert_all_called=False) as router:
+        _fake_inventory(router, [_inventory_device(DEVICE_X, "sw-a")], 1)
+        router.get(url__startswith=EXECUTION_RUNS_URL).mock(
+            side_effect=_runs_by_initiator_filter(seen, failing, how)
+        )
+        resp = await _report(admin_client, "json")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(seen) == 2
+    assert (body["execution_run_count"], body["health_poll_run_count"]) == (
+        (None, POLL_COUNT_TOTAL) if failing == "exclude" else (RUN_COUNT_TOTAL, None)
+    )
+    assert body["fleet"]["device_count"] == 1

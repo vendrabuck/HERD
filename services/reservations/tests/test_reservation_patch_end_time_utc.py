@@ -554,7 +554,20 @@ async def test_route_refuses_the_overlapping_extension_in_every_form(form):
     resp = await _route_patch(mine, render(other + timedelta(hours=2), form))
 
     assert resp.status_code == 409, resp.text
-    assert resp.json() == {"detail": _conflict()}
+    held_end = other + timedelta(hours=2)
+    z = lambda dt: dt.isoformat().replace("+00:00", "Z")  # noqa: E731
+    # The sentence unchanged, and beside it (issue #1939) the run that holds the device.
+    assert resp.json() == {
+        "detail": _conflict(),
+        "conflicts": [
+            {
+                "device_id": str(DEVICE),
+                "free_at": z(held_end),
+                "free_at_is_lower_bound": False,
+                "busy": [{"start_time": z(other), "end_time": z(held_end)}],
+            }
+        ],
+    }
     assert _utc((await _row(mine)).end_time) == end
     assert _utc((await _row(theirs)).end_time) == other + timedelta(hours=2)
     assert await _updated_events(mine) == []
@@ -603,3 +616,70 @@ async def test_route_answers_422_for_an_end_time_with_no_utc_equivalent(text):
     }
     assert _utc((await _row(mine)).end_time) == now + timedelta(hours=2)
     assert await _updated_events(mine) == []
+
+
+# --- issue #1970: an add is judged from the clock at save, through the route -----
+
+
+async def _insert_on(user_id, device, start, end, status) -> uuid.UUID:
+    rid = uuid.uuid4()
+    async with TestSessionLocal() as s:
+        s.add(
+            Reservation(
+                id=rid,
+                user_id=user_id,
+                device_ids=[str(device)],
+                topology_type=TopologyType.PHYSICAL,
+                purpose="utc",
+                start_time=start,
+                end_time=end,
+                status=status,
+            )
+        )
+        await s.commit()
+    return rid
+
+
+@pytest.mark.parametrize(
+    ("ends_after_save", "expected"),
+    [(timedelta(0), 200), (-US, 200), (US, 409)],
+    ids=["ends_at_save", "ends_1us_before_save", "ends_1us_after_save"],
+)
+async def test_route_judges_an_added_device_from_the_clock_at_save(
+    frozen_now, ends_after_save, expected
+):
+    """A device whose other live booking overlaps the row's past but ends by the save is
+    accepted: the window is [max(now at save, start), end), half-open (RES-PATCH-9). The
+    Edit devices dialog follows the same clock (RES-AVAIL-8)."""
+    mine = await _insert(
+        OWNER, N - timedelta(hours=1), N + timedelta(hours=2), status=ReservationStatus.ACTIVE
+    )
+    await _insert_on(
+        OTHER_OWNER, ADDED, N - timedelta(hours=3), N + ends_after_save, ReservationStatus.ACTIVE
+    )
+    devices = [
+        {
+            "id": str(d),
+            "name": f"dut-{str(d)[:6]}",
+            "topology_type": "PHYSICAL",
+            "status": "AVAILABLE",
+            "exclusive": True,
+        }
+        for d in (DEVICE, ADDED)
+    ]
+    async with _client_as(OWNER) as client:
+        with (
+            patch(f"{SVC}._fetch_devices", new=AsyncMock(return_value=devices)),
+            patch(f"{SVC}._update_device_statuses", new=AsyncMock(return_value=[])),
+        ):
+            resp = await client.patch(f"/{mine}", json={"device_ids": [str(DEVICE), str(ADDED)]})
+
+    assert resp.status_code == expected, resp.text
+    held = sorted(str(d) for d in (await _row(mine)).device_ids)
+    if expected == 200:
+        assert held == sorted([str(DEVICE), str(ADDED)])
+    else:
+        assert resp.json()["detail"] == (
+            f"Time conflict: devices ['{ADDED}'] already reserved in the requested window"
+        )
+        assert held == [str(DEVICE)]

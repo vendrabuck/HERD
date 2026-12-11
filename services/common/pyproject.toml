@@ -4,7 +4,7 @@ version = "0.8.0.dev0"
 description = "Shared utilities for HERD services"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.2",
     "pyjwt>=2.15.0",
     # herd_common.device_config copies two private walks of jsonschema 4.26
     # (`find_evaluated_property_keys_by_schema`, `find_evaluated_item_indexes_by_schema`):
@@ -16,7 +16,7 @@ dependencies = [
     # checked for that class before this bound moves.
     "referencing>=0.37.0",
     "google-re2>=1.1.20251105,<1.2",
-    "sqlalchemy[asyncio]>=2.1.9",
+    "sqlalchemy[asyncio]>=2.1.10",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",
     "pydantic>=2.14.4",
@@ -31,7 +31,8 @@ dependencies = [
 # Declared by the tests/unit/test_herd_common_declared_deps.py guard: every third-party
 # distribution a herd_common module imports is listed above or in one of these extras.
 # A service that imports the module behind an extra names that extra:
-#   nats: herd_common.jetstream (nats-py); execution, integration, notifications, reservations.
+#   nats: herd_common.jetstream (nats-py); execution, integration, inventory, notifications,
+#     reservations.
 #   crypto: herd_common.jwt_codec.decode_id_token verifying an RSA or EC ID token
 #     (cryptography, through pyjwt[crypto]); only auth calls it.
 nats = [

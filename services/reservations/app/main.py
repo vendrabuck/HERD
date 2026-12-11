@@ -5,6 +5,10 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from herd_common.background_tasks import await_stopped_task, log_task_crash
+from herd_common.consumer_schema_gate import (
+    start_consumer_when_schema_ready,
+    stop_consumer_schema_gate,
+)
 from herd_common.cors import add_cors_middleware
 from herd_common.jetstream import connect_nats, ensure_stream
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
@@ -18,6 +22,7 @@ from app.database import AsyncSessionLocal, Base, engine
 from app.models.outbox import OutboxEvent
 from app.routers.purpose_review import router as purpose_review_router
 from app.routers.reservations import router as reservations_router
+from app.services.activity_consumer import start_activity_consumer, stop_activity_consumer
 
 setup_logging("reservations", level=settings.log_level)
 logger = logging.getLogger(__name__)
@@ -25,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_all_and_stamp(
+    outcome = await create_all_and_stamp(
         engine,
         Base.metadata,
         schema=settings.db_schema,
@@ -64,10 +69,14 @@ async def lifespan(app: FastAPI):
         # A connect that succeeded but whose stream ensure failed keeps the
         # connection, and the relay publishes. The ensure fails on a create of a
         # missing stream or on an update of an existing one (execution may have
-        # created it): with the stream there, publishes succeed at once; while it
-        # is missing, each publish fails and its row stays in the outbox and is
-        # retried every tick. Each line names the exception's class only, never its
-        # text or the broker URL.
+        # created it): with the stream there, publishes succeed at once. While it
+        # is missing, a publish fails; the relay publishes the outbox oldest row
+        # first and ends its pass at a failed publish
+        # (`herd_common.outbox._publish_pending`), so it stops at the oldest
+        # unpublished event, retries it every tick, and every event staged after it
+        # waits behind it (this outbox holds only `herd.reservations.*` events).
+        # Each line names the exception's class only, never its text or the broker
+        # URL.
         if app.state.nats is None:
             logger.warning(
                 "NATS unavailable (%s); events wait in the outbox until the service "
@@ -77,11 +86,27 @@ async def lifespan(app: FastAPI):
         else:
             logger.warning(
                 "JetStream stream HERD_RESERVATIONS could not be created or updated "
-                "(%s); the connection is kept, so events publish if the stream exists, "
-                "and while it is missing they wait in the outbox and the relay retries "
-                "them every tick",
+                "(%s); the connection is kept; while the stream is missing, the outbox "
+                "relay stops at the oldest unpublished event and retries it every tick, "
+                "and every later event waits behind it",
                 type(exc).__name__,
             )
+
+    # The activity consumer (issue #1944, RES-ACTIVITY-6) on its own connection, held
+    # apart from app.state.nats above (app.services.activity_consumer). On a managed
+    # schema missing this release's tables (a boot before `make migrate`) its start is
+    # deferred until they exist, so events wait on HERD_EXECUTION instead of
+    # dead-lettering (issue #463); everything below starts as usual.
+    await start_consumer_when_schema_ready(
+        app,
+        outcome,
+        engine=engine,
+        metadata=Base.metadata,
+        schema=settings.db_schema,
+        start_consumer=start_activity_consumer,
+        service="reservations",
+        log=logger,
+    )
 
     # Start expiration background task
     from app.tasks.expiration import expiration_loop, purpose_classify_loop
@@ -142,6 +167,11 @@ async def lifespan(app: FastAPI):
         task.cancel()
     for task_name, task in background_tasks.items():
         await await_stopped_task(task, name=task_name, log=logger)
+
+    # The schema gate's poll first, so it cannot start the consumer after the stop;
+    # then the consumer's loop and its own connection.
+    await stop_consumer_schema_gate(app)
+    await stop_activity_consumer(app)
 
     # Close NATS connection on shutdown
     if app.state.nats is not None:

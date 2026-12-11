@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -25,6 +25,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { AICommitDialog } from "@/components/topology-editor/AICommitDialog";
+import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 import type { AIGenerateResponse } from "@/types/ai.types";
 
 const PROPOSAL: AIGenerateResponse = {
@@ -330,5 +331,171 @@ describe("AICommitDialog defaults (#1040)", () => {
     expect(checkbox()).not.toBeChecked();
     // #1041: a non-admin with a device manage grant may apply configs too.
     expect(checkbox()).toHaveAccessibleName(/Needs admin, or a manage grant on each device/);
+  });
+});
+
+// Issue #1939: the commit books a reservation over the typed window, so the
+// dialog says which proposed devices another booking holds in it and when
+// each is free again. The commit's own refusal arrives relayed as a sentence
+// (the AI commit path is unchanged), so this check is what names a time.
+describe("AICommitDialog availability (issue #1939)", () => {
+  type Body = { device_ids: string[]; start_time: string; end_time: string };
+  const FREE_AT = "2030-01-01T09:00:00Z";
+
+  it("asks for the proposed devices over the default window and lists the busy one by name", async () => {
+    const bodies: Body[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: false,
+            free_at: FREE_AT,
+            free_at_is_lower_bound: false,
+            busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
+          })),
+        });
+      }),
+    );
+    renderDialog();
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    expect(list.textContent).toBe(`fw1Busyfree from ${new Date(FREE_AT).toLocaleString()}`);
+    // Announced: the list is inside the polite status region.
+    expect(list.closest('[role="status"]')).not.toBeNull();
+    expect(bodies[0].device_ids).toEqual(["d1"]);
+    const start = screen.getByLabelText("Start time") as HTMLInputElement;
+    const end = screen.getByLabelText("End time") as HTMLInputElement;
+    expect(bodies[0].start_time).toBe(new Date(start.value).toISOString());
+    expect(bodies[0].end_time).toBe(new Date(end.value).toISOString());
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
+  });
+
+  it("asks nothing while the dialog is closed, and asks once it opens", async () => {
+    // The page keeps the proposal, and so the form, mounted under a closed
+    // dialog after Cancel.
+    let calls = 0;
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        calls += 1;
+        const body = (await request.json()) as Body;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: true,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [],
+          })),
+        });
+      }),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <AICommitDialog open={open} proposal={PROPOSAL} onClose={vi.fn()} onCommitted={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(false));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(calls).toBe(0);
+    rerender(dialog(true));
+    await waitFor(() => expect(calls).toBe(1));
+  });
+
+  // Issue #1968: the window the dialog opens with is asked about at once, with
+  // no pause, and a window typed after that only once it has settled. Only
+  // setTimeout and clearTimeout are faked; the clock moves only when the test
+  // moves it.
+  it("asks about the window it opens with at once, and about a typed window once it has settled", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    const bodies: Body[] = [];
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: true,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [],
+          })),
+        });
+      }),
+    );
+    const client = createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <AICommitDialog open={open} proposal={PROPOSAL} onClose={vi.fn()} onCommitted={vi.fn()} />
+      </QueryClientProvider>
+    );
+    // Date is faked too, at a fixed local midday in June, far from any zone's
+    // daylight saving change: near a fall-back change the default end plus an
+    // hour can read as the same local time, which would change nothing.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date(2026, 5, 10, 12, 0));
+    try {
+      const { rerender } = render(dialog(false));
+      await flush();
+      expect(bodies).toHaveLength(0);
+      rerender(dialog(true));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      const end = screen.getByLabelText("End time") as HTMLInputElement;
+      expect(bodies[0].end_time).toBe(new Date(end.value).toISOString());
+
+      const later = new Date(new Date(end.value).getTime() + 3600 * 1000);
+      const laterLocal = new Date(later.getTime() - later.getTimezoneOffset() * 60000)
+        .toISOString()
+        .slice(0, 16);
+      fireEvent.change(end, { target: { value: laterLocal } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS - 1));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1].end_time).toBe(new Date(laterLocal).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failed check is said and does not block Commit", async () => {
+    server.use(
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json(
+          { detail: "Could not verify device visibility; availability was not checked. Retry the request." },
+          { status: 503 },
+        ),
+      ),
+    );
+    renderDialog();
+    expect(
+      await screen.findByText(/Could not check availability for this window\. Could not verify device visibility/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Commit" })).toBeEnabled();
   });
 });

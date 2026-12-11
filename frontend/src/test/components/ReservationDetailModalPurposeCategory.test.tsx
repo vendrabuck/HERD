@@ -47,6 +47,10 @@ const { setPurposeCategoryMutateAsync, purposeCategoryPendingRef } = vi.hoisted(
 vi.mock("@/api/reservations", () => ({
   useCancelReservation: () => ({ mutate: vi.fn(), isPending: false }),
   useReleaseReservation: () => ({ mutate: vi.fn(), isPending: false }),
+  // The long-running test section (issue #1943) is driven through the real
+  // hooks in LongRunningSection.test.tsx.
+  useDeclareLongRunning: () => ({ mutate: vi.fn(), isPending: false }),
+  useClearLongRunning: () => ({ mutate: vi.fn(), isPending: false }),
   usePurposeCategories: () => ({
     data: { categories: ["qa_regression", "training"] },
   }),

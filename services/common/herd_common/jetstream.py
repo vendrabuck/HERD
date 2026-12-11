@@ -468,12 +468,12 @@ MIN_ACK_WAIT_SECONDS = 2
 
 def validate_ack_wait_seconds(value: int) -> int:
     """Settings-time check for a consumer's `nats_ack_wait_seconds` (issue
-    #944): returns `value` unchanged, or raises ValueError naming the minimum.
-    Shared so execution, notifications, and integration refuse the same way."""
+    #944): returns `value` unchanged, or raises ValueError naming the minimum and
+    never the refused value (issue #1944: reservations' RES-CONFIG-1 refuses without
+    quoting it). Shared so execution, notifications, integration, and reservations
+    refuse the same way."""
     if value < MIN_ACK_WAIT_SECONDS:
-        raise ValueError(
-            f"NATS_ACK_WAIT_SECONDS must be at least {MIN_ACK_WAIT_SECONDS} seconds, got {value}"
-        )
+        raise ValueError(f"NATS_ACK_WAIT_SECONDS must be at least {MIN_ACK_WAIT_SECONDS} seconds")
     return value
 
 

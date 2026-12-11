@@ -255,6 +255,8 @@ Busy rows with no budget, judged by nothing but request errors:
 - `POST /api/reservations/ [create]` (5 to 18) and
   `POST /api/reservations/ [create several]` (issue #1351; 8 to 20): under 21 in
   every one of the 15 runs.
+- `POST /api/reservations/availability` (issue #1939): added after every stored run,
+  so no run has recorded it yet (`NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`).
 
 A row enters the table only with 21 requests in every stored run, so these may stay
 out at the one-minute run length; each refresh of the data

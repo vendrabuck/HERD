@@ -69,6 +69,10 @@ export interface Reservation {
   start_time: string;
   end_time: string;
   status: ReservationStatus;
+  // When the reservation entered COMPLETED, CANCELLED, or FAILED (#1938); null
+  // while it is live, and on some rows that ended before it was recorded.
+  // Optional here so fixtures and older responses stay valid.
+  ended_at?: string | null;
   created_at: string;
   // The row's latest write. Always present in backend responses; optional here
   // so fixtures stay valid. Status polling dates a PENDING_PROVISION row's
@@ -103,6 +107,18 @@ export interface Reservation {
   purpose_suggestion_withheld?: boolean;
   purpose_suggested_at?: string | null;
   purpose_suggestion_dismissed_at?: string | null;
+  // The holder's long-running test declaration (issue #1943, RES-LONGRUN-6): when
+  // it was first declared and the holder's note, both null when not declared.
+  // Always present in backend responses; optional so fixtures and cached
+  // responses from before the feature stay valid.
+  long_running_declared_at?: string | null;
+  long_running_note?: string | null;
+}
+
+// Body of PUT /reservations/{id}/long-running (issue #1943). A null note clears
+// the note and keeps the declaration.
+export interface LongRunningDeclaration {
+  note: string | null;
 }
 
 export interface ReservationCreate {
@@ -132,6 +148,41 @@ export interface ReservationUpdate {
   end_time?: string;
   purpose?: string;
   device_ids?: string[];
+}
+
+// POST /reservations/availability (issue #1939, RES-AVAIL-1 to RES-AVAIL-7):
+// may these devices be booked over the half-open window [start_time, end_time)?
+// The answer is advice; a create or PATCH remains the judge.
+export interface AvailabilityRequest {
+  device_ids: string[];
+  start_time: string;
+  end_time: string;
+  exclude_reservation_id?: string;
+}
+
+// One span a device is held, back-to-back bookings joined, not clipped by the
+// window asked about. An admin's answer also names the holding reservations
+// (`reservation_ids`); the UI never reads or shows them (RES-AVAIL-5).
+export interface BusyRun {
+  start_time: string;
+  end_time: string;
+}
+
+export interface DeviceAvailability {
+  device_id: string;
+  exclusive: boolean;
+  free: boolean;
+  // The end of the last run when busy (it may be after the window), else null.
+  free_at: string | null;
+  // True when the device may stay held past free_at (RES-AVAIL-2).
+  free_at_is_lower_bound: boolean;
+  busy: BusyRun[];
+}
+
+export interface AvailabilityResponse {
+  start_time: string;
+  end_time: string;
+  devices: DeviceAvailability[];
 }
 
 // POST /ai/classify-purpose/preview request body (issue #646 phase 2). Sent

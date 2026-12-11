@@ -540,19 +540,27 @@ def test_the_services_name_exactly_the_extras_the_issue_expects():
             for pyproject in sorted(SERVICES_DIR.glob("*/pyproject.toml"))
             if extra in _service_extras_named(pyproject)
         }
-    assert users["nats"] == {"execution", "integration", "notifications", "reservations"}
+    assert users["nats"] == {
+        "execution",
+        "integration",
+        "inventory",
+        "notifications",
+        "reservations",
+    }
     assert users["crypto"] == {"auth"}
 
 
 def test_the_real_service_scan_reaches_every_extra_user(monkeypatch):
     """The service half is not vacuous: with no service naming any extra, the scan
-    flags exactly the five services that need one."""
+    flags exactly the six services that need one (inventory since its outbox relay,
+    issue #1945)."""
     monkeypatch.setattr(sys.modules[__name__], "_service_extras_named", lambda pyproject: set())
     problems = missing_service_extras(SERVICES_DIR, PACKAGE_DIR, COMMON_PYPROJECT)
     assert {problem.split("/")[1] for problem in problems} == {
         "auth",
         "execution",
         "integration",
+        "inventory",
         "notifications",
         "reservations",
     }

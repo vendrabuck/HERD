@@ -5,8 +5,9 @@ The gate, CI, and nightly stacks point the ai-orchestrator at infra/ai-mock/ai_m
 drive it through this service's own provider classes and AIClient, with each provider's
 real SDK on the wire, so a change on either side that would break the stack tests
 fails here first, with no stack: the SDK request shape the mock reads, the response
-shape the SDK parses, the forced tool calls of generate, classify, and identity, the
-assistant's tool loop, and streaming.
+shape the SDK parses, the forced tool calls of generate, classify, and identity (and their
+fallback under auto when the forced choice is refused, issue #1950), the assistant's
+tool loop, and streaming.
 
 Streaming is where the two providers differ, and why the stacks run the mock in
 Anthropic mode: the Anthropic provider streams natively (the answer arrives as
@@ -42,6 +43,8 @@ from app.schemas.generate import GenerateResponse
 from app.services import docs_sources, purpose_signals
 from app.services import generator as generator_module
 from app.services.ai_client import (
+    IDENTITY_SUGGEST_TOOL,
+    PROVIDER_REFUSED_ERRORS,
     AIClient,
     AIError,
     AssistantDone,
@@ -50,7 +53,7 @@ from app.services.ai_client import (
     get_ai_client,
 )
 from app.services.inventory_client import InventorySummary
-from app.services.llm_provider import Message, TextBlock
+from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUseBlock
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
@@ -641,3 +644,188 @@ async def test_stack_twin_classify_picks_the_category_the_stack_tests_expect(
     result, _usage = await classify_purpose(ai, categories=categories, signals_block=signals)
     assert result["distribution"][0] == {"category": top, "probability": 0.8}
     assert result["rationale"] == rationale
+
+
+# --- Issue #1929: the closing call, end-with-call, and the pairing refusal ---------
+
+
+async def test_the_closing_call_after_the_cap_is_answered_by_the_mock(ai, provider):
+    """The closing call sends the loop's tools with a tool choice of none (AI-LOOP-3)
+    through each provider's SDK; the mock accepts that shape, calls no tool, and
+    answers its plain text, as it did when the call sent no tools."""
+    dispatcher = _Dispatcher()
+    result = await ai.answer_reservation_question_with_tools(
+        messages=_seed_question(f"herd-ai-mock:read {DEVICE}"),
+        dispatcher=dispatcher,
+        max_iterations=1,
+    )
+    assert dispatcher.calls == [("get_device", {"device_id": DEVICE})]
+    assert result.answer == ai_mock.PLAIN_ANSWER
+    assert result.iteration == 1
+    assert [b.text for b in result.segments[-1].assistant_blocks] == [ai_mock.PLAIN_ANSWER]
+
+
+def _history(first: list[Message], segments) -> list[Message]:
+    """What the next turn resends of a stored turn: the question, then each segment's
+    assistant blocks and, when tools ran, their results."""
+    history = list(first)
+    for segment in segments:
+        history.append(Message(role="assistant", content=list(segment.assistant_blocks)))
+        if segment.tool_result_blocks:
+            history.append(Message(role="user", content=list(segment.tool_result_blocks)))
+    return history
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_stack_twin_a_reply_ending_the_turn_with_a_call_replays(ai, provider, streaming):
+    """tests/integration/test_ai_assistant_tools.py::
+    test_a_reply_ending_the_turn_with_a_call_replays_on_the_mock: the end-with-call
+    reply holds a get_device call under the stop reason that ends a turn; the loop
+    dispatches nothing, keeps the text without the call (AI-LOOP-9), and the next turn
+    of the same conversation is answered, which the mock would refuse if the call had
+    been kept."""
+    dispatcher = _Dispatcher()
+    first = _seed_question(f"herd-ai-mock:end-with-call {DEVICE}")
+    if streaming:
+        events = [
+            e
+            async for e in ai.answer_reservation_question_streaming(
+                messages=first, dispatcher=dispatcher
+            )
+        ]
+        assert isinstance(events[-1], AssistantDone)
+        result = events[-1].result
+    else:
+        result = await ai.answer_reservation_question_with_tools(
+            messages=first, dispatcher=dispatcher
+        )
+    assert dispatcher.calls == []
+    assert result.answer == ai_mock.END_WITH_CALL_ANSWER
+    assert result.iteration == 1
+    assert result.stop_reason == "end_turn"
+    [segment] = result.segments
+    assert [type(b).__name__ for b in segment.assistant_blocks] == ["TextBlock"]
+
+    history = _history(first, result.segments)
+    history.append(Message(role="user", content=[TextBlock(text="What devices are here?")]))
+    follow_up = await ai.answer_reservation_question_with_tools(
+        messages=history, dispatcher=dispatcher
+    )
+    assert follow_up.answer == ai_mock.DEFAULT_ANSWER
+    assert dispatcher.calls == []
+
+
+async def test_an_unpaired_history_is_refused_by_the_mock_as_an_ai_error(ai):
+    """The shape stored before issue #1929, resent: each provider's SDK gets the mock's
+    400 and the loop raises AIError, which the assistant routes answer as their
+    provider failure (502 `Assistant call failed`, or the stream's error frame)."""
+    history = [
+        *_seed_question("how is it?"),
+        Message(
+            role="assistant",
+            content=[
+                TextBlock(text="r1 is up."),
+                ToolUseBlock(id="toolu_left", name="get_device", input={"device_id": DEVICE}),
+            ],
+        ),
+        Message(role="user", content=[TextBlock(text="and now?")]),
+    ]
+    dispatcher = _Dispatcher()
+    with pytest.raises(AIError) as raised:
+        await ai.answer_reservation_question_with_tools(messages=history, dispatcher=dispatcher)
+    # The mock's refusal is the cause, read from the SDK's own error, not from
+    # AIError's wording, which need not carry upstream text.
+    refusal = raised.value.__cause__
+    assert type(refusal).__name__ == "BadRequestError"
+    assert refusal.status_code == 400
+    body = refusal.body
+    assert body.get("error", body)["message"] == ai_mock.UNPAIRED_DETAIL
+    assert dispatcher.calls == []
+
+
+# --- Issue #1950: a model that refuses a forced tool choice ------------------------
+
+_REFUSE = ai_mock.REFUSE_FORCED_DIRECTIVE
+
+
+async def _structured_on_the_mock(ai, tool: str):
+    """One structured call whose user content carries the mock's refusal directive."""
+    if tool == "propose_topology":
+        inventory = InventorySummary({"c-router": 2}, {"c-router": "2"})
+        raw, _usage = await ai.propose_topology(
+            inventory_block=inventory.to_prompt_block(),
+            user_prompt=f"a lab {_REFUSE} HERDMARK-REFUSED",
+            template_names=["c-router"],
+        )
+        proposal = GenerateResponse.model_validate(raw)
+        return [(d.role, d.template_name) for d in proposal.devices], proposal.notes
+    if tool == "suggest_identity":
+        result, _usage = await ai.suggest_template_identity(name="EX4300", description=_REFUSE)
+        return result["vendor"], result["model"]
+    result, _usage = await classify_purpose(
+        ai,
+        categories=["other", "qa_regression"],
+        signals_block=f"<purpose_text>qa_regression run</purpose_text>\n{_REFUSE}",
+    )
+    return result["distribution"][0]
+
+
+_REFUSED_EXPECTED = {
+    "propose_topology": (
+        [("mock-device-1", "c-router")],
+        "herd-ai-mock saw 0 attached file(s): none; markers: HERDMARK-REFUSED",
+    ),
+    "suggest_identity": ("HERD AI Mock", "EX4300"),
+    "classify_purpose": {"category": "qa_regression", "probability": 0.8},
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_REFUSED_EXPECTED))
+async def test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks(
+    ai, provider, caplog, tool
+):
+    """AI-PROV-21 end to end in process: the Anthropic SDK gets the mock's documented
+    400 for the forced choice and the same call under auto is answered by the tool's
+    builder; the OpenAI wire is never refused, so its one forced request answers. The
+    in-process twin of tests/integration/test_ai_generate_uploads.py::
+    test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal and
+    tests/integration/test_template_identity.py::
+    test_template_identity_on_a_model_that_refuses_a_forced_choice."""
+    name, _built = provider
+    with caplog.at_level("INFO", logger="ai_mock"):
+        assert await _structured_on_the_mock(ai, tool) == _REFUSED_EXPECTED[tool]
+    lines = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    if name == "anthropic":
+        assert lines == [
+            "POST /v1/messages 400 script=refuse-forced",
+            f"POST /v1/messages 200 script={tool}",
+        ]
+    else:
+        assert lines == [f"POST /v1/chat/completions 200 script={tool}"]
+
+
+async def test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text(
+    mock_port,
+):
+    """The class and message the fallback reads, from the real SDK on the real mock."""
+    built = AnthropicProvider(
+        api_key="", model=ai_mock.MODEL, base_url=f"http://127.0.0.1:{mock_port}"
+    )
+    try:
+        with pytest.raises(PROVIDER_REFUSED_ERRORS) as raised:
+            await built.call(
+                system="s",
+                messages=[Message(role="user", content=[TextBlock(text=_REFUSE)])],
+                tools=[IDENTITY_SUGGEST_TOOL],
+                tool_choice=ToolChoiceTool(name="suggest_identity"),
+                max_tokens=64,
+                timeout_s=None,
+            )
+    finally:
+        await built._client.close()
+    assert type(raised.value).__name__ == "BadRequestError"
+    assert raised.value.status_code == 400
+    assert raised.value.body["error"] == {
+        "type": "invalid_request_error",
+        "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+    }

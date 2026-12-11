@@ -5,10 +5,16 @@ AIClient sits above the LLMProvider Protocol (app/services/llm_provider.py)
 and does not import any SDK directly. Provider implementations under
 app/services/providers/ translate to and from their respective SDK shapes.
 
-Four public methods:
-- propose_topology: forced single tool_use against a per-request topology tool
+The four structured calls (propose_topology, suggest_template_identity, draft_recipe,
+classify_purpose) each offer one tool and read its tool_use block; all four make their
+requests through AIClient._structured_call (AI-PROV-21), which forces that tool and, on
+an endpoint that refuses a forced tool choice, asks for it under a tool choice of auto.
+
+Public methods:
+- propose_topology: single tool_use against a per-request topology tool
   (see build_topology_tool); template_name is enum-constrained to live inventory.
-- suggest_template_identity: forced single tool_use against IDENTITY_SUGGEST_TOOL.
+- suggest_template_identity: single tool_use against IDENTITY_SUGGEST_TOOL.
+- draft_recipe, classify_purpose: single tool_use against their own tools.
 - answer_reservation_question_with_tools: multi-turn loop dispatching read-only
   HERD tools via ToolDispatcher; the loop logic, tool-result echoing, and
   iteration cap all live here, not in the provider.
@@ -42,13 +48,20 @@ from app.services.llm_provider import (
     ProviderResponse,
     TextBlock,
     ToolChoiceAuto,
+    ToolChoiceNone,
     ToolChoiceTool,
     ToolResultBlock,
     ToolSchema,
     ToolUseBlock,
     Usage,
 )
+from app.services.providers.anthropic_provider import (
+    REQUEST_REFUSED_ERRORS as ANTHROPIC_REQUEST_REFUSED_ERRORS,
+)
 from app.services.providers.anthropic_provider import AnthropicProvider
+from app.services.providers.openai_provider import (
+    REQUEST_REFUSED_ERRORS as OPENAI_REQUEST_REFUSED_ERRORS,
+)
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.tools import (
     docs_tools_enabled,
@@ -110,6 +123,41 @@ NO_SUMMARY_FALLBACK_ANSWER = (
 INCOMPLETE_AFTER_TOOLS_ANSWER = (
     "The steps above ran, but the assistant could not finish this reply. "
     "Review the results before continuing."
+)
+
+
+# The user message the assistant's closing call adds after the tool iteration cap
+# (AI-LOOP-3).
+CLOSING_CALL_NUDGE = (
+    "You have exhausted your tool budget. Answer the question now "
+    "with what you already know, or explain plainly what could not "
+    "be determined."
+)
+
+# The errors with which an endpoint refuses a request as a bad request (HTTP 400 or
+# 422, from either provider's SDK). Two requests fall back on them, and on nothing
+# else: the assistant's closing call, to one more request with no tools (AI-LOOP-3),
+# and a structured call's forced tool choice, to the same tool under a choice of auto
+# (AI-PROV-21). AIClient imports no SDK: each provider module names its own SDK's
+# classes.
+PROVIDER_REFUSED_ERRORS: tuple[type[Exception], ...] = (
+    *ANTHROPIC_REQUEST_REFUSED_ERRORS,
+    *OPENAI_REQUEST_REFUSED_ERRORS,
+)
+
+# The text blocks a structured call adds after the user message's own text once it
+# asks under a tool choice of auto (AI-PROV-21): the instruction on every such request,
+# and the reminder too on the one retry after a reply that did not call the tool. The
+# retry is a new request that does not carry the earlier reply, so the reminder names
+# no earlier reply. Anthropic's documentation for models that refuse a forced choice:
+# use auto "and add explicit instructions in a `user` message".
+STRUCTURED_CALL_INSTRUCTION = (
+    "Answer by calling the {tool} tool exactly once, with your complete answer as its "
+    "input. Do not answer in plain text."
+)
+STRUCTURED_CALL_REMINDER = (
+    "You must answer by calling the {tool} tool now, exactly once, with your complete "
+    "answer as its input."
 )
 
 
@@ -541,6 +589,11 @@ class AIClient:
     def __init__(self, *, provider: LLMProvider, max_tokens: int) -> None:
         self._provider = provider
         self._max_tokens = max_tokens
+        # Set once this client's endpoint refused a forced tool choice and then
+        # answered the same call under auto (AI-PROV-21). The client lives for one
+        # route request, so the later structured calls of that request (repair
+        # rounds, the classifier's retry) skip the request that would be refused.
+        self._forced_choice_refused = False
 
     async def _call_provider(self, **kwargs: Any) -> ProviderResponse:
         """Single error boundary for provider calls.
@@ -558,6 +611,164 @@ class AIClient:
         except Exception as exc:
             raise AIError(f"LLM provider call failed: {type(exc).__name__}: {exc}") from exc
 
+    async def _closing_call(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        usage: Usage,
+        per_call_timeout_s: float,
+    ) -> tuple[ProviderResponse, int]:
+        """The assistant's closing call after its tool iteration cap (AI-LOOP-3), for
+        both loops: the reply that ends the turn, and how many requests it took.
+
+        `messages` gains the "exhausted your tool budget" nudge. The first request
+        sends the loop's `tools` with a tool choice of none: the history holds this
+        turn's tool calls and results, so the tools they name stay defined, and the
+        choice forbids another call. One second request, with no tools and so
+        neither field on the wire (the shape this call had before issue #1929), is
+        made when the endpoint refused the first as a bad request
+        (`PROVIDER_REFUSED_ERRORS`, HTTP 400 or 422 from either SDK), or
+        answered it with tool calls and no text, which an endpoint that ignores the
+        none choice does. Any other failure of the first request (auth, rate limit,
+        5xx, timeout, transport) raises as it did, and so does any failure of the
+        second; there is never a third request. A reply with text keeps its text
+        and is returned whatever calls it holds (AI-LOOP-9 drops them).
+
+        Each answered request's tokens are added to `usage` as it returns, the
+        discarded first reply's included, since they were spent; a refused request
+        reports none.
+        """
+        messages.append(Message(role="user", content=[TextBlock(text=CLOSING_CALL_NUDGE)]))
+        request: dict[str, Any] = {
+            "system": RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+            "messages": messages,
+            "max_tokens": self._max_tokens,
+            "timeout_s": per_call_timeout_s,
+        }
+        try:
+            first = await self._call_provider(**request, tools=tools, tool_choice=ToolChoiceNone())
+        except AIError as exc:
+            refusal = exc.__cause__
+            if not isinstance(refusal, PROVIDER_REFUSED_ERRORS):
+                raise
+            reason = "refused"
+            error_class: str | None = type(refusal).__name__
+            status_code: int | None = getattr(refusal, "status_code", None)
+        else:
+            usage.add(first.usage)
+            calls = [b for b in first.content if isinstance(b, ToolUseBlock)]
+            if _extract_text(first.content) or not calls:
+                return first, 1
+            reason = "tool_calls_without_text"
+            error_class = None
+            status_code = None
+        logger.warning(
+            "ai_assistant_closing_call_fallback",
+            extra={"reason": reason, "error_class": error_class, "status_code": status_code},
+        )
+        second = await self._call_provider(**request, tools=None, tool_choice=ToolChoiceAuto())
+        usage.add(second.usage)
+        return second, 2
+
+    async def _structured_call(
+        self, *, system: str, user_content: str, tool: ToolSchema
+    ) -> tuple[ProviderResponse, Usage]:
+        """The request, or requests, of one structured call (AI-PROV-21): the reply to
+        read the `tool` call from, and the tokens of every answered request.
+
+        THE one place the four structured calls (propose_topology,
+        suggest_template_identity, draft_recipe, classify_purpose) decide how to ask.
+        The first request forces `tool`, the shape every endpoint that accepts a
+        forced choice got before issue #1950, byte for byte, and its reply is returned
+        as it comes, whatever it holds. Some Claude models refuse a forced choice with
+        a 400; when the endpoint refuses it as a bad request (`PROVIDER_REFUSED_ERRORS`,
+        HTTP 400 or 422 from either SDK), the call asks again under a tool choice of
+        auto, the user message followed by STRUCTURED_CALL_INSTRUCTION. Auto does not
+        guarantee a call, so a reply holding no call of `tool` gets exactly one retry
+        that adds STRUCTURED_CALL_REMINDER, unless that reply stopped on `max_tokens`:
+        the retry would send the same budget, so that reply is returned at once. The
+        retry's reply is returned whatever it holds, and the caller's existing handling
+        of a reply without the call applies to either. Any other failure of the forced
+        request (auth, rate limit, 5xx, timeout, transport) raises as it did; there are
+        at most three requests.
+
+        When the first auto request after a refused forced request is refused too, the
+        forced request's error is raised, so the log names the first cause; any other
+        failure of an auto request raises its own error.
+
+        Once an auto request of this client was answered after a refusal, the client's
+        later structured calls start under auto (the client lives one route request).
+        A refused request reports no tokens; when a later request fails after an
+        earlier one was answered, the error carries the answered requests' tokens.
+        """
+        forced_refusal: AIError | None = None
+        if not self._forced_choice_refused:
+            try:
+                resp = await self._call_provider(
+                    system=system,
+                    messages=[Message(role="user", content=[TextBlock(text=user_content)])],
+                    tools=[tool],
+                    tool_choice=ToolChoiceTool(name=tool.name),
+                    max_tokens=self._max_tokens,
+                    timeout_s=None,
+                )
+            except AIError as exc:
+                refusal = exc.__cause__
+                if not isinstance(refusal, PROVIDER_REFUSED_ERRORS):
+                    raise
+                forced_refusal = exc
+                logger.warning(
+                    "ai_structured_call_forced_choice_refused",
+                    extra={
+                        "tool": tool.name,
+                        "error_class": type(refusal).__name__,
+                        "status_code": getattr(refusal, "status_code", None),
+                    },
+                )
+            else:
+                return resp, resp.usage
+
+        usage = Usage()
+        texts = [user_content, STRUCTURED_CALL_INSTRUCTION.format(tool=tool.name)]
+        for attempt in (1, 2):
+            if attempt == 2:
+                logger.warning("ai_structured_call_retry", extra={"tool": tool.name})
+                texts.append(STRUCTURED_CALL_REMINDER.format(tool=tool.name))
+            try:
+                resp = await self._call_provider(
+                    system=system,
+                    messages=[Message(role="user", content=[TextBlock(text=t) for t in texts])],
+                    tools=[tool],
+                    tool_choice=ToolChoiceAuto(),
+                    max_tokens=self._max_tokens,
+                    timeout_s=None,
+                )
+            except AIError as exc:
+                if (
+                    attempt == 1
+                    and forced_refusal is not None
+                    and isinstance(exc.__cause__, PROVIDER_REFUSED_ERRORS)
+                ):
+                    raise forced_refusal
+                if attempt == 2:
+                    spent = Usage()
+                    spent.add(usage)
+                    if exc.usage is not None:
+                        spent.add(exc.usage)
+                    exc.usage = spent
+                raise
+            usage.add(resp.usage)
+            self._forced_choice_refused = True
+            if any(isinstance(b, ToolUseBlock) and b.name == tool.name for b in resp.content):
+                break
+            if resp.stop_reason == "max_tokens":
+                logger.warning(
+                    "ai_structured_call_stopped_at_max_tokens", extra={"tool": tool.name}
+                )
+                break
+        return resp, usage
+
     async def propose_topology(
         self,
         *,
@@ -572,8 +783,9 @@ class AIClient:
         `template_names`, when given, constrains the tool's template_name field
         to that enum. `repair_feedback`, when given, is appended to the user
         message so a retry can tell the model exactly what to fix. The returned
-        Usage lets the caller meter this call against a per-user token quota;
-        it is accumulated across repair retries by the generator.
+        Usage (the tokens of every answered request of this call, AI-PROV-21)
+        lets the caller meter it against a per-user token quota; it is
+        accumulated across repair retries by the generator.
         """
         system_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             inventory_block=inventory_block,
@@ -597,13 +809,10 @@ class AIClient:
                 f"{repair_feedback}"
             )
 
-        resp = await self._call_provider(
+        resp, usage = await self._structured_call(
             system=system_prompt,
-            messages=[Message(role="user", content=[TextBlock(text=user_content)])],
-            tools=[build_topology_tool(template_names)],
-            tool_choice=ToolChoiceTool(name="propose_topology"),
-            max_tokens=self._max_tokens,
-            timeout_s=None,
+            user_content=user_content,
+            tool=build_topology_tool(template_names),
         )
 
         for block in resp.content:
@@ -612,26 +821,27 @@ class AIClient:
                     "ai_proposal",
                     extra={
                         "model": resp.raw_model,
-                        "input_tokens": resp.usage.input_tokens,
-                        "output_tokens": resp.usage.output_tokens,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
                         "stop_reason": resp.stop_reason,
                     },
                 )
-                return _bounded_proposal(block.input, resp.usage), resp.usage
+                return _bounded_proposal(block.input, usage), usage
 
-        # Fall back to parsing any text block as JSON (defensive; should not happen
-        # when tool_choice forces a tool call). Text nested past the JSON parser's
-        # own limit raises RecursionError: like text that is not JSON, it is no
-        # candidate (issue #1914, AI-GEN-17).
+        # Fall back to parsing any text block of the last reply as JSON (defensive: a
+        # forced choice should not answer in text, and under auto the reply got its
+        # one retry first). Text nested past the JSON parser's own limit raises
+        # RecursionError: like text that is not JSON, it is no candidate (issue
+        # #1914, AI-GEN-17).
         for block in resp.content:
             if isinstance(block, TextBlock):
                 try:
                     parsed = json.loads(block.text)
                 except (ValueError, AttributeError, RecursionError):
                     continue
-                return _bounded_proposal(parsed, resp.usage), resp.usage
+                return _bounded_proposal(parsed, usage), usage
 
-        raise AIError("AI did not return a tool_use block", usage=resp.usage)
+        raise AIError("AI did not return a tool_use block", usage=usage)
 
     async def suggest_template_identity(
         self,
@@ -640,13 +850,14 @@ class AIClient:
         description: str | None = None,
         sections: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], Usage]:
-        """Force a single suggest_identity tool call; return the parsed dict
+        """Ask for a single suggest_identity tool call; return the parsed dict
         and token usage.
 
-        Mirrors propose_topology's shape: single forced tool_use, structured
-        JSON via input_schema. Used by the template editor's
-        "Suggest with AI" button. Never multi-turn. The returned Usage lets the
-        route meter this call against a per-user token quota.
+        Mirrors propose_topology's shape: a single tool_use through
+        _structured_call (AI-PROV-21), structured JSON via input_schema. Used by
+        the template editor's "Suggest with AI" button. Never multi-turn. The
+        returned Usage lets the route meter this call against a per-user token
+        quota.
         """
         user_parts = [f"<template_name>{name}</template_name>"]
         if description:
@@ -659,13 +870,10 @@ class AIClient:
             user_parts.append(f"<template_sections>{sections_json}</template_sections>")
         user_content = "\n".join(user_parts)
 
-        resp = await self._call_provider(
+        resp, usage = await self._structured_call(
             system=IDENTITY_SUGGEST_SYSTEM_PROMPT,
-            messages=[Message(role="user", content=[TextBlock(text=user_content)])],
-            tools=[IDENTITY_SUGGEST_TOOL],
-            tool_choice=ToolChoiceTool(name="suggest_identity"),
-            max_tokens=self._max_tokens,
-            timeout_s=None,
+            user_content=user_content,
+            tool=IDENTITY_SUGGEST_TOOL,
         )
 
         for block in resp.content:
@@ -675,16 +883,16 @@ class AIClient:
                     extra={
                         "model": resp.raw_model,
                         "template_name": name,
-                        "input_tokens": resp.usage.input_tokens,
-                        "output_tokens": resp.usage.output_tokens,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
                         "stop_reason": resp.stop_reason,
                     },
                 )
                 result = dict(block.input)
                 result.setdefault("part_number", None)
-                return result, resp.usage
+                return result, usage
 
-        raise AIError("AI did not return a suggest_identity tool_use block", usage=resp.usage)
+        raise AIError("AI did not return a suggest_identity tool_use block", usage=usage)
 
     async def draft_recipe(
         self,
@@ -695,12 +903,13 @@ class AIClient:
         previous_metadata_json: str | None = None,
         repair_feedback: str = "",
     ) -> tuple[dict[str, Any], Usage]:
-        """Force a single draft_recipe tool call; return the parsed dict and usage.
+        """Ask for a single draft_recipe tool call; return the parsed dict and usage.
 
-        Mirrors propose_topology's shape (ADR 0005, issue #28): single forced
-        tool_use, structured output via input_schema. The model returns only
-        driver_py, a small metadata subset (name/version/notes), and an
-        explanation; the service owns connection_type, supports_dry_run, and
+        Mirrors propose_topology's shape (ADR 0005, issue #28): a single tool_use
+        through _structured_call (AI-PROV-21), structured output via input_schema.
+        The model returns only driver_py, a small metadata subset
+        (name/version/notes), and an explanation; the service owns
+        connection_type, supports_dry_run, and
         provenance and injects them itself, so a model cannot weaken the
         generated-recipe contract by emitting different values.
 
@@ -732,13 +941,10 @@ class AIClient:
             )
         user_content = "\n\n".join(parts)
 
-        resp = await self._call_provider(
+        resp, usage = await self._structured_call(
             system=RECIPE_SYSTEM_PROMPT,
-            messages=[Message(role="user", content=[TextBlock(text=user_content)])],
-            tools=[DRAFT_RECIPE_TOOL],
-            tool_choice=ToolChoiceTool(name="draft_recipe"),
-            max_tokens=self._max_tokens,
-            timeout_s=None,
+            user_content=user_content,
+            tool=DRAFT_RECIPE_TOOL,
         )
 
         for block in resp.content:
@@ -747,14 +953,14 @@ class AIClient:
                     "ai_recipe_draft",
                     extra={
                         "model": resp.raw_model,
-                        "input_tokens": resp.usage.input_tokens,
-                        "output_tokens": resp.usage.output_tokens,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
                         "stop_reason": resp.stop_reason,
                     },
                 )
-                return dict(block.input), resp.usage
+                return dict(block.input), usage
 
-        raise AIError("AI did not return a draft_recipe tool_use block", usage=resp.usage)
+        raise AIError("AI did not return a draft_recipe tool_use block", usage=usage)
 
     async def classify_purpose(
         self,
@@ -762,10 +968,11 @@ class AIClient:
         categories: list[str],
         signals_block: str,
     ) -> tuple[dict[str, Any], Usage]:
-        """Force a single classify_purpose tool call; return the parsed dict
+        """Ask for a single classify_purpose tool call; return the parsed dict
         and token usage (issue #646 phase 2, ADR 0013 points 8-11).
 
-        Mirrors draft_recipe's shape: single forced tool_use, structured
+        Mirrors draft_recipe's shape: a single tool_use through _structured_call
+        (AI-PROV-21), structured
         output via input_schema, with the enum of allowed categories baked
         into the tool schema per call (this service is taxonomy-agnostic,
         so the category list always comes from the caller). Post-processing
@@ -777,13 +984,10 @@ class AIClient:
             build_classify_purpose_tool,
         )
 
-        resp = await self._call_provider(
+        resp, usage = await self._structured_call(
             system=CLASSIFY_PURPOSE_SYSTEM_PROMPT,
-            messages=[Message(role="user", content=[TextBlock(text=signals_block)])],
-            tools=[build_classify_purpose_tool(categories)],
-            tool_choice=ToolChoiceTool(name="classify_purpose"),
-            max_tokens=self._max_tokens,
-            timeout_s=None,
+            user_content=signals_block,
+            tool=build_classify_purpose_tool(categories),
         )
 
         for block in resp.content:
@@ -792,14 +996,14 @@ class AIClient:
                     "ai_purpose_classification",
                     extra={
                         "model": resp.raw_model,
-                        "input_tokens": resp.usage.input_tokens,
-                        "output_tokens": resp.usage.output_tokens,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
                         "stop_reason": resp.stop_reason,
                     },
                 )
-                return dict(block.input), resp.usage
+                return dict(block.input), usage
 
-        raise AIError("AI did not return a classify_purpose tool_use block", usage=resp.usage)
+        raise AIError("AI did not return a classify_purpose tool_use block", usage=usage)
 
     async def answer_reservation_question_with_tools(
         self,
@@ -929,44 +1133,29 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit; force a final answer with tools disabled.
-        working_messages.append(
-            Message(
-                role="user",
-                content=[
-                    TextBlock(
-                        text=(
-                            "You have exhausted your tool budget. Answer the question now "
-                            "with what you already know, or explain plainly what could not "
-                            "be determined."
-                        )
-                    )
-                ],
-            )
-        )
-        final = await self._call_provider(
-            system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+        # Iteration cap hit; force a final answer through the closing call (AI-LOOP-3).
+        final, closing_requests = await self._closing_call(
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
-            max_tokens=self._max_tokens,
-            timeout_s=per_call_timeout_s,
+            tools=neutral_tools,
+            usage=aggregated,
+            per_call_timeout_s=per_call_timeout_s,
         )
-        aggregated.add(final.usage)
         final_stop_reason = final.stop_reason or final_stop_reason
         logger.info(
             "ai_assistant_iteration_cap",
             extra={
                 "iteration": iteration,
                 "max_iterations": max_iterations,
+                "closing_requests": closing_requests,
                 "final_stop_reason": final_stop_reason,
             },
         )
         answer = _extract_text(final.content)
         if not answer:
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
-        # The closing call offers no tools, but a reply may still hold a call; like
-        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        # The closing call forbids tool use or offers no tools, but a reply may still
+        # hold a call; like any reply that ends the loop it is kept without it
+        # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         return AssistantTurnResult(
             answer=answer,
@@ -1150,31 +1339,16 @@ class AIClient:
                 )
             )
 
-        # Iteration cap hit: force a final answer with tools disabled (buffered,
-        # the forced close is short and not worth streaming).
-        working_messages.append(
-            Message(
-                role="user",
-                content=[
-                    TextBlock(
-                        text=(
-                            "You have exhausted your tool budget. Answer the question now "
-                            "with what you already know, or explain plainly what could not "
-                            "be determined."
-                        )
-                    )
-                ],
-            )
-        )
-        final = await self._call_provider(
-            system=RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT,
+        # Iteration cap hit: force a final answer through the closing call, as the
+        # buffered loop does (AI-LOOP-3). It is buffered, since the forced close is
+        # short and not worth streaming, so no frame is sent before it has settled
+        # on the reply it keeps: nothing from an attempt it refused or discarded.
+        final, _closing_requests = await self._closing_call(
             messages=working_messages,
-            tools=None,
-            tool_choice=ToolChoiceAuto(),
-            max_tokens=self._max_tokens,
-            timeout_s=per_call_timeout_s,
+            tools=neutral_tools,
+            usage=aggregated,
+            per_call_timeout_s=per_call_timeout_s,
         )
-        aggregated.add(final.usage)
         final_stop_reason = final.stop_reason or final_stop_reason
         answer = _extract_text(final.content)
         if not answer:
@@ -1185,8 +1359,9 @@ class AIClient:
         for block in final.content:
             if isinstance(block, TextBlock) and block.text:
                 yield AssistantToken(text=block.text)
-        # The closing call offers no tools, but a reply may still hold a call; like
-        # any reply that ends the loop it is kept without it (AI-LOOP-9).
+        # The closing call forbids tool use or offers no tools, but a reply may still
+        # hold a call; like any reply that ends the loop it is kept without it
+        # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         yield AssistantDone(
             result=AssistantTurnResult(

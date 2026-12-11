@@ -18,6 +18,7 @@ from app.config import settings
 from app.database import engine
 from app.main import (
     _ensure_dlq_stream,
+    _ensure_execution_stream,
     _ensure_health_stream,
     start_outbox_relay,
     stop_outbox_relay,
@@ -103,7 +104,10 @@ async def test_ensure_health_stream_failure_says_health_events_wait_in_the_outbo
     monkeypatch, caplog
 ):
     """Issue #1418: a failed HERD_HEALTH ensure keeps the connection (the
-    relay still publishes) and logs the class name only."""
+    relay still publishes) and logs the class name only. Issue #1972: the line says
+    what the relay does while the stream is missing (it stops at the oldest
+    unpublished health event, and every later execution event, the activity events
+    included, waits behind it), as OPS-NATS-4 quotes it."""
     mock_nc = MagicMock()
     mock_nc.jetstream = MagicMock(return_value=AsyncMock())
     monkeypatch.setattr(
@@ -116,9 +120,68 @@ async def test_ensure_health_stream_failure_says_health_events_wait_in_the_outbo
 
     assert _main_warnings(caplog) == [
         "JetStream stream HERD_HEALTH could not be created or updated (RuntimeError); "
-        "the connection is kept, so health events publish if the stream exists, and "
-        "while it is missing they wait in the outbox and the relay retries them every "
-        "tick"
+        "the connection is kept; while the stream is missing, the outbox relay stops at "
+        "the oldest unpublished health event and retries it every tick, and every later "
+        "execution event, activity events included, waits behind it"
+    ]
+    assert "tok3n-value" not in caplog.text
+    assert app.state.nats is mock_nc
+
+
+@pytest.mark.asyncio
+async def test_ensure_execution_stream_binds_the_activity_stream(monkeypatch):
+    """Issue #1944, OPS-NATS-18: execution owns HERD_EXECUTION over herd.execution.*,
+    with HERD_HEALTH's max age, and its subject carries the activity event."""
+    from herd_common.activity import ACTIVITY_SUBJECT
+
+    mock_js = AsyncMock()
+    mock_nc = MagicMock()
+    mock_nc.jetstream = MagicMock(return_value=mock_js)
+    ensure_stream_mock = AsyncMock()
+    monkeypatch.setattr(main_module, "ensure_stream", ensure_stream_mock)
+    app = SimpleNamespace(state=SimpleNamespace(nats=mock_nc))
+
+    await _ensure_execution_stream(app)
+
+    ensure_stream_mock.assert_awaited_once_with(
+        mock_js,
+        name="HERD_EXECUTION",
+        subjects=["herd.execution.*"],
+        max_age_seconds=settings.nats_stream_max_age_seconds,
+    )
+    assert ACTIVITY_SUBJECT.startswith("herd.execution.")
+    assert ACTIVITY_SUBJECT.count(".") == 2
+
+
+@pytest.mark.asyncio
+async def test_ensure_execution_stream_is_a_no_op_without_nats(monkeypatch):
+    ensure_stream_mock = AsyncMock()
+    monkeypatch.setattr(main_module, "ensure_stream", ensure_stream_mock)
+    await _ensure_execution_stream(SimpleNamespace(state=SimpleNamespace(nats=None)))
+    ensure_stream_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ensure_execution_stream_failure_says_activity_events_wait_in_the_outbox(
+    monkeypatch, caplog
+):
+    """A failed HERD_EXECUTION ensure keeps the connection and logs the class name only
+    (OPS-NATS-4's pattern)."""
+    mock_nc = MagicMock()
+    mock_nc.jetstream = MagicMock(return_value=AsyncMock())
+    monkeypatch.setattr(
+        main_module, "ensure_stream", AsyncMock(side_effect=RuntimeError(_EXC_TEXT))
+    )
+    app = SimpleNamespace(state=SimpleNamespace(nats=mock_nc))
+
+    with caplog.at_level(logging.WARNING, logger="app.main"):
+        await _ensure_execution_stream(app)
+
+    assert _main_warnings(caplog) == [
+        "JetStream stream HERD_EXECUTION could not be created or updated (RuntimeError); "
+        "the connection is kept; while the stream is missing, the outbox relay stops at "
+        "the oldest unpublished activity event and retries it every tick, and every "
+        "later execution event waits behind it"
     ]
     assert "tok3n-value" not in caplog.text
     assert app.state.nats is mock_nc
@@ -186,6 +249,7 @@ def _stub_lifespan_periphery(monkeypatch):
         "start_wiring_retry_scheduler",
         "stop_wiring_retry_scheduler",
         "_ensure_health_stream",
+        "_ensure_execution_stream",
         "_ensure_dlq_stream",
     ):
         monkeypatch.setattr(main_module, name, AsyncMock())
@@ -211,6 +275,7 @@ async def test_lifespan_starts_consumer_immediately_when_schema_ready(monkeypatc
         assert getattr(app.state, "consumer_schema_gate_task", None) is None
         # The stream ensures still run right after consumer start.
         main_module._ensure_health_stream.assert_awaited_once_with(app)
+        main_module._ensure_execution_stream.assert_awaited_once_with(app)
         main_module._ensure_dlq_stream.assert_awaited_once_with(app)
 
 
@@ -272,6 +337,7 @@ async def test_consumer_step_reports_what_the_consumer_start_reported(monkeypatc
 
     assert await main_module._start_consumer_and_streams(app) is outcome
     main_module._ensure_health_stream.assert_awaited_once_with(app)
+    main_module._ensure_execution_stream.assert_awaited_once_with(app)
     main_module._ensure_dlq_stream.assert_awaited_once_with(app)
 
 
@@ -308,6 +374,7 @@ async def test_lifespan_defers_consumer_on_managed_schema_missing_tables(monkeyp
         main_module.start_outbox_relay.assert_awaited_once()
         main_module.start_wiring_retry_scheduler.assert_awaited_once()
         # The stream ensures ride the deferred consumer start, so not yet.
+        main_module._ensure_execution_stream.assert_not_awaited()
         main_module._ensure_dlq_stream.assert_not_awaited()
 
     assert gate_task.cancelled()

@@ -5,7 +5,7 @@
 | Area prefix | `RES` (used in rule identifiers, for example `RES-CREATE-1`) |
 | Last full review | 2026-10-05 |
 | Owning services | reservations (`services/reservations/`) |
-| Other services involved | inventory (device and template data, device status), cabling (topology validation, the per-reservation fork), execution (consumes events, posts the provision result, owns wiring status), ai-orchestrator (purpose classification), auth (JWT only), notifications and integration (consume events) |
+| Other services involved | inventory (device and template data, device status), cabling (topology validation, the per-reservation fork), execution (consumes events, posts the provision result, owns wiring status, produces the `device.activity` events the activity ledger counts), ai-orchestrator (purpose classification), auth (JWT only), notifications and integration (consume events) |
 | Design records | [ADR 0001](../design/0001-editable-reservation-topologies.md), [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0006](../design/0006-fork-reconcile-and-as-built.md), [ADR 0007](../design/0007-connection-driven-reconcile.md), [ADR 0009](../design/0009-l2-l3-connection-driven-reconcile.md), [ADR 0013](../design/0013-lab-purpose-classification.md) |
 | Related guides | [USER_GUIDE.md](../USER_GUIDE.md) (Reservations), [ROLES.md](../ROLES.md), [ARCHITECTURE.md](../ARCHITECTURE.md) (Reservation state machine), [ENV_VARS.md](../ENV_VARS.md), [AI_PURPOSE_CLASSIFICATION.md](../AI_PURPOSE_CLASSIFICATION.md) |
 
@@ -30,8 +30,8 @@ numbered rules in section 8; section 5 names the caller condition for each route
 
 | Actor | May | May not |
 |---|---|---|
-| User | Create reservations on devices they can see; list, read, edit, cancel, and release their own; set the purpose category on their own; read the calendar (filtered to reservations whose every device they can see); read and edit the fork of their own ACTIVE reservation | See, edit, cancel, or release another user's reservation; list all reservations; use the purpose review surface |
-| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); cancel any reservation; set any reservation's purpose category; read and edit any reservation's fork and wiring through the API; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation by id, edit it, or release it (all answer 404; see RES-VIEW-2, RES-PATCH-2, RES-RELEASE-2) |
+| User | Create reservations on devices they can see; list, read, edit, cancel, and release their own; set the purpose category on their own; declare and clear a long-running test on their own `PENDING` or `ACTIVE` reservation; read the calendar (filtered to reservations whose every device they can see); read and edit the fork of their own ACTIVE reservation; read the activity through HERD of their own reservation | See, edit, cancel, or release another user's reservation; list all reservations; use the purpose review surface |
+| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); cancel any reservation; set any reservation's purpose category; read and edit any reservation's fork and wiring through the API; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation by id, edit it, release it, or declare or clear its long-running test (all answer 404; see RES-VIEW-2, RES-PATCH-2, RES-RELEASE-2, RES-LONGRUN-1) |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Read a reservation's status, list reservations by device or topology, ask whether a user holds a device now, list a device's current holders, post a provision result (section 7) | Anything through the user-facing routes |
 
@@ -52,7 +52,11 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Purpose suggestion | The AI orchestrator's classification of a finished reservation, stored verbatim and reviewed by an admin | reservations (produced by ai-orchestrator) | `reservations.purpose_suggestion` |
 | Pending prune marker | Device ids removed from an ACTIVE reservation whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
 | Pending prune attempt stamp | When the pending-prune reconciler last took the row in a batch, stamped before it handles the row and never cleared; the batch is ordered by it, never-stamped rows first (RES-FORK-17). Null on rows the reconciler has never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
+| Long-running declaration | The holder's statement that the reservation is running a long unattended test: when it was first declared and an optional note of at most 200 characters, both null when not declared (RES-LONGRUN-3). Written only by the holder's two routes (section 5); nothing else writes it, and no other logic (the sweep, holds, expiry) reads it | reservations | `reservations.long_running_declared_at`, `reservations.long_running_note` |
+| Activity ledger | One row per (reservation, device, UTC hour) in which at least one counted `device.activity` event was attributed to the reservation, with the earliest (`first_at`) and the latest (`last_at`) event of that hour; no counter (RES-ACTIVITY-5). `reservation_id` is a foreign key to `reservations.id` in this schema, ON DELETE CASCADE; `device_id` a bare inventory id | reservations (written from the `device.activity` events of execution and inventory, and from the fork saves this service relays) | `device_activity_hours` (`DeviceActivityHour`, migration 0024) |
+| Activity ledger start | One row, id 1, the instant the ledger began: the time migration 0024 ran, or the time `create_all` built the table on a fresh install. Every activity answer gives it as `since` | reservations | `activity_ledger_start` (`ActivityLedgerStart`) |
 | Provision clock | When the row last entered `PENDING_PROVISION`, written in the same statement as each entry (the create path's insert, the sweep's claim) and never cleared; the two provisioning backstops measure their timeout from it. Null on rows that predate migration 0017, which fall back to `updated_at` | reservations | `reservations.provision_started_at` |
+| Real end | When the row entered `COMPLETED`, `CANCELLED`, or `FAILED`, written by the status compare-and-swap that made the transition, with the clock its caller read before it (RES-STATUS-4); earlier than `end_time` for an early release or cancel. Null on every live row. Migration 0023 filled it for rows already ended from `purpose_classify_requested_at` (never earlier than the real end) and left it null on ended rows without that stamp. Returned as `ended_at` in every `ReservationResponse`; the utilization report counts a reservation up to it (`operations-and-observability.md` OPS-REPORT-2) | reservations | `reservations.ended_at` |
 
 ## 4. State model
 
@@ -75,23 +79,33 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | (none) | `PENDING_PROVISION` | `POST /` | starts now; at least one exclusive device or dynamic request | `reservation.provision_requested` when there is no exclusive device, else nothing | RES-CREATE-14, RES-DYN-4 |
 | `PENDING_PROVISION` | `ACTIVE` | `POST /` after the inventory flip | no dynamic request | `reservation.created` | RES-CREATE-14 |
 | `PENDING_PROVISION` | `PENDING_PROVISION` | `POST /` after the inventory flip; scheduled activation after the flip | dynamic requests present | `reservation.provision_requested` | RES-DYN-4, RES-DYN-5 |
-| `PENDING_PROVISION` | `FAILED` | `POST /` | the inventory flip exhausted its attempts | `reservation.failed` | RES-CREATE-15 |
+| `PENDING_PROVISION` | `FAILED` | `POST /` | the inventory flip exhausted its attempts | `reservation.failed`; `ended_at` is the request's clock | RES-CREATE-15, RES-STATUS-4 |
 | `PENDING` | `PENDING_PROVISION` | expiration sweep (claim) | `start_time <= now < end_time` | nothing | RES-SWEEP-1, RES-STATUS-3 |
 | `PENDING_PROVISION` | `ACTIVE` | scheduled activation after the inventory flip | no dynamic request | `reservation.created` | RES-SWEEP-1 |
 | `PENDING_PROVISION` | `PENDING` | scheduled activation | the inventory flip exhausted its attempts | nothing | RES-SWEEP-2 |
-| `PENDING` | `FAILED` | expiration sweep | `end_time <= now` | `reservation.failed` | RES-SWEEP-3 |
+| `PENDING` | `FAILED` | expiration sweep | `end_time <= now` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-3, RES-STATUS-4 |
 | `PENDING_PROVISION` | `ACTIVE` | `POST /internal/{id}/provision-result` | succeeded | `reservation.created` | RES-DYN-6, RES-DYN-7 |
-| `PENDING_PROVISION` | `FAILED` | `POST /internal/{id}/provision-result` | failed | `reservation.failed` | RES-DYN-6, RES-DYN-8 |
-| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed` | RES-SWEEP-6, RES-SWEEP-8 |
+| `PENDING_PROVISION` | `FAILED` | `POST /internal/{id}/provision-result` | failed | `reservation.failed`; `ended_at` is the callback's clock | RES-DYN-6, RES-DYN-8, RES-STATUS-4 |
+| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-6, RES-SWEEP-8, RES-STATUS-4 |
 | `PENDING_PROVISION` | `PENDING` | expiration sweep (restart backstop) | no dynamic request; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | nothing (the row's exclusive devices are released, holder-aware) | RES-SWEEP-7, RES-SWEEP-8 |
-| `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed` | RES-SWEEP-4 |
-| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner only | `reservation.completed` | RES-RELEASE-3, RES-RELEASE-4 |
-| `PENDING`, `PENDING_PROVISION`, `ACTIVE` | `CANCELLED` | `DELETE /{id}` | owner or admin | `reservation.cancelled` | RES-CANCEL-3, RES-CANCEL-4, RES-CANCEL-5 |
+| `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed`; `ended_at` is the cycle's `now` | RES-SWEEP-4, RES-STATUS-4 |
+| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner only | `reservation.completed`; `ended_at` is the request's clock | RES-RELEASE-3, RES-RELEASE-4, RES-STATUS-4 |
+| `PENDING`, `PENDING_PROVISION`, `ACTIVE` | `CANCELLED` | `DELETE /{id}` | owner or admin | `reservation.cancelled`; `ended_at` is the request's clock | RES-CANCEL-3, RES-CANCEL-4, RES-CANCEL-5, RES-STATUS-4 |
+
+These seven rows are every transition into a terminal status, and the only writers of
+`ended_at`; no other transition writes it (RES-STATUS-4).
 
 **Concurrency.** Every transition except the sweep's `PENDING` to `PENDING_PROVISION`
 claim is a compare-and-swap through `_claim_status_transition` (RES-STATUS-1). The
-sweep's claim relies on a row lock instead (RES-STATUS-3). Concurrent creates on the
-same devices are serialized by advisory locks (RES-CONFLICT-4).
+sweep's claim relies on a row lock instead (RES-STATUS-3). The three booking writers (a
+create, a PATCH that adds a device, a PATCH that extends the end time) take the devices'
+advisory locks in one sorted pass before their conflict check and hold them to their
+commit (RES-CONFLICT-4). One writer widens a hold outside them: the provision result of
+a dynamic booking attaches its materialized instance devices to the row with no device
+lock and no window check (section 8.4). Every PATCH that sets the end time or changes
+the device set, widening or not, locks its own row (`FOR UPDATE`) and re-reads it before
+it writes, so every write of `end_time` or of the device set is made against the row
+as confirmed under its lock (RES-PATCH-15).
 
 **Rules.**
 
@@ -112,7 +126,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_claim_provision_transition`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_exclusive_enqueues_created_event_in_txn`)
 - **RES-CREATE-15.** When the inventory flip exhausts its attempts, the reservation
-  moves to `FAILED` with `reservation.failed` and the purpose marker in that
+  moves to `FAILED`, with the create's clock as `ended_at` (RES-STATUS-4), with
+  `reservation.failed` and the purpose marker in that
   transaction, and the caller gets 503. When an attempt may have applied the batch (an
   answer lost after inventory committed, a 5xx), the whole batch is sent `AVAILABLE`
   once through the holder check (RES-HOLD-3, RES-HOLD-11), so no device is left
@@ -156,7 +171,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   backstop owns it (RES-SWEEP-6). \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ProvisionResultRequest`); `services/reservations/app/services/reservation_service.py` (`apply_provision_result`) \
   Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_callback_success_activates_and_attaches_devices`, `test_dynamic_only_callback_success_attaches_instances`, `test_callback_success_with_repeated_device_ids_attaches_each_once`, `test_callback_success_attaches_each_spelling_of_one_id_once`, `test_callback_success_attaches_every_spelling_together_once`, `test_callback_with_a_malformed_device_id_is_422_and_changes_nothing`)
-- **RES-DYN-8.** A failed callback moves to `FAILED` with `reservation.failed` and the
+- **RES-DYN-8.** A failed callback moves to `FAILED`, with the callback's clock as
+  `ended_at` (RES-STATUS-4), with `reservation.failed` and the
   purpose marker in that transaction, then releases exclusive devices (holder-aware) and
   archives the fork. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`apply_provision_result`) \
@@ -176,19 +192,22 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
   Pinned by: `services/reservations/tests/test_expiration.py` (`test_activation_inventory_failure_stays_pending`); `services/reservations/tests/test_expiration_hold_invariant.py` (`test_failed_successor_flip_releases_the_device_its_predecessor_skipped`, `test_failed_successor_flip_does_not_release_a_device_a_third_row_holds`)
 - **RES-SWEEP-3.** A `PENDING` row whose `end_time` has passed is moved to `FAILED` by
-  compare-and-swap with `reservation.failed` and the purpose marker, logging
+  compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4), with
+  `reservation.failed` and the purpose marker, logging
   `reservation_window_elapsed`; it is never activated, and no inventory or fork call is
   made. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
   Pinned by: `services/reservations/tests/test_expiration_hold_invariant.py` (`test_expired_pending_row_is_failed_not_activated`, `test_expired_pending_row_logs_fixed_action`)
 - **RES-SWEEP-4.** An `ACTIVE` row with `end_time <= now` is moved to `COMPLETED` by
-  compare-and-swap with `reservation.completed` and the purpose marker; a row a
+  compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4), with
+  `reservation.completed` and the purpose marker; a row a
   concurrent release or cancel already ended is skipped. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`) \
   Pinned by: `services/reservations/tests/test_expiration.py` (`test_expiration_completes_expired_active`, `test_expiration_stages_one_completed_event_per_reservation`); `services/reservations/tests/test_expiration_status_cas.py` (`test_auto_complete_loses_to_a_concurrent_release_is_a_noop`)
 - **RES-SWEEP-6.** A `PENDING_PROVISION` row with dynamic requests that entered
   `PENDING_PROVISION` more than `PROVISION_TIMEOUT_SECONDS` (default 900) ago is moved
-  to `FAILED` by compare-and-swap with `reservation.failed` and the purpose marker, then
+  to `FAILED` by compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4),
+  with `reservation.failed` and the purpose marker, then
   its devices are released and its fork archived. Both provisioning backstops (this one
   and RES-SWEEP-7) measure the timeout from `provision_started_at`, which every
   transition into `PENDING_PROVISION` writes in the same statement (the create path's
@@ -220,17 +239,19 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   meanwhile is a clean no-op. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_cancel_retries_with_the_fresh_status_when_the_row_moved_forward`, `test_cancel_cas_exhaustion_warns_with_fixed_action_and_stages_nothing`, `test_cancel_loses_to_any_terminal_winner_is_a_noop`, `test_cancel_loses_to_a_non_terminal_winner_retries_and_cancels`)
-- **RES-CANCEL-5.** A winning cancel stages `reservation.cancelled` whose `user_id` is
+- **RES-CANCEL-5.** A winning cancel writes the request's clock, read before its first
+  attempt, as `ended_at` (RES-STATUS-4), stages `reservation.cancelled` whose `user_id` is
   the owner (also on an admin cancel), stamps the purpose marker, then releases devices
   only if it left `PENDING_PROVISION` or `ACTIVE`, then requests a fork archive (a
   no-op for a `PENDING` row, which has no fork). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_cancel_reservation_archives_fork`)
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_cancel_reservation_archives_fork`); `services/reservations/tests/test_reservation_ended_at.py` (`test_site_cancel_that_loses_its_first_attempt_stores_the_clock_read_before_it`)
 - **RES-RELEASE-3.** Release on any status other than `ACTIVE` answers 200 with the
   reservation unchanged. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_release_non_active_reservation`, `test_release_pending_reservation`)
-- **RES-RELEASE-4.** A winning release compare-and-swaps `ACTIVE` to `COMPLETED`, stages
+- **RES-RELEASE-4.** A winning release compare-and-swaps `ACTIVE` to `COMPLETED` with
+  the request's clock as `ended_at` (RES-STATUS-4), stages
   `reservation.completed` and the purpose marker in that transaction, then releases
   devices and archives the fork; a release that loses to a cancel or auto-complete is a
   no-op. \
@@ -242,7 +263,8 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   inventory for the transition it claimed. The loser stages no event and calls no
   cabling. A create or scheduled activation that tried to reserve devices before it
   lost releases them under RES-HOLD-11 (RES-CREATE-16, RES-STATUS-2); no other loser
-  writes inventory. \
+  writes inventory. A claim into a terminal status writes the real end in the same
+  UPDATE (RES-STATUS-4). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`) \
   Pinned by: `services/reservations/tests/test_reservation_status_cas.py` (`test_claim_status_transition_matches_only_expected_statuses`, `test_claim_provision_transition_is_the_pending_provision_wrapper`); `services/reservations/tests/test_dynamic_requests.py` (`test_claim_provision_transition_is_single_winner`)
 - **RES-STATUS-2.** A scheduled activation that loses to a cancel during its flip
@@ -260,6 +282,31 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
   `reservation.cancelled` and no `reservation.created`. On SQLite the lock is a no-op. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_due_pending_stmt`, `_claim_due_pending_rows`) \
   Pinned by: `services/reservations/tests/test_sweep_claim_cancel_race_live_pg.py` (`test_claim_holds_the_row_first_cancel_blocks_then_cancels_from_provision`, `test_cancel_holds_the_row_first_claim_skips_it`)
+- **RES-STATUS-4.** A reservation records its real end (issue #1938). A claim into
+  `COMPLETED`, `CANCELLED`, or `FAILED` through `_claim_status_transition` (or its
+  `_claim_provision_transition` wrapper) must pass `ended_at`, and the same conditional
+  UPDATE that writes the status writes it; a claim into `PENDING`,
+  `PENDING_PROVISION`, or `ACTIVE` must not pass it and writes none. Either mistake
+  raises `ValueError` (`a transition into a terminal status needs ended_at`, `only a
+  transition into a terminal status takes ended_at`) before any statement is sent.
+  Nothing else writes the column, so a live row reads null, a lost claim writes
+  nothing, and a terminal row, which no claim matches again, keeps the value its
+  winning transition wrote. The time is the clock the caller read before its claim, so
+  it is never later than the transition: the request's clock for a release and a cancel
+  (a cancel reads it once, before its first attempt), the create's clock for its
+  inventory-flip failure, the callback's clock for a failed provision result, and the
+  cycle's `now` for the sweep's auto-complete, its elapsed-window failure, and its
+  dynamic timeout failure, the instant those rows were selected against, so a
+  completion records a time at or after `end_time`. A cancel before the window opens
+  records a time before `start_time`. That no other code writes the column is checked
+  by an AST scan of `services/reservations/app/` only, which classifies every call of
+  the two helpers however it is spelled and fails on a terminal claim without a time,
+  a live claim with one, any other use of a helper's name, and a write of the column
+  in one of the forms its docstring lists (`_EndedAtScan`); the same docstring lists
+  what it cannot see, such as a column name built at run time or a row list built in
+  another function. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_claim_provision_transition`, `create_reservation`, `apply_provision_result`, `cancel_reservation`, `release_reservation`); `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`, `_run_expiration_cycle`); `services/reservations/app/models/reservation.py` (`ended_at`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`) \
+  Pinned by: `services/reservations/tests/test_reservation_ended_at.py` (`test_a_claim_into_each_terminal_status_writes_the_time_it_is_given`, `test_a_claim_into_a_terminal_status_without_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_with_a_time_is_refused_before_any_statement`, `test_a_claim_into_a_live_status_leaves_ended_at_null`, `test_a_lost_claim_keeps_the_winners_time`, `test_the_provision_wrapper_passes_the_time_through_and_refuses_the_same_mistakes`, `test_site_create_flip_failure_stores_the_create_clock`, `test_site_provision_result_failure_stores_the_callback_clock`, `test_site_cancel_from_each_live_status_stores_the_request_clock`, `test_site_cancel_that_loses_its_first_attempt_stores_the_clock_read_before_it`, `test_site_cancel_of_a_row_that_has_not_started_stores_a_time_before_its_start`, `test_site_release_stores_the_request_clock_before_end_time`, `test_the_sweeps_three_terminal_sites_store_the_cycle_clock`, `test_create_into_a_live_status_leaves_ended_at_null`, `test_create_of_a_dynamic_booking_and_its_successful_callback_leave_ended_at_null`, `test_the_sweeps_live_sites_leave_ended_at_null`, `test_a_patch_same_status_claim_leaves_ended_at_null`, `test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended_at`, `test_the_guard_fails_each_way_of_skipping_or_bypassing_the_time`, `test_a_function_named_like_a_helper_is_exempt_only_at_the_top_of_the_helpers_module`, `test_the_guard_passes_honest_claims_and_reads`, `test_the_guard_counts_each_honest_terminal_claim_once`); `services/reservations/tests/test_report_real_end.py` (`test_release_and_cancel_answer_and_store_the_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_release_racing_the_sweep_stores_the_winners_end`, `test_cancel_racing_release_stores_the_winners_end`); `services/reservations/tests/test_reservation_ended_at_migration.py` (`test_upgrade_fills_exactly_the_ended_rows_that_hold_a_stamp`, `test_the_fill_leaves_a_value_already_set`, `test_downgrade_drops_the_column_and_keeps_the_rows_and_a_second_upgrade_fills_again`, `test_upgrade_honours_db_schema`, `test_offline_sql_on_postgres_is_one_add_one_fill_and_one_drop`, `test_the_fill_names_every_terminal_status_and_no_other`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0023_revises_0022`); `services/reservations/tests/test_reservation_ended_at_migration_live_pg.py` (`test_migration_0023_fills_exactly_the_ended_rows_that_hold_a_stamp_on_a_used_database`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 
 ## 5. API surface
 
@@ -268,15 +315,19 @@ same devices are serialized by advisory locks (RES-CONFLICT-4).
 | POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-PURPOSE-17 |
 | GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-PURPOSE-17 |
+| POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
 | GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-PURPOSE-17 |
 | PATCH | `/{id}` | owner only, every role | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
 | DELETE | `/{id}` | owner, or any admin | 204 | RES-CANCEL-1 to RES-CANCEL-5 |
 | PUT | `/{id}/release` | owner only, every role | 200 | RES-RELEASE-1 to RES-RELEASE-4, RES-PURPOSE-17 |
+| PUT | `/{id}/long-running` | owner only, every role; `PENDING` or `ACTIVE` only | 200 | RES-LONGRUN-1 to RES-LONGRUN-4, RES-LONGRUN-6, RES-LONGRUN-8 |
+| DELETE | `/{id}/long-running` | owner only, every role; `PENDING` or `ACTIVE` only | 200 | RES-LONGRUN-1, RES-LONGRUN-2, RES-LONGRUN-4 to RES-LONGRUN-6, RES-LONGRUN-8 |
 | PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3, RES-PURPOSE-17 |
+| GET | `/{id}/activity` | owner, or any admin | 200 | RES-ACTIVITY-7, RES-ACTIVITY-8, RES-ACTIVITY-9 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
 | PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
-| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10 |
+| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-ACTIVITY-10 |
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
@@ -293,7 +344,9 @@ The fork and wiring routes answer with the body cabling or execution returned. T
 `all`, `sort_by`, `sort_dir`, `search`, `status` (repeatable), `purpose_category`,
 `starts_after`, `starts_before`, `ends_after`, and `ends_before`; it answers
 `{items, total, skip, limit}`. `GET /calendar` takes `range_start`, `range_end`, and
-optionally `status` (repeatable) and `device_id`.
+optionally `status` (repeatable) and `device_id`. `POST /availability` takes the body
+`{device_ids, start_time, end_time, exclude_reservation_id}` and answers
+`{start_time, end_time, devices}` (RES-AVAIL-1, RES-AVAIL-2).
 
 ## 6. Events
 
@@ -461,13 +514,14 @@ purpose suggestion is an ai-orchestrator call (`ai-features.md`).
 **What it does.** Two reservations can never hold the same exclusive device over
 overlapping time. Shared (non-exclusive) devices can be booked by anyone at any time.
 
-**Surfaces.** Routes `POST /` and `PATCH /{id}`.
+**Surfaces.** Routes `POST /` and `PATCH /{id}`; `POST /availability` answers the same
+check ahead of a booking (section 8.18).
 
 **Rules.**
 
 - **RES-CONFLICT-1.** A requested exclusive device conflicts with any other reservation
   holding it in `PENDING`, `PENDING_PROVISION`, or `ACTIVE` whose window overlaps the
-  requested one; the booking is refused with 409. \
+  requested one; the booking is refused with 409, whose body is RES-CONFLICT-6's. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_check_conflicts`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_conflict_detection`); `services/reservations/tests/test_reservation_service_unit.py` (`test_check_conflicts_pending_provision_visible`, `test_check_conflicts_cancelled_not_conflicting`)
 - **RES-CONFLICT-2.** Windows are half-open: a reservation ending at T and one starting
@@ -477,16 +531,117 @@ overlapping time. Shared (non-exclusive) devices can be booked by anyone at any 
 - **RES-CONFLICT-3.** Non-exclusive devices are never conflict-checked. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_check_conflicts`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_non_exclusive_device_no_conflict`, `test_mixed_exclusive_non_exclusive`)
-- **RES-CONFLICT-4.** Before the conflict check, a create takes one transaction-scoped
-  Postgres advisory lock per requested device, in sorted id order, so concurrent creates
-  on overlapping device sets serialize; the new row commits before the locks release.
-  On SQLite the lock is a no-op. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_acquire_device_locks`) \
-  Pinned by: `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`)
+- **RES-CONFLICT-4.** Three writers create or widen a reservation's hold on a device: a
+  create (every requested device over the requested window), a PATCH that adds devices
+  (the added devices over RES-PATCH-9's window), and a PATCH that extends the end time
+  (every device the reservation holds over the added span, RES-PATCH-4). Each passes one
+  gate, `_claim_device_windows`, after every inventory and cabling call it makes and
+  before its first conflict read: one transaction-scoped Postgres advisory lock per
+  distinct device that any of its claims names, all taken in one pass in ascending
+  order of the device id's text, then each claim's conflict check, then the write, and
+  the locks release only when its transaction commits or rolls back. A PATCH that both
+  extends and adds takes the union in that one pass. Every device is locked, exclusive
+  or not. So two writers that share a device serialize on it: the second reads the
+  ledger only after the first committed (or rolled back), and refuses a window the
+  first now holds, so no race among these writers leaves two reservations in
+  RES-CONFLICT-1's statuses holding one exclusive device over overlapping windows (two
+  edits of one reservation are RES-PATCH-15's). Attaching a dynamic booking's instance
+  devices on its provision result (section 8.4) is not one of these writers: it judges
+  no window and takes no lock. The
+  order cannot deadlock: a writer waiting on a device lock holds only locks of devices
+  earlier in the order, and takes no row lock until it holds all of them; after that
+  a create writes only rows of its own new reservation, which no other transaction
+  can see, and a PATCH locks only its own reservation's row (RES-PATCH-15), which no
+  writer waiting on a device lock holds: a PATCH takes its row lock only after every
+  device lock it takes, and no transaction that holds a reservation row's lock (a
+  PATCH, a status transition) takes a device lock after it. A PATCH that only changes
+  the purpose, shortens or keeps the end, or removes devices takes no device lock. A
+  create's
+  locks release at its first commit, which writes the row. On SQLite the lock is a
+  no-op. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_claim_device_windows`, `WindowClaim`, `_acquire_device_locks`, `create_reservation`, `update_reservation`) \
+  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_an_extend_and_add_edit_holds_both_claims_devices_against_a_create`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_locks_once_after_its_http_calls_and_before_its_checks`, `test_a_create_locks_its_devices_once_after_its_http_call_and_before_its_check`, `test_a_request_refused_twice_answers_the_device_set_refusal_before_the_extension`, `test_an_edit_that_widens_no_hold_takes_no_lock`, `test_a_writer_locks_every_device_it_claims_exclusive_or_not`, `test_only_the_gate_takes_device_locks_or_judges_a_window_for_a_write`, `test_the_scan_fails_each_bypass_by_the_place_it_names`, `test_an_honest_extraction_of_the_gate_call_fails_only_as_the_guard_says`); `services/reservations/tests/test_coverage_gaps.py` (`test_acquire_device_locks_postgres_issues_advisory_locks`); `services/reservations/tests/test_reservation_service_unit.py` (`test_acquire_device_locks_sqlite_noop`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`, `test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`)
 - **RES-CONFLICT-5.** A committed `PENDING_PROVISION` row blocks a second create for the
   same exclusive device while the first is still flipping inventory. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_check_conflicts`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_pending_provision_blocks_concurrent_create`)
+
+- **RES-CONFLICT-6.** A window conflict on create (RES-CONFLICT-1), on a PATCH that
+  adds a device (RES-PATCH-9), or on a PATCH extension (RES-PATCH-4) answers 409
+  `{"detail": "<sentence>", "conflicts": [...]}`. `detail` is the sentence of section 9,
+  a string, unchanged, naming the refused devices in the order the request listed them,
+  because the frontend's `detailText`, the v1 facade (`integration.md`), and the AI
+  commit read it as text and still read only it. `conflicts` holds one
+  `{device_id, free_at, free_at_is_lower_bound, busy}` per refused device in the same
+  order: `busy` its runs as `{start_time, end_time}`, `free_at` the end of the last run
+  (not the first, when a gap splits the window), and `free_at_is_lower_bound` as
+  RES-CONFLICT-7 sets it, the values `POST /availability` answers for that device and
+  window (RES-AVAIL-2), with the edited reservation excluded on a PATCH. It names no holder, for any caller. Every other 409 of
+  these routes, the lost status guard of RES-PATCH-10 included, keeps its plain body. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_window_conflict_response`, `create_new_reservation`, `update_reservation_by_id`); `services/reservations/app/services/reservation_service.py` (`WindowConflict`, `_assert_no_window_conflicts`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_for_several_devices_at_once`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_lost_status_guard_still_answers_its_plain_409`, `test_a_creates_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_adds_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_patch_extensions_409_says_free_at_is_the_last_runs_end_across_a_gap`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`); `services/reservations/tests/test_reservation_create_utc.py` (`test_the_conflict_check_is_judged_by_the_instant_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`); `services/integration/tests/test_facade.py` (`test_a_window_conflict_create_is_relayed_as_its_sentence_alone`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_detail_reads_a_window_conflict_409_as_its_sentence`); `frontend/src/test/lib/errors.test.ts` (`shows a window conflict's sentence whatever the conflicts list beside it holds (issue #1939)`)
+- **RES-CONFLICT-7.** The conflict check of create and both PATCH paths, the 409's
+  `conflicts`, and `POST /availability` read one answer, `device_holds`, built from at
+  most two statements, neither recursive, each over the `reservation_devices` join to
+  `reservations` for the whole device set, never one per device, so their count does
+  not grow with the number of devices asked. The first, `_overlapping_device_ids`, is
+  the conflict query as it was before issue #1939: the requested devices held by a
+  reservation in RES-CONFLICT-1's statuses (the excluded reservation left out) whose
+  window overlaps the requested one. It names the busy devices; when it names none,
+  nothing else is read, so a free device costs what the conflict check cost before
+  #1939. The second, `_holding_windows`, runs only for the devices the first named and
+  returns every window of theirs held in those statuses (the excluded reservation left
+  out) that intersects the read span `[start_time - H, end_time + H)`, H being
+  `RESERVATION_MAX_DURATION_SECONDS` (`holding_read_range`); with the cap at 0, or too
+  large for a timedelta, the span has no bounds, and a side whose instant would fall
+  outside the datetime range has none. A device is answered busy when the first statement names it and the second
+  finds a window of it that overlaps the requested window. The span contains the
+  window, so when nothing changes between the two statements a device is answered
+  busy exactly when the time-conflict check of a booking of that window would refuse
+  it, by construction, given the same reading of which devices are exclusive. Each
+  statement reads what was committed when it began (READ COMMITTED), and a holding
+  reservation can be cancelled or end between them: create, PATCH-add, and the PATCH
+  extension hold the devices' advisory locks across both (RES-CONFLICT-4), so no other
+  of those writers books or widens a hold on those devices meanwhile, but
+  `POST /availability` takes no device lock. A device the first statement named whose
+  windows the second no longer finds overlapping the window is answered free with no
+  runs, as a read after the change would answer it. That check is not a booking's only one: RES-CREATE-11's now-check
+  runs before it, so a device answered free can still be refused, and one answered
+  busy can be refused first for another reason. What the second statement returns is
+  bounded by the busy devices (at most 200) and by the span; it never follows a run
+  past the span, and the same indexes as the conflict query's are available to it,
+  though on a dense ledger Postgres may choose a sequential scan with a hash join
+  instead. The windows read are joined into runs (RES-AVAIL-2) by a sort and one pass,
+  and inside the span a run is exact: a run that meets the window and ends before the
+  span's end ends there in truth, since a window continuing it would start at or
+  before that end, inside the span; one that starts after the span's start starts
+  there in truth, by the same argument mirrored. Only the last run can reach the
+  span's end: when its end is at or past it, `free_at_is_lower_bound` is true and the
+  device may or may not be held after `free_at`; when it is false, `free_at` is exact.
+  It is always false for a free device and when the span has no end. Only the first run can start at or before the span's
+  start, and it may then have begun earlier than its `start_time`; that side carries
+  no flag. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_overlapping_device_ids`, `_holding_windows`, `holding_read_range`, `device_holds`, `DeviceHolds`, `held_runs`, `_check_conflicts`, `_WINDOW_HOLDING_STATUSES`) \
+  Pinned by: `services/reservations/tests/test_availability_runs.py` (`test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_held_runs_case_by_case`, `test_the_read_span_is_the_window_widened_by_the_cap_on_each_side`, `test_the_read_span_is_unbounded_when_the_cap_is_disabled_or_beyond_a_timedelta`, `test_a_side_past_the_datetime_range_is_unbounded_never_an_error`, `test_the_range_read_returns_the_holding_windows_that_intersect_the_span`, `test_at_most_two_statements_read_the_devices_however_many_are_asked`, `test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_free`, `test_a_run_of_twenty_thousand_windows_merges_whole_in_start_order`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`, `test_a_continuation_is_read_when_it_starts_before_the_edge_and_flagged_when_not`, `test_a_first_run_that_starts_at_or_before_the_read_start_may_have_begun_earlier`, `test_a_free_device_is_never_flagged`); `services/reservations/tests/test_availability_routes.py` (`test_the_answer_equals_a_creates_verdict_for_every_shape_and_status`, `test_the_answer_equals_a_creates_verdict_with_dynamic_requests_on_both_sides`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_concurrent_creates_have_one_winner_and_every_loser_names_its_window`, `test_runs_chain_through_back_to_back_bookings_on_postgres`, `test_free_at_is_a_lower_bound_exactly_at_the_reads_edge_on_postgres`, `test_the_helper_equals_a_brute_force_reading_of_random_ledgers_on_postgres`)
+
+- **RES-CONFLICT-8.** The user interface reads the window-conflict 409 through ONE
+  narrower, `windowConflictDetail`, which checks every field it types (`detail` a string,
+  `conflicts` a non-empty list whose entries have a string `device_id`, a `free_at` and
+  run times that name instants, and a boolean `free_at_is_lower_bound`) and answers null
+  for anything else, an older server's plain 409 and the v1 facade's relay included, so
+  the caller falls back to `errorDetail`, which shows the sentence. Every surface that
+  can meet the conflict names each refused device and when it is free again, never who
+  holds it: the create dialog lists the refused devices in an alert inside the dialog
+  (`Not created: booked in this window`) and toasts `Reservation refused: <n> devices are
+  booked in this window` (`1 device is` for one); the Edit devices save, the end-time edit, and the topology
+  editor's device add before a live commit toast the sentence followed by one
+  `<device>: busy in this window, free from <time>` line per device, the time in the
+  viewer's zone, `at the earliest` appended when `free_at_is_lower_bound` is true. The AI
+  commit's refusal reaches its dialog as ai-orchestrator's relayed text, the sentence
+  alone (`ai-features.md`), so that dialog shows only the sentence; it asks availability
+  before the commit instead (RES-AVAIL-8). \
+  Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
+  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `is the sentence, then one line per refused device, in the server's order, by name`, `names no holder: nothing but the sentence, names, and times reaches the text`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`)
 
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
@@ -856,9 +1011,13 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
 - **RES-PATCH-4.** Extending the end time (a new end whose instant, RES-PATCH-3, is later
   than the stored end) conflict-checks the added span `[old end, new end)` for the booked
   exclusive devices, so an extension is refused the same way whatever offset its end is
-  written in; when inventory cannot say which devices are exclusive, all are checked. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_conflict_on_extension`, `test_update_reservation_inventory_unreachable_on_extension`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_extend_fetch_failure_falls_back_to_exclusive`); `services/reservations/tests/test_reservation_service_unit.py` (`test_update_reservation_extend_non_exclusive_skips_conflict`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_patch_end_time_is_judged_by_its_instant`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`, `test_extension_check_receives_aware_utc_bounds`, `test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`); `tests/integration/test_reservation_patch.py` (`test_patch_extension_into_another_booking_is_refused_in_every_offset_form`)
+  written in; when inventory cannot say which devices are exclusive, all are checked.
+  The refusal's body is RES-CONFLICT-6's. The check runs under the advisory locks of
+  every device the reservation holds, taken with any added devices' in one pass
+  (RES-CONFLICT-4), so a create or a device add racing the extension cannot book a
+  device over the added span. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `exclusive_device_ids_or_all`, `_claim_device_windows`) \
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_conflict_on_extension`, `test_update_reservation_inventory_unreachable_on_extension`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_extend_fetch_failure_falls_back_to_exclusive`); `services/reservations/tests/test_reservation_service_unit.py` (`test_update_reservation_extend_non_exclusive_skips_conflict`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_patch_end_time_is_judged_by_its_instant`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`, `test_extension_check_receives_aware_utc_bounds`, `test_route_refuses_the_overlapping_extension_in_every_form`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_overlapping_extension_is_refused_in_every_offset_form`, `test_extension_into_a_booking_that_starts_at_the_old_end_is_refused`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`, `test_random_booking_writers_never_overlap`); `tests/integration/test_reservation_patch.py` (`test_patch_extension_into_another_booking_is_refused_in_every_offset_form`, `test_concurrent_extension_and_create_of_one_device_never_both_hold_it`)
 - **RES-PATCH-5.** A new `end_time` is judged against `RESERVATION_MAX_DURATION_SECONDS`
   over the effective window (the stored `start_time` to the new end) by the same check
   create uses (RES-CREATE-5), with the same wording; exactly the cap passes, one second
@@ -901,13 +1060,15 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
 - **RES-PATCH-9.** An added exclusive device must not conflict over
   `[max(now, start), end)`, its bounds UTC instants whatever the process time zone (the
   end is the new end when the same PATCH sets one), checked by the same refusal create
-  uses, with create's wording (`... already reserved in the requested window`). On an `ACTIVE` reservation it
+  uses, with create's wording (`... already reserved in the requested window`) and
+  RES-CONFLICT-6's body. On an `ACTIVE` reservation it
   must also be `AVAILABLE` now, because the row is about to hold it. On a `PENDING`
   reservation the current status is not consulted, exactly like a create for a future
   window (RES-CREATE-12): the row holds nothing until activation, which sets the device
-  `RESERVED` as usual. By decision (issue #999, 2026-10-05). \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_assert_no_window_conflicts`) \
-  Pinned by: `services/reservations/tests/test_reservation_patch_hold.py` (`test_pending_add_accepts_a_device_reserved_now_but_free_in_the_window`, `test_pending_add_refuses_a_device_booked_over_the_window_with_creates_wording`, `test_active_add_still_refuses_a_device_that_is_not_available_now`, `test_device_added_to_a_pending_row_is_reserved_at_activation`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_conflict_on_added_device`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_added_device_check_receives_aware_utc_bounds`, `test_added_device_check_uses_the_new_end_in_utc`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_added_device_is_checked_from_now_in_any_process_zone`, `test_added_device_free_from_now_is_accepted_in_any_process_zone`)
+  `RESERVED` as usual. By decision (issue #999, 2026-10-05). The check runs under the
+  added devices' advisory locks (RES-CONFLICT-4). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_assert_no_window_conflicts`, `_claim_device_windows`) \
+  Pinned by: `services/reservations/tests/test_reservation_patch_hold.py` (`test_pending_add_accepts_a_device_reserved_now_but_free_in_the_window`, `test_pending_add_refuses_a_device_booked_over_the_window_with_creates_wording`, `test_active_add_still_refuses_a_device_that_is_not_available_now`, `test_device_added_to_a_pending_row_is_reserved_at_activation`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_conflict_on_added_device`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_added_device_check_receives_aware_utc_bounds`, `test_added_device_check_uses_the_new_end_in_utc`, `test_route_judges_an_added_device_from_the_clock_at_save`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_added_device_is_checked_from_now_in_any_process_zone`, `test_added_device_free_from_now_is_accepted_in_any_process_zone`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_two_booking_writers_of_one_device_never_both_hold_it`)
 - **RES-PATCH-10.** The edit commits under a status guard: a self-transition
   compare-and-swap on the status the PATCH read. If a cancel, release, auto-complete, or
   the sweep's activation claim moved the row during the PATCH, nothing of the edit is
@@ -963,6 +1124,30 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Retry above the list, with no alert (issue #1590). \
   Enforced in: `frontend/src/components/reservations/EditDevicesModal.tsx` (`EditDevicesModal`, `EDIT_DEVICES_PAGE_SIZE`); `frontend/src/components/ui/MoreMatchesNotice.tsx` (`MoreMatchesNotice`) \
   Pinned by: `frontend/src/test/components/EditDevicesModal.test.tsx` (`lists the page and says how many more match, asking for one page of 50`, `counts past the page the server returned, not the rows left after hiding selected ones`, `while a new search is on its way, the previous rows stay and the notice is hidden`, `says nothing more when the page holds every match`, `a failed read shows the load error and no notice`, `a failed refresh keeps the rows under a refresh notice, with no alert`, `shows an empty state when no available devices are returned`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`)
+- **RES-PATCH-15.** Every PATCH that sets the end time or changes the device set,
+  widening or not, after every inventory and cabling call and, when it extends or adds,
+  once its conflict checks under the device locks passed (RES-CONFLICT-4), locks its own
+  reservation row with a `SELECT ... FOR UPDATE` and reads it again before it changes
+  anything: unless its status, end time, and device set are still those the PATCH read,
+  nothing of the edit is kept. A moved status answers RES-PATCH-10's 409 (log action
+  `reservation_update_lost_race`), whatever else moved with it; otherwise a moved end
+  time or device set, which only another edit of the same reservation commits, answers
+  409 `Reservation was changed by another edit during the update; nothing was changed`
+  (log action `reservation_update_concurrent_edit`). So every write of `end_time` or of
+  the device set is made against the row as confirmed under its lock, and whether the
+  edit widens a hold is judged against that row: two edits of one reservation (one
+  adding a device, one extending) can never both stand when each judged only its own
+  half of the final hold; a shortening judged against a stale end cannot lengthen a row
+  another edit shortened further, over a booking made in the span that edit freed; an
+  extension that judged only the span past the end it read cannot stand on a row
+  shortened since; and two removals of one device cannot both delete its membership.
+  The row lock is the one RES-PATCH-10's compare-and-swap UPDATE takes on every PATCH,
+  held to the commit; the re-read takes it before the edit writes, and after every
+  device lock. A PATCH that sets no end time and leaves the device set as it is (a
+  purpose-only edit) does not re-read: it writes only the purpose and `modified_by`,
+  under that compare-and-swap. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_assert_row_as_read`, `ReservationChangedDuringEdit`, `RESERVATION_CHANGED_DURING_EDIT`) \
+  Pinned by: `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_an_add_and_an_extension_of_one_reservation_never_both_stand`, `test_an_edit_judged_against_a_stale_read_never_lengthens_the_committed_row`, `test_an_extension_read_before_a_shortening_committed_is_refused`, `test_two_removals_of_one_device_from_one_reservation`, `test_random_booking_writers_never_overlap`); `services/reservations/tests/test_booking_gate.py` (`test_a_widening_edit_refuses_a_row_another_edit_changed_since_it_read_it`, `test_a_narrowing_edit_refuses_a_row_another_edit_changed_since_it_read_it`, `test_a_widening_edit_of_an_unchanged_row_passes_the_re_read`, `test_the_route_answers_the_concurrent_edit_refusal_as_a_plain_409`, `test_an_edit_that_widens_no_hold_takes_no_lock`)
 
 **Out of scope.** The fork prune itself and the wiring release are cabling's and
 execution's (`provisioning-and-wiring.md`).
@@ -1411,7 +1596,9 @@ reconcile on the expiration loop.
   object with an integer `version_number` and `released` and `built` each absent, null,
   or a list of objects is relayed unchanged and stages nothing, logged at WARNING with
   `action` `wiring_changed_stage_failed` and no body text; one that does not parse is
-  RES-FORK-10's 503 (issue #1577). \
+  RES-FORK-10's 503 (issue #1577). After the staging, whether it committed or not, a
+  save whose answer passed that shape check is recorded as activity in a transaction of
+  its own (RES-ACTIVITY-10); an answer that failed it records nothing. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_usable_save_answer`) \
   Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_stage_wiring_changed_failure_still_returns_200`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_save_handler_relays_body_and_stages_event`, `test_save_handler_archived_409_stages_nothing`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_a_save_answer_of_the_wrong_shape_relays_and_stages_nothing`, `test_a_save_answer_of_the_declared_shape_stages_its_version`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`)
 - **RES-FORK-9.** Restore forwards to cabling and stages no event. \
@@ -1456,11 +1643,13 @@ reconcile on the expiration loop.
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
   or is not the declared shape included: an object whose `forks`, when present, is a
   list of objects each with a UUID string `reservation_id` and an integer
-  `latest_fork_version`, and whose `total`, when present, is an integer. A wrong field
-  is refused before it is converted, so its text never reaches the failure's log line
-  (issue #1577). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`) \
-  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`)
+  `latest_fork_version`, and whose `total`, when present, is a non-negative JSON integer
+  (not a boolean; issue #1977). A wrong field is refused before it is converted, so its
+  text never reaches the failure's log line (issue #1577). The listing is paged by 200
+  and ends on a short or empty page, or once the next `skip` reaches `total`; with no
+  `total` only the short page ends it. \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`)
 - **RES-FORK-16.** The removed-device prune stages cabling's `released` delta; a 404
   keeps the marker only while a fork can still appear (ACTIVE with a topology), a 409
   (archived) clears it, and a 5xx or transport error keeps it. So does a 2xx whose
@@ -1511,7 +1700,7 @@ reconcile on the expiration loop.
   by its text. The clear rewrites only a non-empty list: any other stored value is left
   exactly as stored, for the heal (RES-FORK-20) (issue #1554). \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_pending_prune_reconcile`, `_pending_prune_stmt`, `_PENDING_PRUNE_BATCH`); `services/reservations/app/services/reservation_service.py` (`_clear_pending_fork_prune`, `_parse_prune_marker_entry`, `_stamp_pending_prune_attempt`); `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/migrations/versions/0020_pending_fork_prune_attempted_at.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_is_the_head_revising_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
+  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_revises_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
@@ -1647,12 +1836,14 @@ caller.
   service is restarted with the broker reachable`. A connect that succeeds while
   ensuring the `HERD_RESERVATIONS` stream fails (a create of a missing stream, or an
   update of one that exists, which execution may have created) keeps the connection,
-  so the relay publishes: at once when the stream exists, and while it is missing each
-  failed publish leaves its row in the outbox for the next tick
-  (`operations-and-observability.md`, OPS-OUTBOX-6). That case logs `JetStream stream
-  HERD_RESERVATIONS could not be created or updated (<class>); the connection is kept,
-  so events publish if the stream exists, and while it is missing they wait in the
-  outbox and the relay retries them every tick`. Neither says events are skipped. Startup
+  so the relay publishes: at once when the stream exists, and while it is missing the
+  relay stops at the oldest unpublished row, whose failed publish leaves it in the
+  outbox for the next tick, and every later row waits behind it
+  (`operations-and-observability.md`, OPS-OUTBOX-4, OPS-OUTBOX-6, OPS-NATS-15; issue
+  #1972). That case logs `JetStream stream HERD_RESERVATIONS could not be created or
+  updated (<class>); the connection is kept; while the stream is missing, the outbox
+  relay stops at the oldest unpublished event and retries it every tick, and every later
+  event waits behind it`. Neither says events are skipped. Startup
   lines name the outcome and the exception class; the broker URL is not logged,
   and a successful connect logs `Connected to NATS`. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
@@ -1799,10 +1990,438 @@ protocol error holds that error's text, by decision (RES-UPSTREAM-3); the reques
 line httpx logs itself is configured by `herd_common.logging.setup_logging`, not
 worded here.
 
+### 8.17 Declared long-running test
+
+**What it does.** HERD records only what is done through HERD, so a reservation
+running a week-long soak, a traffic run, or a reboot loop driven from outside looks
+the same as one nobody uses. The holder of a pending or active reservation can declare
+that it is running a long unattended test, with an optional short note, change the
+note, and clear the declaration. Everyone who can read the reservation sees it, and
+the reservations list marks it. The declaration changes nothing about the reservation's
+window, its device holds, its expiry, or the sweep.
+
+**Surfaces.** User interface `frontend/src/components/reservations/LongRunningSection.tsx`
+on the Details tab of `frontend/src/components/reservations/ReservationDetailModal.tsx`,
+and the status cell of `frontend/src/pages/ReservationsPage.tsx`; routes
+`PUT /{id}/long-running` (body `LongRunningDeclaration`) and `DELETE /{id}/long-running`
+(section 5); columns `long_running_declared_at` and `long_running_note` (section 3,
+migration 0022). No event (section 6).
+
+**Rules.**
+
+- **RES-LONGRUN-1.** Only the owner may declare or clear, in every role; anyone else,
+  an admin or superadmin who does not own the reservation included, gets 404
+  `Reservation not found`, the answer an unknown id gets, whatever the reservation's
+  status, and nothing is written. By decision (issue #1943: the holder sets and clears;
+  an admin who thinks a declaration is stale talks to the holder). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_write_long_running`); `services/reservations/app/routers/reservations.py` (`declare_reservation_long_running`, `clear_reservation_long_running`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_anyone_but_the_owner_gets_404_and_changes_nothing`, `test_a_non_owner_learns_nothing_of_the_status`, `test_the_owner_writes_only_their_named_reservation`); `tests/integration/test_reservation_long_running.py` (`test_an_admin_who_does_not_own_it_gets_404_and_changes_nothing`)
+- **RES-LONGRUN-2.** Both routes write only while the owner's reservation is `PENDING`
+  or `ACTIVE` (`LONG_RUNNING_STATUSES`, the two statuses a PATCH edits); in any other
+  status they answer 409 `Only a pending or active reservation can declare a
+  long-running test` and write nothing. The status is the one the write itself finds
+  (RES-LONGRUN-4), so a reservation that left those statuses after the caller last saw
+  it is refused. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`LONG_RUNNING_STATUSES`, `LONG_RUNNING_STATUS_REFUSAL`, `LongRunningStatusRefused`, `_write_long_running`); `services/reservations/app/routers/reservations.py` (`declare_reservation_long_running`, `clear_reservation_long_running`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_every_status_is_classified`, `test_set_is_allowed_only_on_a_pending_or_active_reservation`, `test_clear_is_allowed_only_on_a_pending_or_active_reservation`, `test_a_row_that_left_the_status_before_the_write_is_refused_and_unchanged`); `tests/integration/test_reservation_long_running.py` (`test_a_finished_reservation_is_refused_with_409`)
+- **RES-LONGRUN-3.** A declaration sets `long_running_declared_at` to the request's
+  clock when it is null and keeps its time when it is already set, and always replaces
+  the note: a note that is null, absent, empty, or whitespace only (nothing is left
+  once `str.strip` has run) is stored as null, any other note exactly as given, never
+  trimmed. The note is at most 200 characters (`LONG_RUNNING_NOTE_MAX_LENGTH`, the
+  column's width): one more is the 422 `string_too_long` item, and a note holding a NUL
+  is the 422 `text_holds_nul` item (`column_text`, CONVENTIONS "Shared helpers"); either
+  refusal writes nothing. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`LongRunningDeclaration`); `services/reservations/app/services/reservation_service.py` (`declare_long_running`, `stored_long_running_note`); `services/reservations/app/models/reservation.py` (`LONG_RUNNING_NOTE_MAX_LENGTH`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_a_first_set_stamps_the_request_clock`, `test_a_second_set_keeps_the_first_time_and_replaces_the_note`, `test_a_set_without_a_note_clears_only_the_note`, `test_an_empty_or_whitespace_note_is_stored_as_null`, `test_a_note_is_stored_exactly_as_given`, `test_a_note_of_201_characters_is_a_422_and_writes_nothing`, `test_a_nul_in_the_note_is_a_422_and_writes_nothing`, `test_stored_long_running_note`); `services/reservations/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`); `tests/integration/test_reservation_long_running.py` (`test_declare_read_back_redeclare_clear_read_back`)
+- **RES-LONGRUN-4.** Each write is ONE conditional `UPDATE ... WHERE id = :id AND
+  user_id = :caller AND status IN ('PENDING', 'ACTIVE')` that sets the two columns and
+  leaves every other column as it was, `updated_at` included; never a read followed by
+  an ORM set, and not a status write, so it does not go through
+  `_claim_status_transition`. A release, cancel, or auto-complete that commits first
+  leaves it matching nothing (the 409 of RES-LONGRUN-2, nothing written); a release or
+  a PATCH that waits behind it keeps what it writes, and the declaration keeps what it
+  wrote. When it matches no row, one read decides the 404 (no such row, or not the
+  caller's) or the 409; a read that finds the caller's row back in `PENDING` or
+  `ACTIVE` (the sweep's activation takes a `PENDING` row through `PENDING_PROVISION`)
+  runs the UPDATE again, three attempts in all, and then answers the 409. The answer is
+  the row as this write left it, read in the write's own transaction. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_write_long_running`, `_commit_long_running`, `_LONG_RUNNING_WRITE_ATTEMPTS`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_the_write_is_a_conditional_update_on_id_owner_and_status`, `test_a_set_and_a_clear_write_no_other_column`, `test_a_row_passing_through_provisioning_is_written_on_the_next_attempt`, `test_a_row_that_never_settles_is_refused_after_the_attempts`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_a_declaration_waiting_on_a_release_answers_409_and_writes_nothing`, `test_a_release_waiting_on_a_declaration_keeps_it`, `test_a_declaration_and_a_patch_in_either_order_keep_both`, `test_a_release_and_a_declaration_released_together_never_leave_a_late_declaration`)
+- **RES-LONGRUN-5.** A clear sets both columns to null; on a reservation with nothing
+  declared it answers 200 and changes nothing. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`clear_long_running`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_clear_is_allowed_only_on_a_pending_or_active_reservation`, `test_clear_on_an_undeclared_reservation_answers_200_and_changes_nothing`)
+- **RES-LONGRUN-6.** `ReservationResponse` carries `long_running_declared_at` and
+  `long_running_note`, both null when nothing is declared, on every route that answers
+  a reservation: the detail, both lists, the calendar, a create, a PATCH, a release, the
+  category PATCH, an accept or dismiss on the purpose review, and the two long-running
+  routes. So anyone who can read the reservation reads the declaration, as with
+  `purpose` (a non-admin who can see every device of another user's reservation sees
+  it on the calendar, RES-CAL-1). Neither write stages an event. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationResponse`); `services/reservations/app/services/reservation_service.py` (`_commit_long_running`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_every_reservation_answer_carries_the_declaration`, `test_the_purpose_review_answers_carry_the_declaration`, `test_a_create_answers_the_declaration_as_not_declared`, `test_neither_write_stages_an_event`)
+- **RES-LONGRUN-7.** On the detail modal's Details tab, anyone who opens a declared
+  reservation sees `Long-running test declared <local time>` and the note, rendered as
+  text, never as markup; the owner of a `PENDING` or `ACTIVE` reservation also gets a
+  Note field (at most 200 characters), Save (an empty field sends a null note), and,
+  while it is declared, Clear, both disabled while either request is out; anyone else
+  sees nothing of an undeclared one. Each answer is shown at once, before the reads it
+  starts land. An error on Save toasts the server's text through `errorDetail` (else
+  `Failed to save the long-running test`); an error on Clear goes through
+  `toastRemovalFailure` (a refusal shows the server's text, else `Failed to clear the
+  long-running test`; no usable answer says it may have been cleared). The
+  Reservations list shows a `Long-running test` badge beside the status of every
+  declared row. \
+  Enforced in: `frontend/src/components/reservations/LongRunningSection.tsx` (`LongRunningSection`); `frontend/src/lib/reservationStatus.ts` (`canDeclareLongRunningAs`); `frontend/src/lib/longRunning.ts` (`longRunningDeclaredText`, `LONG_RUNNING_NOTE_MAX_LENGTH`); `frontend/src/api/reservations.ts` (`useDeclareLongRunning`, `useClearLongRunning`, `LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`) \
+  Pinned by: `frontend/src/test/components/LongRunningSection.test.tsx` (`the owner of an ACTIVE reservation declares one with a note, and the modal shows it`, `an empty note declares with a null note`, `the declared time is shown in local time, and the field starts from the stored note`, `the owner clears a declaration, and the modal shows it undeclared with no Clear`, `a %s's answer is shown at once, while the reads it starts are still out`, `for its owner, a %s reservation offers the control: %s`, `every reservation status is classified`, `a %s who does not own it sees a declaration and its note but no control`, `someone who does not own an undeclared reservation sees nothing of it`, `the note is text, never markup`, `a refused save toasts the server's text and changes nothing shown`, `a failed save with no text toasts the fallback`, `Save and Clear are disabled while a request is out, so a second click sends nothing`); `frontend/src/test/lib/reservationStatus.test.ts` (`canDeclareLongRunningAs`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`marks a declared long-running test beside the status, in that row only (issue #1943)`); `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `tests/e2e/test_reservation_long_running_playwright.py` (`test_the_owner_declares_and_clears_a_long_running_test`)
+- **RES-LONGRUN-8.** The note is never logged: each write logs one line,
+  `reservation_long_running_declared` or `reservation_long_running_cleared`, with the
+  reservation and user ids only. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_commit_long_running`) \
+  Pinned by: `services/reservations/tests/test_long_running.py` (`test_the_note_is_never_logged`)
+
+**Out of scope.** Any activity figure the declaration is meant to sit beside; an
+effect on holds, expiry, extensions, or the sweep; approval, expiry, or a limit on how
+long a declaration may stay. The v1 facade's reservation view
+(`integration.md`) and the AI assistant's reservation seed (`ai-features.md`) name
+their fields one by one and carry neither column. A declaration left on a reservation
+that then ends stays as the record of it.
+
+### 8.18 Availability over a window
+
+**What it does.** Anyone signed in can ask, before booking, whether a set of devices
+is free over a time window, and when each busy one is free again. The answer is the
+time-conflict verdict a booking of that window would get: a device answered busy is one
+a booking's time-conflict check would refuse (RES-CONFLICT-7). It is not a booking's
+only check: a start-now booking of a device that is not `AVAILABLE` is refused before
+it (RES-CREATE-11), so a free answer does not promise the booking succeeds. An admin
+also sees which reservations hold each busy span; nobody else does.
+
+**Surfaces.** Route `POST /availability` (body `AvailabilityRequest`, answer
+`AvailabilityResponse` for a non-admin and `AvailabilityResponseWithHolders` for an
+admin). User interface: the create dialog
+(`frontend/src/components/reservations/CreateReservationModal.tsx`), the Edit devices
+dialog (`frontend/src/components/reservations/EditDevicesModal.tsx`), the end-time edit
+(`frontend/src/components/reservations/ReservationStatusTab.tsx`), and the AI commit
+dialog (`frontend/src/components/topology-editor/AICommitDialog.tsx`), through
+`useAvailability` in `frontend/src/api/reservations.ts` (RES-AVAIL-8). The calendar shows
+booked reservations and books nothing, so it does not ask.
+
+**Rules.**
+
+- **RES-AVAIL-1.** The body names 1 to 200 `device_ids` (create's bound), deduped in
+  order, a `start_time` and an `end_time`, each taken as the UTC instant it names (a
+  value with no offset as UTC, as RES-CREATE-20), with the end after the start
+  (`end_time must be after start_time`), and an optional `exclude_reservation_id`. The
+  window is at most `RESERVATION_MAX_DURATION_SECONDS` long, judged by create's
+  `check_max_duration` with create's sentence (`reservation duration exceeds the
+  maximum of <N>s`): exactly the cap passes, one microsecond more fails, and a cap of 0
+  bounds nothing. The cap bounds the cost of the read behind the answer, which reaches
+  that far past each side of the window (RES-CONFLICT-7). It does not bound every
+  window a booking is judged over: a PATCH that adds a device judges the reservation's
+  whole remaining window and does not check the cap (RES-PATCH-9), so a reservation
+  booked under a larger cap is judged over a longer window than this route answers
+  for, and a client previewing such a device-add gets this 422 where the PATCH itself
+  would be answered. A body that breaks any of
+  these is a 422 validation list before any lookup. Neither time is bounded against
+  now. \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`AvailabilityRequest`, `request_utc_instant`, `check_max_duration`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_malformed_request_is_422_before_any_lookup`, `test_a_window_longer_than_the_duration_cap_is_422_with_creates_sentence`, `test_a_window_of_exactly_the_cap_is_answered`, `test_with_the_cap_disabled_any_window_is_answered_and_never_flagged`, `test_two_hundred_devices_is_the_bound_and_is_accepted`, `test_times_are_answered_as_utc_instants_whatever_offset_was_sent`, `test_a_repeated_device_id_is_answered_once`)
+- **RES-AVAIL-2.** The answer is `{start_time, end_time, devices}`, the window in UTC
+  and one entry per distinct device in request order: `device_id`, `exclusive`, `free`,
+  `free_at`, `free_at_is_lower_bound`, `busy`. `busy` is the device's holding windows
+  (reservations in RES-CONFLICT-1's statuses, `exclude_reservation_id` left out) read
+  over RES-CONFLICT-7's span and joined into runs, overlapping or back-to-back windows
+  joining since windows are half-open, keeping each run that meets the requested
+  window, unclipped by it, in time order; a run reaches through back-to-back bookings on
+  either side of the window as far as the span, and is exact inside it
+  (RES-CONFLICT-7). `free` is true exactly when `busy` is empty, and `free_at` is then
+  null; otherwise it is the end of the last run, which may be after `end_time`, and from
+  `free_at` to `end_time`, when it is earlier, no holding window exists.
+  `free_at_is_lower_bound` is true exactly when that last run reaches the span's end
+  (`free_at` at or after `end_time + H`); the run may or may not go on past what was
+  read, so the device may stay held after `free_at`. When the flag is false, `free_at`
+  is exact. When the span has no end (the cap at 0 or too large for a timedelta, or
+  `end_time + H` past the datetime range) there is no edge to reach and the flag is
+  always false; it is false for a free device too. Every time is UTC. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `held_runs`, `DeviceHolds`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_non_admin_answer_carries_no_holder_field`, `test_a_run_reaches_past_the_window_and_free_at_says_when_it_ends`, `test_a_gap_inside_the_window_gives_two_runs_and_free_at_is_the_last_end`, `test_a_run_that_reaches_the_reads_edge_is_flagged_in_the_answer_and_the_409`, `test_a_creates_409_flags_free_at_by_the_last_run_alone`, `test_with_the_cap_disabled_any_window_is_answered_and_never_flagged`); `services/reservations/tests/test_availability_runs.py` (`test_held_runs_case_by_case`, `test_the_helper_equals_a_brute_force_reading_of_the_ledger`, `test_free_at_is_a_lower_bound_exactly_when_the_last_run_reaches_the_edge`)
+- **RES-AVAIL-3.** Which devices are exclusive is read from inventory's device batch
+  with the caller's token (`exclusive`, true when the key is absent, as on create); a
+  non-exclusive device is always free with no runs (RES-CONFLICT-3). When that read
+  fails for any reason, a device missing from its answer included, every requested
+  device is judged exclusive, as RES-PATCH-4 does. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`exclusive_device_ids_or_all`); `services/reservations/app/routers/reservations.py` (`get_availability`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_every_device_is_judged_exclusive_when_inventory_cannot_say`, `test_a_device_missing_from_inventorys_answer_makes_every_device_exclusive`, `test_a_non_exclusive_device_is_free_whatever_holds_it`, `test_inventory_is_asked_with_the_callers_token`, `test_the_answer_equals_a_creates_verdict_when_inventory_cannot_say`)
+- **RES-AVAIL-4.** For a non-admin, visibility is read through
+  `_fetch_visible_device_ids_strict` with the caller's JWT before any other lookup. An id
+  not in its answer, whether that device is outside their visibility or no device has
+  it, refuses the whole request with 403 `You do not have access to one or more requested
+  devices`, so the two are answered alike. A lookup that cannot be answered is 503
+  `Could not verify device visibility; availability was not checked. Retry the request.`
+  with no device facts. An admin or a superadmin is never filtered and never triggers the
+  lookup. The route fails closed, like the calendar (RES-CAL-3) and unlike create's
+  lenient pre-check (RES-CREATE-8), because its answer reports other people's bookings. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`, `_fetch_visible_device_ids_strict`, `AVAILABILITY_VISIBILITY_UNAVAILABLE`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_an_invisible_device_is_refused_like_a_device_that_does_not_exist`, `test_an_unanswerable_visibility_lookup_is_503_with_no_facts`, `test_the_lookup_is_made_for_the_caller_with_their_token`, `test_an_admin_is_never_filtered_and_never_asks_for_visibility`)
+- **RES-AVAIL-5.** An admin's runs carry `reservation_ids`, the holding reservations in
+  the order their windows start. A non-admin's answer has no such key and names no
+  reservation id, user, owner name, or purpose for any run, also where the calendar
+  would show that reservation to them (RES-CAL-1, RES-CAL-3); the two shapes are separate
+  response models, so a holder field cannot be filled in a non-admin's answer. The
+  window-conflict 409 names no holder for anyone (RES-CONFLICT-6). This is the default
+  of issue #1939 (its open question 1, the owner's call). \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/schemas/reservation.py` (`AvailabilityResponse`, `AvailabilityResponseWithHolders`, `BusyRun`, `BusyRunWithHolders`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_a_non_admin_answer_carries_no_holder_field`, `test_an_admin_answer_names_the_holding_reservations`, `test_a_free_device_answers_no_holder_field_for_an_admin_either`)
+- **RES-AVAIL-6.** An `exclude_reservation_id` must name a reservation the caller owns,
+  or any reservation for an admin; any other, someone else's or an id no reservation
+  has, is 404 `Reservation not found`, the same for both, so the parameter cannot probe
+  other people's bookings. It is checked after the visibility check of RES-AVAIL-4. The
+  excluded reservation's windows do not count, whatever its status, the way the PATCH
+  paths exclude the edited reservation (RES-PATCH-4, RES-PATCH-9). \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`, `_load_owned_or_admin`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_an_exclude_id_must_be_the_callers_own_reservation`, `test_an_admin_may_exclude_anyones_reservation`, `test_visibility_is_judged_before_the_exclude_id`, `test_the_answer_equals_a_patch_adds_verdict`, `test_the_answer_equals_a_patch_extensions_verdict`)
+- **RES-AVAIL-7.** The route only reads: it takes no lock, writes nothing, and answers
+  from committed rows, so a booking still being created is not seen until it commits.
+  Its two statements (RES-CONFLICT-7) can each see a different set of commits: a
+  device the first names busy whose holding window is gone by the second is answered
+  free.
+  The answer is advice; a create remains the judge and refuses a booking that lost a
+  race with RES-CONFLICT-6's body. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_availability`); `services/reservations/app/services/reservation_service.py` (`device_holds`, `_overlapping_device_ids`, `_holding_windows`) \
+  Pinned by: `services/reservations/tests/test_availability_routes.py` (`test_the_answer_reads_without_writing`, `test_a_device_named_busy_but_gone_by_the_span_read_is_answered_free`); `services/reservations/tests/test_availability_live_pg.py` (`test_a_booking_holding_its_lock_is_judged_once_it_commits`)
+
+- **RES-AVAIL-8.** The user interface asks before a booking or an edit is saved, and
+  only as advice. The create dialog asks for its devices over the typed window once both
+  times are set and the end is after the start; the Edit devices dialog asks for the
+  candidates on its page and the devices added so far that the reservation does not hold,
+  over `[max(now, start), end)` (the window RES-PATCH-9 judges) with
+  `exclude_reservation_id` set to the reservation, and asks nothing once that window is
+  empty (the end, read to the millisecond, not after its start). Its `now` is read when
+  the dialog opens and again one millisecond after the clock passes the earliest
+  `free_at` of a busy answer that lies before the end (`nextAvailabilityRecheck`; issue
+  #1970), since from `free_at` to the end no holding window exists (RES-AVAIL-2): the
+  window then starts at the new `now` and is asked about anew, so a device whose other
+  booking ends while the dialog is open becomes addable without a reopen, as the save,
+  judged from the server's clock, would accept it. A wait longer than `setTimeout` keeps
+  (`MAX_TIMER_DELAY_MS`) is taken in parts. The end-time edit asks for the booked devices
+  over `[old end, new end)` (RES-PATCH-4) with the reservation excluded, and only for a
+  later end. Every bound these two take from the reservation (its start, its end) is sent
+  as the server stored it, never through a `Date`, so a stored time with microseconds is
+  not sent a fraction early; the Edit devices start is the stored one while it is not
+  before `now` to the millisecond, and `now` otherwise;
+  the AI commit dialog asks for the proposed devices over its window while it is open. A
+  set larger than 200 distinct ids is asked in requests of 200, and every request must
+  answer: one that fails fails the whole check, so part of an answer is never shown as
+  the whole. A check is bounded on the client (issue #1971): one that has not answered
+  within `AVAILABILITY_TIMEOUT_MS` (15 s, the refresh and login bound) aborts every
+  request of it and fails as no answer, a 401 waiting on the token refresh included. A
+  check is aborted as soon as its query loses its last observer. In Edit devices that is
+  at once when the dialog asks about another device set. In the create dialog, the
+  end-time edit, and the AI commit dialog, which wait for `AVAILABILITY_SETTLE_MS`
+  below, a check for a window the user has moved on from, or that is followed by
+  nothing to ask (a window left incomplete, a refused create, an end-time edit left
+  with Cancel), keeps running through the pause and is aborted when the pause ends. A
+  closed dialog's check is aborted at once: the Topology page's create dialog, Edit
+  devices, and the reservation dialog that holds the end-time edit unmount it, and the
+  Reservations page's create dialog and the AI commit dialog, which stay mounted while
+  closed, remount it on their `open` key with nothing to ask. A busy device is shown with the `Busy` badge and
+  `free from <time>` (`at the earliest` appended when `free_at_is_lower_bound` is true),
+  the time in the viewer's zone, and no holder, whatever the caller's role, in the text
+  or in any attribute; the Edit devices dialog shows a busy candidate as a plain row with
+  no Add control, exposed as a disabled button out of the Tab order whose name is the
+  device's name, `busy in this window`, and its free time, and marks a busy device added
+  before the answer came in its selected list. A free answer is shown as "not booked in
+  this window" (`The device is not booked in this window.` for one device, `None of the
+  <N> devices is booked in this window.` for more), not as bookable, since a start-now
+  booking is also refused for a device that is not `AVAILABLE` (RES-CREATE-11). In the
+  create dialog, the end-time edit, and the AI commit dialog, the checking line, the free
+  answer, and the busy list take turns inside one `role="status"` region, so the answer
+  is announced whichever it is; while a new window or device set is asked about, the
+  previous answer is not shown there (the checking line is), and in Edit devices it stays
+  on the rows, so a candidate still busy gains no Add control meanwhile. In those three
+  dialogs a changed window is asked about only once it has stayed unchanged for
+  `AVAILABILITY_SETTLE_MS` (300 ms, the list pages' search pause; issue #1968), so a
+  year typed digit by digit asks once, for the year typed, and never about the years a
+  digit passed through; until then the checking line is shown, never the previous
+  window's answer or failure. The window the check mounts with is asked about at once:
+  the create and AI commit dialogs key it on being open, so a dialog that opens with a
+  complete window asks with no pause. The create dialog keeps the check mounted, asking
+  nothing, while a refused create's list is shown, so a window typed after a refusal
+  waits for the pause too. Edit devices has no typed window and asks for each candidate
+  page as it arrives. A failed check
+  (any answer of the route's 403, 404, 422, or 503, no answer, an answer of the wrong
+  shape, one without the window's `start_time` and `end_time`, or one that does not hold
+  exactly one entry per device asked about) is shown as `Could not check availability
+  for this window.` with its reason through `loadFailureDetail`, the sentence `You can
+  still save; the server checks the devices when you do.`, and Retry; it never disables
+  Save, Create, or Commit, and marks no device. A failed check is not retried
+  automatically (`retry: false`); the query's ordinary refetch on window focus after its
+  stale time, or an invalidation of the `["reservations"]` queries by a reservation
+  change, asks again. \
+  Enforced in: `frontend/src/lib/availability.ts` (`createAvailabilityRequest`, `editDevicesAvailabilityRequest`, `extensionAvailabilityRequest`, `nextAvailabilityRecheck`, `MAX_TIMER_DELAY_MS`); `frontend/src/api/reservations.ts` (`useAvailability`, `fetchAvailability`, `isAvailabilityResponse`, `AVAILABILITY_MAX_DEVICES`, `answersEachAskedDevice`, `AVAILABILITY_TIMEOUT_MS`); `frontend/src/api/client.ts` (`withClientTimeout`); `frontend/src/components/reservations/WindowAvailability.tsx` (`WindowAvailability`, `BusyDeviceList`, `AvailabilityCheckFailed`, `AVAILABILITY_SAVE_STILL_CHECKED`); `frontend/src/hooks/useSettledAvailabilityRequest.ts` (`useSettledAvailabilityRequest`, `AVAILABILITY_SETTLE_MS`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`busyAnswer`, `busyRowLabel`, `nextAvailabilityRecheck`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`createAvailabilityRequest`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`extensionAvailabilityRequest`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`createAvailabilityRequest`) \
+  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`create: the devices over the typed window, once both times make one`, `edit devices: the devices not held, sorted and deduped, from the later of now and the start, own booking excluded`, `edit devices: nothing to ask with only held devices, or once the end has passed`, `end-time edit: the booked devices over [old end, new end), own booking excluded`, `end-time edit: nothing to ask for an end not later than the stored one, or unreadable`, `says the exact time, or that it is the earliest when the server says it is a lower bound`, `edit devices: a stored start and end with microseconds are sent exactly as stored`, `edit devices: nothing to ask when a stored time cannot be read`, `end-time edit: the stored end is the window's start exactly as stored, microseconds included`, `recheck: one millisecond past the earliest free time still ahead of now and before the end`, `recheck: a free time with microseconds is followed from the millisecond after it`, `recheck: the boundary at now on both sides`, `recheck: a free time at or after the end, a lower bound, or no busy device follows nothing`, `recheck: the timer bound is the longest delay setTimeout keeps`); `frontend/src/test/api/reservations.test.tsx` (`fetchAvailability and useAvailability (issue #1939)`, `asks in requests of at most 200 ids and answers every device in request order`, `useAvailability does not retry a refusal`, `isAvailabilityResponse accepts an admin's answer without reading its holder ids`, `fails the read for an answer with %s`, `fails the read for an answer that %s`, `asks about each device once when the question names one twice`, `fails the whole read when one of its requests fails, never showing part of the answer as the whole`); `frontend/src/test/api/availabilityTimeout.test.tsx` (`bounds the check at 15 seconds, the refresh, login, and canvas batch bound`, `a check that never answers is aborted at the bound and fails as a request that got no answer`, `aborts every request of a read past 200 devices together at the bound`, `a check that answers just before the bound is read as usual and is not aborted`, `a check whose 401 waits on a token refresh that never answers still fails at the bound`, `a check whose caller's signal fires is aborted at once, before the bound`, `useAvailability aborts the request of a window it no longer asks about`, `fires at the bound, or when the caller's signal fires, and lets the caller's signal go after`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`EditDevicesModal availability over the reservation's window (issue #1939)`, `asks over [start, end) for the candidates the reservation does not hold, excluding itself`, `on an ACTIVE reservation asks from now, not from its start`, `asks nothing once the reservation's end has passed`, `a busy candidate shows Busy and when it is free, and has no Add control`, `says the time is the earliest when the server says the device may stay held past it`, `a device added before the answer came is marked busy in the selected list, and Save stays enabled`, `Retry asks again and shows the answer once it comes`, `names a busy candidate's row for the device, that it is busy, and when it is free`, `puts no holder of an admin's answer anywhere in the markup`, `keeps asking about a device added under an earlier search after it leaves the page`, `while a new search's devices are checked, a candidate still busy keeps no Add control`, `a device whose other booking ends while the dialog is open becomes addable once the clock passes that end`, `a timer that fires before the clock reaches the free time waits for the rest of it`, `the wait for a free time runs from the clock when the answer arrives, not from the window's start`, `a free time further ahead than setTimeout can wait asks nothing again early`, `a booking that ends exactly at a stored start with microseconds reads free`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`asks nothing until both times make a window, then asks for the selected devices over it`, `asks nothing for a dialog with no device (dynamic instances only)`, `lists each busy device by name with when it is free, never who holds it`, `puts the busy list in the status region that said it was checking`, `shows no busy list from the previous window while the next window is checked`, `an answer that leaves a selected device out is a failed check, never not booked`, `a failed check says so and Create still posts`, `a check that never answers says it is checking until the bound, then that it failed, and Retry asks again`, `typing a start year digit by digit within the pause asks once, for the year typed, and shows no failed check`, `hides a failed check of the previous window while the next window settles`, `a dialog reopened with a complete window shows its check without the pause`, `a window typed after a refused create waits for the pause like any other change`); `frontend/src/test/hooks/useSettledAvailabilityRequest.test.tsx` (`waits 300 ms, the list pages' search pause`, `asks about the window it mounts with at once`, `asks about a changed window only once it has stayed unchanged for the pause, and says it is pending until then`, `restarts the pause on each change inside it, so only the last window is asked about`, `does not restart the pause for an equal window rebuilt as a new object`, `is not pending once the window is back to the one already asked about`, `lets go of the asked window after the pause once there is nothing to ask, and is never pending for nothing`, `waits the pause for a window that follows nothing to ask, mounted with nothing`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`asks over [old end, new end) for the booked devices and lists the busy one`, `asks about a typed end once it has settled, never about the value a digit passed through`); `frontend/src/test/components/AICommitDialog.test.tsx` (`asks for the proposed devices over the default window and lists the busy one by name`, `asks nothing while the dialog is closed, and asks once it opens`, `a failed check is said and does not block Commit`, `asks about the window it opens with at once, and about a typed window once it has settled`); `tests/e2e/test_reservation_availability_playwright.py` (`test_edit_devices_shows_a_device_booked_later_in_the_window_as_busy`, `test_the_create_dialog_lists_a_device_booked_in_the_typed_window`, `test_a_check_that_never_answers_is_shown_failed_with_retry`, `test_a_start_year_typed_digit_by_digit_is_asked_about_once`)
+
+**Out of scope.** Offering substitute devices, any change to the AI planner, a waitlist,
+and inventory status (`OFFLINE`, `MAINTENANCE`): a device's status now is the create
+path's check for a booking that starts now (RES-CREATE-11), not part of this answer.
+
+### 8.19 Activity through HERD
+
+**What it does.** For a reservation the service answers two figures: reserved
+device-hours R, the device set times the UTC hours of its measured window, and active
+device-hours A, the (device, hour) pairs of those in which at least one counted action
+touched the device through HERD. A <= R always, the same action delivered twice
+changes nothing, and an action HERD makes on its own (a health poll, a wiring
+reconcile, a dynamic-instance step, a device check) never counts. The counted actions
+reach this service three ways: execution's `device.activity` events
+(`device-configuration.md`, CFG-RUN-11), for a run a person or an API token started, a
+scheduled apply firing, and an admin's retry, failed and dry runs included;
+inventory's `device.activity` events (CFG-VER-16, issue #1945), for a config version
+that commits, a create or a restore, which name no reservation and are attributed by
+device and time; and the fork saves this service relays to cabling (RES-ACTIVITY-10),
+for the reservation's own devices whose connections the save released or built. A retry counts as `run_retry` whatever
+the retried run's own initiator was: a retried wiring or health-poll run counts, though
+the run it retries did not. HERD has no console or SSH proxy and reads no counters
+from devices, so a session opened directly on a device is not seen, and the answer
+says so.
+
+**Surfaces.** Route `GET /{id}/activity` (section 5, answer `ReservationActivity`);
+tables `device_activity_hours` and `activity_ledger_start` (section 3, migration 0024);
+the durable consumers `reservations-execution-activity` on `HERD_EXECUTION` and
+`reservations-inventory-activity` on `HERD_INVENTORY` (section 10); the fork save
+route (section 8.12);
+the settings `NATS_ACK_WAIT_SECONDS` and `NATS_NAK_BACKOFF_SECONDS` (section 11); the
+contract `services/common/herd_common/activity.py`. No user interface yet.
+
+**Rules.**
+
+- **RES-ACTIVITY-1.** A reservation counts activity only while its status is `ACTIVE`,
+  `COMPLETED`, or `CANCELLED` (`ACTIVITY_STATUSES`); a `PENDING`, `PENDING_PROVISION`, or
+  `FAILED` row never held its devices in use and is never attributed or measured. Its
+  real window is the half-open `[start_time, real_end)`, where `real_end` is the
+  earlier of `end_time` and `ended_at` when `ended_at` is set (RES-STATUS-4), else
+  `end_time`: an event at `start_time` counts, one at `real_end` does not. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`ACTIVITY_STATUSES`, `real_end`, `in_real_window`, `attributed_reservations`, `measured_window`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_every_status_is_classified`, `test_the_real_window_is_half_open_and_ends_at_the_earlier_end`, `test_only_a_counting_status_is_measured`, `test_an_event_at_the_start_counts_and_one_at_the_real_end_does_not`, `test_an_event_after_an_early_release_does_not_count`, `test_a_row_that_never_held_its_devices_is_never_attributed`)
+- **RES-ACTIVITY-2.** An event that names a reservation counts for that reservation
+  only, when it counts activity (RES-ACTIVITY-1), its device set holds the event's
+  device, and its real window holds the event's time; otherwise it counts for nothing,
+  with no search of other reservations. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`attributed_reservations`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_named_reservation_counts_alone_with_no_fallback_search`, `test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`)
+- **RES-ACTIVITY-3.** An event that names no reservation counts for every reservation
+  that counts activity, holds the device, and whose real window holds the time: at most
+  one for an exclusive device, possibly several for a non-exclusive one (RES-CONFLICT-3),
+  each bounded by its own R (by decision, issue #1944 open question 2). The attribution
+  is one read of `reservations` joined to `reservation_devices` in this schema, which
+  reaches `reservation_devices` by its device index and `reservations` by its primary
+  key; it calls no other service. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`attributed_reservations`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_non_exclusive_device_in_two_overlapping_reservations_counts_for_both`, `test_attribution_reads_one_statement_of_this_schema_only`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_write_is_served_by_indexes_on_a_dense_ledger`)
+- **RES-ACTIVITY-4.** An event's hour is its `occurred_at` converted to UTC
+  (`to_utc_instant`) and truncated to the hour: 10:59:59.999999 and 11:00:00 are two
+  hours. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`hour_bucket`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_the_last_instant_of_an_hour_and_the_next_hour_are_different_buckets`, `test_a_bucket_is_the_utc_hour_of_an_offset_time`)
+- **RES-ACTIVITY-5.** Each attributed reservation gets one `INSERT ... ON CONFLICT` on
+  `(reservation_id, device_id, hour_start)` that keeps the earliest `first_at` and the
+  latest `last_at`; the table has no counter, so the same event delivered twice, or
+  sent from many sessions at once, leaves one row as it was. The upsert reaches the
+  ledger only through its primary key, its conflict arbiter, and scans no table. A
+  write touches no other reservation's rows. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`record_activity`, `_upsert`); `services/reservations/app/models/activity_ledger.py` (`DeviceActivityHour`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_the_same_event_twice_leaves_one_row_unchanged`, `test_events_in_one_hour_keep_the_earliest_and_the_latest`, `test_another_reservations_rows_are_untouched`, `test_a_deleted_reservation_takes_its_rows_with_it`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_migration_0024_on_a_used_database`, `test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row`, `test_the_write_is_served_by_indexes_on_a_dense_ledger`, `test_the_per_event_write_costs_cpu_time_linear_in_the_events`)
+- **RES-ACTIVITY-6.** Two durables, one per producing stream, each with the same
+  handler: `reservations-execution-activity` on `HERD_EXECUTION`, filter
+  `herd.execution.*`, dead-letter subject `herd.execution.dlq.reservations`, and
+  `reservations-inventory-activity` on `HERD_INVENTORY`, filter `herd.inventory.*`,
+  dead-letter subject `herd.inventory.dlq.reservations` (issue #1945). They run on the
+  shared runtime (OPS-NATS-16) behind the schema
+  gate, on a connection of their own, never the outbox relay's `app.state.nats`, with
+  `max_deliver` 5, `ack_wait` `NATS_ACK_WAIT_SECONDS`, and NAK delays from
+  `NATS_NAK_BACKOFF_SECONDS`. A body that is not a JSON object is dead-lettered to its
+  durable's dead-letter subject and acked; an `event` other than `device.activity`
+  is acked with nothing written; a `device.activity` payload the contract refuses
+  (`parse_activity_event`: a key outside the contract, a missing key, a kind outside the
+  set, an id that is not a UUID string, an `occurred_at` without an offset) is
+  dead-lettered on its first delivery, its log line carrying the contract's fixed text
+  and no value; any other failure (a database error) NAKs with the schedule's delay and
+  is dead-lettered at the fifth delivery. One commit per event, after its upserts. \
+  Enforced in: `services/reservations/app/services/activity_consumer.py` (`SUBSCRIPTIONS`, `handle_event`, `process_message`, `start_activity_consumer`, `stop_activity_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/common/herd_common/activity.py` (`parse_activity_event`) \
+  Pinned by: `services/reservations/tests/test_activity_consumer.py` (`test_the_subscriptions_are_pinned`, `test_the_settings_are_the_shared_knobs`, `test_a_good_event_is_written_and_acked`, `test_a_config_version_event_counts_for_the_reservation_holding_the_device`, `test_each_durable_dead_letters_to_its_own_subject`, `test_an_event_attributed_to_nothing_is_acked_with_nothing_written`, `test_a_malformed_activity_event_is_dead_lettered_on_its_first_delivery`, `test_a_body_that_is_not_an_object_is_dead_lettered`, `test_another_event_is_acked_with_nothing_written`, `test_a_database_error_naks_with_the_schedules_delay`, `test_a_database_error_at_the_last_delivery_is_dead_lettered`, `test_the_handler_commits_once_after_the_write`, `test_start_hands_the_runtime_a_host_apart_from_the_relays_connection`, `test_start_reports_a_start_left_to_the_retry`, `test_stop_without_a_start_does_nothing`, `test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate`); `services/common/tests/test_activity.py` (`test_the_parser_refuses_each_malformed_field_with_fixed_text`, `test_the_parser_refuses_each_missing_key_by_name`, `test_every_refusal_text_is_fixed`, `test_builder_and_parser_round_trip`)
+- **RES-ACTIVITY-7.** For a reservation, `since` is the ledger start, `W = [max(start_time,
+  since), min(real_end, now))`, `H` the UTC hours `[h, h + 1 hour)` that meet `W` (none
+  when `W` is empty, so an `ACTIVE` reservation's current, partial hour is in `H`), and
+  `D` its current device set. Reserved device-hours `R = |D| x |H|`; active
+  device-hours `A` = the ledger rows with a device in `D` and an hour in `H`, read in one
+  query on an index (the primary key leads with `reservation_id`), so `A <= R`. Each device of `D` gets `|H|`, its own
+  count, and the latest `last_at` of its counted rows. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`measured_window`, `activity_figures`, `reservation_activity`, `ledger_start`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_window_ending_exactly_on_the_hour_has_no_bucket_for_that_hour`, `test_a_window_starting_mid_hour_has_that_hours_bucket`, `test_a_cancel_before_the_start_gives_an_empty_window`, `test_a_reservation_that_ended_before_the_ledger_start_is_not_measured`, `test_an_active_reservation_counts_its_current_partial_hour`, `test_no_ledger_start_measures_nothing`, `test_rows_outside_the_window_are_not_counted`, `test_the_figures_count_only_the_current_device_set`, `test_the_ledger_start_row_exists_on_a_schema_create_all_built`, `test_active_never_exceeds_reserved_and_equals_a_brute_force_count`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row`, `test_the_ledger_read_is_served_by_the_primary_key`)
+- **RES-ACTIVITY-8.** `GET /{id}/activity` answers the owner or any admin (the fork
+  routes' rule, `_load_owned_or_admin`); anyone else, and an unknown id, gets 404
+  `Reservation not found`. The answer is `reservation_id`, `since`, `measured` (false,
+  with both figures 0 and both window bounds null, when the status does not count
+  activity, `W` is empty, or the ledger start row is missing, which leaves `since`
+  null), `window_start` and `window_end` (`W`), `reserved_device_hours`,
+  `active_device_hours`, `devices` (one entry per device of `D` in the order of the
+  device ids: `device_id`, `reserved_hours`, `active_hours`, `last_activity_at`),
+  `long_running_declared_at` and `long_running_note` (RES-LONGRUN-6), and `scope`, the
+  fixed text `activity through HERD; sessions opened directly on a device are not
+  seen`. No field names a user or ranks anything, and no list or the calendar carries
+  the figures. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_activity`, `_load_owned_or_admin`); `services/reservations/app/schemas/reservation.py` (`ReservationActivity`, `DeviceActivity`); `services/reservations/app/services/activity_service.py` (`ACTIVITY_SCOPE`) \
+  Pinned by: `services/reservations/tests/test_activity_route.py` (`test_the_owner_reads_the_figures_of_a_seeded_ledger`, `test_an_admin_reads_any_reservation`, `test_anyone_else_gets_the_answer_an_unknown_id_gets`, `test_a_status_that_never_held_its_devices_is_not_measured`, `test_a_reservation_that_ended_before_the_ledger_began_is_not_measured`, `test_an_early_release_ends_the_window_at_the_release`, `test_the_answer_carries_the_long_running_declaration`, `test_neither_the_calendar_nor_any_list_carries_the_figures`); `tests/integration/test_reservation_activity.py` (`test_an_execute_counts_and_an_early_release_ends_the_window`, `test_another_user_reads_404_and_an_admin_reads_it`)
+- **RES-ACTIVITY-9.** Known limit, by decision (issue #1944 open question 5): R and A use
+  the reservation's current device set. A device removed mid-reservation keeps its
+  ledger rows, which stop counting; a device added mid-reservation counts for every
+  hour of `H`, those before it was added included. A reservation cancelled without
+  ever having been `ACTIVE` counts activity like any `CANCELLED` row: its real window
+  is `[start_time, ended_at)` when the cancel came before `end_time`, and it is
+  measured whenever its `W` (RES-ACTIVITY-7) is not empty, so a cancel after its start
+  can leave measured hours and a cancel before it leaves none. Eligibility
+  (RES-ACTIVITY-1) reads the reservation's status when the event is consumed, not when
+  the action happened. \
+  Enforced in: `services/reservations/app/services/activity_service.py` (`reservation_activity`, `activity_figures`) \
+  Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_removed_device_stops_counting_and_an_added_one_counts_every_hour`, `test_the_figures_count_only_the_current_device_set`)
+
+- **RES-ACTIVITY-10.** A fork save cabling accepted is activity through HERD (issue
+  #1945). After `POST /{id}/fork/save` relays a 2xx answer that passed
+  `_usable_save_answer` (RES-FORK-8), and after the wiring staging, whether that
+  committed or failed and was rolled back, the save is recorded in a transaction of its
+  own: the devices are every `device_a_id` and `device_b_id` that is a UUID string in
+  the answer's `released` and `built` entries, and the time is one clock read taken
+  when cabling's answer arrived. Each such device that the saved reservation holds, at
+  that time, under the conditions an event naming the reservation meets
+  (RES-ACTIVITY-2: a status that counts activity, the device in its device set, the
+  time in its real window), gets one upsert (RES-ACTIVITY-5) for that reservation
+  alone, in the time's UTC hour (RES-ACTIVITY-4); a device of the path that is not one
+  of the reservation's own (a transit switch) gets none, and no other reservation is
+  read or written. One read of `reservations` joined to `reservation_devices`, then the
+  upserts, then one commit. A save whose delta names no device reads and writes
+  nothing; a refused save and an answer of the wrong shape record nothing; a release
+  that lands while cabling answers ends the real window before the answer's time, so
+  nothing is recorded. A failure is rolled back and logged once at ERROR with `action`
+  `fork_save_activity_failed`, the reservation id, and the exception's class name only
+  (`error_class`, no traceback), and the route still answers cabling's body with 200;
+  the staging is not touched. An admin's save of someone else's reservation counts like
+  the owner's (issue #1945 open question 2, the default). The ledger stores no kind,
+  so a save's row cannot be told from an event's. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_record_fork_save_activity_best_effort`, `FORK_SAVE_ACTIVITY_FAILED_ACTION`); `services/reservations/app/services/activity_service.py` (`record_fork_save_activity`, `fork_delta_devices`, `_counting_holders`, `_write_hour`) \
+  Pinned by: `services/reservations/tests/test_fork_save_activity.py` (`test_the_delta_devices_are_both_ends_of_every_released_and_built_entry`, `test_an_end_that_is_not_a_uuid_string_names_no_device`, `test_only_the_reservations_own_devices_are_written_never_a_transit_device`, `test_another_reservation_holding_a_delta_device_is_not_written`, `test_an_empty_delta_writes_nothing_and_reads_nothing`, `test_the_save_counts_only_where_the_reservation_counts_activity_then`, `test_two_saves_in_one_hour_keep_one_row_with_the_earliest_and_latest`, `test_a_save_records_its_members_at_the_hour_its_answer_arrived`, `test_the_save_is_recorded_at_the_clock_read_when_cabling_answers`, `test_a_save_with_an_empty_delta_records_nothing`, `test_an_answer_of_the_wrong_shape_records_nothing`, `test_a_refused_save_records_nothing`, `test_a_failed_recording_is_logged_once_by_class_and_the_save_still_answers`, `test_a_failed_write_is_rolled_back_and_leaves_no_partial_rows`, `test_a_failed_staging_still_records_the_activity`, `test_a_staging_that_fails_midway_commits_neither_and_the_recording_still_writes`); `tests/integration/test_reservation_activity.py` (`test_a_fork_save_counts_both_ends_of_the_connection_it_builds`)
+
+**Out of scope.** The list column, the report section, and every page that shows the
+figures (issues filed with #1944); a device-read signal (sessions, counters) through
+the driver contract; a config apply job being scheduled (only its firing counts, as an
+execution run).
+
 ## 9. Errors
 
 FastAPI validation errors (422) carry `detail` as a list of `{loc, msg, type}`; every
-other error carries `detail` as a string or as the object shown. Device holds, the
+other error carries `detail` as a string or as the object shown. The window-conflict
+409 also carries `conflicts` beside its string `detail` (RES-CONFLICT-6). Device holds, the
 sweep, and event delivery never return an error to a caller.
 
 | Status | Error key or detail | When | Rule |
@@ -1812,18 +2431,23 @@ sweep, and event delivery never return an error to a caller.
 | 400 | the plain-string detail create uses for the same condition | PATCH: missing device, mixed types, unavailable device, unreachable edges | RES-PATCH-6, RES-PATCH-7, RES-PATCH-8, RES-PATCH-9 |
 | 400 | `{"error": "topology_device_not_member", "device_ids": [...]}` | PATCH device set leaves a canvas device unbooked | RES-PATCH-8 |
 | 403 | `You do not have access to one or more requested devices` | a non-admin names an invisible device on create or PATCH; on PATCH before the owner and status checks, so whatever the reservation's owner or status, an unknown id included | RES-CREATE-7, RES-PATCH-7 |
+| 403 | `You do not have access to one or more requested devices` | `POST /availability` by a non-admin naming a device outside their visibility or an id no device has | RES-AVAIL-4 |
 | 403 | `Only admins can list all reservations` | `GET /?all=true` as a non-admin | RES-LIST-1 |
 | 403 | `Only the reservation owner or an admin may set its purpose category` | purpose-category PATCH by a third user | RES-PURPOSE-2 |
 | 403 | `Admin or superadmin role required` | a purpose review route as a non-admin | RES-PURPOSE-14 |
 | 403 | `Invalid internal token` | an internal route with a wrong token | RES-INTERNAL-1 |
-| 404 | `Reservation not found` | `GET /{id}`, `PATCH /{id}`, or release by anyone but the owner; cancel by a non-owner non-admin; any route on an unknown id; on `PATCH /{id}`, a non-admin naming an invisible device gets the 403 of RES-PATCH-7 instead when the visibility lookup answers | RES-VIEW-1, RES-VIEW-2, RES-PATCH-2, RES-CANCEL-1, RES-RELEASE-1, RES-RELEASE-2, RES-PURPOSE-2, RES-PURPOSE-13 |
+| 404 | `Reservation not found` | `GET /{id}`, `PATCH /{id}`, release, or either long-running route by anyone but the owner; cancel by a non-owner non-admin; any route on an unknown id; on `PATCH /{id}`, a non-admin naming an invisible device gets the 403 of RES-PATCH-7 instead when the visibility lookup answers | RES-VIEW-1, RES-VIEW-2, RES-PATCH-2, RES-CANCEL-1, RES-RELEASE-1, RES-RELEASE-2, RES-PURPOSE-2, RES-PURPOSE-13, RES-LONGRUN-1 |
 | 404 | `Reservation not found` | a fork or wiring route by anyone but the owner or an admin | RES-FORK-4 |
+| 404 | `Reservation not found` | `GET /{id}/activity` by anyone but the owner or an admin, or on an unknown id | RES-ACTIVITY-8 |
 | 404 | `Reservation not found` | an internal status lookup or provision result for an unknown id | RES-INTERNAL-2, RES-DYN-6 |
+| 404 | `Reservation not found` | `POST /availability` with an `exclude_reservation_id` the caller may not name (not their own, for a non-admin) or that no reservation has | RES-AVAIL-6 |
 | 404 | `Fork not found` | reading the fork of a non-`ACTIVE` reservation that has none | RES-FORK-5 |
-| 409 | `Time conflict: devices [<ids>] already reserved in the requested window` | create overlaps another live booking of an exclusive device | RES-CONFLICT-1 |
-| 409 | `Time conflict: devices [<ids>] already reserved in the extended window` | PATCH extension overlaps another live booking | RES-PATCH-4 |
-| 409 | `Time conflict: devices [<ids>] already reserved in the requested window` | PATCH-add overlaps another live booking (create's wording) | RES-PATCH-9 |
-| 409 | `Reservation changed status during the update (<read> to <now>); nothing was changed` | PATCH lost its status guard to a concurrent transition | RES-PATCH-10 |
+| 409 | `Time conflict: devices [<ids>] already reserved in the requested window`, with `conflicts` beside it | create overlaps another live booking of an exclusive device | RES-CONFLICT-1, RES-CONFLICT-6 |
+| 409 | `Time conflict: devices [<ids>] already reserved in the extended window`, with `conflicts` beside it | PATCH extension overlaps another live booking | RES-PATCH-4, RES-CONFLICT-6 |
+| 409 | `Time conflict: devices [<ids>] already reserved in the requested window`, with `conflicts` beside it | PATCH-add overlaps another live booking (create's wording) | RES-PATCH-9, RES-CONFLICT-6 |
+| 409 | `Reservation changed status during the update (<read> to <now>); nothing was changed` | PATCH lost its status guard to a concurrent transition | RES-PATCH-10, RES-PATCH-15 |
+| 409 | `Reservation was changed by another edit during the update; nothing was changed` | a PATCH that sets the end time or changes the device set found its row's end time or device set changed by another edit since it read it | RES-PATCH-15 |
+| 409 | `Only a pending or active reservation can declare a long-running test` | either long-running route by the owner on a reservation that is not `PENDING` or `ACTIVE` when the write runs | RES-LONGRUN-2 |
 | 409 | `Reservation has no suggestion to accept` | accept or dismiss with no suggestion (same text on dismiss) | RES-PURPOSE-10, RES-PURPOSE-11 |
 | 409 | `{"error": "not_eligible"}` | Classify now on a row not yet stamped | RES-PURPOSE-13 |
 | 409 | `{"error": "already_suggested"}` | Classify now on a row with a suggestion | RES-PURPOSE-13 |
@@ -1835,6 +2459,8 @@ sweep, and event delivery never return an error to a caller.
 | 422 | validation list | create schema violation: device cap, empty booking, window, past start, duration, purpose length, more than 50 dynamic requests | RES-CREATE-1 to RES-CREATE-6, RES-DYN-2 |
 | 422 | validation list whose message is `Value error, start_time is too far in the future (more than <bound> after now)` | create, the v1 facade included, with a start later than now plus `RESERVATION_MAX_START_AHEAD_SECONDS` | RES-CREATE-19 |
 | 422 | validation list | PATCH with an empty or over-cap `device_ids` | RES-PATCH-6 |
+| 422 | validation list | `POST /availability` with no or more than 200 `device_ids`, a malformed id, a missing time, an end not after the start, a window longer than `RESERVATION_MAX_DURATION_SECONDS` (`reservation duration exceeds the maximum of <N>s`, create's sentence), or a time with no UTC equivalent | RES-AVAIL-1 |
+| 422 | validation list, one `string_too_long` (`String should have at most 200 characters`) or `text_holds_nul` item at `["body", "note"]` | a long-running declaration whose note is over 200 characters or holds a NUL | RES-LONGRUN-3 |
 | 422 | validation list whose message is `end_time must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | PATCH `end_time` whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-PATCH-3 |
 | 422 | validation list whose message is `<field> must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z once converted to UTC` | create `start_time` or `end_time` whose instant has no UTC equivalent (an offset near year 1 or year 9999) | RES-CREATE-20 |
 | 422 | validation list | list: unknown sort field or direction, unknown status, naive or bad timestamp, search over 200 characters | RES-LIST-3, RES-LIST-6, RES-LIST-8 |
@@ -1859,6 +2485,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Inventory service returned an answer that could not be read` | inventory answered 200 on create, PATCH, or the dynamic template check with a body that does not parse or is not the declared shape | RES-CREATE-9, RES-PATCH-6, RES-DYN-1 |
 | 503 | `Failed to contact inventory service while checking the hypervisor of a dynamic template` | the hypervisor check of a dynamic request cannot be answered | RES-DYN-10 |
 | 503 | `Could not verify device visibility; reservations were not returned. Retry the request.` | non-admin calendar while the visibility lookup cannot be answered | RES-CAL-3 |
+| 503 | `Could not verify device visibility; availability was not checked. Retry the request.` | non-admin `POST /availability` while the visibility lookup cannot be answered | RES-AVAIL-4 |
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
@@ -1874,7 +2501,8 @@ sweep, and event delivery never return an error to a caller.
 Codes that are success but do nothing: cancel on a finished reservation answers 204
 (RES-CANCEL-3); release on a non-`ACTIVE` reservation answers 200 with the unchanged
 reservation (RES-RELEASE-3); a provision result on a non-`PENDING_PROVISION`
-reservation answers 200 with `applied: false` (RES-DYN-6).
+reservation answers 200 with `applied: false` (RES-DYN-6); clearing the long-running
+test of a reservation with none declared answers 200 and changes nothing (RES-LONGRUN-5).
 
 ## 10. Interactions with other services
 
@@ -1904,6 +2532,8 @@ the row's other failures unless the row says otherwise.
 | Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
+| In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |
+| In | NATS | `HERD_INVENTORY` (`herd.inventory.*`), durable `reservations-inventory-activity`, on the same connection as the durable above | inventory's `device.activity` events, one per committed config version, into the activity ledger, attributed by device and time (RES-ACTIVITY-3, RES-ACTIVITY-6) | As the row above; the dead-letter subject is `herd.inventory.dlq.reservations`. While inventory has not declared the stream, the runtime's stream check creates it with no max age (OPS-NATS-5) |
 
 Utilization reporting additionally calls inventory, auth, execution, and cabling; it
 belongs to `operations-and-observability.md`.
@@ -1928,6 +2558,8 @@ the full list.
 | `PURPOSE_CLASSIFY_MAX_ATTEMPTS` | `3` | Per-row attempt cap for the sweep; at least `1` |
 | `PURPOSE_CLASSIFY_TIMEOUT_SECONDS` | `30.0` | Per-call classifier timeout; finite and above `0` |
 | `NATS_STREAM_MAX_AGE_SECONDS` | `604800` | `HERD_RESERVATIONS` retention; `0` means no cap; a whole number from `0` to `9223372036` |
+| `NATS_ACK_WAIT_SECONDS` | `30` | The activity consumer's `ack_wait`; its in-progress heartbeat runs at half of it; at least `2` (RES-CONFIG-1) |
+| `NATS_NAK_BACKOFF_SECONDS` | `1,5,15,60,120` | The activity consumer's NAK delays, delivery *n* failing waits entry *n* (the last past the end); a value that is not a comma-separated list of whole numbers of `0` or more stops startup (OPS-NATS-17) |
 | `INTERNAL_API_TOKEN` | empty | Service-to-service token; empty disables every inventory status write, fork call, and archive |
 
 - **RES-CONFIG-1.** Each numeric setting the reservations service declares has a lower
@@ -1942,7 +2574,8 @@ the full list.
   `PROVISION_TIMEOUT_SECONDS`, `RESERVATION_START_GRACE_SECONDS`,
   `RESERVATION_MAX_DURATION_SECONDS`, `RESERVATION_MAX_START_AHEAD_SECONDS`,
   `CALENDAR_MAX_SPAN_DAYS`, and `UTILIZATION_MAX_SPAN_DAYS`
-  (`operations-and-observability.md`). Finite and above `0`:
+  (`operations-and-observability.md`). At least `2`: `NATS_ACK_WAIT_SECONDS` (the shared
+  `validate_ack_wait_seconds`, OPS-NATS-10). Finite and above `0`:
   `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`. `NATS_STREAM_MAX_AGE_SECONDS`,
   `OUTBOX_RELAY_TICK_SECONDS`, `OUTBOX_BATCH_SIZE`, and `OUTBOX_RETENTION_SECONDS`,
   which execution reads from the same variables, are bounded in `herd_common` by types
@@ -1954,8 +2587,8 @@ the full list.
   the broker's 64-bit duration, and the retention keeps the prune cutoff a valid date at
   any current time from 1970 on. No other setting has an upper bound, so a value written
   in the wrong unit (milliseconds for seconds, say) is taken as written (issue #1763). \
-  Enforced in: `services/reservations/app/config.py` (`Settings`); `services/common/herd_common/internal_client.py` (`UpstreamTimeoutSeconds`); `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`); `services/common/herd_common/jetstream.py` (`StreamMaxAgeSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
-  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_the_guard_counts_a_numeric_setting_of_every_shape`, `test_the_guard_does_not_count_a_setting_that_is_not_a_number`, `test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`, `test_the_service_starts_with_every_setting_at_its_last_accepted_value`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
+  Enforced in: `services/reservations/app/config.py` (`Settings`); `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`); `services/common/herd_common/internal_client.py` (`UpstreamTimeoutSeconds`); `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`); `services/common/herd_common/jetstream.py` (`StreamMaxAgeSeconds`); `services/common/herd_common/base_settings.py` (`HerdBaseSettings`) \
+  Pinned by: `services/reservations/tests/test_settings_bounds.py` (`test_every_numeric_setting_is_classified`, `test_the_guard_counts_a_numeric_setting_of_every_shape`, `test_the_guard_does_not_count_a_setting_that_is_not_a_number`, `test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_its_lower_bound`, `test_the_service_starts_with_every_setting_at_its_last_accepted_value`, `test_the_service_starts_with_the_defaults`); `services/reservations/tests/test_activity_consumer.py` (`test_an_ack_wait_below_two_refuses_without_the_value`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
 
 Fixed in code, not configurable: three attempts with 0.5 s initial delay doubling to a
 5 s cap for inventory flips, fork create, prune, and archive; 20 s timeout for topology
@@ -1966,22 +2599,34 @@ before the missing-fork backstop gives up; 20 pending prunes per tick.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/reservations/tests/` (in-memory SQLite); `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
-| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py` (httpx against the app), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py`, `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
-| Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
-| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, create, release, and a three-device create and release, `create_and_release_several`) | Create contention on one device is intended; no load test covers the sweep, PATCH, or the fork routes |
-| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_live_edit_reservation_topology.py` | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
+| Unit | `services/reservations/tests/` (in-memory SQLite; `test_availability_runs.py` compares the shared window-conflict helper with a brute-force reading of random ledgers); `frontend/src/test/components/LongRunningSection.test.tsx`, `frontend/src/test/lib/windowConflict.test.ts`, `frontend/src/test/api/reservations.test.tsx`, `frontend/src/test/components/EditDevicesModal.test.tsx`, `frontend/src/test/components/CreateReservationModal.test.tsx`, `frontend/src/test/components/ReservationStatusTab.test.tsx`, `frontend/src/test/components/AICommitDialog.test.tsx` (the availability check and the window-conflict 409 in the dialogs, RES-AVAIL-8 and RES-CONFLICT-8: the request builders, the answer checks of shape, window, and one entry per device asked, a read that fails whole when one of its requests fails, the status region the answer is announced in, the busy row's accessible name, no holder in the markup, no answer from a previous window, and no request from a closed AI commit dialog), `frontend/src/test/lib/reservationStatus.test.ts`, `frontend/src/test/lib/reservationBulk.test.ts`, `frontend/src/test/lib/reservationFilters.test.ts` | Advisory locks and `SKIP LOCKED` are no-ops on SQLite, so concurrency below the status CAS is not exercised here |
+| Functional (through the service API) | `services/reservations/tests/test_reservations.py`, `test_fork_endpoints.py`, `test_dynamic_requests.py`, `test_reservation_list_filters.py`, `test_start_ahead_bound.py`, `test_availability_routes.py`, `test_activity_route.py` (httpx against the app), `test_activity_consumer.py` (the activity consumer's settlement through the shared runtime's settling), `test_device_status_batch_client.py` (the routes and the status writes against a stateful all-or-nothing inventory fake under respx); the `*_live_pg.py` suites against a real Postgres: `test_reservation_status_cas_live_pg.py` (the long-running declaration against a release and a PATCH among its races), `test_reservation_sort_live_pg.py`, `test_reservation_list_filters_live_pg.py`, `test_sweep_claim_cancel_race_live_pg.py`, `test_reservation_patch_race_live_pg.py`, `test_reservation_patch_end_time_live_pg.py`, `test_pending_fork_prune_live_pg.py`, `test_purpose_suggestion_reset_live_pg.py`, `test_availability_live_pg.py`, `test_reservation_booking_race_live_pg.py`, `test_activity_ledger_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Integration (running stack) | `tests/integration/test_reservation_lifecycle.py`, `test_reservation_patch.py`, `test_reservation_start_ahead.py`, `test_reservation_list_filters.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_dynamic_resources.py`, `test_reservation_fork_flow.py`, `test_device_set_patch_wiring.py`, `test_purpose_category_flow.py`, `test_purpose_review_flow.py`, `test_reservation_long_running.py`, `test_reservation_availability.py`, `test_reservation_activity.py` | `test_overlapping_reservation_is_rejected` accepts 409 or 422; the purpose review flow needs an AI provider and never runs in CI |
+| Stress and load | `tests/load/locustfile.py` (`ReservationUser`: list, calendar, availability of every listed device over a week, create, release, a three-device create and release, `create_and_release_several`, and the activity read, `read_activity`); `services/reservations/tests/test_activity_ledger_live_pg.py` (the activity consumer's per-event write, CPU time of the test process at 1,000 and 10,000 events, and the write's plans on a dense ledger) | Create contention on one device is intended; no load test covers the sweep, PATCH, the long-running routes, or the fork routes, so the cost of the device locks a PATCH extension takes (RES-CONFLICT-4) under contention is not measured; the activity read's row has no p95 budget until the nightly data are refreshed |
+| Browser end-to-end | `tests/e2e/test_reservations.py`, `test_reservation_cancel_ui.py`, `test_reservation_detail.py`, `test_reservations_bulk_playwright.py`, `test_reservations_filters_playwright.py`, `test_reservations_sort_playwright.py`, `test_reservation_long_running_playwright.py`, `test_live_edit_reservation_topology.py`, `test_reservation_availability_playwright.py` (a device booked later in the window, busy in Edit devices and the create dialog) | E2E runs nightly and in the `make master` and `make everything` gates, not per pull request |
 
 Not run for this document: nothing here was checked against a running stack. The
 live-Postgres suites, the integration suite, and the browser suite were read, not run.
 The purpose classification integration test needs an AI provider and never runs in CI,
-so RES-PURPOSE-5 to RES-PURPOSE-8 are proven by unit tests only.
+so RES-PURPOSE-5 to RES-PURPOSE-8 are proven by unit tests only. That a health poll
+stages no activity event (`device-configuration.md`, CFG-RUN-11) is pinned at unit
+level only, by `services/execution/tests/test_health_poll_audit.py`
+(`test_poll_runs_are_audited_as_the_nil_user`, which counts every outbox row a poll
+stages) and `services/execution/tests/test_run_activity_events.py`
+(`test_a_run_stages_one_event_exactly_when_its_initiator_is_counted` for `health_poll`),
+and not at integration level: a new device can wait about
+`HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (300 s by default) for its first poll, longer
+than an integration test's bound.
 
 ## 13. Known limits and gaps
 
 ### Open defects
 
-None.
+- Not yet filed, found in the review of #1952 (RES-CONFLICT-4): every booking writer
+  reads which of its devices are exclusive from inventory before it takes their locks,
+  so a device that becomes exclusive between one writer's read and its lock can be
+  judged shared by that writer and end up held by two reservations over overlapping
+  windows.
 
 ### Limits by decision
 
@@ -2024,6 +2669,43 @@ None.
   device `AVAILABLE` until that booking's row changes state. A 3xx answer counts as an
   unknown outcome too; the call follows no redirect. Recorded in the docstring of
   `_revert_flipped_devices_best_effort`.
+
+- The AI commit's window refusal reaches its dialog as the relayed sentence alone, with
+  no `conflicts`: issue #1939 left the AI commit path unchanged, so that dialog names no
+  free time on a refusal and relies on its availability check before the commit
+  (RES-CONFLICT-8, RES-AVAIL-8).
+- `POST /availability` names the holding reservations to admins only, although the
+  calendar shows a non-admin the whole reservation, owner name included, when every
+  device of it is visible to them (RES-AVAIL-5, RES-CAL-3). The narrower default is issue
+  #1939's (open question 1); aligning the two is the owner's decision.
+- A row that ended from `PENDING` (cancelled before activation, or failed because its
+  window elapsed before activation) held nothing in inventory (RES-HOLD-1), but the
+  utilization report still counts it from `start_time` to the earlier of `end_time` and
+  `ended_at` when the report's `status` list includes `CANCELLED` or `FAILED`: zero for a
+  cancel before the window opened, the hours up to the cancel for one after, and up to
+  `end_time` for an elapsed-window failure. The default report counts only `COMPLETED`
+  rows (OPS-REPORT-3). Telling these rows apart needs the status the row left, which is
+  not recorded. Recorded with issue #1938 (its open question 2, the default taken).
+- `ended_at` on a row that ended before migration 0023 is its `purpose_classify_requested_at`,
+  written in the same transaction as the transition that ended the row, if that
+  transition stamped when it ran, and otherwise later, by the admin backfill. It is the
+  real end for a release, a cancel, a failed provision result, a sweep auto-complete, or
+  a sweep dynamic timeout failure from 2026-09-04 (commit 8461ddf3) on, a sweep
+  elapsed-window failure from 2026-09-30 (#898, when that transition was added) on, and
+  a create-path inventory-flip failure only from 2026-10-07 (#996) on; on any other
+  ended row a stamp came from the backfill and is later than the real end. An ended row
+  with no stamp is null and the report counts it to `end_time`. The report's minimum
+  with `end_time` keeps a late stamp from adding hours. A reservation released or
+  cancelled early before 2026-09-04 therefore has no recorded real end and counts its
+  whole booked window, or up to the backfill's stamp where the backfill ran before that
+  window ended. Recorded in the docstring of migration 0023.
+- The activity ledger has no backfill: the outboxes prune published rows after seven
+  days and the streams keep seven days, and no `device.activity` event was staged before
+  the release that added it, so the figures start at the ledger start, which every
+  answer gives as `since` (RES-ACTIVITY-7). A reservation that ended before it is not
+  measured. Recorded with issue #1944.
+- The v1 facade (`integration.md`) does not carry `ended_at`; its reservation view is
+  frozen and adding the field is a decision of its own (issue #1938, open question 3).
 
 ### Rules with no test
 

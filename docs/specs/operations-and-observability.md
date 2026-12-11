@@ -64,8 +64,8 @@ beyond role (secret grants, own-row preferences) are numbered in section 8.
 | Bootstrap marker | `config.bootstrapped` beside `config.json`: present means the file is a copy of the environment and ranks below it | config | the `herd-config` volume |
 | Config auth file | The bcrypt hash of the config-page password and whether it was rotated | config | `config_auth.json` on the `herd-config` volume |
 | Alembic stamp | The `alembic_version` row in a service schema; its presence decides whether boot may create tables | each service with a database | each schema |
-| Outbox row | An event staged in the producer's transaction: `id` (also the payload `event_id`), `subject`, `payload`, `created_at`, `published_at`, `attempts` | reservations, execution | each producer's `outbox` table (`OutboxMixin`) |
-| Stream | A JetStream stream: `HERD_RESERVATIONS` (owner reservations), `HERD_HEALTH` (owner execution), `HERD_DLQ` (owner execution) | NATS | the NATS store (`nats-data` volume under `make prod`) |
+| Outbox row | An event staged in the producer's transaction: `id` (also the payload `event_id`), `subject`, `payload`, `created_at`, `published_at`, `attempts` | reservations, execution, inventory | each producer's `outbox` table (`OutboxMixin`) |
+| Stream | A JetStream stream: `HERD_RESERVATIONS` (owner reservations), `HERD_HEALTH` (owner execution), `HERD_EXECUTION` (owner execution), `HERD_INVENTORY` (owner inventory), `HERD_DLQ` (owner execution) | NATS | the NATS store (`nats-data` volume under `make prod`) |
 | Health status row | One per polled device: `last_status`, `last_polled_at`, `last_run_id`, `consecutive_failures`, `next_poll_at`, `poll_tier`. `device_id` is a bare inventory id | execution | `device_health_status` (`DeviceHealthStatus` in `services/execution/app/models/device_health_status.py`) |
 | Poll registry | The device id to resolved interval map read from inventory, cached in the execution process | execution (cache), inventory (source) | process memory |
 | Secret | A named credential: metadata plus a JSON object of string values encrypted with AES-GCM under a data-encryption key, the secret id and key version bound as associated data | secrets | `secrets` (`Secret` in `services/secrets/app/models/secret.py`) |
@@ -1326,7 +1326,8 @@ delays an event but cannot lose one.
 
 **Surfaces.** `services/common/herd_common/outbox.py`; each producer's `outbox` table and
 relay task (reservations, started in `services/reservations/app/main.py`; execution,
-`start_outbox_relay` in `services/execution/app/main.py`).
+`start_outbox_relay` in `services/execution/app/main.py`; inventory, started in
+`services/inventory/app/main.py` since issue #1945).
 
 **Rules.**
 
@@ -1413,11 +1414,16 @@ relay task (reservations, started in `services/reservations/app/main.py`; execut
   the signal leaves `asyncio.run`. A `GeneratorExit` thrown into the shutdown while it
   awaits a task (the lifespan closed while suspended there) propagates at once. When the
   lifespan itself is cancelled while it awaits a task, the remaining steps still run and
-  the lifespan then ends cancelled. Execution's relay task keeps its own callback (issue #1549 leaves
+  the lifespan then ends cancelled. Inventory's relay (issue #1945) is logged through the
+  same `log_task_crash` (task name `outbox_relay`) and, at shutdown, after the apply
+  scheduler, cancelled and awaited through `await_stopped_task`, then the NATS
+  connection is closed (a failed close logged by class name only), whatever the relay
+  ended with; cancelled itself while it awaits the apply scheduler or the relay, its
+  lifespan still runs the remaining steps and then ends cancelled. Execution's relay task keeps its own callback (issue #1549 leaves
   moving it to the shared one for later). Against a running stack, an event staged by
   reservations reaches its consumers. \
-  Enforced in: `services/execution/app/main.py` (`start_outbox_relay`, `stop_outbox_relay`); `services/reservations/app/main.py` (`lifespan`); `services/common/herd_common/background_tasks.py` (`log_task_crash`, `await_stopped_task`, `TASK_CRASHED_ACTION`, `TASK_FAILED_AT_SHUTDOWN_ACTION`) \
-  Pinned by: `services/execution/tests/test_main.py` (`test_start_outbox_relay_starts_task_and_stop_cancels`, `test_stop_outbox_relay_noop_when_never_started`); `services/common/tests/test_outbox.py` (`test_relay_cancelled_error_during_sleep_propagates`, `test_relay_logs_a_listener_that_dies_and_still_ends_cancelled`); `services/common/tests/test_background_tasks.py` (`test_a_task_that_raises_is_logged_when_it_ends_by_class_name_only`, `test_a_task_that_is_cancelled_or_returns_is_not_logged`, `test_await_stopped_task_returns_none_for_a_cancelled_or_returned_task`, `test_await_stopped_task_returns_a_dead_tasks_exception_and_logs_it_once`, `test_an_exception_thrown_into_the_caller_propagates_even_after_the_task_died`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_a_task_that_dies_is_logged_at_once_and_shutdown_still_runs_every_step`, `test_shutdown_cancels_and_awaits_every_task_the_lifespan_starts`, `test_a_process_exit_signal_in_a_task_cancels_the_lifespan_at_its_yield`, `test_closing_the_lifespan_while_it_awaits_a_task_lets_generator_exit_through`, `test_a_lifespan_cancelled_during_shutdown_finishes_the_steps_then_ends_cancelled`); `tests/integration/test_outbox_durability.py` (`test_outbox_delivers_reservation_event_end_to_end`)
+  Enforced in: `services/execution/app/main.py` (`start_outbox_relay`, `stop_outbox_relay`); `services/reservations/app/main.py` (`lifespan`); `services/inventory/app/main.py` (`lifespan`, `OUTBOX_RELAY_TASK_NAME`); `services/common/herd_common/background_tasks.py` (`log_task_crash`, `await_stopped_task`, `TASK_CRASHED_ACTION`, `TASK_FAILED_AT_SHUTDOWN_ACTION`) \
+  Pinned by: `services/execution/tests/test_main.py` (`test_start_outbox_relay_starts_task_and_stop_cancels`, `test_stop_outbox_relay_noop_when_never_started`); `services/common/tests/test_outbox.py` (`test_relay_cancelled_error_during_sleep_propagates`, `test_relay_logs_a_listener_that_dies_and_still_ends_cancelled`); `services/common/tests/test_background_tasks.py` (`test_a_task_that_raises_is_logged_when_it_ends_by_class_name_only`, `test_a_task_that_is_cancelled_or_returns_is_not_logged`, `test_await_stopped_task_returns_none_for_a_cancelled_or_returned_task`, `test_await_stopped_task_returns_a_dead_tasks_exception_and_logs_it_once`, `test_an_exception_thrown_into_the_caller_propagates_even_after_the_task_died`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_a_task_that_dies_is_logged_at_once_and_shutdown_still_runs_every_step`, `test_shutdown_cancels_and_awaits_every_task_the_lifespan_starts`, `test_a_process_exit_signal_in_a_task_cancels_the_lifespan_at_its_yield`, `test_closing_the_lifespan_while_it_awaits_a_task_lets_generator_exit_through`, `test_a_lifespan_cancelled_during_shutdown_finishes_the_steps_then_ends_cancelled`); `services/inventory/tests/test_main_outbox.py` (`test_startup_declares_herd_inventory_and_runs_the_relay_with_the_settings`, `test_a_relay_that_dies_is_logged_at_once_and_shutdown_still_closes_the_broker`, `test_shutdown_cancels_the_relay_and_survives_a_failed_close`, `test_a_lifespan_cancelled_during_shutdown_finishes_the_steps_then_ends_cancelled`); `tests/integration/test_outbox_durability.py` (`test_outbox_delivers_reservation_event_end_to_end`)
 - **OPS-OUTBOX-14.** A row is marked published when JetStream acknowledges it, and is not
   republished; an event the broker loses afterwards (an ephemeral store recreated before a
   consumer pulled it) is not recovered by the relay. By decision; recorded in
@@ -1426,11 +1432,12 @@ relay task (reservations, started in `services/reservations/app/main.py`; execut
   Pinned by: none
 - **OPS-OUTBOX-15.** `OUTBOX_BATCH_SIZE`, `OUTBOX_RELAY_TICK_SECONDS`, and
   `OUTBOX_RETENTION_SECONDS` each have one type in `herd_common.outbox`, and the
-  reservations and execution `Settings` declare them with it, so a value outside the
-  bound stops both services at startup, with an error that names the setting and not
-  the value (issue #1762). A guard checks every settings class defined in a service's
-  `app/config.py`, at module level or nested in another such class: only those two
-  services' `Settings` may read the three variables, and only with the shared types; a
+  reservations, execution, and inventory (issue #1945) `Settings` declare them with it,
+  so a value outside the bound stops all three services at startup, with an error that
+  names the setting and not the value (issue #1762). A guard checks every settings
+  class defined in a service's `app/config.py`, at module level or nested in another
+  such class: only those three services' `Settings` may read the three variables, and
+  only with the shared types; a
   read through `os.environ` or a settings class defined in another module is not seen. The batch size is a whole number of at least `1`. The tick
   is a finite number of seconds of at least `0.01` (`MIN_OUTBOX_RELAY_TICK_SECONDS`): a
   tick of `0` or less never waits, and one close to `0` drains almost without pause (on
@@ -1445,8 +1452,8 @@ relay task (reservations, started in `services/reservations/app/main.py`; execut
   Settings is held to them too. No upper bound applies to the batch size or the tick; a
   very large tick is taken as written, and after a broker outage the relay looks for
   the client again only once the tick elapses (issue #1763). \
-  Enforced in: `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`, `MIN_OUTBOX_RELAY_TICK_SECONDS`, `MAX_OUTBOX_RETENTION_SECONDS`, `run_outbox_relay`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`) \
-  Pinned by: `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_a_value_inside_the_bound_loads_as_written`, `test_the_retention_maximum_keeps_the_cutoff_a_valid_date_from_the_epoch_on`, `test_the_relay_refuses_an_argument_outside_its_type_before_starting`, `test_the_relay_starts_with_every_argument_at_its_bound`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_either_end_of_its_rows`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_exactly_the_readers_read_each_variable`, `test_every_reader_declares_each_variable_with_the_shared_type`, `test_every_reader_names_the_shared_type_in_its_source`, `test_runtime_refuses_each_shape`, `test_runtime_ignores_every_spelling_of_the_variables_in_the_environment`)
+  Enforced in: `services/common/herd_common/outbox.py` (`OutboxBatchSize`, `OutboxRelayTickSeconds`, `OutboxRetentionSeconds`, `MIN_OUTBOX_RELAY_TICK_SECONDS`, `MAX_OUTBOX_RETENTION_SECONDS`, `run_outbox_relay`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`); `services/inventory/app/config.py` (`Settings`) \
+  Pinned by: `services/inventory/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`); `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_a_value_inside_the_bound_loads_as_written`, `test_the_retention_maximum_keeps_the_cutoff_a_valid_date_from_the_epoch_on`, `test_the_relay_refuses_an_argument_outside_its_type_before_starting`, `test_the_relay_starts_with_every_argument_at_its_bound`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`, `test_a_value_inside_the_bound_is_taken_as_written`, `test_the_default_is_inside_the_bound`, `test_the_loaded_values_pass_the_relays_strict_check`, `test_the_service_does_not_start_and_names_every_refused_setting`, `test_the_service_starts_with_every_setting_at_either_end_of_its_rows`, `test_the_service_starts_with_the_defaults`); `tests/unit/test_outbox_settings_wiring.py` (`test_exactly_the_readers_read_each_variable`, `test_every_reader_declares_each_variable_with_the_shared_type`, `test_every_reader_names_the_shared_type_in_its_source`, `test_runtime_refuses_each_shape`, `test_runtime_ignores_every_spelling_of_the_variables_in_the_environment`)
 
 **Out of scope.** Which events each producer stages and when (`reservations.md`,
 RES-EVENT-1 to RES-EVENT-3, and OPS-POLL-11 here); consumer behavior.
@@ -1459,7 +1466,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 
 **Surfaces.** `services/common/herd_common/jetstream.py`; the stream declarations in
 `services/reservations/app/main.py` (`HERD_RESERVATIONS`) and
-`services/execution/app/main.py` (`HERD_HEALTH`, `HERD_DLQ`); the `nats` service in
+`services/execution/app/main.py` (`HERD_HEALTH`, `HERD_EXECUTION`, `HERD_DLQ`), and
+`services/inventory/app/main.py` (`HERD_INVENTORY`, issue #1945); the `nats` service in
 `docker-compose.yml` and `docker-compose.override.yml`; the DLQ commands in
 [OPERATIONS.md](../OPERATIONS.md) (Inspecting the NATS DLQ).
 
@@ -1470,12 +1478,14 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   apart, and then raises, so a service whose broker is down at boot logs the failure and
   finishes starting without NATS (about 10 seconds for a refused connection). Once a
   connection is established the reconnect cap is unlimited, so a broker restart never
-  closes it. Reservations and execution, once started without NATS, do not connect
-  later: each stays without the broker until it is restarted. Notifications and
-  integration, on the shared durable-consumer runtime, keep retrying the connect in the
-  background and start their consumers once it succeeds (OPS-NATS-16). \
-  Enforced in: `services/common/herd_common/jetstream.py` (`connect_nats`, `NATS_INITIAL_CONNECT_ATTEMPTS`, `run_durable_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`) \
-  Pinned by: `services/common/tests/test_nats_connect.py` (`test_initial_connect_to_a_down_broker_raises_instead_of_hanging`, `test_established_connection_reconnects_past_the_initial_bound`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_starts_without_nats_using_the_real_client`); `services/execution/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`)
+  closes it. Execution, and the outbox relay connections of reservations and inventory
+  (issue #1945), once started without NATS, do not connect later: each stays without
+  the broker until it is restarted, and the relays' events wait in their outboxes. Notifications, integration, and reservations' activity consumer, on the
+  shared durable-consumer runtime, keep retrying the connect in the background and
+  start their consumers once it succeeds (OPS-NATS-16); the activity consumer's
+  connection is its own, never the relay's (RES-ACTIVITY-6). \
+  Enforced in: `services/common/herd_common/jetstream.py` (`connect_nats`, `NATS_INITIAL_CONNECT_ATTEMPTS`, `run_durable_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/inventory/app/main.py` (`_connect_nats_and_ensure_stream`); `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/notifications/app/services/nats_consumer.py` (`start_nats_consumer`); `services/integration/app/services/nats_consumer.py` (`start_nats_consumer`) \
+  Pinned by: `services/common/tests/test_nats_connect.py` (`test_initial_connect_to_a_down_broker_raises_instead_of_hanging`, `test_established_connection_reconnects_past_the_initial_bound`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_starts_without_nats_using_the_real_client`); `services/inventory/tests/test_main_outbox.py` (`test_a_broker_down_at_boot_leaves_the_events_in_the_outbox`); `services/execution/tests/test_nats_connect_real_client.py` (`test_start_nats_consumer_returns_when_broker_is_down`); `services/integration/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`); `services/notifications/tests/test_nats_connect_real_client.py` (`test_a_broker_that_comes_up_late_starts_the_consumers_without_a_restart`)
 - **OPS-NATS-2.** The owner of a stream declares it with `ensure_stream`: add, and on the
   server's stream-name-in-use error (code 10058) update to the same config; any other
   error propagates. \
@@ -1483,8 +1493,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Pinned by: `services/common/tests/test_jetstream.py` (`test_fresh_create_calls_add_stream_once_and_never_update_stream`, `test_identical_config_add_stream_succeeds_is_a_noop_for_update`, `test_stream_name_in_use_error_triggers_exactly_one_update_stream_with_same_config`, `test_bad_request_error_with_different_err_code_propagates`, `test_non_bad_request_error_propagates`)
 - **OPS-NATS-3.** `max_age` comes from `NATS_STREAM_MAX_AGE_SECONDS`; 0 or none means no
   retention cap. The setting has one type, `StreamMaxAgeSeconds` in
-  `herd_common.jetstream`, which every service that reads it (reservations and execution)
-  declares: a whole number of seconds from `0` to `9223372036`
+  `herd_common.jetstream`, which every service that reads it (reservations, execution,
+  and inventory) declares: a whole number of seconds from `0` to `9223372036`
   (`MAX_STREAM_MAX_AGE_SECONDS`, the most whole seconds whose nanoseconds fit the signed
   64-bit duration the server reads), and any other value stops each of those services at
   startup with an error that names the setting and not the value (issue #1762), since the
@@ -1492,22 +1502,74 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   itself does not check the value. There is no floor above `0` (issue #1763): a very
   small max age is taken as written, and a message can then expire unread while its
   consumers are down. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`ensure_stream`, `StreamMaxAgeSeconds`, `MAX_STREAM_MAX_AGE_SECONDS`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`) \
+  Enforced in: `services/common/herd_common/jetstream.py` (`ensure_stream`, `StreamMaxAgeSeconds`, `MAX_STREAM_MAX_AGE_SECONDS`); `services/reservations/app/config.py` (`Settings`); `services/execution/app/config.py` (`Settings`); `services/inventory/app/config.py` (`Settings`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_max_age_seconds_none_yields_config_with_no_max_age`, `test_max_age_seconds_zero_yields_config_with_no_max_age`); `services/common/tests/test_outbox_setting_types.py` (`test_a_value_outside_the_bound_stops_the_model_from_loading`, `test_the_stream_max_age_maximum_is_the_last_one_whose_nanoseconds_fit_64_bits`); `services/execution/tests/test_outbox_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/unit/test_outbox_settings_wiring.py` (`test_every_reader_declares_each_variable_with_the_shared_type`)
 - **OPS-NATS-4.** Execution owns `HERD_HEALTH` (`herd.health.*`) and declares it with
   `ensure_stream` once its consumer has connected (also when the consumer's durable
   setup then failed, since the connection is kept); a failed declaration is logged with
   the exception class name only and the service keeps running (issue #1418): `JetStream
-  stream HERD_HEALTH could not be created or updated (<class>); the connection is kept,
-  so health events publish if the stream exists, and while it is missing they wait in
-  the outbox and the relay retries them every tick`. \
+  stream HERD_HEALTH could not be created or updated (<class>); the connection is kept;
+  while the stream is missing, the outbox relay stops at the oldest unpublished health
+  event and retries it every tick, and every later execution event, activity events
+  included, waits behind it`. That is what the relay does (issue #1972): it publishes
+  execution's outbox oldest row first and ends its pass at a failed publish
+  (OPS-OUTBOX-4, OPS-OUTBOX-6), and that one outbox carries the `device.activity` events
+  on `herd.execution.activity` (OPS-NATS-18) as well as the health events, so while
+  `HERD_HEALTH` is missing the outbox waits at its oldest unpublished row once that row
+  is a health event, and every execution event staged after it, the activity events
+  included, waits behind it until the stream exists. \
   Enforced in: `services/execution/app/main.py` (`_ensure_health_stream`, `_start_consumer_and_streams`) \
   Pinned by: `services/execution/tests/test_main.py` (`test_lifespan_starts_consumer_immediately_when_schema_ready`, `test_ensure_health_stream_failure_says_health_events_wait_in_the_outbox`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
 - **OPS-NATS-15.** Reservations owns `HERD_RESERVATIONS` (`herd.reservations.*`) and
-  declares it with `ensure_stream` right after connecting; a failed declaration is logged
-  and the service keeps running with the connection it has. \
+  declares it with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS` right after a
+  successful connect (a failed connect declares nothing); a failed declaration is logged
+  with the exception class name only and the service keeps running with the connection
+  it has: `JetStream stream HERD_RESERVATIONS could not be created or updated (<class>);
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished event and retries it every tick, and every later event waits behind
+  it`. That is what the relay does (issue #1972): it publishes reservations' outbox
+  oldest row first and ends its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6),
+  and that outbox holds only `herd.reservations.*` events, so while the stream is missing
+  the relay retries only the oldest of them each tick and every other waits behind it. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
-  Pinned by: none
+  Pinned by: `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_declares_herd_reservations_with_the_configured_max_age`, `test_lifespan_declares_no_stream_when_the_connect_fails`, `test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect`)
+- **OPS-NATS-18.** Execution owns `HERD_EXECUTION` (`herd.execution.*`, issue #1944),
+  which carries the `device.activity` event on `herd.execution.activity`, and declares it
+  with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS`, as `HERD_HEALTH`, once its
+  consumer has connected (also when the consumer's durable setup then failed); a failed
+  declaration is logged with the exception class name only and the service keeps
+  running: `JetStream stream HERD_EXECUTION could not be created or updated (<class>);
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished activity event and retries it every tick, and every later
+  execution event waits behind it`. That is what the relay does: it publishes
+  execution's outbox oldest row first and ends its pass at a failed publish
+  (OPS-OUTBOX-4, OPS-OUTBOX-6), so while `HERD_EXECUTION` is missing the outbox waits at
+  its oldest unpublished row once that row is an activity event, and every execution
+  event staged after it, `HERD_HEALTH`'s included, waits behind it until the stream
+  exists. Reservations' activity consumer checks the stream with `ensure_stream_exists`
+  through the runtime (OPS-NATS-5). \
+  Enforced in: `services/execution/app/main.py` (`_ensure_execution_stream`, `_start_consumer_and_streams`) \
+  Pinned by: `services/execution/tests/test_main.py` (`test_ensure_execution_stream_binds_the_activity_stream`, `test_ensure_execution_stream_is_a_no_op_without_nats`, `test_ensure_execution_stream_failure_says_activity_events_wait_in_the_outbox`, `test_lifespan_starts_consumer_immediately_when_schema_ready`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
+- **OPS-NATS-19.** Inventory owns `HERD_INVENTORY` (`herd.inventory.*`, issue #1945),
+  which carries the `device.activity` event of each committed config version on
+  `herd.inventory.activity` (`device-configuration.md`, CFG-VER-16). Its lifespan
+  connects the outbox relay's client through `connect_nats` and declares the stream
+  right after, with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS`, then starts the
+  relay. A broker down at boot is logged `NATS unavailable (<class>); events wait in
+  the outbox until the service is restarted with the broker reachable` and the service
+  starts without NATS (OPS-NATS-1). A failed declaration keeps the connection and is
+  logged `JetStream stream HERD_INVENTORY could not be created or updated (<class>);
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished event and retries it every tick, and every later event waits
+  behind it`. That is what the relay does: it publishes inventory's outbox oldest row
+  first and ends its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6), and that
+  outbox holds only `herd.inventory.*` events, so while the stream is missing the relay
+  retries only the oldest of them each tick and every other waits behind it. Each line names the exception's class only, never its text
+  or the broker URL. Reservations' inventory durable checks the stream with
+  `ensure_stream_exists` through the runtime (OPS-NATS-5), which creates it with no max
+  age when inventory has not yet; inventory's next startup updates it to the max age. \
+  Enforced in: `services/inventory/app/main.py` (`_connect_nats_and_ensure_stream`, `lifespan`); `services/inventory/app/services/activity_events.py` (`INVENTORY_STREAM`, `INVENTORY_STREAM_SUBJECTS`) \
+  Pinned by: `services/inventory/tests/test_main_outbox.py` (`test_startup_declares_herd_inventory_and_runs_the_relay_with_the_settings`, `test_a_broker_down_at_boot_leaves_the_events_in_the_outbox`, `test_a_failed_stream_declaration_keeps_the_connection`)
 - **OPS-NATS-5.** A service that only consumes a stream checks it with `stream_info` and
   creates it, with no `max_age`, only on not-found; it never updates an existing stream's
   config, and any other error propagates. \
@@ -1530,8 +1592,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 - **OPS-NATS-9.** `NATS_NAK_BACKOFF_SECONDS` is a comma-separated list of non-negative
   integers (default `1,5,15,60,120`); an empty list, an empty entry, a non-integer, or a
   negative entry refuses to load, naming the entry. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
-  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`)
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`); `services/reservations/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/reservations/tests/test_activity_consumer.py` (`test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`)
 - **OPS-NATS-17.** A `NATS_NAK_BACKOFF_SECONDS` value that is not text (a number, list,
   object, boolean, or null handed to Settings; in `config.json` a null is unset) refuses
   to load with one pydantic `ValidationError` located at `nats_nak_backoff_seconds`,
@@ -1542,8 +1604,9 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   (issue #1872). \
   Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_refuses_a_value_that_is_not_text`, `test_parse_nak_backoff_schedule_refusal_inside_a_before_validator_names_the_field`); `services/execution/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/notifications/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/integration/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`, `test_a_config_file_value_that_is_not_text_stops_the_service_naming_the_setting`, `test_a_config_file_text_value_loads_and_null_leaves_the_default`)
-- **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, and the in-progress
-  heartbeat runs at exactly half of it, by true division. \
+- **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, with the text
+  `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which never holds the refused
+  value, and the in-progress heartbeat runs at exactly half of it, by true division. \
   Enforced in: `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`, `MIN_ACK_WAIT_SECONDS`, `heartbeat_interval`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_validate_ack_wait_accepts_the_minimum_and_above`, `test_validate_ack_wait_refuses_below_the_minimum_with_pinned_wording`, `test_heartbeat_interval_is_exactly_half_of_ack_wait`, `test_heartbeat_interval_never_floors_to_zero_at_the_minimum_ack_wait`)
 - **OPS-NATS-11.** A fetched batch is processed in order while every unsettled message,
@@ -1591,7 +1654,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Enforced in: `docs/OPERATIONS.md` (`nats-box`) \
   Pinned by: `tests/unit/test_docs_nats_cli_form.py` (`test_no_tracked_doc_runs_the_nats_cli_inside_the_nats_service`, `test_nats_service_image_is_the_cli_less_server_image`, `test_operations_dlq_section_uses_nats_box`)
 - **OPS-NATS-16.** The shared durable-consumer runtime (`run_durable_consumer`, issue
-  #1350; notifications and integration run on it, execution does not yet) makes one
+  #1350; notifications, integration, and reservations' activity consumer run on it,
+  execution does not yet) makes one
   start attempt inline and, when it leaves any durable not running, retries in a
   background task with no restart, by decision on #1593: the waits are
   `CONSUMER_START_RETRY_FIRST_SECONDS` (1) doubled each time up to
@@ -1667,7 +1731,8 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_warn_if_concurrency_exceeds_pool`) \
   Pinned by: `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_bounds_concurrency_to_k`, `test_run_tick_default_concurrency_is_sequential`, `test_concurrency_over_thread_pool_warns`, `test_concurrency_at_pool_size_does_not_warn`)
 - **OPS-POLL-7.** A poll reads the device and its template, then runs the driver's
-  `login`, `status`, and `logout` as the nil user: a read failure (a device inventory
+  `login`, `status`, and `logout` as the nil user, each run's initiator `health_poll`
+  (CFG-RUN-10): a read failure (a device inventory
   answered with `field_data_withheld` true included, which runs no driver,
   CFG-EXEC-17) or a failed `login` is `UNREACHABLE`, a failed `status` is `DEGRADED`, success is `HEALTHY`, and a failed or
   raising `logout` changes nothing. Success is judged by the driver result, not only the
@@ -2463,13 +2528,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` or `end` answers 5xx (issue #1523). \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_rbac_denial.py` (`test_non_admin_denied`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_rejects_inverted_window`, `test_build_report_span_over_max_raises`, `test_build_report_span_at_max_succeeds`, `test_build_report_span_guard_disabled_when_zero`); `services/reservations/tests/test_coverage_gaps.py` (`test_csv_report_inverted_window_returns_422`); `services/reservations/tests/test_report_utc_days.py` (`test_report_routes_answer_422_for_a_bound_with_no_utc_equivalent`, `test_report_routes_never_answer_5xx_for_extreme_bounds_seeded_sweep`); `services/reservations/tests/test_settings_bounds.py` (`test_a_value_outside_the_bound_stops_settings_from_loading`); `tests/integration/test_reporting.py` (`test_utilization_report_non_admin_forbidden`)
-- **OPS-REPORT-2.** A reservation counts for the hours it overlaps the window, clipped to
-  the window; one with no overlap is skipped. The report query loads only reservations
-  that end after the window's start and start before its end, in a status the user,
-  device, or fleet section counts; a zero-length reservation inside the window is loaded
-  and skipped. \
+- **OPS-REPORT-2.** A reservation counts for the hours from its `start_time` to its real
+  end, clipped to the window: the real end is the earlier of `end_time` and `ended_at`
+  (`reservations.md` RES-STATUS-4), or `end_time` when `ended_at` is null (issue #1938).
+  So a reservation released or cancelled early counts only up to that instant, and one
+  the sweep completed after its `end_time` counts no more than its booking. One with no
+  hours in the window, including one that ended at or before its own start or before
+  the window opens, is skipped: it adds nothing to any section, its reservation count
+  included, and never a negative number. Every section takes these hours: user, device
+  (reserved and transit), topology type, day, group, purpose, and fleet. The report query
+  loads only reservations whose booked window ends after the window's start and starts
+  before its end, in a status the user, device, or fleet section counts; a zero-length
+  reservation inside the window, and one whose real end makes it zero, is loaded and
+  skipped. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_build_report_clamps_window`, `test_build_report_skips_zero_hours`); `services/reservations/tests/test_reporting_edges.py` (`test_build_report_clips_hours_to_window`, `test_a_row_with_no_overlap_is_skipped`, `test_the_report_query_loads_only_rows_that_overlap_the_window`, `test_the_report_query_loads_only_the_statuses_a_section_counts`); `services/reservations/tests/test_report_real_end.py` (`test_a_reservation_counts_to_the_earlier_of_its_booked_and_real_end`, `test_every_section_counts_an_early_release_to_its_real_end`, `test_the_report_route_counts_an_early_release_to_its_real_end`); `services/reservations/tests/test_reservation_status_cas_live_pg.py` (`test_the_report_counts_an_ended_at_written_at_an_offset_as_its_instant`); `tests/integration/test_reporting.py` (`test_an_early_release_counts_to_its_real_end_in_the_report`)
 - **OPS-REPORT-3.** Without `status`, the user, device, topology type, day, group, and
   purpose sections count only `COMPLETED` reservations and the fleet section counts
   `ACTIVE` and `COMPLETED`; a given `status` list applies to every section. \
@@ -2480,7 +2553,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `start` and `end` may carry any UTC offset, and a value without one is UTC (never the
   host's zone): both routes convert the bounds to UTC before anything reads them, and
   the split converts on its own, so its slices are positive, contiguous, and sum to the
-  overlap, the day hours sum to `total_hours` within the four-decimal rounding of each
+  hours OPS-REPORT-2 counts, the day hours sum to `total_hours` within the four-decimal rounding of each
   value (each day bucket and the total are rounded on their own), and the report echoes
   the window in UTC (issue #1523). The split also holds on the first and the last
   representable UTC day: a slice on 9999-12-31 runs to the window's end, and a day
@@ -2534,27 +2607,44 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   deleted device stays only in the device section. The fleet section lists its devices
   by `utilization_pct` (rounded to two decimals), highest first, then by `name` in code
   point order; devices equal in both keep inventory's order. The device fetch stops after
-  a page shorter than 500, or, when inventory's `total` is a JSON integer (a number
-  written without a fraction or exponent; a boolean reads as 1 or 0), after the page
-  that brings the devices held to at least `total`; any other `total` is ignored. So a
-  fleet whose size is an exact multiple of 500, reported in `total`, takes no extra
-  request. The fetch asks for at most 200 pages (100,000 devices); when the 200th page is
-  full and does not reach a JSON integer `total`, the fleet is null as if inventory
-  could not answer. \
+  a page shorter than 500, or, when the page carries a `total`, after the page that
+  brings the devices held to at least `total`; with no `total` only the short page stops
+  it. A `total` that is present must be a non-negative JSON integer (a number written
+  without a fraction or exponent, at least 0, and not a boolean); any other (a boolean,
+  a negative number, `500.0`, a string, `null`) makes the page unusable (OPS-REPORT-11)
+  rather than end the walk early (issue #1977). So a fleet whose size is an exact
+  multiple of 500, reported in `total`, takes no extra request. The fetch asks for at
+  most 200 pages (100,000 devices); when the 200th page is full and does not reach
+  `total`, the fleet is null as if inventory could not answer. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or
-  is not an object holding an `items` list; entries inside a well-formed list stay
-  lenient (OPS-REPORT-10) (issue #1577). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`)
-- **OPS-REPORT-12.** `execution_run_count` is the number of driver runs started in the
-  window, read from execution with the caller's token, and null when execution cannot
-  answer, a 200 whose body does not parse or is not an object included (issue #1577). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`)
+  is not an object holding an `items` list, or holds a `total` that is not a
+  non-negative JSON integer (`herd_common.upstream_body.is_page_total`; issue #1977),
+  on any page; entries inside a well-formed list stay lenient (OPS-REPORT-10) (issue
+  #1577). Such a page is logged at WARNING with `action`
+  `fleet_inventory_answer_unusable` and the fixed `reason` only. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fetch_fleet_devices_none_on_non_200`, `test_fetch_fleet_devices_none_on_unreachable`, `test_report_route_fleet_null_when_inventory_unreachable`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`, `test_a_later_page_with_an_unusable_total_makes_the_fleet_unusable`, `test_a_full_page_with_an_unusable_total_nulls_the_fleet_through_the_routes`); `services/common/tests/test_upstream_body.py` (`test_only_a_non_negative_json_integer_is_a_page_total`)
+- **OPS-REPORT-12.** `execution_run_count` is the number of execution runs created in
+  the window (`created_at` at or after `start` and before `end`) whose initiator
+  (CFG-RUN-10) is neither `health_poll` nor `device_check`: execution's `total` for
+  `GET /runs` with `exclude_initiator=health_poll&exclude_initiator=device_check`. It
+  counts the runs a person, an API token, a scheduled apply, a retry, the wiring
+  consumer, or a dynamic instance started, and runs written before issue #1937 whose
+  initiator is `unknown`. `health_poll_run_count` is the number of runs the health poll
+  created in the window, the `total` for `initiator=health_poll`; device check runs are
+  in neither count. Both are read from execution with the caller's token, 5 seconds
+  each, asked at once, and each is null on its own when its read cannot be answered: no
+  token, a transport error, a non-200, a 200 whose body does not parse or is not an
+  object (issue #1577), or a `total` that is not an integer (a JSON number with a
+  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  `execution_run_count` as its "Execution runs" card and does not show the poll count
+  (issue #1937). \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`; anything else is
   422) as `text/csv` with an attachment name dated with the UTC dates of `start` and
@@ -3550,7 +3640,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | secrets exits with `SECRETS_KEK is not set`, `... is not valid base64`, or `... must decode to exactly 32 bytes` | missing or malformed key material | OPS-SECRET-15 |
 | secrets exits naming the key version | a stored key that unwraps under neither key | OPS-SECRET-16 |
 | a service logs that NATS is unavailable and starts without it | the NATS broker is unreachable at boot | OPS-NATS-1, OPS-NATS-16 |
-| a service refuses to load its settings, naming the setting and the bad entry, or the value below 2 | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
+| a service refuses to load its settings: for a bad `NATS_NAK_BACKOFF_SECONDS` entry naming the setting and the entry, for `NATS_ACK_WAIT_SECONDS` below 2 with `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which holds no value | a bad `NATS_NAK_BACKOFF_SECONDS` entry or `NATS_ACK_WAIT_SECONDS` below 2 | OPS-NATS-9, OPS-NATS-10 |
 | a service refuses to load its settings with `Input should be a valid string` at `nats_nak_backoff_seconds` | a `NATS_NAK_BACKOFF_SECONDS` in `config.json` that is a number, list, object, or boolean | OPS-NATS-17 |
 
 ## 10. Interactions with other services
@@ -3558,8 +3648,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
 | Out (every producer) | NATS | outbox relay publish, 10 s per message | deliver staged events | Fail safe: the row stays unpublished and is retried (OPS-OUTBOX-6, OPS-OUTBOX-7) |
-| Out (reservations, execution) | Postgres | `LISTEN herd_outbox_<schema>` on a dedicated connection | wake the relay | Logged and retried each tick; the tick still drains (OPS-OUTBOX-11) |
-| Out (every NATS user) | NATS | connect at startup | streams, consumers, relay | Startup finishes without NATS after a bounded first connect; reservations and execution do not connect later until a restart (OPS-NATS-1), notifications and integration retry in the background until they connect (OPS-NATS-16) |
+| Out (reservations, execution, inventory) | Postgres | `LISTEN herd_outbox_<schema>` on a dedicated connection | wake the relay | Logged and retried each tick; the tick still drains (OPS-OUTBOX-11) |
+| Out (every NATS user) | NATS | connect at startup | streams, consumers, relay | Startup finishes without NATS after a bounded first connect; reservations, execution, and inventory do not connect later until a restart (OPS-NATS-1), notifications and integration retry in the background until they connect (OPS-NATS-16) |
 | Out (execution) | inventory | `GET /devices/health-config` (internal token, 10 s) | poll registry | Fail safe: the previous registry is kept (OPS-POLL-2) |
 | Out (execution) | inventory | device and template reads per poll | what to poll and with which driver | The poll records `UNREACHABLE` (OPS-POLL-7) |
 | Out (execution) | the device's driver | `login`, `status`, `logout` in the sandbox | health check | Recorded as the poll's status (OPS-POLL-7) |
@@ -3571,7 +3661,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (reservations, report) | cabling | `POST /internal/forks/devices/batch` (internal token, 10 s, chunks of 500) | transit devices | Fail closed, a 200 of the wrong shape included: 503 (OPS-REPORT-8); a wrongly typed entry is skipped and logged (OPS-REPORT-7) |
 | Out (reservations, report) | inventory | `GET /devices` with the caller's token (10 s, paged by 500) | fleet section | Fail open: `fleet` null, or 503 for the fleet CSV (OPS-REPORT-11, OPS-REPORT-14) |
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
-| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s) | run count | Fail open: null (OPS-REPORT-12) |
+| Out (reservations, report) | execution | `GET /runs` with the caller's token (5 s), twice at once: `exclude_initiator=health_poll&exclude_initiator=device_check`, and `initiator=health_poll` | run count, health-poll run count | Fail open: each null on its own (OPS-REPORT-12) |
 | Out (config) | restarter | `POST /restart` on `herd-ctl` (720 s) | Save and Restart | Reported as one `errors` entry with a fixed sentence; the restarter's body is passed through only in the expected shape (OPS-CONFIG-24) |
 | Out (traefik) | socket-proxy, then Docker | `GET /_ping`, the version, the container list, an inspect of each container, and the event stream, over `herd-sock` | route discovery | A refused or failed read leaves the routes Traefik last built; its provider retries with backoff (OPS-GUARD-14) |
 | Out (restarter) | Docker | the container list (10 s) and one restart per container (60 s each) over the host socket | Save and Restart | Reported in `errors` by exception class; nothing restarted when the project is unset (OPS-CONFIG-13, OPS-CONFIG-16, OPS-CONFIG-28) |
@@ -3593,14 +3683,14 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `CONFIG_LOGIN_MAX_ATTEMPTS` (config) | `20` | Failed config logins across all sources, within the lockout window, that make every source wait (OPS-CONFIG-22) |
 | `CONFIG_LOGIN_LOCKOUT_SECONDS` (config) | `300` | The cross-source window and wait (OPS-CONFIG-22) |
 | `HERD_COMPOSE_PROJECT` (restarter) | set by compose from `COMPOSE_PROJECT_NAME`; not an `.env` setting | The compose project whose services a restart may touch; unset or blank refuses (OPS-CONFIG-13) |
-| `OUTBOX_RELAY_TICK_SECONDS` (reservations, execution) | `5.0` | Relay base cadence (OPS-OUTBOX-7); finite, at least `0.01`, bounded in `herd_common` (OPS-OUTBOX-15) |
-| `OUTBOX_BATCH_SIZE` (reservations, execution) | `100` | Rows per relay pass (OPS-OUTBOX-4); at least `1`, bounded in `herd_common` (OPS-OUTBOX-15) |
-| `OUTBOX_RETENTION_SECONDS` (reservations, execution) | `604800` | Age after which published rows are pruned (OPS-OUTBOX-8); finite, `0` to `62135596800`, bounded in `herd_common` (OPS-OUTBOX-15) |
+| `OUTBOX_RELAY_TICK_SECONDS` (reservations, execution, inventory) | `5.0` | Relay base cadence (OPS-OUTBOX-7); finite, at least `0.01`, bounded in `herd_common` (OPS-OUTBOX-15) |
+| `OUTBOX_BATCH_SIZE` (reservations, execution, inventory) | `100` | Rows per relay pass (OPS-OUTBOX-4); at least `1`, bounded in `herd_common` (OPS-OUTBOX-15) |
+| `OUTBOX_RETENTION_SECONDS` (reservations, execution, inventory) | `604800` | Age after which published rows are pruned (OPS-OUTBOX-8); finite, `0` to `62135596800`, bounded in `herd_common` (OPS-OUTBOX-15) |
 | `OUTBOX_WAKE_ON_WRITE` | `true` | Wake the relay on commit through Postgres notifications (OPS-OUTBOX-9) |
 | `NATS_URL` | `nats://nats:4222` | Broker address |
-| `NATS_STREAM_MAX_AGE_SECONDS` (reservations, execution) | `604800` | Retention of the owned streams; 0 means none; a whole number, `0` to `9223372036`, bounded in `herd_common` (OPS-NATS-3) |
-| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
-| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
+| `NATS_STREAM_MAX_AGE_SECONDS` (reservations, execution, inventory) | `604800` | Retention of the owned streams; 0 means none; a whole number, `0` to `9223372036`, bounded in `herd_common` (OPS-NATS-3) |
+| `NATS_NAK_BACKOFF_SECONDS` (execution, notifications, integration, reservations) | `1,5,15,60,120` | NAK delay schedule; the dev override pins `0,1,1,1,1` (OPS-NATS-9) |
+| `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration, reservations) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
 | `HEALTH_POLL_SCHEDULER_ENABLED` (execution) | `true` | Run the scheduler (OPS-POLL-1) |
 | `HEALTH_POLL_SCHEDULER_TICK_SECONDS` | `30` | Tick length; the poll floor (`inventory.md`, INV-POLL-2) |
 | `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` | `300` | Registry refresh period (OPS-POLL-2) |
@@ -3841,4 +3931,3 @@ None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REP
 - OPS-SET-9: settings read once at import.
 - OPS-OUTBOX-14: the relay does not republish an acknowledged event.
 - OPS-NATS-13: JetStream store durability under `make prod`.
-- OPS-NATS-15: reservations' declaration of `HERD_RESERVATIONS`.

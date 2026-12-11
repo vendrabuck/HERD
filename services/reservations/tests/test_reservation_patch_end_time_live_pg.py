@@ -273,6 +273,26 @@ async def _route_patch(session_factory, sc, rid, end_text):
         app.dependency_overrides.clear()
 
 
+def _extension_conflict(device, held_start: datetime, held_end: datetime) -> dict:
+    """The extension's 409 body: the sentence unchanged, and beside it (issue #1939) the
+    run of the booking that holds the device, as UTC instants read from timestamptz."""
+
+    def z(dt: datetime) -> str:
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+    return {
+        "detail": f"Time conflict: devices ['{device}'] already reserved in the extended window",
+        "conflicts": [
+            {
+                "device_id": str(device),
+                "free_at": z(held_end),
+                "free_at_is_lower_bound": False,
+                "busy": [{"start_time": z(held_start), "end_time": z(held_end)}],
+            }
+        ],
+    }
+
+
 @pytest.mark.parametrize("form", list(FORMS))
 async def test_overlapping_extension_is_refused_in_every_offset_form(session_factory, scope, form):
     sc, foreign_before = scope
@@ -286,11 +306,7 @@ async def test_overlapping_extension_is_refused_in_every_offset_form(session_fac
     resp = await _route_patch(session_factory, sc, mine, render(other_end, form))
 
     assert resp.status_code == 409, resp.text
-    assert resp.json() == {
-        "detail": (
-            f"Time conflict: devices ['{sc.device}'] already reserved in the extended window"
-        )
-    }
+    assert resp.json() == _extension_conflict(sc.device, other_start, other_end)
     assert await _window(session_factory, mine) == (start, end)
     assert await _window(session_factory, theirs) == (other_start, other_end)
     assert await _overlapping_pairs(session_factory, sc.device) == []
@@ -350,11 +366,7 @@ async def test_extension_into_a_booking_that_starts_at_the_old_end_is_refused(
     assert resp.status_code == status_code, resp.text
     payloads = await _updated_payloads(session_factory, mine)
     if status_code == 409:
-        assert resp.json() == {
-            "detail": (
-                f"Time conflict: devices ['{sc.device}'] already reserved in the extended window"
-            )
-        }
+        assert resp.json() == _extension_conflict(sc.device, end, end + other_length)
         assert payloads == []
     else:
         assert [(p["end_time_changed"], p["end_time"]) for p in payloads] == [(False, None)]

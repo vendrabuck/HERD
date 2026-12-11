@@ -376,7 +376,12 @@ async def test_run_driver_action_refuses_before_create_execution_run(monkeypatch
     async with TestSessionLocal() as db:
         with pytest.raises(HTTPException) as exc:
             await run_driver_action(
-                db, _device_data("Layer 3 Switch"), _template_data(), "configure", uuid.uuid4()
+                db,
+                _device_data("Layer 3 Switch"),
+                _template_data(),
+                "configure",
+                uuid.uuid4(),
+                initiator="user",
             )
     assert exc.value.status_code == 409
     assert exc.value.detail["error"] == "driver_cannot_configure"

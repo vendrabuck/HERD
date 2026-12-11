@@ -510,6 +510,7 @@ async def _seed_failed_run(input_params: dict) -> str:
             status="FAILED",
             user_id=uuid.UUID(ADMIN_PAYLOAD["sub"]),
             input_params=input_params,
+            initiator="user",
         )
         session.add(run)
         await session.commit()

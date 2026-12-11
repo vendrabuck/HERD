@@ -188,6 +188,21 @@ class ReservationUser(HerdUser):
             self._device_ids = [
                 d["id"] for d in devices if d["status"] == "AVAILABLE" and d.get("exclusive", True)
             ]
+            # Every listed device, whatever its status, for the availability task; the
+            # route takes at most 200 ids.
+            self._listed_device_ids = [d["id"] for d in devices][:200]
+        else:
+            self._listed_device_ids = []
+        # Reservations whose activity the read task asks for (issue #1944), from one
+        # admin list at start; the seed's reservations are among them.
+        self._activity_ids = []
+        resp = self._auth_get(
+            "/api/reservations/",
+            params={"all": "true", "limit": 50},
+            name="/api/reservations/ [all, start]",
+        )
+        if resp.status_code == 200:
+            self._activity_ids = [r["id"] for r in resp.json()["items"]]
 
     @task(3)
     def list_reservations(self):
@@ -204,6 +219,38 @@ class ReservationUser(HerdUser):
             },
             # One stats row, not one per time window (issue #1305).
             name="/api/reservations/calendar",
+        )
+
+    @task(2)
+    def check_availability(self):
+        """Ask whether every listed device is free over the coming week (issue #1939):
+        at most two statements for the whole set, whatever the number of devices, the
+        conflict predicate and then, for the busy devices only, their holding windows
+        over the week widened by the duration cap on each side (RES-CONFLICT-7), never
+        a run of bookings past that span."""
+        if not self._listed_device_ids:
+            return
+        now = datetime.now(timezone.utc)
+        self._auth_post(
+            "/api/reservations/availability",
+            json={
+                "device_ids": self._listed_device_ids,
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(days=7)).isoformat(),
+            },
+            # One stats row, not one per time window (issue #1305).
+            name="/api/reservations/availability",
+        )
+
+    @task(1)
+    def read_activity(self):
+        """Read one reservation's activity through HERD (issue #1944): the ledger read
+        is one query for one reservation, under the concurrent load of the others."""
+        if not self._activity_ids:
+            return
+        self._auth_get(
+            f"/api/reservations/{random.choice(self._activity_ids)}/activity",
+            name="/api/reservations/[id]/activity",
         )
 
     @task(1)

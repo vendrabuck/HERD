@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -40,6 +40,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import { ReservationStatusTab } from "@/components/reservations/ReservationStatusTab";
+import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 import type { Reservation } from "@/types/reservation.types";
 
 const BASE: Reservation = {
@@ -221,5 +222,169 @@ describe("ReservationStatusTab", () => {
     fireEvent.click(screen.getByText("Save"));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Update failed"));
+  });
+});
+
+// Issue #1939: a later end is judged over the added span [old end, new end)
+// (RES-PATCH-4). While one is typed, the tab says which booked devices
+// another reservation holds in that span and when each is free again; a
+// refused extension names them in its toast. Times are computed with the
+// same toLocaleString and new Date(local) the tab uses, so any TZ passes.
+describe("ReservationStatusTab extension availability (issue #1939)", () => {
+  const FREE_AT = "2026-06-02T09:00:00Z";
+  const FREE_FROM = `free from ${new Date(FREE_AT).toLocaleString()}`;
+  // A local value one day after the stored end, in the viewer's zone.
+  const laterLocal = (() => {
+    const d = new Date(Date.parse(BASE.end_time) + 24 * 3600 * 1000);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  })();
+
+  function names() {
+    return http.get("/api/inventory/devices", () =>
+      HttpResponse.json({
+        items: [
+          { id: "d-1", name: "router-alpha" },
+          { id: "d-2", name: "router-beta" },
+        ],
+        total: 2,
+        skip: 0,
+        limit: 500,
+      }),
+    );
+  }
+
+  type Body = {
+    device_ids: string[];
+    start_time: string;
+    end_time: string;
+    exclude_reservation_id?: string;
+  };
+
+  it("asks over [old end, new end) for the booked devices and lists the busy one", async () => {
+    const bodies: Body[] = [];
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: id !== "d-2",
+            free_at: id === "d-2" ? FREE_AT : null,
+            free_at_is_lower_bound: false,
+            busy: id === "d-2" ? [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }] : [],
+          })),
+        });
+      }),
+    );
+    renderWithProviders(<ReservationStatusTab reservation={BASE} onUpdated={vi.fn()} />);
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(bodies).toHaveLength(0); // the stored end asks nothing
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: laterLocal } });
+
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() => expect(list.textContent).toBe(`router-betaBusy${FREE_FROM}`));
+    // Announced: the list is inside the polite status region.
+    expect(list.closest('[role="status"]')).not.toBeNull();
+    expect(bodies.at(-1)).toEqual({
+      device_ids: ["d-1", "d-2"],
+      start_time: "2026-06-02T00:00:00Z",
+      end_time: new Date(laterLocal).toISOString(),
+      exclude_reservation_id: BASE.id,
+    });
+    expect(screen.getByText("Save")).toBeEnabled();
+  });
+
+  // Issue #1968: the end's day typed digit by digit (1, then 12) passes through
+  // a later end the user never meant; only the settled end is asked about.
+  it("asks about a typed end once it has settled, never about the value a digit passed through", async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 0)));
+      }
+    };
+    const bodies: Body[] = [];
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        bodies.push(body);
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: true,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [],
+          })),
+        });
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      renderWithProviders(<ReservationStatusTab reservation={BASE} onUpdated={vi.fn()} />);
+      fireEvent.click(screen.getByText("Edit Schedule"));
+      // Both later than the stored end (2026-06-02), whatever the viewer's zone.
+      fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2026-06-05T12:00" } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS - 1));
+      await flush();
+      fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2026-06-15T12:00" } });
+      await act(() => vi.advanceTimersByTimeAsync(AVAILABILITY_SETTLE_MS - 1));
+      await flush();
+      expect(bodies).toHaveLength(0);
+      expect(screen.getByText("Checking availability...")).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await flush();
+      expect(bodies.map((b) => b.end_time)).toEqual([new Date("2026-06-15T12:00").toISOString()]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a refused extension's toast names each busy device and when it is free", async () => {
+    const sentence = "Time conflict: devices ['d-2'] already reserved in the extended window";
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+      ),
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          {
+            detail: sentence,
+            conflicts: [
+              {
+                device_id: "d-2",
+                free_at: FREE_AT,
+                free_at_is_lower_bound: true,
+                busy: [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderWithProviders(<ReservationStatusTab reservation={BASE} onUpdated={vi.fn()} />);
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: laterLocal } });
+    // A failed check is said and does not block the save.
+    await screen.findByText(/Could not check availability for this window\. Reservation not found/);
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `${sentence}\n⁨router-beta⁩: busy in this window, ${FREE_FROM} at the earliest`,
+      ),
+    );
   });
 });

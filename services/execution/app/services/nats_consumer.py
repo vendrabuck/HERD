@@ -35,6 +35,7 @@ from herd_common.retry import retry_with_backoff
 from sqlalchemy import select
 
 from app.config import settings
+from app.models.execution_run import RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
@@ -617,7 +618,9 @@ async def _run_recipe_step(
     recipe actions are auditable alongside physical provisioning. There is no
     device yet for a create, so device_id is the hypervisor id: the recipe acts
     on the hypervisor, and create and teardown runs group under it. Recipe steps
-    get the long recipe timeout, not the 30s driver default.
+    get the long recipe timeout, not the 30s driver default. The run's user is the
+    `user_id` given (the event's, the reservation owner) and its initiator is
+    `dynamic_instance` (CFG-RUN-10), so it does not read as a run that user started.
 
     The row's status follows the physical runs' rule (``driver_result_failed``,
     as in run_driver_action): a call that completed but returned a present,
@@ -649,6 +652,7 @@ async def _run_recipe_step(
         reservation_id,
         method_kwargs=method_kwargs,
         dedupe_key=dedupe_key,
+        initiator=RunInitiator.DYNAMIC_INSTANCE,
     )
     started = datetime.now(timezone.utc)
     try:
@@ -901,6 +905,32 @@ async def _fetch_recipe_deps(
     return template, hypervisor, secret
 
 
+async def _require_recipe_deps(
+    template_id: str, hypervisor_id: str | None, request_id, ctx: UpstreamReader
+) -> tuple[dict, dict, dict]:
+    """The create path's `_fetch_recipe_deps`: a missing resource is permanent.
+
+    `hypervisor_id` is the ledger row's when the request has one, read by that id
+    whatever the template names now (issue #1976), or None for the template's
+    current hypervisor. A missing template, hypervisor, or secret raises
+    PermanentEventError (DYN-CREATE-8, DYN-CREATE-9).
+    """
+    template, hypervisor, secret = await _fetch_recipe_deps(template_id, hypervisor_id, ctx)
+    if template is None:
+        raise PermanentEventError(f"template {template_id} not found for request {request_id}")
+    if hypervisor is None:
+        if hypervisor_id is None:
+            raise PermanentEventError(
+                f"hypervisor for template {template_id} not found for request {request_id}"
+            )
+        raise PermanentEventError(
+            f"hypervisor {hypervisor_id} of the ledger row not found for request {request_id}"
+        )
+    if secret is None:
+        raise PermanentEventError(f"hypervisor secret not found for request {request_id}")
+    return template, hypervisor, secret
+
+
 async def _destroy_orphaned_instance(
     db,
     hypervisor_uuid: uuid.UUID,
@@ -1077,6 +1107,9 @@ async def _provision_one_instance(
     the CREATING row is committed (returns None, nothing created, log action
     ``dynamic_instance_hypervisor_disabled``, issue #1033). A failed login,
     judged by ``recipe_session_succeeded``, is a failed create (issue #1027).
+    A request whose ledger row exists acts on the row's hypervisor, never the
+    template's current one, also when the row appeared after the first read
+    (issue #1976).
     """
     from app.services.driver_loader import DriverPackageError, load_driver
     from app.services.dynamic_instance_service import (
@@ -1105,17 +1138,19 @@ async def _provision_one_instance(
         if existing is not None and existing.status == "DESTROYED":
             return _refuse_resurrection(request_id)
 
-    template, hypervisor, secret = await _fetch_recipe_deps(template_id, None, ctx)
-    if template is None:
-        raise PermanentEventError(f"template {template_id} not found for request {request_id}")
-    if hypervisor is None:
-        raise PermanentEventError(
-            f"hypervisor for template {template_id} not found for request {request_id}"
-        )
-    if secret is None:
-        raise PermanentEventError(f"hypervisor secret not found for request {request_id}")
-
-    hypervisor_id = template.get("hypervisor_id")
+    # A ledger row names the hypervisor its instance was, or may have been,
+    # created on, and every recipe call for the row acts on that one (issue
+    # #1976): a redelivery after an admin pointed the template at another
+    # hypervisor must not create on the new one while teardown, which reads the
+    # row, destroys on the old one. Only a request with no row yet takes the
+    # template's current hypervisor. A row's hypervisor that is gone is the
+    # missing-config error below; one that is disabled is refused further down;
+    # neither falls back to the template's.
+    row_hypervisor_id = str(existing.hypervisor_id) if existing is not None else None
+    template, hypervisor, secret = await _require_recipe_deps(
+        template_id, row_hypervisor_id, request_id, ctx
+    )
+    hypervisor_id = row_hypervisor_id or str(uuid.UUID(str(template.get("hypervisor_id"))))
 
     # Insert (or reuse) the CREATING ledger row before any hypervisor action, so
     # a NAK mid-create leaves a row to retry against.
@@ -1127,6 +1162,14 @@ async def _provision_one_instance(
             return str(row.device_id)
         if row.status == "DESTROYED":
             return _refuse_resurrection(request_id)
+
+    if str(row.hypervisor_id) != hypervisor_id:
+        # A concurrent delivery inserted the row after the read above, while the
+        # template named another hypervisor: the row's still wins.
+        hypervisor_id = str(row.hypervisor_id)
+        template, hypervisor, secret = await _require_recipe_deps(
+            template_id, hypervisor_id, request_id, ctx
+        )
 
     # A disabled hypervisor is refused as the second line behind the booking's
     # check (issue #1033): an admin may disable it after the booking was taken.
@@ -1803,6 +1846,8 @@ async def _execute_dynamic_teardown(
 
 # System actor for consumer-driven execution runs: wiring_changed carries no acting
 # user (it is a reconcile, not a user action), so runs are attributed to the nil UUID.
+# Every run written under it carries initiator `wiring` (CFG-RUN-10); the nil UUID
+# alone does not tell a wiring run from a health poll's.
 WIRING_SYSTEM_USER = uuid.UUID(int=0)
 
 
@@ -2291,6 +2336,7 @@ async def _apply_wiring_pairs(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -2408,6 +2454,7 @@ async def _apply_wiring_pairs(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
@@ -2500,6 +2547,7 @@ async def _apply_one_port_action(
         port_a,
         port_b,
         method_kwargs=port_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -2713,6 +2761,7 @@ async def _run_vlan_definition_op(
             redacted,
             res_uuid,
             method_kwargs=method_kwargs,
+            initiator=RunInitiator.WIRING,
         )
         started = datetime.now(timezone.utc)
         login_ok, login_attempts, login_err, _lr = await _run_driver_with_retry(
@@ -3615,6 +3664,7 @@ async def _apply_l2_memberships(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -3718,6 +3768,7 @@ async def _apply_l2_memberships(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
@@ -3811,6 +3862,7 @@ async def _undo_lost_join(
         res_uuid,
         port,
         method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, _attempts, err, result = await _run_driver_with_retry(
@@ -3927,6 +3979,7 @@ async def _apply_one_vlan_action(
         res_uuid,
         port,
         method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -4651,6 +4704,7 @@ async def _drive_l3_route(
         ident_a,
         ident_b,
         method_kwargs=route_kwargs,
+        initiator=RunInitiator.WIRING,
     )
     op_started = datetime.now(timezone.utc)
     ok, attempts, err, result = await _run_driver_with_retry(
@@ -5050,6 +5104,7 @@ async def _apply_l3_adjacency(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             login_started = datetime.now(timezone.utc)
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
@@ -5130,6 +5185,7 @@ async def _apply_l3_adjacency(
                 WIRING_SYSTEM_USER,
                 redacted,
                 res_uuid,
+                initiator=RunInitiator.WIRING,
             )
             logout_started = datetime.now(timezone.utc)
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(

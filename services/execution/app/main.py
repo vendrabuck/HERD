@@ -45,9 +45,13 @@ async def _ensure_health_stream(app: FastAPI) -> None:
     config is a no-op. Non-fatal so the service still boots: with no NATS
     connection it returns at once, and a failed ensure is logged. The health
     scheduler never publishes; it stages transition events in the outbox, and
-    they wait there unpublished while the relay has no connection, or are
-    retried every relay tick while a publish fails (for example while the
-    stream is missing).
+    they wait there unpublished while the relay has no connection. While the
+    stream is missing, a health event's publish fails; the relay publishes the
+    outbox oldest row first and ends its pass at a failed publish
+    (`herd_common.outbox._publish_pending`), so it stops at the oldest
+    unpublished health event, retries it every tick, and every execution event
+    staged after it, the `device.activity` events on `herd.execution.activity`
+    included, waits behind it until the stream exists.
     """
     nc = getattr(app.state, "nats", None)
     if nc is None:
@@ -65,9 +69,46 @@ async def _ensure_health_stream(app: FastAPI) -> None:
         # Class name only, never the exception text (issue #1418, OPS-NATS-4).
         logger.warning(
             "JetStream stream HERD_HEALTH could not be created or updated (%s); the "
-            "connection is kept, so health events publish if the stream exists, and "
-            "while it is missing they wait in the outbox and the relay retries them "
-            "every tick",
+            "connection is kept; while the stream is missing, the outbox relay stops at "
+            "the oldest unpublished health event and retries it every tick, and every "
+            "later execution event, activity events included, waits behind it",
+            type(exc).__name__,
+        )
+
+
+async def _ensure_execution_stream(app: FastAPI) -> None:
+    """Create or update the HERD_EXECUTION stream (`herd.execution.*`) if NATS is up.
+
+    Execution owns it (issue #1944, OPS-NATS-18): a counted run stages its
+    `device.activity` event on `herd.execution.activity` in the run row's transaction,
+    and the outbox relay publishes it here for reservations' activity consumer. The
+    same max age as HERD_HEALTH. Idempotent and non-fatal exactly as
+    `_ensure_health_stream`: with no connection it returns at once, and a failed ensure
+    is logged by class name. While the stream is missing, an activity event's publish
+    fails; the relay publishes the outbox oldest row first and ends its pass at a failed
+    publish (`herd_common.outbox._publish_pending`), so it stops at the oldest
+    unpublished activity event, retries it every tick, and every execution event
+    staged after it waits behind it until the stream exists.
+    """
+    nc = getattr(app.state, "nats", None)
+    if nc is None:
+        return
+    try:
+        js = nc.jetstream()
+        await ensure_stream(
+            js,
+            name="HERD_EXECUTION",
+            subjects=["herd.execution.*"],
+            max_age_seconds=settings.nats_stream_max_age_seconds,
+        )
+        logger.info("JetStream stream HERD_EXECUTION ready")
+    except Exception as exc:
+        # Class name only, never the exception text (issue #1418, OPS-NATS-4).
+        logger.warning(
+            "JetStream stream HERD_EXECUTION could not be created or updated (%s); the "
+            "connection is kept; while the stream is missing, the outbox relay stops at "
+            "the oldest unpublished activity event and retries it every tick, and every "
+            "later execution event waits behind it",
             type(exc).__name__,
         )
 
@@ -185,6 +226,7 @@ async def _start_consumer_and_streams(app: FastAPI) -> bool:
     """
     started = await start_nats_consumer(app)
     await _ensure_health_stream(app)
+    await _ensure_execution_stream(app)
     await _ensure_dlq_stream(app)
     return started
 

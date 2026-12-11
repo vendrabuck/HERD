@@ -4,9 +4,9 @@ version = "0.8.0.dev0"
 description = "HERD Reservations Service"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.2",
     "uvicorn[standard]>=0.55.0",
-    "sqlalchemy[asyncio]>=2.1.9",
+    "sqlalchemy[asyncio]>=2.1.10",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",
     "pydantic-settings>=2.3.0",

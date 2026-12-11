@@ -1,8 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import { CanceledError } from "axios";
 import toast from "react-hot-toast";
 import type {
+  AvailabilityRequest,
+  AvailabilityResponse,
   CalendarQueryParams,
+  DeviceAvailability,
   ForkCanvasDraftResult,
   ForkConflictDetail,
   ForkDeviceNotMemberDetail,
@@ -12,6 +16,7 @@ import type {
   ForkSaveResult,
   ForkVersionDetail,
   ForkVersionRestoreResult,
+  LongRunningDeclaration,
   PurposeBackfillResponse,
   PurposeCategoriesResponse,
   PurposeClassifyResponse,
@@ -28,7 +33,7 @@ import type {
 } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
-import apiClient from "./client";
+import apiClient, { withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import {
@@ -43,6 +48,7 @@ import {
 import {
   errorDetail,
   hasFields,
+  isInstantString,
   isInvalidRoute,
   isListOf,
   isOptionalString,
@@ -271,6 +277,203 @@ export function useUpdateReservation() {
     // read again without waiting (issue #1799).
     onSuccess: (updated) => {
       queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
+  });
+}
+
+// --- Availability over a window (issue #1939, RES-AVAIL-1 to RES-AVAIL-7) ----
+
+/** The most `device_ids` one POST /reservations/availability takes (RES-AVAIL-1). */
+export const AVAILABILITY_MAX_DEVICES = 200;
+
+/**
+ * The client-side limit on one availability check (issue #1971): the bound of
+ * the refresh, login, and canvas batch calls. The API client has no timeout of
+ * its own, so without this a request that never answers would leave the
+ * dialog checking for as long as it stays open.
+ */
+export const AVAILABILITY_TIMEOUT_MS = 15000;
+
+const isRun = (run: unknown) =>
+  hasFields(run, { start_time: isInstantString, end_time: isInstantString });
+
+/**
+ * True for an availability answer the dialogs can render: a `start_time` and
+ * an `end_time` that name instants, and a `devices` list whose every entry has
+ * a string `device_id`, booleans `exclusive`, `free`, and
+ * `free_at_is_lower_bound`, a `free_at` that is null or names an instant, and
+ * a `busy` list of runs whose times name instants. Extra keys (an admin's
+ * `reservation_ids`) are not looked at and never rendered.
+ */
+export function isAvailabilityResponse(data: unknown): data is AvailabilityResponse {
+  return hasFields(data, {
+    start_time: isInstantString,
+    end_time: isInstantString,
+    devices: (list) =>
+      isListOf(list, (entry) =>
+        hasFields(entry, {
+          device_id: isString,
+          exclusive: (v) => typeof v === "boolean",
+          free: (v) => typeof v === "boolean",
+          free_at: (v) => v === null || isInstantString(v),
+          free_at_is_lower_bound: (v) => typeof v === "boolean",
+          busy: (runs) => isListOf(runs, isRun),
+        }),
+      ),
+  });
+}
+
+/**
+ * True when `devices` holds exactly one entry for each id of `asked` (whose
+ * ids are distinct): none left out, none added, none twice.
+ */
+export function answersEachAskedDevice(devices: DeviceAvailability[], asked: string[]): boolean {
+  // As many entries as ids, and every id among them: so none is left out,
+  // none is added, and none is named twice.
+  const answered = new Set(devices.map((d) => d.device_id));
+  return devices.length === asked.length && asked.every((id) => answered.has(id));
+}
+
+/**
+ * Asks POST /reservations/availability about every distinct device of
+ * `request`, in requests of at most AVAILABILITY_MAX_DEVICES ids each (the
+ * route's bound), and answers one entry per device across them, in request
+ * order. Every request must answer: one that fails fails the read, so part of
+ * an answer is never shown as the whole. An answer that is not the expected
+ * shape, or that does not hold exactly one entry per device it was asked
+ * about, fails the read too, which the dialogs show as a check that could not
+ * be made, never as a free device. A read that has not answered within
+ * AVAILABILITY_TIMEOUT_MS, or whose `signal` fires, fails as one that got no
+ * answer.
+ */
+export async function fetchAvailability(
+  request: AvailabilityRequest,
+  signal?: AbortSignal,
+): Promise<DeviceAvailability[]> {
+  const ids = [...new Set(request.device_ids)];
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += AVAILABILITY_MAX_DEVICES) {
+    chunks.push(ids.slice(i, i + AVAILABILITY_MAX_DEVICES));
+  }
+  // One bound over the whole read (issue #1971): its requests are sent side by
+  // side, so a read that has not answered within AVAILABILITY_TIMEOUT_MS, or
+  // whose `signal` fired (a superseded query), aborts every request of it and
+  // fails as a request that got no answer. The wait is raced with the abort as
+  // in `hydrateCanvasNodes`: a request that got a 401 waits on the token
+  // refresh, which the signal does not reach. The race rejects with a
+  // CanceledError, the error an aborted axios request rejects with, so
+  // `loadFailureDetail` says the server did not answer.
+  const answers = await withClientTimeout(
+    AVAILABILITY_TIMEOUT_MS,
+    (bound) =>
+      Promise.race([
+        Promise.all(
+          chunks.map(async (device_ids) => {
+            const resp = await apiClient.post<unknown>(
+              "/reservations/availability",
+              { ...request, device_ids },
+              { signal: bound },
+            );
+            if (
+              !isAvailabilityResponse(resp.data) ||
+              !answersEachAskedDevice(resp.data.devices, device_ids)
+            ) {
+              throw new Error("Unusable availability answer");
+            }
+            return resp.data.devices;
+          }),
+        ),
+        new Promise<never>((_, reject) => {
+          const fail = () => reject(new CanceledError());
+          if (bound.aborted) fail();
+          else bound.addEventListener("abort", fail, { once: true });
+        }),
+      ]),
+    signal,
+  );
+  return answers.flat();
+}
+
+/**
+ * The availability of `request`'s devices over its window, or no request at
+ * all while `request` is null (a dialog with no complete window, or no device
+ * to ask about). Keyed under `["reservations"]`, so every reservation
+ * mutation reads it again. Not retried: every failure it can meet (a 403,
+ * 404, 422, or 503 of RES-AVAIL, or no answer) is the same on a second try,
+ * and the dialog offers Retry. The query's signal reaches the requests, so a
+ * request whose query lost its last observer (a dialog that moved on to
+ * another window or device set, or closed) is aborted. The previous answer is
+ * kept as placeholder data while the next window or device set is asked
+ * about: Edit devices keeps it on its rows, and `WindowAvailability` shows its
+ * checking line instead.
+ */
+export function useAvailability(request: AvailabilityRequest | null) {
+  return useQuery({
+    queryKey: ["reservations", "availability", request],
+    queryFn: ({ signal }) => fetchAvailability(request!, signal),
+    enabled: request !== null && request.device_ids.length > 0,
+    retry: false,
+    placeholderData: keepPreviousData,
+  });
+}
+
+// --- The holder's long-running test declaration (issue #1943) ---------------
+// Owner only, PENDING or ACTIVE only (RES-LONGRUN-1, RES-LONGRUN-2). Each answer
+// is the stored reservation, written into the reservation's own cache entry
+// before the mutation settles, so the detail modal shows it (and the Clear it
+// offers is gone after a clear) while the lists are read again without waiting.
+
+async function declareLongRunning({
+  id,
+  note,
+}: {
+  id: string;
+  note: string | null;
+}): Promise<Reservation> {
+  const body: LongRunningDeclaration = { note };
+  const resp = await apiClient.put<Reservation>(`/reservations/${id}/long-running`, body);
+  return resp.data;
+}
+
+async function clearLongRunning(id: string): Promise<Reservation> {
+  const resp = await apiClient.delete<Reservation>(`/reservations/${id}/long-running`);
+  return resp.data;
+}
+
+export const LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT =
+  "No usable answer came back, so the long-running test may have been cleared. Check the list before trying again.";
+
+export function useDeclareLongRunning() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: declareLongRunning,
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+      toast.success("Long-running test saved");
+    },
+    onError: (err) => {
+      toast.error(errorDetail(err, "Failed to save the long-running test"));
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
+  });
+}
+
+export function useClearLongRunning() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: clearLongRunning,
+    onSuccess: (updated) => {
+      queryClient.setQueryData<Reservation>(["reservations", updated.id], updated);
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+      toast.success("Long-running test cleared");
+    },
+    // The route answers its 401 and 422 before its one UPDATE, a 409 or 404 after
+    // it only when the UPDATE changed nothing, and has no 503 of its own, so the
+    // shared removal rule holds (issue #1782).
+    onError: (err) => {
+      toastRemovalFailure(err, LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT, "Failed to clear the long-running test");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });

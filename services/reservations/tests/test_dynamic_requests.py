@@ -1190,7 +1190,7 @@ async def test_restart_backstop_skips_row_activated_concurrently():
     )
     real_claim = svc._claim_provision_transition
 
-    async def racing_claim(db, reservation_id, new_status):
+    async def racing_claim(db, reservation_id, new_status, *, ended_at=None):
         # The competing in-process activation wins the row first: commit ACTIVE,
         # then run the real CAS, which now matches zero PENDING_PROVISION rows.
         await db.execute(
@@ -1200,7 +1200,7 @@ async def test_restart_backstop_skips_row_activated_concurrently():
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return await real_claim(db, reservation_id, new_status)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
 
     p1, p2, p3, p4 = _patch_expiration_inventory()
     # The cycle calls the name bound into the expiration module at import time,
@@ -1256,7 +1256,9 @@ async def test_claim_provision_transition_is_single_winner():
         first = await _claim_provision_transition(session, rid, ReservationStatus.ACTIVE)
         await session.commit()
     async with TestSessionLocal() as session:
-        second = await _claim_provision_transition(session, rid, ReservationStatus.FAILED)
+        second = await _claim_provision_transition(
+            session, rid, ReservationStatus.FAILED, ended_at=datetime.now(timezone.utc)
+        )
         await session.commit()
     assert first is True
     assert second is False
@@ -1277,7 +1279,7 @@ async def test_success_callback_loses_race_to_backstop_is_clean_noop(internal_cl
 
     real_claim = svc._claim_provision_transition
 
-    async def racing_claim(db, reservation_id, new_status):
+    async def racing_claim(db, reservation_id, new_status, *, ended_at=None):
         # Simulate the backstop winning the row between the callback's read and
         # its conditional write: commit FAILED first, then run the real CAS,
         # which now matches zero rows.
@@ -1288,7 +1290,7 @@ async def test_success_callback_loses_race_to_backstop_is_clean_noop(internal_cl
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return await real_claim(db, reservation_id, new_status)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
 
     fork_mock = AsyncMock()
     dyn_device = str(uuid.uuid4())
@@ -1330,7 +1332,7 @@ async def test_backstop_loses_race_to_success_callback_is_clean_noop():
 
     real_claim = expmod._claim_provision_transition
 
-    async def racing_claim(db, reservation_id, new_status):
+    async def racing_claim(db, reservation_id, new_status, *, ended_at=None):
         # Simulate a success callback activating this row between the backstop's
         # SELECT and its conditional write.
         await db.execute(
@@ -1340,7 +1342,7 @@ async def test_backstop_loses_race_to_success_callback_is_clean_noop():
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return await real_claim(db, reservation_id, new_status)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
 
     update_mock = AsyncMock()
     p1, p2, p3, p4 = _patch_expiration_inventory(update_mock=update_mock)

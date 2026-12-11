@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import {
   useCreateReservation,
@@ -6,13 +6,16 @@ import {
   topologyRoutingIntentInvalidDetail,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
+import { useAllDeviceNames } from "@/api/inventory";
 import { useAIStatus } from "@/api/ai";
 import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
-import { errorDetail } from "@/lib/errors";
+import { errorDetail, windowConflictDetail, type WindowConflictDetail } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
-import type { DynamicRequestSpec } from "@/types/reservation.types";
+import { createAvailabilityRequest } from "@/lib/availability";
+import type { DeviceAvailability, DynamicRequestSpec } from "@/types/reservation.types";
+import { BusyDeviceList, WindowAvailability } from "./WindowAvailability";
 import type { InvalidRoute } from "@/types/topology.types";
 
 // Mirrors the backend cap: ReservationCreate.dynamic_requests has max_length=50.
@@ -21,6 +24,18 @@ const MAX_DYNAMIC_REQUESTS = 50;
 export interface DynamicEntry {
   templateId: string;
   count: number;
+}
+
+/** A refused device of a window-conflict 409, in the shape the busy list renders. */
+function refusedAsBusy(conflict: WindowConflictDetail): DeviceAvailability[] {
+  return conflict.conflicts.map((c) => ({
+    device_id: c.device_id,
+    exclusive: true,
+    free: false,
+    free_at: c.free_at,
+    free_at_is_lower_bound: c.free_at_is_lower_bound,
+    busy: c.busy,
+  }));
 }
 
 function clampCount(raw: number): number {
@@ -110,6 +125,24 @@ export function CreateReservationModal({
 
   const topSuggestions = suggestion?.distribution.slice(0, 3) ?? [];
 
+  // Issue #1939: once both times make a window, ask whether the selected
+  // devices are booked in it and list each busy one with when it is free
+  // again. The answer is advice: a failed check never blocks Create, since
+  // the server judges the booking. A create the server still refuses for the
+  // window (a booking made meanwhile) shows the refused devices instead, until
+  // the window or the devices change.
+  const { data: deviceNames } = useAllDeviceNames({ enabled: open && deviceIds.length > 0 });
+  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  const availabilityRequest = useMemo(
+    () => createAvailabilityRequest(open, deviceIds, startTime, endTime),
+    [open, deviceIds, startTime, endTime],
+  );
+  const requestKey = JSON.stringify(availabilityRequest);
+  const [refused, setRefused] = useState<{ key: string; conflict: WindowConflictDetail } | null>(
+    null,
+  );
+  const refusedNow = refused && refused.key === requestKey ? refused.conflict : null;
+
   const totalDynamic = dynamicEntries.reduce((sum, e) => sum + e.count, 0);
   const overCap = totalDynamic > MAX_DYNAMIC_REQUESTS;
   const hasResources = deviceIds.length > 0 || totalDynamic > 0;
@@ -187,6 +220,18 @@ export function CreateReservationModal({
         // problem plus one duplicate note overstates the count.
         const count = routingIntentInvalid.invalid_routes.filter(isBlockingRouteProblem).length;
         toast.error(`Reservation refused: routing intent has ${count} problem${count === 1 ? "" : "s"}`);
+        return;
+      }
+      // Issue #1939: the window conflict lists each refused device with when
+      // it is free again, in the dialog; an older server's plain 409 has no
+      // list and keeps the sentence toast below.
+      const conflict = windowConflictDetail(err);
+      if (conflict) {
+        setRefused({ key: requestKey, conflict });
+        const count = conflict.conflicts.length;
+        toast.error(
+          `Reservation refused: ${count} device${count === 1 ? " is" : "s are"} booked in this window`,
+        );
         return;
       }
       // Review fix F8 (issue #34): the old hand-extraction here passed an
@@ -292,6 +337,26 @@ export function CreateReservationModal({
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
+
+        {refusedNow && (
+          <div role="alert">
+            <BusyDeviceList
+              devices={refusedAsBusy(refusedNow)}
+              nameOf={nameOf}
+              heading="Not created: booked in this window"
+              className="border-red-200 bg-red-50"
+            />
+          </div>
+        )}
+        {/* Stays mounted while a refusal is shown, asking nothing then, so the
+            window typed after a refusal waits for the pause like any other
+            change (issue #1968); keyed on `open`, so a dialog that opens with
+            a complete window asks at once. */}
+        <WindowAvailability
+          key={open ? "open" : "closed"}
+          request={refusedNow ? null : availabilityRequest}
+          nameOf={nameOf}
+        />
 
         <div>
           <label htmlFor="res-purpose" className="block text-sm font-medium text-gray-700 mb-1">

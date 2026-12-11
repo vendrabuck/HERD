@@ -1,9 +1,13 @@
 """Periodic device health-polling loop (ROADMAP #13 iter 1).
 
 Reuses the driver login/status/logout sequence that on-demand
-POST /device-check already runs. Each poll writes three ExecutionRun
-rows (one per driver action) and updates a single device_health_status
-row with the latest snapshot and the scheduler's bookkeeping.
+POST /device-check already runs. A poll writes one ExecutionRun row per
+driver action it runs, each with initiator `health_poll`: three when login
+succeeds (login, status, logout), one when login fails, and none when the
+device or its template cannot be read, a device answered with its field_data
+withheld included (`fire_poll`, OPS-POLL-7). It updates
+a single device_health_status row with the latest snapshot and the
+scheduler's bookkeeping.
 
 The scheduler refreshes its "which devices to poll" registry from
 inventory's /devices/health-config endpoint every
@@ -54,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.models.device_health_status import DeviceHealthStatus
+from app.models.execution_run import RunInitiator
 from app.models.outbox import OutboxEvent
 from app.services.execution_service import (
     fetch_device,
@@ -558,7 +563,12 @@ async def fire_poll(
     if device_data and template_data:
         async with session_factory() as run_session:
             login_run = await run_driver_action(
-                run_session, device_data, template_data, "login", SYSTEM_POLL_USER_ID
+                run_session,
+                device_data,
+                template_data,
+                "login",
+                SYSTEM_POLL_USER_ID,
+                initiator=RunInitiator.HEALTH_POLL,
             )
             last_run_id = login_run.id
             if login_run.status != "SUCCESS":
@@ -566,7 +576,12 @@ async def fire_poll(
                 poll_failed = True
             else:
                 status_run = await run_driver_action(
-                    run_session, device_data, template_data, "status", SYSTEM_POLL_USER_ID
+                    run_session,
+                    device_data,
+                    template_data,
+                    "status",
+                    SYSTEM_POLL_USER_ID,
+                    initiator=RunInitiator.HEALTH_POLL,
                 )
                 last_run_id = status_run.id
                 if status_run.status == "SUCCESS" and not status_output_says_unreachable(
@@ -585,6 +600,7 @@ async def fire_poll(
                         template_data,
                         "logout",
                         SYSTEM_POLL_USER_ID,
+                        initiator=RunInitiator.HEALTH_POLL,
                     )
                 except Exception:
                     logger.warning(

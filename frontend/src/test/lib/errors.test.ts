@@ -156,6 +156,27 @@ describe("errorDetail and detailText shapes (issue #1314)", () => {
       expect(text).toBe(long);
     }
   });
+
+  it("shows a window conflict's sentence whatever the conflicts list beside it holds (issue #1939)", () => {
+    const sentence =
+      "Time conflict: devices ['5d1c7d62-0a43-4b52-9d52-0f6f1f0c9f3a'] already reserved in the requested window";
+    const err = {
+      response: {
+        status: 409,
+        data: {
+          detail: sentence,
+          conflicts: [
+            {
+              device_id: "5d1c7d62-0a43-4b52-9d52-0f6f1f0c9f3a",
+              free_at: "2030-01-07T12:00:00Z",
+              busy: [{ start_time: "2030-01-07T10:00:00Z", end_time: "2030-01-07T12:00:00Z" }],
+            },
+          ],
+        },
+      },
+    };
+    expect(errorDetail(err, FALLBACK)).toBe(sentence);
+  });
 });
 
 const DETAIL: TopologyUnconnectableDetail = {

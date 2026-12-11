@@ -277,3 +277,155 @@ def test_a_wrongly_typed_field_is_the_fixed_400(server, path, payload):
     status, _, answer = _post_json(server, path, payload)
     assert status == 400
     assert json.loads(answer)["error"]["message"] == "the body is not a valid request"
+
+
+_DEVICE = "11111111-2222-3333-4444-555555555555"
+_UNPAIRED = {
+    "/v1/messages": {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_device", "input": {}},
+                ],
+            },
+            {"role": "user", "content": "and now?"},
+        ],
+        "tools": [{"name": "get_device", "input_schema": {}}],
+    },
+    "/v1/chat/completions": {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": "a",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_device"}}
+                ],
+            },
+            {"role": "user", "content": "and now?"},
+        ],
+        "tools": [{"type": "function", "function": {"name": "get_device"}}],
+    },
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (
+            "/v1/messages",
+            {
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": ai_mock.UNPAIRED_DETAIL},
+            },
+        ),
+        (
+            "/v1/chat/completions",
+            {
+                "error": {
+                    "message": ai_mock.UNPAIRED_DETAIL,
+                    "type": "invalid_request_error",
+                    "code": None,
+                }
+            },
+        ),
+    ],
+    ids=["anthropic", "openai"],
+)
+def test_an_unpaired_history_is_a_400_in_the_providers_error_shape(
+    server, caplog, path, expected, stream
+):
+    """A reply stored with its unanswered call, resent: the status and error type the
+    real API gives an invalid request, with the fixed detail, before any script."""
+    payload = dict(_UNPAIRED[path], stream=stream)
+    with caplog.at_level("INFO", logger="ai_mock"):
+        status, headers, body = _post_json(server, path, payload)
+    assert status == 400
+    assert headers["content-type"] == "application/json"
+    assert json.loads(body) == expected
+    records = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    assert records == [f"POST {path} 400 script=unpaired"]
+
+
+@pytest.mark.parametrize(
+    "path,choice",
+    [("/v1/messages", {"type": "none"}), ("/v1/chat/completions", "none")],
+    ids=["anthropic", "openai"],
+)
+def test_tools_offered_with_a_tool_choice_of_none_get_the_plain_answer(server, path, choice):
+    tools = _UNPAIRED[path]["tools"]
+    payload = {
+        "messages": [_user(f"herd-ai-mock:read {_DEVICE}")],
+        "tools": tools,
+        "tool_choice": choice,
+    }
+    status, _, body = _post_json(server, path, payload)
+    assert status == 200
+    answer = json.loads(body)
+    if path == "/v1/messages":
+        assert answer["content"] == [{"type": "text", "text": ai_mock.PLAIN_ANSWER}]
+        assert answer["stop_reason"] == "end_turn"
+    else:
+        assert answer["choices"][0]["message"] == {
+            "role": "assistant",
+            "content": ai_mock.PLAIN_ANSWER,
+        }
+
+
+def test_end_with_call_streams_a_call_under_end_turn(server):
+    payload = {
+        "stream": True,
+        "messages": [_user(f"herd-ai-mock:end-with-call {_DEVICE}")],
+        "tools": _UNPAIRED["/v1/messages"]["tools"],
+    }
+    status, _, body = _post_json(server, "/v1/messages", payload)
+    assert status == 200
+    frames = [json.loads(f.split("data: ", 1)[1]) for f in body.decode().split("\n\n") if f]
+    starts = [f["content_block"]["type"] for f in frames if f["type"] == "content_block_start"]
+    assert starts == ["text", "tool_use"]
+    [delta] = [f for f in frames if f["type"] == "message_delta"]
+    assert delta["delta"]["stop_reason"] == "end_turn"
+
+
+def test_a_refused_forced_choice_is_the_documented_400(server, caplog):
+    """Issue #1950: an Anthropic forced choice whose question asks for it is refused
+    with the status, error type, and message Anthropic documents for a model that
+    does not support forced tool use; the same request under auto is answered by the
+    tool's builder."""
+    tool = {"name": "suggest_identity", "description": "d", "input_schema": {"type": "object"}}
+    question = f"<template_name>EX4300</template_name>\n{ai_mock.REFUSE_FORCED_DIRECTIVE}"
+    forced = {
+        "messages": [_user(question)],
+        "tools": [tool],
+        "tool_choice": {"type": "tool", "name": "suggest_identity"},
+    }
+    with caplog.at_level("INFO", logger="ai_mock"):
+        status, headers, body = _post_json(server, "/v1/messages", forced)
+        assert status == 400
+        assert headers["content-type"] == "application/json"
+        assert json.loads(body) == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+            },
+        }
+        status, _, body = _post_json(
+            server, "/v1/messages", dict(forced, tool_choice={"type": "auto"})
+        )
+    assert status == 200
+    [block] = json.loads(body)["content"]
+    assert (block["type"], block["name"], block["input"]["model"]) == (
+        "tool_use",
+        "suggest_identity",
+        "EX4300",
+    )
+    records = [r.getMessage() for r in caplog.records if r.name == "ai_mock"]
+    assert records == [
+        "POST /v1/messages 400 script=refuse-forced",
+        "POST /v1/messages 200 script=suggest_identity",
+    ]

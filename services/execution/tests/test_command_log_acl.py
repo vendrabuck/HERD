@@ -55,6 +55,7 @@ async def _seed_run_with_commands(reservation_id: uuid.UUID | None) -> uuid.UUID
             user_id=uuid.UUID(USER_ID),
             input_params={},
             reservation_id=reservation_id,
+            initiator="user",
         )
         await insert_command_log(
             session,
