@@ -57,6 +57,40 @@ async def test_v1_reserve_status_list_release(admin_client, fresh_device):
         await admin_client.delete(f"/v1/reservations/{reservation_id}")
 
 
+async def test_every_facade_read_accepts_what_reservations_answers(admin_client, fresh_device):
+    """INTEG-FACADE-16 against the real reservations service: the checks the facade
+    applies to every 2xx body (issues #1990 and #2023) accept each answer reservations
+    really gives, on create, get, list, wiring status, and release, so none of them
+    becomes the facade's 503, and the wiring status is still relayed verbatim
+    (INTEG-FACADE-10)."""
+    create = await admin_client.post("/v1/reservations", json=_reservation_body(fresh_device["id"]))
+    assert create.status_code == 201, create.text
+    reservation_id = create.json()["id"]
+
+    try:
+        got = await admin_client.get(f"/v1/reservations/{reservation_id}")
+        assert got.status_code == 200, got.text
+
+        listed = await admin_client.get("/v1/reservations", params={"skip": 0, "limit": 500})
+        assert listed.status_code == 200, listed.text
+        page = listed.json()
+        assert type(page["total"]) is int and page["total"] >= len(page["items"]) >= 1, page
+        assert (page["skip"], page["limit"]) == (0, 500)
+        assert any(item["id"] == reservation_id for item in page["items"])
+
+        wiring = await admin_client.get(f"/v1/reservations/{reservation_id}/wiring-status")
+        internal = await admin_client.get(f"/reservations/{reservation_id}/wiring-status")
+        assert wiring.status_code == 200, wiring.text
+        assert internal.status_code == 200, internal.text
+        assert wiring.json() == internal.json()
+
+        release = await admin_client.put(f"/v1/reservations/{reservation_id}/release")
+        assert release.status_code == 200, release.text
+        assert release.json()["status"] == "COMPLETED", release.json()
+    finally:
+        await admin_client.delete(f"/v1/reservations/{reservation_id}")
+
+
 async def test_v1_requires_authentication(base_url, fresh_device):
     """The facade rejects an unauthenticated caller with 401 (auth at the edge)."""
     async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as anon:
