@@ -1500,14 +1500,28 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   `ensure_stream` once its consumer has connected (also when the consumer's durable
   setup then failed, since the connection is kept); a failed declaration is logged with
   the exception class name only and the service keeps running (issue #1418): `JetStream
-  stream HERD_HEALTH could not be created or updated (<class>); the connection is kept,
-  so health events publish if the stream exists, and while it is missing they wait in
-  the outbox and the relay retries them every tick`. \
+  stream HERD_HEALTH could not be created or updated (<class>); the connection is kept;
+  while the stream is missing, the outbox relay stops at the oldest unpublished health
+  event and retries it every tick, and every later execution event, activity events
+  included, waits behind it`. That is what the relay does (issue #1972): it publishes
+  execution's outbox oldest row first and ends its pass at a failed publish
+  (OPS-OUTBOX-4, OPS-OUTBOX-6), and that one outbox carries the `device.activity` events
+  on `herd.execution.activity` (OPS-NATS-18) as well as the health events, so while
+  `HERD_HEALTH` is missing the outbox waits at its oldest unpublished row once that row
+  is a health event, and every execution event staged after it, the activity events
+  included, waits behind it until the stream exists. \
   Enforced in: `services/execution/app/main.py` (`_ensure_health_stream`, `_start_consumer_and_streams`) \
   Pinned by: `services/execution/tests/test_main.py` (`test_lifespan_starts_consumer_immediately_when_schema_ready`, `test_ensure_health_stream_failure_says_health_events_wait_in_the_outbox`); `services/execution/tests/test_nats_consumer_full.py` (`test_setup_failure_keeps_the_connection_for_the_stream_ensures`)
 - **OPS-NATS-15.** Reservations owns `HERD_RESERVATIONS` (`herd.reservations.*`) and
   declares it with `ensure_stream` right after connecting; a failed declaration is logged
-  and the service keeps running with the connection it has. \
+  with the exception class name only and the service keeps running with the connection
+  it has: `JetStream stream HERD_RESERVATIONS could not be created or updated (<class>);
+  the connection is kept; while the stream is missing, the outbox relay stops at the
+  oldest unpublished event and retries it every tick, and every later event waits behind
+  it`. That is what the relay does (issue #1972): it publishes reservations' outbox
+  oldest row first and ends its pass at a failed publish (OPS-OUTBOX-4, OPS-OUTBOX-6),
+  and that outbox holds only `herd.reservations.*` events, so while the stream is missing
+  the relay retries only the oldest of them each tick and every other waits behind it. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
   Pinned by: none
 - **OPS-NATS-18.** Execution owns `HERD_EXECUTION` (`herd.execution.*`, issue #1944),

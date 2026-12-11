@@ -187,7 +187,8 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
 ):
     """Issue #1337: when the connect succeeds but ensuring HERD_RESERVATIONS fails,
     the connection is kept and the relay publishes: at once if the stream exists
-    (an update failed), every tick while it is missing (a create failed). The
+    (an update failed); while it is missing (a create failed) the relay stops at the
+    oldest unpublished event and every later one waits behind it (issue #1972). The
     warning must not say the broker is unavailable or that a restart is needed."""
     from app.main import lifespan
 
@@ -219,9 +220,9 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
 
     assert (
         "JetStream stream HERD_RESERVATIONS could not be created or updated "
-        "(RuntimeError); the connection is kept, so events publish if the stream "
-        "exists, and while it is missing they wait in the outbox and the relay retries "
-        "them every tick"
+        "(RuntimeError); the connection is kept; while the stream is missing, the outbox "
+        "relay stops at the oldest unpublished event and retries it every tick, and every "
+        "later event waits behind it"
     ) in caplog.text
     assert "NATS unavailable" not in caplog.text
     assert "restarted" not in caplog.text

@@ -1834,12 +1834,14 @@ caller.
   service is restarted with the broker reachable`. A connect that succeeds while
   ensuring the `HERD_RESERVATIONS` stream fails (a create of a missing stream, or an
   update of one that exists, which execution may have created) keeps the connection,
-  so the relay publishes: at once when the stream exists, and while it is missing each
-  failed publish leaves its row in the outbox for the next tick
-  (`operations-and-observability.md`, OPS-OUTBOX-6). That case logs `JetStream stream
-  HERD_RESERVATIONS could not be created or updated (<class>); the connection is kept,
-  so events publish if the stream exists, and while it is missing they wait in the
-  outbox and the relay retries them every tick`. Neither says events are skipped. Startup
+  so the relay publishes: at once when the stream exists, and while it is missing the
+  relay stops at the oldest unpublished row, whose failed publish leaves it in the
+  outbox for the next tick, and every later row waits behind it
+  (`operations-and-observability.md`, OPS-OUTBOX-4, OPS-OUTBOX-6, OPS-NATS-15; issue
+  #1972). That case logs `JetStream stream HERD_RESERVATIONS could not be created or
+  updated (<class>); the connection is kept; while the stream is missing, the outbox
+  relay stops at the oldest unpublished event and retries it every tick, and every later
+  event waits behind it`. Neither says events are skipped. Startup
   lines name the outcome and the exception class; the broker URL is not logged,
   and a successful connect logs `Connected to NATS`. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
