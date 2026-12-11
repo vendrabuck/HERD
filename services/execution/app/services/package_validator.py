@@ -26,6 +26,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from herd_common.device_config import published_schema_text
 from herd_common.json_depth import nested_deeper_than
 
 from app.config import settings
@@ -516,6 +517,11 @@ def _extract_schema_section(package_dir: Path) -> dict:
             "error": f"config_schema() returned a value nested deeper than {REPORT_MAX_DEPTH} "
             "levels",
         }
+    # The structural bounds a load holds a captured schema to (CFG-SCHEMA-16): a schema
+    # the load would not store is left out and named by the bound's fixed text.
+    _, problem = published_schema_text(schema)
+    if problem is not None:
+        return {"present": False, "schema": None, "error": problem}
     return {"present": True, "schema": sendable_driver_value(schema), "error": None}
 
 

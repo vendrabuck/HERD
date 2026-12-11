@@ -23,6 +23,11 @@ from herd_common.bounded_tar import (
     TarReadLimitError,
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES as MAX_TAR_READ_BYTES
+from herd_common.device_config import (
+    PUBLISHED_SCHEMA_MAX_BYTES,
+    SCHEMA_TOO_LARGE,
+    published_schema_text,
+)
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -46,9 +51,11 @@ logger = logging.getLogger(__name__)
 
 # How deep a driver's published config schema may nest, the schema itself being level
 # 1 (CFG-SCHEMA-14, issue #1905). The package validation report shows a published
-# schema as present up to `recipe_result.REPORT_MAX_DEPTH` levels and leaves out a
-# deeper one (CFG-VAL-9), so the load captures exactly the schemas that report shows:
-# this is that bound, one level over a stored JSON object's, and
+# schema as present up to `recipe_result.REPORT_MAX_DEPTH` levels and within the
+# structural bounds of a published schema (`published_schema_text`, CFG-SCHEMA-16),
+# and leaves out any other (CFG-VAL-9); the load applies the same two checks, so it
+# captures exactly the schemas that report shows. This is that depth bound, one level
+# over a stored JSON object's, and
 # `test_config_schema_depth.py` holds the two equal (recipe_result imports
 # execution_service, which imports this module, so it cannot be imported here). The
 # deepest schema HERD ships nests 7 levels (the Layer 3 registry entry), and the one
@@ -427,8 +434,10 @@ def extract_config_schema_json(driver_dir: Path, *, driver_id: uuid.UUID) -> str
     Driver.config_schema() on the class object, never instantiating it). Returns
     the JSON-encoded schema dict, or None when the driver published no schema,
     returned a non-dict, returned a dict nested deeper than CONFIG_SCHEMA_MAX_DEPTH
-    levels (one WARNING naming `driver_id`, never the schema, CFG-SCHEMA-14), or the
-    extraction failed/timed out. This is fail-open
+    levels (one WARNING naming `driver_id`, never the schema, CFG-SCHEMA-14), returned
+    a dict past a structural bound of a published schema (`published_schema_text`:
+    one WARNING naming `driver_id` and the bound's fixed text, never the schema,
+    CFG-SCHEMA-16), or the extraction failed/timed out. This is fail-open
     by design: a broken config_schema() must never block a driver load; the
     validation path falls back to the registry. See issue #23.
 
@@ -475,7 +484,17 @@ def extract_config_schema_json(driver_dir: Path, *, driver_id: uuid.UUID) -> str
             extra={"action": "driver_config_schema_too_deep", "driver_id": str(driver_id)},
         )
         return None
-    return json.dumps(schema)
+    text, problem = published_schema_text(schema)
+    if problem is not None:
+        logger.warning(
+            "Driver %s published a config schema past a published schema's bounds (%s); "
+            "stored no schema",
+            driver_id,
+            problem,
+            extra={"action": "driver_config_schema_too_large", "driver_id": str(driver_id)},
+        )
+        return None
+    return text
 
 
 class _SchemaExtraction:
@@ -562,13 +581,21 @@ async def get_driver_config_schema(db: AsyncSession, driver_id: uuid.UUID) -> di
     deeper, and a row can hold one too deep for the JSON reader itself (which raises
     `RecursionError`): either is read as None, with one WARNING naming the driver by
     id and nothing of the schema (CFG-SCHEMA-14), so the config-schema route answers
-    `has_schema` false and a configure validates against the registry. The row is
+    `has_schema` false and a configure validates against the registry. A row past a
+    structural bound of a published schema (a text longer than
+    PUBLISHED_SCHEMA_MAX_BYTES, refused before it is parsed, or a parsed schema
+    `published_schema_text` refuses) is read as None the same way, with one WARNING
+    naming the driver by id and the bound's fixed text (CFG-SCHEMA-16). The row is
     left as it is.
     """
     result = await db.execute(select(DriverCache).where(DriverCache.driver_id == driver_id))
     entry = result.scalar_one_or_none()
     if entry is None or not entry.config_schema_json:
         return None
+    if len(entry.config_schema_json) > PUBLISHED_SCHEMA_MAX_BYTES:
+        # A row holds the schema as `json.dumps` wrote it at capture, so its length is
+        # the schema's size: past the bound, it is refused before it is parsed.
+        return _stored_schema_past_a_bound(driver_id, SCHEMA_TOO_LARGE)
     try:
         data = json.loads(entry.config_schema_json)
     except json.JSONDecodeError:
@@ -588,7 +615,20 @@ async def get_driver_config_schema(db: AsyncSession, driver_id: uuid.UUID) -> di
         return None
     if not isinstance(data, dict):
         return None
+    _, problem = published_schema_text(data)
+    if problem is not None:
+        return _stored_schema_past_a_bound(driver_id, problem)
     return data
+
+
+def _stored_schema_past_a_bound(driver_id: uuid.UUID, problem: str) -> None:
+    logger.warning(
+        "Driver %s has a stored config schema past a published schema's bounds (%s); "
+        "read as no schema",
+        driver_id,
+        problem,
+        extra={"action": "stored_driver_config_schema_too_large", "driver_id": str(driver_id)},
+    )
 
 
 async def get_driver_metadata(db: AsyncSession, driver_id: uuid.UUID) -> dict:

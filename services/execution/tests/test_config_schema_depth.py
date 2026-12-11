@@ -42,6 +42,7 @@ from app.services.driver_loader import (
     get_driver_config_schema,
 )
 from app.services.recipe_result import REPORT_MAX_DEPTH
+from herd_common.device_config import PUBLISHED_SCHEMA_MAX_DEPTH
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -75,6 +76,12 @@ def test_the_schema_builder_nests_exactly_the_levels_asked():
 
 def test_the_capture_bound_is_the_bound_the_validation_report_shows_a_schema_to():
     assert CONFIG_SCHEMA_MAX_DEPTH == REPORT_MAX_DEPTH == BOUND
+
+
+def test_the_capture_bound_is_the_published_schemas_nesting_bound():
+    """A schema capture stores is never refused for its nesting where it is judged
+    (CFG-SCHEMA-16), and one the judging side refuses for it is never stored."""
+    assert CONFIG_SCHEMA_MAX_DEPTH == PUBLISHED_SCHEMA_MAX_DEPTH == BOUND
 
 
 def _records(caplog, action: str) -> list[tuple]:
@@ -180,8 +187,9 @@ async def _stored(driver_id: uuid.UUID) -> str | None:
 
 
 # The JSON reader itself raises RecursionError on a text nested this deep, which no
-# capture could have written but a row can hold.
-TOO_DEEP_TO_READ = '{"a":' * 100_000 + "1" + "}" * 100_000
+# capture could have written but a row can hold. At 65,401 bytes it is within a
+# published schema's size bound (CFG-SCHEMA-16), which the reader checks first.
+TOO_DEEP_TO_READ = '{"a":' * 10_900 + "1" + "}" * 10_900
 
 
 async def test_the_reader_answers_a_stored_schema_at_the_bound_whole(caplog):

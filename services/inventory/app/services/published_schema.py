@@ -10,7 +10,11 @@ Design choices (see docs/design/0002-driver-published-config-schemas.md):
   - No second persistent cache. Execution already caches by SHA256. We add only
     a tiny in-process TTL memo keyed by (driver_id, sha256) to coalesce bursts;
     the key includes the SHA256 so replacing a driver file can never serve a
-    stale schema.
+    stale schema. The memo holds at most _MEMO_MAX_ENTRIES answers: each store
+    drops the expired ones, then the oldest while it is full.
+  - A schema past a published schema's structural bounds
+    (herd_common.device_config.published_schema_text) is refused where it is
+    received: one WARNING with the bound's fixed text, and None (the registry).
   - Fail-open. Any error (execution down, non-2xx, malformed payload) returns
     None so the caller degrades to the registry rather than 503-ing a config
     write.
@@ -22,6 +26,7 @@ import logging
 import time
 
 import httpx
+from herd_common.device_config import published_schema_text
 
 from app.config import settings
 from app.models.device import Device
@@ -33,6 +38,18 @@ logger = logging.getLogger(__name__)
 # Keyed by SHA256 so a driver-file replace invalidates implicitly.
 _MEMO: dict[tuple[str, str], tuple[float, dict | None]] = {}
 _MEMO_TTL_SECONDS = 30.0
+_MEMO_MAX_ENTRIES = 256
+
+
+def _remember(key: tuple[str, str], now: float, schema: dict | None) -> None:
+    """Store an answer: drop the expired ones, then the oldest while the memo is
+    full, so it never holds more than _MEMO_MAX_ENTRIES answers."""
+    _MEMO.pop(key, None)
+    for stale in [k for k, (expires_at, _) in _MEMO.items() if expires_at <= now]:
+        del _MEMO[stale]
+    while len(_MEMO) >= _MEMO_MAX_ENTRIES:
+        del _MEMO[next(iter(_MEMO))]
+    _MEMO[key] = (now + _MEMO_TTL_SECONDS, schema)
 
 
 def driver_for_device(device: Device) -> DriverPackage | None:
@@ -81,6 +98,15 @@ async def _fetch_published_schema(driver: DriverPackage) -> dict | None:
                 and isinstance(body.get("schema"), dict)
             ):
                 schema = body["schema"]
+                _, problem = published_schema_text(schema)
+                if problem is not None:
+                    logger.warning(
+                        "published schema for driver %s is past a published schema's "
+                        "bounds (%s); using registry",
+                        driver.id,
+                        problem,
+                    )
+                    schema = None
         else:
             logger.warning(
                 "execution config-schema returned %s for driver %s; using registry",
@@ -96,7 +122,7 @@ async def _fetch_published_schema(driver: DriverPackage) -> dict | None:
         )
         schema = None
 
-    _MEMO[cache_key] = (now + _MEMO_TTL_SECONDS, schema)
+    _remember(cache_key, now, schema)
     return schema
 
 
