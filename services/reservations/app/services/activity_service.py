@@ -13,6 +13,10 @@ service, no cross-schema join.
 - The write (RES-ACTIVITY-5): one INSERT ... ON CONFLICT per attributed reservation,
   keeping the earliest `first_at` and the latest `last_at`; no counter, so the same
   event delivered twice changes nothing.
+- A fork save (RES-ACTIVITY-10, issue #1945): the devices of cabling's `released` and
+  `built` delta that the saved reservation counts activity for, judged by the same
+  conditions as an event naming that reservation (RES-ACTIVITY-2), each written for
+  that reservation alone at the save's time.
 - The figures (RES-ACTIVITY-7): for a reservation, `W = [max(start_time, since),
   min(real_end, now))`, `H` the UTC hours that meet `W`, `D` its current device set;
   reserved device-hours `R = |D| x |H|`, active device-hours `A` = the ledger rows with
@@ -67,6 +71,20 @@ def hour_bucket(at: datetime) -> datetime:
     return to_utc_instant(at).replace(minute=0, second=0, microsecond=0)
 
 
+def _counting_holders(at: datetime, *columns):
+    """`columns` and the window columns of every (reservation, device) pair whose
+    reservation counts activity (RES-ACTIVITY-1) and whose booked window holds `at`:
+    `reservations` joined to `reservation_devices`, the status and booked-window
+    conditions in SQL. The caller narrows it and applies the real end per row."""
+    return (
+        select(*columns, Reservation.start_time, Reservation.end_time, Reservation.ended_at)
+        .join(ReservationDevice, ReservationDevice.reservation_id == Reservation.id)
+        .where(Reservation.status.in_(ACTIVITY_STATUSES))
+        .where(Reservation.start_time <= at)
+        .where(Reservation.end_time > at)
+    )
+
+
 async def attributed_reservations(db: AsyncSession, event: ActivityEvent) -> list[uuid.UUID]:
     """The reservations `event` counts for (RES-ACTIVITY-2, RES-ACTIVITY-3), by id.
 
@@ -77,12 +95,8 @@ async def attributed_reservations(db: AsyncSession, event: ActivityEvent) -> lis
     """
     at = event.occurred_at
     query = (
-        select(Reservation.id, Reservation.start_time, Reservation.end_time, Reservation.ended_at)
-        .join(ReservationDevice, ReservationDevice.reservation_id == Reservation.id)
+        _counting_holders(at, Reservation.id)
         .where(ReservationDevice.device_id == event.device_id)
-        .where(Reservation.status.in_(ACTIVITY_STATUSES))
-        .where(Reservation.start_time <= at)
-        .where(Reservation.end_time > at)
         .order_by(Reservation.id)
     )
     if event.reservation_id is not None:
@@ -113,26 +127,88 @@ def _upsert(dialect: str, values: dict):
     )
 
 
+async def _write_hour(
+    db: AsyncSession, *, reservation_id: uuid.UUID, device_id: uuid.UUID, at: datetime
+) -> None:
+    """One ledger upsert (RES-ACTIVITY-5) for `device_id` in `reservation_id` at `at`,
+    in its UTC hour (RES-ACTIVITY-4)."""
+    await db.execute(
+        _upsert(
+            db.bind.dialect.name,
+            {
+                "reservation_id": reservation_id,
+                "device_id": device_id,
+                "hour_start": hour_bucket(at),
+                "first_at": at,
+                "last_at": at,
+            },
+        )
+    )
+
+
 async def record_activity(db: AsyncSession, event: ActivityEvent) -> list[uuid.UUID]:
     """Write `event` into the ledger of every reservation it counts for, one upsert
     each, in `db`'s transaction (the caller commits); returns those reservations."""
     reservation_ids = await attributed_reservations(db, event)
-    hour = hour_bucket(event.occurred_at)
-    dialect = db.bind.dialect.name
     for reservation_id in reservation_ids:
-        await db.execute(
-            _upsert(
-                dialect,
-                {
-                    "reservation_id": reservation_id,
-                    "device_id": event.device_id,
-                    "hour_start": hour,
-                    "first_at": event.occurred_at,
-                    "last_at": event.occurred_at,
-                },
-            )
+        await _write_hour(
+            db, reservation_id=reservation_id, device_id=event.device_id, at=event.occurred_at
         )
     return reservation_ids
+
+
+def fork_delta_devices(released: list[dict], built: list[dict]) -> set[uuid.UUID]:
+    """Every `device_a_id` and `device_b_id` of the `released` and `built` entries of a
+    save answer (`ForkConnectionDelta`) that is a UUID string. A value of any other
+    shape names no device of any reservation, so it is left out."""
+    devices: set[uuid.UUID] = set()
+    for entry in [*released, *built]:
+        for key in ("device_a_id", "device_b_id"):
+            value = entry.get(key)
+            if not isinstance(value, str):
+                continue
+            try:
+                devices.add(uuid.UUID(value))
+            except ValueError:
+                continue
+    return devices
+
+
+async def record_fork_save_activity(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    *,
+    released: list[dict],
+    built: list[dict],
+    at: datetime,
+) -> list[uuid.UUID]:
+    """Write the fork save of `reservation_id` at `at` into its ledger (RES-ACTIVITY-10):
+    one upsert per device of the save's delta (`fork_delta_devices`) that the
+    reservation holds and counts activity for at `at`, by the conditions an event
+    naming the reservation meets (RES-ACTIVITY-2): its status counts activity, its
+    device set holds the device, and its real window holds `at`. A device on the path
+    that is not one of the reservation's own (a transit switch) is not written. No
+    other reservation is read or written. In `db`'s transaction (the caller commits);
+    returns the devices written, in id order. A delta naming no device reads nothing."""
+    candidates = fork_delta_devices(released, built)
+    if not candidates:
+        return []
+    rows = (
+        await db.execute(
+            _counting_holders(at, ReservationDevice.device_id)
+            .where(Reservation.id == reservation_id)
+            .where(ReservationDevice.device_id.in_(candidates))
+            .order_by(ReservationDevice.device_id)
+        )
+    ).all()
+    written = [
+        row.device_id
+        for row in rows
+        if in_real_window(at, row.start_time, row.end_time, row.ended_at)
+    ]
+    for device_id in written:
+        await _write_hour(db, reservation_id=reservation_id, device_id=device_id, at=at)
+    return written
 
 
 @dataclass(frozen=True)

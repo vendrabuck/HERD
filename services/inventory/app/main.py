@@ -4,14 +4,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from herd_common.background_tasks import await_stopped_task, log_task_crash
 from herd_common.cors import add_cors_middleware
+from herd_common.jetstream import connect_nats, ensure_stream
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
+from herd_common.outbox import run_outbox_relay
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
 from herd_common.version import add_version_route, service_version
 
 from app.config import settings
 from app.database import AsyncSessionLocal, Base, engine
+from app.models.outbox import OutboxEvent
 from app.routers.apply_jobs import router as apply_jobs_router
 from app.routers.bulk import router as bulk_router
 from app.routers.device_configs import router as device_configs_router
@@ -21,6 +25,7 @@ from app.routers.drivers import router as drivers_router
 from app.routers.hypervisors import router as hypervisors_router
 from app.routers.ports import router as ports_router
 from app.routers.templates import router as templates_router
+from app.services.activity_events import INVENTORY_STREAM, INVENTORY_STREAM_SUBJECTS
 from app.services.template_service import report_stored_field_keys
 from app.storage import init_storage, shutdown_storage_executor
 
@@ -53,6 +58,54 @@ async def _seed_no_pool() -> None:
             logger.debug("'No Pool' group already exists.")
 
 
+OUTBOX_RELAY_TASK_NAME = "outbox_relay"
+
+
+async def _connect_nats_and_ensure_stream(app: FastAPI) -> None:
+    """Connect the outbox relay's NATS client and declare HERD_INVENTORY (issue #1945).
+
+    Bounded first connect (`connect_nats`, issue #1083): a broker down at boot raises
+    after a few tries, so startup finishes without NATS and `app.state.nats` stays
+    None for the life of the process: the relay publishes nothing and the events wait
+    in the outbox until the service is restarted with the broker reachable
+    (OPS-NATS-1). A connect that succeeds keeps its connection even when the stream
+    declaration then fails. While HERD_INVENTORY is missing, a publish fails; the relay
+    publishes the outbox oldest row first and ends its pass at a failed publish
+    (`herd_common.outbox._publish_pending`), so it stops at the oldest unpublished
+    event, retries it every tick, and every event staged after it waits behind it (this
+    outbox holds only `herd.inventory.*` events) until the stream exists (OPS-NATS-19).
+    Each line names the exception's class only, never its text or the broker URL.
+    """
+    app.state.nats = None
+    try:
+        nc = await connect_nats(settings.nats_url)
+        app.state.nats = nc
+        # The broker URL is not logged.
+        logger.info("Connected to NATS")
+        await ensure_stream(
+            nc.jetstream(),
+            name=INVENTORY_STREAM,
+            subjects=list(INVENTORY_STREAM_SUBJECTS),
+            max_age_seconds=settings.nats_stream_max_age_seconds,
+        )
+        logger.info("JetStream stream HERD_INVENTORY ready")
+    except Exception as exc:
+        if app.state.nats is None:
+            logger.warning(
+                "NATS unavailable (%s); events wait in the outbox until the service "
+                "is restarted with the broker reachable",
+                type(exc).__name__,
+            )
+        else:
+            logger.warning(
+                "JetStream stream HERD_INVENTORY could not be created or updated (%s); "
+                "the connection is kept; while the stream is missing, the outbox relay "
+                "stops at the oldest unpublished event and retries it every tick, and "
+                "every later event waits behind it",
+                type(exc).__name__,
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await create_all_and_stamp(
@@ -68,6 +121,31 @@ async def lifespan(app: FastAPI):
     # Names only, never fails startup (INV-TPL-5, INV-TPL-32; issues #1785, #1802).
     await report_stored_field_keys(AsyncSessionLocal)
     init_storage()
+
+    await _connect_nats_and_ensure_stream(app)
+    # The transactional-outbox relay (issue #1945): drains the config-version activity
+    # events to HERD_INVENTORY and prunes old published rows. get_nats is read each
+    # tick, so an established connection that drops is waited out until the client
+    # reconnects; nothing assigns app.state.nats after the connect above, so when that
+    # connect failed the events wait in the outbox until a restart (OPS-NATS-1). A
+    # crash is logged the moment it happens, by class name only (issue #1549).
+    outbox_task = log_task_crash(
+        asyncio.create_task(
+            run_outbox_relay(
+                AsyncSessionLocal,
+                lambda: getattr(app.state, "nats", None),
+                OutboxEvent,
+                name="inventory-outbox",
+                tick_seconds=settings.outbox_relay_tick_seconds,
+                batch_size=settings.outbox_batch_size,
+                retention_seconds=settings.outbox_retention_seconds,
+                engine=engine,
+                wake_on_write=settings.outbox_wake_on_write,
+            )
+        ),
+        name=OUTBOX_RELAY_TASK_NAME,
+        log=logger,
+    )
 
     scheduler_task: asyncio.Task | None = None
     if settings.apply_scheduler_enabled:
@@ -98,8 +176,24 @@ async def lifespan(app: FastAPI):
                 await scheduler_task
             except (asyncio.CancelledError, Exception):
                 pass
+        # The relay: cancelled, then awaited through await_stopped_task, which returns,
+        # never raises, what it ended with (logged by class name), so the steps after
+        # it still run.
+        outbox_task.cancel()
+        await await_stopped_task(outbox_task, name=OUTBOX_RELAY_TASK_NAME, log=logger)
+        if app.state.nats is not None:
+            try:
+                await app.state.nats.close()
+            except Exception as exc:
+                logger.warning("Error closing NATS connection (%s)", type(exc).__name__)
         # Queued storage calls are cancelled; a running one is not waited for.
         shutdown_storage_executor()
+        # A lifespan cancelled while it awaited the relay gets the same CancelledError
+        # the relay ends with, which await_stopped_task swallows; this task's own
+        # pending cancel request is honoured after the shutdown steps.
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise asyncio.CancelledError()
 
 
 app = FastAPI(

@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
@@ -29,6 +30,7 @@ from app.schemas.device_config import (
     DeviceConfigVersionResponse,
     PaginatedDeviceConfigVersions,
 )
+from app.services.activity_events import stage_config_version_activity
 from app.services.apply_outcome import (
     STORED_CONFIG_TOO_DEEP_DETAIL,
     judge_success_answer,
@@ -293,9 +295,21 @@ async def _commit_new_version(
     the answer is the route's unknown-device 404 (issue #1829). Any other
     integrity error propagates. Past the cap the caller gets 409
     VERSION_ALLOCATION_CONFLICT_DETAIL rather than a 500 or a duplicate number.
+
+    Issue #1945 (CFG-VER-16): each attempt stages the version's `device.activity`
+    event (`stage_config_version_activity`) before its commit, because the rollback
+    after a collision discards the staged row with the version. So the version that
+    commits commits with exactly one event, and a refused write, here or in the route
+    before this call, leaves none. One clock read per attempt is both the version's
+    `created_at` and the event's `occurred_at`. The event is staged BEFORE the version
+    is added to the session: on PostgreSQL the staging runs a statement (`pg_notify`),
+    whose autoflush would otherwise insert the version there, outside the `try`, and
+    a collision would escape as a 500 instead of being retried.
     """
     for attempt in range(_MAX_VERSION_ALLOCATE_ATTEMPTS):
         version.version_number = await _next_version_number(db, device_id)
+        version.created_at = datetime.now(timezone.utc)
+        await stage_config_version_activity(db, device_id=device_id, occurred_at=version.created_at)
         db.add(version)
         try:
             await db.commit()
