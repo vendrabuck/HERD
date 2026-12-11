@@ -1220,3 +1220,73 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(recorder_
             call, **WIRING_CALL, action="remove_from_vlan", method_kwargs=method_kwargs
         )
     await assert_text_stored_nowhere(TestSessionLocal)
+
+
+# --- an L2 key holding an ACTIVE and a FAILED row (issue #2009) ---
+#
+# The membership index covers ACTIVE rows only, so one (reservation, switch, port) key can
+# hold an ACTIVE membership and a FAILED leave beside it on the same allocation. Each case
+# runs with each row written first (the FAILED one also older with the smaller id), so no
+# answer can come from the order the rows were written in.
+
+
+async def _seed_active_and_failed_leave(active_first):
+    from datetime import datetime, timedelta, timezone
+
+    va = await _seed_alloc()
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    low = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    high = uuid.UUID("ffffffff-ffff-4fff-bfff-fffffffffffe")
+    rows = [("active", "ACTIVE", None, 0, None), ("failed", "FAILED", "RELEASED", 2, "boom")]
+    if not active_first:
+        rows.reverse()
+    ids = {}
+    async with TestSessionLocal() as s:
+        for (name, status, intended, attempts, err), (at, row_id) in zip(
+            rows, [(t0, low), (t0 + timedelta(minutes=1), high)], strict=True
+        ):
+            s.add(
+                L2PortAssignment(
+                    id=row_id,
+                    reservation_id=uuid.UUID(RES_ID),
+                    vlan_assignment_id=va,
+                    switch_device_id=uuid.UUID(SW_L2),
+                    port="0/0/1",
+                    status=status,
+                    intended=intended or "ACTIVE",
+                    attempts=attempts,
+                    last_error=err,
+                    created_at=at,
+                )
+            )
+            ids[name] = row_id
+        await s.commit()
+    return ids
+
+
+async def _l2_row(row_id):
+    async with TestSessionLocal() as s:
+        r = await s.get(L2PortAssignment, row_id)
+        return r.status, r.intended, r.attempts, r.last_error
+
+
+@pytest.mark.parametrize("remove_fails", [False, True], ids=["removed", "remove-failed"])
+@pytest.mark.parametrize("active_first", [True, False], ids=["active-first", "failed-first"])
+async def test_a_reconcile_dropping_a_port_beside_a_failed_leave_records_the_active_row(
+    active_first, remove_fails
+):
+    """A save drops the port: the ACTIVE membership's removal is driven and recorded on
+    the ACTIVE row (released after a removal, FAILED intended RELEASED after a failed
+    one); the FAILED leave beside it on the same allocation is left as it was."""
+    ids = await _seed_active_and_failed_leave(active_first)
+    before = await _l2_row(ids["failed"])
+    execute_fn, calls = _l2_recorder(fail={("remove_from_vlan", "0/0/1")} if remove_fails else None)
+    await _reconcile([], fork_version=2, execute_fn=execute_fn, calls=calls)
+
+    assert {(a, p) for a, p, _v in calls if a == "remove_from_vlan"} == {
+        ("remove_from_vlan", "0/0/1")
+    }
+    status, intended, _attempts, _err = await _l2_row(ids["active"])
+    expected = ("FAILED", "RELEASED") if remove_fails else ("RELEASED", "RELEASED")
+    assert (status, intended) == expected
+    assert await _l2_row(ids["failed"]) == before

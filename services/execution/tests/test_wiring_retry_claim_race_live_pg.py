@@ -1946,10 +1946,12 @@ async def test_a_freeze_committed_after_the_writers_read_is_seen_by_its_write(
     session_factory, writer, branch
 ):
     """Issue #1501, WIRE-LEDGER-17's in-statement read, on Postgres. Each key-based build
-    failure writer reads its row (or finds none) first and writes it at its commit. The
-    freeze is committed from a second session AFTER that read and BEFORE the write
-    statement runs (the writer session's `commit` is wrapped: it commits the freeze,
-    then flushes and commits the write). The write still records intended RELEASED,
+    failure writer reads its row (or finds none) first and writes it at its commit, or
+    (the key-based UPDATE of issue #2008) in an UPDATE statement before it. The freeze is
+    committed from a second session AFTER that read and BEFORE the write statement runs
+    (the writer session's `commit` and its `execute` of an UPDATE are wrapped: the first
+    of them to run commits the freeze, then the write runs). The write still records
+    intended RELEASED,
     attempts 0, because the frozen fact is read inside the UPDATE or INSERT itself, at
     READ COMMITTED a fresh snapshot per statement. A frozen read taken with the writer's
     earlier read (a Python check of the wiring state) would record intended ACTIVE. On a
@@ -2015,7 +2017,16 @@ async def test_a_freeze_committed_after_the_writers_read_is_seen_by_its_write(
                 await _freeze_elsewhere()
             await real_commit()
 
+        real_execute = db.execute
+
+        async def _execute(statement, *args, **kwargs):
+            if getattr(statement, "is_update", False) and "done" not in frozen_at:
+                frozen_at["done"] = True
+                await _freeze_elsewhere()
+            return await real_execute(statement, *args, **kwargs)
+
         db.commit = _commit
+        db.execute = _execute
         try:
             if writer == "l1":
                 written = await record_l1_failed(

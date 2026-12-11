@@ -102,6 +102,18 @@ JOIN_UNDO_PENDING_REMOVAL = (
 )
 
 
+# Issue #2009, the route_service.KEY_PIN_ORDER shape for L2: the one order the live rows
+# of an L2 key (reservation, switch, port) are ranked in wherever a reader or a key-based
+# writer takes one of them. The membership index covers ACTIVE rows only (and per
+# allocation), so one key can hold an ACTIVE and a FAILED row, or two FAILED rows; this
+# order decides which one is meant: the ACTIVE row, then a FAILED row, then a row in any
+# other status, by an explicit rank rather than the string order of the status names;
+# rows of one rank oldest first by `created_at`, then by `id`, which is unique, so the
+# same row is taken on every run.
+ROW_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=L2PortAssignment.status, else_=2)
+KEY_ROW_ORDER = (ROW_STATUS_RANK, L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
+
+
 def _owes_undo(model=L2PortAssignment):
     """SQL: the row owes the removal of a lost join's add (JOIN_UNDO_PENDING_REMOVAL)."""
     return (
@@ -254,15 +266,18 @@ async def _find_reusable_failed(
     excluded so a torn-down membership is never resurrected. Keyed on (reservation,
     switch, port), NOT vlan_assignment_id: a re-save can reallocate the fabric's VLAN
     number, so the failed row's stored allocation may differ from the current one; the
-    membership identity a reservation owns is the physical (switch, port).
+    membership identity a reservation owns is the physical (switch, port). Of two
+    FAILED rows the first in `KEY_ROW_ORDER`, the oldest (issue #2009).
     """
     result = await db.execute(
-        select(L2PortAssignment).where(
+        select(L2PortAssignment)
+        .where(
             L2PortAssignment.reservation_id == reservation_id,
             L2PortAssignment.switch_device_id == switch_uuid,
             L2PortAssignment.port == port,
             L2PortAssignment.status == "FAILED",
         )
+        .order_by(*KEY_ROW_ORDER)
     )
     return result.scalars().first()
 
@@ -353,7 +368,8 @@ async def record_l2_membership_active(
     (membership_owes_undo). The frozen park leaves such a row as it is too, and also a
     row an earlier frozen join parked (FROZEN_JOIN_PENDING_REMOVAL): its one UPDATE
     matches the row only while it is FAILED and is not parked for an add known to have
-    landed on its own number. On a miss the row is read again, refreshed: gone
+    landed on its own number. On a miss the key's first live row in `KEY_ROW_ORDER`
+    (issue #2009) is read again, refreshed: gone
     (released since it was read), a fresh FROZEN_JOIN_PENDING_REMOVAL row records this
     join; still there (parked for a landed add, or recorded ACTIVE by another pass), it
     is left as it is, one line is logged (`l2_frozen_join_left_owed_row` or
@@ -491,6 +507,7 @@ async def record_l2_membership_active(
                                 L2PortAssignment.port == port,
                                 L2PortAssignment.status != "RELEASED",
                             )
+                            .order_by(*KEY_ROW_ORDER)
                             .execution_options(populate_existing=True)
                         )
                     )
@@ -735,6 +752,9 @@ async def release_l2_membership(
     be FAILED: nothing was removed, so a row another pass recorded ACTIVE since is a
     live membership and is not released. After a removal (`removal_driven` True) an
     ACTIVE row on the expected allocation is released, the ordinary leave.
+
+    Issue #2009: of the rows those filters admit, the first in `KEY_ROW_ORDER` (the ACTIVE
+    row, then the oldest), and only that row is locked (`LIMIT 1`).
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -751,7 +771,8 @@ async def release_l2_membership(
         )
     if not removal_driven:
         stmt = stmt.where(L2PortAssignment.status == "FAILED")
-    result = await db.execute(stmt.with_for_update())
+    # Issue #2009: the key's first matching row in KEY_ROW_ORDER, and only that row locked.
+    result = await db.execute(stmt.order_by(*KEY_ROW_ORDER).limit(1).with_for_update())
     row = result.scalars().first()
     if row is None:
         return None
@@ -967,6 +988,13 @@ async def record_l2_failed(
     selecting the row. The key path reads the row FOR UPDATE, and its two returns that
     write nothing (an ACTIVE row under a build failure, and the parked row above)
     commit, so the lock is not held past this call.
+
+    Issue #2009: the key path takes the key's first live row in `KEY_ROW_ORDER` (the
+    ACTIVE row, then the oldest), and only that row is locked (`LIMIT 1`). Issue #2008:
+    its write is one `UPDATE` matching the row's id and the status it read, with the
+    attempts added in the statement; under the lock it matches, and where no row lock is
+    taken (SQLite) a row that moved since the read is not written, the stale writer is
+    logged, and the row is answered as it stands.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1007,7 +1035,10 @@ async def record_l2_failed(
         # (a release) commits first; under READ COMMITTED this read then re-checks
         # `status != RELEASED` on the row as committed, so a row released meanwhile is
         # not loaded and rewritten by the ORM update below: the INSERT branch records
-        # this failure on a fresh row instead.
+        # this failure on a fresh row instead. Issue #2009: the key's first live row in
+        # KEY_ROW_ORDER, and only that row locked.
+        .order_by(*KEY_ROW_ORDER)
+        .limit(1)
         .with_for_update()
     )
     row = result.scalars().first()
@@ -1048,26 +1079,48 @@ async def record_l2_failed(
         # selecting a row it cannot drive.
         keeps_reason = landed_add and is_retryable_failure(last_error)
         frozen_parks = build_parks and (vlan_uuid or row.vlan_assignment_id) not in (None, _NIL)
-        row.status = "FAILED"
+        values: dict = {
+            "status": "FAILED",
+            "intended": intended,
+            "attempts": func.coalesce(L2PortAssignment.attempts, 0) + attempts,
+            # The drive this failure records is over, so release the claim (issue #817).
+            "claimed_until": None,
+        }
         if frozen_parks:
             # Issue #1501: decided in this UPDATE's own statement.
-            frozen_values = frozen_build_failure_values(
-                L2PortAssignment, func.coalesce(L2PortAssignment.attempts, 0) + attempts
-            )
-            row.intended = frozen_values["intended"]
-            row.attempts = frozen_values["attempts"]
-        else:
-            row.intended = intended
-            row.attempts = (row.attempts or 0) + attempts
+            values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
         # Issue #1413: keeps_reason above (the build-direction case returned there).
-        row.last_error = row.last_error if keeps_reason else last_error
-        # The drive this failure records is over, so release the claim (issue #817).
-        row.claimed_until = None
+        if not keeps_reason:
+            values["last_error"] = last_error
         if vlan_uuid is not None:
-            row.vlan_assignment_id = vlan_uuid
+            values["vlan_assignment_id"] = vlan_uuid
+        # Issue #2008: one UPDATE matching the row's id and the status it was read in.
+        # Under the row lock it matches; where no row lock is taken (SQLite) a row that
+        # moved since the read is not written and is answered as it stands.
+        row_id, status_read = row.id, row.status
+        result = await db.execute(
+            update(L2PortAssignment)
+            .where(L2PortAssignment.id == row_id, L2PortAssignment.status == status_read)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        if (result.rowcount or 0) != 1:
+            await db.rollback()
+            logger.warning(
+                "Ignoring stale L2 %s failure for switch %s port %s, reservation %s: "
+                "row %s is no longer %s (a concurrent writer won)",
+                "build" if intended == "ACTIVE" else "release",
+                switch_uuid,
+                port,
+                res_uuid,
+                row_id,
+                status_read,
+            )
+            return (
+                await db.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
+            ).scalar_one_or_none()
         await db.commit()
-        if frozen_parks:
-            await db.refresh(row)
+        await db.refresh(row)
         if keeps_reason:
             _log_landed_add_reason_kept(row, last_error)
         return row
@@ -1224,16 +1277,21 @@ async def membership_needs_remove(
     leave attempt that never confirmed success, so the port may still be a member).
     A FAILED row whose intended is ACTIVE (a join that never applied) is excluded:
     there is nothing live to remove.
+
+    The row judged is the key's first live row in `KEY_ROW_ORDER` (issue #2009), so a
+    key holding an ACTIVE row answers true whatever FAILED row it also holds.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
     result = await db.execute(
-        select(L2PortAssignment.status, L2PortAssignment.intended).where(
+        select(L2PortAssignment.status, L2PortAssignment.intended)
+        .where(
             L2PortAssignment.reservation_id == res_uuid,
             L2PortAssignment.switch_device_id == switch_uuid,
             L2PortAssignment.port == port,
             L2PortAssignment.status != "RELEASED",
         )
+        .order_by(*KEY_ROW_ORDER)
     )
     row = result.first()
     if row is None:
