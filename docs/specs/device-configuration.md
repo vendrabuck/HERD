@@ -259,8 +259,8 @@ Inventory routes:
 | GET | `/devices/{id}/config-versions` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-6 |
 | GET | `/devices/{id}/config-versions/diff?from&to` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-3, CFG-VER-8 |
 | GET | `/devices/{id}/config-versions/{vid}` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-7 |
-| POST | `/devices/{id}/config-versions` | admin, or a user with `manage` or an active reservation of the device | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-1 to CFG-VER-5, CFG-GATE-3 |
-| POST | `/devices/{id}/config-versions/{vid}/restore` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-4, CFG-VER-9 to CFG-VER-13 |
+| POST | `/devices/{id}/config-versions` | admin, or a user with `manage` or an active reservation of the device | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-1 to CFG-VER-5, CFG-VER-16, CFG-GATE-3 |
+| POST | `/devices/{id}/config-versions/{vid}/restore` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-4, CFG-VER-9 to CFG-VER-13, CFG-VER-16 |
 | POST | `/devices/{id}/config-versions/{vid}/apply` | as create | 200 | CFG-AUTH-3, CFG-AUTH-8, CFG-GATE-2, CFG-APPLY-1 to CFG-APPLY-6 |
 | POST | `/devices/{id}/config-versions/{vid}/schedule` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-GATE-2, CFG-JOB-1 to CFG-JOB-7 |
 | GET | `/devices/{id}/apply-jobs` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-5, CFG-JOB-8 |
@@ -294,13 +294,16 @@ and on a create or restore answer.
 
 ## 6. Events
 
-Inventory has no NATS connection. The driver-action routes publish nothing directly: a
-run whose initiator is counted stages one `device.activity` event in execution's outbox,
-in the run row's transaction (CFG-RUN-11).
+No route of this area publishes to NATS directly. A run whose initiator is counted
+stages one `device.activity` event in execution's outbox, in the run row's transaction
+(CFG-RUN-11), and a committed config version stages one in inventory's outbox, in the
+version row's transaction (CFG-VER-16, issue #1945); each producer's relay publishes
+it (`operations-and-observability.md`, OPS-NATS-18 and OPS-NATS-19).
 
 | Subject | Producer | Staged when | Consumers | Payload keys | Rules |
 |---|---|---|---|---|---|
 | `herd.execution.activity` (stream `HERD_EXECUTION`) | execution | `create_execution_run` writes a run whose initiator is `user`, `api_token`, `scheduled_apply`, or `retry` | reservations, its activity consumer (`reservations.md`, section 8.19) | `event` (`device.activity`), `device_id`, `reservation_id`, `kind`, `occurred_at`, `event_id` | CFG-RUN-11 |
+| `herd.inventory.activity` (stream `HERD_INVENTORY`) | inventory | a config version commits: a create or a restore (`_commit_new_version`) | reservations, its activity consumer (`reservations.md`, section 8.19) | `event` (`device.activity`), `device_id`, `reservation_id` (always null), `kind` (`config_version`), `occurred_at` (the version's `created_at`), `event_id` | CFG-VER-16 |
 
 ## 7. Internal API
 
@@ -522,6 +525,25 @@ internal route of section 7.
   versions and its apply jobs through the foreign keys. \
   Enforced in: `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`) \
   Pinned by: `services/inventory/tests/test_device_config_write_rules.py` (`test_no_route_deletes_or_edits_a_config_version`, `test_version_cannot_be_deleted_or_edited_over_http`, `test_deleting_a_device_deletes_its_versions_and_apply_jobs`)
+
+- **CFG-VER-16.** A config version that commits, by a create or a restore (the
+  assistant's `propose_config_change` posts to the create route, so it is a create),
+  commits with exactly one `device.activity` outbox row (issue #1945): subject
+  `herd.inventory.activity`, the shared contract's payload (`herd_common.activity`):
+  the device, `reservation_id` null (reservations attributes it by device and time,
+  `reservations.md` RES-ACTIVITY-3), kind `config_version`, and `occurred_at`, which is
+  the version's `created_at`, both from one clock read per allocation attempt. Never
+  the configuration, its description, or who wrote it. Each attempt of CFG-VER-5
+  stages its own row before its commit, and staging comes before the version joins
+  the session, so on PostgreSQL the staging's `pg_notify` statement cannot flush the
+  version early and a collision is still raised at the commit and retried; the
+  rollback after a collision discards the attempt's row with the version, so a version
+  committed at a later attempt has one row, not one per attempt. A refused write, a
+  403, 404, 409 (the restore guard or the allocation cap), or 422, before or inside the
+  retry, leaves none. A version whose device another request deletes between the
+  commit and the read-back (CFG-VER-5's 404) has committed, and its row stays. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`); `services/inventory/app/services/activity_events.py` (`stage_config_version_activity`, `CONFIG_VERSION_ACTIVITY_SUBJECT`); `services/inventory/app/models/outbox.py` (`OutboxEvent`); `services/common/herd_common/activity.py` (`build_activity_event`) \
+  Pinned by: `services/inventory/tests/test_config_version_activity.py` (`test_a_create_commits_with_exactly_one_event_at_the_versions_instant`, `test_a_restore_commits_with_exactly_one_event_of_its_own`, `test_a_retried_allocation_commits_one_event_not_one_per_attempt`, `test_a_refused_write_stages_no_event`, `test_every_committed_version_has_one_event_after_any_mix_of_writes`, `test_the_payload_holds_no_configuration_text_description_or_author`, `test_the_helper_stages_in_the_callers_transaction_and_commits_nothing`, `test_the_helper_refuses_a_time_without_an_offset`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_each_commit_with_exactly_one_activity_event`)
 
 **Out of scope.** What a Layer 3 switch's latest version means for routing (ADR 0014;
 `provisioning-and-wiring.md` WIRE-L3-4, `topology.md` TOPO-L3-7). The device delete

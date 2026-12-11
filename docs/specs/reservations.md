@@ -53,7 +53,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Pending prune marker | Device ids removed from an ACTIVE reservation whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
 | Pending prune attempt stamp | When the pending-prune reconciler last took the row in a batch, stamped before it handles the row and never cleared; the batch is ordered by it, never-stamped rows first (RES-FORK-17). Null on rows the reconciler has never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
 | Long-running declaration | The holder's statement that the reservation is running a long unattended test: when it was first declared and an optional note of at most 200 characters, both null when not declared (RES-LONGRUN-3). Written only by the holder's two routes (section 5); nothing else writes it, and no other logic (the sweep, holds, expiry) reads it | reservations | `reservations.long_running_declared_at`, `reservations.long_running_note` |
-| Activity ledger | One row per (reservation, device, UTC hour) in which at least one counted `device.activity` event was attributed to the reservation, with the earliest (`first_at`) and the latest (`last_at`) event of that hour; no counter (RES-ACTIVITY-5). `reservation_id` is a foreign key to `reservations.id` in this schema, ON DELETE CASCADE; `device_id` a bare inventory id | reservations (written from execution's events) | `device_activity_hours` (`DeviceActivityHour`, migration 0024) |
+| Activity ledger | One row per (reservation, device, UTC hour) in which at least one counted `device.activity` event was attributed to the reservation, with the earliest (`first_at`) and the latest (`last_at`) event of that hour; no counter (RES-ACTIVITY-5). `reservation_id` is a foreign key to `reservations.id` in this schema, ON DELETE CASCADE; `device_id` a bare inventory id | reservations (written from the `device.activity` events of execution and inventory, and from the fork saves this service relays) | `device_activity_hours` (`DeviceActivityHour`, migration 0024) |
 | Activity ledger start | One row, id 1, the instant the ledger began: the time migration 0024 ran, or the time `create_all` built the table on a fresh install. Every activity answer gives it as `since` | reservations | `activity_ledger_start` (`ActivityLedgerStart`) |
 | Provision clock | When the row last entered `PENDING_PROVISION`, written in the same statement as each entry (the create path's insert, the sweep's claim) and never cleared; the two provisioning backstops measure their timeout from it. Null on rows that predate migration 0017, which fall back to `updated_at` | reservations | `reservations.provision_started_at` |
 | Real end | When the row entered `COMPLETED`, `CANCELLED`, or `FAILED`, written by the status compare-and-swap that made the transition, with the clock its caller read before it (RES-STATUS-4); earlier than `end_time` for an early release or cancel. Null on every live row. Migration 0023 filled it for rows already ended from `purpose_classify_requested_at` (never earlier than the real end) and left it null on ended rows without that stamp. Returned as `ended_at` in every `ReservationResponse`; the utilization report counts a reservation up to it (`operations-and-observability.md` OPS-REPORT-2) | reservations | `reservations.ended_at` |
@@ -327,7 +327,7 @@ as confirmed under its lock (RES-PATCH-15).
 | GET | `/{id}/activity` | owner, or any admin | 200 | RES-ACTIVITY-7, RES-ACTIVITY-8, RES-ACTIVITY-9 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
 | PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
-| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10 |
+| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-ACTIVITY-10 |
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
@@ -1596,7 +1596,9 @@ reconcile on the expiration loop.
   object with an integer `version_number` and `released` and `built` each absent, null,
   or a list of objects is relayed unchanged and stages nothing, logged at WARNING with
   `action` `wiring_changed_stage_failed` and no body text; one that does not parse is
-  RES-FORK-10's 503 (issue #1577). \
+  RES-FORK-10's 503 (issue #1577). After the staging, whether it committed or not, a
+  save whose answer passed that shape check is recorded as activity in a transaction of
+  its own (RES-ACTIVITY-10); an answer that failed it records nothing. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_usable_save_answer`) \
   Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_stage_wiring_changed_failure_still_returns_200`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_save_handler_relays_body_and_stages_event`, `test_save_handler_archived_409_stages_nothing`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_a_save_answer_of_the_wrong_shape_relays_and_stages_nothing`, `test_a_save_answer_of_the_declared_shape_stages_its_version`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`)
 - **RES-FORK-9.** Restore forwards to cabling and stages no event. \
@@ -2236,9 +2238,13 @@ device-hours A, the (device, hour) pairs of those in which at least one counted 
 touched the device through HERD. A <= R always, the same action delivered twice
 changes nothing, and an action HERD makes on its own (a health poll, a wiring
 reconcile, a dynamic-instance step, a device check) never counts. The counted actions
-reach this service as execution's `device.activity` events (`device-configuration.md`,
-CFG-RUN-11): a run a person or an API token started, a scheduled apply firing, and an
-admin's retry, failed and dry runs included. A retry counts as `run_retry` whatever
+reach this service three ways: execution's `device.activity` events
+(`device-configuration.md`, CFG-RUN-11), for a run a person or an API token started, a
+scheduled apply firing, and an admin's retry, failed and dry runs included;
+inventory's `device.activity` events (CFG-VER-16, issue #1945), for a config version
+that commits, a create or a restore, which name no reservation and are attributed by
+device and time; and the fork saves this service relays to cabling (RES-ACTIVITY-10),
+for the reservation's own devices whose connections the save released or built. A retry counts as `run_retry` whatever
 the retried run's own initiator was: a retried wiring or health-poll run counts, though
 the run it retries did not. HERD has no console or SSH proxy and reads no counters
 from devices, so a session opened directly on a device is not seen, and the answer
@@ -2246,7 +2252,9 @@ says so.
 
 **Surfaces.** Route `GET /{id}/activity` (section 5, answer `ReservationActivity`);
 tables `device_activity_hours` and `activity_ledger_start` (section 3, migration 0024);
-the durable consumer `reservations-execution-activity` on `HERD_EXECUTION` (section 10);
+the durable consumers `reservations-execution-activity` on `HERD_EXECUTION` and
+`reservations-inventory-activity` on `HERD_INVENTORY` (section 10); the fork save
+route (section 8.12);
 the settings `NATS_ACK_WAIT_SECONDS` and `NATS_NAK_BACKOFF_SECONDS` (section 11); the
 contract `services/common/herd_common/activity.py`. No user interface yet.
 
@@ -2288,12 +2296,16 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   write touches no other reservation's rows. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`record_activity`, `_upsert`); `services/reservations/app/models/activity_ledger.py` (`DeviceActivityHour`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_the_same_event_twice_leaves_one_row_unchanged`, `test_events_in_one_hour_keep_the_earliest_and_the_latest`, `test_another_reservations_rows_are_untouched`, `test_a_deleted_reservation_takes_its_rows_with_it`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_migration_0024_on_a_used_database`, `test_concurrent_upserts_of_one_hour_leave_one_row_and_touch_no_foreign_row`, `test_the_write_is_served_by_indexes_on_a_dense_ledger`, `test_the_per_event_write_costs_cpu_time_linear_in_the_events`)
-- **RES-ACTIVITY-6.** The durable `reservations-execution-activity` on `HERD_EXECUTION`,
-  filter `herd.execution.*`, runs on the shared runtime (OPS-NATS-16) behind the schema
-  gate, on a connection of its own, never the outbox relay's `app.state.nats`, with
+- **RES-ACTIVITY-6.** Two durables, one per producing stream, each with the same
+  handler: `reservations-execution-activity` on `HERD_EXECUTION`, filter
+  `herd.execution.*`, dead-letter subject `herd.execution.dlq.reservations`, and
+  `reservations-inventory-activity` on `HERD_INVENTORY`, filter `herd.inventory.*`,
+  dead-letter subject `herd.inventory.dlq.reservations` (issue #1945). They run on the
+  shared runtime (OPS-NATS-16) behind the schema
+  gate, on a connection of their own, never the outbox relay's `app.state.nats`, with
   `max_deliver` 5, `ack_wait` `NATS_ACK_WAIT_SECONDS`, and NAK delays from
-  `NATS_NAK_BACKOFF_SECONDS`. A body that is not a JSON object is dead-lettered to
-  `herd.execution.dlq.reservations` and acked; an `event` other than `device.activity`
+  `NATS_NAK_BACKOFF_SECONDS`. A body that is not a JSON object is dead-lettered to its
+  durable's dead-letter subject and acked; an `event` other than `device.activity`
   is acked with nothing written; a `device.activity` payload the contract refuses
   (`parse_activity_event`: a key outside the contract, a missing key, a kind outside the
   set, an id that is not a UUID string, an `occurred_at` without an offset) is
@@ -2301,7 +2313,7 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   and no value; any other failure (a database error) NAKs with the schedule's delay and
   is dead-lettered at the fifth delivery. One commit per event, after its upserts. \
   Enforced in: `services/reservations/app/services/activity_consumer.py` (`SUBSCRIPTIONS`, `handle_event`, `process_message`, `start_activity_consumer`, `stop_activity_consumer`); `services/reservations/app/main.py` (`lifespan`); `services/common/herd_common/activity.py` (`parse_activity_event`) \
-  Pinned by: `services/reservations/tests/test_activity_consumer.py` (`test_the_subscription_is_pinned`, `test_the_settings_are_the_shared_knobs`, `test_a_good_event_is_written_and_acked`, `test_an_event_attributed_to_nothing_is_acked_with_nothing_written`, `test_a_malformed_activity_event_is_dead_lettered_on_its_first_delivery`, `test_a_body_that_is_not_an_object_is_dead_lettered`, `test_another_event_is_acked_with_nothing_written`, `test_a_database_error_naks_with_the_schedules_delay`, `test_a_database_error_at_the_last_delivery_is_dead_lettered`, `test_the_handler_commits_once_after_the_write`, `test_start_hands_the_runtime_a_host_apart_from_the_relays_connection`, `test_start_reports_a_start_left_to_the_retry`, `test_stop_without_a_start_does_nothing`, `test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate`); `services/common/tests/test_activity.py` (`test_the_parser_refuses_each_malformed_field_with_fixed_text`, `test_the_parser_refuses_each_missing_key_by_name`, `test_every_refusal_text_is_fixed`, `test_builder_and_parser_round_trip`)
+  Pinned by: `services/reservations/tests/test_activity_consumer.py` (`test_the_subscriptions_are_pinned`, `test_the_settings_are_the_shared_knobs`, `test_a_good_event_is_written_and_acked`, `test_a_config_version_event_counts_for_the_reservation_holding_the_device`, `test_each_durable_dead_letters_to_its_own_subject`, `test_an_event_attributed_to_nothing_is_acked_with_nothing_written`, `test_a_malformed_activity_event_is_dead_lettered_on_its_first_delivery`, `test_a_body_that_is_not_an_object_is_dead_lettered`, `test_another_event_is_acked_with_nothing_written`, `test_a_database_error_naks_with_the_schedules_delay`, `test_a_database_error_at_the_last_delivery_is_dead_lettered`, `test_the_handler_commits_once_after_the_write`, `test_start_hands_the_runtime_a_host_apart_from_the_relays_connection`, `test_start_reports_a_start_left_to_the_retry`, `test_stop_without_a_start_does_nothing`, `test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`); `services/reservations/tests/test_main_task_lifecycle.py` (`test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate`); `services/common/tests/test_activity.py` (`test_the_parser_refuses_each_malformed_field_with_fixed_text`, `test_the_parser_refuses_each_missing_key_by_name`, `test_every_refusal_text_is_fixed`, `test_builder_and_parser_round_trip`)
 - **RES-ACTIVITY-7.** For a reservation, `since` is the ledger start, `W = [max(start_time,
   since), min(real_end, now))`, `H` the UTC hours `[h, h + 1 hour)` that meet `W` (none
   when `W` is empty, so an `ACTIVE` reservation's current, partial hour is in `H`), and
@@ -2338,9 +2350,35 @@ contract `services/common/herd_common/activity.py`. No user interface yet.
   Enforced in: `services/reservations/app/services/activity_service.py` (`reservation_activity`, `activity_figures`) \
   Pinned by: `services/reservations/tests/test_activity_ledger.py` (`test_a_removed_device_stops_counting_and_an_added_one_counts_every_hour`, `test_the_figures_count_only_the_current_device_set`)
 
-**Out of scope.** Config versions and fork saves as activity, the list column, the
-report section, and every page that shows the figures (issues filed with #1944); a
-device-read signal (sessions, counters) through the driver contract.
+- **RES-ACTIVITY-10.** A fork save cabling accepted is activity through HERD (issue
+  #1945). After `POST /{id}/fork/save` relays a 2xx answer that passed
+  `_usable_save_answer` (RES-FORK-8), and after the wiring staging, whether that
+  committed or failed and was rolled back, the save is recorded in a transaction of its
+  own: the devices are every `device_a_id` and `device_b_id` that is a UUID string in
+  the answer's `released` and `built` entries, and the time is one clock read taken
+  when cabling's answer arrived. Each such device that the saved reservation holds, at
+  that time, under the conditions an event naming the reservation meets
+  (RES-ACTIVITY-2: a status that counts activity, the device in its device set, the
+  time in its real window), gets one upsert (RES-ACTIVITY-5) for that reservation
+  alone, in the time's UTC hour (RES-ACTIVITY-4); a device of the path that is not one
+  of the reservation's own (a transit switch) gets none, and no other reservation is
+  read or written. One read of `reservations` joined to `reservation_devices`, then the
+  upserts, then one commit. A save whose delta names no device reads and writes
+  nothing; a refused save and an answer of the wrong shape record nothing; a release
+  that lands while cabling answers ends the real window before the answer's time, so
+  nothing is recorded. A failure is rolled back and logged once at ERROR with `action`
+  `fork_save_activity_failed`, the reservation id, and the exception's class name only
+  (`error_class`, no traceback), and the route still answers cabling's body with 200;
+  the staging is not touched. An admin's save of someone else's reservation counts like
+  the owner's (issue #1945 open question 2, the default). The ledger stores no kind,
+  so a save's row cannot be told from an event's. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_record_fork_save_activity_best_effort`, `FORK_SAVE_ACTIVITY_FAILED_ACTION`); `services/reservations/app/services/activity_service.py` (`record_fork_save_activity`, `fork_delta_devices`, `_counting_holders`, `_write_hour`) \
+  Pinned by: `services/reservations/tests/test_fork_save_activity.py` (`test_the_delta_devices_are_both_ends_of_every_released_and_built_entry`, `test_an_end_that_is_not_a_uuid_string_names_no_device`, `test_only_the_reservations_own_devices_are_written_never_a_transit_device`, `test_another_reservation_holding_a_delta_device_is_not_written`, `test_an_empty_delta_writes_nothing_and_reads_nothing`, `test_the_save_counts_only_where_the_reservation_counts_activity_then`, `test_two_saves_in_one_hour_keep_one_row_with_the_earliest_and_latest`, `test_a_save_records_its_members_at_the_hour_its_answer_arrived`, `test_a_save_with_an_empty_delta_records_nothing`, `test_an_answer_of_the_wrong_shape_records_nothing`, `test_a_refused_save_records_nothing`, `test_a_failed_recording_is_logged_once_by_class_and_the_save_still_answers`, `test_a_failed_write_is_rolled_back_and_leaves_no_partial_rows`, `test_a_failed_staging_still_records_the_activity`, `test_a_staging_that_fails_midway_commits_neither_and_the_recording_still_writes`); `tests/integration/test_reservation_activity.py` (`test_a_fork_save_counts_both_ends_of_the_connection_it_builds`)
+
+**Out of scope.** The list column, the report section, and every page that shows the
+figures (issues filed with #1944); a device-read signal (sessions, counters) through
+the driver contract; a config apply job being scheduled (only its firing counts, as an
+execution run).
 
 ## 9. Errors
 
@@ -2458,6 +2496,7 @@ the row's other failures unless the row says otherwise.
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
 | In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |
+| In | NATS | `HERD_INVENTORY` (`herd.inventory.*`), durable `reservations-inventory-activity`, on the same connection as the durable above | inventory's `device.activity` events, one per committed config version, into the activity ledger, attributed by device and time (RES-ACTIVITY-3, RES-ACTIVITY-6) | As the row above; the dead-letter subject is `herd.inventory.dlq.reservations`. While inventory has not declared the stream, the runtime's stream check creates it with no max age (OPS-NATS-5) |
 
 Utilization reporting additionally calls inventory, auth, execution, and cabling; it
 belongs to `operations-and-observability.md`.
