@@ -1178,7 +1178,7 @@ def _slow_inventory(router, delay: float, full_pages: int) -> list[httpx.Request
 
 
 def test_the_fleet_walk_deadline_is_twenty_seconds():
-    """OPS-REPORT-10 (issue #2016): two of the walk's 10-second request timeouts."""
+    """OPS-REPORT-10 (issue #2016): the page bound's 200 pages at 100 ms each."""
     from app.services import reporting_service
 
     assert reporting_service.FLEET_DEVICE_WALK_DEADLINE_SECONDS == 20.0
@@ -1189,9 +1189,10 @@ def test_the_fleet_walk_deadline_is_twenty_seconds():
 async def test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read(monkeypatch, caplog):
     """OPS-REPORT-10 (issue #2016): inventory answers every page, each after 20 ms, and
     the list ends on page 31; with the deadline set to 100 ms the walk is cancelled
-    after a few pages and the fleet is None, as for any other failed read, never the
-    devices of the pages read. Without the deadline the walk reads all 31 pages (about
-    0.6 s) and lists 15,001 devices."""
+    after at most 100 / 20 + 1 = 6 pages (the last one in flight; under load fewer) and
+    the fleet is None, as for any other failed read, never the devices of the pages
+    read. Without the deadline the walk reads all 31 pages and lists 15,001 devices; a
+    walk run again after its deadline reads more than 6."""
     import logging
 
     from app.services import reporting_service
@@ -1202,7 +1203,7 @@ async def test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read(monke
         result = await fetch_fleet_devices(CALLER_BEARER)
 
     assert result is None
-    assert 1 <= len(requests) < 31
+    assert 1 <= len(requests) <= 6
     assert "was not read within 0.1 seconds" in caplog.text
 
 

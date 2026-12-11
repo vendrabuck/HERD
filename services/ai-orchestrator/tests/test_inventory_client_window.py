@@ -399,21 +399,27 @@ def _slow_upstream(monkeypatch, delay: float, templates: int) -> WindowUpstream:
     return up
 
 
-def test_the_summary_deadline_is_sixty_seconds():
-    """AI-GEN-21: the size its rule states."""
+def test_the_summary_deadline_is_one_hundred_twenty_seconds():
+    """AI-GEN-21: the size its rule states, from the read's own cap: 2,001 requests at
+    60 ms each."""
     from app.services import inventory_client
 
-    assert inventory_client.SUMMARY_DEADLINE_SECONDS == 60.0
+    assert inventory_client.SUMMARY_DEADLINE_SECONDS == 120.0
+    assert inventory_client.TEMPLATES_PAGE_SIZE == 500
+    assert inventory_client.WINDOW_SCAN_LIMIT == 500
+    assert availability_module.AVAILABILITY_CHUNK == 200
 
 
 @pytest.mark.parametrize("windowed", [True, False], ids=["window", "no-window"])
 @pytest.mark.timeout(30)
 async def test_a_summary_read_past_its_deadline_is_inventory_unavailable(monkeypatch, windowed):
     """AI-GEN-21 (issue #2016): thirty templates, every request answered after 20 ms;
-    with the deadline set to 100 ms the read is cancelled after a few requests and
-    raises InventoryUnavailableError for the summary, never a summary of the templates
-    read so far. Without the deadline the read makes all its requests (31 without a
-    window, 61 with one, at least 0.6 s) and returns thirty counts."""
+    with the deadline set to 100 ms the read is cancelled after at most
+    100 / 20 + 1 = 6 requests (the last one in flight; under load fewer) and raises
+    InventoryUnavailableError for the summary, never a summary of the templates read so
+    far. Without the deadline the read makes all its requests (31 without a window, 61
+    with one) and returns thirty counts; a read run again after its deadline makes more
+    than 6."""
     from app.services import inventory_client
 
     monkeypatch.setattr(inventory_client, "SUMMARY_DEADLINE_SECONDS", 0.1)
@@ -428,7 +434,7 @@ async def test_a_summary_read_past_its_deadline_is_inventory_unavailable(monkeyp
         "TimeoutError",
         None,
     )
-    assert 1 <= len(up.requests) < 31
+    assert 1 <= len(up.requests) <= 6
 
 
 @pytest.mark.parametrize("windowed", [True, False], ids=["window", "no-window"])

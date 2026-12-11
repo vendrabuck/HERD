@@ -1562,7 +1562,8 @@ UNUSABLE_USER_GROUPS = {
     "string-not-list": (AUTH_BODY_MARKER, "wrong_type"),
     "item-not-object": ([AUTH_BODY_MARKER], "wrong_field"),
     "item-without-id": ([{"name": AUTH_BODY_MARKER}], "wrong_field"),
-    "id-not-a-string": ([{"id": 4242, "name": AUTH_BODY_MARKER}], "wrong_field"),
+    # 32 digits that parse as hex: only the string check refuses this id (issue #1992).
+    "id-not-a-string": ([{"id": 10**31, "name": AUTH_BODY_MARKER}], "wrong_field"),
     "id-not-a-uuid": ([{"id": AUTH_BODY_MARKER, "name": "G"}], "wrong_field"),
     "second-item-unusable": (
         [{"id": str(WANTED_GROUP), "name": "G"}, {"id": None, "name": AUTH_BODY_MARKER}],
@@ -1579,6 +1580,7 @@ UNUSABLE_GROUP_PAGES = {
     "no-items": ({"groups": [], "x": AUTH_BODY_MARKER}, "wrong_field"),
     "item-not-object": ({"items": [AUTH_BODY_MARKER]}, "wrong_field"),
     "item-without-id": ({"items": [{"name": AUTH_BODY_MARKER}]}, "wrong_field"),
+    "id-not-a-string": ({"items": [{"id": 10**31, "name": AUTH_BODY_MARKER}]}, "wrong_field"),
     "id-not-a-uuid": ({"items": [{"id": AUTH_BODY_MARKER, "name": "G"}]}, "wrong_field"),
     "wanted-name-null": ({"items": [{"id": str(WANTED_GROUP), "name": None}]}, "wrong_field"),
     "wanted-name-not-a-string": (
@@ -1745,8 +1747,8 @@ def _slow_auth(delay: float, full_pages: int) -> AsyncMock:
 
 
 def test_the_group_name_walk_deadline_is_twenty_seconds():
-    """INV-GRP-12 (issue #2016): the deadline is two of the walk's 10-second request
-    timeouts, the size its rule states."""
+    """INV-GRP-12 (issue #2016): the deadline holds the page bound's 200 pages at 100 ms
+    each, the size its rule states."""
     from app.services import auth_groups as ag
 
     assert ag.GROUP_NAME_WALK_DEADLINE_SECONDS == 20.0
@@ -1757,9 +1759,10 @@ def test_the_group_name_walk_deadline_is_twenty_seconds():
 async def test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503(monkeypatch, caplog):
     """INV-GRP-12 (issue #2016): auth answers every page, each after 20 ms, and the
     wanted group is on page 31; with the deadline set to 100 ms the walk is cancelled
-    after a few pages and answers the 503 of INV-GRP-11 naming the deadline, never the
-    names read so far. Without the deadline the walk reads all 31 pages (about 0.6 s)
-    and names the group."""
+    after at most 100 / 20 + 1 = 6 pages (the last one in flight; under load fewer) and
+    answers the 503 of INV-GRP-11 naming the deadline, never the names read so far.
+    Without the deadline the walk reads all 31 pages and names the group; a walk run
+    again after its deadline reads more than 6."""
     import logging
 
     from app.services import auth_groups as ag
@@ -1774,7 +1777,7 @@ async def test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503(m
     assert exc.value.detail == (
         "auth service did not answer the group list within 0.1 seconds when fetching group names"
     )
-    assert 1 <= fake.await_count < 31
+    assert 1 <= fake.await_count <= 6
     assert "was not read within 0.1 seconds" in caplog.text
 
 
@@ -1798,10 +1801,8 @@ async def test_device_groups_route_answers_503_when_auth_group_walk_passes_the_d
     client, monkeypatch
 ):
     """INV-GRP-11 and INV-GRP-12 through the route (issue #2016): a slow auth makes
-    `GET /device-groups/device/{id}` answer the deadline's 503 within the deadline plus
-    a small margin."""
-    import time
-
+    `GET /device-groups/device/{id}` answer the deadline's 503 after at most
+    100 / 20 + 1 = 6 pages, never the 31 the walk would read without its deadline."""
     from app.services import auth_groups as ag
 
     template = await _create_template(client, "SlowTpl")
@@ -1811,17 +1812,13 @@ async def test_device_groups_route_answers_503_when_auth_group_walk_passes_the_d
 
     monkeypatch.setattr(ag, "GROUP_NAME_WALK_DEADLINE_SECONDS", 0.1)
     fake = _slow_auth(0.02, full_pages=30)
-    started = time.monotonic()
     with patch.object(ag, "call_service", new=fake):
         resp = await client.get(
             f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
         )
-    elapsed = time.monotonic() - started
     assert resp.status_code == 503, resp.text
     assert resp.json() == {
         "detail": "auth service did not answer the group list within 0.1 seconds when "
         "fetching group names"
     }
-    assert fake.await_count < 31
-    # The walk without its deadline takes at least 31 x 20 ms = 0.62 s.
-    assert elapsed < 0.6
+    assert 1 <= fake.await_count <= 6

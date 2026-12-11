@@ -1514,11 +1514,14 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   to such a `total`, it answers 503 `auth service group list did not end within 200
   pages when fetching group names`, never a null name for the groups it did not read.
   The whole walk has one deadline, `GROUP_NAME_WALK_DEADLINE_SECONDS` (20; issue
-  #2016), since each page's own 10 second timeout bounds that page only: an honest walk
-  is one page for a few groups and two for 1,000, and the deadline is two of those
-  timeouts. A walk not finished by then is cancelled and answers 503 `auth service did
-  not answer the group list within 20 seconds when fetching group names`, never the
-  names read so far. \
+  #2016), since each page's own 10 second timeout bounds that page only. It is sized
+  from the page bound: the 200 pages fit in 20 seconds at up to 100 milliseconds a
+  page (12 seconds at the 60 milliseconds a request AI-GEN-21 is sized at), and at t
+  seconds a page the deadline holds 20 / t pages, so past 100 milliseconds a page the
+  longest lists the bound accepts answer this 503. An honest walk is one page for a few
+  groups and two for 1,000. A walk not finished by then is cancelled and answers 503
+  `auth service did not answer the group list within 20 seconds when fetching group
+  names`, never the names read so far. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `AUTH_GROUP_PAGE_SIZE`, `GROUP_NAME_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown

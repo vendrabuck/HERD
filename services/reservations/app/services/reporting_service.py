@@ -72,16 +72,17 @@ TRANSIT_GEAR_DEADLINE_PASSED = "cabling /internal/forks/devices/batch passed the
 
 # Issue #2016: each of the report's three walks over another service has one deadline
 # over all its requests, since a request's own timeout bounds that request only, and a
-# walk of slow but answering requests would hold the report for their sum. Each is
-# sized from the honest walk and is two of its per-request timeouts, so an honest walk
-# that its own request timeouts would let through is not cut short by its deadline:
-# - transit devices: one request per 500 reservations in the window, one for an honest
-#   report, at 10 seconds each, so 20 seconds; reaching it is OPS-REPORT-8's 503.
-# - the fleet: one page per 500 devices, two for 1,000, at 10 seconds each, so 20
-#   seconds; reaching it nulls the fleet as any other failed read (OPS-REPORT-10).
-# - user groups: one request per 500 users of the report, one for an honest report, at
-#   5 seconds each, so 10 seconds; reaching it leaves every user Ungrouped
-#   (OPS-REPORT-5).
+# walk of slow but answering requests would hold the report for their sum. At t
+# seconds a request a deadline of D seconds holds D / t requests:
+# - transit devices: one request per 500 reservations in the window (one for an honest
+#   report); 20 seconds hold 200 (100,000 reservations) at 100 milliseconds each.
+#   Reaching it is OPS-REPORT-8's 503.
+# - the fleet: one page per 500 devices (two for 1,000), at most LIST_WALK_MAX_PAGES
+#   (200); 20 seconds hold all 200 at 100 milliseconds a page. Reaching it nulls the
+#   fleet as any other failed read (OPS-REPORT-10).
+# - user groups: one request per 500 users of the report (one for an honest report);
+#   10 seconds hold 100 (50,000 users) at 100 milliseconds each. Reaching it leaves
+#   every user Ungrouped (OPS-REPORT-5).
 TRANSIT_LOOKUP_DEADLINE_SECONDS = 20.0
 FLEET_DEVICE_WALK_DEADLINE_SECONDS = 20.0
 USER_GROUPS_LOOKUP_DEADLINE_SECONDS = 10.0

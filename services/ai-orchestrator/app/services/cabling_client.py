@@ -32,9 +32,11 @@ PATHFIND_BATCH_CHUNK = 200
 PATHFIND_TIMEOUT_SECONDS = 20.0
 
 # Issue #2016 (AI-RESOLVE-7): the most seconds every chunk of one batch pathfind, taken
-# together, may take; each request has its own PATHFIND_TIMEOUT_SECONDS. An honest
-# proposal is one or two chunks; one of ten roles at eight candidates each asks at most
-# 80 x 79 / 2 = 3,160 pairs, 16 chunks, so 60 seconds is 3.75 seconds for each.
+# together, may take; each request has its own PATHFIND_TIMEOUT_SECONDS. A proposal has
+# no maximum number of roles, so at t seconds a chunk the deadline holds 60 / t chunks
+# of PATHFIND_BATCH_CHUNK pairs: 60 chunks (12,000 pairs) at one second. For example, an
+# honest proposal is one or two chunks, and ten roles at eight candidates each ask at
+# most 80 x 79 / 2 = 3,160 pairs, 16 chunks, 3.75 seconds each.
 PATHFIND_DEADLINE_SECONDS = 60.0
 
 

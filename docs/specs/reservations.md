@@ -830,9 +830,14 @@ The transitions are RES-DYN-4 to RES-DYN-9 and RES-SWEEP-6 (section 4).
   nested deeper than the decoder's recursion limit, or one that is not an object with a
   boolean `enabled` and a `name` that is absent, null, or a string) fails closed with
   503 and the fixed wording of section 9 (issues #1033 and #1577). A hidden template is
-  refused before this check, so its hypervisor's name is never revealed. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_dynamic_requests`, `_fetch_hypervisor_internal`) \
-  Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_disabled_hypervisor_refused_with_422_naming_it`, `test_enabled_hypervisor_books`, `test_each_distinct_hypervisor_is_read_once`, `test_missing_hypervisor_refused_with_422`, `test_unanswerable_hypervisor_check_fails_closed_with_503`, `test_hypervisor_check_without_an_internal_token_fails_closed`, `test_hidden_template_never_reaches_the_hypervisor_check`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_dynamic_booking_answers_the_fixed_503_for_a_hypervisor_it_cannot_use`)
+  refused before this check, so its hypervisor's name is never revealed. The reads run
+  one after another, each with a 10 second timeout, before anything is written, and
+  share one deadline, `HYPERVISOR_CHECKS_DEADLINE_SECONDS` (10; issue #2016): 50
+  dynamic requests name at most 50 hypervisors, and at t seconds a read the deadline
+  holds 10 / t reads, all 50 at 200 milliseconds each. A check not finished by then is
+  one that cannot be answered, the same 503, and nothing is written. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_dynamic_requests`, `_fetch_hypervisor_internal`, `HYPERVISOR_CHECKS_DEADLINE_SECONDS`) \
+  Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_disabled_hypervisor_refused_with_422_naming_it`, `test_enabled_hypervisor_books`, `test_each_distinct_hypervisor_is_read_once`, `test_missing_hypervisor_refused_with_422`, `test_unanswerable_hypervisor_check_fails_closed_with_503`, `test_hypervisor_check_without_an_internal_token_fails_closed`, `test_hidden_template_never_reaches_the_hypervisor_check`, `test_the_hypervisor_checks_deadline_is_ten_seconds`, `test_hypervisor_reads_past_their_deadline_fail_closed_with_503`, `test_hypervisor_reads_under_their_deadline_are_unchanged`, `test_a_create_whose_hypervisor_reads_pass_their_deadline_is_503_and_writes_nothing`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_dynamic_booking_answers_the_fixed_503_for_a_hypervisor_it_cannot_use`)
 
 **Out of scope.** Instance creation, the instance ledger, keyed destroy, and teardown on
 `reservation.failed` or cancel are execution's (`dynamic-resources.md`).

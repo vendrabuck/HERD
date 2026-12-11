@@ -460,17 +460,24 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `_propose_until_valid`, `GENERATOR_OWNED_KEYS`); `services/ai-orchestrator/app/schemas/generate.py` (`GenerateResponse`, `GenerateWindow`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_without_a_window_ignores_any_model_window`, `test_generate_ignores_a_model_file_summaries_key`, `test_generate_with_a_window_and_a_file_echoes_the_window`, `test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`)
 - **AI-GEN-21.** The summary read, with a window (AI-GEN-18) or without (AI-GEN-3), has
-  one deadline over all its requests, `SUMMARY_DEADLINE_SECONDS` (60), since each
-  request's own 15 second timeout bounds that request only (issue #2016). Fifty
-  templates cost at most 201 requests with a window and 51 without, so the deadline
-  leaves about 300 milliseconds for each of the 201, where an honest read from a
-  sibling service on one host takes tens of milliseconds. A read not finished by then
+  one deadline over all its requests, `SUMMARY_DEADLINE_SECONDS` (120), since each
+  request's own 15 second timeout bounds that request only (issue #2016). It is sized
+  from the read's own cap: the read takes at most 500 templates (`TEMPLATES_PAGE_SIZE`),
+  each costing one `GET /devices` and, with a window, up to three `POST /availability`
+  (500 devices scanned, 200 a request), so the read is at most 1 + 500 x 4 = 2,001
+  requests with a window and 1 + 500 = 501 without, and 2,001 requests at 60
+  milliseconds each take about 120 seconds. The nightly load run measures `GET
+  /api/inventory/devices` at a p95 of 20 to 56 milliseconds (`tests/load/p95_budgets.json`),
+  and the browser always sends a window. At 40 milliseconds a request the deadline
+  admits all 500 templates with a window (80 seconds) and without (20 seconds); at 100
+  milliseconds it admits all 500 without a window (50.1 seconds) and 299 with one (1,197
+  requests); past that a larger inventory answers this 503. A read not finished by then
   is cancelled and raises `InventoryUnavailableError` (operation `summary`, class
   `TimeoutError`), so the route answers AI-GEN-2's 503 `Could not read inventory; no
   topology was generated. Retry the request.`, before any model call: no summary of
   the templates read so far is used. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`SUMMARY_DEADLINE_SECONDS`, `fetch_inventory_summary`, `fetch_inventory_summary_for_window`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_the_summary_deadline_is_sixty_seconds`, `test_a_summary_read_past_its_deadline_is_inventory_unavailable`, `test_a_summary_read_under_its_deadline_is_unchanged`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_summary_past_its_deadline_is_503_before_any_model_call`)
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_the_summary_deadline_is_one_hundred_twenty_seconds`, `test_a_summary_read_past_its_deadline_is_inventory_unavailable`, `test_a_summary_read_under_its_deadline_is_unchanged`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_summary_past_its_deadline_is_503_before_any_model_call`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -954,8 +961,10 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`)
 - **AI-RESOLVE-7.** Pairs are sent in chunks of 200 per request with the caller's JWT and a
   20 second timeout. The chunks of one batch share one deadline, `PATHFIND_DEADLINE_SECONDS`
-  (60; issue #2016): an honest proposal is one or two chunks, and one of ten roles at
-  eight candidates each asks at most 3,160 pairs, 16 chunks, 3.75 seconds each. A batch
+  (60; issue #2016). A proposal has no maximum number of roles, so at t seconds a chunk
+  the deadline holds 60 / t chunks: 60 chunks (12,000 pairs) at one second. For
+  example, an honest proposal is one or two chunks, and ten roles at eight candidates
+  each ask at most 3,160 pairs, 16 chunks, 3.75 seconds each. A batch
   not finished by then fails closed as AI-RESOLVE-6, with none of the chunks that
   answered used. \
   Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`PATHFIND_BATCH_CHUNK`, `PATHFIND_TIMEOUT_SECONDS`, `PATHFIND_DEADLINE_SECONDS`, `fetch_pathfind_batch`) \
@@ -1016,8 +1025,12 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
 - **AI-RESOLVE-17.** One resolution's candidate reads, with a window (AI-RESOLVE-16) or
   without (AI-RESOLVE-1), share one deadline set before the first,
   `RESOLVER_CANDIDATES_DEADLINE_SECONDS` (30; issue #2016), since each request's own 15
-  second timeout bounds that request only. A proposal of ten templates costs at most 40
-  requests, 750 milliseconds each. A read in flight at the deadline is cancelled and
+  second timeout bounds that request only. Per template the reads are one `GET
+  /devices` and, with a window, up to three `POST /availability`. A proposal has no
+  maximum number of templates (at most the summary's 500), so at t seconds a request
+  the deadline holds 30 / (4 x t) templates with a window and 30 / t without: 125 and
+  500 at 60 milliseconds. For example, ten templates cost at most 40 requests, 750
+  milliseconds each. A read in flight at the deadline is cancelled and
   the route answers AI-RESOLVE-3's 503 at once: no repair, no further model call, and
   no candidate of the templates read so far is used. Each repair attempt's resolution
   has its own deadline. \
@@ -1076,9 +1089,15 @@ route `POST /commit` (body `CommitRequest`); the flow in
   attachment is then dropped with a warning; a 5xx answers 503
   `Failed to fetch ports for device <id>: inventory answered HTTP <status>` and a transport
   error 503 `Failed to fetch ports for device <id>`, before any topology is created, with no
-  upstream text. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_fetch_device_ports`) \
-  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_fetch_device_ports_404_is_treated_as_no_ports`, `test_fetch_device_ports_5xx_raises_commit_error`, `test_fetch_device_ports_transport_failure_raises_commit_error`, `test_build_canvas_device_with_no_ports_skips_attachment_with_warning`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_aborts_with_503_when_ports_fetch_hits_5xx`)
+  upstream text. The lookups, one per device that attaches to an element, run one after
+  another, each with a 15 second timeout, and share one deadline set before the first,
+  `PORT_READS_DEADLINE_SECONDS` (20; issue #2016): a commit can book at most 200
+  devices (`reservations.md`, RES-CREATE-1), and at t seconds a read the deadline holds
+  20 / t reads, all 200 at 100 milliseconds each. A lookup still in flight at the
+  deadline is cancelled and takes the transport error's 503 for its device, still before
+  any topology is created. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_fetch_device_ports`, `_build_canvas_data`, `PORT_READS_DEADLINE_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_fetch_device_ports_404_is_treated_as_no_ports`, `test_fetch_device_ports_5xx_raises_commit_error`, `test_fetch_device_ports_transport_failure_raises_commit_error`, `test_build_canvas_device_with_no_ports_skips_attachment_with_warning`, `test_the_port_reads_deadline_is_twenty_seconds`, `test_port_reads_past_their_deadline_fail_the_commit_closed`, `test_port_reads_under_their_deadline_are_unchanged`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_aborts_with_503_when_ports_fetch_hits_5xx`, `test_commit_port_reads_past_their_deadline_are_503_before_any_write`)
 - **AI-COMMIT-7.** An edge naming an unknown role, or joining two elements, is dropped
   silently. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_build_canvas_data`) \
@@ -2373,7 +2392,7 @@ stream opens are `error` frames, listed at the end.
 | 503 | `Could not read inventory; no topology was generated. Retry the request.` | inventory failed the summary or candidate read | AI-GEN-2, AI-RESOLVE-3 |
 | 503 | `Could not check device availability for the requested window; no topology was generated. Retry the request.` | reservations' availability read failed for a generate window | AI-GEN-19 |
 | 503 | `Could not read the reservation or its devices; retry the request.` | reservations or inventory failed the first-turn seed read | AI-CONV-3 |
-| 503 | `Failed to fetch ports for device <id>` (transport) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx or transport at commit | AI-COMMIT-6 |
+| 503 | `Failed to fetch ports for device <id>` (transport or the port reads' deadline) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx, transport, or deadline at commit | AI-COMMIT-6 |
 | 503 | `Failed to validate topology wireability: ...` | validate unreachable, 5xx, or unreadable | AI-COMMIT-9 |
 | 503 | `Recipe validator is unreachable` | execution validate-package failed | AI-RECIPE-8 |
 | 504 | `Assistant did not respond within <N>s` | buffered assistant deadline with no side effect | AI-TURN-5 |

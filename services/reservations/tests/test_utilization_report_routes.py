@@ -643,7 +643,9 @@ async def test_include_transit_false_makes_no_cabling_call_on_both_routes(
 
 # What each slow peer waits before it answers; every deadline below is set far under it,
 # so a route that waited for the peer instead of its deadline takes at least this long.
-SLOW_PEER_SECONDS = 0.3
+# The fake's wait is cancelled with the deadline, so a route that keeps its deadline
+# answers in a fraction of a second even pinned to one loaded core (issue #2016).
+SLOW_PEER_SECONDS = 5.0
 SHORT_DEADLINE = 0.05
 
 
@@ -667,7 +669,7 @@ async def test_a_slow_transit_lookup_is_503_within_its_deadline_on_both_routes(
     network, make_client, real_transit_lookup, monkeypatch, route
 ):
     """OPS-REPORT-8 and OPS-REPORT-9 (issue #2016): cabling answers the transit batch
-    only after 0.3 s; with the lookup's deadline at 50 ms both routes answer the 503
+    only after 5 s; with the lookup's deadline at 50 ms both routes answer the 503
     `transit_gear_unavailable` before cabling's answer would have come."""
     import time
 
@@ -699,9 +701,9 @@ async def test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv(
     network, make_client, monkeypatch
 ):
     """OPS-REPORT-10, OPS-REPORT-11, and OPS-REPORT-14 (issue #2016): inventory answers
-    the device list only after 0.3 s; with the fleet walk's deadline at 50 ms the JSON
-    report answers 200 with `fleet` null and the fleet CSV answers its 503, each before
-    inventory's answer would have come."""
+    the device list only after 5 s; with the fleet walk's deadline at 50 ms the JSON
+    report answers 200 with `fleet` null and the fleet CSV answers its 503, both before
+    inventory's first answer would have come."""
     import time
 
     from app.services import reporting_service
@@ -724,7 +726,7 @@ async def test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv(
     assert fleet_csv.status_code == 503
     assert fleet_csv.json() == {"detail": "Inventory service is unreachable"}
     assert len(asked) == 2
-    assert elapsed < 2 * SLOW_PEER_SECONDS
+    assert elapsed < SLOW_PEER_SECONDS
 
 
 @pytest.mark.asyncio
@@ -732,7 +734,7 @@ async def test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv(
 async def test_a_slow_user_group_lookup_leaves_every_user_ungrouped(
     network, make_client, monkeypatch
 ):
-    """OPS-REPORT-5 (issue #2016): auth answers the group lookup only after 0.3 s,
+    """OPS-REPORT-5 (issue #2016): auth answers the group lookup only after 5 s,
     placing the report's one user in a group; with the lookup's deadline at 50 ms the
     report answers 200 with that user Ungrouped, before auth's answer would have
     come."""

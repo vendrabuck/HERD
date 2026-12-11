@@ -882,7 +882,7 @@ def _slow_group_batches(delay: float, gid: uuid.UUID) -> AsyncMock:
 
 
 def test_the_user_groups_lookup_deadline_is_ten_seconds():
-    """OPS-REPORT-5 (issue #2016): two of the lookup's 5-second request timeouts."""
+    """OPS-REPORT-5 (issue #2016): 100 batches (50,000 users) at 100 ms each."""
     from app.services import reporting_service
 
     assert reporting_service.USER_GROUPS_LOOKUP_DEADLINE_SECONDS == 10.0
@@ -894,9 +894,10 @@ async def test_fetch_user_groups_map_past_its_deadline_leaves_every_user_ungroup
     monkeypatch, caplog
 ):
     """OPS-REPORT-5 (issue #2016): 2,001 users are five batches; auth answers each after
-    40 ms, and with the deadline set to 100 ms the lookup stops and every user is
-    Ungrouped, the users of the batches that answered included. Without the deadline
-    all five answer (about 0.2 s) and every user is in the group."""
+    40 ms, and with the deadline set to 100 ms the lookup stops after at most
+    100 / 40 + 1 = 3 batches (rounded down, the last one in flight; under load fewer)
+    and every user is Ungrouped, the users of the batches that answered included.
+    Without the deadline all five answer and every user is in the group."""
     import logging
 
     from app.services import reporting_service
@@ -909,7 +910,7 @@ async def test_fetch_user_groups_map_past_its_deadline_leaves_every_user_ungroup
         result = await fetch_user_groups_map(users, "Bearer tok")
 
     assert result == {uid: [] for uid in users}
-    assert 1 <= post.await_count < 5
+    assert 1 <= post.await_count <= 3
     assert "were not read within 0.1 seconds" in caplog.text
 
 

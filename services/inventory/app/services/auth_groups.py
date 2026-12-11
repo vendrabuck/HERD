@@ -43,10 +43,11 @@ AUTH_GROUP_PAGE_SIZE = 500
 # Issue #2016: the most seconds one group-name walk (every page of auth's group list
 # it reads for one request) may take. The page bound (LIST_WALK_MAX_PAGES) caps the
 # requests, not the time: each request has its own 10-second timeout, so 200 slow
-# pages could hold the request for over half an hour. An honest walk is one page for
-# a few groups and two for 1,000 (auth answers each in well under a second); these 20
-# seconds are two of the walk's 10-second request timeouts. Reaching it answers the
-# 503 of INV-GRP-11.
+# pages could hold the request for over half an hour. Sized from the page bound: the
+# 200 pages fit in 20 seconds at up to 100 milliseconds a page (12 seconds at the 60
+# milliseconds a request ai-orchestrator's summary deadline is sized at); at t seconds
+# a page it holds 20 / t pages. An honest walk is one page for a few groups and two
+# for 1,000. Reaching it answers the 503 of INV-GRP-11.
 GROUP_NAME_WALK_DEADLINE_SECONDS = 20.0
 
 

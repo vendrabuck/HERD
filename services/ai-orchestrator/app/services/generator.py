@@ -176,10 +176,12 @@ class TopologyMixedTypesError(GeneratorError):
 
 # Issue #2016 (AI-RESOLVE-17): the most seconds one resolution's candidate reads, every
 # request of them, may take. Each request has its own 15-second timeout, so a proposal
-# of many templates read slowly but within it would hold the request for minutes. A
-# proposal of ten templates costs at most 40 requests (per template one
-# `GET /devices`, and with a window up to three `POST /availability`), so 30 seconds
-# is 750 milliseconds for each; an honest read takes tens of milliseconds.
+# of many templates read slowly but within it would hold the request for minutes. Per
+# template the reads are one `GET /devices` and, with a window, up to three
+# `POST /availability`. A proposal has no maximum number of templates (at most the
+# summary's 500), so at t seconds a request the deadline holds 30 / (4 x t) templates
+# with a window and 30 / t without: 125 and 500 at 60 milliseconds. For example, ten
+# templates cost at most 40 requests, 750 milliseconds each.
 RESOLVER_CANDIDATES_DEADLINE_SECONDS = 30.0
 
 

@@ -759,7 +759,7 @@ def _slow_batches(delay: float) -> AsyncMock:
 
 
 def test_the_transit_lookup_deadline_is_twenty_seconds():
-    """OPS-REPORT-8 (issue #2016): two of the lookup's 10-second request timeouts."""
+    """OPS-REPORT-8 (issue #2016): 200 chunks (100,000 reservations) at 100 ms each."""
     from app.services import reporting_service
 
     assert reporting_service.TRANSIT_LOOKUP_DEADLINE_SECONDS == 20.0
@@ -770,9 +770,10 @@ def test_the_transit_lookup_deadline_is_twenty_seconds():
 async def test_a_transit_lookup_past_its_deadline_is_unavailable(monkeypatch):
     """OPS-REPORT-8 (issue #2016): 2,001 reservations are five chunks; cabling answers
     each after 40 ms, and with the deadline set to 100 ms the lookup raises
-    TransitGearUnavailable with its fixed message before the fifth chunk, never the
-    transit devices of the chunks that answered. Without the deadline all five answer
-    (about 0.2 s) and the lookup returns."""
+    TransitGearUnavailable with its fixed message after at most 100 / 40 + 1 = 3
+    chunks (rounded down, the last one in flight; under load fewer), never the transit
+    devices of the chunks that answered. Without the deadline all five answer and the
+    lookup returns."""
     from app.services import reporting_service
     from app.services.reporting_service import TRANSIT_GEAR_DEADLINE_PASSED
 
@@ -786,7 +787,10 @@ async def test_a_transit_lookup_past_its_deadline_is_unavailable(monkeypatch):
     assert TRANSIT_GEAR_DEADLINE_PASSED == (
         "cabling /internal/forks/devices/batch passed the lookup deadline"
     )
-    assert 1 <= fake.await_count < 5
+    assert 1 <= fake.await_count <= 3
+    # Each chunk is asked once: a chunk run again after the deadline is asked twice.
+    firsts = [c.args[0][0] for c in fake.await_args_list]
+    assert len(set(firsts)) == len(firsts)
 
 
 @pytest.mark.asyncio

@@ -95,6 +95,53 @@ async def test_the_import_503_names_nothing_of_the_failure(client, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_an_import_whose_name_resolution_passes_its_deadline_is_503(
+    client, caplog, monkeypatch
+):
+    """TOPO-BULK-9 through the route (issue #2016): inventory answers each batch only
+    after 5 s; with the resolution's deadline at 50 ms the import answers the fixed 503
+    after one batch, before inventory's answer would have come, logged by class only."""
+    import asyncio
+    import time
+
+    from app.services import device_resolver
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(device_resolver, "RESOLVE_DEADLINE_SECONDS", 0.05)
+    slow_seconds = 5.0
+
+    async def _late(url, json, headers):
+        await asyncio.sleep(slow_seconds)
+        return httpx.Response(200, json={"resolved": {}}, request=httpx.Request("POST", url))
+
+    inner = MagicMock()
+    inner.post = AsyncMock(side_effect=_late)
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=inner)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    names = [f"device-{i:05d}-" + "x" * 190 for i in range(1_000)]
+    nodes = [{"data": {"device": {"name": n}}} for n in names]
+    raw = json.dumps([{"name": "lab", "canvas": {"nodes": nodes}}])
+    started = time.monotonic()
+    with patch("app.services.device_resolver.httpx.AsyncClient", MagicMock(return_value=cm)):
+        resp = await client.post(
+            "/topologies/import",
+            params={"format": "json"},
+            files={"file": ("t.json", io.BytesIO(raw.encode()), "application/json")},
+        )
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "detail": "Could not resolve device names; the import was not processed. Retry the request."
+    }
+    assert "import_device_name_resolve_failed error=TimeoutError" in caplog.text
+    assert inner.post.await_count == 1
+    assert elapsed < slow_seconds
+
+
+@pytest.mark.asyncio
 async def test_an_unexpected_row_failure_is_reported_by_class_only(client, caplog):
     caplog.set_level(logging.INFO)
     raw = json.dumps([{"name": "lab", "canvas": {"nodes": [], "edges": []}}, {"name": "lab-2"}])

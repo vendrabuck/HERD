@@ -40,13 +40,15 @@ WINDOW_STATUSES = frozenset({"AVAILABLE", "RESERVED"})
 START_NOW_STATUSES = frozenset({"AVAILABLE"})
 
 # Issue #2016 (AI-GEN-21): the most seconds one summary read, every request of it, may
-# take. Each request has its own 15-second timeout, so fifty templates read slowly but
-# within it would hold the request for minutes before the model is called. Fifty
-# templates cost at most 201 requests with a window (one `GET /templates`, then per
-# template one `GET /devices` and up to three `POST /availability`) and 51 without, so
-# 60 seconds is about 300 milliseconds for each of the 201; an honest read from a
-# sibling service on one host takes tens of milliseconds.
-SUMMARY_DEADLINE_SECONDS = 60.0
+# take. Each request has its own 15-second timeout, so many templates read slowly but
+# within it would hold the request for hours before the model is called. Sized from
+# the read's own cap: TEMPLATES_PAGE_SIZE (500) templates cost at most 1 + 500 x 4 =
+# 2,001 requests with a window (one `GET /templates`, then per template one
+# `GET /devices` of up to WINDOW_SCAN_LIMIT devices and up to 500 / AVAILABILITY_CHUNK,
+# rounded up, = 3 `POST /availability`) and 1 + 500 = 501 without, so the largest
+# inventory the read accepts still answers at 60 milliseconds a request (2,001 x 60 ms
+# is about 120 seconds).
+SUMMARY_DEADLINE_SECONDS = 120.0
 
 
 class InventoryUnavailableError(Exception):
