@@ -1496,9 +1496,13 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   name. A failure on any page answers the 503 of INV-GRP-11. The list ends at a page
   shorter than 500, or once the groups read reach auth's `total` when that is a
   non-negative JSON integer (not a boolean); any other `total` is ignored, so a
-  boolean or a negative number never ends the walk early (issue #1977). \
-  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`)
+  boolean or a negative number never ends the walk early (issue #1977). It asks for at
+  most 200 pages (100,000 groups; `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th
+  page leaves a wanted user group unnamed, is full, and does not bring the groups read
+  to such a `total`, it answers 503 `auth service group list did not end within 200
+  pages when fetching group names`, never a null name for the groups it did not read. \
+  Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `AUTH_GROUP_PAGE_SIZE`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
@@ -2802,7 +2806,7 @@ other error carries `detail` as a string or as the object shown.
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's UPDATE or commit failed, or a driver delete's DELETE or commit failed other than by the foreign key; whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit; no row is changed | INV-STATUS-10 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
-| 503 | `auth service unreachable while fetching group names` or `auth service returned <status> when fetching group names` | by-device group name lookup failed | INV-GRP-11 |
+| 503 | `auth service unreachable while fetching group names`, `auth service returned <status> when fetching group names`, or `auth service group list did not end within 200 pages when fetching group names` | by-device group name lookup failed | INV-GRP-11, INV-GRP-12 |
 | 503 | `Could not verify device is not in use` | the delete guard could not ask reservations or cabling | INV-DEL-5 |
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
@@ -2817,7 +2821,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
 | inventory to auth | auth | `GET /groups/user/{id}` with the caller's JWT | a non-admin's user groups, for visibility | fail closed: 503 (INV-VIS-2) |
-| inventory to auth | auth | `GET /groups?skip=&limit=500` with the caller's JWT, paged until every wanted id is named | user group names for the by-device group lookup | fail closed: 503 (INV-GRP-11) |
+| inventory to auth | auth | `GET /groups?skip=&limit=500` with the caller's JWT, paged until every wanted id is named, at most 200 pages | user group names for the by-device group lookup | fail closed: 503 (INV-GRP-11) |
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: reservations booking the device | fail closed: 503, a non-JSON 200 included (INV-DEL-5, INV-DEL-6) |
 | inventory to cabling | cabling | `GET /internal/forks/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: fork wiring and connections naming the device | fail closed: 503 (INV-DEL-5) |
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |

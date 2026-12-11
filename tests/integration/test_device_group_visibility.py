@@ -559,3 +559,53 @@ async def test_hidden_device_is_not_a_validate_or_pathfind_oracle(
                 await admin_client.delete(f"/inventory/device-groups/{device_group_id}")
             if user_group_id:
                 await admin_client.delete(f"/auth/groups/{user_group_id}")
+
+
+async def test_device_groups_by_device_names_a_granted_user_group_from_auth(
+    admin_client, fresh_device
+):
+    """INV-GRP-11 and INV-GRP-12 against the real auth service (issue #1991): the
+    by-device lookup pages auth's group list, now through the shared page bound
+    (`herd_common.upstream_body.list_walk_pages`), and names the user group granted to
+    the device's group. An honest auth ends the walk well inside the bound (a short
+    page, or a reached `total`), so the answer is a 200 with the name, never the 503
+    of a walk that reached the bound."""
+    suffix = uuid.uuid4().hex[:8]
+    user_group_name = f"walk-ug-{suffix}"
+    user_group_id = device_group_id = None
+    try:
+        ug_resp = await admin_client.post(
+            "/auth/groups",
+            json={"name": user_group_name, "description": "group-name walk"},
+        )
+        ug_resp.raise_for_status()
+        user_group_id = ug_resp.json()["id"]
+
+        dg_resp = await admin_client.post(
+            "/inventory/device-groups",
+            json={"name": f"walk-dg-{suffix}", "description": "group-name walk"},
+        )
+        dg_resp.raise_for_status()
+        device_group_id = dg_resp.json()["id"]
+        add = await admin_client.post(
+            f"/inventory/device-groups/{device_group_id}/devices/bulk",
+            json={"device_ids": [fresh_device["id"]]},
+        )
+        add.raise_for_status()
+        grant = await admin_client.post(
+            f"/inventory/device-groups/{device_group_id}/permissions/bulk",
+            json={"user_group_ids": [user_group_id]},
+        )
+        grant.raise_for_status()
+
+        resp = await admin_client.get(f"/inventory/device-groups/device/{fresh_device['id']}")
+        assert resp.status_code == 200, resp.text
+        [entry] = [g for g in resp.json() if g["id"] == device_group_id]
+        assert [(u["user_group_id"], u["user_group_name"]) for u in entry["user_groups"]] == [
+            (user_group_id, user_group_name)
+        ]
+    finally:
+        if device_group_id:
+            await admin_client.delete(f"/inventory/device-groups/{device_group_id}")
+        if user_group_id:
+            await admin_client.delete(f"/auth/groups/{user_group_id}")
