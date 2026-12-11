@@ -1010,11 +1010,12 @@ async def _fetch_run_total(
 
     Returns None without a token, when execution is unreachable or answers a
     non-200, or when it answers a 200 whose body does not parse or is not an object
-    (issue #1577), or whose `total` is not an integer: a JSON number with a fraction or
-    an exponent (`7.0`) and `true` or `false` are not, though Python counts a bool as
-    an int. `label` names the count in the
-    log lines (`run-count`, `health-poll run-count`), and `unusable_action` is the
-    `action` of the line logged for a body that cannot be read.
+    (issue #1577), or whose `total` is absent or not a JSON integer at or above 0
+    (`is_page_total`, issue #1990): a negative number, a JSON number with a fraction or
+    an exponent (`7.0`), and `true` or `false` are not, though Python counts a bool as
+    an int. `label` names the count in the log lines (`run-count`, `health-poll
+    run-count`), and `unusable_action` is the `action` of the line logged, by reason
+    alone, for a body or a `total` that cannot be used.
     """
     if not auth_header:
         return None
@@ -1040,9 +1041,13 @@ async def _fetch_run_total(
         return None
     try:
         data = read_json_body(resp, expect=dict)
+        total = data.get("total")
+        if not is_page_total(total):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
         # Issue #1577: a 200 that does not parse or is not an object is the same
-        # null as an execution that cannot answer (OPS-REPORT-12).
+        # null as an execution that cannot answer (OPS-REPORT-12); so is one whose
+        # `total` is not a count (issue #1990).
         logger.warning(
             "execution %s answered a body that could not be read (%s)",
             label,
@@ -1050,8 +1055,7 @@ async def _fetch_run_total(
             extra={"action": unusable_action, "reason": exc.reason},
         )
         return None
-    total = data.get("total")
-    return total if isinstance(total, int) and not isinstance(total, bool) else None
+    return total
 
 
 async def fetch_execution_run_count(

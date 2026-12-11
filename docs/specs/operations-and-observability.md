@@ -1580,10 +1580,21 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   store; the helper names the durable and fills the filter subject only when none is set. \
   Enforced in: `services/common/herd_common/jetstream.py` (`ensure_consumer`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_ensure_consumer_sets_name_durable_name_filter_subject_and_calls_add_consumer`, `test_ensure_consumer_does_not_overwrite_an_already_set_filter_subject`, `test_ensure_consumer_tolerates_a_config_double_missing_filter_subject_attrs`); `services/execution/tests/test_nats_consumer_full.py` (`test_start_nats_consumer_success`); `services/notifications/tests/test_nats_consumer.py` (`test_start_nats_consumer_wires_both_subscriptions`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_start_nats_consumer_wires_both_subscriptions`)
-- **OPS-NATS-7.** No durable carries `backoff`; against a running stack all five durables
-  report the configured `ack_wait` and no `backoff`. By decision; issue #895. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`) \
-  Pinned by: `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`)
+- **OPS-NATS-7.** No durable carries `backoff`; against a running stack every durable the
+  services declare reports its service's configured `ack_wait` and no `backoff`. The live
+  check reads its own list of durables, and a repository guard holds that list, in both
+  directions, to the durables the services declare: each `DurableSubscription(...)` and
+  each direct `ensure_consumer(...)` call under `services/*/app/` (the helper under its
+  own name, an alias imported from any module, or a module attribute), read by an AST
+  scan that also refuses a consumer bound by `pull_subscribe`, `pull_subscribe_bind`,
+  `subscribe_bind`, or a `subscribe` given a `durable=`, on a durable its module does
+  not declare, or on another stream than the one it declares it on when the call names
+  one, and a `replace(...)` that changes a `durable` or a `stream`; the same guard holds
+  the live check's expected `ack_wait` of each service to that service's
+  `NATS_ACK_WAIT_SECONDS` in the test stack's compose files. The guard's
+  module docstring lists what the scan does not see. By decision; issues #895, #1997. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`start_nats_consumer`); `services/common/herd_common/jetstream.py` (`run_durable_consumer`) \
+  Pinned by: `tests/integration/test_nats_consumer_configs_live.py` (`test_consumers_have_real_ack_wait_and_no_backoff`); `tests/unit/test_live_durable_list.py` (`test_the_live_check_reads_every_declared_durable`, `test_the_scan_finds_every_consumer_service`, `test_the_scan_refuses_a_value_it_cannot_follow`, `test_a_pull_consumer_on_an_undeclared_durable_is_refused`, `test_a_push_consumer_on_an_undeclared_durable_is_refused`, `test_a_consumer_on_another_stream_than_its_declaration_is_refused`, `test_a_replace_that_changes_a_durable_or_stream_is_refused`, `test_the_live_lists_are_compared_both_ways`, `test_the_expected_ack_wait_is_held_to_the_services_and_the_stack`)
 - **OPS-NATS-8.** A NAK's delay for delivery n is entry n of the schedule, clamped to the
   last entry; a missing or non-positive count takes the first entry, and an empty
   schedule raises. \
@@ -2644,11 +2655,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   in neither count. Both are read from execution with the caller's token, 5 seconds
   each, asked at once, and each is null on its own when its read cannot be answered: no
   token, a transport error, a non-200, a 200 whose body does not parse or is not an
-  object (issue #1577), or a `total` that is not an integer (a JSON number with a
-  fraction or an exponent, `7.0` included, and `true` or `false` are not). The page shows
+  object (issue #1577), or a `total` that is absent or not a JSON integer at or above 0
+  (`is_page_total`). These are not a usable `total`: a negative number (since issue
+  #1990), a JSON number with a fraction or an exponent (`7.0` included), `true`, and
+  `false`. A 200 that cannot be used is logged at WARNING with its reason code alone.
+  The page shows
   `execution_run_count` as its "Execution runs" card and does not show the poll count
   (issue #1937). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`) \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_execution_run_count`, `fetch_health_poll_run_count`, `_fetch_run_total`, `RUN_COUNT_EXCLUDED_INITIATORS`); `services/reservations/app/routers/reservations.py` (`get_utilization_report`); `services/common/herd_common/upstream_body.py` (`is_page_total`) \
   Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_fetch_execution_run_count_returns_total`, `test_fetch_execution_run_count_swallows_http_errors`, `test_fetch_execution_run_count_returns_none_on_non_200`, `test_fetch_execution_run_count_leaves_out_polls_and_device_checks`, `test_fetch_health_poll_run_count_asks_for_the_polls_only`, `test_each_run_count_is_none_without_a_token_or_a_usable_answer`); `services/reservations/tests/test_fleet_report.py` (`test_an_execution_answer_the_report_cannot_use_is_a_null_run_count`, `test_the_report_counts_runs_without_the_polls_and_the_polls_on_their_own`, `test_each_run_count_is_null_on_its_own_when_execution_cannot_answer_it`); `services/reservations/tests/test_report_utc_days.py` (`test_report_route_hands_utc_bounds_downstream`); `tests/integration/test_reporting.py` (`test_the_run_count_leaves_out_health_polls`)
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`, `activity`; anything
@@ -2715,17 +2729,25 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   starts one microsecond before `start` is out, one that starts at `start` is in, and
   one that starts at `end` is out; the same hours bound A and R, R being the device set
   times those hours and A the ledger rows of the device set in them. The ledger is read
-  in ONE grouped statement over the window's hours (the `hour_start` index), joined to
-  `reservations` on its primary key for each row's status and real window (a row counts
+  in ONE grouped statement over the window's hours (through the `hour_start` index for
+  a window in the middle of the history), joined to `reservations` on its primary key
+  for each row's status and real window (a row counts
   only when its hour ends after `start_time` and starts before the real end, so A never
   exceeds R), with the join also bounded by the window on the reservations side
   (`end_time` after the first counted hour, `start_time` before the first hour
-  boundary at or after the last); a window that ends near the request's clock reaches
-  `reservations` through its `end_time` index, while one in the middle of a long
-  history, or one holding the whole ledger, may read the table whole, as the report's
-  own reservation query does. \
+  boundary at or after the last). Those two bounds change no figure; they let a window
+  at either end of a long history reach `reservations` through a time index: one that
+  ends near the request's clock through its `end_time` index, and one that starts at
+  the oldest reservations through its `start_time` index (the planner's choice on
+  100,000 reservations with fresh statistics and its settings untouched; without the
+  bound it reaches `reservations` through its primary key once per ledger row of the
+  window). For such a window the ledger side is the planner's choice of either ledger
+  index: the `hour_start` index under a hash join, or the ledger's primary key in a
+  nested loop from the time index's rows. One in the middle of a long history, or one
+  holding the whole ledger, may read the table whole, as the report's own reservation
+  query does. \
   Enforced in: `services/reservations/app/services/activity_service.py` (`window_in_report`, `ceil_hour`, `report_ledger`, `_ledger_counts_query`, `_hour_ends_after`); `services/reservations/app/services/reporting_service.py` (`build_utilization_report`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`)
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_ceil_hour_is_the_next_boundary_or_itself`, `test_an_hour_counts_when_it_starts_in_the_report_window`, `test_no_hour_of_the_window_in_the_report_is_none`, `test_bucket_membership_at_the_report_windows_edges`, `test_a_reservation_starting_after_the_end_inside_its_hour_counts_that_hour`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_a_ledger_row_past_the_real_end_counts_on_neither_surface`, `test_a_ledger_row_before_the_start_counts_on_no_surface`, `test_the_report_counts_no_ledger_row_at_or_after_the_hour_past_now`, `test_the_report_reads_the_ledger_in_one_statement`); `services/reservations/tests/test_activity_ledger_live_pg.py` (`test_the_report_reads_a_windows_ledger_once_by_the_hour_index`, `test_a_report_window_at_either_end_of_a_long_history_reaches_reservations_by_a_time_index`)
 - **OPS-REPORT-20.** Every figure of a row is a sum over the row's reservations, never an
   average of ratios: a user's over the user's reservations, a device's over the
   reservations that hold it (each adding its own hours of that device), and a group's

@@ -314,6 +314,17 @@ The pattern also matches a real address or name that happens to begin with `b'` 
 - A repr username: login never updates a username, and group sync skips the member as `missing_username` while the username attribute holds no text. Once `LDAP_USERNAME_ATTRIBUTE` names a text attribute, the next sync renames the account of every mapped-group member (`ldap_sync_username_repaired`); rename any other by SQL (`UPDATE auth.users SET username = '<name>' WHERE id = '<id>';`). `full_name` started as the username and the user may change it.
 - Active Directory with `LDAP_USERNAME_ATTRIBUTE` set to `objectGUID` or `objectSid` (binary): every account provisioned before the fix has a repr username, new logins now take the typed login name as the username, and group sync skips every member as `missing_username`, which also holds back every removal, so mapped groups stop changing and every run is `partial`. Set `LDAP_USERNAME_ATTRIBUTE=sAMAccountName` (the default) or `userPrincipalName`, restart auth, and run a sync to repair the usernames of mapped-group members.
 
+### Every LDAP sync run ends `partial` with `enumeration_unavailable`, and auth logs `ldap_enumeration_page_bound`
+
+With the deactivation sweep on (`LDAP_SYNC_DEACTIVATION_ENABLED=true`), the sweep lists every email-bearing entry under `LDAP_USER_BASE_DN` in pages of 500, at most 2,000 pages a walk (issue #2020, IAM-SWEEP-2). When the directory still has more to send after the 2,000th page, auth logs the ERROR `LDAP paged enumeration reached its page bound before the directory ended it` (action `ldap_enumeration_page_bound`, with `enumeration`, `max_pages`, and `entries_seen`, the count of entries that walk read), and the run's `sweep` detail records `enumeration_unavailable` with `present-emails enumeration did not end within 2000 pages` (or `disabled-emails`). Until that changes, every run ends `partial` and the sweep changes no account in either direction: nobody is deactivated or reactivated. Group sync is not affected.
+
+On an honest directory this means one of two things:
+
+- The directory pages fewer than 500 entries at a time (`entries_seen` well under 1,000,000, about 2,000 times its page size). Raise the server's per-page limit for the service account to at least 500.
+- More than 1,000,000 email-bearing entries sit under `LDAP_USER_BASE_DN` (`entries_seen` near 1,000,000). Narrow `LDAP_USER_BASE_DN` to the part of the tree that holds HERD's users.
+
+An `entries_seen` far below either (a few, or none, per page) points at a directory that keeps sending a paging cookie it never ends: a fault to take to the directory's owner.
+
 ### `/register` returns 409 "Local registration is disabled"
 
 The stack is in LDAP mode (`AUTH_METHOD=ldap`). Accounts are provisioned on the first successful directory bind, not via the register form. Either log in with your directory credentials or ask the admin to switch `AUTH_METHOD=local`.
@@ -1134,7 +1145,7 @@ The notifications service consumes the same `herd.reservations.*` events on its 
 
 ### DLQ has messages
 
-Inspect them, figure out why they failed, decide whether to replay or discard. Each DLQ message is a snapshot of the original event payload; replaying means publishing it back on its original subject (`herd.reservations.<event-type>`, or `herd.health.status_changed` for a health event). Check all five DLQ subjects, `herd.reservations.dlq.execution`, `herd.reservations.dlq.notifications`, `herd.reservations.dlq.integration`, `herd.health.dlq.notifications`, and `herd.health.dlq.integration`, so you don't miss the part of the system you weren't looking for. See [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq).
+Inspect them, figure out why they failed, decide whether to replay or discard. Each DLQ message is a snapshot of the original event payload; replaying means publishing it back on its original subject (`herd.reservations.<event-type>`, `herd.health.status_changed` for a health event, or `herd.execution.activity` or `herd.inventory.activity` for a `device.activity` event). Check every DLQ subject, `herd.reservations.dlq.execution`, `herd.reservations.dlq.notifications`, `herd.reservations.dlq.integration`, `herd.health.dlq.notifications`, `herd.health.dlq.integration`, `herd.execution.dlq.reservations`, and `herd.inventory.dlq.reservations`, so you don't miss the part of the system you weren't looking for. See [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq).
 
 ### DLQ messages disappeared after a rebuild
 
