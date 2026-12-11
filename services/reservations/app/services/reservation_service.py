@@ -2334,19 +2334,24 @@ async def _report_overlaps_after_exclusive_flip(
     For each claim, every device now read exclusive is looked up in the ledger over
     the claim's window, and each other reservation in RES-CONFLICT-1's statuses
     holding it there is logged at WARNING as `reservation_exclusive_hold_overlap`,
-    naming both reservations and the device. Nothing is undone. A device whose read
-    fails is not judged; the failure is logged as
-    `reservation_exclusive_recheck_failed` with the devices' ids. A claim that judged
+    naming both reservations and the device. Nothing is undone. A device the read
+    again could not read is not judged: when `read_exclusive` raises an `Exception`
+    (every asked device is then unread) or answers some devices unread, one WARNING
+    record `reservation_exclusive_recheck_failed` carries `reservation_id` and
+    `device_ids`, the unread devices' ids, and no `error_class`. A claim that judged
     every device exclusive reads nothing.
 
-    Each writer calls this as its LAST step, after every step it owes (the inventory
-    status write, the activation, the fork, the added-device hold), so nothing here
-    can skip one. Any `Exception` raised in it (the read again, the ledger lookup, the
-    log calls) is caught and logged once at WARNING as
-    `reservation_exclusive_recheck_failed` with fixed text and the exception's class
-    name only, and the writer's answer stands. A cancellation (`asyncio.CancelledError`,
-    not an `Exception`) propagates as it always does; since every step of the writer
-    is already done, it can only cut the report short. The lookup runs in a session of
+    Each writer calls this as its LAST step, after every step it owes (a create's
+    inventory status write, activation, and fork; a PATCH's added-device hold,
+    removed-device release, and fork prune; the provision result's fork), so nothing
+    here can skip one. Any other `Exception` raised in it (the ledger lookup's, a log
+    call's) is caught and logged once at WARNING as
+    `reservation_exclusive_recheck_failed` with a fixed message naming the reservation
+    and the exception's class name, and with `reservation_id` and `error_class` (that
+    class name): nothing else of the exception. The writer's answer stands. A
+    cancellation (`asyncio.CancelledError`, not an `Exception`) propagates as it
+    always does; since every step of the writer is already done, it can only cut the
+    report short. The lookup runs in a session of
     its own on the writer's bind, never the writer's session: a failed statement
     cannot leave the writer's session unusable or expire the row it answers with, and
     the `async with` block closes that session, ending its transaction, on every exit.

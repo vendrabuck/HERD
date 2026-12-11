@@ -237,6 +237,75 @@ async def test_a_failed_read_again_is_logged_and_the_write_stands(writer, caplog
     assert (unread.reservation_id, unread.device_ids) == (str(made.id), [str(D)])
 
 
+# A create whose row ends holding no window reports nothing. Each case below is one
+# where a report WOULD speak: D judged shared and read exclusive on any later read,
+# another reservation holding D over the create's window, so a report run by mistake
+# reads again and logs the pair. The create also books the exclusive device E, so it
+# owes the inventory flip whose failure or lost race is under test.
+
+
+async def test_a_create_that_ends_failed_reports_nothing(caplog):
+    """The flip of E is refused on every attempt: the row lands FAILED and the create
+    raises. Nothing is read again and nothing is logged as a report."""
+    from app.services.reservation_service import StatusBatchNotApplied
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await _insert([D], now, now + H)
+    inventory = Inventory(flips=[D])
+    refused = AsyncMock(side_effect=StatusBatchNotApplied("inventory answered 409"))
+    with (
+        patch(f"{SVC}._fetch_devices", new=inventory),
+        patch(f"{SVC}._update_device_statuses", new=refused),
+        patch("herd_common.retry.asyncio.sleep", new=AsyncMock()),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        with pytest.raises(svc.UpstreamUnavailable):
+            await _create([D, E], now, now + H)
+    [row] = [r for r in await _all_rows() if set(r.device_ids) == {D, E}]
+    assert row.status == ReservationStatus.FAILED
+    assert refused.await_count == 3
+    assert len(inventory.reads) == 1
+    assert _reports(caplog) == [] and _reports(caplog, UNREAD) == []
+
+
+async def test_a_create_that_loses_its_activation_to_a_cancel_reports_nothing(caplog):
+    """A cancel commits between the flip of E and the create's compare-and-swap into
+    ACTIVE: the create returns the CANCELLED row. Nothing is read again and nothing is
+    logged as a report."""
+    from sqlalchemy import update
+
+    real_claim = svc._claim_provision_transition
+
+    async def cancel_first(db, reservation_id, new_status, *, ended_at=None):
+        await db.execute(
+            update(Reservation)
+            .where(Reservation.id == reservation_id)
+            .values(status=ReservationStatus.CANCELLED, ended_at=datetime.now(timezone.utc))
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    await _insert([D], now, now + H)
+    inventory = Inventory(flips=[D])
+    fork = AsyncMock()
+    with (
+        patch(f"{SVC}._fetch_devices", new=inventory),
+        patch(f"{SVC}._claim_provision_transition", new=cancel_first),
+        patch(f"{SVC}._create_reservation_fork_best_effort", new=fork),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        made = await _create([D, E], now, now + H)
+    assert made.status == ReservationStatus.CANCELLED
+    fork.assert_not_awaited()
+    assert [r.action for r in caplog.records if hasattr(r, "action")].count(
+        "reservation_create_lost_race"
+    ) == 1
+    assert len(inventory.reads) == 1
+    assert _reports(caplog) == [] and _reports(caplog, UNREAD) == []
+
+
 async def test_the_provision_result_reads_again_through_the_internal_route(caplog, monkeypatch):
     """The provision result judges its reported devices as the system does; a device it
     read shared and reads exclusive after its commit is reported like any writer's."""

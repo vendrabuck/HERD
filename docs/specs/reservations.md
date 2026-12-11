@@ -717,14 +717,17 @@ check ahead of a booking (section 8.18).
   `reservation_id`, `other_reservation_id`, and `device_id`. Nothing is undone and the
   answer (201, 200) is unchanged. A device that still reads shared is never reported;
   a writer that judged every device exclusive reads nothing again; a read again that
-  fails reports nothing for the devices it could not read and logs
-  `reservation_exclusive_recheck_failed` with the reservation and those device ids. A
+  fails, by raising or by leaving devices unread, reports nothing for the devices it
+  could not read and logs one WARNING `reservation_exclusive_recheck_failed` with
+  `reservation_id` and `device_ids`, those devices' ids, and no `error_class` (a read
+  again that raises leaves every device it asked unread). A
   create that ends `FAILED` or loses its activation to a cancel, and a provision
   result that fails or loses its claim, report nothing: the row holds no window. The
-  report changes no answer: any exception raised in it, the ledger lookup's included,
-  is logged once at WARNING as `reservation_exclusive_recheck_failed` with fixed text
-  and `error_class`, the exception's class name, and nothing else of the exception;
-  the writer answers as it would have. A cancellation raised in it propagates, as a
+  report changes no answer: any other exception raised in it, the ledger lookup's or a
+  log call's, is logged once at WARNING as `reservation_exclusive_recheck_failed` with
+  a fixed message naming the reservation and the exception's class name, and with
+  `reservation_id` and `error_class`, that class name, and nothing else of the
+  exception; the writer answers as it would have. A cancellation raised in it propagates, as a
   cancellation does, after every step the writer owes is done. The ledger lookup runs
   in a session of its own on the writer's database, closed before the report returns,
   so it never runs in the writer's transaction and a failed statement leaves the
@@ -732,7 +735,7 @@ check ahead of a booking (section 8.18).
   device serialize on its lock, and one that read the device exclusive judges it under
   the lock and refuses the other's committed window. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_report_overlaps_after_exclusive_flip`, `_report_overlaps`, `_exclusive_read_with_token`, `_exclusive_read_as_system`, `create_reservation`, `update_reservation`, `apply_provision_result`) \
-  Pinned by: `services/reservations/tests/test_exclusive_flip_report.py` (`test_a_writer_that_judged_a_device_shared_reports_it_once_it_reads_exclusive`, `test_a_device_that_stays_shared_is_never_reported`, `test_a_writer_that_judged_every_device_exclusive_reads_nothing_again`, `test_a_flipped_device_with_no_overlapping_holder_is_not_reported`, `test_an_ended_reservation_is_not_a_holder`, `test_a_failed_read_again_is_logged_and_the_write_stands`, `test_the_provision_result_reads_again_through_the_internal_route`, `test_the_routes_keep_their_answers_when_they_report`, `test_a_report_that_fails_keeps_the_answer_and_every_step`, `test_a_cancelled_report_comes_after_every_step_the_writer_owes`, `test_a_failed_report_leaves_the_route_answer_unchanged`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_a_writer_that_read_a_device_shared_reports_the_hold_it_made`, `test_a_report_whose_lookup_fails_leaves_the_writers_session_usable`)
+  Pinned by: `services/reservations/tests/test_exclusive_flip_report.py` (`test_a_writer_that_judged_a_device_shared_reports_it_once_it_reads_exclusive`, `test_a_device_that_stays_shared_is_never_reported`, `test_a_writer_that_judged_every_device_exclusive_reads_nothing_again`, `test_a_flipped_device_with_no_overlapping_holder_is_not_reported`, `test_an_ended_reservation_is_not_a_holder`, `test_a_failed_read_again_is_logged_and_the_write_stands`, `test_a_create_that_ends_failed_reports_nothing`, `test_a_create_that_loses_its_activation_to_a_cancel_reports_nothing`, `test_the_provision_result_reads_again_through_the_internal_route`, `test_the_routes_keep_their_answers_when_they_report`, `test_a_report_that_fails_keeps_the_answer_and_every_step`, `test_a_cancelled_report_comes_after_every_step_the_writer_owes`, `test_a_failed_report_leaves_the_route_answer_unchanged`); `services/reservations/tests/test_reservation_booking_race_live_pg.py` (`test_a_writer_that_read_a_device_shared_reports_the_hold_it_made`, `test_a_report_whose_lookup_fails_leaves_the_writers_session_usable`)
 
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
