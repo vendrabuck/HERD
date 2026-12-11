@@ -30,7 +30,10 @@ raises, a gate that leaves its output pipe open), and run the Makefile's real
 stack line starts with the `everything` recipe's own traps, read from the Makefile.
 The traps' teardown counts run over the same stand-in: a green run starts no
 teardown, and a signal that cuts the EXIT trap's teardown short starts it again even
-when an earlier teardown had already run to its end. Then recipes from the Makefile
+when an earlier teardown had already run to its end; and a second SIGTERM handled
+inside the INT and TERM trap, after each of its commands in turn (the shell runs the
+trap again there), neither leaves a cut teardown unrestarted nor starts a third one.
+Then recipes from the Makefile
 run under both /bin/sh and /bin/bash: the `everything` and `master` stack lines (from
 the line that sets their traps on) and the six other recipes whose shell traps INT and
 TERM, verbatim, over stubbed steps (a scratch Makefile's match-anything rule, and
@@ -3764,6 +3767,106 @@ def _last_statement() -> list[str]:
             pending = []
     assert not pending and "ok=1" in " ".join(commands), line
     return commands
+
+
+# Where a command can join the INT and TERM trap's body without changing what its other
+# commands do: after a lone `;`, after `then`, `else`, or `{`, and after a `case` arm's
+# pattern (and, separately, at the body's end). None of these comes before the body's
+# first command, the one that reads `$?`.
+_TRAP_COMMAND_STARTS = re.compile(r"(?<!;); |\bthen |\belse |\{ |\bin \S+\) ")
+# The command added: the first time any run of the trap reaches it, it sends its own
+# shell one SIGTERM, which the shell handles right after it, inside the running trap.
+_SECOND_SIGNAL = '[ -e "$$SIGNALLED" ] || { : > "$$SIGNALLED"; kill -s TERM $$$$; }'
+
+
+def _int_term_trap_places() -> list[int]:
+    """The offsets in the INT and TERM trap's body where `_SECOND_SIGNAL` can go, the
+    body's end last."""
+    body = _int_term_trap_body()
+    return [m.end() for m in _TRAP_COMMAND_STARTS.finditer(body)] + [len(body)]
+
+
+def _int_term_trap_body() -> str:
+    (body,) = re.findall(r"\btrap '([^']*)' INT TERM;", _stack_trap())
+    return body
+
+
+def _stack_trap_with_a_second_signal(place: int) -> str:
+    """`_stack_trap()` with `_SECOND_SIGNAL` added to the INT and TERM trap's body at
+    the `place`-th of `_int_term_trap_places()`: the one insertion into the line."""
+    body = _int_term_trap_body()
+    at = _int_term_trap_places()[place]
+    added = f"; {_SECOND_SIGNAL}" if at == len(body) else f"{_SECOND_SIGNAL}; "
+    new_body = body[:at] + added + body[at:]
+    stack = _stack_trap()
+    assert stack.count(f"'{body}' INT TERM;") == 1, stack
+    return stack.replace(f"'{body}' INT TERM;", f"'{new_body}' INT TERM;")
+
+
+def _with_a_second_signal(processes: Processes, make_dir: Path, place: int) -> Path:
+    """Rewrites the stand-in gate so its INT and TERM trap sends its shell a second
+    SIGTERM at `place`; returns the file that shows the signal was sent."""
+    (make_dir / "Makefile").write_text(
+        _FAKE_EVERYTHING.format(
+            wrapper=_wrapper_rule(), stack_trap=_stack_trap_with_a_second_signal(place)
+        )
+    )
+    signalled = processes.tmp_path / "second-signal-sent"
+    processes.env["SIGNALLED"] = str(signalled)
+    return signalled
+
+
+_TRAP_PLACES = range(len(_int_term_trap_places()))
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _TRAP_PLACES)
+def test_a_signal_inside_the_trap_that_restarts_a_cut_exit_trap_teardown_still_restarts_it(
+    processes, make_dir, shell, place
+):
+    # Issue #1949. dash and bash run the INT and TERM trap again, inside the run already
+    # going, for a signal that arrives while it runs: make's copy of a group SIGTERM can
+    # land so on a starved core. Here the gate fails by itself, a group SIGTERM cuts
+    # the EXIT trap's teardown short, and while the TERM trap runs to start it again a
+    # second SIGTERM reaches the shell after one of the trap's commands, each in turn.
+    # The cut teardown is started again exactly once and runs to its end. (A trap that
+    # copied `$?` into a variable and tested it in a later command lost the copy to
+    # the inner run, started nothing, and left the stack up: 1 start, 0 done, the CI
+    # failure of #1949.)
+    signalled = _with_a_second_signal(processes, make_dir, place)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=0", "INNER_STATUS=1", f"SHELL={shell}")
+    gate.wait_for_teardown(1)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(2)
+    status, text = gate.finish()
+    assert signalled.exists(), text
+    assert _teardowns(text) == ["start", "start", "done"], text
+    assert "========== 3 passed" in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _TRAP_PLACES)
+def test_a_signal_inside_the_trap_that_tears_down_starts_no_third_teardown(
+    processes, make_dir, shell, place
+):
+    # Issue #1949. A group SIGTERM during the long phase, and a second SIGTERM to the
+    # shell after each of the TERM trap's commands in turn: the trap's teardown and the
+    # EXIT trap's each run once to their end, and no third starts. (A trap that set
+    # `teardown` to 1 only after testing it let the inner run start a teardown of its
+    # own between the two, and the outer run then started its own as well.)
+    signalled = _with_a_second_signal(processes, make_dir, place)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", f"SHELL={shell}")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    status, text = gate.finish()
+    assert signalled.exists(), text
+    assert _teardowns(text) == ["start", "done", "start", "done"], text
+    assert "slow end" not in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,))
 
 
 @_needs_make

@@ -551,6 +551,19 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # it gets on to its running recipe line (a SIGINT it sends on to none): when make's
 # copy landed after the shell had begun its trap, a trap that tore down on every
 # delivery tore the stack down a third time.
+# The trap decides and claims in one step. dash and bash both run a trap again, inside
+# the trap already running, for a signal that arrives while it runs, and that inner run
+# reads `$?` as the status of the trap's own command just before it. So the trap's
+# first command, the `case` word, reads `$?` and `teardown` and sets `teardown` to 1
+# when it starts a teardown, all in one arithmetic expansion; after it come only the
+# teardown, `teardown=2` and `sig=1`, so an inner run after any of them starts a
+# teardown only when it follows the trap's own teardown and that teardown exited
+# non-zero, the rule above. The
+# trap used to copy `$?` into a variable and test it in later commands: an inner run
+# between the two overwrote the copy with 0 and neither run started the teardown again,
+# so a teardown the first signal had cut short never ran to its end and the stack
+# stayed up (issue #1949); and it set `teardown` to 1 only after testing it, so an inner
+# run between the two could start a third teardown.
 # The INT and TERM trap also sets `sig`, and the line checks `sig` before every phase
 # and once more after `ok=1`. The shell runs a trap only once the command it waits on
 # has ended, so a signal that reaches the shell alone (a SIGTERM to the gate's make
@@ -636,7 +649,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
 	@ok=0; teardown=0; sig=0; trap 'if [ "$$ok" != 1 ]; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' EXIT; \
-		trap 'st=$$?; sig=1; if [ "$$ok" != 1 ] && { [ "$$teardown" = 0 ] || { [ "$$teardown" = 1 ] && [ "$$st" != 0 ]; }; }; then teardown=1; $(MAKE) _master-stack-down; teardown=2; fi' INT TERM; \
+		trap 'case $$((ok != 1 && (teardown == 0 || (teardown == 1 && $$? != 0)) && (teardown = 1))) in 1) $(MAKE) _master-stack-down; teardown=2;; esac; sig=1' INT TERM; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
 		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
