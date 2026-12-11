@@ -919,9 +919,10 @@ async def test_a_build_whose_claim_expired_is_parked_and_removed(layer):
 async def test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone(layer):
     """An ACTIVE row and a FAILED intended-ACTIVE row of the same key (L1: switch and
     pair; L2: switch, port, and allocation). The teardown drives one removal, through
-    the ACTIVE row, and does not park the twin (on L1 a second row of the pair would
-    make release_l1_connection raise). The removal is made to fail here so the outcome
-    does not depend on which of the two rows a keyed release matches."""
+    the ACTIVE row, and does not park the twin. The removal is made to fail here; a
+    successful removal on L1 is
+    test_l1_teardown_of_an_active_row_with_a_failed_twin_releases_it_and_goes_on
+    in test_nats_consumer_ledger_teardown.py."""
     allocation = await _allocation() if layer == "l2" else None
     await _seed(layer, "ACTIVE", "ACTIVE", allocation=allocation, attempts=0, last_error=None)
     twin = await _seed(layer, "FAILED", "ACTIVE", allocation=allocation)

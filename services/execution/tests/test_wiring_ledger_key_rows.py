@@ -393,6 +393,25 @@ async def test_an_l2_release_by_key_releases_the_first_row_in_the_key_order(layo
     assert await led.foreign_snapshot() == before
 
 
+@_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
+async def test_an_l1_release_by_key_releases_the_first_row_in_the_key_order(layout):
+    """release_l1_connection on a key holding an ACTIVE row and a FAILED twin, or two
+    FAILED rows, releases the first row in the key order and leaves the other as it is.
+    Before, it read the key's one live row and raised MultipleResultsFound, which stopped
+    the terminal teardown before L2 and L3."""
+    led = _Ledger("l1")
+    await led.seed(layout)
+    before = await led.foreign_snapshot()
+    other = await led.row("other")
+    async with TestSessionLocal() as s:
+        row = await l1.release_l1_connection(s, RES, SW, CB, CA)
+    assert row is not None and row.id == led.ids["meant"]
+    assert (await led.row("meant"))[:2] == ("RELEASED", "RELEASED")
+    assert await led.row("other") == other
+    assert [r.id for r in await led.live_rows_of_key()] == [led.ids["other"]]
+    assert await led.foreign_snapshot() == before
+
+
 FROZEN_LANDED = {
     # The ACTIVE row and a row parked for an add that landed on its number: the frozen
     # join's FAILED flip refuses the parked row, and the re-read takes the ACTIVE one.
@@ -485,40 +504,84 @@ async def _run_with_other(led, writer, other):
     return row
 
 
+def _stale_writer_message(led, direction, status_read):
+    """The fixed text each layer logs for a key-based failure write whose row moved
+    after its read (the row-id path's wording)."""
+    row_id = led.ids["meant"]
+    if led.layer == "l1":
+        where = f"switch {SW} pair ({CA}, {CB})"
+    elif led.layer == "l2":
+        where = f"switch {SW} port {PORT}"
+    else:
+        where = f"switch {SW}"
+    return (
+        f"Ignoring stale {led.layer.upper()} {direction} failure for {where}, reservation "
+        f"{RES}: row {row_id} is no longer {status_read} (a concurrent writer won)"
+    )
+
+
+def _stale_writer_records(led, caplog):
+    logger_name = {"l1": l1.logger.name, "l2": l2.logger.name, "l3": l3.logger.name}[led.layer]
+    return [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if r.name == logger_name and r.getMessage().startswith("Ignoring stale")
+    ]
+
+
 @pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
 async def test_a_build_failure_by_key_whose_row_is_flipped_active_after_its_read_leaves_it_active(
-    layer,
+    layer, caplog
 ):
     """The key's FAILED build row is read; another writer (a retry's successful build)
     flips it ACTIVE before the failure is written: the failure writes nothing, the row
     stays ACTIVE with the winner's values (L3: the winner's routes), and the failure's
-    attempts and reason are not added. Before #2008 the write matched the id only and
-    put the failure's reason, attempts, and routes on the ACTIVE row."""
+    attempts and reason are not added (L3: the failed pass's routes are recorded on no
+    row, one of the two windows #1481 tracks, WIRE-CLAIM-1). The stale writer is
+    logged once at WARNING, and the row answered is the row as it stands. Before #2008
+    the write matched the id only and put the failure's reason, attempts, and routes on
+    the ACTIVE row."""
     led = _Ledger(layer)
     await led.seed([("meant", "FAILED", T0, LOW_ID)])
     before = await led.foreign_snapshot()
+    caplog.set_level("WARNING")
     row = await _run_with_other(led, lambda s: _fail_by_key(led, "ACTIVE", db=s), _build_success)
     assert row is not None and row.id == led.ids["meant"]
     expected = ("ACTIVE", "ACTIVE", 1, None) + ((WIN_ROUTES,) if layer == "l3" else ())
     assert await led.row("meant") == expected
+    assert (row.status, row.intended, row.attempts, row.last_error) == expected[:4]
+    assert _stale_writer_records(led, caplog) == [
+        ("WARNING", _stale_writer_message(led, "build", "FAILED"))
+    ]
     assert [r.id for r in await led.live_rows_of_key()] == [led.ids["meant"]]
     assert await led.foreign_snapshot() == before
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
 async def test_a_release_failure_by_key_whose_row_is_released_after_its_read_writes_nothing(
-    layer,
+    layer, caplog
 ):
     """The key's ACTIVE row is read for a failed removal; another writer (a successful
     removal) releases it before the failure is written: the row stays RELEASED and no
-    live row is written for the key. Before #2008 the released row was written back
+    live row is written for the key. The stale writer is logged once at WARNING, and the
+    row answered is the row as it stands. Before #2008 the released row was written back
     FAILED intended RELEASED."""
     led = _Ledger(layer)
     await led.seed([("meant", "ACTIVE", T0, LOW_ID)])
     before = await led.foreign_snapshot()
+    caplog.set_level("WARNING")
     row = await _run_with_other(led, lambda s: _fail_by_key(led, "RELEASED", db=s), _release)
     assert row is not None and row.id == led.ids["meant"]
-    assert (await led.row("meant"))[:2] == ("RELEASED", "RELEASED")
+    assert (await led.row("meant"))[:4] == ("RELEASED", "RELEASED", 0, None)
+    assert (row.status, row.intended, row.attempts, row.last_error) == (
+        "RELEASED",
+        "RELEASED",
+        0,
+        None,
+    )
+    assert _stale_writer_records(led, caplog) == [
+        ("WARNING", _stale_writer_message(led, "release", "ACTIVE"))
+    ]
     assert await led.live_rows_of_key() == []
     assert await led.foreign_snapshot() == before
 

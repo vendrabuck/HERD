@@ -18,7 +18,12 @@ for the commit and then acts on the row as written. Here:
     row ends RELEASED and the key holds no live row);
   - a build failure by key that finds an ACTIVE row writes nothing and ends its
     transaction: another connection takes the row `FOR UPDATE NOWAIT` while the writer's
-    session is still open.
+    session is still open;
+  - the other way round, each writer is the one that waits: another connection holds
+    the row (an uncommitted UPDATE, or FOR SHARE), the writer is seen waiting in its
+    read's FOR UPDATE tuple-lock mode in pg_locks, and once the holder commits it
+    writes, parks, or releases that same row and inserts no second live row (a writer
+    that took its row SKIP LOCKED or FOR SHARE fails this).
 
 Issue #2009. Invariant: every read or key-based write that takes one row of an L1 or L2
 key takes the same row on every run, by `KEY_ROW_ORDER` (the ACTIVE row, then the oldest
@@ -159,6 +164,42 @@ async def _seen_waiting(pg_engine, application_name: str, task: asyncio.Task) ->
             return False
         await asyncio.sleep(0.02)
     pytest.fail(f"{application_name} neither waited on a lock nor finished")
+
+
+async def _row_lock_waited_for(pg_engine, application_name: str, table: str, task):
+    """The modes of the row (tuple) locks the party tagged `application_name` holds while
+    it waits on a lock, once it is seen so: a SELECT ... FOR UPDATE that meets a row
+    another transaction holds takes the tuple lock in `AccessExclusiveLock` mode before
+    it waits, a SELECT ... FOR SHARE in `RowShareLock` mode. None when its task finished
+    without ever being seen waiting; the test fails when the party waits with no such
+    lock until the bound, below the lock timeout. (The text of the waiting statement is
+    not used: pg_stat_activity cuts it at track_activity_query_size, before the FOR
+    UPDATE of a long SELECT.)"""
+    for _ in range(int(COORDINATION_TIMEOUT / 0.02)):
+        async with pg_engine.connect() as conn:
+            modes = (
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT l.mode FROM pg_stat_activity a "
+                            "JOIN pg_locks l ON l.pid = a.pid "
+                            "WHERE a.wait_event_type = 'Lock' "
+                            "AND a.datname = current_database() "
+                            "AND a.application_name = :app AND l.locktype = 'tuple' "
+                            "AND l.relation = CAST(:tbl AS regclass)"
+                        ),
+                        {"app": application_name, "tbl": table},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if modes:
+            return sorted(modes)
+        if task.done():
+            return None
+        await asyncio.sleep(0.02)
+    pytest.fail(f"{application_name} neither waited on a row lock nor finished")
 
 
 class _Ledger:
@@ -430,13 +471,92 @@ async def test_another_writer_of_the_row_waits_for_a_key_based_writers_commit(
     assert await led.foreign_snapshot() == before
 
 
+# What each key-based writer leaves on the row it took: (status, intended, last_error).
+WRITTEN = {
+    "l3-failure-by-key": ("FAILED", "RELEASED", "driver failed"),
+    "l3-frozen-park": ("FAILED", "RELEASED", l3.FROZEN_PROVISION_PENDING_REMOVAL),
+    "l3-release-by-key": ("RELEASED", "RELEASED", None),
+    "l1-failure-by-key": ("FAILED", "RELEASED", "driver failed"),
+    "l1-frozen-park": ("FAILED", "RELEASED", l1.FROZEN_BUILD_PENDING_RELEASE),
+    "l1-release-by-key": ("RELEASED", "RELEASED", None),
+    "l2-failure-by-key": ("FAILED", "RELEASED", "driver failed"),
+    "l2-release-by-key": ("RELEASED", "RELEASED", None),
+}
+
+
+async def _hold_row(pg_engine, led, holder: str):
+    """Another connection holds the key's row, uncommitted: an UPDATE of it (the row
+    lock any writer of the row takes), or `SELECT ... FOR SHARE` (a lock that a writer
+    taking its row FOR SHARE, or FOR KEY SHARE, would not wait on). Answers the open
+    connection; the caller commits or rolls it back."""
+    conn = await pg_engine.connect()
+    await conn.begin()
+    table = led.model.__table__.name
+    if holder == "update":
+        await conn.execute(
+            text(f"UPDATE {table} SET last_error = 'holder' WHERE id = :id"),
+            {"id": led.ids["meant"]},
+        )
+    else:
+        await conn.execute(
+            text(f"SELECT id FROM {table} WHERE id = :id FOR SHARE"), {"id": led.ids["meant"]}
+        )
+    return conn
+
+
+@pytest.mark.parametrize("holder", ["update", "share"])
+@pytest.mark.parametrize("writer_id", list(WRITERS))
+async def test_a_key_based_writer_waits_for_a_row_another_connection_holds(
+    pg_engine, ledgers, tagged, writer_id, holder
+):
+    """The key-based writer is the one that waits: another connection holds the key's
+    one live row (an uncommitted UPDATE, or FOR SHARE), the writer starts on a tagged
+    connection and is seen waiting on the row lock in FOR UPDATE mode (its read), the
+    holder commits, and the writer then writes, parks, or releases that same row; no
+    second live row is inserted for the key. A writer that skipped a locked row (SKIP
+    LOCKED) would find no live row and insert one, or release nothing; one that took its
+    row FOR SHARE would wait in `RowShareLock` mode, or pass its read beside the FOR
+    SHARE holder and wait only in its write, holding no tuple lock."""
+    layer, status, frozen, writer = WRITERS[writer_id]
+    led = ledgers(layer)
+    await led.seed([("meant", status, T0, "low")])
+    if frozen:
+        await _freeze(led)
+    before = await led.foreign_snapshot()
+    writer_sf, name = tagged()
+
+    async def _write():
+        async with writer_sf() as s:
+            return await writer(led, s)
+
+    conn = await _hold_row(pg_engine, led, holder)
+    try:
+        task = asyncio.ensure_future(_write())
+        modes = await _row_lock_waited_for(pg_engine, name, led.model.__table__.name, task)
+        await conn.commit()
+    finally:
+        await conn.close()
+    row = await asyncio.wait_for(task, COORDINATION_TIMEOUT * 2)
+    assert modes is not None, "the key-based writer did not wait on the held row"
+    # FOR UPDATE, the mode of the writer's read; not an UPDATE's or a FOR SHARE's.
+    assert modes == ["AccessExclusiveLock"]
+    assert row is not None and row.id == led.ids["meant"]
+    expected_status, expected_intended, expected_error = WRITTEN[writer_id]
+    meant = await led.row("meant")
+    assert (meant[0], meant[1], meant[3]) == (expected_status, expected_intended, expected_error)
+    expected_live = [] if expected_status == "RELEASED" else [led.ids["meant"]]
+    assert await led.live_rows_of_key() == expected_live
+    assert await led.foreign_snapshot() == before
+
+
 @pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
 async def test_a_build_racing_a_build_failure_by_key_waits_and_ends_active(
     pg_engine, ledgers, tagged, layer
 ):
     """Issue #2008, the flip: the failure reads the FAILED row, the successful build's
     compare-and-swap flip waits on its lock, the failure is written, and the flip then
-    takes the row ACTIVE with its own values (L3: its routes)."""
+    takes the row ACTIVE with its own values (L3: its routes). The failed pass's routes
+    are then recorded on no row, one of the two windows #1481 tracks (WIRE-CLAIM-1)."""
     led = ledgers(layer)
     await led.seed([("meant", "FAILED", T0, "low")])
     before = await led.foreign_snapshot()
@@ -574,19 +694,28 @@ async def test_a_build_failure_by_key_changes_neither_row_of_a_key_with_an_activ
     assert await led.foreign_snapshot() == before
 
 
+@pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
-async def test_an_l2_release_by_key_releases_the_first_row(ledgers, session_factory, layout):
-    led = ledgers("l2")
+async def test_a_release_by_key_releases_the_first_row(ledgers, session_factory, layer, layout):
+    """release_l1_connection and release_l2_membership by key release the key's first row
+    in KEY_ROW_ORDER (ORDER BY, LIMIT 1, FOR UPDATE) and leave the other live row as it
+    is; on L1, before, the read took the key's one live row and raised
+    MultipleResultsFound on such a key."""
+    led = ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()
     other = await led.row("other")
     async with session_factory() as s:
-        row = await l2.release_l2_membership(
-            s, led.res, led.sw, PORT, expected_vlan_assignment_id=led.va
-        )
+        if layer == "l1":
+            row = await l1.release_l1_connection(s, led.res, led.sw, CB, CA)
+        else:
+            row = await l2.release_l2_membership(
+                s, led.res, led.sw, PORT, expected_vlan_assignment_id=led.va
+            )
     assert row is not None and row.id == led.ids["meant"]
     assert (await led.row("meant"))[:2] == ("RELEASED", "RELEASED")
     assert await led.row("other") == other
+    assert await led.live_rows_of_key() == [led.ids["other"]]
     assert await led.foreign_snapshot() == before
 
 

@@ -274,8 +274,10 @@ async def release_l1_connection(
     mirror of record_l1_connect's reusable-FAILED flip for the build direction.
 
     Issue #2008: the row is read `FOR UPDATE` and the lock is held to the commit. The
-    read takes the key's one live row (`scalar_one_or_none`, no order): on a key holding
-    two live rows it raises MultipleResultsFound, a separate decision left out of #2009.
+    row released is the key's first live row in `KEY_ROW_ORDER` (issue #2009,
+    `_key_row_for_write`), only that row locked: on a key holding an ACTIVE row and a
+    FAILED twin the ACTIVE row is released and the twin is left as it is; of two FAILED
+    rows the oldest is released.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -284,12 +286,8 @@ async def release_l1_connection(
     # Issue #2008: read under the row lock (nothing on SQLite), held to the commit below,
     # the release_l2_membership shape: a row released meanwhile is not loaded, and a
     # writer holding the row commits first.
-    result = await db.execute(
-        select(L1ConnectionAssignment)
-        .where(*_key_rows(res_uuid, switch_uuid, ca, cb))
-        .with_for_update()
-    )
-    row = result.scalar_one_or_none()
+    result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
+    row = result.scalars().first()
     if row is None:
         return None
     row.status = "RELEASED"
