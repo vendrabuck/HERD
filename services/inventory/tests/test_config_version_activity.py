@@ -238,6 +238,45 @@ async def test_a_retried_allocation_commits_one_event_not_one_per_attempt(sessio
     await _assert_one_event_per_version(sessions)
 
 
+def _staging_that_runs_a_statement():
+    """`stage_config_version_activity` followed by a statement on the same session, as
+    `enqueue_event` runs `pg_notify` on PostgreSQL. The statement autoflushes whatever
+    the session holds at that moment, so a version already added there would be
+    inserted by it, outside the allocation's `try`; here on SQLite, without Postgres."""
+
+    async def stage(db, **kwargs):
+        event_id = await stage_config_version_activity(db, **kwargs)
+        await db.execute(select(1))
+        return event_id
+
+    return stage
+
+
+@pytest.mark.parametrize("write", ["create", "restore"])
+async def test_a_collision_is_retried_when_the_staging_runs_a_statement(sessions, write):
+    """CFG-VER-16, the staging order: the event is staged BEFORE the version joins the
+    session, so a staging statement's autoflush cannot insert a colliding version
+    outside the retry. With the staging moved after `db.add`, the autoflush raises the
+    unique violation from the staging and the write fails instead of being retried."""
+    device_id = await _device(sessions)
+    first = (await _create(sessions, device_id)).json()
+    fake, calls = _colliding_numbers(1)
+    with (
+        patch("app.routers.device_configs._next_version_number", new=fake),
+        patch(
+            "app.routers.device_configs.stage_config_version_activity",
+            new=_staging_that_runs_a_statement(),
+        ),
+    ):
+        if write == "create":
+            resp = await _create(sessions, device_id, {"vlan": 200})
+        else:
+            resp = await _restore(sessions, device_id, first["id"])
+    assert (resp.status_code, resp.json()["version_number"], calls["n"]) == (201, 2, 2)
+    assert len(await _events(sessions)) == 2
+    await _assert_one_event_per_version(sessions)
+
+
 # --- each refusal stages nothing ------------------------------------------------------
 
 

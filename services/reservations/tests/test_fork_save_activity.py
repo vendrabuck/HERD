@@ -279,6 +279,57 @@ async def test_a_save_records_its_members_at_the_hour_its_answer_arrived(sub, ro
     assert await _wiring_staged(rid) == (1, 4)
 
 
+class _RouteClock(datetime):
+    """Stands in for the route module's `datetime`: `now()` answers `reading`, which the
+    test moves as the save proceeds. Set per test, never at import."""
+
+    reading: datetime | None = None
+
+    @classmethod
+    def now(cls, tz=None):
+        assert cls.reading is not None and tz is UTC
+        return cls.reading
+
+
+async def test_the_save_is_recorded_at_the_clock_read_when_cabling_answers():
+    """RES-ACTIVITY-10: the save's time is the clock read taken when cabling's answer
+    arrives, not one before the call nor one after the wiring staging. The injected
+    clock reads `before` until cabling answers, `arrived` from then until the staging
+    starts, and `staged` after; each in a different hour of the reservation's window."""
+    from app.routers import reservations as route
+
+    a, transit = uuid.uuid4(), uuid.uuid4()
+    before = T10 + timedelta(minutes=5)
+    arrived = T10 + timedelta(hours=1, minutes=7)
+    staged = T10 + timedelta(hours=2, minutes=13)
+    rid = await _reservation([a], T10, T10 + timedelta(hours=4))
+    answer = _answer(built=[_wire(a, transit)])
+    real_stage = route.stage_wiring_changed
+
+    async def cabling(*args, **kwargs):
+        _RouteClock.reading = arrived
+        return httpx.Response(200, json=answer)
+
+    async def stage(*args, **kwargs):
+        _RouteClock.reading = staged
+        return await real_stage(*args, **kwargs)
+
+    _RouteClock.reading = before
+    try:
+        with (
+            patch.object(route, "datetime", _RouteClock),
+            patch.object(route, "_cabling_fork_call", new=cabling),
+            patch.object(route, "stage_wiring_changed", new=stage),
+        ):
+            async with _client(OWNER, "user") as client:
+                resp = await client.post(f"/{rid}/fork/save", json={"canvas_data": {"nodes": []}})
+    finally:
+        _RouteClock.reading = None
+    assert resp.status_code == 200
+    assert await _rows() == [(rid, a, hour_bucket(arrived), arrived)]
+    assert await _wiring_staged(rid) == (1, 4)
+
+
 async def test_a_save_with_an_empty_delta_records_nothing():
     rid = await _live([uuid.uuid4()])
     resp = await _save(rid, _answer())

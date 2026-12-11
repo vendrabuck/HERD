@@ -48,7 +48,22 @@ def _broker() -> MagicMock:
     return nc
 
 
-async def test_startup_declares_herd_inventory_and_runs_the_relay_with_the_settings(caplog):
+# Distinct from each other and from every default, so a setting passed to the wrong
+# parameter (the two 604800 defaults coincide) fails the comparison below.
+_DISTINCT_SETTINGS = {
+    "nats_stream_max_age_seconds": 86_401,
+    "outbox_relay_tick_seconds": 2.5,
+    "outbox_batch_size": 37,
+    "outbox_retention_seconds": 172_803,
+    "outbox_wake_on_write": False,
+}
+
+
+async def test_startup_declares_herd_inventory_and_runs_the_relay_with_the_settings(
+    monkeypatch, caplog
+):
+    for name, value in _DISTINCT_SETTINGS.items():
+        monkeypatch.setattr(settings, name, value)
     nc = _broker()
     relay_calls: list[tuple] = []
     relay_running = asyncio.Event()
@@ -78,7 +93,7 @@ async def test_startup_declares_herd_inventory_and_runs_the_relay_with_the_setti
                 nc.jetstream.return_value,
                 name="HERD_INVENTORY",
                 subjects=["herd.inventory.*"],
-                max_age_seconds=settings.nats_stream_max_age_seconds,
+                max_age_seconds=86_401,
             )
             ((args, kwargs),) = relay_calls
             assert args[0] is main.AsyncSessionLocal
@@ -86,11 +101,11 @@ async def test_startup_declares_herd_inventory_and_runs_the_relay_with_the_setti
             assert args[2] is OutboxEvent
             assert kwargs == {
                 "name": "inventory-outbox",
-                "tick_seconds": settings.outbox_relay_tick_seconds,
-                "batch_size": settings.outbox_batch_size,
-                "retention_seconds": settings.outbox_retention_seconds,
+                "tick_seconds": 2.5,
+                "batch_size": 37,
+                "retention_seconds": 172_803,
                 "engine": main.engine,
-                "wake_on_write": settings.outbox_wake_on_write,
+                "wake_on_write": False,
             }
     assert relay_cancelled.is_set()
     nc.close.assert_awaited_once()
@@ -194,9 +209,32 @@ async def test_a_relay_that_dies_is_logged_at_once_and_shutdown_still_closes_the
 
 @pytest.mark.parametrize("closing", ["fails", "succeeds"])
 async def test_shutdown_cancels_the_relay_and_survives_a_failed_close(caplog, closing):
+    """OPS-OUTBOX-13: the relay is cancelled and awaited to its end, THEN the connection
+    is closed, whether the close succeeds or fails. The order is read from what each
+    side records: the fake relay notes the cancel, yields to the loop a few times as a
+    relay finishing its pass would, and notes its end; the close notes itself."""
+    order: list[str] = []
     nc = _broker()
-    if closing == "fails":
-        nc.close = AsyncMock(side_effect=RuntimeError(f"{BROKER_SENTINEL} close"))
+
+    async def close():
+        order.append("nats closed")
+        if closing == "fails":
+            raise RuntimeError(f"{BROKER_SENTINEL} close")
+
+    nc.close = AsyncMock(side_effect=close)
+    relay_running = asyncio.Event()
+
+    async def relay(*args, **kwargs):
+        relay_running.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            order.append("relay cancelled")
+            for _ in range(3):
+                await asyncio.sleep(0)
+            order.append("relay ended")
+            raise
+
     storage_shut = []
     app = MagicMock()
     caplog.set_level(logging.WARNING)
@@ -207,13 +245,98 @@ async def test_shutdown_cancels_the_relay_and_survives_a_failed_close(caplog, cl
         )
         stack.enter_context(patch.object(main, "connect_nats", AsyncMock(return_value=nc)))
         stack.enter_context(patch.object(main, "ensure_stream", AsyncMock()))
-        stack.enter_context(
-            patch.object(main, "run_outbox_relay", lambda *a, **k: asyncio.Event().wait())
-        )
+        stack.enter_context(patch.object(main, "run_outbox_relay", relay))
         async with main.lifespan(app):
-            pass
+            await asyncio.wait_for(relay_running.wait(), timeout=5)
+    assert order == ["relay cancelled", "relay ended", "nats closed"]
     assert storage_shut == [1]
     nc.close.assert_awaited_once()
     if closing == "fails":
         assert "Error closing NATS connection (RuntimeError)" in caplog.text
     _assert_no_broker_text(caplog)
+
+
+def _held_until_released(name: str, tasks: dict, release: asyncio.Event):
+    """A loop fake that records its task, blocks until cancelled, and on the cancel
+    waits for `release` before it ends cancelled, so the lifespan's shutdown stays
+    suspended in its await of this task until the test sets the event."""
+
+    async def run(*args, **kwargs):
+        tasks[name] = asyncio.current_task()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            raise
+
+    return run
+
+
+async def _spin(iterations: int = 50) -> None:
+    for _ in range(iterations):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("held", ["relay", "apply scheduler"])
+async def test_a_lifespan_cancelled_during_shutdown_finishes_the_steps_then_ends_cancelled(
+    monkeypatch, held
+):
+    """OPS-OUTBOX-13 (issue #1549's rule, for inventory's lifespan): the lifespan
+    itself cancelled while it awaits the relay or the apply scheduler gets the same
+    CancelledError the task ends with. Shutdown still cancels the relay, closes NATS,
+    and shuts the storage executor down, then ends cancelled: the caller's
+    cancellation is not swallowed."""
+    from app.services import apply_scheduler
+
+    nc = _broker()
+    tasks: dict[str, asyncio.Task] = {}
+    release = {"relay": asyncio.Event(), "apply scheduler": asyncio.Event()}
+    for name in release:
+        if name != held:
+            release[name].set()
+    storage_shut = []
+    exit_task = None
+    with ExitStack() as stack:
+        _startup_stubs(stack)
+        monkeypatch.setattr(main.settings, "apply_scheduler_enabled", True)
+        stack.enter_context(
+            patch.object(main, "shutdown_storage_executor", lambda: storage_shut.append(1))
+        )
+        stack.enter_context(patch.object(main, "connect_nats", AsyncMock(return_value=nc)))
+        stack.enter_context(patch.object(main, "ensure_stream", AsyncMock()))
+        stack.enter_context(
+            patch.object(
+                main, "run_outbox_relay", _held_until_released("relay", tasks, release["relay"])
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                apply_scheduler,
+                "run_scheduler_loop",
+                _held_until_released("apply scheduler", tasks, release["apply scheduler"]),
+            )
+        )
+        context = main.lifespan(MagicMock())
+        await context.__aenter__()
+        await _spin()
+        assert set(tasks) == {"relay", "apply scheduler"}
+        try:
+            exit_task = asyncio.create_task(context.__aexit__(None, None, None))
+            await _spin()
+            assert not exit_task.done(), f"shutdown did not wait for the {held}"
+            exit_task.cancel()
+            await _spin()
+            assert exit_task.done(), "shutdown did not finish after it was cancelled"
+            assert exit_task.cancelled(), "the lifespan swallowed its own cancellation"
+            nc.close.assert_awaited_once()
+            assert storage_shut == [1]
+            for name, task in tasks.items():
+                if name != held:
+                    assert task.cancelled(), name
+        finally:
+            release[held].set()
+            await _spin()
+            for task in [*tasks.values(), *([exit_task] if exit_task else [])]:
+                if task.done() and not task.cancelled():
+                    task.exception()
