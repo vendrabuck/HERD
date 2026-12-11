@@ -206,7 +206,7 @@ recoverable.
 
 ## Inspecting the NATS DLQ
 
-Six durable consumers feed off three source streams (`HERD_RESERVATIONS` for `herd.reservations.*`, `HERD_HEALTH` for `herd.health.*`, `HERD_EXECUTION` for `herd.execution.*`). Each consumer routes its failures to its own 4-token DLQ subject so one consumer's failures do not mask another's. All DLQ subjects are captured by a single dedicated `HERD_DLQ` stream (`herd.*.dlq.>` subjects), created by the execution service at startup. The DLQ subjects are deliberately one token longer than any consumer's 3-token filter, so a DLQ'd message is never redelivered to the consumer that failed it:
+The durable consumers below feed off four source streams (`HERD_RESERVATIONS` for `herd.reservations.*`, `HERD_HEALTH` for `herd.health.*`, `HERD_EXECUTION` for `herd.execution.*`, `HERD_INVENTORY` for `herd.inventory.*`). Each consumer routes its failures to its own 4-token DLQ subject so one consumer's failures do not mask another's. All DLQ subjects are captured by a single dedicated `HERD_DLQ` stream (`herd.*.dlq.>` subjects), created by the execution service at startup. The DLQ subjects are deliberately one token longer than any consumer's 3-token filter, so a DLQ'd message is never redelivered to the consumer that failed it:
 
 - `execution` consumer (`execution-consumer`), DLQ `herd.reservations.dlq.execution`
 - `notifications` consumer (`notifications-consumer`), DLQ `herd.reservations.dlq.notifications`
@@ -214,6 +214,7 @@ Six durable consumers feed off three source streams (`HERD_RESERVATIONS` for `he
 - `integration` webhooks consumer (`integration-webhooks-consumer`), DLQ `herd.reservations.dlq.integration`
 - `integration` webhooks health consumer (`integration-webhooks-health-consumer`, issue #831), DLQ `herd.health.dlq.integration`
 - `reservations` activity consumer (`reservations-execution-activity`, issue #1944), DLQ `herd.execution.dlq.reservations`
+- `reservations` inventory activity consumer (`reservations-inventory-activity`, issue #1945), DLQ `herd.inventory.dlq.reservations`
 
 Messages that poisoned any consumer (bad JSON, JSON that is not an object, or exhausted `max_deliver=5`) land on the consumer's DLQ subject, as does an execution event whose failure no retry can change, on its first delivery (log action `nats_dlq_permanent`; for example a dynamic recipe whose template, hypervisor, or secret is missing, or whose package fails the load's checks), and a `device.activity` event the contract refuses, on its first delivery too. They are retained in `HERD_DLQ` within the stream's `max_age` (see JetStream durability below); on the dev/test path they are retained only until the next container recreate.
 
@@ -236,7 +237,8 @@ $NATS stream get HERD_DLQ --last-for 'herd.reservations.dlq.notifications'  # no
 $NATS stream get HERD_DLQ --last-for 'herd.health.dlq.notifications'        # notifications (health)
 $NATS stream get HERD_DLQ --last-for 'herd.reservations.dlq.integration'    # integration webhooks (reservations)
 $NATS stream get HERD_DLQ --last-for 'herd.health.dlq.integration'          # integration webhooks (health)
-$NATS stream get HERD_DLQ --last-for 'herd.execution.dlq.reservations'      # reservations activity
+$NATS stream get HERD_DLQ --last-for 'herd.execution.dlq.reservations'      # reservations activity (execution)
+$NATS stream get HERD_DLQ --last-for 'herd.inventory.dlq.reservations'      # reservations activity (inventory)
 
 # Walk the stream one message at a time by sequence (the range is in stream info)
 $NATS stream get HERD_DLQ 1
@@ -248,7 +250,7 @@ Each DLQ message is a verbatim copy of the original event payload. Reservation e
 
 ### Replaying a DLQ message
 
-Once you understand what made the message fail and have fixed the underlying cause, re-publish it on the original subject. Every durable consumer bound to that subject receives it: for `herd.reservations.*` that is execution, notifications, and integration's webhooks consumer; for `herd.health.*` it is notifications and integration's webhooks health consumer (execution publishes health events, it does not consume them); for `herd.execution.*` it is reservations' activity consumer, and a replayed `device.activity` changes nothing the first delivery wrote (the ledger keeps one row per reservation, device, and hour).
+Once you understand what made the message fail and have fixed the underlying cause, re-publish it on the original subject. Every durable consumer bound to that subject receives it: for `herd.reservations.*` that is execution, notifications, and integration's webhooks consumer; for `herd.health.*` it is notifications and integration's webhooks health consumer (execution publishes health events, it does not consume them); for `herd.execution.*` it is reservations' activity consumer and for `herd.inventory.*` its inventory activity consumer, and a replayed `device.activity` changes nothing the first delivery wrote (the ledger keeps one row per reservation, device, and hour).
 
 Know what a replay can and cannot do before sending one:
 
@@ -273,6 +275,7 @@ $NATS stream purge HERD_DLQ --force --subject 'herd.health.dlq.notifications'
 $NATS stream purge HERD_DLQ --force --subject 'herd.reservations.dlq.integration'
 $NATS stream purge HERD_DLQ --force --subject 'herd.health.dlq.integration'
 $NATS stream purge HERD_DLQ --force --subject 'herd.execution.dlq.reservations'
+$NATS stream purge HERD_DLQ --force --subject 'herd.inventory.dlq.reservations'
 ```
 
 ### JetStream durability
