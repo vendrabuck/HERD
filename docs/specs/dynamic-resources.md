@@ -143,7 +143,13 @@ taken, and none of these writes is retried blindly.
   before the insert) and no ledger write changes it, and every recipe call made for the row,
   in create (DYN-CREATE-32), compensation, and teardown (DYN-CTX-5), acts on that
   hypervisor and records its run under that id. A template since pointed at another
-  hypervisor moves nothing that already has a row (issue #1976). \
+  hypervisor moves nothing that already has a row (issue #1976). The row keeps no
+  driver: teardown loads the template's current one (DYN-DESTROY-4). Inventory refuses
+  a change of a dynamic template's driver or hypervisor while an instance device of it
+  exists (`inventory.md`, INV-TPL-33), so from the device's create until its delete
+  the template keeps the driver and the hypervisor it named at that create, and that
+  hypervisor stays referenced; a change made before the device was created, and a row
+  with no device, are not covered (section 13, Open defects). \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`insert_or_get_creating`, `set_instance_ref`, `mark_active`, `mark_destroyed`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`, `test_compensation_acts_on_and_records_under_the_rows_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`)
 
@@ -1143,11 +1149,15 @@ internal delete checks no reservation by decision (`inventory.md`, INV-DEL-9).
 
 ### Open defects
 
-- Not yet filed, found in the review of #1976: a hypervisor that live ledger rows still
-  name can be deleted once its template has moved, because the delete check counts
-  templates only; such rows then stay live and are visible only in the log.
-- Not yet filed, found in the review of #1976: a dynamic template's recipe driver can be
-  changed while instances exist, and teardown runs the template's current recipe.
+- Not yet filed, what #1988 and #1989 leave (`inventory.md`, INV-TPL-33): inventory
+  refuses a change of a dynamic template's driver or hypervisor only while an instance
+  device of it exists, so a live ledger row with no device is not covered: a create in
+  flight (from the row's insert until the instance device is committed, redeliveries
+  included), a row left `CREATING` without a device until its teardown succeeds, and a
+  row whose device an admin deleted after its reservation ended. A driver change then
+  makes a later create attempt and the row's teardown run the new recipe (teardown
+  loads the template's current driver, DYN-DESTROY-4), and a hypervisor change lets the
+  hypervisor the row names be deleted, after which the row stays live (DYN-DESTROY-7).
 
 ### Limits by decision
 
