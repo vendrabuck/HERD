@@ -206,7 +206,7 @@ recoverable.
 
 ## Inspecting the NATS DLQ
 
-The durable consumers below feed off four source streams (`HERD_RESERVATIONS` for `herd.reservations.*`, `HERD_HEALTH` for `herd.health.*`, `HERD_EXECUTION` for `herd.execution.*`, `HERD_INVENTORY` for `herd.inventory.*`). Each consumer routes its failures to its own 4-token DLQ subject so one consumer's failures do not mask another's. All DLQ subjects are captured by a single dedicated `HERD_DLQ` stream (`herd.*.dlq.>` subjects), created by the execution service at startup. The DLQ subjects are deliberately one token longer than any consumer's 3-token filter, so a DLQ'd message is never redelivered to the consumer that failed it:
+The durable consumers below feed off these source streams (`HERD_RESERVATIONS` for `herd.reservations.*`, `HERD_HEALTH` for `herd.health.*`, `HERD_EXECUTION` for `herd.execution.*`, `HERD_INVENTORY` for `herd.inventory.*`). Each consumer routes its failures to its own 4-token DLQ subject so one consumer's failures do not mask another's. All DLQ subjects are captured by a single dedicated `HERD_DLQ` stream (`herd.*.dlq.>` subjects), created by the execution service at startup. The DLQ subjects are deliberately one token longer than any consumer's 3-token filter, so a DLQ'd message is never redelivered to the consumer that failed it:
 
 - `execution` consumer (`execution-consumer`), DLQ `herd.reservations.dlq.execution`
 - `notifications` consumer (`notifications-consumer`), DLQ `herd.reservations.dlq.notifications`

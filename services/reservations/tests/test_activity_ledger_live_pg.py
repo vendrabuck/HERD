@@ -921,15 +921,20 @@ async def test_a_report_window_at_either_end_of_a_long_history_reaches_reservati
     untouched, the report's ONE ledger read for a window of the history's last 50
     reservations, ending at the request's clock, reaches `reservations` through its
     `end_time` index, and for a window of its first 50 through its `start_time` index;
-    every scan node of `reservations` and of the ledger is an index access, the ledger
-    through `ix_device_activity_hours_hour_start`.
+    every scan node of `reservations` and of the ledger is an index access.
 
     What makes the choice stable: each window holds 50 of the 100,000 rows, so the
     bound on its side selects 0.05 percent of the table and the other bound almost all
-    of it; with the bound, the cheapest plan hashes the few rows the time index returns
-    (estimated cost 337 on the development host), and without it, it probes the
-    primary key once per ledger row in the window (1,208), an index access too, which
-    is why the index's name is asserted. Rows near the real clock (a used gate
+    of it; with the bound, the cheapest plans start from the few rows the time index
+    returns (a hash join estimated at 337 on the development host), and without it,
+    the plan probes the primary key once per ledger row in the window (1,208), an
+    index access too, which is why the time index's name is asserted. The ledger side
+    may be either of its indexes: the hash join reads the window's hours through
+    `ix_device_activity_hours_hour_start`, and a nested loop from the time index's rows
+    reaches the ledger through `device_activity_hours_pkey` (a fair choice, close in
+    cost, on a reused database), so no ledger index is named here;
+    `test_the_report_reads_a_windows_ledger_once_by_the_hour_index` pins `hour_start`
+    for a window in the middle of the history. Rows near the real clock (a used gate
     database's, and the second user's) are in neither bound's range. On a table of a
     few hundred rows the planner reads `reservations` whole whatever the bounds, so the
     seed's size is what the check needs.
@@ -1057,7 +1062,6 @@ async def test_a_report_window_at_either_end_of_a_long_history_reaches_reservati
             assert "Seq Scan" not in plan, (column, plan)
             _assert_index_access(plan, "reservations")
             _assert_index_access(plan, "device_activity_hours")
-            assert "ix_device_activity_hours_hour_start" in plan, (column, plan)
             assert indexes[column] in plan, (column, indexes[column], plan)
         for column, (_plans, section, expected) in results.items():
             assert expected == _HISTORY_HOURS * _HISTORY_WINDOW, column
