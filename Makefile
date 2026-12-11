@@ -435,8 +435,8 @@ master: gate-clean master-quick  ## Full gate: master-quick + live LDAP + live O
 	@# sig, which the line checks before each phase and at its end: the line fails, and
 	@# no phase after the one the signal landed in starts, save one whose check had
 	@# already passed (see the comment above the everything recipe).
-	@sig=0; trap '$(MAKE) _master-stack-down' EXIT; \
-		trap 'sig=1; $(MAKE) _master-stack-down' INT TERM HUP; \
+	@sig=0; trap '$(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) _master-stack-down' EXIT; \
+		trap 'sig=1; $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) _master-stack-down' INT TERM HUP; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
 		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
@@ -530,10 +530,13 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # signal trap (one trap for INT, TERM, and HUP) tears it down when one of those signals
 # reaches the shell, so a SIGINT, a SIGTERM, or a SIGHUP sent to the gate's process
 # group during the line tears down twice, once from that trap and once from the EXIT
-# trap. A terminal, or a remote session, that closes sends SIGHUP to its foreground
+# trap. A closed terminal or a dropped SSH session sends SIGHUP to its foreground
 # process group. dash, make's /bin/sh on Ubuntu, runs no EXIT trap when a signal it
 # does not trap kills it, so before the signal trap covered HUP (issue #1999) a closed
-# session left the gate stack up. SIGQUIT stays untrapped by decision (stop guidance:
+# session left the gate stack up. The terminal has hung up by then and refuses every
+# write, so both traps first point the shell's output at the null device
+# (HUNG_UP_TERMINAL_TO_NULL, below), and the teardown runs to its end however its
+# commands treat a failed write. SIGQUIT stays untrapped by decision (stop guidance:
 # docs/specs/DEVELOPMENT.md): under dash it ends the line with no teardown. A gate
 # started with SIGINT ignored (the detached start from a shell without job control,
 # docs/specs/DEVELOPMENT.md) has no INT trap, since a shell cannot trap a signal ignored
@@ -552,8 +555,10 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # it is 1 and `$?` is 0 (the teardown just returned 0), and starts a teardown only when
 # `ok` is not 1 and either none has been claimed (0) or the one that just returned
 # exited non-zero (1, and `$?` is not 0).
-# _master-stack-down's commands are `-`-prefixed, so it exits non-zero only when a
-# signal cuts it short or one of its two `echo` lines fails. So after any sequence of
+# Every command of _master-stack-down is `-`-prefixed, so it exits non-zero only when
+# a signal cuts it short or make itself fails (GNU make exits non-zero at its end when
+# it could not write its own output, which the traps' redirection prevents on a
+# hung-up terminal). So after any sequence of
 # SIGINTs, SIGTERMs, and SIGHUPs that stops, the last teardown started runs to its end
 # (a signal that kills a running teardown, the EXIT trap's included, starts it
 # again), and after a green run (`ok` is 1) neither trap starts one. A signal that
@@ -614,6 +619,26 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # eight recipes (the everything and master stack lines from their traps on) over
 # stubbed steps, signalling each step in turn.
 
+# A closed terminal or a dropped SSH session hangs up the terminal: from then on every
+# write to it fails (EIO). A cleanup that writes there can stop short: a recipe line
+# with no `-` prefix whose `echo` fails ends its recipe, and a command that treats a
+# failed write as fatal ends early. So every trap of the eight trap lines (the two
+# stack lines, _gate-ldap-tests, _gate-oidc-tests, nos-test-dialect, nos-test-feature,
+# and the `restore` function of _gate-ldap-stack-tests and _gate-oidc-stack-tests)
+# runs this right before it starts its cleanup, and the cleanup, with every command
+# it starts, writes where the shell now points. For each of stdout and stderr that is
+# a character device but not a working terminal (`test -t` asks the terminal for its
+# modes, which a hung-up one refuses), it points the shell at the null device for the
+# rest of its run (issue #1999). A live terminal, a log file, and a pipe (the summary
+# runner's, which keeps reading after its own writes fail) stay as they are, so a
+# signal with the terminal still open prints what it printed before, and a detached
+# run's log keeps every line; only output that had nowhere to go is dropped.
+# `command exec`, so a redirection that fails leaves the shell running.
+# Without /dev/fd (a system that lacks it) nothing changes. docker compose itself was
+# never run on a hung-up terminal here; with its output on the null device, whether it
+# would stop on a failed write no longer matters.
+HUNG_UP_TERMINAL_TO_NULL := [ -t 1 ] || [ ! -c /dev/fd/1 ] || command exec >/dev/null; [ -t 2 ] || [ ! -c /dev/fd/2 ] || command exec 2>/dev/null
+
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
 # way); only the load-test tail is skipped.
@@ -673,8 +698,8 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 	$(MAKE) check-image-lock
 	@echo ""
 	@echo "=== Starting ephemeral stack for integration + e2e + load ==="
-	@ok=0; teardown=0; sig=0; trap 'case $$ok in 1) ;; *) $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac' EXIT; \
-		trap 'case $$(( (teardown == 1 && $$? == 0 && (teardown = 2) && 0) || (ok != 1 && (teardown == 0 || (teardown == 1 && $$? != 0)) && (teardown = 3)) )) in 1) $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac; sig=1' INT TERM HUP; \
+	@ok=0; teardown=0; sig=0; trap 'case $$ok in 1) ;; *) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac' EXIT; \
+		trap 'case $$(( (teardown == 1 && $$? == 0 && (teardown = 2) && 0) || (ok != 1 && (teardown == 0 || (teardown == 1 && $$? != 0)) && (teardown = 3)) )) in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) _master-stack-down GATE_TEARDOWN_MARK=$$((teardown = 1)); teardown=2;; esac; sig=1' INT TERM HUP; \
 		export COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \
 		[ "$$sig" = 0 ] && $(MAKE) _master-stack-up && \
 		[ "$$sig" = 0 ] && $(MAKE) _master-wait-healthy && \
@@ -754,11 +779,14 @@ gate-down: _master-stack-down  ## Stop and purge the gate stack an `everything` 
 # a throwaway container with no stack, network, or volume: `pip list` for what
 # it installed, `pip inspect` for the marker environment the lock's markers are
 # evaluated against. ci.yml builds the image with a plain `docker build`; the
-# Dockerfile and build context are the same.
+# Dockerfile and build context are the same. The EXIT trap removes the temporary
+# directory; HUP, INT, PIPE, and TERM exit 1 (the shape of scripts/make_certs.sh), so
+# under dash, which runs no EXIT trap when a signal it does not trap kills it, a
+# signal removes the directory too.
 check-image-lock:  ## Check the built ai-orchestrator image installs exactly what uv.lock pins (run make build first)
 	@img=$$(docker compose config --images ai-orchestrator 2>/dev/null | grep -e '-ai-orchestrator$$' | head -1); \
 		echo "Image: $${img:-none found, run make build first}"; \
-		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; trap 'exit 1' HUP INT PIPE TERM; \
 		[ -n "$$img" ] && \
 		uv export --frozen --package herd-ai-orchestrator --no-hashes \
 			--no-emit-workspace --no-default-groups --no-header --no-annotate \
@@ -838,9 +866,11 @@ _master-wait-healthy:
 		done; \
 		echo "Stack healthy after $${ELAPSED}s"
 
+# Every command `-`-prefixed: a teardown goes on past a failed command, and a banner
+# that cannot be written (a hung-up terminal, issue #1999) ends nothing.
 _master-stack-down:
-	@echo ""
-	@echo "=== Tearing down ephemeral gate stack ==="
+	-@echo ""
+	-@echo "=== Tearing down ephemeral gate stack ==="
 	-$(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT)
 	-$(GATE_COMPOSE) --profile e2e down -v --remove-orphans
 
@@ -1393,11 +1423,12 @@ test-auth-ldap:  ## Run the live-LDAP auth tests (no skips; needs ldap-up)
 # Both traps choose with a `case` on `started`, never an `if` on a test (issue
 # #2000): under dash a signal handled right after the test returned false handed the
 # `if` the status found on entry to the outermost trap, 0 after a passing run, so a
-# run that found the server up tore it down.
+# run that found the server up tore it down. Before it tears down, each trap points a
+# hung-up terminal's output at the null device (HUNG_UP_TERMINAL_TO_NULL).
 _gate-ldap-tests:
 	@started=0; sig=0; \
-	trap 'case $$started in 1) $(MAKE) ldap-down;; esac' EXIT; \
-	trap 'sig=1; case $$started in 1) $(MAKE) ldap-down;; esac' INT TERM HUP; \
+	trap 'case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) ldap-down;; esac' EXIT; \
+	trap 'sig=1; case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) ldap-down;; esac' INT TERM HUP; \
 	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^ldap-test$$'; then \
 		[ "$$sig" = 0 ] && started=1 && $(MAKE) ldap-up; \
 	else \
@@ -1458,8 +1489,8 @@ test-auth-oidc:  ## Run the live OIDC auth tests against Dex (no skips; needs oi
 # another checkout or from an older dex.yaml must be stopped first (`make oidc-down`).
 _gate-oidc-tests:
 	@started=0; sig=0; \
-	trap 'case $$started in 1) $(MAKE) oidc-down;; esac' EXIT; \
-	trap 'sig=1; case $$started in 1) $(MAKE) oidc-down;; esac' INT TERM HUP; \
+	trap 'case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) oidc-down;; esac' EXIT; \
+	trap 'sig=1; case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(MAKE) oidc-down;; esac' INT TERM HUP; \
 	[ "$$sig" = 0 ] && if ! docker ps --format '{{.Names}}' | grep -q '^oidc-test$$'; then \
 		[ "$$sig" = 0 ] && started=1 && $(MAKE) oidc-up; \
 	else \
@@ -1646,8 +1677,8 @@ SUBMAKE := $(MAKE)
 # at 1 untested, so the lab is said to be running only when no signal came first.
 nos-test-dialect:  ## Run the NOS lab dialect suites (boots the lab if it is not already up)
 	@started=0; running=1; sig=0; \
-	trap 'case $$started in 1) $(SUBMAKE) nos-down;; esac' EXIT; \
-	trap 'sig=1; case $$started in 1) $(SUBMAKE) nos-down;; esac' INT TERM HUP; \
+	trap 'case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(SUBMAKE) nos-down;; esac' EXIT; \
+	trap 'sig=1; case $$started in 1) $(HUNG_UP_TERMINAL_TO_NULL); $(SUBMAKE) nos-down;; esac' INT TERM HUP; \
 	for c in $(NOS_LAB_CONTAINERS); do \
 		[ "$$sig" = 0 ] || break; \
 		docker ps --format '{{.Names}}' | grep -qx "$$c" || running=0; \
@@ -1688,7 +1719,8 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 		echo "Dev stack network $$net not found; run 'make up' first (or set COMPOSE_PROJECT_NAME)."; \
 		exit 1; \
 	fi; \
-	sig=0; trap '$(SUBMAKE) nos-detach' EXIT; trap 'sig=1; $(SUBMAKE) nos-detach' INT TERM HUP; \
+	sig=0; trap '$(HUNG_UP_TERMINAL_TO_NULL); $(SUBMAKE) nos-detach' EXIT; \
+	trap 'sig=1; $(HUNG_UP_TERMINAL_TO_NULL); $(SUBMAKE) nos-detach' INT TERM HUP; \
 	[ "$$sig" = 0 ] && $(SUBMAKE) nos-attach && \
 	[ "$$sig" = 0 ] && $(SUBMAKE) seed-nos && \
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
@@ -2022,6 +2054,7 @@ _gate-ldap-stack-tests:
 	}; \
 	restore() { \
 		rc=$$?; \
+		$(HUNG_UP_TERMINAL_TO_NULL); \
 		if [ "$$rc" = 0 ] && [ "$$#" != 0 ]; then rc=1; fi; \
 		echo ""; \
 		echo "=== Restoring gate auth to local mode ==="; \
@@ -2144,6 +2177,7 @@ _gate-oidc-stack-tests:
 	}; \
 	restore() { \
 		rc=$$?; \
+		$(HUNG_UP_TERMINAL_TO_NULL); \
 		if [ "$$rc" = 0 ] && [ "$$#" != 0 ]; then rc=1; fi; \
 		echo ""; \
 		echo "=== Restoring gate auth to local mode ==="; \

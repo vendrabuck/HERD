@@ -80,6 +80,7 @@ import json
 import os
 import re
 import resource
+import select
 import shutil
 import signal
 import subprocess
@@ -87,6 +88,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2235,7 +2237,7 @@ def _stack_trap() -> str:
 # `$(MAKE)` phases chained by `&&`. `ttyuser` changes the terminal's modes when stdin
 # is a terminal, as locust's headless run does; `slow` stands for a long phase.
 _FAKE_EVERYTHING = """
-SUBMAKE := $(MAKE)
+{variables}SUBMAKE := $(MAKE)
 GATEWAY_URL := https://localhost
 SLOW ?= 0
 TEARDOWN ?= 0
@@ -2336,7 +2338,9 @@ def make_dir(tmp_path, processes) -> Path:
     (directory / "scripts").mkdir(parents=True)
     shutil.copy2(_SCRIPT_PATH, directory / "scripts" / "gate_summary.py")
     (directory / "Makefile").write_text(
-        _FAKE_EVERYTHING.format(wrapper=_wrapper_rule(), stack_trap=_stack_trap())
+        _FAKE_EVERYTHING.format(
+            wrapper=_wrapper_rule(), stack_trap=_stack_trap(), variables=_real_variables()
+        )
     )
     processes.env["TTYUSER"] = _TTYUSER
     processes.env["LOSTCHILD"] = _LOSTCHILD
@@ -3285,10 +3289,14 @@ def test_the_fake_everything_used_above_prints_only_table_headers():
 # while that step certainly runs. The steps of one run start one after another, so
 # their order numbers are the same on every run of a recipe. `docker ps --format ...`
 # prints the container names in STEP_RUNNING (none by default), so a lab recipe can
-# find its lab already up.
+# find its lab already up. With STEP_STRICT set, every stub writes before it does
+# anything else and fails when a write fails, as a command strict about its output
+# would; `docker inspect` reports a lab container on the stack's network, and
+# `docker compose config --images` names an ai-orchestrator image, for the real
+# recipes of nos-detach and check-image-lock.
 
 _STEP = r"""
-import os, signal, sys, time
+import os, signal, stat, sys, time
 
 if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
     signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -3322,6 +3330,18 @@ def listed(variable):
 
 ordinal = take("started")
 log("start " + step)
+if os.environ.get("STEP_STRICT"):
+    # A command that fails when it cannot write its output: it writes its step to
+    # stdout and to stderr (nothing to a pipe, which a `$(...)` or a `|` reads, but a
+    # write of no bytes, which fails on what refuses writes), and a failed write ends
+    # it with status 1 before its `end`.
+    for fd in (1, 2):
+        try:
+            piped = stat.S_ISFIFO(os.fstat(fd).st_mode)
+            os.write(fd, b"" if piped else (step + "\n").encode())
+        except OSError:
+            log(f"unwritable {fd} {step}")
+            sys.exit(1)
 if name == "docker":
     if args[-3:] == ["ps", "-q", "auth"]:
         print("stub-auth", flush=True)
@@ -3331,6 +3351,12 @@ if name == "docker":
         print("\n".join(os.environ["STEP_RUNNING"].split()), flush=True)
     elif args[:1] == ["inspect"] and "{{.State.Health.Status}}" in args:
         print("healthy", flush=True)
+    elif args[:1] == ["inspect"] and "{{json .NetworkSettings.Networks}}" in args:
+        # Attached to the network nos-detach looks for, so it detaches.
+        project = os.environ.get("COMPOSE_PROJECT_NAME") or "herd-dev-stub"
+        print('{"%s_herd-net":{}}' % project, flush=True)
+    elif args[:3] == ["compose", "config", "--images"]:
+        print("herd-stub-ai-orchestrator", flush=True)
 if listed("STEP_HOLD") or os.environ.get("STEP_HOLD_AT") == str(ordinal):
     number = take("hold")
     log(f"hold {number} {step}")
@@ -3366,21 +3392,53 @@ OIDC_STACK_REDIRECT_URI := https://gate.invalid/api/auth/oidc/callback
 LOAD_HOST := https://gate.invalid
 HERD_LOAD_RESULTS_DIR := /tmp/herd-load-results-stub
 lab_start_failed = echo "$(1) did not start"
+GATE_COMPOSE := docker compose -p herd-gate-stub
+NOS_COMPOSE := docker compose -p herd-nos-stub
 """
 
+# The make variables the recipes read that hold shell code of their own, as the Makefile
+# defines them: the tests run that code, never a stand-in.
+_REAL_VARIABLES = ("HUNG_UP_TERMINAL_TO_NULL",)
 
-def _recipe_makefile(target: str) -> str:
-    """A scratch Makefile whose `target` runs the Makefile's own recipe for it, verbatim
-    (for `everything` and `master`, from the stack line to the end of the recipe), and
-    whose every other target is the `phase` stub."""
+
+def _real_variables() -> str:
+    text = _MAKEFILE.read_text()
+    lines = []
+    for name in _REAL_VARIABLES:
+        (line,) = re.findall(rf"^{name} :?= .*$", text, re.M)
+        lines.append(line + "\n")
+    return "".join(lines)
+
+
+def _recipe_text(target: str) -> str:
     lines = recipe_lines(_MAKEFILE.read_text(), target)
     if target in ("everything", "master"):
         lines = lines[next(i for i, line in enumerate(lines) if " trap '" in line) :]
-    recipe = "".join("\t" + "\\\n\t".join(line.split("\n")) + "\n" for line in lines)
-    defined = set(re.findall(r"^(\w+) [:?]?=", _STUB_VARIABLES, re.M)) | {"MAKE"}
-    unknown = set(re.findall(r"\$\((\w+)\)", recipe)) - defined
+    return "".join("\t" + "\\\n\t".join(line.split("\n")) + "\n" for line in lines)
+
+
+# The targets the trap lines' cleanups run through a sub-make: `_master-stack-down` and
+# the `test-e2e-stop` it runs, the three labs' teardowns, and nos-detach.
+_CLEANUP_TARGETS = (
+    "_master-stack-down",
+    "test-e2e-stop",
+    "ldap-down",
+    "oidc-down",
+    "nos-down",
+    "nos-detach",
+)
+
+
+def _recipe_makefile(target: str, real: tuple[str, ...] = ()) -> str:
+    """A scratch Makefile whose `target` runs the Makefile's own recipe for it, verbatim
+    (for `everything` and `master`, from the stack line to the end of the recipe), as
+    does each target `real` names, and whose every other target is the `phase` stub."""
+    rules = "".join(f"{name}:\n{_recipe_text(name)}\n" for name in (target, *real))
+    variables = _STUB_VARIABLES + _real_variables()
+    defined = set(re.findall(r"^(\w+) [:?]?=", variables, re.M)) | {"MAKE"}
+    unknown = set(re.findall(r"\$\((\w+)\)", rules)) - defined
     assert not unknown, f"{target} reads make variables the stub does not set: {unknown}"
-    return f"{_STUB_VARIABLES}\n{target}:\n{recipe}\nMakefile: ;\n\n%:\n\t@phase $@\n"
+    return f"{variables}\n{rules}Makefile: ;\n\n%:\n\t@phase $@\n"
 
 
 @dataclass(frozen=True)
@@ -3459,12 +3517,47 @@ _RECIPES = {
 }
 _STACK_LINES = [n for n in _RECIPES if n.startswith(("everything", "master"))]
 _SHELLS = ["/bin/sh", "/bin/bash"]
-# The signal list of a recipe's signal trap, as a pattern: INT and TERM, then whatever
-# follows them (HUP since issue #1999: a closed terminal sends its foreground group
-# SIGHUP, and dash runs no EXIT trap when a signal it does not trap kills it). The tests
-# find the trap by this pattern, not by its exact list, so a trap that loses a signal
-# still runs here and fails by what it does.
-_SIGNAL_TRAP = r"INT TERM\b[A-Z ]*"
+# The signal list of a recipe's signal trap, as a pattern: an upper-case list of signal
+# names, in any order, that holds TERM (INT, TERM, and HUP since issue #1999: a closed
+# terminal sends its foreground group SIGHUP, and dash runs no EXIT trap when a signal
+# it does not trap kills it). The tests find the trap by this pattern, not by its exact
+# list or order, so a trap that loses a signal still runs here and fails by what it
+# does, and a list in another order is the same trap.
+_SIGNAL_TRAP = r"(?:[A-Z]+ )*TERM(?: [A-Z]+)*"
+_SIGNAL_TRAP_RULE = (
+    "every trap line sets one signal trap for INT, TERM, and HUP (issue #1999; "
+    "docs/specs/DEVELOPMENT.md, the gate's stop guidance)"
+)
+# Any trap command of a recipe line, EXIT or signals, as the line spells it.
+_ANY_TRAP = re.compile(r"\btrap (?:'[^']*'|\S+) [A-Z][A-Z ]*; ")
+
+
+# Make's shell for a test that must know how a recipe line ended when make's own report
+# of it cannot be read (make writes it to the terminal the test hung up): it runs the
+# line under STEP_SHELL and appends the line's status and text to `lines`, then ends as
+# the line did. It stays alive through the signals the tests send, so it sees the end;
+# the shell it starts gets them at their defaults (a handler does not outlive exec).
+# It passes nothing on: a SIGTERM make sends on to its recipe line stops here, so a
+# group SIGTERM reaches the line's shell once, not twice (the tests that pin the second
+# copy run without it).
+_LINE_SHELL = r"""
+import json, os, signal, subprocess, sys
+
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, lambda *_: None)
+status = subprocess.call([os.environ["STEP_SHELL"], *sys.argv[1:]])
+fd = os.open(os.path.join(os.environ["STEP_DIR"], "lines"), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+os.write(fd, (json.dumps([128 - status if status < 0 else status, sys.argv[-1]]) + "\n").encode())
+os.close(fd)
+if status < 0:
+    try:
+        signal.signal(-status, signal.SIG_DFL)
+    except (OSError, ValueError):
+        pass
+    os.kill(os.getpid(), -status)
+    status = 128 - status
+sys.exit(status)
+"""
 
 
 class _StubbedRecipe:
@@ -3476,7 +3569,12 @@ class _StubbedRecipe:
     into the recipe's text. With `running`, `docker ps` reports those containers up;
     with `fail`, the steps that start with it exit 1. With `makefile`, that text runs in
     place of `_recipe_makefile(target.name)` (a test that edits a trap passes it), and
-    SIGNALLED names a file of this run's own for `_second_signal()`. `start` goes to
+    SIGNALLED names a file of this run's own for `_second_signal()`. With `strict`, every
+    stub fails when it cannot write its output (STEP_STRICT); with `report_lines`, make
+    runs each recipe line through `_LINE_SHELL`, which runs it under `shell` and records
+    how it ended (`lines()`); with `terminal` (a pty's slave end), make runs as that
+    terminal's foreground job, stdin, stdout, and stderr on it; with `runner_script`,
+    the run's directory holds scripts/gate_summary.py. `start` goes to
     `Processes.start` (`preexec_fn`, say)."""
 
     def __init__(
@@ -3492,6 +3590,10 @@ class _StubbedRecipe:
         running: str = "",
         fail: str = "",
         makefile: str | None = None,
+        strict: bool = False,
+        report_lines: bool = False,
+        terminal: int | None = None,
+        runner_script: bool = False,
         **start,
     ):
         self.processes = processes
@@ -3504,12 +3606,19 @@ class _StubbedRecipe:
             path = bin_dir / stub
             path.write_text(f"#!{sys.executable} -I\n{_STEP}")
             path.chmod(0o755)
+        if runner_script:
+            (self.dir / "scripts").mkdir()
+            shutil.copy2(_SCRIPT_PATH, self.dir / "scripts" / "gate_summary.py")
         if makefile is None:
             makefile = _recipe_makefile(target.name)
         if signal_after_traps:
-            (trapped,) = re.findall(rf"\btrap (?:'[^']*'|\S+) {_SIGNAL_TRAP}; ", makefile)
-            assert makefile.count(trapped) == 1, makefile
-            makefile = makefile.replace(trapped, f"{trapped}kill -s {signal_after_traps} $$$$; ")
+            # After the line's last trap command, so every trap it sets is set first.
+            traps = list(_ANY_TRAP.finditer(makefile))
+            assert any(re.search(rf" {_SIGNAL_TRAP}; $", t.group(0)) for t in traps), (
+                f"the {target.name} recipe sets no signal trap: {_SIGNAL_TRAP_RULE}"
+            )
+            at = traps[-1].end()
+            makefile = f"{makefile[:at]}kill -s {signal_after_traps} $$$$; {makefile[at:]}"
         (self.dir / "Makefile").write_text(makefile)
         self.signalled = self.dir / "signalled"
         environ = dict(processes.env)
@@ -3520,17 +3629,26 @@ class _StubbedRecipe:
             STEP_HOLD_AT="" if hold_at is None else str(hold_at),
             STEP_RUNNING=running,
             STEP_FAIL=fail,
+            STEP_STRICT="1" if strict else "",
+            STEP_SHELL=shell,
             SIGNALLED=str(self.signalled),
         )
+        if report_lines:
+            # Make runs every recipe line, its sub-makes' too, through this shell.
+            path = bin_dir / "line-shell"
+            path.write_text(f"#!{sys.executable} -I\n{_LINE_SHELL}")
+            path.chmod(0o755)
+            shell = str(path)
         make = ["make", "--no-print-directory", "-C", str(self.dir), target.name]
         command = [*make, f"SHELL={shell}", *args]
+        if wrap:
+            command = _runner("run", "--", *command)
+        if terminal is not None:
+            command = [sys.executable, "-I", "-c", _FOREGROUND, *command]
+            start.update(stdin=terminal, stdout=terminal, stderr=terminal, start_new_session=False)
+        start.setdefault("stderr", subprocess.STDOUT)
         self.wrapped = wrap
-        self.run = processes.start(
-            _runner("run", "--", *command) if wrap else command,
-            stderr=subprocess.STDOUT,
-            env=environ,
-            **start,
-        )
+        self.run = processes.start(command, env=environ, **start)
 
     def steps(self) -> list[str]:
         try:
@@ -3548,6 +3666,15 @@ class _StubbedRecipe:
         )
         held = [s for s in self.steps() if s.startswith(prefix)]
         assert held and held[0][len(prefix) :].startswith(step), (self.steps(), self.run.text())
+
+    def lines(self) -> list[tuple[int, str]]:
+        """How each recipe line `_LINE_SHELL` ran ended, in order: its status (128 plus N
+        when its shell died by signal N) and its text."""
+        try:
+            text = (self.dir / "lines").read_text()
+        except FileNotFoundError:
+            return []
+        return [(status, script) for status, script in map(json.loads, text.splitlines())]
 
     def release(self, number: int | None = None) -> None:
         (self.dir / (f"release-{number}" if number else "release-all")).touch()
@@ -3920,8 +4047,13 @@ def _trap_body(signals: str) -> str:
 
 
 def _trap_command(signals: str) -> tuple[str, str]:
-    ((body, named),) = re.findall(rf"\btrap '([^']*)' ({signals});", _stack_trap())
-    return body, named
+    found = re.findall(rf"\btrap '([^']*)' ({signals});", _stack_trap())
+    rule = "an EXIT trap" if signals == "EXIT" else _SIGNAL_TRAP_RULE
+    assert len(found) == 1, (
+        f"the everything recipe's stack line sets {len(found)} traps matching {signals!r}, "
+        f"not one: {rule}"
+    )
+    return found[0]
 
 
 def _stack_trap_with_a_second_signal(place: int, signals: str, kinds: str = "TERM") -> str:
@@ -3958,15 +4090,27 @@ def _with_a_second_signal(
 
 def _with_stack_trap(processes: Processes, make_dir: Path, stack_trap: str) -> Path:
     (make_dir / "Makefile").write_text(
-        _FAKE_EVERYTHING.format(wrapper=_wrapper_rule(), stack_trap=stack_trap)
+        _FAKE_EVERYTHING.format(
+            wrapper=_wrapper_rule(), stack_trap=stack_trap, variables=_real_variables()
+        )
     )
     signalled = processes.tmp_path / "second-signal-sent"
     processes.env["SIGNALLED"] = str(signalled)
     return signalled
 
 
-_TRAP_PLACES = range(len(_trap_places(_SIGNAL_TRAP)))
-_EXIT_TRAP_PLACES = range(len(_trap_places("EXIT")))
+def _at_collection(places, signals: str) -> list[int]:
+    """`places(signals)` for a parametrize list; one place when the stack line has no such
+    trap, so each test that needs it fails with `_trap_command`'s message instead of the
+    whole module failing to collect."""
+    try:
+        return places(signals)
+    except AssertionError:
+        return [0]
+
+
+_TRAP_PLACES = range(len(_at_collection(_trap_places, _SIGNAL_TRAP)))
+_EXIT_TRAP_PLACES = range(len(_at_collection(_trap_places, "EXIT")))
 
 
 def _places_before_the_teardown(signals: str) -> list[int]:
@@ -4124,7 +4268,7 @@ def test_a_signal_inside_the_exit_trap_never_tears_a_green_run_down(
 
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
-@pytest.mark.parametrize("place", _places_before_the_teardown("EXIT"))
+@pytest.mark.parametrize("place", _at_collection(_places_before_the_teardown, "EXIT"))
 @_SIGNAL_KINDS
 def test_a_signal_before_the_exit_trap_s_teardown_still_lets_a_cut_of_it_start_it_again(
     processes, make_dir, shell, place, kinds
@@ -4162,7 +4306,7 @@ def test_a_signal_before_the_exit_trap_s_teardown_still_lets_a_cut_of_it_start_i
 
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
-@pytest.mark.parametrize("place", _places_before_the_teardown(_SIGNAL_TRAP))
+@pytest.mark.parametrize("place", _at_collection(_places_before_the_teardown, _SIGNAL_TRAP))
 @_SIGNAL_KINDS
 def test_a_signal_before_the_trap_s_teardown_still_lets_a_cut_of_it_start_it_again(
     processes, make_dir, shell, place, kinds
@@ -4208,7 +4352,7 @@ def test_a_signal_handled_anywhere_in_the_last_statement_fails_the_run_unless_af
         directory.mkdir()
         line = [*commands[:at], "kill -s TERM $$$$", *commands[at:]]
         (directory / "Makefile").write_text(
-            "everything:\n"
+            f"{_real_variables()}everything:\n"
             f"\t{_stack_trap()} \\\n"
             f"\t\ttrue && {' && '.join(line)}\n"
             '\t@echo "=== everything complete ==="\n'
@@ -4363,11 +4507,17 @@ def _lab_trap_bodies_with_a_signal(body: str, kinds: str) -> dict[str, tuple[str
         added = f"; {send}" if at == len(body) else f"{send}; "
         inside = branch.start(1) <= at <= branch.end(1)
         bodies[f"at {body[:at]!r}"] = (body[:at] + added + body[at:], inside)
-    word = "case $$started in"
-    if word in body:
-        kills = "; ".join(f"kill -s {kind} $$$$" for kind in kinds.split())
-        expand = f'$$([ -e "$$SIGNALLED" ] || {{ : > "$$SIGNALLED"; {kills}; }}; echo "$$started")'
-        bodies["while its case word expands"] = (body.replace(word, f"case {expand} in", 1), False)
+    # The word, `$$started` or `"$$started"`: every lab trap chooses by it (issue #2000).
+    word = re.search(r'\bcase ("?)\$\$started\1 in\b', body)
+    assert word is not None, f"a lab trap that does not choose with a `case` on `started`: {body}"
+    kills = "; ".join(f"kill -s {kind} $$$$" for kind in kinds.split())
+    expand = f'$$([ -e "$$SIGNALLED" ] || {{ : > "$$SIGNALLED"; {kills}; }}; echo "$$started")'
+    quote = word.group(1)
+    new_word = f"case {quote}{expand}{quote} in"
+    bodies["while its case word expands"] = (
+        body[: word.start()] + new_word + body[word.end() :],
+        False,
+    )
     return bodies
 
 
@@ -4436,6 +4586,247 @@ def test_a_signal_anywhere_in_a_lab_trap_tears_down_only_a_lab_the_run_started(
             state = "lab up" if lab_up else "lab down"
             problems.append(f"{signals} trap {where}, {state}: {'; '.join(wrong)}\n{text}")
     assert not problems, "\n".join(problems)
+
+
+# --- A terminal that hangs up ------------------------------------------------------------
+#
+# A closed terminal or a dropped SSH session hangs the terminal up: every later write to
+# it fails (EIO), and its foreground job gets SIGHUP. The tests below run each of the
+# eight trap lines as a terminal's foreground job (`_FOREGROUND`), with the real recipes
+# of every cleanup it runs (`_master-stack-down`, `test-e2e-stop`, the three labs'
+# teardowns, nos-detach, and the `restore` functions, which are part of their lines)
+# over strict stubs, which fail when a write to stdout or stderr fails, as a
+# `docker compose` strict about its output would. While a step the cleanup is due at
+# is held, the test closes the terminal's master end, which hangs the terminal up, and
+# then either sends the job's process group SIGHUP, or sends nothing and lets the held
+# step fail (a job left running after its terminal closed, which gets no SIGHUP: its
+# line fails by itself and its EXIT trap cleans up). A run of the same recipe with
+# stdout and stderr on a file, the same signal or none, is the control. Make's own
+# report of the line goes to the hung-up terminal, so `_LINE_SHELL` reports how the
+# line ended instead.
+
+
+class _Terminal:
+    """A pseudo-terminal whose master end a thread drains until `hang_up()`."""
+
+    def __init__(self) -> None:
+        self.master, self.slave = os.openpty()
+        self._stop = threading.Event()
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self._reader.start()
+
+    def _drain(self) -> None:
+        while not self._stop.is_set():
+            if select.select([self.master], [], [], 0.02)[0]:
+                try:
+                    os.read(self.master, 65536)
+                except OSError:  # EIO once no process holds the slave end
+                    return
+
+    def given(self) -> None:
+        """The job holds the slave end now: the test's own copy is closed."""
+        os.close(self.slave)
+        self.slave = None
+
+    def hang_up(self) -> None:
+        """Closes the master end, which hangs the terminal up. The reader stops first: a
+        read in progress would hold the master end open past the close."""
+        self._stop.set()
+        self._reader.join(DEADLINE)
+        assert not self._reader.is_alive()
+        os.close(self.master)
+        self.master = None
+
+    def close(self) -> None:
+        self._stop.set()
+        self._reader.join(DEADLINE)
+        for fd in (self.master, self.slave):
+            if fd is not None:
+                os.close(fd)
+
+
+# One recipe per trap line, held where its cleanup is due (the run started its lab, or
+# recreated the stack's auth), and the step that ends one run of that cleanup.
+_HANGUP_RECIPES = {
+    recipe.target.name: recipe
+    for recipe in (
+        _RECIPES["everything-middle-phase"],
+        _RECIPES["master-middle-phase"],
+        *(_RECIPES[name] for name in _RECIPES if name in _TARGETS),
+    )
+}
+_GATE_DOWN = "docker compose -p herd-gate-stub --profile e2e down -v --remove-orphans"
+_CLEANUP_ENDS = {
+    "everything": _GATE_DOWN,
+    "master": _GATE_DOWN,
+    "_gate-ldap-tests": "docker compose -p herd-ldap-stub down -v --remove-orphans",
+    "_gate-oidc-tests": "docker compose -p herd-oidc-stub down -v --remove-orphans",
+    "nos-test-dialect": "docker compose -p herd-nos-stub down -v",
+    "nos-test-feature": "docker network disconnect herd-dev-stub_herd-net nos-test-frr",
+    "_gate-ldap-stack-tests": "docker compose -p herd-ldap-stub down -v",
+    "_gate-oidc-stack-tests": "docker compose -p herd-oidc-stub down -v --remove-orphans",
+}
+_HANGUPS = {"SIGHUP": 2, "no-SIGHUP": 1}
+
+
+def _cleanup_problems(run: _StubbedRecipe, end: str, runs: int) -> tuple[list[str], list[str]]:
+    """The steps started after the hold, and what is wrong with the run: a write that
+    failed, a step started after the hold that never ended, a count of cleanup runs
+    other than `runs`, or a trap line that did not fail."""
+    steps = run.steps()
+    held = next((i for i, s in enumerate(steps) if s.startswith("hold 1 ")), len(steps))
+    started = _started(steps[held:])
+    ended = Counter(s[len("end ") :] for s in steps[held:] if s.startswith("end "))
+    wrong = [s for s in steps if s.startswith("unwritable ")]
+    wrong += [f"never ended: {s}" for s, n in Counter(started).items() if ended[s] < n]
+    if started.count(end) != runs:
+        wrong.append(f"{started.count(end)} cleanup runs, not {runs}: {started}")
+    trap_lines = [status for status, script in run.lines() if re.search(r"\btrap\b", script)]
+    if len(trap_lines) != 1 or trap_lines[0] == 0:
+        wrong.append(f"the trap line ended {trap_lines}, not with one failure")
+    return started, wrong
+
+
+@_needs_make
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the test reads /proc")
+@pytest.mark.parametrize("how", list(_HANGUPS))
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("name", list(_HANGUP_RECIPES))
+def test_after_a_hangup_every_cleanup_a_trap_line_owes_runs_to_its_end(processes, name, shell, how):
+    # Issue #1999. After its terminal hangs up, a trap line runs every cleanup it owes
+    # to its end, once per trap that runs it, as it does with its output on a file, and
+    # fails. Before, `_master-stack-down` began with two `echo` lines with no `-`
+    # prefix: the first failed on the hung-up terminal and ended the recipe, so the
+    # stack line's two teardowns never reached `docker compose down`; and every
+    # cleanup's commands wrote to the terminal, which a strict command does not survive.
+    # Now the traps point the shell's output at the null device first
+    # (HUNG_UP_TERMINAL_TO_NULL), and `_master-stack-down`'s `echo` lines are
+    # `-`-prefixed. Under "no-SIGHUP" only the EXIT trap runs, so the EXIT traps are
+    # pinned too.
+    processes.env.pop("COMPOSE_PROJECT_NAME", None)
+    recipe = _HANGUP_RECIPES[name]
+    makefile = _recipe_makefile(name, _CLEANUP_TARGETS)
+    fail = "" if how == "SIGHUP" else recipe.hold
+    options = dict(hold=recipe.hold, fail=fail, makefile=makefile, strict=True, report_lines=True)
+    terminal = _Terminal()
+    try:
+        control = _StubbedRecipe(processes, recipe.target, shell, **options)
+        hung = _StubbedRecipe(processes, recipe.target, shell, terminal=terminal.slave, **options)
+        terminal.given()
+        for run in (control, hung):
+            run.wait_for_hold(1, recipe.hold)
+        terminal.hang_up()
+        if how == "SIGHUP":
+            for run in (control, hung):
+                os.killpg(run.run.proc.pid, signal.SIGHUP)
+        for run in (control, hung):
+            run.release()
+            run.run.wait()
+        wait_until(lambda: not _marked_processes(processes.token), "the recipes to end")
+    finally:
+        terminal.close()
+    end, runs = _CLEANUP_ENDS[name], _HANGUPS[how]
+    started, wrong = _cleanup_problems(control, end, runs)
+    assert not wrong, ("control", wrong, control.steps(), control.run.text())
+    hung_started, wrong = _cleanup_problems(hung, end, runs)
+    assert not wrong, ("hung up", wrong, hung.steps())
+    assert hung_started == started, (hung_started, started)
+
+
+@_needs_make
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the test reads /proc")
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_after_a_hangup_under_the_summary_runner_the_teardown_runs_to_its_end(processes, shell):
+    # `make everything-withsummary` on a terminal that hangs up: the runner and the
+    # outer make get SIGHUP, and the runner sends it on to the gate as SIGTERM. The gate
+    # writes to the runner's pipe, not to the terminal, so its traps leave its output
+    # alone; the runner keeps reading the pipe after its own writes to the terminal
+    # fail, so the stack line's two teardowns, the real `_master-stack-down` over strict
+    # stubs, run to their end, and the line fails.
+    processes.env.pop("COMPOSE_PROJECT_NAME", None)
+    recipe = _RECIPES["everything-middle-phase"]
+    makefile = _recipe_makefile("everything", _CLEANUP_TARGETS) + "\n" + _wrapper_rule()
+    terminal = _Terminal()
+    try:
+        run = _StubbedRecipe(
+            processes,
+            _Target("everything-withsummary", _STACK_DOWN),
+            shell,
+            hold=recipe.hold,
+            makefile=makefile,
+            strict=True,
+            report_lines=True,
+            runner_script=True,
+            terminal=terminal.slave,
+        )
+        terminal.given()
+        run.wait_for_hold(1, recipe.hold)
+        terminal.hang_up()
+        os.killpg(run.run.proc.pid, signal.SIGHUP)
+        run.release()
+        run.run.wait()
+        wait_until(lambda: not _marked_processes(processes.token), "the gate to end")
+    finally:
+        terminal.close()
+    _, wrong = _cleanup_problems(run, _GATE_DOWN, 2)
+    assert not wrong, (wrong, run.steps(), run.lines())
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_a_teardown_whose_banner_cannot_be_written_still_runs_every_command(processes, shell):
+    # `_master-stack-down` is `make gate-down` too, which no trap points at the null
+    # device. Its two `echo` lines are `-`-prefixed, so on a terminal that has hung up
+    # a banner that cannot be written ends nothing: both commands after it run to their
+    # end. The stubs here are lenient, as a command that ignores its own output is;
+    # without the prefix the first `echo` failed and ended the recipe before them.
+    master, slave = os.openpty()
+    os.close(master)  # the terminal hangs up before the run starts
+    try:
+        run = _StubbedRecipe(
+            processes,
+            _Target("_master-stack-down", ""),
+            shell,
+            makefile=_recipe_makefile("_master-stack-down", ("test-e2e-stop",)),
+            stdout=slave,
+            stderr=slave,
+        )
+    finally:
+        os.close(slave)
+    _, _, steps = run.finish()
+    started = _started(steps)
+    assert started == ["docker compose --profile e2e rm -fsv selenium", _GATE_DOWN], steps
+    assert all(f"end {step}" in steps for step in started), steps
+
+
+@_needs_make
+@pytest.mark.parametrize(
+    "signum",
+    [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE],
+    ids=["SIGINT", "SIGTERM", "SIGHUP", "SIGPIPE"],
+)
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_check_image_lock_removes_its_temporary_directory_when_a_signal_ends_it(
+    processes, shell, signum
+):
+    # check-image-lock's EXIT trap removes its temporary directory, and dash, make's
+    # /bin/sh on Ubuntu, runs no EXIT trap when a signal it does not trap kills it: so
+    # it also traps HUP, INT, PIPE, and TERM with `exit 1`, the shape of
+    # scripts/make_certs.sh, and a signal to its process group while it exports the lock
+    # leaves no directory behind and runs no later step. Its `docker` and `uv` are the
+    # stubs: no image is read and no registry called. (The stub ignores SIGPIPE, as
+    # Python does, so the test releases it; make dies by SIGPIPE at once.)
+    tmp = processes.tmp_path / "tmp"
+    tmp.mkdir()
+    processes.env["TMPDIR"] = str(tmp)
+    run = _StubbedRecipe(processes, _Target("check-image-lock", ""), shell, hold="uv export")
+    run.wait_for_hold(1, "uv export")
+    assert len(list(tmp.iterdir())) == 1, "the recipe made no temporary directory"
+    os.killpg(run.run.proc.pid, signum)
+    status, text, steps = run.finish()
+    assert status != 0, text
+    assert list(tmp.iterdir()) == [], (steps, text)
+    assert not any(s.startswith("docker run") for s in _started(steps)), steps
 
 
 # --- The release gate's parallel backend phase --------------------------------------
