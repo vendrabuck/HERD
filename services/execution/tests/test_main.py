@@ -104,7 +104,10 @@ async def test_ensure_health_stream_failure_says_health_events_wait_in_the_outbo
     monkeypatch, caplog
 ):
     """Issue #1418: a failed HERD_HEALTH ensure keeps the connection (the
-    relay still publishes) and logs the class name only."""
+    relay still publishes) and logs the class name only. Issue #1972: the line says
+    what the relay does while the stream is missing (it stops at the oldest
+    unpublished health event, and every later execution event, the activity events
+    included, waits behind it), as OPS-NATS-4 quotes it."""
     mock_nc = MagicMock()
     mock_nc.jetstream = MagicMock(return_value=AsyncMock())
     monkeypatch.setattr(
@@ -117,9 +120,9 @@ async def test_ensure_health_stream_failure_says_health_events_wait_in_the_outbo
 
     assert _main_warnings(caplog) == [
         "JetStream stream HERD_HEALTH could not be created or updated (RuntimeError); "
-        "the connection is kept, so health events publish if the stream exists, and "
-        "while it is missing they wait in the outbox and the relay retries them every "
-        "tick"
+        "the connection is kept; while the stream is missing, the outbox relay stops at "
+        "the oldest unpublished health event and retries it every tick, and every later "
+        "execution event, activity events included, waits behind it"
     ]
     assert "tok3n-value" not in caplog.text
     assert app.state.nats is mock_nc
