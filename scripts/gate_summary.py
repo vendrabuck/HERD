@@ -16,16 +16,18 @@ needs Python 3.10 or newer (`zip(..., strict=True)` and the one-argument
   environment and stdin unchanged.
 
   Signals: SIGINT, SIGTERM, and SIGQUIT delivered to the runner are sent on to the
-  gate's whole process group (`os.killpg`), and SIGHUP is sent on as SIGTERM (the
-  stack line traps EXIT, INT, and TERM, not HUP, and a SIGHUP would kill its shell
-  with no teardown). So every process of the gate gets the signal at once; on
-  SIGINT or SIGTERM the stack line's trap tears the gate stack down, and SIGQUIT,
-  which it does not trap, ends the gate with no teardown, as it ends a plain `make
-  everything` when Ctrl-\\ sends it to the terminal's foreground group. The runner
-  keeps passing output through until the child exits. Each signal is sent on once:
-  a repeat of a signal already sent (a group signal reaches the runner directly and
-  again through the outer make, which passes SIGTERM to its children) is not sent
-  again, so it cannot interrupt the teardown the first one started; a different
+  gate's whole process group (`os.killpg`), and SIGHUP is sent on as SIGTERM. The
+  stack line traps HUP as it traps INT and TERM (issue #1999), so a SIGHUP sent on
+  as itself would tear the stack down too; sent as SIGTERM, a SIGTERM that follows
+  it is a repeat (below) and cannot cut short the teardown the hangup started. So
+  every process of the gate gets the signal at once; on SIGINT or SIGTERM the stack
+  line's trap tears the gate stack down, and SIGQUIT, which it does not trap, ends
+  the gate with no teardown (under dash, make's /bin/sh on Ubuntu), as it ends a
+  plain `make everything` when Ctrl-\\ sends it to the terminal's foreground group.
+  The runner keeps passing output through until the child exits. Each signal is sent
+  on once: a repeat of a signal already sent (a group signal reaches the runner
+  directly and again through the outer make, which passes SIGTERM to its children)
+  is not sent again, so it cannot interrupt the teardown the first one started; a different
   signal is sent on, so a SIGTERM after a SIGINT cuts short the teardown the SIGINT
   started (the stack line's trap, run for the SIGTERM, and then its EXIT trap run it
   again). A signal that arrives after the child exited is not sent on. The summary
@@ -263,8 +265,11 @@ GATE_TARGETS = frozenset({"everything", "everything-noload", WRAPPER_TARGET})
 FIRST_FAILURES_SHOWN = 10
 DEFAULT_DRAIN_SECONDS = 30.0
 FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
-# The gate's stack line traps EXIT, INT, and TERM, not HUP: a SIGHUP would kill its
-# shell with no teardown, so a hangup is sent on as SIGTERM.
+# A hangup is sent on as SIGTERM. The gate's stack line traps HUP as it traps INT and
+# TERM (issue #1999; before that a SIGHUP killed its shell with no teardown), so either
+# would tear the stack down; as SIGTERM, a SIGTERM that follows the hangup is a repeat
+# of a signal already sent, is not sent on, and cannot cut short the teardown the
+# hangup started.
 SENT_AS = {signal.SIGHUP: signal.SIGTERM}
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
