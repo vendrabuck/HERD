@@ -88,7 +88,7 @@ A non-admin owner sees the instance device of their own live reservation without
 
 ### Devices
 
-**Administration > Add Device**, then the **Add Device** button to show the form. Pick the template and fill in field data. New devices auto-join `No Pool`; move them into a device group afterwards.
+**Inventory > Add device**. Pick the template, fill in field data, optionally pick an initial device group. Devices auto-join `No Pool` if you don't pick one.
 
 **Deleting a device** is refused with 409 while wiring depends on it: `device_in_use` when a live reservation books it or routes through it as a transit hop on its fork (the response lists `reservation_ids` and `transit_reservation_ids`), and `device_cabled` when any cabling connection still names it (remove the cables on the Connections page first). If reservations or cabling cannot be reached the delete fails closed with 503. There is no force flag. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#deleting-a-device-is-refused-with-409-device_in_use-409-device_cabled-or-503).
 
