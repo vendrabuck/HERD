@@ -2,7 +2,7 @@
 
 A lab reservation and topology management platform, built lab-first rather than adapted from a ticketing or asset-management tool.
 
-New here? Start with the [User Manual](https://vendrabuck.github.io/HERD/manual/).
+## New here? Start with the [User Manual](https://vendrabuck.github.io/HERD/manual/)
 
 ## Why HERD exists
 
