@@ -1,0 +1,1 @@
+- Docs: the README's release gate figure and its dated counts are restated as of the v0.8.0 gate on 2026-12-11, and a new section, "Why lab gear sits idle", says what HERD shows about it today: when a busy device is free again, and reserved against active device-hours through HERD.
