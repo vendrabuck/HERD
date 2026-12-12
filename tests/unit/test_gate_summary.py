@@ -51,6 +51,16 @@ green, each step failing, and each step signalled start no bring-up and no teard
 and with a signal at each place of each of their traps, they tear down only a lab
 their own run started.
 
+Issue #2046: `HUNG_UP_TERMINAL_TO_NULL` runs with a SIGTERM handled right after each of
+its commands in turn, in an EXIT trap and in the TERM trap itself, under both shells,
+with stdout and stderr both a file, a pipe, a hung-up pseudo-terminal, a live one, or a
+live one in exclusive mode (which no unprivileged reopen can reach), and with one stream a
+file and the other a hung-up pseudo-terminal, each way round: a file, a pipe, and a live
+terminal keep every line of every run of the trap, and only a hung-up terminal is
+pointed at the null device; the stand-in gate with that signal inside its TERM trap keeps both
+teardowns' lines. A SIGTERM handled at each place of the cleanup traps of
+`check-image-lock` and `scripts/make_certs.sh` leaves no temporary directory.
+
 The gate's parallel backend phase (`_gate-backend-coverage`) runs from the real
 Makefile in the repository, with a stub `uv` first on PATH standing in for every suite
 and the real scripts/run_bounded.py starting each: the same suites with the same
@@ -89,11 +99,15 @@ into the standard output) and is not empty; a run whose output goes to a
 pseudo-terminal shows none. The report never replaces the wait's own message: an
 error while building it is appended as `(report failed: <class>: <message>)`. Issue
 #2046: CI runs gave up on a signal test with only the wait's name; the report shows
-what each process was doing and how far the run got.
+what each process was doing and how far the run got. (The hang-up check's defect under
+dash, above, is proven by its tests; that it is what failed those runs is inferred from
+the CI logs and reproduced by delaying make's copy of a group SIGTERM until the trap's
+shell ran the check.)
 """
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import os
@@ -104,6 +118,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 import uuid
@@ -4716,6 +4731,87 @@ def test_a_signal_before_the_trap_s_teardown_still_lets_a_cut_of_it_start_it_aga
     _assert_gate_make_ended(text, status, (signal.SIGTERM,), long_phase_cut=False)
 
 
+# The simple commands of HUNG_UP_TERMINAL_TO_NULL as the Makefile defines it: each test
+# (with the redirections that follow it), each `echo`, and each `command exec`. A
+# signal can be handled right after any one of them.
+_HANG_UP_COMMAND = re.compile(r"\[ [^]]*\](?: \d*>>?\S+)*|\becho \w+|\bcommand exec [^;]*?(?=;|$)")
+
+
+def _hang_up_check() -> str:
+    """The right-hand side of the Makefile's HUNG_UP_TERMINAL_TO_NULL, verbatim."""
+    (text,) = re.findall(r"^HUNG_UP_TERMINAL_TO_NULL :?= (.*)$", _MAKEFILE.read_text(), re.M)
+    return text
+
+
+def _hang_up_commands() -> list[re.Match[str]]:
+    """Where each simple command of `_hang_up_check()` is: every test it makes and at
+    least one `command exec`, or the places below would leave one out."""
+    text = _hang_up_check()
+    found = list(_HANG_UP_COMMAND.finditer(text))
+    tests = [m for m in found if m.group(0).startswith("[ ")]
+    assert len(tests) == text.count("[ ") > 0, (found, text)
+    assert any(m.group(0).startswith("command exec") for m in found), (found, text)
+    return found
+
+
+_HANG_UP_PLACES = range(len(_at_collection(lambda _: _hang_up_commands(), "")))
+
+
+def _hang_up_with_a_signal(place: int) -> str:
+    """The Makefile's HUNG_UP_TERMINAL_TO_NULL line with `_second_signal()` run right
+    after its `place`-th simple command, in a `{ ...; }` group that keeps the command's
+    status: the trap shell handles that SIGTERM right there (a command inside the
+    command substitution sends it to the trap shell, `$$`, which handles it once the
+    substitution has ended)."""
+    text = _hang_up_check()
+    command = _hang_up_commands()[place]
+    wrapped = f"{{ {command.group(0)}; {_second_signal()}; }}"
+    before, after = text[: command.start()], text[command.end() :]
+    return f"HUNG_UP_TERMINAL_TO_NULL := {before}{wrapped}{after}\n"
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _HANG_UP_PLACES)
+def test_a_signal_inside_the_hang_up_check_of_the_trap_that_tears_down_loses_no_teardown_line(
+    processes, make_dir, shell, place
+):
+    # Issue #2046. A group SIGTERM during the long phase, and a second SIGTERM handled
+    # right after each command of HUNG_UP_TERMINAL_TO_NULL in turn, inside the TERM
+    # trap that tears down (the first trap to run it here), the way make's own copy of
+    # the group SIGTERM would land if it came late (inferred from the CI logs and
+    # reproduced by delaying that copy): the log, a file, keeps both teardowns' lines.
+    # (`[ -t 1 ] || [ ! -c /dev/fd/1 ] || command exec >/dev/null` in the trap's own
+    # shell lost them under dash when the signal landed right after the second test:
+    # the nested trap run handed that test the status found on entry to the trap, so
+    # the `||` went on to the redirection and every later line went to the null device;
+    # the CI runs gave up waiting for the teardown's `teardown start`.)
+    (make_dir / "Makefile").write_text(
+        _FAKE_EVERYTHING.format(
+            wrapper=_wrapper_rule(),
+            stack_trap=_stack_trap(),
+            variables=_hang_up_with_a_signal(place),
+        )
+    )
+    signalled = processes.tmp_path / "second-signal-sent"
+    processes.env["SIGNALLED"] = str(signalled)
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", f"SHELL={shell}")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    gate.end_the_running_teardown(shell)
+    gate.wait_for_teardown(2)
+    status, text = gate.finish()
+    reached = signalled.exists()
+    assert _teardowns(text) == ["start", "done", "start", "done"], (reached, text)
+    assert "=== Tearing down ephemeral gate stack ===" in text, text
+    assert "slow end" not in text and "=== Integration tests ===" not in text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM,))
+    # The first command runs on every run, so this place is never one the run skips.
+    if place == 0:
+        assert reached, text
+
+
 @_needs_make
 @pytest.mark.parametrize("shell", _SHELLS)
 def test_a_signal_handled_anywhere_in_the_last_statement_fails_the_run_unless_after_it(
@@ -5183,6 +5279,175 @@ def test_a_teardown_whose_banner_cannot_be_written_still_runs_every_command(proc
     assert all(f"end {step}" in steps for step in started), steps
 
 
+# A trap that runs HUNG_UP_TERMINAL_TO_NULL, then writes a line to each stream and
+# records that it ran (RUNS) and, once a write to stdout passed, that it wrote (WROTE),
+# and once a write to stderr passed, that it wrote there (WROTE_ERR).
+# `exit-trap`: the EXIT trap of a shell that exits 3, with a TERM trap of its own.
+# `signal-trap`: the TERM trap itself, entered with `$?` 7; a signal handled inside it
+# runs it again, so it runs twice then.
+_HANG_UP_TRAP = (
+    'echo run >> "$$RUNS"; $(HUNG_UP_TERMINAL_TO_NULL); '
+    'echo visible && echo wrote >> "$$WROTE"; '
+    'echo visible-err >&2 && echo wrote >> "$$WROTE_ERR"'
+)
+_HANG_UP_MAKEFILE = (
+    "{variables}\n"
+    "exit-trap:\n"
+    "\t@trap 'echo inner-trap' TERM; trap '{trap}' EXIT; exit 3\n\n"
+    "signal-trap:\n"
+    "\t@trap '{trap}' TERM; sh -c 'kill -s TERM $$PPID; exit 7'; exit 3\n"
+)
+
+
+# Where `_hang_up_run` sends the run's stdout and stderr, by test id: a file, a pipe, a
+# pseudo-terminal whose master is closed before the run (`hung-up`), one whose master
+# stays open and is read (`live`), and a live one in exclusive mode (`exclusive`,
+# TIOCEXCL: any open of it but root's fails with EBUSY, so a check that reopened the
+# trap shell's stdout instead of duplicating it would find no terminal there). One kind
+# on both streams shares one pseudo-terminal, the way a terminal session holds both.
+_HANG_UP_OUTPUTS = {
+    "file": ("file", "file"),
+    "pipe": ("pipe", "pipe"),
+    "hung-up": ("hung-up", "hung-up"),
+    "file-out-hung-up-err": ("file", "hung-up"),
+    "hung-up-out-file-err": ("hung-up", "file"),
+    "live": ("live", "live"),
+    "live-exclusive": ("exclusive", "exclusive"),
+}
+_END_OF_RUN = b"end-of-run\n"
+
+
+def _terminal_text(master: int, slave: int) -> str:
+    """Everything the run wrote to a live pseudo-terminal: the test writes a line of its
+    own to the slave end once the run has ended and reads the master end up to it (the
+    kernel passes slave writes on to the master in order, but not at once)."""
+    os.write(slave, _END_OF_RUN)
+    got = bytearray()
+
+    def arrived() -> bool:
+        while select.select([master], [], [], 0)[0]:
+            got.extend(os.read(master, 65536))
+        return _END_OF_RUN.rstrip() in got
+
+    wait_until(arrived, "the run's output on the live terminal")
+    text = got.decode(errors="replace").replace("\r\n", "\n")
+    return text[: text.index(_END_OF_RUN.decode().rstrip())]
+
+
+def _hang_up_run(tmp_path: Path, shell: str, kind: str, place: int, output: str) -> dict:
+    """Runs the `kind` trap of `_HANG_UP_MAKEFILE` under real make and `shell`, with the
+    signal of `_hang_up_with_a_signal(place)`, its stdout and stderr sent as
+    `_HANG_UP_OUTPUTS[output]` says: what reached each stream, and what it recorded."""
+    directory = tmp_path / f"{kind}-{place}-{output}"
+    directory.mkdir()
+    (directory / "Makefile").write_text(
+        _HANG_UP_MAKEFILE.format(variables=_hang_up_with_a_signal(place), trap=_HANG_UP_TRAP)
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+    env.update(
+        SIGNALLED=str(directory / "signalled"),
+        RUNS=str(directory / "runs"),
+        WROTE=str(directory / "wrote"),
+        WROTE_ERR=str(directory / "wrote-err"),
+    )
+    command = ["make", "--no-print-directory", "-C", str(directory), kind, f"SHELL={shell}"]
+    start = dict(env=env, stdin=subprocess.DEVNULL, preexec_fn=_default_signals, timeout=60)
+    kinds = _HANG_UP_OUTPUTS[output]
+    if kinds == ("pipe", "pipe"):
+        run = subprocess.run(command, capture_output=True, **start)
+        out, err = run.stdout.decode(), run.stderr.decode()
+    else:
+        fds: list[int] = []
+        terminals: dict[str, tuple[int, int]] = {}  # kind: (master or -1, slave)
+        streams = []
+        try:
+            for name, what in zip(("out", "err"), kinds):
+                if what == "file":
+                    streams.append(os.open(directory / name, os.O_WRONLY | os.O_CREAT, 0o644))
+                    fds.append(streams[-1])
+                    continue
+                if what not in terminals:
+                    master, slave = os.openpty()
+                    fds += [master, slave]
+                    if what == "hung-up":
+                        os.close(master)  # the terminal hangs up before the run starts
+                        fds.remove(master)
+                        master = -1
+                    elif what == "exclusive":
+                        fcntl.ioctl(slave, termios.TIOCEXCL)
+                    terminals[what] = (master, slave)
+                streams.append(terminals[what][1])
+            run = subprocess.run(command, stdout=streams[0], stderr=streams[1], **start)
+            texts = {
+                what: _terminal_text(*ends) for what, ends in terminals.items() if ends[0] >= 0
+            }
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+        def text(name: str, what: str) -> str:
+            if what == "file":
+                return (directory / name).read_text()
+            return texts.get(what, "")
+
+        out, err = text("out", kinds[0]), text("err", kinds[1])
+
+    def lines(name: str) -> int:
+        path = directory / name
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    return {
+        "status": run.returncode,
+        "out": out,
+        "err": err,
+        "runs": lines("runs"),
+        "wrote": lines("wrote"),
+        "wrote_err": lines("wrote-err"),
+        "signalled": (directory / "signalled").exists(),
+    }
+
+
+@_needs_make
+@pytest.mark.parametrize("output", list(_HANG_UP_OUTPUTS))
+@pytest.mark.parametrize("kind", ["exit-trap", "signal-trap"])
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("place", _HANG_UP_PLACES)
+def test_a_signal_inside_the_hang_up_check_points_only_a_hung_up_terminal_away(
+    tmp_path, shell, kind, place, output
+):
+    # Issue #2046. HUNG_UP_TERMINAL_TO_NULL runs inside the traps, where a signal can be
+    # handled right after any one of its commands (a trap's own shell handles a pending
+    # one there, and under dash the trap then runs again inside the running one). Here a
+    # SIGTERM is handled right after each command in turn, in an EXIT trap and in the
+    # TERM trap itself: a log file, a pipe, and a live terminal keep every line of every
+    # run of the trap, on both streams, and a terminal that has hung up still gets
+    # pointed at the null device, so every write after the check passes. Each stream is
+    # judged by itself: with one stream on a file and the other on a hung-up terminal,
+    # only the hung-up one is pointed away, and a live terminal in exclusive mode, which
+    # no unprivileged reopen can reach, is still found live. (`[ -t 1 ] || [ ! -c /dev/fd/1 ] ||
+    # command exec >/dev/null` in the trap's own shell sent a file or a pipe to the null
+    # device under dash when the signal was handled right after `[ ! -c /dev/fd/1 ]`: the
+    # nested trap run handed it the status found on entry to the outer trap, 3 or 7, and
+    # the `||` went on to the redirection. Its first replacement reopened the trap
+    # shell's stdout through /proc for `test -t`, which pointed a live terminal it could
+    # not reopen at the null device.)
+    found = _hang_up_run(tmp_path, shell, kind, place, output)
+    assert found["status"] != 0, found
+    # The signal trap ran once more for the signal sent from inside it.
+    runs = 1 + (kind == "signal-trap" and found["signalled"])
+    assert found["runs"] == runs, found
+    assert found["wrote"] == runs, found
+    assert found["wrote_err"] == runs, found
+    out_kind, err_kind = _HANG_UP_OUTPUTS[output]
+    if out_kind != "hung-up":
+        assert found["out"].count("visible\n") == runs, found
+    if err_kind != "hung-up":
+        assert found["err"].count("visible-err\n") == runs, found
+    # The first command runs on every run, so this place is never one the run skips.
+    if place == 0:
+        assert found["signalled"], found
+
+
 @_needs_make
 @pytest.mark.parametrize(
     "signum",
@@ -5211,6 +5476,94 @@ def test_check_image_lock_removes_its_temporary_directory_when_a_signal_ends_it(
     assert status != 0, text
     assert list(tmp.iterdir()) == [], (steps, text)
     assert not any(s.startswith("docker run") for s in _started(steps)), steps
+
+
+_CERTS_SCRIPT = _REPO_ROOT / "scripts" / "make_certs.sh"
+# A pair of cleanup traps: an EXIT trap that removes a temporary directory and a trap for
+# HUP, INT, PIPE, and TERM that exits 1, after `<name>=$(mktemp -d ...)`.
+_CLEANUP_TRAPS = re.compile(
+    r"(?P<name>\w+)=\$\(mktemp -d[^)]*\).*?"
+    r"(?P<traps>trap '[^']*' EXIT;?\s*trap '[^']*' HUP INT PIPE TERM)",
+    re.S,
+)
+
+
+def _cleanup_traps(source: str) -> tuple[str, str]:
+    """(the directory's variable, the two `trap` commands as the shell runs them) of
+    check-image-lock's recipe or of scripts/make_certs.sh, verbatim (the recipe's `$$`
+    read as make passes it on, `$`)."""
+    if source == "check-image-lock":
+        text = "".join(recipe_lines(_MAKEFILE.read_text(), source)).replace("$$", "$")
+    else:
+        text = _CERTS_SCRIPT.read_text()
+    found = _CLEANUP_TRAPS.search(text)
+    assert found is not None, f"{source} sets no EXIT trap and HUP INT PIPE TERM trap pair"
+    return found.group("name"), re.sub(r";?\s*\n\s*", "; ", found.group("traps"))
+
+
+def _cleanup_trap_places() -> list[tuple[str, str, int]]:
+    """(source, trap, offset) for each place of each cleanup trap's body where a command
+    can start: its start, and after each `; ` (the signal trap's end follows its `exit`
+    and is never reached)."""
+    places = []
+    for source in ("check-image-lock", "make_certs.sh"):
+        _, traps = _cleanup_traps(source)
+        for body, trap in re.findall(r"trap '([^']*)' (EXIT|HUP INT PIPE TERM)", traps):
+            offsets = [0] + [m.end() for m in re.finditer(r"; ", body)]
+            if trap == "EXIT":
+                offsets.append(len(body))
+            places.extend((source, trap.split()[0], at) for at in offsets)
+    return places
+
+
+def _cleanup_trap_places_at_collection() -> list[tuple[str, str, int]]:
+    """`_cleanup_trap_places()`, or one place when a source has no such trap pair, so the
+    test fails with `_cleanup_traps`'s message instead of the module failing to collect."""
+    try:
+        return _cleanup_trap_places()
+    except AssertionError:
+        return [("check-image-lock", "EXIT", 0)]
+
+
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize(("source", "trap", "at"), _cleanup_trap_places_at_collection())
+def test_a_signal_handled_anywhere_in_a_cleanup_trap_still_removes_its_directory(
+    tmp_path, shell, source, trap, at
+):
+    # Issue #2046. check-image-lock's recipe and scripts/make_certs.sh each remove their
+    # temporary directory from an EXIT trap and exit 1 from a trap for HUP, INT, PIPE,
+    # and TERM. A SIGTERM handled at each place of either trap in turn (the shell's run
+    # ends normally for the EXIT trap's places, and by a SIGTERM for the signal trap's)
+    # still leaves no directory behind, and the run fails. (A signal trap that only ran
+    # `exit 1` left it when the signal landed inside the EXIT trap before its `rm`:
+    # that `exit` ended the EXIT trap at once. A CI run kept `tmp.XXXXXXXXXX` under
+    # bash; that GNU make's own copy of a group SIGTERM, late, landed there is inferred
+    # from that run's log, not reproduced.)
+    # A place the collection fell back to, when a source's traps could not be read, fails.
+    assert (source, trap, at) in _cleanup_trap_places()
+    name, traps = _cleanup_traps(source)
+    once = '[ -e "$SIGNALLED" ] || { : > "$SIGNALLED"; kill -s TERM $$; }; '
+    kind = {"EXIT": "EXIT", "HUP": "HUP INT PIPE TERM"}[trap]
+    (body,) = re.findall(rf"trap '([^']*)' {kind}", traps)
+    sent = body[:at] + (f"; {once.rstrip('; ')}" if at == len(body) else once) + body[at:]
+    traps = traps.replace(f"trap '{body}' {kind}", f"trap '{sent}' {kind}", 1)
+    ending = "exit 0" if trap == "EXIT" else "kill -s TERM $$; sleep 5"
+    script = f'{name}=$(mktemp -d "$WORK/dir.XXXXXX"); {traps}; {ending}'
+    work = tmp_path / "work"
+    work.mkdir()
+    env = dict(os.environ, WORK=str(work), SIGNALLED=str(tmp_path / "signalled"))
+    run = subprocess.run(
+        [shell, "-c", script],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        preexec_fn=_default_signals,
+        timeout=60,
+    )
+    assert (tmp_path / "signalled").exists(), (script, run)
+    assert list(work.iterdir()) == [], (script, run)
+    assert run.returncode != 0, (script, run)
 
 
 # --- The release gate's parallel backend phase --------------------------------------

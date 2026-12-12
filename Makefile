@@ -637,7 +637,24 @@ master-clean: _clean-images  ## master with this checkout's dev and gate images 
 # Without /dev/fd (a system that lacks it) nothing changes. docker compose itself was
 # never run on a hung-up terminal here; with its output on the null device, whether it
 # would stop on a failed write no longer matters.
-HUNG_UP_TERMINAL_TO_NULL := [ -t 1 ] || [ ! -c /dev/fd/1 ] || command exec >/dev/null; [ -t 2 ] || [ ! -c /dev/fd/2 ] || command exec 2>/dev/null
+# The tests run in a command substitution and the shell chooses with a `case` on what
+# it printed, never with `||` on a test's status in the trap's own shell (issue #2046):
+# under dash, a signal the shell handles right after a command inside a trap runs the
+# trap again, and the command's status then reads as the status found on entry to the
+# outermost trap, so `[ ! -c /dev/fd/1 ] || command exec >/dev/null` pointed a log
+# file or the summary runner's pipe at the null device whenever a signal landed there,
+# and every teardown line after it was lost. (That make's own copy of a group SIGTERM,
+# late on a loaded host, is what landed there in the CI runs is inferred from their
+# logs and reproduced by delaying that copy.) The substitution's shell has no traps, so
+# its statuses are the tests' own; a signal that ends it can only leave out a stream it
+# had not yet found hung up. Its own stdout is the substitution's pipe, so the brace
+# group around it duplicates the trap shell's stdout onto descriptor 9 (`9>&1`), and the
+# stdout test reads descriptor 9. A duplicate, never a reopen: a live terminal that the
+# shell's user may not open, or one in exclusive mode, still tests as a terminal. No
+# other recipe here uses descriptor 9, and the group gives back whatever the shell held
+# there. With stdout closed the duplicate fails: the shell prints its redirection error
+# on stderr, skips the group, and points neither stream away.
+HUNG_UP_TERMINAL_TO_NULL := hung_up=; { hung_up=$$([ -t 9 ] || [ ! -c /dev/fd/9 ] || echo 1; [ -t 2 ] || [ ! -c /dev/fd/2 ] || echo 2); } 9>&1; case $$hung_up in *1*) command exec >/dev/null;; esac; case $$hung_up in *2*) command exec 2>/dev/null;; esac
 
 # Set EVERYTHING_LOAD=0 (or use everything-noload) to skip the locust load
 # test. The seed still runs (the stack left behind should be usable either
@@ -780,13 +797,17 @@ gate-down: _master-stack-down  ## Stop and purge the gate stack an `everything` 
 # it installed, `pip inspect` for the marker environment the lock's markers are
 # evaluated against. ci.yml builds the image with a plain `docker build`; the
 # Dockerfile and build context are the same. The EXIT trap removes the temporary
-# directory; HUP, INT, PIPE, and TERM exit 1 (the shape of scripts/make_certs.sh), so
-# under dash, which runs no EXIT trap when a signal it does not trap kills it, a
-# signal removes the directory too.
+# directory; HUP, INT, PIPE, and TERM remove it too and exit 1 (the shape of
+# scripts/make_certs.sh), so under dash, which runs no EXIT trap when a signal it does
+# not trap kills it, a signal removes the directory too. The signal trap removes it
+# itself, not only through the EXIT trap its `exit` runs: a signal handled inside the
+# EXIT trap before its `rm` (make's own copy of a group SIGTERM landing late, for one)
+# runs the signal trap there, and that trap's `exit` ends the EXIT trap at once
+# (issue #2046).
 check-image-lock:  ## Check the built ai-orchestrator image installs exactly what uv.lock pins (run make build first)
 	@img=$$(docker compose config --images ai-orchestrator 2>/dev/null | grep -e '-ai-orchestrator$$' | head -1); \
 		echo "Image: $${img:-none found, run make build first}"; \
-		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; trap 'exit 1' HUP INT PIPE TERM; \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; trap 'rm -rf "$$tmp"; exit 1' HUP INT PIPE TERM; \
 		[ -n "$$img" ] && \
 		uv export --frozen --package herd-ai-orchestrator --no-hashes \
 			--no-emit-workspace --no-default-groups --no-header --no-annotate \

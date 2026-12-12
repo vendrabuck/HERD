@@ -82,9 +82,12 @@ sans=$(printf '%s' "$sans" | tr ',' '\n' | awk '!seen[$0]++' | paste -sd, -)
 
 mkdir -p "$dir"
 work=$(mktemp -d "$dir/.make-certs.XXXXXX")
-# A signal exits, so the EXIT trap removes the work directory then too.
+# A signal exits, so the EXIT trap removes the work directory then too. The signal
+# trap removes it itself as well: a signal handled inside the EXIT trap before its
+# `rm` (make's own copy of a group SIGTERM, say) runs the signal trap there, and its
+# `exit` ends the EXIT trap at once (issue #2046).
 trap 'rm -rf "$work"' EXIT
-trap 'exit 1' HUP INT PIPE TERM
+trap 'rm -rf "$work"; exit 1' HUP INT PIPE TERM
 
 cat > "$work/openssl.cnf" <<CNF
 [req]
