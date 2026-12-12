@@ -258,6 +258,80 @@ async def _fetch_template(template_id: str, client=None) -> dict | None:
         return _inventory_record_or_none(resp, what=f"fetch template {template_id}")
 
 
+def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
+    """Judge inventory's answer to a hold read (DYN-HOLD-3, issues #2004 and #2005).
+
+    Only the hold route's own answer is read: a 200 whose body is a JSON object holding
+    `template_found` and `hypervisor_found` (each a boolean) and `driver_id` and
+    `hypervisor_id` (each a string or null). `template_found` false returns None (the
+    template is gone); true returns the body. Every other answer raises
+    TransientUpstreamError: "<what>: upstream <status>" for any status but 200, and
+    "<what>: upstream answered with a malformed body" for any other 200.
+
+    A 404 is one of those other answers, whatever its body. The hold route says a
+    template is gone only inside its 200 body and never answers 404, so a 404 comes
+    from a server that does not have the route (an inventory older than it answers
+    FastAPI's `{"detail": "Not Found"}`, the gateway its own text) and says nothing
+    about the template. Read as gone, it would retire an unstarted row and dead-letter
+    every dynamic create while such an inventory runs; read as transient, the event is
+    redelivered with nothing run.
+    """
+    if resp.status_code != 200:
+        raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    readable = (
+        isinstance(body, dict)
+        and isinstance(body.get("template_found"), bool)
+        and isinstance(body.get("hypervisor_found"), bool)
+        and all(
+            key in body and (body[key] is None or isinstance(body[key], str))
+            for key in ("driver_id", "hypervisor_id")
+        )
+    )
+    if not readable:
+        raise TransientUpstreamError(f"{what}: upstream answered with a malformed body")
+    return body if body["template_found"] else None
+
+
+# The client's per-phase timeout of a hold read (issues #2004, #2005). Inventory's hold
+# route waits for two row locks in turn, the template's and then the hypervisor's, each
+# for at most `RECIPE_HOLD_LOCK_TIMEOUT_MS` (8 seconds), so it answers within 16 seconds
+# plus its own statements; 18 seconds is above that, so a hold read that waits out both
+# locks is answered (a 200, or inventory's 503) rather than cut off by the client, and
+# below INTERNAL_READ_DEADLINE_SECONDS (20 seconds), which still bounds the whole read.
+# tests/unit/test_recipe_hold_timeouts.py pins all three relations.
+RECIPE_HOLD_READ_TIMEOUT_SECONDS = 18.0
+
+
+async def _fetch_recipe_hold(template_id: str, hypervisor_id: str, client=None) -> dict | None:
+    """Read a dynamic template's recipe again under inventory's shared row locks.
+
+    `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` takes the
+    template row and the hypervisor row `FOR SHARE`, so it waits for an admin write
+    that holds either one locked across its ask of execution, and answers whether the
+    template exists (`template_found`), its `driver_id` and `hypervisor_id`, and whether
+    the hypervisor exists (DYN-HOLD-3). Judged by `_recipe_hold_or_none`: None only when
+    the route answers `template_found` false.
+    """
+    url = (
+        f"{settings.inventory_service_url}/templates/{template_id}"
+        f"/recipe-hold/{hypervisor_id}/internal"
+    )
+    what = f"hold template {template_id}"
+    async with _client_ctx(client) as c:
+        resp = await get_internal(
+            c,
+            url,
+            what=what,
+            headers={"X-Internal-Token": settings.internal_api_token},
+            timeout=RECIPE_HOLD_READ_TIMEOUT_SECONDS,
+        )
+        return _recipe_hold_or_none(resp, what=what)
+
+
 async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
     """Fetch a device's latest config version from the inventory service.
 
@@ -438,7 +512,7 @@ class UpstreamReader:
 
     The read_* methods are the one seam where the reader sends a request: each call
     is one read through the fetcher of this module (_fetch_device, _fetch_template,
-    _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
+    _fetch_recipe_hold, _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
     _fetch_fork_intended_wires) over the reader's client, and that fetcher decides
     what each answer means (a record, None, TransientUpstreamError, or for the latest
     config StoredConfigRefused); nothing is remembered. The get_* methods memoize on
@@ -509,6 +583,10 @@ class UpstreamReader:
     async def read_template(self, template_id: str) -> dict | None:
         """One read of a template (_fetch_template), not remembered."""
         return await _fetch_template(template_id, self._client)
+
+    async def read_recipe_hold(self, template_id: str, hypervisor_id: str) -> dict | None:
+        """One hold read of a dynamic template and a hypervisor (_fetch_recipe_hold)."""
+        return await _fetch_recipe_hold(template_id, hypervisor_id, self._client)
 
     async def read_latest_config(self, device_id: str) -> dict | None:
         """One read of a device's latest config version (_fetch_latest_config)."""

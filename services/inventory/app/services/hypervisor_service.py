@@ -5,7 +5,7 @@ import httpx
 from fastapi import HTTPException
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import delete, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -19,6 +19,13 @@ from app.services.db_refusal import (
     UNIQUE_VIOLATION,
     read_committed,
     sqlstate_of,
+)
+from app.services.live_ledger import (
+    ADMIN_LOCK_TIMEOUT_MS,
+    HYPERVISOR_DELETE_LIVE_ROWS_DETAIL,
+    refuse_lock_timeout,
+    refuse_while_live_rows,
+    set_lock_timeout,
 )
 
 logger = logging.getLogger(__name__)
@@ -234,9 +241,39 @@ async def update_hypervisor(
 HYPERVISOR_IN_USE_DETAIL = "Cannot delete hypervisor: templates still reference it"
 
 
+async def _lock_hypervisor_row(db: AsyncSession, hypervisor_id: uuid.UUID) -> Hypervisor | None:
+    """Read the hypervisor row `FOR NO KEY UPDATE`; None when it is gone. Execution's
+    hold read takes the row `FOR SHARE` (`live_ledger.hold_recipe`), which waits for
+    this lock; a template insert or update naming the hypervisor takes only the key
+    share of its foreign key check, which this lock does not block, so such a write
+    commits and the DELETE below is then refused by the foreign key (the 409 above).
+    Every lock wait of the transaction from here on is bounded by
+    ADMIN_LOCK_TIMEOUT_MS, and a wait past it answers 409 `ROW_BUSY_DETAIL` (issue
+    #2004). SQLite ignores the clause."""
+    await set_lock_timeout(db, ADMIN_LOCK_TIMEOUT_MS)
+    try:
+        result = await db.execute(
+            select(Hypervisor)
+            .where(Hypervisor.id == hypervisor_id)
+            .with_for_update(key_share=True, of=Hypervisor)
+            .execution_options(populate_existing=True)
+        )
+    except DBAPIError as exc:
+        await refuse_lock_timeout(db, exc)
+        raise
+    return result.scalar_one_or_none()
+
+
 async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
     hypervisor = await get_hypervisor(db, hypervisor_id)
     if not hypervisor:
+        return False
+    # Hold the row from before the count until the DELETE commits (INV-HYP-7, issue
+    # #2004): a create whose ledger row the ask below did not count reads the row
+    # again FOR SHARE after its row is committed, so it waits for this delete and
+    # finds the hypervisor gone before any recipe step (DYN-HOLD-3).
+    hypervisor = await _lock_hypervisor_row(db, hypervisor_id)
+    if hypervisor is None:
         return False
     # Block deletion while any template still references this hypervisor, mirroring
     # the template-delete-block on referencing devices/ports.
@@ -248,6 +285,9 @@ async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
     template_count = count_result.scalar()
     if template_count and template_count > 0:
         raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL)
+    # Then the live ledger rows that name it: a row keeps the hypervisor it was
+    # created on whatever its template names now (DYN-LEDGER-9).
+    await refuse_while_live_rows(HYPERVISOR_DELETE_LIVE_ROWS_DETAIL, hypervisor_id=hypervisor_id)
     # One DELETE statement, then the commit (issue #1829). A template committed by
     # another request after the count above makes the foreign key refuse the delete,
     # at the statement or at the commit, and the answer is the count check's. Only a
@@ -269,4 +309,8 @@ async def delete_hypervisor(db: AsyncSession, hypervisor_id: uuid.UUID) -> bool:
         if sqlstate_of(exc) != FOREIGN_KEY_VIOLATION:
             raise
         raise HTTPException(status_code=409, detail=HYPERVISOR_IN_USE_DETAIL) from exc
+    except DBAPIError as exc:
+        # A foreign key check of the DELETE that waited past the lock timeout.
+        await refuse_lock_timeout(db, exc)
+        raise
     return True

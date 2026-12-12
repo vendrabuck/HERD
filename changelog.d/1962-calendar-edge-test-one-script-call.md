@@ -1,1 +1,0 @@
-- Tests: the calendar edge browser test scrolls its block into view and measures it in one script call, and a failure of the centre probe now names the block's rectangle and the viewport's size (#1962).

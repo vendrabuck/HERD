@@ -130,6 +130,11 @@ NAMED = {
     ("get", "/templates/{template_id}"): ("200", "TemplateResponse", False),
     ("put", "/templates/{template_id}"): ("200", "TemplateResponse", False),
     ("get", "/templates/{template_id}/internal"): ("200", "TemplateResponse", False),
+    ("get", "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal"): (
+        "200",
+        "TemplateRecipeHoldResponse",
+        False,
+    ),
     # service
     ("get", "/version"): ("200", "VersionResponse", False),
 }

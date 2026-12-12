@@ -36,6 +36,8 @@ from app.services.route_service import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._route_pin_index import restore_pre_2007_index
+
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
 
@@ -51,10 +53,15 @@ async def setup_db():
 
 RES = uuid.uuid4()
 RES_2 = uuid.uuid4()
+RES_3 = uuid.uuid4()
 SW = uuid.uuid4()
 SW_2 = uuid.uuid4()
+SW_3 = uuid.uuid4()
 KEY = (RES, SW)
 NEIGHBOR_KEYS = {"other-reservation": (RES_2, SW), "other-switch": (RES, SW_2)}
+# More neighbors of the same two kinds, for a second live pin beside each: a key holds
+# one live pin (issue #2007).
+MORE_NEIGHBOR_KEYS = {"other-reservation": (RES_3, SW), "other-switch": (RES, SW_3)}
 
 
 def _route(n):
@@ -90,8 +97,8 @@ async def _seed(
         return row.id
 
 
-async def _seed_neighbors(status, **kwargs):
-    return {name: await _seed(key, status, **kwargs) for name, key in NEIGHBOR_KEYS.items()}
+async def _seed_neighbors(status, *, keys=NEIGHBOR_KEYS, **kwargs):
+    return {name: await _seed(key, status, **kwargs) for name, key in keys.items()}
 
 
 async def _snapshot(ids):
@@ -154,8 +161,10 @@ async def test_the_effective_pin_is_the_keys_own_live_pin():
 
 # --- a key holding more than one live pin (issue #1987) -------------------------------
 #
-# The one-pin index covers ACTIVE rows only, so one key can hold an ACTIVE and a FAILED
-# pin, or two FAILED pins. Every reader and key-based writer takes the same pin of them,
+# Before issue #2007 the one-pin index covered ACTIVE rows only, so one key could hold an
+# ACTIVE and a FAILED pin, or two FAILED pins; since then the one-live-pin index refuses
+# both, and these layouts are seeded below it (`_seed_pins` restores the ACTIVE-only
+# index, tests/_route_pin_index.py). Every reader and key-based writer takes the same pin of them,
 # by KEY_PIN_ORDER: the ACTIVE pin, then the oldest FAILED pin, then the smallest id.
 # Each layout is seeded so that the order the rows were written in, their creation
 # times, and their ids, read alone, point at the OTHER pin in at least one case, so
@@ -198,8 +207,10 @@ ROUTES_OF = {"meant": OLD, "other": NEW}
 
 
 async def _seed_pins(layout, *, intended=None, routes=None):
-    """Write the layout's pins for KEY; answer {name: id}. `intended` and `routes`
-    map a name to that pin's value (default ACTIVE, and ROUTES_OF)."""
+    """Write the layout's pins for KEY, below the one-live-pin index (the ledger before
+    issue #2007); answer {name: id}. `intended` and `routes` map a name to that pin's
+    value (default ACTIVE, and ROUTES_OF)."""
+    await restore_pre_2007_index(test_engine)
     ids = {}
     for name, status, at, row_id in layout:
         ids[name] = await _seed(
@@ -291,7 +302,8 @@ async def test_a_provision_returns_and_reuses_only_its_own_pin():
     FAILED pin and this key's RELEASED pin are never reused: a new ACTIVE pin is
     written with the routes given."""
     neighbors = await _seed_neighbors("ACTIVE")
-    neighbors |= {f"{k}-failed": v for k, v in (await _seed_neighbors("FAILED")).items()}
+    failed = await _seed_neighbors("FAILED", keys=MORE_NEIGHBOR_KEYS)
+    neighbors |= {f"{k}-failed": v for k, v in failed.items()}
     neighbors["released"] = await _seed(KEY, "RELEASED")
     before = await _snapshot(neighbors)
     async with TestSessionLocal() as s:
@@ -340,10 +352,11 @@ async def test_a_provision_on_a_frozen_reservation_parks_only_its_own_key():
 
 async def test_a_provision_that_loses_the_insert_race_answers_the_winning_pin():
     """A concurrent writer pins the key ACTIVE between the provision's lookup and its
-    insert: the insert fails on the one-ACTIVE-pin index and the provision answers
-    the winner, never another key's ACTIVE pin. The winner lands right after the
-    provision's first read of the route table (its existing-pin lookup), whatever
-    else the provision reads before it inserts."""
+    insert: the insert fails on the one-live-pin index and the provision answers
+    the winner, never another key's ACTIVE pin, widened by the routes the provision
+    configured (issue #2007: neither writer saw the other's routes). The winner lands
+    right after the provision's first read of the route table (its existing-pin
+    lookup), whatever else the provision reads before it inserts."""
     neighbors = await _seed_neighbors("ACTIVE")
     neighbors["released"] = await _seed(KEY, "RELEASED")
     winner = {}
@@ -366,7 +379,7 @@ async def test_a_provision_that_loses_the_insert_race_answers_the_winning_pin():
     assert "id" in winner, "the provision never read the route table"
     assert row is not None
     assert row.id == winner["id"] and row.id not in neighbors.values()
-    assert (row.status, row.routes) == ("ACTIVE", OLD)
+    assert (row.status, row.routes) == ("ACTIVE", OLD + NEW)
 
 
 # --- the reconcile writes -----------------------------------------------------------

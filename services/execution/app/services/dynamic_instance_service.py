@@ -19,11 +19,11 @@ outcome is unknown is never retired as "nothing to destroy".
 
 import logging
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dynamic_instance import DynamicInstance
+from app.models.dynamic_instance import LIVE_PREDICATE, DynamicInstance
 from app.services._uuid_utils import as_uuid as _as_uuid
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,58 @@ async def mark_destroyed(
     )
     await db.commit()
     return result.rowcount == 1
+
+
+async def retire_unstarted(db: AsyncSession, request_id) -> bool:
+    """Flip a row to DESTROYED that no recipe step can have run for (issues #2004, #2005).
+
+    Called by the create only when its hold read (`_hold_recipe`) found the row's
+    template or the row's hypervisor gone: inventory deletes either only after asking
+    execution for the live rows that name it, holding the template or the hypervisor
+    row locked from before the ask until its delete commits, and every create reads
+    both again under a shared lock after its row is committed and before any recipe
+    step. So the delete's ask did not see this row, and no create of it passed that read
+    before the delete: no recipe step ever ran for it, and no instance can exist.
+
+    A compare-and-swap on the shape such a row has: `CREATING`, no `instance_ref`, no
+    `device_id`. Any other row (a ref or a device recorded, by a delivery from before
+    this rule, or ACTIVE) is left as it is. Returns True when this call retired the row.
+    """
+    result = await db.execute(
+        update(DynamicInstance)
+        .where(
+            DynamicInstance.request_id == _as_uuid(request_id),
+            DynamicInstance.status == "CREATING",
+            DynamicInstance.instance_ref.is_(None),
+            DynamicInstance.device_id.is_(None),
+        )
+        .values(status="DESTROYED")
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def count_live_rows(db: AsyncSession, *, template_id=None, hypervisor_id=None) -> int:
+    """How many live (`CREATING` or `ACTIVE`) rows name `template_id`, or `hypervisor_id`.
+
+    Exactly one of the two is given (the route refuses anything else). The status
+    filter is `LIVE_PREDICATE`, the text of the partial indexes
+    `ix_dynamic_instances_live_template` and `ix_dynamic_instances_live_hypervisor`, with
+    its statuses as literals, so the planner can read the count from the index and
+    never visits a DESTROYED row (issues #2004, #2005).
+    """
+    if (template_id is None) == (hypervisor_id is None):
+        raise ValueError("count_live_rows takes exactly one of template_id or hypervisor_id")
+    if template_id is not None:
+        column, key = DynamicInstance.template_id, template_id
+    else:
+        column, key = DynamicInstance.hypervisor_id, hypervisor_id
+    result = await db.execute(
+        select(func.count())
+        .select_from(DynamicInstance)
+        .where(column == _as_uuid(key), text(LIVE_PREDICATE))
+    )
+    return result.scalar_one()
 
 
 async def list_teardown_candidates(db: AsyncSession, reservation_id) -> list[DynamicInstance]:

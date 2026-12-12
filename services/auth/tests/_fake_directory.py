@@ -49,7 +49,8 @@ class _Attribute:
 
 
 class FakeEntry:
-    """An ldap3 Entry as `_search_user` reads it: `entry_dn`, `in`, and `[attr].values`."""
+    """An ldap3 Entry as `_search_user` reads it: `entry_dn`, `in`, `[attr].values`, and
+    `entry_attributes`, the attribute names (ldap_service looks for a ranged one)."""
 
     def __init__(self, dn: str, attrs: dict[str, list[str]]) -> None:
         self.entry_dn = dn
@@ -57,6 +58,10 @@ class FakeEntry:
 
     def __contains__(self, attr: str) -> bool:
         return attr in self._attrs
+
+    @property
+    def entry_attributes(self) -> list[str]:
+        return list(self._attrs)
 
     def __getitem__(self, attr: str) -> _Attribute:
         return _Attribute(self._attrs[attr])

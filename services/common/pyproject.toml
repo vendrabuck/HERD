@@ -1,12 +1,21 @@
 [project]
 name = "herd-common"
-version = "0.8.0.dev0"
+version = "0.8.0"
 description = "Shared utilities for HERD services"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165.2",
     "pyjwt>=2.15.0",
-    "jsonschema>=4.21.0",
+    # herd_common.device_config copies two private walks of jsonschema 4.26
+    # (`find_evaluated_property_keys_by_schema`, `find_evaluated_item_indexes_by_schema`):
+    # a new minor is read against those copies before this bound moves.
+    "jsonschema>=4.26.0,<4.27",
+    # herd_common.device_config judges a driver-published config schema with no
+    # registry that retrieves, and matches its patterns with RE2, through the RE2
+    # module's pattern class `_Regexp` (not part of its public API): a new minor is
+    # checked for that class before this bound moves.
+    "referencing>=0.37.0",
+    "google-re2>=1.1.20251105,<1.2",
     "sqlalchemy[asyncio]>=2.1.10",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",

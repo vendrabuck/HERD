@@ -1,13 +1,39 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, Text, Uuid, func
+from sqlalchemy import DateTime, Index, String, Text, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
 from app.database import Base
 
 _schema = settings.db_schema or None
+
+# The live statuses of the ledger (`dynamic_instance_service.LIVE_STATUSES`) as the
+# predicate of the two partial indexes below, written out because an index predicate
+# is SQL text. `count_live_rows` filters with this same text, literal values and not
+# bound parameters, so the planner can prove the predicate on every plan, a generic
+# plan of a prepared statement included.
+LIVE_PREDICATE = "status IN ('CREATING', 'ACTIVE')"
+
+# Partial indexes for inventory's question "how many live rows name this template, or
+# this hypervisor" (issues #2004, #2005; `count_live_rows`): a template's driver or
+# hypervisor change, a template delete, and a hypervisor delete each ask it before they
+# commit. DESTROYED rows are the retained history and the bulk of the table, so the
+# count reads only live rows. Declared here (not only in migration 0028) so
+# Base.metadata.create_all builds them for the SQLite unit-test database.
+_live_by_template = Index(
+    "ix_dynamic_instances_live_template",
+    "template_id",
+    sqlite_where=text(LIVE_PREDICATE),
+    postgresql_where=text(LIVE_PREDICATE),
+)
+_live_by_hypervisor = Index(
+    "ix_dynamic_instances_live_hypervisor",
+    "hypervisor_id",
+    sqlite_where=text(LIVE_PREDICATE),
+    postgresql_where=text(LIVE_PREDICATE),
+)
 
 
 class DynamicInstance(Base):
@@ -27,7 +53,11 @@ class DynamicInstance(Base):
     """
 
     __tablename__ = "dynamic_instances"
-    __table_args__ = {"schema": _schema} if _schema else {}
+    __table_args__ = (
+        (_live_by_template, _live_by_hypervisor, {"schema": _schema})
+        if _schema
+        else (_live_by_template, _live_by_hypervisor)
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     request_id: Mapped[uuid.UUID] = mapped_column(

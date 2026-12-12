@@ -107,11 +107,8 @@ def _seed_is_current() -> bool:
     an even older commit that already had 70-seed-integration.ldif; checking
     both catches either gap.
     """
-    import ldap3
-
     try:
-        server = ldap3.Server(LDAP_URL, get_info=ldap3.NONE, connect_timeout=5)
-        conn = ldap3.Connection(server, user=ADMIN_DN, password=ADMIN_PW, auto_bind=True)
+        conn = _admin_conn()
         try:
             for dn in (
                 f"cn=herd-stale,ou=groups,{BASE_DN}",
@@ -849,8 +846,21 @@ async def test_disabled_emails_live_filter_matching_nothing_returns_empty(
 
 
 def _admin_conn() -> ldap3.Connection:
-    server = ldap3.Server(LDAP_URL, get_info=ldap3.NONE, connect_timeout=5)
-    return ldap3.Connection(server, user=ADMIN_DN, password=ADMIN_PW, auto_bind=True)
+    """An admin connection to the lab directory, built with the options auth's
+    own builders set (IAM-LDAP-17, IAM-LDAP-18): no referral followed, no range
+    read by the library, no attribute back-filled."""
+    server = ldap3.Server(
+        LDAP_URL, get_info=ldap3.NONE, connect_timeout=5, allowed_referral_hosts=[]
+    )
+    return ldap3.Connection(
+        server,
+        user=ADMIN_DN,
+        password=ADMIN_PW,
+        auto_bind=True,
+        auto_referrals=False,
+        auto_range=False,
+        return_empty_attributes=False,
+    )
 
 
 def _safe_delete(conn: ldap3.Connection, dn: str) -> None:

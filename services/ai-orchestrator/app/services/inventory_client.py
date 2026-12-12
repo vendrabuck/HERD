@@ -5,6 +5,7 @@ templates whose DUTs they can actually reserve. This matches the reservation
 create path so the AI cannot propose something the user is not allowed to use.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -38,10 +39,22 @@ WINDOW_SCAN_LIMIT = 500
 WINDOW_STATUSES = frozenset({"AVAILABLE", "RESERVED"})
 START_NOW_STATUSES = frozenset({"AVAILABLE"})
 
+# Issue #2016 (AI-GEN-21): the most seconds one summary read, every request of it, may
+# take. Each request has its own 15-second timeout, so many templates read slowly but
+# within it would hold the request for hours before the model is called. Sized from
+# the read's own cap: TEMPLATES_PAGE_SIZE (500) templates cost at most 1 + 500 x 4 =
+# 2,001 requests with a window (one `GET /templates`, then per template one
+# `GET /devices` of up to WINDOW_SCAN_LIMIT devices and up to 500 / AVAILABILITY_CHUNK,
+# rounded up, = 3 `POST /availability`) and 1 + 500 = 501 without, so the largest
+# inventory the read accepts still answers at about 60 milliseconds a request (2,001 x
+# 60 ms is about 120 seconds).
+SUMMARY_DEADLINE_SECONDS = 120.0
+
 
 class InventoryUnavailableError(Exception):
-    """Inventory could not answer: a transport error, a non-2xx status, or a
-    body that is not the expected JSON shape (issue #1035).
+    """Inventory could not answer: a transport error, a non-2xx status, a body
+    that is not the expected JSON shape (issue #1035), or a summary read not
+    finished within SUMMARY_DEADLINE_SECONDS (issue #2016, class TimeoutError).
 
     Carries only the failing operation, the exception class, and the HTTP
     status (None for a transport error), never the upstream error text, whose
@@ -138,7 +151,10 @@ async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
     template_identity: dict[str, tuple[str, str]] = {}
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with (
+            asyncio.timeout(SUMMARY_DEADLINE_SECONDS),
+            httpx.AsyncClient(timeout=15.0) as client,
+        ):
             t_resp = await client.get(
                 f"{base}/templates",
                 params={"template_type": "device", "limit": TEMPLATES_PAGE_SIZE},
@@ -179,6 +195,7 @@ async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
         TypeError,
         KeyError,
         AttributeError,
+        TimeoutError,
     ) as exc:
         raise _unavailable("summary", exc) from exc
 
@@ -290,7 +307,10 @@ async def fetch_inventory_summary_for_window(
     template_identity: dict[str, tuple[str, str]] = {}
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with (
+            asyncio.timeout(SUMMARY_DEADLINE_SECONDS),
+            httpx.AsyncClient(timeout=15.0) as client,
+        ):
             t_resp = await client.get(
                 f"{base}/templates",
                 params={"template_type": "device", "limit": TEMPLATES_PAGE_SIZE},
@@ -311,7 +331,7 @@ async def fetch_inventory_summary_for_window(
                     tpl.get("vendor") or "unknown",
                     tpl.get("model") or "unknown",
                 )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, TimeoutError) as exc:
         raise _unavailable("summary", exc) from exc
 
     return InventorySummary(template_counts, template_ids, template_identity, window=window)

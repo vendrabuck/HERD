@@ -54,6 +54,10 @@ class _FakeEntry:
     def __contains__(self, attr):
         return attr in self._attrs
 
+    @property
+    def entry_attributes(self):
+        return list(self._attrs)
+
     def __getitem__(self, attr):
         return _FakeAttribute(self._attrs[attr])
 

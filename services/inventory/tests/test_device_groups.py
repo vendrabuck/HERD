@@ -979,7 +979,7 @@ async def test_fetch_user_group_ids_success_parses_ids():
         status_code = 200
         text = ""
 
-        def json(self):
+        def json(self, **kwargs):
             return [{"id": str(gid), "name": "G"}]
 
     mock_client = AsyncMock()
@@ -1023,7 +1023,7 @@ async def test_fetch_user_group_names_success_maps_wanted_ids():
         status_code = 200
         text = ""
 
-        def json(self):
+        def json(self, **kwargs):
             # Dict-with-items shape; only `wanted` should appear in the map.
             return {
                 "items": [
@@ -1532,3 +1532,293 @@ async def test_fetch_user_group_names_takes_its_bound_from_the_shared_constant(m
         "auth service group list did not end within 3 pages when fetching group names"
     )
     assert [c.kwargs["params"]["skip"] for c in fake.await_args_list] == [0, 500, 1000]
+
+
+# --- issue #1992: every body read from auth goes through read_json_body ---
+
+# Text placed in every faked auth body: it must never reach a log line or an answer.
+AUTH_BODY_MARKER = "auth-body-marker-7f3a"
+UNUSABLE_IDS_DETAIL = "auth service answered an unusable body when fetching user groups"
+UNUSABLE_NAMES_DETAIL = "auth service answered an unusable body when fetching group names"
+WANTED_GROUP = uuid.UUID(int=10**13)
+
+
+def _auth_body(body) -> "object":
+    """A 200 from auth: raw bytes as they are, anything else as JSON."""
+    import httpx
+
+    if isinstance(body, bytes):
+        return httpx.Response(200, content=body)
+    return httpx.Response(200, json=body)
+
+
+# auth's GET /groups/user/{id} answers a list of groups; each of these is unusable.
+UNUSABLE_USER_GROUPS = {
+    "not-json": (f"[{AUTH_BODY_MARKER}".encode(), "not_json"),
+    "object-not-list": (
+        {"items": [{"id": str(WANTED_GROUP)}], "x": AUTH_BODY_MARKER},
+        "wrong_type",
+    ),
+    "string-not-list": (AUTH_BODY_MARKER, "wrong_type"),
+    "item-not-object": ([AUTH_BODY_MARKER], "wrong_field"),
+    "item-without-id": ([{"name": AUTH_BODY_MARKER}], "wrong_field"),
+    # 32 digits that parse as hex: only the string check refuses this id (issue #1992).
+    "id-not-a-string": ([{"id": 10**31, "name": AUTH_BODY_MARKER}], "wrong_field"),
+    "id-not-a-uuid": ([{"id": AUTH_BODY_MARKER, "name": "G"}], "wrong_field"),
+    "second-item-unusable": (
+        [{"id": str(WANTED_GROUP), "name": "G"}, {"id": None, "name": AUTH_BODY_MARKER}],
+        "wrong_field",
+    ),
+}
+
+# auth's GET /groups answers a page object holding `items`; each of these is unusable.
+UNUSABLE_GROUP_PAGES = {
+    "not-json": (f"{{{AUTH_BODY_MARKER}".encode(), "not_json"),
+    "string-not-object": (AUTH_BODY_MARKER, "wrong_type"),
+    "number-not-object": (4242, "wrong_type"),
+    "items-not-a-list": ({"items": AUTH_BODY_MARKER, "total": 1}, "wrong_field"),
+    "no-items": ({"groups": [], "x": AUTH_BODY_MARKER}, "wrong_field"),
+    "item-not-object": ({"items": [AUTH_BODY_MARKER]}, "wrong_field"),
+    "item-without-id": ({"items": [{"name": AUTH_BODY_MARKER}]}, "wrong_field"),
+    "id-not-a-string": ({"items": [{"id": 10**31, "name": AUTH_BODY_MARKER}]}, "wrong_field"),
+    "id-not-a-uuid": ({"items": [{"id": AUTH_BODY_MARKER, "name": "G"}]}, "wrong_field"),
+    "wanted-name-null": ({"items": [{"id": str(WANTED_GROUP), "name": None}]}, "wrong_field"),
+    "wanted-name-not-a-string": (
+        {"items": [{"id": str(WANTED_GROUP), "name": 7}], "x": AUTH_BODY_MARKER},
+        "wrong_field",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "reason"), UNUSABLE_USER_GROUPS.values(), ids=UNUSABLE_USER_GROUPS.keys()
+)
+async def test_fetch_user_group_ids_unusable_200_is_503_logged_by_reason(body, reason, caplog):
+    """INV-VIS-2 (issue #1992): a 200 from auth whose body is not a list of objects each
+    holding a UUID string `id` answers the fixed 503, never a 500, and the log line
+    names the fixed reason and nothing auth sent."""
+    import logging
+
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    fake = AsyncMock(return_value=_auth_body(body))
+    with caplog.at_level(logging.DEBUG), patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_ids(uuid.uuid4(), "Bearer t")
+    assert exc.value.status_code == 503
+    assert exc.value.detail == UNUSABLE_IDS_DETAIL
+    assert f"({reason})" in caplog.text
+    assert AUTH_BODY_MARKER not in caplog.text
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "reason"), UNUSABLE_GROUP_PAGES.values(), ids=UNUSABLE_GROUP_PAGES.keys()
+)
+async def test_fetch_user_group_names_unusable_200_is_503_logged_by_reason(body, reason, caplog):
+    """INV-GRP-11 (issue #1992): a 200 page from auth that is not an object holding an
+    `items` list of objects with a UUID string `id` (and a string `name` for a wanted
+    group) answers the fixed 503, never a 500, logged by its reason only."""
+    import logging
+
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    fake = AsyncMock(return_value=_auth_body(body))
+    with caplog.at_level(logging.DEBUG), patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([WANTED_GROUP], "Bearer t")
+    assert exc.value.status_code == 503
+    assert exc.value.detail == UNUSABLE_NAMES_DETAIL
+    assert f"({reason})" in caplog.text
+    assert AUTH_BODY_MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fetch_user_group_names_unwanted_group_without_a_name_is_still_read():
+    """The control: a name is checked only where it is used, so a page whose unwanted
+    group has no name still names the wanted one; a top-level list of groups (the shape
+    the walk always took) is read too."""
+    from app.services import auth_groups as ag
+
+    other = uuid.UUID(int=1)
+    page = [{"id": str(other)}, {"id": str(WANTED_GROUP), "name": "Wanted"}]
+    for body in ({"items": page, "total": 2}, page):
+        fake = AsyncMock(return_value=_auth_body(body))
+        with patch.object(ag, "call_service", new=fake):
+            assert await ag.fetch_user_group_names([WANTED_GROUP], "Bearer t") == {
+                WANTED_GROUP: "Wanted"
+            }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["ids", "names"])
+async def test_auth_group_reads_log_a_non_200_without_auths_body(lookup, caplog):
+    """Issue #1992: a non-200 from auth is logged by its status code only, never by
+    the text auth answered with."""
+    import logging
+
+    import httpx
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    fake = AsyncMock(return_value=httpx.Response(502, text=AUTH_BODY_MARKER))
+    with caplog.at_level(logging.DEBUG), patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            if lookup == "ids":
+                await ag.fetch_user_group_ids(uuid.uuid4(), "Bearer t")
+            else:
+                await ag.fetch_user_group_names([WANTED_GROUP], "Bearer t")
+    assert exc.value.status_code == 503
+    assert "502" in caplog.text
+    assert AUTH_BODY_MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [UNUSABLE_USER_GROUPS["not-json"][0], UNUSABLE_USER_GROUPS["id-not-a-uuid"][0]],
+    ids=["not-json", "id-not-a-uuid"],
+)
+async def test_device_list_for_a_non_admin_answers_503_when_auth_answers_an_unusable_200(
+    user_client, body
+):
+    """INV-VIS-2 through `GET /devices` (issue #1992): a non-admin's device list fails
+    closed with the fixed 503 when auth's group answer cannot be used, never a 500."""
+    from app.services import auth_groups as ag
+
+    fake = AsyncMock(return_value=_auth_body(body))
+    with patch.object(ag, "call_service", new=fake):
+        resp = await user_client.get("/devices", headers={"Authorization": "Bearer t"})
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": UNUSABLE_IDS_DETAIL}
+    assert fake.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        UNUSABLE_GROUP_PAGES["not-json"][0],
+        UNUSABLE_GROUP_PAGES["item-without-id"][0],
+        UNUSABLE_GROUP_PAGES["wanted-name-null"][0],
+    ],
+    ids=["not-json", "item-without-id", "wanted-name-null"],
+)
+async def test_device_groups_route_answers_503_when_auth_answers_an_unusable_200(client, body):
+    """INV-GRP-11 through `GET /device-groups/device/{id}` (issue #1992)."""
+    from app.services import auth_groups as ag
+
+    template = await _create_template(client, "UnusableTpl")
+    dev = await _create_device(client, template["id"], "unusable-dev")
+    group = await _create_device_group(client, "UnusableGroup")
+    await _populate(client, group["id"], [dev["id"]], [str(WANTED_GROUP)])
+
+    fake = AsyncMock(return_value=_auth_body(body))
+    with patch.object(ag, "call_service", new=fake):
+        resp = await client.get(
+            f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+        )
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": UNUSABLE_NAMES_DETAIL}
+
+
+# --- issue #2016: the group-name walk has one deadline over all its pages ---
+
+
+def _slow_auth(delay: float, full_pages: int) -> AsyncMock:
+    """auth's GET /groups answering every request after `delay` seconds: `full_pages`
+    full pages that do not hold WANTED_GROUP, then a short page that does."""
+    import asyncio
+
+    import httpx
+
+    async def answer(*args, **kwargs):
+        await asyncio.sleep(delay)
+        index = kwargs["params"]["skip"] // 500
+        rows = _group_rows(index) if index < full_pages else [(WANTED_GROUP, "Wanted")]
+        body = {"items": [{"id": str(g), "name": n} for g, n in rows]}
+        return httpx.Response(200, json=body)
+
+    return AsyncMock(side_effect=answer)
+
+
+def test_the_group_name_walk_deadline_is_twenty_seconds():
+    """INV-GRP-12 (issue #2016): the deadline holds the page bound's 200 pages at 100 ms
+    each, the size its rule states."""
+    from app.services import auth_groups as ag
+
+    assert ag.GROUP_NAME_WALK_DEADLINE_SECONDS == 20.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503(monkeypatch, caplog):
+    """INV-GRP-12 (issue #2016): auth answers every page, each after 20 ms, and the
+    wanted group is on page 31; with the deadline set to 100 ms the walk is cancelled
+    after at most 100 / 20 + 1 = 6 pages (the last one in flight; under load fewer) and
+    answers the 503 of INV-GRP-11 naming the deadline, never the names read so far.
+    Without the deadline the walk reads all 31 pages and names the group; a walk run
+    again after its deadline reads more than 6."""
+    import logging
+
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(ag, "GROUP_NAME_WALK_DEADLINE_SECONDS", 0.1)
+    fake = _slow_auth(0.02, full_pages=30)
+    with caplog.at_level(logging.DEBUG), patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([WANTED_GROUP], "Bearer t")
+    assert exc.value.status_code == 503
+    assert exc.value.detail == (
+        "auth service did not answer the group list within 0.1 seconds when fetching group names"
+    )
+    assert 1 <= fake.await_count <= 6
+    assert "was not read within 0.1 seconds" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_fetch_user_group_names_walk_under_the_deadline_is_unchanged():
+    """The control (issue #2016): the same 31 pages answered at once, under the default
+    deadline, are all read and the wanted group is named."""
+    from app.services import auth_groups as ag
+
+    fake = _slow_auth(0, full_pages=30)
+    with patch.object(ag, "call_service", new=fake):
+        name_map = await ag.fetch_user_group_names([WANTED_GROUP], "Bearer t")
+    assert name_map == {WANTED_GROUP: "Wanted"}
+    assert fake.await_count == 31
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline(
+    client, monkeypatch
+):
+    """INV-GRP-11 and INV-GRP-12 through the route (issue #2016): a slow auth makes
+    `GET /device-groups/device/{id}` answer the deadline's 503 after at most
+    100 / 20 + 1 = 6 pages, never the 31 the walk would read without its deadline."""
+    from app.services import auth_groups as ag
+
+    template = await _create_template(client, "SlowTpl")
+    dev = await _create_device(client, template["id"], "slow-dev")
+    group = await _create_device_group(client, "SlowGroup")
+    await _populate(client, group["id"], [dev["id"]], [str(WANTED_GROUP)])
+
+    monkeypatch.setattr(ag, "GROUP_NAME_WALK_DEADLINE_SECONDS", 0.1)
+    fake = _slow_auth(0.02, full_pages=30)
+    with patch.object(ag, "call_service", new=fake):
+        resp = await client.get(
+            f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+        )
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {
+        "detail": "auth service did not answer the group list within 0.1 seconds when "
+        "fetching group names"
+    }
+    assert 1 <= fake.await_count <= 6
