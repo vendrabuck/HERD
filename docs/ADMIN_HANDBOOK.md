@@ -68,7 +68,7 @@ Templates define the fields your devices carry. Three template types:
 
 Typical workflow:
 
-1. **Templates > New template** (Templates is its own top-level nav item).
+1. **Templates > Create Template** (Templates is its own top-level nav item).
 2. Pick `device`, `port`, or `dynamic`.
 3. If `device`, pick the driver and mark `exclusive` (default true). Exclusive devices enforce one-reservation-at-a-time; non-exclusive are shared infrastructure. If `dynamic`, pick a `Hypervisor`-connection-type recipe driver and a registered hypervisor (see Hypervisors below and [docs/design/0004-dynamic-resources.md](design/0004-dynamic-resources.md)).
 4. Fill in **Vendor** and **Model** (e.g. `Juniper Networks` / `EX2300`). **Part number** is optional and only used when the template represents a specific orderable SKU. The **Suggest with AI** button (admin only, requires an AI provider to be configured) infers vendor/model from the template name; review and edit before saving. Identity fields enable the AI reservation assistant to ground responses in actual hardware context.
@@ -88,7 +88,7 @@ A non-admin owner sees the instance device of their own live reservation without
 
 ### Devices
 
-**Inventory > Add device**. Pick the template, fill in field data, optionally pick an initial device group. Devices auto-join `No Pool` if you don't pick one.
+**Administration > Add Device**, then the **Add Device** button to show the form. Pick the template and fill in field data. New devices auto-join `No Pool`; move them into a device group afterwards.
 
 **Deleting a device** is refused with 409 while wiring depends on it: `device_in_use` when a live reservation books it or routes through it as a transit hop on its fork (the response lists `reservation_ids` and `transit_reservation_ids`), and `device_cabled` when any cabling connection still names it (remove the cables on the Connections page first). If reservations or cabling cannot be reached the delete fails closed with 503. There is no force flag. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#deleting-a-device-is-refused-with-409-device_in_use-409-device_cabled-or-503).
 
@@ -110,10 +110,11 @@ Device groups control which devices non-admin users can see.
 
 ### Setup
 
-1. **Device Groups > New group**. Name + description.
-2. **Add devices**: TransferList UI. Move from "Available Devices" to "Group Devices".
-3. **Add user-group permissions**: pick which user groups get access.
-4. Save.
+1. **Administration > Device Groups > Create Device Group**. Name + description, then **Create**.
+2. **Add devices**: on the group's page, **Add or Remove Devices** opens a TransferList. Move from "Available Devices" to "Group Devices".
+3. **Add user-group permissions**: **Add or Remove Permissions** opens the same kind of list; move user groups from "Available User Groups" to "Assigned User Groups".
+
+Each move in either list is saved at once; there is no separate Save.
 
 To restrict a user group: remove its permission from the device group, not the user from the user group.
 
@@ -125,7 +126,7 @@ User groups do the opposite: they collect users so you can grant many of them ac
 - The `Not Grouped` group is seeded; new registrations auto-join. When a user is added to any other group, they're auto-removed from `Not Grouped`.
 - Admins and superadmins can CRUD groups and bulk-manage members. A bulk add that names any user id with no account adds nobody and answers 404 `Users not found: <ids>` (issue #1009).
 
-Setup is symmetrical to device groups: **User Groups > New group**, add members, save.
+Setup is symmetrical to device groups: **Administration > User Groups > Create User Group**, a name, **Create**, then move people from "Available Users" to "Members" on the group's page; each move is saved at once.
 
 ## Promoting and demoting users
 
