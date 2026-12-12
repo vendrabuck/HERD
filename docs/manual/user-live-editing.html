@@ -305,6 +305,7 @@
       <li><b>A failed connection.</b> The status goes red and the driver's actual error is printed underneath. <strong>Your saved wiring is not rolled back</strong> &mdash; the intent stays durable, only the hardware apply failed.</li>
       <li><b>Retry failed.</b> Reattempts every retryable failed row across all layers at once; a toast summarizes the seven outcomes it can report, counting how many reconnected, released, are still failing, are not retryable, and, when any occur, how many were superseded, frozen, or <b>already retrying</b>, the wording for a row HERD's own background channel already had in hand and your retry therefore left alone. The button appears only while the reservation is <span class="badge active">ACTIVE</span> and something is actually retryable.</li>
     </ol>
+    <p>While the reservation is provisioning, or a commit is still being applied, the Wiring tab reads the rows again on its own every 4 seconds (every 30 seconds after 15 minutes). If one of those reads fails, the rows stay on screen under "Could not refresh wiring status." with a <b>Retry</b> button.</p>
 
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span>
