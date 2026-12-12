@@ -54,8 +54,8 @@ their own run started.
 Issue #2046: `HUNG_UP_TERMINAL_TO_NULL` runs with a SIGTERM handled right after each of
 its commands in turn, in an EXIT trap and in the TERM trap itself, under both shells,
 with stdout and stderr both a file, a pipe, a hung-up pseudo-terminal, a live one, or a
-live one in exclusive mode (which no reopen can reach), and with one stream a file and
-the other a hung-up pseudo-terminal, each way round: a file, a pipe, and a live
+live one in exclusive mode (which no unprivileged reopen can reach), and with one stream a
+file and the other a hung-up pseudo-terminal, each way round: a file, a pipe, and a live
 terminal keep every line of every run of the trap, and only a hung-up terminal is
 pointed at the null device; the stand-in gate with that signal inside its TERM trap keeps both
 teardowns' lines. A SIGTERM handled at each place of the cleanup traps of
@@ -5424,7 +5424,7 @@ def test_a_signal_inside_the_hang_up_check_points_only_a_hung_up_terminal_away(
     # pointed at the null device, so every write after the check passes. Each stream is
     # judged by itself: with one stream on a file and the other on a hung-up terminal,
     # only the hung-up one is pointed away, and a live terminal in exclusive mode, which
-    # no reopen can reach, is still found live. (`[ -t 1 ] || [ ! -c /dev/fd/1 ] ||
+    # no unprivileged reopen can reach, is still found live. (`[ -t 1 ] || [ ! -c /dev/fd/1 ] ||
     # command exec >/dev/null` in the trap's own shell sent a file or a pipe to the null
     # device under dash when the signal was handled right after `[ ! -c /dev/fd/1 ]`: the
     # nested trap run handed it the status found on entry to the outer trap, 3 or 7, and
