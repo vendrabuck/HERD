@@ -346,7 +346,7 @@ describe("ForkHistoryPanel", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
     expect(preview.restoreVersion).not.toHaveBeenCalled();
-    expect(screen.getByText(/Nothing is wired until you run Save/)).toBeInTheDocument();
+    expect(screen.getByText(/Nothing is wired until you click Commit to reservation/)).toBeInTheDocument();
 
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("Restore v1?")).toBeInTheDocument();
