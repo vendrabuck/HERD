@@ -214,7 +214,7 @@ and the driver reads it fresh on every subprocess invocation.
 | Credential gotcha | None; these suites talk to the lab nodes directly. | Reads `SUPERADMIN_EMAIL`/`SUPERADMIN_PASSWORD` (or `SEED_EMAIL`/`SEED_PASSWORD`) from the **shell environment**, not from `.env`. A bare `make nos-test-feature` fails all four tests at the precondition with "the stack rejected the seed credentials". Export first: `export SUPERADMIN_EMAIL=$(grep -E '^SUPERADMIN_EMAIL=' .env | cut -d= -f2-)` and the same for `SUPERADMIN_PASSWORD`. |
 | Runtime and output tail (observed) | 28 tests, about 110 seconds. Tail: `======================== 28 passed in 109.41s (0:01:49) ========================` | Not run in this session (would seed the lab devices into the live gate stack); nightly-only per the Makefile's own gating. |
 | Where it runs in CI | Every pull request, the advisory `nos-dialect` job in `.github/workflows/ci.yml`. Advisory: the ruleset on main requires only `backend`, `frontend`, and `integration`, so a red run does not block the merge button; the merge policy still waits for every check. | `nightly.yml` only, after the seeded e2e pass and before the locust load test (both hold reservations over the same lab devices). |
-| Local gates | `make everything` runs it as its own phase, after the live-LDAP phase. `make master` does not run it. | Neither local gate runs it; it needs a running stack plus the lab together, a heavier local ask than the dialect tier. |
+| Local gates | `make everything` runs it as its own phase, after the live-LDAP and live OIDC phases. `make master` does not run it. | Neither local gate runs it; it needs a running stack plus the lab together, a heavier local ask than the dialect tier. |
 
 ## 5. Troubleshooting
 

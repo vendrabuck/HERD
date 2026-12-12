@@ -172,6 +172,12 @@ one per area; all ten areas are written.
 - **Topology versioning and history** (Shipped): every save creates a version with
   preview, diff, and restore. Restore is blocked while an active reservation
   references the topology.
+- **Unsaved-changes prompts and the save precondition** (Shipped, issues #1342 and
+  #1813): the topology editor and the device template editor ask `Leave without saving?`
+  before an in-app navigation throws unsaved work away, and the browser asks before a
+  reload or a tab close. A topology Save names the revision its canvas was read at; when
+  the topology was saved since, nothing is stored and the editor offers Reload,
+  Overwrite, or Keep editing.
 - **Topology cloning and reusable templates** (Shipped): clone an existing topology
   as a starting point; promote a topology to a reusable template.
 - **Editable reservation topologies (fork, reconcile-on-save, as-built)** (Shipped):
@@ -262,6 +268,14 @@ one per area; all ten areas are written.
   saved, the create, Edit devices, end-time, and AI commit dialogs show each device
   another booking holds in the window and when it is free again, never who holds it;
   a create or edit refused for its window names the devices and their free times.
+- **Activity through HERD and the long-running declaration** (Shipped, issues #1943,
+  #1944, and #1946): a reservation's Details tab shows its owner and admins its
+  reserved device-hours against those in which an action through HERD touched one of
+  its devices (`<A> of <R> h`); sessions opened directly on a device are not seen, and
+  HERD's own health polls, device checks, wiring runs, and recipe steps never count. The
+  holder of a `PENDING` or `ACTIVE` reservation can declare a long-running test, with an
+  optional note, and clear it again; the declaration changes neither the window nor the
+  expiry.
 - **Automatic expiration** (Shipped): pending reservations activate and active
   reservations complete on schedule.
 - **Reservations list sorting** (Shipped, issues #844 and #902): the Owner, Status,
@@ -285,7 +299,8 @@ one per area; all ten areas are written.
   included (activation stages the fork's wiring for the same connection-driven
   reconcile that later commits use): Layer 1 port cross-connects, Layer 2 VLAN
   definition and membership (fabric-aware, conflict-free VLAN ids, defined on
-  the switches on first use and deleted when the last membership releases), and Layer 3
+  the switches on first use and, when the last membership releases, deleted only from
+  the switches where HERD created them, issue #1769), and Layer 3
   static routes, pinned at provision time so teardown removes what was applied,
   including the routes a partly failed route change may have left installed (issue
   #1001): the reservation's fork routing intent when the topology expresses it
@@ -390,7 +405,9 @@ one per area; all ten areas are written.
   cabling graph can actually connect (a deterministic backtracking search over
   candidate devices, feasibility checked through cabling's batch pathfinder),
   re-prompting the model with the unwireable template pairs before failing
-  with a structured 422 `topology_unconnectable` (issue #828). Committing an
+  with a structured 422 `topology_unconnectable` (issue #828). The generate dialog
+  takes the window you will book, and the model and the resolver see only devices free
+  for that whole window (issue #1948). Committing an
   accepted proposal creates the topology and then books the reservation, with
   optional per-device config push. The commit is not transactional across
   services: when a step after the topology create fails, the committer deletes
@@ -513,7 +530,10 @@ one per area; all ten areas are written.
   bucket (its own CSV section) reports reservations that carry an AI suggestion
   but no confirmed category yet, keyed by the suggestion's top category and
   drawn as a hatched bar distinct from the confirmed and unclassified bars, so
-  a suggestion never inflates the confirmed totals.
+  a suggestion never inflates the confirmed totals. An Activity through HERD section
+  sets reserved device-hours against active ones (issue #1946), a reservation released
+  or cancelled early counts only to its real end (issue #1938), and the Execution runs
+  card leaves out HERD's own health polls and device checks (issue #1937).
 - **Notifications and dispatch channels** (Shipped): durable NATS consumers turn
   reservation lifecycle and device-health events into per-user notifications. The
   in-app bell ships alongside opt-in email, chat (Slack-style), and outbound-webhook
@@ -566,6 +586,15 @@ one per area; all ten areas are written.
 - **Config service** (Shipped): zero-database web UI for configuring HERD on first
   start. Values saved through the UI take precedence over `.env`; an auto-bootstrapped
   config file stays subordinate, so pure-`.env` setups behave unchanged.
+- **Schema upgrade at start** (Shipped, issue #1349): each database service brings its
+  schema to its release's Alembic head when it starts, before it answers any request,
+  and refuses a schema a newer release migrated, so an upgrade is `git pull` then
+  `make prod`; `DB_MIGRATE_ON_START=false` turns this off. See
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#upgrade-path).
+- **First start and extra stacks** (Shipped): `make init` (issue #1310)
+  creates `.env` and generates the values a first start needs, and every host port a
+  stack publishes is a setting, so `make stack-up` runs an isolated second stack on
+  ports of its own.
 
 ## Integration
 

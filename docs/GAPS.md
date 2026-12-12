@@ -121,10 +121,10 @@ unsaved-routing-changes warning). `TopologyEditorPage.tsx` itself is now at 96.7
   state on a 503 and the empty-range message. Calendar rendering, month navigation,
   and reservation-click handling are still untested.
 
-Measured frontend coverage at the v0.7.0 release gate is 94.43% lines (92.99% statements, 86.15% branches, 92.28% functions; 2,030 tests, 166 test files).
-Measured backend line coverage at the same gate is 97.0% (24,625 statements, 741 missed), with every service at 95% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
+Measured frontend coverage at the v0.8.0 release gate is 97.59% lines (96.19% statements, 93.22% branches, 95.27% functions; 9,282 tests, 281 test files).
+Measured backend line coverage at the same gate is 97.2% (36,566 statements, 1,016 missed), with every service at 91.6% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
 Suite sizes the README carried until 2026-12-07, last counted on 2026-11-30: over 22,000 backend unit tests across the 13 backend suites and the repo-root suite, over 3,500 frontend tests, 364 cross-service integration tests, and 373 end-to-end browser tests across Selenium and Playwright.
-The per-file percentages below date from the 2026-09-09 refresh and were not re-measured for v0.7.0.
+The per-file percentages below date from the 2026-09-09 refresh and were not re-measured for v0.7.0 or v0.8.0.
 The files below 85% lines, all predating v0.2.0, grouped by area with a note on
 what a test would still need to cover:
 
@@ -198,9 +198,9 @@ clients have a suite but stay below 85% lines on error and edge-case branches:
 
 ## E2E
 
-`tests/e2e/` has 74 test files and 232 tests across Selenium and Playwright (the
+`tests/e2e/` has 91 test files and 450 tests across Selenium and Playwright (the
 three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and
-skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 passed, 63 skipped, 1 failed; the v0.7.0 release gate ran 206: 148 passed and 58 skipped unseeded, 202 passed and 4 exempt skips seeded; see README.md's Testing section; since issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass the whole suite, docs/specs/TESTING.md). Remaining UI gaps:
+skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 passed, 63 skipped, 1 failed; the v0.7.0 release gate ran 206: 148 passed and 58 skipped unseeded, 202 passed and 4 exempt skips seeded; the v0.8.0 release gate ran the 11 tests marked for the empty stack unseeded, all passed, and 443 passed and 7 exempt skips seeded; see README.md's Testing section; since issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass the whole suite, docs/specs/TESTING.md). Remaining UI gaps:
 
 - [HIGH] AI Generate generate-to-commit flow. `tests/e2e/test_ai_generate_dialog.py`
   covers opening the dialog, the empty-prompt disabled state, and escape-to-close,
