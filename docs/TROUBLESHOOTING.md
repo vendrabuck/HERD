@@ -4,7 +4,7 @@ Common failure modes and how to diagnose them. Organized by what the user sees.
 
 ## Login and setup
 
-### Login form inputs are disabled with a "not configured" banner
+### Login form inputs are disabled with "System requires initial configuration. Click the wrench icon to set up HERD."
 
 `config.json` has not been written to the `herd-config` volume, so the login page is gating behind the setup flow. Two fixes:
 
@@ -481,9 +481,9 @@ A `PENDING` reservation activates automatically when its start time passes. If i
 
 ## Topology editor
 
-### Can't drop the device on the canvas
+### `Cannot connect PHYSICAL and CLOUD devices: topology types must match`
 
-You're mixing `PHYSICAL` and `CLOUD` devices. Start a separate topology for the other topology type.
+You connected a `PHYSICAL` device to a `CLOUD` one (the toast names the two types in the order you connected them). The canvas places both kinds, but it refuses to connect them, and a booking that mixes them is refused with `All devices must share the same topology type`. Remove one kind from the topology and start a separate topology for it.
 
 ### L1 edge shows red "no path"
 
@@ -538,9 +538,9 @@ The LLM produced a `config` key that isn't on the allowlist (`vlan`, `ip`, `host
 
 See [AI_GENERATE.md](AI_GENERATE.md#device-configs-the-allowlist).
 
-### `config_results` rows show `status: failed, error: admin required`
+### `Topology created, but N device configs failed to apply`
 
-The `/execute` endpoint requires admin for most actions, but allows a non-admin to run the `configure` action when they hold an ACL `manage` grant on the device. A non-admin commit with `apply_configs=true` that lacks `manage` on a device will see a failed config row for it. This is by design: the topology and reservation are still created successfully; only the config step failed.
+The commit toast says how many device configs failed; each failed `config_results` row carries `status: failed`, and a missing grant reads `error: Admin access or device manage grant required`. The `/execute` endpoint requires admin for most actions, but allows a non-admin to run the `configure` action when they hold an ACL `manage` grant on the device. A non-admin commit with `apply_configs=true` that lacks `manage` on a device will see a failed config row for it. This is by design: the topology and reservation are still created successfully; only the config step failed.
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
 
