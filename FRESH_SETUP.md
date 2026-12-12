@@ -115,7 +115,7 @@ make up
 This runs `docker compose up --build -d` which:
 - Builds all service images (config, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend) and the restarter's
 - Starts PostgreSQL 16, NATS JetStream, the socket proxy, Traefik, and all application containers
-- Each service auto-creates its database tables on startup via SQLAlchemy `create_all`
+- Each database service creates its tables on a fresh volume and, on an existing one, upgrades its schema to the release's Alembic head at start
 - The auth service seeds the superadmin account on first startup
 
 Dev mode (default `make up`) mounts source directories and enables `--reload` via `docker-compose.override.yml`.
@@ -131,7 +131,7 @@ make prod
 docker compose ps
 ```
 
-All containers should show `(healthy)`. Expect 18 services:
+All containers except Traefik, which has no healthcheck, should show `(healthy)`. Expect 18 services:
 postgres, nats, socket-proxy, traefik, config, restarter, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend.
 
 Check logs if any service is unhealthy:

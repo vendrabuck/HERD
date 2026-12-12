@@ -271,7 +271,9 @@ one per area; all ten areas are written.
 - **Activity through HERD and the long-running declaration** (Shipped, issues #1943,
   #1944, and #1946): a reservation's Details tab shows its owner and admins its
   reserved device-hours against those in which an action through HERD touched one of
-  its devices (`<A> of <R> h`); sessions opened directly on a device are not seen, and
+  its devices (`<A> of <R> device-hours had activity through HERD`; the reservations
+  list's Activity column shows `<A> of <R> h`); sessions opened directly on a device are
+  not seen, and
   HERD's own health polls, device checks, wiring runs, and recipe steps never count. The
   holder of a `PENDING` or `ACTIVE` reservation can declare a long-running test, with an
   optional note, and clear it again; the declaration changes neither the window nor the
