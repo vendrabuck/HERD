@@ -65,16 +65,16 @@
     <p class="sectitle">Opening the editor</p>
     <p>Click <b>Topology</b> in the nav, then either pick a saved topology or hit <b>New Topology</b>, give the new one a name in the dialog that opens, and click <b>Create</b>. Either way you land on a dotted canvas with a floating palette in the corner and a toolbar across the top.</p>
 
-    <p>The <b>Topology</b> tab lands you on the <b>Topologies</b> list first, with the total beside the heading, the <b>Export JSON</b>, <b>Export CSV</b>, <b>Import</b>, and <b>New Topology</b> buttons at the right, a left filter panel, and the table beside it. On a narrow window the panel stacks above the table. Click a row to open that topology in the editor.</p>
+    <p>The <b>Topology</b> tab lands you on the <b>Topologies</b> list first, with the total beside the heading, the <b>Export JSON</b>, <b>Export CSV</b>, <b>Import</b>, <b>Topology templates</b>, and <b>New Topology</b> controls at the right, a left filter panel, and the table beside it. On a narrow window the panel stacks above the table. Click a row to open that topology in the editor.</p>
 
     <figure class="shot">
       <div class="shot-frame">
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">Sara Kim</span><a>Logout</a></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">Sara Kim</span><a>Logout</a></span></div>
             <div class="hd-body">
-              <div class="hd-h1" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">Topologies <span style="font-size:13px;font-weight:400;color:var(--gray-400);margin-right:auto;">(3)</span><span style="display:inline-flex;gap:8px;"><span class="hd-btn secondary sm">Export JSON</span><span class="hd-btn secondary sm">Export CSV</span><span class="hd-btn primary sm">Import</span><span class="hd-btn primary sm" data-anno="1" data-anno-pin="t" data-anno-arrow>New Topology</span></span></div>
+              <div class="hd-h1" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">Topologies <span style="font-size:13px;font-weight:400;color:var(--gray-400);margin-right:auto;">(3)</span><span style="display:inline-flex;gap:8px;"><span class="hd-btn secondary sm">Export JSON</span><span class="hd-btn secondary sm">Export CSV</span><span class="hd-btn primary sm">Import</span><span class="hd-btn secondary sm">Topology templates</span><span class="hd-btn primary sm" data-anno="1" data-anno-pin="t" data-anno-arrow>New Topology</span></span></div>
               <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start;">
                 <div class="hd-card" style="flex:0 0 240px;max-width:100%;padding:12px 14px;" data-anno="2" data-anno-pin="b" data-anno-arrow data-anno-color="blue">
                   <div class="hd-field"><label class="hd-label">Search topologies</label><div class="hd-input" style="color:var(--gray-400);">Search by name...</div></div>
@@ -112,7 +112,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>New Topology.</b> Opens a dialog titled <b>New Topology</b> with a <b>Name</b> field (placeholder "My Lab Topology") and <b>Create</b>; the editor opens on a blank canvas once you create it. The three buttons to its left export every topology, not only the rows the search and Owner filter show, as JSON or CSV, and import a file; see <a href="admin-equipment.html#bulk">bulk import and export</a>.</li>
+      <li><b>New Topology.</b> Opens a dialog titled <b>New Topology</b> with a <b>Name</b> field (placeholder "My Lab Topology") and <b>Create</b>; the editor opens on a blank canvas once you create it. The <b>Topology templates</b> link to its left opens the <a href="#reuse">templates page</a>; the three buttons left of that export every topology, not only the rows the search and Owner filter show, as JSON or CSV, and import a file; see <a href="admin-equipment.html#bulk">bulk import and export</a>.</li>
       <li><b>The filter panel.</b> <b>Search topologies</b> (placeholder "Search by name...") matches anywhere in the name, ignoring case. <b>Owner</b> is <b>All</b> or <b>Mine</b>. <b>Clear filters</b> appears only while a filter or search text is active. The search, the Owner choice, and the sort are saved per user and restored on your next visit; a saved value that is no longer valid falls back to the default. An empty result reads "No topologies match these filters." when a filter is on, else "No topologies yet. Create one to get started."</li>
       <li><b>Sortable headings.</b> <b>Name</b>, <b>Owner</b>, <b>Created</b>, and <b>Updated</b> sort. The first click sorts ascending, the second descending, and the third returns to the default order, most recently updated first. Changing the sort returns you to page one. The last column holds <b>Clone</b> and, on a topology you may delete, <b>Delete</b>; the row's own <b>Delete</b> asks first, in a dialog titled "Delete topology?" ("This will permanently delete this topology and its canvas data."). The header checkbox selects every row on the page (accessible name "Select all topologies on this page").</li>
       <li><b>The selection bar.</b> Tick rows and a bar above the table shows "N selected", <b>Delete selected</b>, and <b>Clear selection</b>. You can delete a topology you created; an admin or superadmin can delete any. The confirmation is titled <b>Delete Topologies</b> and counts what will run and what is skipped: "Delete 2 of the 3 selected topologies? This permanently deletes them and their canvas data and cannot be undone. 1 will be skipped: not yours." The confirm button reads "Delete 2 topologies" and the dismiss button "Keep topologies". When no ticked row qualifies, <b>Delete selected</b> is disabled and a note says "None of the selected topologies can be deleted: 2 not yours." A success toast says "Deleted 3 topologies"; with failures an error toast says "Deleted 2, failed 1", followed by the reason when every failure shares one. The selection is dropped when the page, the search, the Owner filter, or the sort changes.</li>
@@ -126,16 +126,25 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">sara.k</span></span></div>
-            <div class="hd-canvas-toolbar">
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">sara.k</span></span></div>
+            <div class="hd-canvas-toolbar" style="flex-wrap:wrap;gap:34px 10px;padding-bottom:30px;">
+              <span style="color:var(--gray-500);">Back</span>
+              <span style="font-weight:500;color:var(--gray-900);white-space:nowrap;">HA failover pair</span>
+              <span style="width:1px;height:20px;background:var(--gray-300);"></span>
               <span class="lab">Edge layer:</span>
               <span class="hd-seg" data-anno="3" data-anno-pin="b" data-anno-arrow data-anno-color="blue"><span>L1</span><span class="active">L2</span><span>L3</span></span>
-              <span class="hd-btn ai sm" data-anno="4" data-anno-pin="b" data-anno-arrow data-anno-color="blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3.5"/></svg> Use AI</span>
+              <span style="width:1px;height:20px;background:var(--gray-300);"></span>
+              <span style="display:inline-flex;align-items:center;gap:8px;" data-anno="6" data-anno-pin="b" data-anno-arrow data-anno-color="blue"><span class="hd-btn secondary sm" style="white-space:nowrap;">Quick connect</span><span class="hd-btn secondary sm" style="white-space:nowrap;">Connect selected</span><span style="font-size:12px;color:var(--gray-500);max-width:150px;line-height:1.2;">Connects fw-edge-01 to fw-edge-02</span></span>
+              <span style="flex-basis:100%;height:0;"></span>
               <span style="flex:1"></span>
-              <span class="hd-btn ghost sm" data-anno="5" data-anno-pin="b" data-anno-arrow>Reserve Topology (2)</span>
-              <span class="hd-btn danger sm">Clear canvas</span>
+              <span style="color:#9333ea;white-space:nowrap;" data-anno="4" data-anno-pin="b" data-anno-arrow>Use AI</span>
+              <span style="color:var(--blue-600);white-space:nowrap;" data-anno="5" data-anno-pin="b" data-anno-arrow data-anno-color="blue">Reserve Topology (5 devices)</span>
+              <span style="display:inline-flex;align-items:center;gap:8px;" data-anno="7" data-anno-pin="b" data-anno-arrow><span class="hd-input" style="width:200px;padding:4px 8px;font-size:13px;color:var(--gray-400);white-space:nowrap;">Describe this change (optional)</span><span style="color:#16a34a;">Save</span></span>
+              <span style="color:var(--gray-700);" data-anno="8" data-anno-pin="b" data-anno-arrow data-anno-color="blue">History</span>
+              <span style="color:var(--gray-700);white-space:nowrap;">Save as Template</span>
+              <span style="color:#dc2626;white-space:nowrap;">Clear canvas</span>
             </div>
-            <div class="hd-canvas">
+            <div class="hd-canvas" style="height:640px;">
               <script type="application/json" class="hd-edges">
                 [{"from":"#tn1","to":"#tn3","layer":"l2"},
                  {"from":"#tn2","to":"#tn3","layer":"l2"},
@@ -146,29 +155,29 @@
                 <div class="ph">Equipment <span class="min">&minus;</span></div>
                 <div class="pbody">
                   <div class="psearch">Search&hellip;</div>
-                  <div class="hd-pdev"><span class="gl"></span><div><div class="pn">dut-server-14</div><div class="pt">Dell R760</div></div></div>
                   <div class="hd-pdev"><span class="gl"></span><div><div class="pn">traffic-gen-03</div><div class="pt">Ixia XGS12</div></div></div>
+                  <div class="hd-pdev"><span class="gl"></span><div><div class="pn">lb-test-02</div><div class="pt">F5 BIG-IP i5800</div></div></div>
                 </div>
               </div>
-              <div class="hd-node sel" id="tn1" style="left:255px;top:60px;" data-anno="2" data-anno-pin="t" data-anno-arrow>
+              <div class="hd-node sel" id="tn1" style="left:245px;top:20px;" data-anno="2" data-anno-pin="t" data-anno-arrow>
                 <span class="handle r"></span><div class="gl"></div><div class="nm">fw-edge-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Palo PA-460</div>
               </div>
-              <div class="hd-node sel" id="tn2" style="left:255px;top:300px;">
+              <div class="hd-node sel" id="tn2" style="left:245px;top:380px;">
                 <span class="handle r"></span><div class="gl"></div><div class="nm">fw-edge-02</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Palo PA-460</div>
               </div>
-              <div class="hd-node" id="tn3" style="left:460px;top:180px;">
-                <span class="handle l"></span><span class="handle r"></span><div class="gl"></div><div class="nm">l1-patch-mux</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">MRV L1 Switch</div>
+              <div class="hd-node" id="tn3" style="left:490px;top:200px;">
+                <span class="handle l"></span><span class="handle r"></span><div class="gl"></div><div class="nm">core-rtr-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Juniper MX204</div>
               </div>
-              <div class="hd-node" id="tn4" style="left:665px;top:60px;">
-                <span class="handle l"></span><span class="handle b"></span><div class="gl"></div><div class="nm">leaf-sw-09</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Arista 7050X</div>
+              <div class="hd-node" id="tn4" style="left:690px;top:20px;">
+                <span class="handle l"></span><span class="handle b"></span><div class="gl"></div><div class="nm">app-server-07</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
               </div>
-              <div class="hd-node" id="tn5" style="left:665px;top:300px;">
+              <div class="hd-node" id="tn5" style="left:690px;top:380px;">
                 <span class="handle t"></span><div class="gl"></div><div class="nm">dut-server-14</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
               </div>
-              <span class="hd-elabel" style="left:360px;top:108px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-0</span></span>
-              <span class="hd-elabel" style="left:360px;top:255px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-1</span></span>
-              <span class="hd-elabel" style="left:600px;top:120px;"><span class="layer l1">L1</span><span class="hops">2 hops</span></span>
-              <span class="hd-elabel" style="left:739px;top:255px;"><span class="layer l3">L3</span><span class="hops">1 hop</span></span>
+              <span class="hd-elabel" style="left:442px;top:176px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-0</span></span>
+              <span class="hd-elabel" style="left:442px;top:356px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-1</span></span>
+              <span class="hd-elabel" style="left:665px;top:176px;"><span class="layer l1">L1</span><span class="hops">2 hops</span></span>
+              <span class="hd-elabel" style="left:765px;top:266px;"><span class="layer l3">L3</span><span class="hops">1 hop</span></span>
               <div class="hd-zoom"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></span><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg></span></div>
               <div class="hd-minimap"></div>
             </div>
@@ -183,15 +192,19 @@
       <li><b>A device node.</b> One piece of equipment on the canvas. A yellow ring means it's selected. A saved node that carries no device at all draws as a dashed grey box reading <b>Unknown device</b> and <b>No device on this node</b>. A new connection to it is refused with the toast "This node has no device: remove it or replace it with a device from the browser".</li>
       <li><b>Edge-layer switch (L1 / L2 / L3).</b> Sets which layer new connections are drawn at, and which layer's edges are highlighted.</li>
       <li><b>Use AI.</b> Describe a lab and let the AI propose the wiring. Only appears if your admin enabled it &mdash; see the <a href="user-ai.html">AI guide</a>.</li>
-      <li><b>Reserve Topology.</b> Turns this diagram into a reservation. Disabled while any edge is red.</li>
+      <li><b>Reserve Topology.</b> Turns this diagram into a reservation; the parentheses count the devices on the canvas. Disabled while any edge is red.</li>
+      <li><b>Quick connect and Connect selected.</b> Quick connect switches line drawing to a compact popover; Connect selected opens the wiring dialog for two selected nodes, and the note beside it says which pair it will connect or why it can't. See <a href="#connect">Drawing connections</a>.</li>
+      <li><b>Save, with its description field.</b> Saves the canvas as a new version; the field to its left takes an optional change description. See <a href="#save">Saving &amp; history</a>. <b>Save as Template</b>, two controls to the right, is covered under <a href="#reuse">Cloning &amp; templates</a>.</li>
+      <li><b>History.</b> Opens the version history sidebar.</li>
     </ol>
 
     <h2 class="sec" id="palette">Your parts bin</h2>
     <p class="sectitle">The equipment palette</p>
     <p>The floating panel in the corner lists every DUT (Management-type device) you can see. Drag it by its title bar; collapse it with the <code>&minus;</code>.</p>
     <ul class="list">
-      <li><b>Only DUTs appear here.</b> Infrastructure switches (L1/L2/L3) are wired in automatically by the routing system &mdash; you never drag them by hand.</li>
+      <li><b>Only DUTs appear here.</b> Infrastructure switches (L1/L2/L3) are wired in automatically by the routing system: you never drag them by hand. A switch can still reach a canvas another way: an <a href="admin-equipment.html#bulk">imported</a> topology file that names it, or a topology template whose role you map to it with <b>Use</b> (that picker lists every device you can see, not only DUTs).</li>
       <li><b>Already-reserved exclusive devices are shown</b> by default. Flip <b>Show reserved resources</b> off to hide them.</li>
+      <li><b>Only an AVAILABLE device can be added.</b> A device whose status is anything else (RESERVED, OFFLINE, MAINTENANCE) shows dimmed with the tooltip "Not available: &lt;status&gt;", and both the drag and its <kbd>+</kbd> button refuse it.</li>
       <li><b>Devices already on the canvas disappear</b> from the palette. Delete a node and it comes back.</li>
       <li><b>Search</b> matches the device name (a case-insensitive substring match); it does not search field values.</li>
     </ul>
@@ -228,7 +241,7 @@
               <span class="lab">Edge layer:</span>
               <span class="hd-seg"><span>L1</span><span class="active">L2</span><span>L3</span></span>
               <span style="flex:1"></span>
-              <span class="hd-btn ghost sm" data-anno="4" data-anno-pin="b" data-anno-arrow>Reserve Topology (1)</span>
+              <span class="hd-btn ghost sm" data-anno="4" data-anno-pin="b" data-anno-arrow>Reserve Topology (1 device)</span>
               <span class="hd-btn danger sm">Clear canvas</span>
             </div>
             <div class="hd-canvas" style="height:400px;">
@@ -264,10 +277,10 @@
     </figure>
 
     <ol class="legend">
-      <li><b>Dynamic templates.</b> A collapsible section at the bottom of the palette. It only appears when at least one dynamic template exists; each card wears a <b>DYN</b> chip and drags like any device.</li>
+      <li><b>Dynamic templates.</b> A collapsible section below the device list, above <a href="#elements">Network elements</a>. It only appears when at least one dynamic template exists; each card wears a <b>DYN</b> chip and drags like any device.</li>
       <li><b>The placeholder node.</b> Dashed purple with a <b>DYNAMIC</b> tag. It has no inventory device behind it, takes no cabling, and is never saved with the topology.</li>
       <li><b>Instances.</b> Edit the count right on the node &mdash; one placeholder can stand for up to 50 instances.</li>
-      <li><b>Reserve Topology.</b> The count in parentheses is real devices only; placeholders travel separately as dynamic requests, prefilled in the next dialog.</li>
+      <li><b>Reserve Topology.</b> The count in parentheses is real devices only ("1 device" here); placeholders travel separately as dynamic requests, prefilled in the next dialog.</li>
     </ol>
 
     <p>Hit <b>Reserve Topology</b> and the reservation dialog opens with the placeholders already converted into a <b>Dynamic instances</b> block:</p>
@@ -332,7 +345,7 @@
 
     <h2 class="sec" id="connect">Wiring it up</h2>
     <p class="sectitle">Drawing connections</p>
-    <p>Drag from one device's handle (the little dot on its edge) to another's. The <b>wiring dialog</b> opens: source ports in a column on the left, target ports in a column on the right, an open wiring area between them. Wire any number of port pairs in one session instead of one round trip per connection. The cabling records your edges validate against are listed under <b>Administration &rarr; Connections</b>, visibility-filtered for non-admins; see <a href="admin-equipment.html#cabling">the cabling page</a>.</p>
+    <p>Drag from one device's handle (the little dot on its edge) to another's. The <b>wiring dialog</b> opens: source ports in a column on the left, target ports in a column on the right, an open wiring area between them. Wire any number of port pairs in one session instead of one round trip per connection. An admin can see the cabling records your edges validate against under <b>Administration</b>, <b>Connections</b> <span class="badge admin-only">admin only</span>; see <a href="admin-equipment.html#cabling">the cabling page</a>.</p>
     <p>From the keyboard: Tab to the first node and press <kbd>Enter</kbd>, Tab to the second and press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Enter</kbd> on macOS), then press <b>Connect selected</b> in the toolbar. It opens the same dialog the drag would. The note beside it says why it is unavailable (for example "Select one more device to connect") or which pair it will connect. Inside the dialog, Tab to a port and press <kbd>Enter</kbd> on each side.</p>
 
     <figure class="shot">
@@ -340,7 +353,7 @@
         <div class="shot-stage">
           <div class="hd"><div class="hd-modal-bg">
             <div class="hd-modal" style="max-width:640px;">
-              <div class="mhead"><h2>Wire fw-edge-01 to l1-patch-mux</h2><span class="x">&times;</span></div>
+              <div class="mhead"><h2>Wire fw-edge-01 to core-rtr-01</h2><span class="x">&times;</span></div>
               <div class="mbody" style="display:flex; gap:12px;">
                 <div style="flex:1; min-width:0;">
                   <div class="hd-label">fw-edge-01</div>
@@ -352,12 +365,12 @@
                   <p class="hd-help">Drag from a source port to a target port, or click one then the other.</p>
                 </div>
                 <div style="flex:1; min-width:0;">
-                  <div class="hd-label">l1-patch-mux</div>
+                  <div class="hd-label">core-rtr-01</div>
                   <div class="hd-select">ge-0 <span style="color:var(--warn-fg)">no cable</span></div>
-                  <div class="hd-select" data-anno="3" data-anno-pin="t" data-anno-arrow>ge-1</div>
+                  <div class="hd-select">ge-1</div>
                 </div>
               </div>
-              <div class="mfoot"><span class="hd-btn secondary">Connect 1:1 in order</span><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Add 2 connections</span></div>
+              <div class="mfoot"><span class="hd-btn ghost">Review (2)</span><span class="hd-btn secondary" data-anno="3" data-anno-pin="t" data-anno-arrow>Connect 1:1 in order</span><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Add 2 connections</span></div>
             </div>
           </div></div>
         </div>
@@ -368,7 +381,7 @@
     <ol class="legend">
       <li><b>Port columns.</b> A free port is fully selectable; one already used, either earlier in this session or by an existing canvas edge, is grayed and tagged <code>WIRED</code>. A port with a registered physical cable is tagged <code>CABLED</code> (informational, still selectable); an uncabled one is tagged <code>no cable</code> the same way.</li>
       <li><b>Layer.</b> Sets the default for lines you draw next; each drawn line gets its own small L1/L2/L3 pill you can change or delete independently. L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from this pill.</li>
-      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides top to bottom in one click: the fast path for wiring two same-size switches straight across.</li>
+      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides top to bottom in one click: the fast path for wiring two devices with the same port layout straight across.</li>
       <li><b>Add N connections.</b> Adds every drawn line to the canvas at once. HERD immediately checks each one against the cabling graph and colours it; two or more connections between the same device pair collapse into one bundled edge with a count badge on the canvas.</li>
     </ol>
 
@@ -376,7 +389,7 @@
     <p>For a single connection, toggle <b>Quick connect</b> in the toolbar before drawing a line. It opens a compact popover instead: pick one port on each side and a layer, then <b>Connect</b>. Its <b>Open wiring dialog</b> link escalates to the full dialog for the same device pair without losing your place.</p>
 
     <p class="sectitle">Routing intent</p>
-    <p>Selecting a single device node whose device is a <b>Layer 3 Switch</b> opens a floating <b>Routing</b> panel: a table of the switch's routes (destination, next hop, interface, virtual router), an <b>Add route</b> control, and a per-row <b>Remove</b>. An <b>Import from device config</b> action copies the switch's latest config-version routes into the table; if the table already has rows, it asks to confirm before it replaces them outright. Every edit writes to the node's data the same way a position or a label does, so it rides fork commit, autosave, and restore preview with the rest of the canvas. A switch with at least one route also shows a small route-count badge on its canvas node.</p>
+    <p>Selecting a single device node whose device is a <b>Layer 3 Switch</b> opens a floating <b>Routing</b> panel. The palette never offers a switch, so such a node comes from an imported topology file or from a topology template whose role you mapped to the switch (see <a href="#palette">the palette</a>). The panel holds a table of the switch's routes (destination, next hop, interface, virtual router), an <b>Add route</b> control, and a per-row <b>Remove</b>. An <b>Import from device config</b> action copies the switch's latest config-version routes into the table; if the table already has rows, it asks to confirm before it replaces them outright. Every edit writes to the node's data the same way a position or a label does, so it rides fork commit, autosave, and restore preview with the rest of the canvas. A switch with at least one route also shows a small route-count badge on its canvas node.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -413,7 +426,7 @@
     <ol class="legend">
       <li><b>Panel header.</b> Names the selected switch. The panel opens only while exactly one Layer 3 Switch device node is selected.</li>
       <li><b>Import from device config.</b> Copies the switch's newest config version's routes into the table, leaving virtual router blank on every imported row (the device config schema has no such grouping); asks to confirm first if the table already has rows, since it replaces them outright rather than merging.</li>
-      <li><b>A per-row reason.</b> After a save or a reservation attempt finds a problem, the offending row (or the panel header, for a switch-level problem such as an unconfigured or unattached switch) shows the reason in plain words, and the switch's canvas node's route-count badge turns red.</li>
+      <li><b>A per-row reason.</b> After a save or a reservation attempt finds a problem, the offending row (or the panel header, for a switch-level problem such as an unconfigured or unattached switch) shows the reason code and its detail, as in the figure; a duplicate route instead shows amber "Duplicate of another route on this switch" and blocks nothing. A blocking reason also turns the route-count badge on the switch's canvas node red.</li>
     </ol>
 
     <p>Routing intent is checked, never assumed, at three points: saving a standalone topology that carries any routing intent runs a validation pass right after the save; saving a reservation's live-edit fork gates the save itself, refusing it outright on a problem; creating a reservation from a topology with routing intent gates the booking the same way. One reason, a duplicate route on the same switch, is informational only and never blocks anything; every other reason does.</p>
@@ -424,7 +437,7 @@
 
     <h2 class="sec" id="edges">The part everyone asks about</h2>
     <p class="sectitle">Red vs green edges</p>
-    <p>Every edge gets checked against the real physical cabling. The badge on the edge tells you the verdict. Here's the full vocabulary:</p>
+    <p>Every edge gets checked against the real physical cabling. The badge on the edge tells you the verdict. Here's the vocabulary:</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -455,6 +468,8 @@
           <tr><td><span style="color:var(--path-valid);font-weight:600;">Green + "N hops"</span></td><td>A route exists through the switch infrastructure. N is the hop count.</td><td>Nothing &mdash; you're good.</td></tr>
           <tr><td><span style="color:var(--path-error);font-weight:600;">Red + "no path"</span></td><td>No route between the two devices. They're in isolated fabrics, or switches between them are missing from inventory.</td><td>See callout below.</td></tr>
           <tr><td><span style="color:var(--path-error);font-weight:600;">Red + "uncabled port"</span></td><td>One of the chosen ports has no physical cable recorded. Beats the path check.</td><td>Pick a cabled port, or ask an admin to record the cabling.</td></tr>
+          <tr><td><span style="color:var(--path-error);font-weight:600;">Red + a reason such as "no cable path on the chosen ports"</span></td><td>Live edit only: the last draft check refused this line on the ports you chose (hover the label for the full sentence).</td><td>Re-wire it onto joined ports, or leave it: committing skips it and wires the rest; see <a href="user-live-editing.html#commit">Committing</a>.</td></tr>
+          <tr><td><span style="font-weight:600;">"added" or "removed"</span></td><td>A fork version diff is showing: the line differs between the two versions compared.</td><td>Exit the diff to see path status again.</td></tr>
           <tr><td><span style="color:var(--gray-400);font-weight:600;">No badge yet</span></td><td>The check is still resolving.</td><td>Wait a beat; it'll settle.</td></tr>
         </tbody>
       </table>
