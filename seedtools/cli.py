@@ -10,6 +10,9 @@ Subcommands:
   nos   the NOS test lab only (the retired --nos-only); --full runs the whole
         population with it layered on, which is what
         scripts/seed_nos_lab.sh --full did.
+  manual  the user manual's sample data on a seeded stack (`make seed-manual`;
+        seedtools/manual.py): the pieces its real screenshots need; --only
+        PIECE runs one. A refusal prints `seed-manual refused: <sentence>`.
 
 Every subcommand is re-runnable: the seed is get-or-create throughout, so
 existing resources are skipped, and a run stopped part way is completed by the
@@ -80,7 +83,7 @@ from .catalog import (
     SEED_USERS,
     TEMPLATE_PORT_COUNTS,
 )
-from .client import BASE, EMAIL, login
+from .client import BASE, EMAIL, login, login_as
 from .drivers import (
     _make_cisco_6509_driver_zip,
     _make_l1_driver_zip,
@@ -105,6 +108,7 @@ from .inventory import (
     get_or_create_device,
     get_or_create_template,
 )
+from .manual import STORY, ManualSeedRefused, Story, run_story
 from .nos_lab import seed_nos_lab
 from .pool import USER_POOL_SIZE, WAITS, BackgroundJob, SeedRequestError, failure_line
 from .timing import PhaseTimes
@@ -116,6 +120,17 @@ def connect() -> httpx.Client:
     """Build an httpx client already carrying a superadmin bearer token."""
     client = httpx.Client(verify=False, timeout=30.0)
     token = login(client)
+    client.headers["Authorization"] = f"Bearer {token}"
+    return client
+
+
+def connect_account(username: str) -> httpx.Client:
+    """Build an httpx client signed in as one seeded account (`seedtools.catalog`)."""
+    account = next((a for a in SEED_USERS if a["username"] == username), None)
+    if account is None:
+        raise ManualSeedRefused(f"{username} is not a seeded account (seedtools/catalog.py)")
+    client = httpx.Client(verify=False, timeout=30.0)
+    token = login_as(client, account["email"], account["password"], username)
     client.headers["Authorization"] = f"Bearer {token}"
     return client
 
@@ -693,6 +708,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run the whole population with the NOS lab layered on",
     )
+    manual = subparsers.add_parser(
+        "manual",
+        help="the user manual's sample data on a seeded stack (make seed-manual)",
+    )
+    manual.add_argument(
+        "--only",
+        action="append",
+        choices=[piece.name for piece in STORY],
+        metavar="PIECE",
+        help=f"run only this piece (one of: {', '.join(p.name for p in STORY)}); repeatable",
+    )
     return parser
 
 
@@ -702,6 +728,7 @@ SUBCOMMAND_PHASES = {
     "acl": "ACL Test Fixtures",
     "frr": "FRR live-config demo",
     "nos": "NOS test lab",
+    "manual": "Manual sample data",
 }
 
 
@@ -710,7 +737,9 @@ def main(argv: list[str] | None = None) -> int:
 
     A SeedRequestError ends the run with one line on stderr (`failure_line`): the
     phase (the subcommand's own name outside `full`), how much was left undone,
-    the method, the route, and the status. Any other exception propagates.
+    the method, the route, and the status. A ManualSeedRefused (the `manual`
+    subcommand's plain refusals, seedtools/manual.py) ends it with
+    `seed-manual refused: <sentence>` on stderr. Any other exception propagates.
     """
     # One line at a time even into a pipe (make, CI), so every line of the log
     # carries the time it was printed at (issue #1307).
@@ -719,6 +748,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         _dispatch(args)
+    except ManualSeedRefused as exc:
+        sys.stdout.flush()
+        print(f"seed-manual refused: {exc}", file=sys.stderr)
+        return 1
     except SeedRequestError as exc:
         if exc.phase is None:
             login = exc.route.endswith("/auth/login")
@@ -776,6 +809,14 @@ def _dispatch(args: argparse.Namespace) -> None:
         else:
             print(f"Seeding {BASE} with the NOS test lab as {EMAIL}")
             seed_nos_lab(connect())
+        return
+
+    if command == "manual":
+        print(f"Adding the manual's sample data to {BASE} as {EMAIL}")
+        lines = run_story(Story(connect(), connect_account), only=args.only)
+        print(f"\nDone. {len(lines)} piece(s) of the manual's sample data:")
+        for line in lines:
+            print(f"  {line}")
         return
 
     raise AssertionError(f"unhandled subcommand {command!r}")  # pragma: no cover

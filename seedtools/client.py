@@ -137,8 +137,14 @@ def fetch_all_items(
 def login(client: httpx.Client) -> str:
     """Log in as the seed's account; a refusal raises SeedRequestError (route and
     status only: the body of a refused login can echo what was sent)."""
-    body = {"email": EMAIL, "password": PASSWORD}
+    return login_as(client, EMAIL, PASSWORD, EMAIL)
+
+
+def login_as(client: httpx.Client, email: str, credential: str, label: str) -> str:
+    """Log in as one account and return its access token; prints `Logged in as
+    <label>`. A refusal raises SeedRequestError (route and status only)."""
+    body = {"email": email, "password": credential}
     resp = expect(client.post(f"{BASE}/auth/login", json=body), {200})
     token = resp.json()["access_token"]
-    print(f"Logged in as {EMAIL}")
+    print(f"Logged in as {label}")
     return token

@@ -66,7 +66,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from seedtools import cabling, catalog, cli, groups, inventory, pool, topologies, users
+from seedtools import cabling, catalog, cli, groups, inventory, manual, pool, topologies, users
 from seedtools import client as seed_client
 from seedtools import drivers as seed_drivers
 from seedtools.pool import SeedRequestError, failure_line, route_of
@@ -142,12 +142,28 @@ def _connect_to(stack: FakeStack, audit: Audit | None = None):
     return connect
 
 
+def _connect_account_to(stack: FakeStack, audit: Audit | None = None):
+    """`cli.connect_account` for the fake: the same sign-in, on the fake's client."""
+
+    def connect_account(username: str) -> httpx.Client:
+        account = next(a for a in cli.SEED_USERS if a["username"] == username)
+        client = stack.client()
+        if audit is not None:
+            client.event_hooks = {"request": [], "response": [audit.received]}
+        token = seed_client.login_as(client, account["email"], account["password"], username)
+        client.headers["Authorization"] = f"Bearer {token}"
+        return client
+
+    return connect_account
+
+
 def _main(
     stack: FakeStack, patch, argv: list[str] | None = None, audit: Audit | None = None
 ) -> tuple[int, str, str]:
     """`python -m seedtools <argv>` (`full` by default) against `stack`: (exit code,
     stdout, stderr)."""
     patch.setattr(cli, "connect", _connect_to(stack, audit))
+    patch.setattr(cli, "connect_account", _connect_account_to(stack, audit))
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = cli.main(argv or ["full"])
@@ -466,7 +482,9 @@ class Audited:
     """A fresh run with the FRR demo and the NOS lab on, then a rerun of it on a
     population damaged so that every repair path runs, under one Audit. The
     damage is all of a kind the rerun must repair, so it must end with the fresh
-    run's population again."""
+    run's population again. Then, on the fresh population, `manual` (the manual's
+    sample data) runs twice under the same Audit: once to book, and once after
+    `_damage_manual`, so its release, cancel, and repair paths run too."""
 
     def __init__(self) -> None:
         self.audit = Audit()
@@ -481,6 +499,10 @@ class Audited:
             self.damage = _damage(self.damaged)
             self.rerun = _main(self.damaged, patch, audit=self.audit)
             self.rerun_state = self.damaged.state()
+            patch.setattr(manual, "_sleep", lambda seconds: None)
+            self.manual_fresh = _main(stack, patch, ["manual"], audit=self.audit)
+            self.manual_damage = _damage_manual(stack)
+            self.manual_rerun = _main(stack, patch, ["manual"], audit=self.audit)
 
 
 def _device_id(stack: FakeStack, name: str) -> str:
@@ -519,13 +541,29 @@ def _damage(stack: FakeStack) -> list[str]:
     ]
 
 
+def _damage_manual(stack: FakeStack) -> list[str]:
+    """Give `manual`'s rerun a release, a cancel, and a repair to make."""
+    (booked,) = stack.reservations_with_purpose(manual.PURPOSE)
+    booked["purpose_category"] = None
+    near_end = dict(booked, id=stack.new_id(), end_time=manual.utc_now().isoformat())
+    stale = dict(booked, id=stack.new_id(), status="PENDING_PROVISION")
+    stack.reservations.update({near_end["id"]: near_end, stale["id"]: stale})
+    return ["the sample's purpose category", "a sample ending now", "a stale sample booking"]
+
+
 @pytest.fixture(scope="module")
 def audited(small_catalog) -> Audited:
     return Audited()
 
 
 def test_the_audited_runs_finish_and_the_rerun_repairs_every_damaged_row(audited):
-    assert [code for code, _out, _err in (audited.fresh, audited.rerun)] == [0, 0]
+    runs = (audited.fresh, audited.rerun, audited.manual_fresh, audited.manual_rerun)
+    assert [code for code, _out, _err in runs] == [0, 0, 0, 0], [err for *_, err in runs]
+    assert "reservation-detail: created reservation" in audited.manual_fresh[1]
+    manual_rerun = audited.manual_rerun[1]
+    assert "reservation-detail: reused reservation" in manual_rerun, audited.manual_damage
+    for line in ("Released reservation", "Cancelled reservation", "Set the purpose category"):
+        assert line in manual_rerun, line
     assert "Cancelled stale reservation" in audited.rerun[1]
     assert "Restored the admin role on 1 existing seed admin(s)" in audited.rerun[1]
     assert audited.rerun_state == audited.fresh_state, audited.damage

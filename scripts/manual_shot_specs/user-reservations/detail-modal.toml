@@ -2,11 +2,11 @@
 # (user-reservations.html, "Drilling in"). Classify now, legend item 7, is not
 # pictured: only an admin sees it, and only on a finished reservation.
 #
-# Needs a seeded ACTIVE reservation owned by user2 whose purpose is "HA failover
-# regression", with a purpose category, a long-running test declaration, and dynamic
-# requests. `make seed` books no reservation today, so this figure fails its expect
-# step until the seed supplies one (see DEVELOPMENT.md, "Real screenshots").
-
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
+# reservation-detail): user2's ACTIVE reservation with the purpose "HA failover
+# regression", a purpose category, a long-running test declaration, and two dynamic
+# instances. The first step opens that row and only an ACTIVE one: earlier runs leave
+# ended rows with the same purpose in user2's list.
 alt = "The Reservation dialog on its Details tab for an ACTIVE reservation the reader owns: the tab bar, owner, status, start, end, purpose, purpose category, the activity table, the long-running test declaration, topology, devices, dynamic instances, and the Cancel and Release buttons."
 user = "user2"
 route = "/reservations"
@@ -19,7 +19,7 @@ css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialo
 
 [[steps]]
 action = "click"
-selector = 'role=button[name=/open reservation: HA failover regression$/]'
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: HA failover regression$/]'
 
 [[steps]]
 action = "expect"

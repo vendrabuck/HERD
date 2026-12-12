@@ -224,6 +224,23 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # The manual's real screenshots against the product (scripts/manual_shots.py):
+      # `make seed-manual` adds the manual's sample data (seedtools/manual.py), then
+      # `make manual-screenshots-check` reaches every figure's state as its account and
+      # finds every pinned element, writing nothing. Red means a figure's screen drifted
+      # from its spec (a pin, step, or expect that no longer matches) or the sample data
+      # could not be made; the failing line names the figure and the selector, or the
+      # seed step and why. Fix the product or the spec, then recapture the figure with
+      # `make seed-manual manual-screenshots` and commit the image and the page.
+      # Placement: after every e2e pass, whose tests count seeded rows, and after the
+      # load test, which books reservations across the seeded inventory that this
+      # step's held devices would refuse; before Config Save and Restart, which must
+      # stay the last test step.
+      - name: Manual screenshots check (seed-manual, then manual-screenshots-check)
+        run: |
+          make seed-manual
+          make manual-screenshots-check
+
       # Save and Restart through the real restart path (issue #1326, ADR 0017): the
       # config page asks the restarter, which restarts every service that reads
       # config.json, and the test asserts the Restart Result panel lists exactly

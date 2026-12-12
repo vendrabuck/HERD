@@ -19,6 +19,19 @@ driver package replace, and the reservations (created ACTIVE). It
 is not a model of any service's validation beyond that: a device-group add does
 not take the device out of "No Pool" as inventory's does.
 
+The manual's sample data (`python -m seedtools manual`, seedtools/manual.py) is
+answered too. A sign-in returns a token naming the account's email (`t:<email>`),
+and every route sees the caller it names (an unknown email, or the client's own
+`fake` token, is the superadmin); `GET /auth/me` answers the caller. The secrets
+and hypervisors routes keep names unique (409). A reservation belongs to its
+caller, `GET /reservations/` lists the caller's own, and one booked with dynamic
+requests is born PENDING_PROVISION and turns `provision_outcome` (ACTIVE unless a
+test says otherwise) on the next read by id. Release, the purpose category, and
+the long-running declaration are kept on the row; a release or cancel of a row
+that is not live is a 409, as the service answers it. Listed devices carry
+`status` AVAILABLE and `topology_type` PHYSICAL, the values the seed's canvases
+default to, so the canvases are unchanged.
+
 `FakeStack.state()` is the seeded population with every server-made id replaced by
 the name it belongs to, so two runs compare equal exactly when they created the
 same accounts, roles, groups, memberships, devices, ports, connections, device
@@ -65,6 +78,9 @@ class FakeStack:
         self.topologies: dict[str, dict] = {}
         self.device_groups: dict[str, dict] = {}
         self.reservations: dict[str, dict] = {}
+        self.secrets: dict[str, dict] = {}
+        self.hypervisors: dict[str, dict] = {}
+        self.provision_outcome = "ACTIVE"
         self.enforce_device_group_boundaries = True
         self.requests: list[tuple[str, str]] = []
         self.in_flight = 0
@@ -88,6 +104,14 @@ class FakeStack:
             "permissions": set(),
         }
 
+    def new_id(self) -> str:
+        """A fresh id from the fake's counter, for a row a test adds by hand."""
+        with self.lock:
+            return self._id()
+
+    def reservations_with_purpose(self, purpose: str) -> list[dict]:
+        return [r for r in self.reservations.values() if r.get("purpose") == purpose]
+
     def _id(self) -> str:
         self._last_id += 1
         return str(uuid.UUID(int=self._last_id))
@@ -103,6 +127,8 @@ class FakeStack:
         "topologies",
         "device_groups",
         "reservations",
+        "secrets",
+        "hypervisors",
     )
 
     def clone(self) -> FakeStack:
@@ -111,6 +137,7 @@ class FakeStack:
             for name in self._POPULATION:
                 setattr(other, name, copy.deepcopy(getattr(self, name)))
             other._last_id = self._last_id
+            other.provision_outcome = self.provision_outcome
         return other
 
     def client(self) -> httpx.Client:
@@ -149,15 +176,19 @@ class FakeStack:
         body: object = None
         if request.headers.get("content-type", "").startswith("application/json"):
             body = json.loads(request.content or b"null")
+        caller = self._caller(request.headers.get("authorization", ""))
         for pattern, handler in self._routes:
             match = pattern.fullmatch(f"{method} {path}")
             if match:
-                return handler(body=body, query=query, raw=request.content, **match.groupdict())
+                return handler(
+                    body=body, query=query, raw=request.content, caller=caller, **match.groupdict()
+                )
         return httpx.Response(404, json={"detail": f"fake has no route {method} {path}"})
 
     def _route_table(self):
         return [
-            (r"POST /auth/login", lambda **_: httpx.Response(200, json={"access_token": "t"})),
+            (r"POST /auth/login", self._login),
+            (r"GET /auth/me", lambda caller, **_: httpx.Response(200, json=caller)),
             (r"POST /auth/register", self._register),
             (r"PUT /auth/users/(?P<uid>[^/]+)/role", self._set_role),
             (r"GET /auth/users", self._list_users),
@@ -202,6 +233,16 @@ class FakeStack:
             (r"POST /reservations/", self._create_reservation),
             (r"GET /reservations/(?P<rid>[^/]+)", self._get_reservation),
             (r"DELETE /reservations/(?P<rid>[^/]+)", self._cancel_reservation),
+            (r"PUT /reservations/(?P<rid>[^/]+)/release", self._release_reservation),
+            (r"PATCH /reservations/(?P<rid>[^/]+)/purpose-category", self._set_category),
+            (r"PUT /reservations/(?P<rid>[^/]+)/long-running", self._declare_long_running),
+            (r"POST /secrets/secrets", self._create_secret),
+            (
+                r"GET /secrets/secrets",
+                lambda **_: httpx.Response(200, json=list(self.secrets.values())),
+            ),
+            (r"POST /inventory/hypervisors", self._create_hypervisor),
+            (r"GET /inventory/hypervisors", self._list_hypervisors),
         ]
 
     @staticmethod
@@ -211,6 +252,17 @@ class FakeStack:
         return httpx.Response(200, json={"items": items[skip : skip + limit], "total": len(items)})
 
     # -- auth ----------------------------------------------------------------------
+
+    def _login(self, body, **_):
+        return httpx.Response(200, json={"access_token": f"t:{body['email']}"})
+
+    def _caller(self, authorization: str) -> dict:
+        email = authorization.removeprefix("Bearer t:")
+        if email != authorization:
+            for user in self.users.values():
+                if user["email"] == email:
+                    return user
+        return self.users["admin"]
 
     def _register(self, body, **_):
         if any(
@@ -314,7 +366,10 @@ class FakeStack:
         return httpx.Response(201, json=device)
 
     def _list_devices(self, query, **_):
-        return self._page(list(self.devices.values()), query)
+        listed = [
+            {"status": "AVAILABLE", "topology_type": "PHYSICAL", **d} for d in self.devices.values()
+        ]
+        return self._page(listed, query)
 
     def _get_device(self, did, **_):
         if did not in self.devices:
@@ -472,29 +527,102 @@ class FakeStack:
 
     # -- reservations (the FRR demo's) ------------------------------------------------
 
-    def _list_reservations(self, query, **_):
-        return self._page(list(self.reservations.values()), query)
+    def _list_reservations(self, query, caller, **_):
+        own = [r for r in self.reservations.values() if r.get("user_id") == caller["id"]]
+        return self._page(own, query)
 
-    def _create_reservation(self, body, **_):
+    def _create_reservation(self, body, caller, **_):
+        dynamic = [
+            {"id": self._id(), "template_id": d["template_id"]}
+            for d in body.get("dynamic_requests", [])
+        ]
         reservation = {
             "id": self._id(),
-            "status": "ACTIVE",
+            "user_id": caller["id"],
+            "status": "PENDING_PROVISION" if dynamic else "ACTIVE",
             "device_ids": body["device_ids"],
             "topology_id": body.get("topology_id"),
+            "purpose": body.get("purpose"),
+            "purpose_category": body.get("purpose_category"),
+            "start_time": body.get("start_time"),
+            "end_time": body.get("end_time"),
+            "dynamic_requests": dynamic,
+            "long_running_declared_at": None,
+            "long_running_note": None,
         }
         self.reservations[reservation["id"]] = reservation
         return httpx.Response(201, json=reservation)
 
-    def _get_reservation(self, rid, **_):
-        if rid not in self.reservations:
-            return httpx.Response(404, json={"detail": "Reservation not found"})
-        return httpx.Response(200, json=self.reservations[rid])
+    def _owned(self, rid: str, caller: dict) -> dict | None:
+        reservation = self.reservations.get(rid)
+        if reservation is None or reservation.get("user_id", caller["id"]) != caller["id"]:
+            return None
+        return reservation
 
-    def _cancel_reservation(self, rid, **_):
-        if rid not in self.reservations:
+    def _get_reservation(self, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
             return httpx.Response(404, json={"detail": "Reservation not found"})
-        self.reservations[rid]["status"] = "CANCELLED"
+        if reservation["status"] == "PENDING_PROVISION":
+            reservation["status"] = self.provision_outcome
+            if self.provision_outcome == "ACTIVE":
+                instances = [self._id() for _ in reservation["dynamic_requests"]]
+                reservation["device_ids"] = reservation["device_ids"] + instances
+        return httpx.Response(200, json=reservation)
+
+    def _cancel_reservation(self, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if reservation["status"] not in ("PENDING", "PENDING_PROVISION", "ACTIVE"):
+            return httpx.Response(409, json={"detail": "not live"})
+        reservation["status"] = "CANCELLED"
         return httpx.Response(204)
+
+    def _release_reservation(self, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if reservation["status"] != "ACTIVE":
+            return httpx.Response(409, json={"detail": "not active"})
+        reservation["status"] = "COMPLETED"
+        return httpx.Response(200, json=reservation)
+
+    def _set_category(self, body, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        reservation["purpose_category"] = body["purpose_category"]
+        return httpx.Response(200, json=reservation)
+
+    def _declare_long_running(self, body, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if reservation["status"] not in ("PENDING", "ACTIVE"):
+            return httpx.Response(409, json={"detail": "not pending or active"})
+        reservation["long_running_declared_at"] = "2026-12-12T00:00:00Z"
+        reservation["long_running_note"] = body["note"]
+        return httpx.Response(200, json=reservation)
+
+    # -- secrets and hypervisors (the manual's sample hypervisor) ------------------------
+
+    def _create_secret(self, body, **_):
+        if body["name"] in self.secrets:
+            return httpx.Response(409, json={"detail": "A secret with this name already exists"})
+        secret = {"id": self._id(), "name": body["name"], "type": body["type"]}
+        self.secrets[body["name"]] = secret
+        return httpx.Response(201, json=secret)
+
+    def _create_hypervisor(self, body, **_):
+        if body["name"] in self.hypervisors:
+            return httpx.Response(409, json={"detail": "exists"})
+        hypervisor = {"id": self._id(), "enabled": True, **body}
+        self.hypervisors[body["name"]] = hypervisor
+        return httpx.Response(201, json=hypervisor)
+
+    def _list_hypervisors(self, query, **_):
+        return self._page(list(self.hypervisors.values()), query)
 
     # -- the seeded population, ids replaced by names ---------------------------------
 
