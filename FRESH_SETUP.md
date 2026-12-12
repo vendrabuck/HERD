@@ -113,9 +113,9 @@ make up
 ```
 
 This runs `docker compose up --build -d` which:
-- Builds all service images (config, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend)
-- Starts PostgreSQL 16, NATS JetStream, Traefik, and all application containers
-- Each service auto-creates its database tables on startup via SQLAlchemy `create_all`
+- Builds all service images (config, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend) and the restarter's
+- Starts PostgreSQL 16, NATS JetStream, the socket proxy, Traefik, and all application containers
+- Each database service creates its tables on a fresh volume and, on an existing one, upgrades its schema to the release's Alembic head at start
 - The auth service seeds the superadmin account on first startup
 
 Dev mode (default `make up`) mounts source directories and enables `--reload` via `docker-compose.override.yml`.
@@ -131,8 +131,8 @@ make prod
 docker compose ps
 ```
 
-All containers should show `(healthy)`. Expect 17 services:
-postgres, nats, traefik, config, restarter, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend.
+All containers except Traefik, which has no healthcheck, should show `(healthy)`. Expect 18 services:
+postgres, nats, socket-proxy, traefik, config, restarter, auth, inventory, reservations, cabling, acl, execution, ai-orchestrator, user-profile, notifications, integration, secrets, frontend.
 
 Check logs if any service is unhealthy:
 
@@ -193,7 +193,7 @@ make format             # ruff format + ruff check --fix
 ### Full validation
 
 ```bash
-make master             # full gate: uv.lock check, deps, format, lint, unit, frontend, image build, live LDAP, ephemeral-stack contract + integration + e2e, LDAP-mode stack tests, Postgres-live suites
+make master             # full gate: uv.lock check, deps, format, lint, unit, frontend, image build, live LDAP, live OIDC, ephemeral-stack contract + integration + e2e, LDAP-mode and OIDC-mode stack tests, Postgres-live suites
 ```
 
 ### Frontend dev server

@@ -134,8 +134,9 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
   #38), either via sync-now or the background interval loop, and an
   unmapped group still needs manual HERD group assignment; a
   directory-locked account fails with the generic auth error (no lockout
-  detail leaked); referrals either work or fail closed with a clean 503,
-  never a hang.
+  detail leaked); a referral is never followed: login answers the 503
+  `Directory unavailable, credentials not checked` (the 401 `Invalid
+  credentials` for a referral to the user's own bind), never a hang.
 
 ## M6. Reservation expiration at wall-clock scale
 
