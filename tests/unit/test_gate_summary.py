@@ -71,6 +71,25 @@ make's under `make everything-withsummary`, happens only when the timing falls t
 way; the signal tests accept and pin either ending there, but no test here can force
 it. Only a preload that holds make's fatal signals blocked during `wait()` (kept
 outside the repository) forces real make to end so, the outer make included.
+
+Every wait of these tests is on a condition, bounded by `DEADLINE` (a liveness bound,
+never a speed bound). A wait that gives up, and a started process still running after
+`DEADLINE` (`Started.wait`), report every process of the test still running, one row
+each by pid: its parent, state, pending, blocked, ignored, and caught signals, its
+voluntary and involuntary context switches, where in the kernel it sleeps (`?` when
+that cannot be read), and its command line, each argument cut to its first 80
+characters (then `...`) and quoted by `repr` unless it is made only of word characters
+and `@%+=:,./-`. The report holds two such samples 1 s apart, so an involuntary count
+that rose between them shows a process that is runnable and not getting the
+processor, and a process asleep the whole second shows no change. Then, for each
+started process, under a header naming it by the `repr` of its arguments cut to 200
+characters, come the last 4000 characters of its standard output and, under a header
+of its own, of its standard error when that went to a file of its own (not merged
+into the standard output) and is not empty; a run whose output goes to a
+pseudo-terminal shows none. The report never replaces the wait's own message: an
+error while building it is appended as `(report failed: <class>: <message>)`. Issue
+#2046: CI runs gave up on a signal test with only the wait's name; the report shows
+what each process was doing and how far the run got.
 """
 
 from __future__ import annotations
@@ -1683,24 +1702,131 @@ def wait_until(condition, what: str, deadline: float = DEADLINE) -> None:
     end = time.monotonic() + deadline
     while not condition():
         if time.monotonic() > end:
-            raise AssertionError(f"gave up after {deadline:g} s waiting for {what}")
+            raise AssertionError(f"gave up after {deadline:g} s waiting for {what}\n{_report()}")
         time.sleep(0.02)
+
+
+# The /proc/<pid>/status fields a stuck run is read by: what the process is doing, the
+# signals pending for it (its own and its group's), blocked, ignored, and caught, and
+# how often it has slept and been preempted. A report reads them twice, 1 s apart
+# (`_SAMPLE_GAP`), so an involuntary count that rose between the two samples shows a
+# process that is runnable and not getting the processor, and a process asleep the
+# whole second shows no change.
+_STATUS_FIELDS = (
+    "PPid",
+    "State",
+    "SigPnd",
+    "ShdPnd",
+    "SigBlk",
+    "SigIgn",
+    "SigCgt",
+    "voluntary_ctxt_switches",
+    "nonvoluntary_ctxt_switches",
+)
+# The tail of each started process's output that a report shows.
+_OUTPUT_TAIL = 4000
+# The seconds between a report's two samples of the same processes.
+_SAMPLE_GAP = 1.0
+# Where a process's kernel wait channel is read (a test points it at a file that
+# cannot be read).
+_WCHAN_PATH = "/proc/{pid}/wchan"
+
+
+def _shown(word: str) -> str:
+    """An argument as a row shows it: as it is when it holds only characters a shell
+    word needs no quoting for, else quoted by `repr` (so a newline cannot end the row),
+    and cut to its first 80 characters with `...` (the stand-ins pass their Python
+    source as one argument)."""
+    if len(word) > 80:
+        word = word[:80] + "..."
+    return word if re.fullmatch(r"[\w@%+=:,./-]+", word) else repr(word)
+
+
+def _process_row(pid: int, token: str) -> str | None:
+    """One line on a process: its pid, the `_STATUS_FIELDS`, where in the kernel it
+    sleeps (`wchan`, `?` when it cannot be read), and its command line (`_shown`);
+    None for a process gone meanwhile, or for a pid that no longer holds the test's
+    marker once read (a pid reused between the listing and the reads)."""
+    try:
+        # A process name can hold bytes that are not UTF-8.
+        status = Path(f"/proc/{pid}/status").read_bytes().decode("utf-8", errors="replace")
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    try:
+        wchan = Path(_WCHAN_PATH.format(pid=pid)).read_text(errors="replace").strip() or "-"
+    except OSError:
+        wchan = "?"
+    if not _holds_marker(pid, token):
+        return None
+    fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
+    values = " ".join(f"{name}={fields.get(name, '?').strip()}" for name in _STATUS_FIELDS)
+    # The command line ends with a NUL, so the last piece is empty. A zombie's command
+    # line is empty, but so is its environment, so the marker scan never lists one and
+    # the check above drops a process that died after the listing.
+    words = [_shown(arg.decode("utf-8", errors="replace")) for arg in argv[:-1]]
+    return f"{pid} {values} wchan={wchan} {' '.join(words) or '(no command line)'}"
+
+
+def _process_table(token: str) -> str:
+    """Every process of a test still running, one `_process_row` each, by pid."""
+    rows = [row for pid in sorted(_marked_processes(token)) if (row := _process_row(pid, token))]
+    return "\n".join(rows) if rows else "(none)"
+
+
+# The Processes of the tests running now, so a wait that gives up can report them.
+_LIVE: list[Processes] = []
+
+
+def _live_state() -> str:
+    """What a wait that gives up reports, for each Processes of the running test: its
+    processes still running (`_process_table`), the same processes again `_SAMPLE_GAP`
+    seconds later, then the tail of each started process's standard output and, when
+    not empty, of its standard error, so a CI failure tells a process starved of CPU
+    from one asleep on a state that never came, and shows how far the run got (issue
+    #2046)."""
+    live = list(_LIVE)
+    first = [_process_table(started.token) for started in live]
+    if live:
+        time.sleep(_SAMPLE_GAP)
+    parts = []
+    for started, table in zip(live, first, strict=True):
+        parts.append(f"processes still running:\n{table}")
+        later = _process_table(started.token)
+        parts.append(f"the same processes {_SAMPLE_GAP:g} s later:\n{later}")
+        for run in started.started:
+            parts.append(f"output of {run.proc.args!r:.200}:\n{run.text()[-_OUTPUT_TAIL:]}")
+            if run.err.exists() and (err := run.err.read_bytes()):
+                tail = err.decode("utf-8", errors="replace")[-_OUTPUT_TAIL:]
+                parts.append(f"standard error of {run.proc.args!r:.200}:\n{tail}")
+    return "\n\n".join(parts)
+
+
+def _report() -> str:
+    """`_live_state`, or, when it raises, a line naming the exception: the report
+    never replaces the message of the wait that gave up."""
+    try:
+        return _live_state()
+    except Exception as error:
+        return f"(report failed: {type(error).__name__}: {error})"
+
+
+def _holds_marker(pid: int, token: str) -> bool:
+    """Whether the process's environment holds this test's marker."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as environ:
+            return f"{_MARKER}={token}".encode() in environ.read().split(b"\0")
+    except OSError:
+        return False
 
 
 def _marked_processes(token: str) -> list[int]:
     """The processes whose environment holds this test's marker."""
-    needle = f"{_MARKER}={token}".encode()
-    found = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/environ", "rb") as environ:
-                if needle in environ.read().split(b"\0"):
-                    found.append(int(entry))
-        except OSError:
-            continue
-    return found
+    return [
+        int(entry)
+        for entry in os.listdir("/proc")
+        if entry.isdigit() and _holds_marker(int(entry), token)
+    ]
 
 
 @dataclass
@@ -1726,7 +1852,7 @@ class Started:
         try:
             return self.proc.wait(timeout=DEADLINE)
         except subprocess.TimeoutExpired:
-            raise AssertionError(f"still running after {DEADLINE:g} s") from None
+            raise AssertionError(f"still running after {DEADLINE:g} s\n{_report()}") from None
 
 
 class Processes:
@@ -1745,7 +1871,9 @@ class Processes:
         self.env[_MARKER] = self.token
         self.tmp_path = tmp_path
         self.popens: list[subprocess.Popen] = []
+        self.started: list[Started] = []
         self.files = []
+        _LIVE.append(self)
 
     def _file(self, name: str, mode: str):
         handle = open(self.tmp_path / name, mode)
@@ -1769,12 +1897,17 @@ class Processes:
 
         proc = subprocess.Popen(args, preexec_fn=prepare, **kwargs)
         self.popens.append(proc)
-        return Started(proc, out, err)
+        self.started.append(Started(proc, out, err))
+        return self.started[-1]
 
     def finish(self) -> None:
+        if self in _LIVE:
+            _LIVE.remove(self)
         end = time.monotonic() + DEADLINE
         while pids := _marked_processes(self.token):
-            assert time.monotonic() < end, f"processes left running: {pids}"
+            assert time.monotonic() < end, (
+                f"processes left running: {pids}\n{_process_table(self.token)}"
+            )
             for pid in pids:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -1799,6 +1932,257 @@ def processes(tmp_path):
         yield started
     finally:
         started.finish()
+
+
+# --- What a wait that gives up reports (issue #2046) ----------------------------------
+
+
+def _a_shell_waiting_on_a_sleep(processes: Processes) -> tuple[Started, int, int]:
+    """A shell that prints a line, then waits on a `sleep 300`: (the run, the shell's
+    pid, the sleep's pid), once both are asleep, the shell in `wait` and the sleep in
+    its timer (a process just started or just back from `vfork` can still be runnable)."""
+    run = processes.start(["/bin/sh", "-c", "echo before the wait; sleep 300; echo after"])
+    run.wait_for("before the wait")
+    wait_until(lambda: _running(processes.token, "sleep", "300"), "the sleep")
+    (sleep,) = _running_pids(processes.token, "sleep", "300")
+    shell = run.proc.pid
+    wait_until(lambda: _shell_state(shell)[0] == _shell_state(sleep)[0] == "S", "both to sleep")
+    return run, shell, sleep
+
+
+def _report_rows(report: str) -> dict[int, str]:
+    """The process rows of a report, by pid."""
+    return {int(m.group(1)): m.group(0) for m in re.finditer(r"^(\d+) PPid=.*$", report, re.M)}
+
+
+def test_a_wait_that_gives_up_reports_every_process_of_the_test_and_its_output(processes):
+    # The CI failures of issue #2046 said only `gave up after 90 s waiting for ...`:
+    # nothing told a process starved of CPU from one asleep on a state that never came.
+    run, shell, sleep = _a_shell_waiting_on_a_sleep(processes)
+    with pytest.raises(AssertionError) as caught:
+        wait_until(lambda: False, "a state that never comes", deadline=0.2)
+    report = str(caught.value)
+    assert report.startswith("gave up after 0.2 s waiting for a state that never comes\n")
+    rows = _report_rows(report)
+    assert sorted(rows) == list(rows) == sorted(_marked_processes(processes.token)), report
+    assert rows[sleep].endswith(" sleep 300"), rows
+    assert re.match(rf"{sleep} PPid={shell} State=S \(sleeping\) SigPnd=0+ ShdPnd=0+ ", rows[sleep])
+    assert rows[shell].startswith(f"{shell} PPid={os.getpid()} State=S "), rows
+    assert rows[shell].endswith(" /bin/sh -c 'echo before the wait; sleep 300; echo after'")
+    for row in rows.values():
+        # The field names in order, spelled out here: a test that looped over
+        # `_STATUS_FIELDS` would pass with a field dropped from it.
+        assert re.findall(r" (\w+)=", row) == [
+            "PPid",
+            "State",
+            "SigPnd",
+            "ShdPnd",
+            "SigBlk",
+            "SigIgn",
+            "SigCgt",
+            "voluntary_ctxt_switches",
+            "nonvoluntary_ctxt_switches",
+            "wchan",
+        ], row
+        for name in _STATUS_FIELDS:
+            assert re.search(rf" {name}=[^ ?]+ ", row), (name, row)
+    # Both sleep in the kernel, so each row names the kernel function it sleeps in.
+    for row in rows.values():
+        assert re.search(r" wchan=[a-z_][a-z0-9_.]* ", row), row
+    assert f"output of {run.proc.args!r}:\nbefore the wait\n" in report
+
+
+def test_a_process_that_ended_is_not_reported_and_a_finished_test_reports_nothing(
+    tmp_path, processes
+):
+    # The shell runs on once its sleep has died, as `sleep 301`.
+    run = processes.start(["/bin/sh", "-c", "echo before; sleep 300; exec sleep 301"])
+    wait_until(lambda: _running(processes.token, "sleep", "300"), "the first sleep")
+    (sleep,) = _running_pids(processes.token, "sleep", "300")
+    os.kill(sleep, signal.SIGKILL)
+    wait_until(lambda: _running(processes.token, "sleep", "301"), "the shell's own sleep")
+    rows = _report_rows(_live_state())
+    assert list(rows) == [run.proc.pid] and rows[run.proc.pid].endswith(" sleep 301"), rows
+    # A finished test's processes are no longer reported, so a later test's report
+    # holds only its own.
+    (tmp_path / "other").mkdir()
+    other = Processes(tmp_path / "other")
+    try:
+        other.start(["/bin/sh", "-c", "echo from the other test"]).wait()
+        assert "from the other test" in _live_state()
+    finally:
+        other.finish()
+    assert "from the other test" not in _live_state()
+    assert other not in _LIVE and processes in _LIVE
+
+
+def test_a_row_cuts_a_long_argument_and_quotes_one_a_shell_would_split(processes):
+    # The stand-ins pass their Python source as one argument; a row shows its start,
+    # quoted, so its newlines cannot end the row, and a plain word as it is.
+    code = "import time\n" + "# padding\n" * 20 + "time.sleep(300)\n"
+    run = processes.start([sys.executable, "-I", "-c", code, "plain-word_1.0"])
+    wait_until(
+        lambda: _running(processes.token, sys.executable, "-I", "-c", code, "plain-word_1.0"),
+        "the stand-in",
+    )
+    row = _process_row(run.proc.pid, processes.token)
+    assert row is not None and "\n" not in row
+    expected = f" {_shown(sys.executable)} -I -c {code[:80] + '...'!r} plain-word_1.0"
+    assert row.endswith(expected), row
+    assert _shown("x" * 80) == "x" * 80 and _shown("a b") == "'a b'" and _shown("") == "''"
+    assert _process_row(2**22 + 1, processes.token) is None  # above the largest pid Linux uses
+    # A pid that does not hold the test's marker when read (here pytest's own, as a pid
+    # reused between the listing and the reads would be) gives no row.
+    assert _process_row(os.getpid(), processes.token) is None
+
+
+def test_a_report_shows_the_last_4000_characters_of_each_output(processes):
+    long = processes.start([sys.executable, "-I", "-c", "print('a' * 5000 + 'END')"])
+    short = processes.start(["/bin/sh", "-c", "echo short"])
+    assert long.wait() == 0 and short.wait() == 0
+    report = _live_state()
+    assert f"output of {long.proc.args!r:.200}:\n{'a' * 3996}END\n" in report, report[:300]
+    assert f"output of {short.proc.args!r:.200}:\nshort\n" in report
+
+
+def test_a_run_that_outlasts_its_wait_reports_its_processes(processes, monkeypatch):
+    run, shell, sleep = _a_shell_waiting_on_a_sleep(processes)
+    monkeypatch.setattr(sys.modules[__name__], "DEADLINE", 0.2)
+    with pytest.raises(AssertionError) as caught:
+        run.wait()
+    report = str(caught.value)
+    assert report.startswith("still running after 0.2 s\n"), report
+    assert set(_report_rows(report)) == {shell, sleep}, report
+    assert f"output of {run.proc.args!r}:\nbefore the wait\n" in report, report
+
+
+def test_a_report_samples_the_processes_twice_one_second_apart(processes, monkeypatch):
+    # One sample shows a count; two show whether it rose. An involuntary count that rose
+    # between them shows a process runnable and not getting the processor.
+    run, shell, sleep = _a_shell_waiting_on_a_sleep(processes)
+    reads = []
+    real = _process_table
+
+    def table(token: str) -> str:
+        reads.append(time.monotonic())
+        return real(token)
+
+    monkeypatch.setattr(sys.modules[__name__], "_process_table", table)
+    with pytest.raises(AssertionError) as caught:
+        wait_until(lambda: False, "a state that never comes", deadline=0.2)
+    report = str(caught.value)
+    first, header, rest = report.partition("\n\nthe same processes 1 s later:\n")
+    assert header, report
+    later, _, outputs = rest.partition("\n\noutput of ")
+    assert first.startswith(
+        "gave up after 0.2 s waiting for a state that never comes\nprocesses still running:\n"
+    ), report
+    assert list(_report_rows(first)) == list(_report_rows(later)) == sorted([shell, sleep])
+    assert outputs.startswith(f"{run.proc.args!r}:\nbefore the wait\n"), report
+    # Two reads of /proc, the second at least 1 s after the first: a lower bound,
+    # which `time.sleep` keeps on any host.
+    assert len(reads) == 2 and reads[1] - reads[0] >= 1.0, reads
+
+
+def test_a_process_whose_name_is_not_utf8_keeps_its_row(tmp_path, processes):
+    # A process's name is the file name it was started by, any bytes but `/`. Read as
+    # strict text, its status raised UnicodeDecodeError in place of the wait's message.
+    # The program run under that name is this Python, which runs whatever its file is
+    # called; a multi-call coreutils `sleep` picks its tool by that name and exits.
+    link = os.fsencode(tmp_path) + b"/\xff-python"
+    os.symlink(sys.executable, link)
+    code = "import time; time.sleep(300)"
+    run = processes.start([link, "-I", "-S", "-c", code])
+    cmdline = Path(f"/proc/{run.proc.pid}/cmdline")
+    wanted = b"\x00".join([link, b"-I", b"-S", b"-c", code.encode()]) + b"\x00"
+    wait_until(
+        lambda: run.proc.poll() is not None or cmdline.read_bytes() == wanted, "the stand-in"
+    )
+    assert run.proc.poll() is None, f"exited {run.proc.returncode}: {run.err.read_bytes()!r}"
+    assert b"\nName:\t\xff-python\n" in b"\n" + Path(f"/proc/{run.proc.pid}/status").read_bytes()
+    with pytest.raises(AssertionError) as caught:
+        wait_until(lambda: False, "a state that never comes", deadline=0.2)
+    report = str(caught.value)
+    assert report.startswith("gave up after 0.2 s waiting for a state that never comes\n")
+    assert "report failed" not in report, report
+    assert run.proc.poll() is None, f"exited {run.proc.returncode} before the report:\n{report}"
+    rows = _report_rows(report)
+    assert run.proc.pid in rows, report
+    shown = _shown(link.decode("utf-8", errors="replace"))
+    assert rows[run.proc.pid].endswith(f" {shown} -I -S -c {_shown(code)}"), report
+
+
+def test_a_wchan_that_cannot_be_read_shows_a_question_mark_and_keeps_the_row(
+    tmp_path, processes, monkeypatch
+):
+    run, shell, sleep = _a_shell_waiting_on_a_sleep(processes)
+    monkeypatch.setattr(
+        sys.modules[__name__], "_WCHAN_PATH", str(tmp_path / "no-such-directory" / "{pid}")
+    )
+    rows = _report_rows(_live_state())
+    assert set(rows) == {shell, sleep}, rows
+    for row in rows.values():
+        assert " wchan=? " in row and " SigCgt=" in row, row
+
+
+def test_a_report_that_raises_is_named_after_the_waits_own_message(processes, monkeypatch):
+    def broken() -> str:
+        raise RuntimeError("the report broke")
+
+    monkeypatch.setattr(sys.modules[__name__], "_live_state", broken)
+    with pytest.raises(AssertionError) as caught:
+        wait_until(lambda: False, "a state that never comes", deadline=0.2)
+    assert str(caught.value) == (
+        "gave up after 0.2 s waiting for a state that never comes\n"
+        "(report failed: RuntimeError: the report broke)"
+    )
+    run = processes.start(["sleep", "300"])
+    monkeypatch.setattr(sys.modules[__name__], "DEADLINE", 0.2)
+    with pytest.raises(AssertionError) as caught:
+        run.wait()
+    assert str(caught.value) == (
+        "still running after 0.2 s\n(report failed: RuntimeError: the report broke)"
+    )
+
+
+def test_a_row_shows_an_argument_that_is_not_utf8_with_the_replacement_character(processes):
+    run = processes.start([sys.executable, "-I", "-c", "import time; time.sleep(300)", b"\xff-arg"])
+    cmdline = Path(f"/proc/{run.proc.pid}/cmdline")
+    wait_until(lambda: cmdline.read_bytes().endswith(b"\x00\xff-arg\x00"), "the stand-in")
+    row = _process_row(run.proc.pid, processes.token)
+    assert row is not None and row.endswith(" 'import time; time.sleep(300)' '\ufffd-arg'"), row
+
+
+def test_a_report_shows_standard_error_unless_empty_and_cuts_each_header(processes):
+    code = "import sys; print('out'); sys.stderr.write('e' * 5000 + 'ERR END\\n')"
+    noisy = processes.start([sys.executable, "-I", "-c", code, "x" * 300])
+    merged = processes.start(
+        [sys.executable, "-I", "-c", "import sys; sys.stderr.write('merged\\n')"],
+        stderr=subprocess.STDOUT,
+    )
+    quiet = processes.start(["/bin/sh", "-c", "echo quiet"])
+    master, slave = os.openpty()
+    try:
+        terminal = processes.start(
+            ["/bin/sh", "-c", "echo to the terminal; echo also >&2"], stdout=slave, stderr=slave
+        )
+        for run in (noisy, merged, quiet, terminal):
+            assert run.wait() == 0
+    finally:
+        os.close(slave)
+        os.close(master)
+    report = _live_state()
+    # Each header names the run by the `repr` of its arguments, cut to 200 characters.
+    header = repr(noisy.proc.args)[:200]
+    assert len(repr(noisy.proc.args)) > 200 and repr(noisy.proc.args)[:201] not in report
+    tail = "e" * 3992 + "ERR END\n"
+    assert f"output of {header}:\nout\n\n\nstandard error of {header}:\n{tail}" in report, report
+    assert f"output of {merged.proc.args!r}:\nmerged\n" in report
+    assert f"output of {quiet.proc.args!r}:\nquiet\n" in report
+    # A run whose output goes to a pseudo-terminal shows none (it is the last run).
+    assert report.endswith(f"output of {terminal.proc.args!r}:\n"), report
+    for run in (merged, quiet, terminal):
+        assert f"standard error of {run.proc.args!r}" not in report, report
 
 
 def _runner(*args: str) -> list[str]:
