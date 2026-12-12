@@ -176,6 +176,10 @@ hr.rule{border:none;border-top:1px solid var(--border);margin:52px 0;}
 .shot-frame .chrome .dot{width:11px;height:11px;border-radius:50%;}
 .shot-frame .chrome .addr{margin-left:8px;font-family:var(--font-mono);font-size:12px;color:var(--gray-500);}
 .shot-stage{position:relative;}
+/* a real screenshot (scripts/manual_shots.py): the image fills the stage, and each pin is
+   a transparent box at the pinned element's place, in percent, for annotate.js to ring */
+.shot-real > img{display:block;width:100%;height:auto;}
+.shot-real > .shot-pin{position:absolute;display:block;pointer-events:none;}
 .shotcap{font-size:13.5px;color:var(--gray-500);margin:11px 4px 0;text-wrap:pretty;}
 .shotcap b{color:var(--gray-700);font-weight:600;}
 
