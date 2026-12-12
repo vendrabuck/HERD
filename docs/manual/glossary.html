@@ -56,6 +56,8 @@
 
       <div id="reservation"><dt>Reservation</dt><dd>A time-boxed claim on one or more devices, optionally tied to a topology. Making one is how you say "this gear is mine for this window." <a href="user-reservations.html">Reserving &rarr;</a></dd></div>
 
+      <div id="activity-through-herd"><dt>Activity through HERD</dt><dd>How many of a reservation's booked device-hours saw at least one action taken through HERD, shown as 12 of 96 h. Sessions opened directly on a device are not seen. A holder can declare a long-running test so a busy but quiet reservation is not read as idle. <a href="user-reservations.html#detail">The detail modal &rarr;</a></dd></div>
+
       <div id="exclusive-device"><dt>Exclusive device</dt><dd>A device only one reservation can hold at a time (DUTs, individual instruments). Its status flips to <span class="badge reserved">RESERVED</span> while held. Booking it for an overlapping window fails with a conflict.</dd></div>
 
       <div id="non-exclusive-shared-device"><dt>Non-exclusive / shared device</dt><dd>Infrastructure that many reservations use at once (shared switches, fabrics). Its status never changes on reserve or release &mdash; it's plumbing everyone shares.</dd></div>
@@ -82,6 +84,10 @@
 
       <div id="role"><dt>Role</dt><dd>What you're allowed to do. <span class="badge" style="background:var(--gray-100);color:var(--gray-600)">user</span> reserves gear; <span class="badge admin-only">admin</span> manages devices, templates, groups; <span class="badge" style="background:#faf5ff;color:var(--proposal)">superadmin</span> additionally promotes/demotes other people.</dd></div>
 
+      <div id="api-token"><dt>API token</dt><dd>A credential a script or pipeline exchanges for a short-lived access token, created by an admin for an account and shown once. <a href="admin-setup.html#api-tokens">API tokens &rarr;</a></dd></div>
+
+      <div id="secret"><dt>Secret</dt><dd>A credential HERD keeps encrypted by name for its own use, such as a hypervisor's login. Its value is never shown again. <a href="admin-setup.html#secrets">Secrets &rarr;</a></dd></div>
+
       <div id="provisioning"><dt>Provisioning</dt><dd>The automatic backend work that fires when a reservation goes <span class="badge active">ACTIVE</span> &mdash; flipping exclusive devices to reserved, wiring L1 ports, setting up L2 VLANs. You don't trigger it; it just happens.</dd></div>
 
       <div id="ai-assistant"><dt>AI assistant</dt><dd>A chat on each reservation's <b>AI Assistant</b> tab that answers questions about <em>that</em> reservation by reading live data with your permissions. Read-only by default. <a href="user-assistant.html">The assistant &rarr;</a></dd></div>
@@ -94,9 +100,13 @@
 
       <div id="notification-channel"><dt>Notification channel</dt><dd>Where a notification is delivered: the always-on in-app <b>bell</b>, plus opt-in <b>email</b>, <b>chat</b> (Slack-style), and <b>webhook</b>. Outbound channels are off until you turn them on. <a href="user-notifications.html#channels">Channels &rarr;</a></dd></div>
 
+      <div id="webhook"><dt>Webhook</dt><dd>An outbound subscription that sends chosen HERD events to another system as signed POSTs, registered by an admin on the Webhooks page. Not the same as the per-user webhook notification channel. <a href="admin-setup.html#webhooks">Webhooks &rarr;</a></dd></div>
+
       <div id="reusable-topology-template"><dt>Reusable topology template</dt><dd>A named copy of a topology's saved canvas with each device replaced by a role, made with <b>Save as Template</b> in the editor and listed on the <b>Topology Templates</b> page; <b>Use</b> makes a new topology from it by picking a device for each role. <b>Cloning</b> copies any topology as a fresh editable diagram. <a href="user-topology.html#reuse">Cloning &amp; templates &rarr;</a></dd></div>
 
       <div id="ldap-active-directory"><dt>LDAP / Active Directory</dt><dd>An optional sign-in method where people use their company directory credentials and HERD provisions their account on first login. A deployment setting; the superadmin always stays local.</dd></div>
+
+      <div id="single-sign-on"><dt>Single sign-on (OIDC)</dt><dd>An optional sign-in method where people press <b>Sign in with</b> and sign in at the company's OpenID Connect identity provider; HERD creates their account on the first visit and keeps roles and groups itself. A deployment setting. <a href="quickstart.html#signin">Signing in &rarr;</a></dd></div>
 
       <div id="directory-group-sync"><dt>Directory group sync</dt><dd>The LDAP-to-HERD group mapping reconcile: mapped directory groups drive HERD group membership on an interval or on demand, with an optional sweep that deactivates users the directory no longer lists. <a href="admin-ldap-sync.html">LDAP sync &rarr;</a></dd></div>
 

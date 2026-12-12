@@ -116,7 +116,8 @@
       <li><b>Reservations are clamped to the window.</b> A 30-day booking seen through a 7-day window contributes 7 days, not 30. The numbers are about <em>this</em> period, not lifetime totals.</li>
       <li><b>Early endings count to the real end.</b> A week-long booking released after an hour contributes one hour, in every table, Fleet Utilization included. A booking cancelled before it started contributes nothing. A reservation that ended before your HERD was upgraded to record this counts to the earliest end HERD can show for it, never past its booking: one released or cancelled early before 4 September 2026 has no recorded end and still counts its whole booking.</li>
       <li><b>Cancelled and failed bookings are excluded</b> by default &mdash; only real usage counts.</li>
-      <li><b>"Execution runs" can read <code>n/a</code></b> if the execution service is briefly unreachable. The rest of the report still renders; that one card just can't be sourced.</li>
+      <li><b>A figure that reads <code>n/a</code> could not be read.</b> Execution runs reads <code>n/a</code> when the execution service is unreachable or its answer cannot be used, and the Fleet Utilization card says "Inventory service was unreachable; fleet utilization is unavailable for this window." in the same case for inventory, and also when inventory has not listed the whole fleet within 20 seconds. The rest of the report still renders.</li>
+      <li><b>Ungrouped is people in no group.</b> In By Group and in Activity through HERD, a user in no user group counts under Ungrouped. If HERD could not ask for group membership when the report was built, or did not get every answer within 10 seconds, every user lands in Ungrouped for that report; reload it later.</li>
     </ul>
 
     <h2 class="sec" id="window">Scoping it</h2>
