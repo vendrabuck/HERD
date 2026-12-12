@@ -65,33 +65,50 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/reporting</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
             <div class="hd-body">
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-                <div class="hd-h1" style="margin:0;">Utilization</div>
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:16px;">
+                <div><div class="hd-h1" style="margin:0;">Utilization Report</div><div class="hd-help" style="margin-top:4px;">Who used what, for how long, across completed reservations in the selected window.</div></div>
                 <span class="hd-seg" data-anno="1" data-anno-pin="l" data-anno-arrow><span>7 days</span><span class="active">30 days</span><span>Custom</span></span>
               </div>
               <div class="hd-stats">
-                <div class="hd-stat" data-anno="2" data-anno-pin="t" data-anno-arrow data-anno-color="blue"><div class="k">Reservation-hours</div><div class="v">1,284</div></div>
-                <div class="hd-stat"><div class="k">Reservations</div><div class="v">47</div></div>
+                <div class="hd-stat" data-anno="2" data-anno-pin="br" data-anno-arrow data-anno-color="blue"><div class="k">Total reservation-hours</div><div class="v">1284.0</div></div>
+                <div class="hd-stat"><div class="k">Reservations counted</div><div class="v">47</div></div>
                 <div class="hd-stat"><div class="k">Execution runs</div><div class="v">312</div></div>
               </div>
               <div class="hd-card" style="margin-bottom:16px;">
-                <div class="head">Daily trend</div>
+                <div class="head">Daily trend (reservation-hours)</div>
                 <div style="padding:12px 16px;">
                   <div class="hd-chart" data-anno="3" data-anno-pin="t" data-anno-arrow data-anno-color="blue">
                     <div class="bar" style="height:40%"></div><div class="bar" style="height:62%"></div><div class="bar" style="height:48%"></div><div class="bar" style="height:80%"></div><div class="bar" style="height:55%"></div><div class="bar" style="height:30%"></div><div class="bar" style="height:18%"></div><div class="bar" style="height:70%"></div><div class="bar" style="height:90%"></div><div class="bar" style="height:60%"></div><div class="bar" style="height:44%"></div><div class="bar" style="height:75%"></div>
                   </div>
                 </div>
               </div>
-              <div class="hd-card">
-                <div class="head">By user <span class="hd-btn secondary sm" data-anno="4" data-anno-pin="l" data-anno-arrow>Download CSV</span></div>
+              <div class="hd-card" style="margin-bottom:16px;">
+                <div class="head"><span data-anno="5" data-anno-pin="l" data-anno-arrow>Fleet Utilization</span><span style="display:inline-flex;align-items:center;gap:10px;font-weight:400;"><label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--gray-600);"><input type="checkbox" disabled /> Idle only</label><span class="hd-btn secondary sm">Download CSV</span></span></div>
+                <div class="hd-help" style="padding:10px 16px 2px;margin:0;">Every inventory device against the full selected window. Counts active and completed reservations by default; device status is as of now (status history is not tracked).</div>
+                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;padding:10px 16px;border-bottom:1px solid var(--gray-100);">
+                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Fleet utilization</div><div style="font-size:18px;font-weight:600;">31.6%</div></div>
+                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Devices</div><div style="font-size:18px;font-weight:600;">24</div></div>
+                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Idle in window</div><div style="font-size:18px;font-weight:600;">5</div></div>
+                </div>
                 <table class="hd-table">
-                  <thead><tr><th>Owner</th><th>Hours</th><th>Reservations</th></tr></thead>
+                  <thead><tr><th>Device</th><th>Status</th><th>Utilization</th><th>Hours</th><th>Count</th></tr></thead>
                   <tbody>
-                    <tr><td class="name">sara.k</td><td>412</td><td>14</td></tr>
-                    <tr><td class="name">dmitri.r</td><td>286</td><td>9</td></tr>
-                    <tr><td class="name">li.wei</td><td>203</td><td>11</td></tr>
+                    <tr><td class="name">core-sw-01</td><td style="font-size:12px;color:var(--gray-500);">RESERVED</td><td>78.4%</td><td>564.5</td><td>12</td></tr>
+                    <tr><td class="name">edge-fw-02</td><td style="font-size:12px;color:var(--gray-500);">MAINTENANCE</td><td>3.1%</td><td>22.3</td><td>1</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="hd-help" style="margin:0 0 16px;">Device-hours by purpose, the two Purpose Mix tables, and Activity through HERD come here, then the five breakdown tables.</div>
+              <div class="hd-card">
+                <div class="head">By User <span class="hd-btn secondary sm" data-anno="4" data-anno-pin="l" data-anno-arrow>Download CSV</span></div>
+                <table class="hd-table">
+                  <thead><tr><th>User</th><th>Hours</th><th>Count</th></tr></thead>
+                  <tbody>
+                    <tr><td class="name">sara.k</td><td>412.0</td><td>14</td></tr>
+                    <tr><td class="name">dmitri.r</td><td>286.5</td><td>9</td></tr>
+                    <tr><td class="name">li.wei</td><td>203.0</td><td>11</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -99,7 +116,7 @@
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The utilization report.</b> Headline cards, daily trend, then the breakdown tables.</p>
+      <p class="shotcap"><b>The utilization report.</b> Headline cards, the daily trend, and the Fleet Utilization card; the purpose and activity sections come next (not pictured), then the five breakdown tables, of which By User is shown.</p>
     </figure>
 
     <ol class="legend">
@@ -110,13 +127,13 @@
       <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>
     </ol>
 
-    <h2 class="sec" id="read">Two things to know first</h2>
+    <h2 class="sec" id="read">Things to know first</h2>
     <p class="sectitle">Reading the numbers honestly</p>
     <ul class="list">
       <li><b>Reservations are clamped to the window.</b> A 30-day booking seen through a 7-day window contributes 7 days, not 30. The numbers are about <em>this</em> period, not lifetime totals.</li>
       <li><b>Early endings count to the real end.</b> A week-long booking released after an hour contributes one hour, in every table, Fleet Utilization included. A booking cancelled before it started contributes nothing. A reservation that ended before your HERD was upgraded to record this counts to the earliest end HERD can show for it, never past its booking: one released or cancelled early before 4 September 2026 has no recorded end and still counts its whole booking.</li>
-      <li><b>Cancelled and failed bookings are excluded</b> by default &mdash; only real usage counts.</li>
-      <li><b>A figure that reads <code>n/a</code> could not be read.</b> Execution runs reads <code>n/a</code> when the execution service is unreachable or its answer cannot be used, and the Fleet Utilization card says "Inventory service was unreachable; fleet utilization is unavailable for this window." in the same case for inventory, and also when inventory has not listed the whole fleet within 20 seconds. The rest of the report still renders.</li>
+      <li><b>Only completed reservations count by default.</b> Active, pending, cancelled, and failed bookings are left out of the headline cards, the daily trend, the purpose section, and the five tables. Fleet Utilization also counts active reservations, and Activity through HERD counts active and cancelled ones as well as completed.</li>
+      <li><b>A figure that reads <code>n/a</code> could not be read.</b> Execution runs reads <code>n/a</code> when the execution service is unreachable or its answer cannot be used, and the Fleet Utilization card says "Inventory service was unreachable; fleet utilization is unavailable for this window." in the same case for inventory, and also when inventory has not listed the whole fleet within 20 seconds. The rest of the report still renders. One failure is different: if HERD cannot ask cabling which switches each reservation's wiring ran through (see the transit callout below), or does not get every answer within 20 seconds, the whole report fails to load and the page shows the error with <b>Retry</b> in place of every section.</li>
       <li><b>Ungrouped is people in no group.</b> In By Group and in Activity through HERD, a user in no user group counts under Ungrouped. If HERD could not ask for group membership when the report was built, or did not get every answer within 10 seconds, every user lands in Ungrouped for that report; reload it later.</li>
     </ul>
 
@@ -150,13 +167,13 @@
 
     <h2 class="sec" id="csv">For the spreadsheet</h2>
     <p class="sectitle">Exporting CSV</p>
-    <p>Each of <b>By User</b>, <b>By Device</b>, <b>By Template</b>, and <b>Purpose</b> has a <b>Download CSV</b> button. User, device, and purpose exports come straight from the server; the template export is built in your browser from the same data the table shows. Purpose exports as four separate files (purpose, user-purpose, device-purpose, purpose-suggested) rather than an extra column, since one user or device can span several categories in a window and a CSV row cannot hold more than one; the fourth file is the AI-suggested bucket described below, on its own so it never gets summed into the confirmed numbers by accident.</p>
+    <p>Each of <b>By User</b>, <b>By Device</b>, <b>By Template</b>, <b>Fleet Utilization</b>, and <b>Purpose</b> has a <b>Download CSV</b> button. User, device, fleet, and purpose exports come straight from the server (the fleet button is disabled while the card says inventory was unreachable); the template export is built in your browser from the same data the table shows. Purpose exports as four separate files (purpose, user-purpose, device-purpose, purpose-suggested) rather than an extra column, since one user or device can span several categories in a window and a CSV row cannot hold more than one; the fourth file is the AI-suggested bucket described below, on its own so it never gets summed into the confirmed numbers by accident.</p>
     <p>The <b>Activity through HERD</b> card has one <b>Download CSV</b> button for all three of its tables: one file whose <code>scope</code> column says <code>user</code>, <code>group</code>, or <code>device</code>, then <code>id</code>, <code>name</code>, and the four figures with four decimals; the users come first, then the groups, then the devices.</p>
     <p>Every CSV puts a single leading quote on a free-text cell whose first character (ignoring leading spaces) is <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, a tab, or a carriage return, so a spreadsheet shows the text instead of running it as a formula. In this report that means the owner names, the group names, and the device names; hours and counts are untouched. The by-template file, built in the browser, follows the same rule.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><span class="ttl">AI-suggested purpose (phase 2)</span><p>The purpose chart's bars come in three kinds, distinguished by more than color alone: a legend above the chart names all three. Solid blue is a <b>confirmed</b> category, an owner or admin picked it by hand or accepted it. Gray is <b>Unclassified</b>: no category, no suggestion either. A diagonal hatch on the same blue is <b>AI-suggested</b>: the reservation has a suggestion from the AI orchestrator (see <a href="admin-purpose-review.html">Purpose review</a>) but nobody has confirmed a category yet, so it reports separately rather than inflating the confirmed count. The moment a suggestion is accepted, its reservation moves from the hatched bar to the solid one under the confirmed category, even though the suggestion itself is still kept for reference.</p></div>
+      <div><span class="ttl">AI-suggested purpose (phase 2)</span><p>The purpose chart's bars come in three kinds, distinguished by more than color alone: a legend above the chart names them (AI-suggested only when the window has any). Solid blue is a <b>confirmed</b> category, an owner or admin picked it by hand or accepted it. Gray is <b>Unclassified</b>: no category, no suggestion either. A diagonal hatch on the same blue is <b>AI-suggested</b>: the reservation has a suggestion from the AI orchestrator (see <a href="admin-purpose-review.html">Purpose review</a>) but nobody has confirmed a category yet, so it reports separately rather than inflating the confirmed count. The moment a suggestion is accepted, its reservation moves from the hatched bar to the solid one under the confirmed category, even though the suggestion itself is still kept for reference.</p></div>
     </div>
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
