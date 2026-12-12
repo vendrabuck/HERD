@@ -65,7 +65,7 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/reporting</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a><a>Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
             <div class="hd-body">
               <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:16px;">
                 <div><div class="hd-h1" style="margin:0;">Utilization Report</div><div class="hd-help" style="margin-top:4px;">Who used what, for how long, across completed reservations in the selected window.</div></div>
@@ -85,7 +85,7 @@
                 </div>
               </div>
               <div class="hd-card" style="margin-bottom:16px;">
-                <div class="head"><span data-anno="5" data-anno-pin="l" data-anno-arrow>Fleet Utilization</span><span style="display:inline-flex;align-items:center;gap:10px;font-weight:400;"><label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--gray-600);"><input type="checkbox" disabled /> Idle only</label><span class="hd-btn secondary sm">Download CSV</span></span></div>
+                <div class="head"><span data-anno="4" data-anno-pin="l" data-anno-arrow>Fleet Utilization</span><span style="display:inline-flex;align-items:center;gap:10px;font-weight:400;"><label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--gray-600);"><input type="checkbox" disabled /> Idle only</label><span class="hd-btn secondary sm">Download CSV</span></span></div>
                 <div class="hd-help" style="padding:10px 16px 2px;margin:0;">Every inventory device against the full selected window. Counts active and completed reservations by default; device status is as of now (status history is not tracked).</div>
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;padding:10px 16px;border-bottom:1px solid var(--gray-100);">
                   <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Fleet utilization</div><div style="font-size:18px;font-weight:600;">31.6%</div></div>
@@ -102,7 +102,7 @@
               </div>
               <div class="hd-help" style="margin:0 0 16px;">Device-hours by purpose, the two Purpose Mix tables, and Activity through HERD come here, then the five breakdown tables.</div>
               <div class="hd-card">
-                <div class="head">By User <span class="hd-btn secondary sm" data-anno="4" data-anno-pin="l" data-anno-arrow>Download CSV</span></div>
+                <div class="head">By User <span class="hd-btn secondary sm" data-anno="5" data-anno-pin="l" data-anno-arrow>Download CSV</span></div>
                 <table class="hd-table">
                   <thead><tr><th>User</th><th>Hours</th><th>Count</th></tr></thead>
                   <tbody>
@@ -121,17 +121,17 @@
 
     <ol class="legend">
       <li><b>Window picker.</b> 7 days, 30 days, or Custom (two date pickers, UTC-anchored so the numbers match the backend regardless of your timezone).</li>
-      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. A reservation released or cancelled before its end counts only up to the moment it really ended, not its whole booking, where HERD recorded that moment (see below). The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted.</li>
+      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. A reservation released before its end counts only up to the moment it really ended, not its whole booking, where HERD recorded that moment (see below). The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted.</li>
       <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days correctly.</li>
-      <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables.</li>
       <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>
+      <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables.</li>
     </ol>
 
     <h2 class="sec" id="read">Things to know first</h2>
     <p class="sectitle">Reading the numbers honestly</p>
     <ul class="list">
       <li><b>Reservations are clamped to the window.</b> A 30-day booking seen through a 7-day window contributes 7 days, not 30. The numbers are about <em>this</em> period, not lifetime totals.</li>
-      <li><b>Early endings count to the real end.</b> A week-long booking released after an hour contributes one hour, in every table, Fleet Utilization included. A booking cancelled before it started contributes nothing. A reservation that ended before your HERD was upgraded to record this counts to the earliest end HERD can show for it, never past its booking: one released or cancelled early before 4 September 2026 has no recorded end and still counts its whole booking.</li>
+      <li><b>Early endings count to the real end.</b> A week-long booking released after an hour contributes one hour, in every table, Fleet Utilization included. A booking cancelled before it started contributes nothing. A reservation that ended before your HERD was upgraded to record this counts to the earliest end HERD can show for it, never past its booking: one released early before 4 September 2026 has no recorded end and still counts its whole booking (so does a cancelled one, in Activity through HERD, the only section that counts cancelled reservations).</li>
       <li><b>Only completed reservations count by default.</b> Active, pending, cancelled, and failed bookings are left out of the headline cards, the daily trend, the purpose section, and the five tables. Fleet Utilization also counts active reservations, and Activity through HERD counts active and cancelled ones as well as completed.</li>
       <li><b>A figure that reads <code>n/a</code> could not be read.</b> Execution runs reads <code>n/a</code> when the execution service is unreachable or its answer cannot be used, and the Fleet Utilization card says "Inventory service was unreachable; fleet utilization is unavailable for this window." in the same case for inventory, and also when inventory has not listed the whole fleet within 20 seconds. The rest of the report still renders. One failure is different: if HERD cannot ask cabling which switches each reservation's wiring ran through (see the transit callout below), or does not get every answer within 20 seconds, the whole report fails to load and the page shows the error with <b>Retry</b> in place of every section.</li>
       <li><b>Ungrouped is people in no group.</b> In By Group and in Activity through HERD, a user in no user group counts under Ungrouped. If HERD could not ask for group membership when the report was built, or did not get every answer within 10 seconds, every user lands in Ungrouped for that report; reload it later.</li>
