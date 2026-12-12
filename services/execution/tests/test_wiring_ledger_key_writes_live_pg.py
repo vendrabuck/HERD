@@ -211,6 +211,10 @@ class _Ledger:
         self.model = MODELS[layer]
         self.res, self.sw = uuid.uuid4(), uuid.uuid4()
         self.foreign_res, self.foreign_sw = uuid.uuid4(), uuid.uuid4()
+        # L3: a key holds one live pin (issue #2007), so a FAILED foreign pin goes on a
+        # key of its own, still another reservation on the switch, or the reservation on
+        # another switch; the cleanup reaches both through `res` and `sw`.
+        self.third_res, self.third_sw = uuid.uuid4(), uuid.uuid4()
         self.va: uuid.UUID | None = None
         self.ids: dict[str, uuid.UUID] = {}
         low, high = sorted([uuid.uuid4(), uuid.uuid4()])
@@ -273,6 +277,10 @@ class _Ledger:
         for res, sw in ((self.foreign_res, self.sw), (self.res, self.foreign_sw)):
             for status in ("ACTIVE", "FAILED"):
                 va = foreign_va if self.layer == "l2" and res == self.foreign_res else None
+                if self.layer == "l3" and status == "FAILED":
+                    res, sw = (
+                        (self.third_res, sw) if res == self.foreign_res else (res, self.third_sw)
+                    )
                 await self.insert(res, sw, status, va=va)
         for name, status, at, which in layout:
             self.ids[name] = await self.insert(
@@ -744,14 +752,15 @@ async def _probe_other(led, s):
     await s.commit()
 
 
-@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+@pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED)
 async def test_a_failure_write_by_key_locks_only_the_row_it_takes(
     pg_engine, ledgers, tagged, layer, layout
 ):
     """The key's read takes one row (LIMIT 1 under the lock): a writer of the key's other
     live row does not wait on the failure write, so two writers of one key never hold
-    each other's rows."""
+    each other's rows. Not run on L3, where the one-live-pin index refuses a second live
+    pin of a key (issue #2007), so the key read meets one live pin."""
     led = ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()

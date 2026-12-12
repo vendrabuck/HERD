@@ -20,7 +20,7 @@
     <a href="admin-setup.html" class="active">Admin setup</a>
     <a href="troubleshooting.html">Troubleshooting</a>
     <a href="glossary.html">Glossary</a>
-    <a href="release-0-7-0.html">Release 0.7.0</a>
+    <a href="release-0-8-0.html">Release 0.8.0</a>
   </nav>
 </header>
 
@@ -154,6 +154,7 @@
     <p class="sectitle">Deleting a device</p>
     <p>An admin deletes a device from its device page with <b>Delete</b> (the confirm dialog is titled <b>Delete Device</b>), or from the Inventory page by ticking rows and using <b>Delete Selected</b> (confirm dialog <b>Delete devices</b>). HERD refuses the delete while a live reservation holds the device or carries its wiring as a transit hop (<code>device_in_use</code>), and while any cable still names it (<code>device_cabled</code>). The device page keeps the refusal on screen with an <b>Open Connections</b> link, for example "Device is still cabled (2 connections) and cannot be deleted. Remove its cables first."; a bulk delete reports "Deleted 1, failed 2. 2 still cabled: remove their cables first". There is no force option, and the delete also refuses when HERD cannot ask cabling or reservations. Both refusals are explained in <a href="troubleshooting.html#admin">Troubleshooting</a>.</p>
     <p>Ports follow a similar rule. An admin deletes a port from the device page's Ports section with <b>Delete</b>; the confirm dialog is titled <b>Delete Port</b>. A port a cable still names is refused with "Port is still cabled (2 connections) and cannot be deleted. Remove its cables first.", and the API answers 409 <code>port_cabled</code>, or 503 when cabling cannot answer.</p>
+    <p>On the Inventory page an admin's row also has a copy icon, <b>Duplicate device</b>. It creates a device named "Copy of &lt;name&gt;" with the same template, values, and ports. Values stored under keys the template no longer defines are left out and named in the toast ("Values with no template field were left out: ..."); a port that could not be copied is named with the server's reason in a toast that stays until you dismiss it.</p>
 
     <h2 class="sec" id="cabling">The important part</h2>
     <p class="sectitle">Cabling things up</p>
@@ -221,7 +222,7 @@
     <div class="steps">
       <div class="stepblock admin"><div class="stepbody"><h3 class="step">Export to get the shape</h3><p>Export any resource to CSV or JSON. That file <em>is</em> the import format &mdash; the easiest way to learn the columns is to export one real example and copy its layout.</p></div></div>
       <div class="stepblock admin"><div class="stepbody"><h3 class="step">Mind the order</h3><p>References travel <strong>by name</strong>, not by hidden id (so they survive a move between instances). Import <b>templates before devices</b> (a device names its template) and <b>devices before topologies</b> (a topology names its devices).</p></div></div>
-      <div class="stepblock admin"><div class="stepbody"><h3 class="step">Always dry-run first</h3><p>Run the import as a <b>dry run</b> and HERD validates everything and shows you a per-row report &mdash; <em>would create / would update / rejected, with a reason</em> &mdash; without writing a thing. The dry run is a full rehearsal: every row goes through the same checks as a real import inside a transaction that is rolled back, so its report matches the report of the real run row for row. Fix the rejects, then run it for real.</p></div></div>
+      <div class="stepblock admin"><div class="stepbody"><h3 class="step">Always dry-run first</h3><p>Run the import as a <b>dry run</b> and HERD validates everything and shows you a per-row report &mdash; <em>would create / would update / rejected, with a reason</em> &mdash; without writing a thing. The dry run is a full rehearsal: every row goes through the same checks as a real import inside a transaction that is rolled back, so its report matches the report of the real run row for row. Fix the rejects, then run it for real. If the server refuses the file itself (not UTF-8, not readable JSON, the wrong shape, or too large), the dialog shows the server's reason under the file input instead of a plain failure.</p></div></div>
     </div>
 
     <figure class="shot">

@@ -1,9 +1,8 @@
 """Postgres-live proof of the one order a key's route pins are taken in (#1987).
 
 Invariant: when one (reservation, switch) key holds more than one non-RELEASED route
-pin (the one-pin index `uq_route_active_per_res_device` covers ACTIVE rows only, so an
-ACTIVE and a FAILED pin, or two FAILED pins, can coexist), every reader and key-based
-writer in `route_service` takes the same pin of them, by `KEY_PIN_ORDER`: the ACTIVE
+pin, every reader and key-based writer in `route_service` takes the same pin of them,
+by `KEY_PIN_ORDER`: the ACTIVE
 pin, then the oldest FAILED pin by `created_at`, then the smallest `id`. Before issue
 #1987 `get_effective_pinned_routes` ordered the string `status` descending, which put
 FAILED first, and every other reader took whichever row the database returned first.
@@ -28,15 +27,22 @@ release failure on the meant pin; `release_route_membership` releases the meant 
 key and exactly the named pin by `row_id`; `record_route_active` flips the oldest of two
 FAILED pins; `release_unapplied_route_pin` releases the oldest of two empty FAILED pins.
 
-Used ledger (issue #819 and docs/specs/TESTING.md): this suite runs in the gate's
-`_gate-pg-live-tests` phase against the gate's already-migrated, already-used execution
-schema. Every test runs on random reservation and switch ids, seeds FOREIGN pins (an
-ACTIVE and a FAILED pin of another reservation on the same switch, and of the same
-reservation on another switch), snapshots every `route_assignments` row it does not own
-before and after and asserts nothing changed, and deletes its own and its seeded rows
-in a finally.
+Below the guard (issue #2007): since migration 0029 the execution schema holds each key
+to one live pin (`uq_route_live_per_res_device`), so such a key can no longer be written
+there, and the order is kept as it was for a key that would hold more. Each test
+therefore runs in a scratch schema of its own, created for the test and dropped after,
+whose `route_assignments` and `reservation_wiring_state` are built from the models and
+whose one-live-pin index is swapped for the ACTIVE-only index it replaced
+(`uq_route_active_per_res_device`, tests/_route_pin_index.py), the ledger as it stood
+before #2007. In the gate's `_gate-pg-live-tests` phase it writes nothing to the
+gate's execution schema (its only statements there are the scratch schema's CREATE and
+DROP and the schema check). Every test still runs on random reservation and switch ids,
+seeds FOREIGN pins (an ACTIVE and a FAILED pin of another reservation on the same
+switch, and of the same reservation on another switch), snapshots every
+`route_assignments` row it does not own before and after and asserts nothing changed,
+and deletes its own and its seeded rows in a finally.
 
-Connections set search_path to the execution schema rather than flipping
+Connections set search_path to the scratch schema rather than flipping
 `__table__.schema` (the reason is in test_wiring_retry_due_predicate_live_pg.py) and a
 5 s lock_timeout, so a writer that waits on a lock nobody releases fails in seconds.
 
@@ -54,6 +60,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from app.database import Base
+from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.services.route_service import (
     get_effective_pinned_routes,
@@ -65,8 +73,10 @@ from app.services.route_service import (
     route_needs_remove,
 )
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._route_pin_index import restore_pre_2007_index
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -85,17 +95,37 @@ EXECUTION_SCHEMA = "execution"
 LOCK_TIMEOUT = "5s"
 
 
+def _engine(schema: str):
+    return create_async_engine(
+        PG_DSN,
+        connect_args={"server_settings": {"search_path": schema, "lock_timeout": LOCK_TIMEOUT}},
+    )
+
+
 @pytest.fixture
 async def pg_engine():
-    engine = create_async_engine(
-        PG_DSN,
-        connect_args={
-            "server_settings": {"search_path": EXECUTION_SCHEMA, "lock_timeout": LOCK_TIMEOUT}
-        },
-    )
-    await assert_connected_schema(engine, EXECUTION_SCHEMA)
-    yield engine
-    await engine.dispose()
+    """An engine on a scratch schema holding the ledger as it stood before #2007."""
+    execution = _engine(EXECUTION_SCHEMA)
+    await assert_connected_schema(execution, EXECUTION_SCHEMA)
+    scratch = f"route_pin_order_{uuid.uuid4().hex[:12]}"
+    async with execution.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{scratch}"'))
+    engine = _engine(scratch)
+    try:
+        await assert_connected_schema(engine, scratch)
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: Base.metadata.create_all(
+                    c, tables=[RouteAssignment.__table__, ReservationWiringState.__table__]
+                )
+            )
+        await restore_pre_2007_index(engine)
+        yield engine
+    finally:
+        await engine.dispose()
+        async with execution.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{scratch}" CASCADE'))
+        await execution.dispose()
 
 
 @pytest.fixture

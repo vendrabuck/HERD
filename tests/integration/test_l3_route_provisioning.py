@@ -354,6 +354,68 @@ async def test_route_removal_matches_provisioned_set_after_config_edit(
         await delete_device_checked(admin_client, switch["id"])
 
 
+def _l3_rows_of(status: dict, switch_id: str) -> list[dict]:
+    return [
+        c
+        for c in status.get("connections", [])
+        if c["layer"] == "l3" and str(c["switch_device_id"]) == switch_id
+    ]
+
+
+async def test_one_route_pin_per_switch_through_provision_and_cancel(
+    admin_client, l3_template, fresh_device
+):
+    """Issue #2007 on a stack migrated to the one-live-pin index: the first provision's
+    pin insert and the teardown's release work under it. After activation the
+    reservation's wiring status lists exactly one L3 row for the switch, ACTIVE with
+    every route of the config; after cancel that same row is RELEASED and no second row
+    was written for the switch."""
+    suffix = uuid.uuid4().hex[:8]
+    switch = await _create_device(admin_client, l3_template["id"], f"mock-l3-sw-{suffix}")
+    connection = None
+    topology_id = None
+    reservation = None
+    try:
+        await _create_config_version(admin_client, switch["id"], ROUTES)
+        connection = await _create_connection(
+            admin_client, fresh_device["id"], switch["id"], "ge-0/0/1"
+        )
+        topology_id = await _create_topology(
+            admin_client, _canvas_edge(fresh_device["id"], switch["id"])
+        )
+        reservation = await _create_reservation(
+            admin_client, [fresh_device["id"], switch["id"]], topology_id
+        )
+        status = await _poll_wiring_applied(admin_client, reservation["id"])
+        assert status is not None, "wiring was never applied"
+        rows = _l3_rows_of(status, switch["id"])
+        assert [(r["status"], r["intended"], r["route_count"]) for r in rows] == [
+            ("ACTIVE", "ACTIVE", len(ROUTES))
+        ]
+        pin_id = rows[0]["id"]
+
+        resp = await admin_client.delete(f"/reservations/{reservation['id']}")
+        assert resp.status_code == 204, resp.text
+        deadline = asyncio.get_event_loop().time() + 30.0
+        while asyncio.get_event_loop().time() < deadline:
+            resp = await admin_client.get(f"/reservations/{reservation['id']}/wiring-status")
+            rows = _l3_rows_of(resp.json(), switch["id"]) if resp.status_code == 200 else []
+            if rows and all(r["status"] == "RELEASED" for r in rows):
+                break
+            await asyncio.sleep(0.5)
+        assert [(r["id"], r["status"]) for r in rows] == [(pin_id, "RELEASED")]
+    finally:
+        if reservation:
+            # A no-op once the body cancelled; on a failure before that, the
+            # reservation must end before its topology and devices can go.
+            await admin_client.delete(f"/reservations/{reservation['id']}")
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        if connection:
+            await admin_client.delete(f"/cabling/connections/{connection['id']}")
+        await delete_device_checked(admin_client, switch["id"])
+
+
 async def test_no_route_ops_when_l3_device_has_no_config(admin_client, l3_template, fresh_device):
     """An L3 switch with no config version provisions nothing and does not
     block the reservation from activating (the reconcile's empty-config skip)."""
