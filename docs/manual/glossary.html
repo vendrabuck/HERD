@@ -40,7 +40,7 @@
     <p class="dek">The vocabulary HERD uses, in plain words. When a screen throws a term at you and you nod along pretending to know it &mdash; this is where you quietly look it up.</p>
 
     <dl class="gloss">
-      <div id="dut"><dt>DUT<span class="mono">Device Under Test</span></dt><dd>A device you reserve and run tests against &mdash; a firewall, a server, a traffic generator. In HERD terms these are <code>Management</code>-type devices, and they're the only inventory devices the canvas palette lists.</dd></div>
+      <div id="dut"><dt>DUT<span class="mono">Device Under Test</span></dt><dd>A device you reserve and run tests against: a firewall, a server, a traffic generator. In HERD terms these are <code>Management</code>-type devices, and they're the only inventory devices the canvas palette lists.</dd></div>
 
       <div id="device"><dt>Device</dt><dd>One piece of equipment in HERD. Created from a template, lives in inventory, can be reserved and placed on a canvas. Has ports.</dd></div>
 
@@ -50,7 +50,7 @@
 
       <div id="driver"><dt>Driver</dt><dd>A Python package that teaches HERD how to log into and configure a real piece of hardware. Templates point at drivers; admins upload them. <a href="admin-setup.html#drivers">Uploading drivers &rarr;</a></dd></div>
 
-      <div id="connection-type"><dt>Connection type</dt><dd>A label on a driver that classifies the device: <code>Management</code> (a DUT), <code>Layer 1 / 2 / 3 Switch</code> (infrastructure), or <code>Hypervisor</code> (a host that creates dynamic instances). It decides how the device behaves and which driver methods get called.</dd></div>
+      <div id="connection-type"><dt>Connection type</dt><dd>A label on a driver that classifies the device: <code>Management</code> (a DUT), <code>Layer 1 / 2 / 3 Switch</code> (infrastructure), or <code>Hypervisor</code> (the recipe driver of a dynamic template; the instances it creates carry this type). It decides how the device behaves and which driver methods get called.</dd></div>
 
       <div id="topology"><dt>Topology</dt><dd>A saved diagram of devices and the connections between them. You build it on the canvas, then a reservation can use it. <a href="user-topology.html">Building a topology &rarr;</a></dd></div>
 
@@ -98,7 +98,7 @@
 
       <div id="dry-run"><dt>Dry run</dt><dd>A simulated config apply: the driver records the exact commands it <em>would</em> send without touching the device, so you can review them before promoting to a real apply. The driver has to support it. <a href="admin-health-config.html#schedule">Scheduled apply &rarr;</a></dd></div>
 
-      <div id="device-health"><dt>Device health</dt><dd>The result of HERD polling a device on a schedule: a badge of <span class="badge" style="background:var(--status-available-bg);color:var(--status-available-fg)">Healthy</span>, <span class="badge" style="background:var(--status-reserved-bg);color:var(--status-reserved-fg)">Degraded</span>, <span class="badge" style="background:var(--status-maintenance-bg);color:var(--status-maintenance-fg)">Unreachable</span>, or <span class="badge" style="background:var(--status-offline-bg);color:var(--status-offline-fg)">Unknown</span>. Polling is opt in: a device is polled only when it or its template has a health-poll interval. A device that has never been polled, one with no interval included, shows Unknown. <a href="admin-health-config.html#health">Health monitoring &rarr;</a></dd></div>
+      <div id="device-health"><dt>Device health</dt><dd>The result of HERD polling a device on a schedule: a badge of <span class="badge" style="background:var(--status-available-bg);color:var(--status-available-fg)">Healthy</span>, <span class="badge" style="background:var(--status-reserved-bg);color:var(--status-reserved-fg)">Degraded</span>, <span class="badge" style="background:var(--status-maintenance-bg);color:var(--status-maintenance-fg)">Unreachable</span>, or <span class="badge" style="background:var(--status-offline-bg);color:var(--status-offline-fg)">Unknown</span>. Polling is opt in: a device is polled only when it or its template has a health-poll interval. A device that has never been polled (for example, one with no interval) shows Unknown. <a href="admin-health-config.html#health">Health monitoring &rarr;</a></dd></div>
 
       <div id="notification-channel"><dt>Notification channel</dt><dd>Where a notification is delivered: the always-on in-app <b>bell</b>, plus opt-in <b>email</b>, <b>chat</b> (Slack-style), and <b>webhook</b>. Outbound channels are off until you turn them on. <a href="user-notifications.html#channels">Channels &rarr;</a></dd></div>
 
