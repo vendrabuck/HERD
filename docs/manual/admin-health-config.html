@@ -85,7 +85,7 @@
                 <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Hardware</div>
                 <div style="margin-bottom:12px;"><span style="font-size:11px;font-weight:500;padding:2px 8px;border-radius:4px;background:var(--gray-100);color:var(--gray-700);">Arista, 7050X</span></div>
                 <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Health</div>
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:40px;"><span class="hd-badge healthy" data-anno="1" data-anno-pin="b" data-anno-arrow>Healthy</span><span style="font-size:11px;color:var(--gray-500);" data-anno="2" data-anno-pin="r" data-anno-arrow data-anno-color="blue">polled every 60s</span></div>
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:40px;"><span class="hd-badge healthy" data-anno="1" data-anno-pin="b" data-anno-pad="3" data-anno-arrow>Healthy</span><span style="font-size:11px;color:var(--gray-500);" data-anno="2" data-anno-pin="r" data-anno-pad="3" data-anno-arrow data-anno-color="blue">polled every 60s</span></div>
                 <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Dates</div>
                 <div style="color:var(--gray-500);">Created: <span style="color:var(--gray-900);">Nov 3, 2026</span></div>
               </div>
@@ -109,7 +109,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>The health badge.</b> One of four states (below). Every device shows one; a device that has never been polled, including one with no interval, shows Unknown. Hover it for the time of the last poll ("Last polled: ..." in your local time, or "Never polled").</li>
+      <li><b>The health badge.</b> One of four states (below). Every device shows one; a device that has never been polled shows Unknown, and one whose polling stopped after a poll keeps its last result. Hover it for the time of the last poll ("Last polled: ..." in your local time, or "Never polled").</li>
       <li><b>The cadence.</b> "polled every 60s" shows only when the device or its template has an interval.</li>
     </ol>
 
@@ -120,7 +120,7 @@
           <tr><td><span class="hd-badge healthy">Healthy</span></td><td>Last poll logged in, and the status check succeeded without answering that the device is not reachable. A failed logout does not change the badge.</td></tr>
           <tr><td><span class="hd-badge degraded">Degraded</span></td><td>Login worked, but the status check failed or answered that the device is not reachable.</td></tr>
           <tr><td><span class="hd-badge unreachable">Unreachable</span></td><td>The device or its template could not be read, or login failed.</td></tr>
-          <tr><td><span class="hd-badge unknown">Unknown</span></td><td>Not polled: the device and its template have no interval, the scheduler has not picked the device up yet, or the scheduler is off. Every poll that runs ends in one of the other three.</td></tr>
+          <tr><td><span class="hd-badge unknown">Unknown</span></td><td>Never polled: the device and its template have no interval, the scheduler has not picked the device up yet, or the scheduler is off. A device whose polling stops after it was polled keeps its last result; hover shows when that was. Every poll that runs ends in one of the other three.</td></tr>
         </tbody>
       </table>
     </div>
