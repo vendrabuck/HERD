@@ -48,7 +48,7 @@
   <main class="main">
     <span class="kicker admin">Admin track · Setup F</span>
     <h1 class="title">Purpose review</h1>
-    <p class="dek">Reservations owners rarely bother filling in a purpose category by hand for every booking. Purpose review is where the AI's guesses at reservation creation and end of use wait for a human to accept, override, or dismiss them before they count toward the numbers leadership sees.</p>
+    <p class="dek">Reservations owners rarely bother filling in a purpose category by hand for every booking. Purpose review is where the AI's guesses at the end of a reservation wait for a human to accept, override, or dismiss them before they count toward the numbers leadership sees.</p>
 
     <div class="lost">
       <div class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/><circle cx="12" cy="12" r="10"/></svg> The shape of this</div>
@@ -57,14 +57,14 @@
 
     <h2 class="sec" id="where">Finding it</h2>
     <p class="sectitle">Where it lives</p>
-    <p>Go to <b>Administration &rarr; Purpose Review</b> (<code>/admin/purpose-review</code>). It is admin only. The page depends on your admin having turned on AI purpose classification (<code>AI_PURPOSE_CLASSIFICATION_ENABLED</code>) and having a working AI provider configured; if either is off, nothing ever lands here because the two classification passes described below never run. Manual, hand-picked categories keep working from the reservation create and detail modals regardless &mdash; see <a href="user-reservations.html#create">Reservations</a>, and an admin can ask for a suggestion on one finished reservation from its detail modal with <a href="user-reservations.html#detail">Classify now</a>.</p>
+    <p>Go to <b>Administration, Purpose Review</b> (<code>/admin/purpose-review</code>). It is admin only. The page depends on your admin having turned on AI purpose classification (<code>AI_PURPOSE_CLASSIFICATION_ENABLED</code>) and having a working AI provider configured; if either is off, nothing ever lands here because the classifier described below never runs. Manual, hand-picked categories keep working from the reservation create and detail modals regardless; see <a href="user-reservations.html#create">Reservations</a>, and an admin can ask for a suggestion on one finished reservation from its detail modal with <a href="user-reservations.html#detail">Classify now</a>.</p>
 
     <h2 class="sec" id="states">Step one</h2>
     <p class="sectitle">The three states</p>
     <p>Every reservation's purpose sits in exactly one of three states, and none of them is a stored column by itself &mdash; they are read off <code>purpose_category</code> and the stored suggestion:</p>
     <ul class="list">
       <li><b>Unclassified.</b> No confirmed category, no AI suggestion. Genuinely untouched.</li>
-      <li><b>AI-suggested.</b> No confirmed category yet, but a suggestion exists: a distribution of categories with percentages, produced either at reservation creation (a live preview while the form is open) or at reservation end (a background pass once the reservation goes terminal). Reports in its own bucket on the <a href="admin-reporting.html">Reporting</a> page, never mixed into confirmed totals.</li>
+      <li><b>AI-suggested.</b> No confirmed category yet, but a suggestion exists: a distribution of categories with percentages, produced when the reservation ends (a background pass once it goes terminal) or by <b>Classify now</b>. The create form's live preview only helps the owner pick a category and is never stored. Reports in its own bucket on the <a href="admin-reporting.html">Reporting</a> page, never mixed into confirmed totals.</li>
       <li><b>Confirmed.</b> An owner or admin has set <code>purpose_category</code>, by hand or by accepting a suggestion here. This is the only state the reporting page's main Purpose chart counts.</li>
     </ul>
     <div class="callout calm">
@@ -81,42 +81,50 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/admin/purpose-review</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a>Reporting</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
             <div class="hd-body">
-              <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 14px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 10px;">
                 <div class="hd-h1" style="margin:0;">Purpose Review</div>
                 <span class="hd-btn primary sm" data-anno="1" data-anno-pin="l" data-anno-arrow>Classify history</span>
               </div>
-              <div class="hd-card" style="margin-bottom:16px;">
-                <div class="head">QA regression <span style="color:var(--gray-500);font-weight:400;">3</span></div>
-                <table class="hd-table">
-                  <thead><tr><th>Purpose</th><th>Owner</th><th>Dates</th><th>Suggestion</th><th data-anno="2" data-anno-pin="t" data-anno-arrow data-anno-color="blue">Actions</th></tr></thead>
-                  <tbody>
-                    <tr><td>4.2 regression pass</td><td class="name">sara.k</td><td style="color:var(--gray-500)">08-28 &rarr; 08-29</td><td>QA regression 71%</td><td style="color:var(--blue-700);font-size:12px;">Accept &middot; Accept as &middot; Dismiss</td></tr>
-                    <tr data-anno="3" data-anno-pin="b" data-anno-arrow data-anno-color="blue"><td>nightly HA suite</td><td class="name">dmitri.r</td><td style="color:var(--gray-500)">08-30 &rarr; 08-31</td><td>QA regression 64%</td><td style="color:var(--blue-700);font-size:12px;">Accept &middot; Accept as &middot; Dismiss</td></tr>
-                  </tbody>
-                </table>
+              <p style="font-size:14px;color:var(--gray-600);margin:0 0 10px;">A finished reservation with no suggestion can be classified from its detail view on the Reservations page.</p>
+              <div style="display:flex;align-items:center;gap:8px;margin:0 0 14px;"><span style="font-size:14px;color:var(--gray-600);">Category</span><div class="hd-select" style="width:auto;padding:5px 10px;font-size:13px;">All</div></div>
+              <div class="hd-card" style="margin-bottom:12px;">
+                <div class="head" data-anno="2" data-anno-pin="r" data-anno-arrow data-anno-color="blue">QA and regression <span style="color:var(--gray-500);font-weight:400;font-size:12px;">2</span></div>
+                <ul style="list-style:none;margin:0;padding:0;">
+                  <li style="padding:12px 16px;border-top:1px solid var(--gray-100);">
+                    <div style="display:flex;justify-content:space-between;gap:12px;"><div><div style="font-size:14px;color:var(--gray-900);">4.2 regression pass</div><div style="font-size:12px;color:var(--gray-500);">sara.k - 8/28/2026 to 8/29/2026 - 3 devices</div></div><div style="display:flex;gap:6px;align-items:flex-start;"><span class="hd-badge completed">COMPLETED</span></div></div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;"><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#dbeafe;color:#1e40af;font-weight:500;">QA and regression 71%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Performance benchmark 18%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Other 11%</span></div>
+                    <div style="display:flex;gap:8px;align-items:center;"><span class="hd-btn primary sm">Accept</span><span style="font-size:12px;border:1px solid var(--gray-300);border-radius:4px;padding:3px 8px;color:var(--gray-700);">Accept as...</span><span class="hd-btn secondary sm">Dismiss</span></div>
+                  </li>
+                  <li style="padding:12px 16px;border-top:1px solid var(--gray-100);" data-anno="3" data-anno-pin="l" data-anno-arrow data-anno-color="blue">
+                    <div style="display:flex;justify-content:space-between;gap:12px;"><div><div style="font-size:14px;color:var(--gray-900);">nightly HA suite</div><div style="font-size:12px;color:var(--gray-500);">dmitri.r - 8/30/2026 to 8/31/2026 - 4 devices</div></div><div style="display:flex;gap:6px;align-items:flex-start;"><span class="hd-badge completed">COMPLETED</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Feature development</span></div></div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;"><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#dbeafe;color:#1e40af;font-weight:500;">QA and regression 64%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Feature development 25%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Training 11%</span></div>
+                    <div style="display:flex;gap:8px;align-items:center;"><span class="hd-btn primary sm">Accept</span><span style="font-size:12px;border:1px solid var(--gray-300);border-radius:4px;padding:3px 8px;color:var(--gray-700);">Accept as...</span><span class="hd-btn secondary sm">Dismiss</span></div>
+                  </li>
+                </ul>
               </div>
               <div class="hd-card">
-                <div class="head">Support case replication <span style="color:var(--gray-500);font-weight:400;">1</span></div>
-                <table class="hd-table">
-                  <thead><tr><th>Purpose</th><th>Owner</th><th>Dates</th><th>Suggestion</th><th>Actions</th></tr></thead>
-                  <tbody>
-                    <tr><td>repro for CASE-4821</td><td class="name">li.wei</td><td style="color:var(--gray-500)">08-27 &rarr; 08-27</td><td>Support case replication 58%</td><td style="color:var(--blue-700);font-size:12px;">Accept &middot; Accept as &middot; Dismiss</td></tr>
-                  </tbody>
-                </table>
+                <div class="head">Support case replication <span style="color:var(--gray-500);font-weight:400;font-size:12px;">1</span></div>
+                <ul style="list-style:none;margin:0;padding:0;">
+                  <li style="padding:12px 16px;">
+                    <div style="display:flex;justify-content:space-between;gap:12px;"><div><div style="font-size:14px;color:var(--gray-900);">repro for CASE-4821</div><div style="font-size:12px;color:var(--gray-500);">li.wei - 8/27/2026 to 8/27/2026 - 2 devices</div></div><div style="display:flex;gap:6px;align-items:flex-start;"><span class="hd-badge completed">COMPLETED</span></div></div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;"><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#dbeafe;color:#1e40af;font-weight:500;">Support case replication 58%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">QA and regression 30%</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#eff6ff;color:#1d4ed8;">Other 12%</span></div>
+                    <div style="display:flex;gap:8px;align-items:center;"><span class="hd-btn primary sm">Accept</span><span style="font-size:12px;border:1px solid var(--gray-300);border-radius:4px;padding:3px 8px;color:var(--gray-700);">Accept as...</span><span class="hd-btn secondary sm">Dismiss</span></div>
+                  </li>
+                </ul>
               </div>
             </div>
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The Purpose Review page</b> (Administration &rarr; Purpose Review): grouped by top suggested category, oldest cards expanded by default.</p>
+      <p class="shotcap"><b>The Purpose Review page</b> (Administration, Purpose Review): grouped by top suggested category, every group expanded, the largest group first.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Classify history.</b> The backfill action; see below.</li>
-      <li><b>A category group.</b> Every reservation whose top suggestion is this category, with a count.</li>
-      <li><b>A queue row.</b> Purpose text, owner, dates, status, any confirmed category already set, the top-three suggested categories as percentage chips (the model's rationale shows as a tooltip), and the row actions.</li>
+      <li><b>A category group.</b> Every reservation on this page whose top suggestion is this category, with a count; the page holds 20 rows, so the next page may hold more of the same category.</li>
+      <li><b>A queue row.</b> Purpose text, then owner, dates, and device count, the status and any confirmed category already set (here an owner's own pick that disagrees with the AI), the top-three suggested categories as percentage chips (the model's rationale shows as a tooltip), and the row actions.</li>
     </ol>
 
     <p>A row shows up here only if it has an undismissed suggestion AND either has no confirmed category yet, or has a confirmed category that <em>disagrees</em> with the suggestion's top pick, so an admin can also catch a bad self-classification. A confirmed row that agrees with the AI has nothing left to review and drops out on its own; a dismissed suggestion never resurfaces. The category filter above the list narrows to one suggested category at a time; results page the same way as the other admin tables.</p>
@@ -132,7 +140,7 @@
 
     <h2 class="sec" id="backfill">The catch-up tool</h2>
     <p class="sectitle">Classify history</p>
-    <p>Reservations that ended before this feature existed, or that a stack outage skipped, never automatically get a suggestion on their own. <b>Classify history</b> marks every terminal reservation (<span class="badge completed">COMPLETED</span>, <span class="badge cancelled">CANCELLED</span>, or <span class="badge failed">FAILED</span>) that has neither a confirmed category nor a suggestion yet as eligible for the same background pass that runs at reservation end, and separately gives a fresh set of attempts to any row that already used up its retries without ever getting a suggestion (a mixed-version deployment where the classify endpoint briefly didn't exist is the usual cause). It reports how many reservations it marked, and running it again once the background pass has caught up reports zero: safe to click more than once.</p>
+    <p>Reservations that ended before this feature existed, or that a stack outage skipped, never automatically get a suggestion on their own. <b>Classify history</b> marks every terminal reservation (<span class="badge completed">COMPLETED</span>, <span class="badge cancelled">CANCELLED</span>, or <span class="badge failed">FAILED</span>) that has no suggestion yet and was never queued for one, confirmed or not, as eligible for the same background pass (a confirmed one shows up in review only if the AI disagrees with it) that runs at reservation end, and separately gives a fresh set of attempts to any row that already used up its retries without ever getting a suggestion (a mixed-version deployment where the classify endpoint briefly didn't exist is the usual cause). It reports how many reservations it marked, and running it again once the background pass has caught up reports zero: safe to click more than once.</p>
     <p>A single reservation does not have to wait for either the sweep or a backfill. <code>POST /api/reservations/admin/purpose-review/{reservation_id}/classify</code> runs the same classifier the background pass uses, for that one reservation, and answers with its outcome as a 200: <code>ok</code> with the new suggestion, or <code>timeout</code>, <code>transient</code>, <code>failed</code>, or <code>forbidden</code>. It answers 503 when purpose classification is off, 409 <code>not_eligible</code> while the reservation has not ended yet, and 409 <code>already_suggested</code> when a suggestion already exists, so dismiss or override that one first. It ignores the per-reservation attempt cap on purpose, which makes it the way to retry one exhausted reservation without running <b>Classify history</b>, which retries every exhausted row. An admin can also run it from the UI: a finished reservation with no suggestion shows a <b>Classify now</b> button in its <a href="user-reservations.html#detail">detail modal</a>. The Purpose Review page itself lists only reservations that already carry a suggestion, and says so: "A finished reservation with no suggestion can be classified from its detail view on the Reservations page."</p>
 
     <div class="callout calm">
