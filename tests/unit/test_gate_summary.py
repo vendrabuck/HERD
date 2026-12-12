@@ -2087,19 +2087,29 @@ def test_a_report_samples_the_processes_twice_one_second_apart(processes, monkey
 def test_a_process_whose_name_is_not_utf8_keeps_its_row(tmp_path, processes):
     # A process's name is the file name it was started by, any bytes but `/`. Read as
     # strict text, its status raised UnicodeDecodeError in place of the wait's message.
-    link = os.fsencode(tmp_path) + b"/\xff-sleep"
-    os.symlink(shutil.which("sleep"), link)
-    run = processes.start([link, "300"])
+    # The program run under that name is this Python, which runs whatever its file is
+    # called; a multi-call coreutils `sleep` picks its tool by that name and exits.
+    link = os.fsencode(tmp_path) + b"/\xff-python"
+    os.symlink(sys.executable, link)
+    code = "import time; time.sleep(300)"
+    run = processes.start([link, "-I", "-S", "-c", code])
     cmdline = Path(f"/proc/{run.proc.pid}/cmdline")
-    wait_until(lambda: cmdline.read_bytes() == link + b"\x00300\x00", "the sleep to start")
-    assert b"\nName:\t\xff-sleep\n" in b"\n" + Path(f"/proc/{run.proc.pid}/status").read_bytes()
+    wanted = b"\x00".join([link, b"-I", b"-S", b"-c", code.encode()]) + b"\x00"
+    wait_until(
+        lambda: run.proc.poll() is not None or cmdline.read_bytes() == wanted, "the stand-in"
+    )
+    assert run.proc.poll() is None, f"exited {run.proc.returncode}: {run.err.read_bytes()!r}"
+    assert b"\nName:\t\xff-python\n" in b"\n" + Path(f"/proc/{run.proc.pid}/status").read_bytes()
     with pytest.raises(AssertionError) as caught:
         wait_until(lambda: False, "a state that never comes", deadline=0.2)
     report = str(caught.value)
     assert report.startswith("gave up after 0.2 s waiting for a state that never comes\n")
     assert "report failed" not in report, report
+    assert run.proc.poll() is None, f"exited {run.proc.returncode} before the report:\n{report}"
+    rows = _report_rows(report)
+    assert run.proc.pid in rows, report
     shown = _shown(link.decode("utf-8", errors="replace"))
-    assert _report_rows(report)[run.proc.pid].endswith(f" {shown} 300"), report
+    assert rows[run.proc.pid].endswith(f" {shown} -I -S -c {_shown(code)}"), report
 
 
 def test_a_wchan_that_cannot_be_read_shows_a_question_mark_and_keeps_the_row(
