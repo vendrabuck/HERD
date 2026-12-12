@@ -1,6 +1,6 @@
 # Brief for Claude Design: bring the HERD manual up to v0.8.0
 
-Repo: vendrabuck/HERD, branch main at `{{MAIN_COMMIT}}` (this brief was drafted against
+Repo: vendrabuck/HERD, branch main at `096765aa` (this brief was drafted against
 main 9b445af7 and brought up to the merged release commit 096765aa, version 0.8.0; no
 commit between the two touched `docs/manual/`). The manual is the HTML under
 `docs/manual/` (23 pages plus `assets/`: 16 ordinary pages and seven release pages),
@@ -13,7 +13,7 @@ is still missing or wrong. The spot edits are in `git log 36d5fe38..096765aa --
 docs/manual/` and touch every ordinary page except `admin-purpose-review.html`,
 `admin-ldap-sync.html`, `user-live-editing.html`, `user-notifications.html`, and
 `index.html` (which only the search commits touched). v0.8.0
-is tagged at commit `{{TAG_COMMIT}}`, release date {{RELEASE_DATE}}, GitHub Release
+is tagged at commit `096765aa`, release date 2026-12-11, GitHub Release
 <https://github.com/vendrabuck/HERD/releases/tag/v0.8.0>. The manual still presents
 0.7.0 as the current release everywhere.
 
@@ -46,60 +46,24 @@ its last page edit.
 
 Sources of truth, in priority order: `frontend/src/` for exact labels and messages, the
 service source named beside a quoted server message, `CHANGELOG.md` section
-`## [0.8.0] - {{RELEASE_DATE}}`, `FEATURES.md`, `docs/USER_GUIDE.md`,
+`## [0.8.0] - 2026-12-11`, `FEATURES.md`, `docs/USER_GUIDE.md`,
 `docs/ADMIN_HANDBOOK.md`, `docs/ROLES.md`, `docs/TROUBLESHOOTING.md`,
 `docs/OPERATIONS.md`, `docs/ENV_VARS.md`, `FRESH_SETUP.md`, `docs/EXTERNAL_API.md`. Each
 label this brief quotes names the source file it was read from, and a line or a constant
 where that helps; recheck it there before you write it onto a page.
 
-## To fill at release
+## Filled at release
 
-Every placeholder in this brief is an upper-case name inside double braces, such as `{{TAG_COMMIT}}`. The lead replaces each before
-the brief is handed over:
-
-| Placeholder | Where it is used | What it is |
-|---|---|---|
-| `{{MAIN_COMMIT}}` | header of this brief | main's commit when the brief is handed over |
-| `{{TAG_COMMIT}}` | header; A relmeta strip | the commit tag `v0.8.0` points at, 8 hex digits |
-| `{{RELEASE_DATE}}` | header; "Sources of truth" (the changelog heading); A relmeta strip; A quality intro; B About mockup | the release date, `YYYY-MM-DD` |
-| `{{BACKEND_TESTS_TOTAL}}` | A quality bar | backend unit tests passed, all suites |
-| `{{BACKEND_TESTS_SERVICES}}` | A quality bar | of which in the 13 service suites |
-| `{{BACKEND_TESTS_ROOT}}` | A quality bar | of which in the repo-root suite |
-| `{{BACKEND_SKIPPED}}` | A quality bar | backend tests skipped |
-| `{{BACKEND_COVERAGE_PCT}}` | A quality bar | backend line coverage, one decimal |
-| `{{BACKEND_STATEMENTS}}` | A quality bar | backend statements measured |
-| `{{BACKEND_MISSED}}` | A quality bar | backend statements missed |
-| `{{BACKEND_SERVICE_FLOOR_PCT}}` | A quality bar | the lowest single-service coverage |
-| `{{FRONTEND_TESTS}}` | A quality bar | vitest tests passed |
-| `{{FRONTEND_TEST_FILES}}` | A quality bar | vitest test files |
-| `{{FRONTEND_COV_LINES}}` | A quality bar | frontend line coverage |
-| `{{FRONTEND_COV_STATEMENTS}}` | A quality bar | frontend statement coverage |
-| `{{FRONTEND_COV_BRANCHES}}` | A quality bar | frontend branch coverage |
-| `{{FRONTEND_COV_FUNCTIONS}}` | A quality bar | frontend function coverage |
-| `{{CONTRACT_SUITES}}` | A quality bar | OpenAPI contract snapshot suites |
-| `{{SMOKE_PAGES}}` | A quality bar | routed pages the Playwright smoke pass visits |
-| `{{INTEGRATION_TOTAL}}` | A quality bar | cross-service integration tests |
-| `{{INTEGRATION_BREAKDOWN}}` | A quality bar | how the gate log splits them (main pass, AI pass, LDAP phase, gated) |
-| `{{E2E_TOTAL}}` | A quality bar | end-to-end browser tests |
-| `{{E2E_EMPTY_PASSED}}` | A quality bar | passed in the unseeded pass (empty-stack tests only) |
-| `{{E2E_SEEDED_PASSED}}` | A quality bar | passed in the seeded pass |
-| `{{E2E_EXEMPT}}` | A quality bar | skips exempt in the seeded pass |
-| `{{LDAP_TESTS}}` | A quality bar | live-LDAP tests |
-| `{{NOS_TESTS}}` | A quality bar | driver tests against the NOS lab |
-| `{{PG_LIVE_SUITES}}` | A quality bar | Postgres-live suites |
-| `{{PG_LIVE_TESTS}}` | A quality bar | tests in those suites |
-| `{{LOAD_USERS}}` | A quality bar | simulated users in the load run |
-| `{{LOAD_DURATION}}` | A quality bar | load run length, in words |
-| `{{LOAD_REQUESTS}}` | A quality bar | requests sent |
-| `{{LOAD_FAILURES}}` | A quality bar | failed requests |
-| `{{LOAD_MEDIAN_MS}}` | A quality bar | median latency in ms |
-| `{{LOAD_P95_MS}}` | A quality bar | p95 latency in ms |
+Every figure in Part A's quality bar was read from the log of the full `make everything`
+run on the tagged commit, 096765aa, on 2026-12-11 (63,611 test executions passed, none
+failed). The release facts in this brief (the tag commit, the date, the changelog
+heading) are the released ones. Nothing in this brief is left for the reader to fill.
 
 The eight pull requests merged after the first draft (#2010, #2028, #2031, #2037, #2038,
 #2043, #2044, and #2045) and the release pull request (#2047, which assembled the
 changelog section and its Upgrading block) are folded in: what they change on a
 page is in C10, C16, C19, C22, and C23 and in Part A, and the ones a manual reader cannot
-see are in E4. The brief holds no open item for the lead except the placeholders above.
+see are in E4. The brief holds no open item.
 
 ## Working rules (standing project rules)
 
@@ -198,8 +162,8 @@ first, `release-0-8-0.html` (with `class="active"`), then 0.7.0, 0.6.0, 0.5.0, 0
 Relmeta strip values:
 
 - Version: v0.8.0
-- Released: {{RELEASE_DATE}}
-- Tagged commit: {{TAG_COMMIT}}
+- Released: 2026-12-11
+- Tagged commit: 096765aa
 
 Source-of-record line under the strip: the same markup as `release-0-7-0.html` line 69,
 linking `https://github.com/vendrabuck/HERD/releases/tag/v0.8.0` ("v0.8.0 release
@@ -621,32 +585,33 @@ Coverage, for the reviewer: each `- Upgrade:` line in the 0.8.0 Delivery detail
 
 `#quality` (h2 "What it was tested against", sectitle "Quality bar"): the same list shape
 as `release-0-7-0.html` lines 109 to 120. Intro line: "Measured at the tagged commit by
-the full `make everything` run on {{RELEASE_DATE}}:". Do not reuse 0.7.0's numbers.
+the full `make everything` run on 2026-12-11:". Do not reuse 0.7.0's numbers.
 
-- {{BACKEND_TESTS_TOTAL}} backend unit tests passed across the 13 service suites
-  ({{BACKEND_TESTS_SERVICES}}) plus the repo-root suite ({{BACKEND_TESTS_ROOT}}), with
-  {{BACKEND_SKIPPED}} skipped; backend line coverage {{BACKEND_COVERAGE_PCT}}%
-  ({{BACKEND_STATEMENTS}} statements, {{BACKEND_MISSED}} missed) with every service at
-  {{BACKEND_SERVICE_FLOOR_PCT}}% or higher.
-- {{FRONTEND_TESTS}} frontend tests via vitest in {{FRONTEND_TEST_FILES}} test files, run
+- 42,997 backend unit tests passed: 35,923 across the 13 service suites, 6,799 in the
+  repo-root suite, and 275 in the AI mock's and the restarter's own suites, with 1,081
+  skipped; line coverage of the 13 service suites is 97.2% (36,566 statements, 1,016
+  missed) with every service at 91.6% or higher.
+- 9,282 frontend tests via vitest in 281 test files, run
   a second time under `TZ=America/Los_Angeles` with the same result; coverage is
-  {{FRONTEND_COV_LINES}}% lines, {{FRONTEND_COV_STATEMENTS}}% statements,
-  {{FRONTEND_COV_BRANCHES}}% branches, and {{FRONTEND_COV_FUNCTIONS}}% functions.
-- {{CONTRACT_SUITES}} OpenAPI contract snapshot suites.
-- A Playwright smoke pass over {{SMOKE_PAGES}} routed pages, run on every pull request
-  and in the gate.
-- {{INTEGRATION_TOTAL}} cross-service integration tests: {{INTEGRATION_BREAKDOWN}}.
-- {{E2E_TOTAL}} end-to-end browser tests: {{E2E_EMPTY_PASSED}} tests marked for the empty
-  stack passed on the unseeded stack, and {{E2E_SEEDED_PASSED}} passed on the seeded
-  stack with no unexpected skip allowed ({{E2E_EXEMPT}} exempt).
-- {{LDAP_TESTS}} live-LDAP tests against the checked-in `infra/ldap-test` directory,
+  97.59% lines, 96.19% statements,
+  93.22% branches, and 95.27% functions.
+- 12 OpenAPI contract snapshot suites.
+- A Playwright smoke pass over 32 routed pages, run on every pull request and inside the
+  gate's seeded end-to-end pass.
+- 479 cross-service integration tests: 455 run in the main pass, the 7 LDAP-mode and the 11 OIDC-mode tests run in their own phases against the gate stack, 3 are gated on an AI provider or other stack configuration, and 3 model-dependent tests run only under `make test-integration-ai`, which no gate calls.
+- 450 end-to-end browser tests: 11 tests marked for the empty
+  stack passed on the unseeded stack, and 443 passed on the seeded
+  stack with no unexpected skip allowed (7 exempt).
+- 69 live-LDAP tests against the checked-in `infra/ldap-test` directory,
   hard-required in the gate.
-- {{NOS_TESTS}} driver tests against real FRRouting and Nokia SR Linux nodes in the
+- 11 live OpenID Connect tests against the checked-in `infra/oidc-test` provider, run
+  inside the gate, and 3 browser sign-in tests on the gate stack switched to OIDC mode.
+- 29 driver tests against real FRRouting and Nokia SR Linux nodes in the
   checked-in lab, run on every pull request and inside the gate.
-- {{PG_LIVE_SUITES}} Postgres-live suites against the gate database, hard-required,
-  {{PG_LIVE_TESTS}} tests in all.
-- Load: {{LOAD_USERS}} simulated users for {{LOAD_DURATION}}, {{LOAD_REQUESTS}} requests,
-  {{LOAD_FAILURES}} failures, median {{LOAD_MEDIAN_MS}} ms, p95 {{LOAD_P95_MS}} ms, and
+- Fifty-four Postgres-live suites against the gate database, hard-required,
+  999 tests in all.
+- Load: 20 simulated users for one minute, 787 requests,
+  0 failures, median 13 ms, p95 220 ms, and
   every endpoint inside its p95 budget.
 
 Closing paragraph: keep `release-0-7-0.html` line 121 from "The release gate is
@@ -771,7 +736,7 @@ The About mockup in `admin-setup.html` (lines 296 to 331) is a fixture, not a
 description. Set the wordmark version (line 301), the Frontend card Version and Build
 (lines 307 and 308), and the ACL, Auth, and Config rows (lines 317, 319, 321) to `0.8.0`
 and `v0.8.0`. Set the build date in lines 309, 317, 319, and 321 to an illustrative
-`{{RELEASE_DATE}} 18:20 UTC`. Line 318, the amber AI Orchestrator row that shows a
+`2026-12-11 18:20 UTC`. Line 318, the amber AI Orchestrator row that shows a
 "differs" badge, reads `0.6.0`, `v0.6.0`, and `2026-10-01 14:05 UTC`; change them to
 `0.7.0`, `v0.7.0`, and `2026-11-08 18:20 UTC` so the row still shows one release of skew.
 Line 335 (the legend's skew examples) uses `0.7.0.dev0`, `0.7.0-dev`, `0.7.0rc1`,
@@ -1375,9 +1340,8 @@ what was checked where a manual reader sees nothing.
 - How each fill looks rendered: no stack is available, so every label comes from the
   source file named beside it, and only the static pages can be seen, in screenshots of
   the files from disk.
-- Whether any security advisory is addressed by 0.8.0. Nothing in the repository says
-  so; the lead decides, and the working rules say how to word it.
-- The quality figures and the release and tag facts listed under "To fill at release".
+- Whether any security advisory is addressed by 0.8.0. None is published when this brief
+  is handed over, so the manual says nothing about advisories.
 
 Traced since the first draft: a sync run's Details show the run's stored detail, an
 object with one key per category; `sweep` is a list of records, each with a `reason`
