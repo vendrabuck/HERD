@@ -70,7 +70,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>The bell.</b> Ticks up whenever a reservation you own changes state, when one is about to expire, or when a device you're using (or, for admins, any device) goes unhealthy. Click it to open the panel.</li>
+      <li><b>The bell.</b> Ticks up when a reservation you own goes live, changes devices or end time, completes, is cancelled, fails, or is about to expire, and when a device you're using (or, for admins, any device) goes unhealthy or recovers. Booking a future reservation, and its start before it goes live, send nothing. Click it to open the panel.</li>
       <li><b>Settings.</b> Where you turn the noise up or down. Also reachable from inside the bell panel.</li>
     </ol>
 
@@ -83,22 +83,21 @@
         <div class="shot-stage">
           <div class="hd" style="padding:26px;display:flex;justify-content:center;background:var(--gray-100);">
             <div class="hd-notif">
-              <div class="nh"><b>Notifications</b><span style="font-size:12px;color:var(--blue-600);font-weight:500;" data-anno="2" data-anno-pin="l" data-anno-arrow data-anno-color="blue">Mark all read</span></div>
-              <div class="ni unread"><span class="ndot"></span><div><div class="ntext"><b>f1a2b3c4</b> is now ACTIVE.</div><div class="ntime">2 minutes ago</div></div></div>
-              <div class="ni unread" data-anno="1" data-anno-pin="l" data-anno-arrow><span class="ndot"></span><div><div class="ntext">Reservation <b>a9b8c7d6</b> confirmed.</div><div class="ntime">1 hour ago</div></div></div>
-              <div class="ni read"><span class="ndot"></span><div><div class="ntext"><b>deadbeef</b> completed; devices released.</div><div class="ntime">Yesterday</div></div></div>
-              <div style="padding:10px 16px;text-align:center;font-size:12px;color:var(--blue-600);font-weight:500;" data-anno="3" data-anno-pin="t" data-anno-arrow data-anno-color="blue">Settings</div>
+              <div class="nh"><b>Notifications</b><span style="display:inline-flex;gap:10px;font-size:12px;color:var(--gray-600);"><span data-anno="2" data-anno-pin="b" data-anno-arrow data-anno-color="blue">Mark all read</span><span data-anno="3" data-anno-pin="r" data-anno-arrow data-anno-color="blue">Settings</span></span></div>
+              <div class="ni unread"><div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:500;color:var(--gray-900);">Reservation confirmed</div><div class="ntext" style="font-size:12px;color:var(--gray-600);margin-top:2px;">Reservation for 4 devices is active until 2026-06-04 18:00 UTC.</div><div class="ntime">2m ago</div></div><span style="color:var(--gray-400);font-size:13px;line-height:1;" aria-hidden="true">x</span></div>
+              <div class="ni unread" data-anno="1" data-anno-pin="l" data-anno-arrow><div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:500;color:var(--gray-900);">Reservation updated</div><div class="ntext" style="font-size:12px;color:var(--gray-600);margin-top:2px;">Reservation updated: added 1, ends 2026-06-05 18:00 UTC</div><div class="ntime">1h ago</div></div><span style="color:var(--gray-400);font-size:13px;line-height:1;" aria-hidden="true">x</span></div>
+              <div class="ni read"><div style="flex:1;min-width:0;"><div style="font-size:13px;font-weight:500;color:var(--gray-900);">Reservation completed</div><div class="ntext" style="font-size:12px;color:var(--gray-600);margin-top:2px;">Reservation for 3 devices has ended.</div><div class="ntime">1d ago</div></div><span style="color:var(--gray-400);font-size:13px;line-height:1;" aria-hidden="true">x</span></div>
             </div>
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The bell panel.</b> Blue-tinted rows are unread.</p>
+      <p class="shotcap"><b>The bell panel.</b> Blue-tinted rows are unread. Each row is a title, a sentence, and how long ago it arrived.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>A notification.</b> Click the dot to mark one read, or use the row controls to delete it.</li>
-      <li><b>Mark all read.</b> Clears the unread count in one shot.</li>
-      <li><b>Settings.</b> Jumps straight to the notifications settings (same as the header link).</li>
+      <li><b>A notification.</b> Click a notification to mark it read; the <b>x</b> at its right (named "Delete notification") deletes it.</li>
+      <li><b>Mark all read.</b> Clears the unread count in one shot. It is disabled when nothing is unread.</li>
+      <li><b>Settings.</b> In the panel's header, beside Mark all read. Jumps straight to the notifications settings (same as the header link).</li>
     </ol>
     <p>If the bell cannot read your unread count, it shows a gray <b>?</b> instead of a number (hover: "Unread count unavailable"). If the panel cannot load your notifications it says "Could not load notifications." with the reason and a <b>Retry</b> button, never "No notifications yet.". If marking read or deleting gets no usable answer, the panel says it may have happened; check the list before trying again.</p>
 
@@ -106,8 +105,8 @@
     <p class="sectitle">What sets it off</p>
     <p>Three families of event reach the bell:</p>
     <div class="cardgrid c3" style="margin-top:16px;">
-      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed, activated, updated, completed, cancelled, failed &mdash; for reservations you own.</p></div>
-      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><h3>Expiring soon</h3><p>A single reminder a configurable window before a reservation's end time, so a deadline doesn't sneak up.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed (when it goes live), updated (devices or end time changed), completed, cancelled, failed, for reservations you own.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><h3>Expiring soon</h3><p>A single reminder before an ACTIVE reservation's end time, an hour before by default (your admin can change the window), so a deadline doesn't sneak up.</p></div>
       <div class="gcard" style="cursor:default;"><span class="ix shared"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span><h3>Device health</h3><p>When a device crosses into unhealthy (or recovers). Goes to admins and to anyone with an active reservation on it. See <a href="admin-health-config.html#alerts">health monitoring</a>.</p></div>
     </div>
     <div class="callout calm">
@@ -125,7 +124,7 @@
           <tr><td class="name">In-app bell</td><td>Always on. The header bell and its panel. Keeps history even if you mute it.</td></tr>
           <tr><td class="name">Email</td><td>The same notifications, sent to your address. Good for things you'd miss while not in HERD.</td></tr>
           <tr><td class="name">Chat</td><td>Posts to a Slack-style channel via an incoming webhook your admin configured.</td></tr>
-          <tr><td class="name">Webhook</td><td>A signed POST to an endpoint you own &mdash; for wiring HERD events into your own automation.</td></tr>
+          <tr><td class="name">Webhook</td><td>A signed POST to the webhook endpoint your admin configured, for wiring HERD events into automation.</td></tr>
         </tbody>
       </table>
     </div>
@@ -136,7 +135,7 @@
 
     <h2 class="sec" id="settings">Making it quieter (or louder)</h2>
     <p class="sectitle">Tuning what you get</p>
-    <p><b>Settings</b> has two cards: <b>Profile</b> on top (legend item 4) and <b>Notifications</b> under it. In Notifications there are two levels of control: which channels carry notifications (the in-app bell is one of the four toggles, there's no separate master switch), and which of seven event types you want at all:</p>
+    <p><b>Settings</b> has two cards: <b>Profile</b> on top (legend item 4) and <b>Notifications</b> under it. In Notifications there are two levels of control: which channels carry notifications (the <b>Show in-app notifications</b> checkbox, then three <b>Outbound channels</b>; there's no separate master switch), and, under <b>Notify me about</b>, which of seven event types you want at all:</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -159,38 +158,37 @@
               <div class="hd-card" style="max-width:560px;">
                 <div class="head">Notifications</div>
                 <div style="padding:16px 18px;">
-                  <div style="padding-bottom:14px;" data-anno="1" data-anno-pin="r" data-anno-arrow data-anno-color="blue">
-                    <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--gray-400);margin-bottom:8px;">Channels</div>
-                    <div style="display:flex;gap:18px;flex-wrap:wrap;">
-                      <span class="hd-toggle on" style="gap:7px;"><span class="sw"></span>Show in-app notifications</span>
-                      <span class="hd-toggle on" style="gap:7px;"><span class="sw"></span>Email</span>
-                      <span class="hd-toggle" style="gap:7px;"><span class="sw"></span>Chat</span>
-                      <span class="hd-toggle" style="gap:7px;"><span class="sw"></span>Webhook</span>
-                    </div>
+                  <div style="padding-bottom:12px;" data-anno="1" data-anno-pin="r" data-anno-arrow data-anno-color="blue">
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Show in-app notifications</div><div style="font-size:11px;color:var(--gray-500);margin:2px 0 0 23px;">Disable to stop the bell from showing new items. Existing notifications remain visible until you clear them.</div></div>
+                    <div style="font-size:13px;font-weight:500;color:var(--gray-900);margin-bottom:6px;margin-top:12px;">Outbound channels</div>
+                    <div style="font-size:11px;color:var(--gray-500);margin-bottom:6px;">Off by default. Enable to also receive notifications outside the app. Transport is configured by your administrator; a channel does nothing until both you opt in and the transport is set up.</div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Email</div><div style="font-size:11px;color:var(--gray-500);margin:2px 0 0 23px;">Send notifications to your contact email, or to your sign-in email when none is set.</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;flex:none;"></span> Chat</div><div style="font-size:11px;color:var(--gray-500);margin:2px 0 0 23px;">Post notifications to the configured chat channel.</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;flex:none;"></span> Webhook</div><div style="font-size:11px;color:var(--gray-500);margin:2px 0 0 23px;">POST notifications to the configured webhook.</div></div>
                   </div>
-                  <div style="border-top:1px solid var(--gray-100);padding-top:14px;" data-anno="2" data-anno-pin="l" data-anno-arrow>
-                    <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--gray-400);margin-bottom:8px;">Events</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation confirmed</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation updated</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation cancelled</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation completed</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation expiring soon</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--blue-600);border-radius:4px;background:var(--blue-600)"></span> Reservation failed</div>
-                    <div style="display:flex;align-items:center;gap:9px;padding:5px 0;font-size:13px;color:var(--gray-700)"><span style="width:16px;height:16px;border:1px solid var(--gray-300);border-radius:4px"></span> Device health changes</div>
+                  <div style="margin-top:10px;" data-anno="2" data-anno-pin="l" data-anno-arrow>
+                    <div style="font-size:13px;font-weight:500;color:var(--gray-900);margin-bottom:6px;">Notify me about</div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation confirmed</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation updated</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation cancelled</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation completed</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation expiring soon</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--blue-600);border-radius:3px;background:var(--blue-600);display:inline-block;flex:none;"></span> Reservation failed</div></div>
+                    <div style="padding:3px 0;"><div style="display:flex;align-items:center;gap:9px;font-size:13px;color:var(--gray-700);"><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;flex:none;"></span> Device health changes</div></div>
                   </div>
-                  <div style="margin-top:14px;"><span class="hd-btn primary sm" data-anno="3" data-anno-pin="t" data-anno-arrow>Save</span></div>
+                  <div style="margin-top:18px;"><span class="hd-btn primary sm" data-anno="3" data-anno-pin="r" data-anno-arrow>Save</span></div>
                 </div>
               </div>
             </div>
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The Settings page.</b> The Profile card on top, then Notifications: channel toggles, seven per-event checkboxes, and Save.</p>
+      <p class="shotcap"><b>The Settings page.</b> The Profile card on top, then Notifications: the in-app and outbound channel checkboxes, seven per-event checkboxes, and Save.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Channels.</b> Four independent toggles: in-app, email, chat, webhook. There's no separate master switch; turning off "Show in-app notifications" silences just the bell (without deleting history), the same way turning off email only stops email. In-app and email are on here; chat and webhook are off, and outbound channels start off until you enable them.</li>
-      <li><b>Per-event toggles.</b> Seven individual checkboxes: the six reservation lifecycle events (confirmed, updated, cancelled, completed, expiring soon, failed) plus <b>Device health changes</b>. Here, device-health is unchecked. Anything unchecked stops arriving; missing entries default to on.</li>
+      <li><b>Channels.</b> Four independent checkboxes: <b>Show in-app notifications</b> on its own, then <b>Email</b>, <b>Chat</b>, and <b>Webhook</b> under <b>Outbound channels</b>, each with a one-line hint. There's no separate master switch; turning off "Show in-app notifications" silences just the bell (without deleting history), the same way turning off email only stops email. In-app and email are on here; chat and webhook are off, and outbound channels start off until you enable them.</li>
+      <li><b>Notify me about.</b> Seven individual checkboxes: the six reservation lifecycle events (confirmed, updated, cancelled, completed, expiring soon, failed) plus <b>Device health changes</b>. Here, device-health is unchecked. Anything unchecked stops arriving; missing entries default to on.</li>
       <li><b>Save.</b> Applies to new events immediately &mdash; no restart, no reload.</li>
       <li><b>Profile.</b> Your <b>Sign-in email</b> and <b>Username</b> are shown read-only; they are your login identity and no screen changes them. Under them are three fields: <b>Name</b> (required, 1 to 200 characters, need not be unique; "Name is required." appears under it when blank), <b>Contact email</b> (optional; hint "Where email notifications go. Leave blank to use the sign-in email."), and <b>Phone</b> (optional; hint "Stored and shown only. HERD does not call or text this number."; digits, spaces, <code>+</code>, <code>-</code>, <code>(</code>, and <code>)</code>, at least one digit, up to 32 characters). Clearing an optional field and saving removes the value. <b>Save profile</b> stays disabled until a field changed; a save shows the toast "Profile saved", or the server's reason. Email notifications go to the contact email when one is set, else to the sign-in email, and a change takes effect within about 30 seconds. LDAP accounts edit the same three fields; nothing is read from the directory for them. The header shows your name, with your username on hover.</li>
     </ol>
