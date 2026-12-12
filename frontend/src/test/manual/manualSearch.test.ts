@@ -437,13 +437,13 @@ describe("the committed index", () => {
 
   const releases = real.pages.filter((p) => p.kind === "release" || p.kind === "earlier-release");
 
-  it("has seven release pages", () => {
+  it("has eight release pages", () => {
     expect(releases.map((p) => p.file).sort()).toEqual(
-      [1, 2, 3, 4, 5, 6, 7].map((n) => `release-0-${n}-0.html`),
+      [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `release-0-${n}-0.html`),
     );
   });
 
-  it.each([1, 2, 3, 4, 5, 6, 7])("ranks release-0-%i-0.html first for its version", (n) => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])("ranks release-0-%i-0.html first for its version", (n) => {
     expect(S.search(real, `0.${n}.0`).results[0].file).toBe(`release-0-${n}-0.html`);
   });
 

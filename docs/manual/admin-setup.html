@@ -20,7 +20,7 @@
     <a href="admin-setup.html" class="active">Admin setup</a>
     <a href="troubleshooting.html">Troubleshooting</a>
     <a href="glossary.html">Glossary</a>
-    <a href="release-0-7-0.html">Release 0.7.0</a>
+    <a href="release-0-8-0.html">Release 0.8.0</a>
   </nav>
 </header>
 
@@ -151,11 +151,11 @@
       <div class="stepblock admin"><div class="stepbody"><h3 class="step">Pick the template type</h3><p><code>device</code> templates describe a class of device and <strong>must reference a driver</strong>. <code>port</code> templates describe a class of port and have no driver.</p></div></div>
       <div class="stepblock admin"><div class="stepbody"><h3 class="step">For a device template, pick the driver and set <b>exclusive</b></h3><p>Exclusive (the default) = one reservation at a time. Turn it off for shared infrastructure that many reservations use at once.</p></div></div>
       <div class="stepblock admin"><div class="stepbody"><h3 class="step">Fill in vendor &amp; model</h3><p>e.g. <code>Juniper Networks</code> / <code>EX2300</code>. These identity fields also let the AI assistant ground itself in real hardware. <b>Suggest with AI</b> can infer them from the name &mdash; review before saving.</p></div></div>
-      <div class="stepblock admin"><div class="stepbody"><h3 class="step">Add typed fields, then save</h3><p>Fields can be string / number / boolean / password / dropdown, with optional defaults. Password fields are masked and excluded from search. Leaving the editor with changes you have not saved asks <b>Leave without saving?</b> first; <b>Keep editing</b> returns to the form as you left it.</p></div></div>
+      <div class="stepblock admin"><div class="stepbody"><h3 class="step">Add typed fields, then save</h3><p>Fields can be string / number / boolean / password / dropdown, with optional defaults. Password fields are masked and excluded from search. On a device or dynamic template, field keys must differ by more than letter case (<code>ip</code> and <code>IP</code> cannot both exist), and a few names a driver's context uses are reserved: <code>connection_type</code>, <code>device_id</code>, <code>device_name</code>, <code>hypervisor_endpoint</code>, <code>hypervisor_type</code>, <code>request_id</code>, <code>reservation_id</code>, <code>sandbox_rlimits</code>, <code>transcript_path</code>, and <code>user_id</code>, plus any key starting with <code>secret_</code> on a dynamic template. Saving such a key is refused with a message that contains "Field keys that differ only in case: ..." or "Field keys reserved for driver context: ...". Leaving the editor with changes you have not saved asks <b>Leave without saving?</b> first; <b>Keep editing</b> returns to the form as you left it.</p></div></div>
     </div>
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
-      <div><p>Editing a template later is fine, but <b>a new required field with no default breaks existing devices' validation</b>. Prefer adding optional fields.</p></div>
+      <div><p>Editing a template later is fine, but <b>a new required field with no default breaks existing devices' validation</b>. Prefer adding optional fields. A field you rename or remove leaves its old values on existing devices. The device page lists them under <b>Values with no template field</b>, masked, with the note "The template no longer defines these keys, so their values are hidden."; an admin removes each with <b>Remove</b> in the device's edit form, then <b>Save</b>.</p></div>
     </div>
 
     <p class="sectitle" id="devices">Step 3 &middot; Create your devices</p>
@@ -249,7 +249,7 @@
       <li><b>Endpoint.</b> The hypervisor's API URL. HERD's recipe driver talks to this, not to individual VMs.</li>
       <li><b>Hypervisor Type.</b> Free text matched by the recipe driver: <code>proxmox</code>, <code>vsphere</code>, <code>libvirt</code>, and so on.</li>
       <li><b>Secret.</b> Credentials, referenced from the secrets store. Create the secret first (Administration, then Secrets; see <a href="#secrets">Secrets</a>), or this list is empty.</li>
-      <li><b>Register.</b> Deleting later fails while any template references it, same as drivers.</li>
+      <li><b>Register.</b> Deleting later fails while any template references it, same as drivers. It also fails while HERD still tracks an instance on the hypervisor, one being created or one whose teardown has not finished, even when the instance's template now names another hypervisor: the message starts "Cannot delete hypervisor: execution still tracks an instance on it". End the reservations that use it, wait for their teardown to finish, then delete again.</li>
       <li><b>Bookable by device group.</b> <b>Admins only</b> (the default) or one of your device groups. With a group chosen, users whose user groups hold a permission on that group can see and book the dynamic templates that use this hypervisor; admins can always book them. To everyone else a template on the hypervisor is hidden and answers exactly like an unknown one. Every hypervisor that existed before 0.7.0 starts as Admins only until you assign a group.</li>
       <li><b>Enabled.</b> While unticked, a booking of a template on this hypervisor is refused with a 422 naming the hypervisor, and execution creates no instance on it for a booking taken earlier. Instances that already exist are still torn down.</li>
     </ol>
@@ -284,6 +284,7 @@
       <li><b>Recipe Driver.</b> Only <code>Hypervisor</code>-type drivers are listed here (device drivers are filtered out, and vice versa).</li>
       <li><b>Hypervisor.</b> Which registered hypervisor the instances are created on. Both fields are required to save.</li>
     </ol>
+    <p>While a dynamic template has instances, its Recipe Driver and its Hypervisor cannot be changed, and neither the template nor its hypervisor can be deleted. That holds from the moment HERD starts creating an instance until its teardown has finished, even when no instance device shows in Inventory. While instance devices of the template exist, none of its password fields can be removed, renamed, or retyped either. A save or delete that does one of these is refused, and the message says why: while instance devices exist it says to wait for those instances to be torn down, or end the reservations that hold them, then edit the template; while an instance is still being created or torn down it says execution still tracks an instance of the template (one being created, or one whose teardown has not finished). Adding a field, editing any other field, and changing a password field's label or default still work. A template import is refused the same way. If HERD cannot check, the change is refused with "The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers"; "Another change to this template or hypervisor is in progress; nothing was changed. Try again" means two such changes met; try again.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
@@ -298,15 +299,15 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/admin/about</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand" style="white-space:nowrap;">HERD <span style="font-size:11px;font-weight:400;color:var(--chrome-fg-muted);white-space:nowrap;">v0.7.0</span></span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand" style="white-space:nowrap;">HERD <span style="font-size:11px;font-weight:400;color:var(--chrome-fg-muted);white-space:nowrap;">v0.8.0</span></span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
             <div class="hd-body">
               <div class="hd-h1" style="justify-content:space-between;">About <span class="hd-btn secondary sm" style="background:#fff;border-color:var(--gray-300);" data-anno="1" data-anno-pin="l" data-anno-arrow>Refresh</span></div>
               <div class="hd-card" style="padding:14px 16px;margin-bottom:18px;">
                 <div style="font-size:14px;font-weight:600;color:var(--gray-900);margin-bottom:10px;">Frontend</div>
                 <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;font-size:13px;">
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Version</div><div style="font-weight:500;color:var(--gray-900);">0.7.0</div></div>
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build</div><div class="mono" style="font-size:12px;color:var(--gray-900);">v0.7.0</div></div>
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build date</div><div style="font-weight:500;color:var(--gray-900);">2026-11-08 18:20 UTC</div></div>
+                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Version</div><div style="font-weight:500;color:var(--gray-900);">0.8.0</div></div>
+                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build</div><div class="mono" style="font-size:12px;color:var(--gray-900);">v0.8.0</div></div>
+                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build date</div><div style="font-weight:500;color:var(--gray-900);">2026-12-12 02:50 UTC</div></div>
                 </div>
               </div>
               <div style="font-size:14px;font-weight:600;color:var(--gray-900);margin-bottom:10px;">Services</div>
@@ -314,11 +315,11 @@
                 <table class="hd-table" style="min-width:560px;">
                   <thead><tr><th>Service</th><th>Version</th><th>Build</th><th>Build date</th><th>Status</th></tr></thead>
                   <tbody>
-                    <tr><td class="name">ACL</td><td>0.7.0</td><td class="mono">v0.7.0</td><td>2026-11-08 18:20 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr style="background:#fffbeb;" data-anno="2" data-anno-pin="l" data-anno-arrow><td class="name">AI Orchestrator</td><td>0.6.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td class="mono">v0.6.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td>2026-10-01 14:05 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr><td class="name">Auth</td><td>0.7.0</td><td class="mono">v0.7.0</td><td>2026-11-08 18:20 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
+                    <tr><td class="name">ACL</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
+                    <tr style="background:#fffbeb;" data-anno="2" data-anno-pin="l" data-anno-arrow><td class="name">AI Orchestrator</td><td>0.7.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td class="mono">v0.7.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td>2026-11-08 18:20 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
+                    <tr><td class="name">Auth</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
                     <tr data-anno="3" data-anno-pin="r" data-anno-arrow data-anno-color="blue"><td class="name">Cabling</td><td style="color:var(--gray-400)">-</td><td style="color:var(--gray-400)">-</td><td style="color:var(--gray-400)">-</td><td><span style="font-size:12px;font-weight:500;color:#dc2626;">unreachable</span></td></tr>
-                    <tr><td class="name">Config</td><td>0.7.0</td><td class="mono">v0.7.0</td><td>2026-11-08 18:20 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
+                    <tr><td class="name">Config</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
                     <tr><td class="name" style="color:var(--gray-400);">7 more rows</td><td></td><td></td><td></td><td></td></tr>
                   </tbody>
                 </table>
@@ -332,7 +333,7 @@
 
     <ol class="legend">
       <li><b>Refresh</b> asks every service again. Each service is queried on its own, so one that is down cannot blank the rest of the table.</li>
-      <li><b>A "differs" row.</b> The row turns amber and the badge sits on the version or the build that does not match the frontend's. A build of <code>dev</code> is never flagged. The backend's <code>0.7.0.dev0</code> and the frontend's <code>0.7.0-dev</code> count as the same version; so do <code>0.7.0rc1</code> and <code>0.7.0-rc.1</code>, while <code>0.7.0rc1</code> and <code>0.7.0-rc.2</code> do not. A build date reads like "2026-09-19 22:18 UTC".</li>
+      <li><b>A "differs" row.</b> The row turns amber and the badge sits on the version or the build that does not match the frontend's. A build of <code>dev</code> is never flagged. The backend's <code>0.8.0.dev0</code> and the frontend's <code>0.8.0-dev</code> count as the same version; so do <code>0.8.0rc1</code> and <code>0.8.0-rc.1</code>, while <code>0.8.0rc1</code> and <code>0.8.0-rc.2</code> do not. A build date reads like "2026-09-19 22:18 UTC".</li>
       <li><b>Status</b> is one of <b>reachable</b>, <b>unreachable</b> (the service did not answer), or <b>invalid response</b> (it answered 200 with a body that is not a version record, such as a proxy's error page; the row shows dashes and no skew badge).</li>
     </ol>
 
@@ -348,12 +349,12 @@
     <p>The machine exchanges the token at <code>POST /api/auth/tokens/exchange</code> for a short-lived access token; the full flow, with curl examples, is in the repository's <code>docs/EXTERNAL_API.md</code>.</p>
 
     <p class="sectitle" id="webhooks">Webhooks for outside systems</p>
-    <p>A <strong>webhook</strong> sends HERD events to another system as they happen: each event it lists arrives at its target URL as a signed POST. Open <b>Administration</b>, then <b>Webhooks</b>. The page is admin only and lists every webhook with the columns Target URL, Description, Events, Status, Created, and Actions. Status reads <b>Active</b> or <b>Paused</b>. The target URL is shown as text; the page never opens it.</p>
+    <p>A <strong>webhook</strong> sends HERD events to another system as they happen: each event it lists arrives at its target URL as a signed POST. Open <b>Administration</b>, then <b>Webhooks</b>. The page is admin only and lists every webhook with the columns Target URL, Description, Events, Status, Created, and Actions. Status reads <b>Active</b>, <b>Paused</b>, or <b>Delete unfinished</b>. A webhook whose delete did not finish receives no events and offers no <b>Pause</b> or <b>Resume</b>; delete it again to finish. The target URL is shown as text; the page never opens it.</p>
     <ol class="legend">
       <li><b>Register Webhook</b> opens a dialog titled <b>Register webhook</b>. <b>Target URL</b> starts with <code>http://</code> or <code>https://</code> and is at most 2048 characters; the server refuses a host that does not resolve to a public address unless its allowed hosts setting names it, and the dialog shows that refusal. Tick at least one of the seven <b>Events</b>. <b>Description (optional)</b> is at most 1024 characters; the page names the webhook by it, or by its URL when it is empty.</li>
       <li>After <b>Register</b>, the dialog is retitled <b>Webhook registered</b> and shows the <b>signing key</b> once, with a <b>Copy signing key</b> button. Give it to the receiving system now: it checks the <code>X-HERD-Signature</code> header of every delivery with it, no page shows it again, and <b>Done</b> (or closing the dialog) discards it. A key you did not copy cannot be recovered: delete the webhook and register it again, which issues a new key. While the webhook is being registered or its key is on screen, HERD asks before you leave the page. If the page closes before the answer arrives, the webhook is registered but its key is never shown, and an error says so: delete that row and register it again.</li>
       <li><b>Pause</b> on an active row asks first, then stops deliveries: events that happen while it is paused are never sent, not even after <b>Resume</b>. <b>Resume</b> starts deliveries again at once.</li>
-      <li><b>Deliveries</b> shows the newest 100 deliveries of that webhook, one row per event, with its status: <b>delivered</b>; <b>dead</b>, when every attempt failed (the row shows the last answer or error); or <b>failed</b>, when nothing was sent because the destination was not allowed or the signing key could not be read. <b>Refresh</b> reads them again. This is where to look when a receiver stops getting events.</li>
+      <li><b>Deliveries</b> shows the newest 100 deliveries of that webhook, one row per event, with its status: <b>delivered</b>; <b>dead</b>, when every attempt failed (the row shows the last answer or error); or <b>failed</b>, when nothing was sent because the destination was not allowed or the signing key could not be read. <b>Refresh</b> reads them again. This is where to look when a receiver stops getting events. Beside a delivery recorded <code>signing key not found</code> the row says "Its signing key is gone: delete this webhook and register it again."; do that.</li>
       <li><b>Delete</b> asks first, then removes the webhook, its delivery history, and its signing key.</li>
     </ol>
     <p>A webhook's URL and events cannot be changed: delete it and register it again. The payloads, the signature check, and the curl equivalents are in the repository's <code>docs/EXTERNAL_API.md</code>.</p>

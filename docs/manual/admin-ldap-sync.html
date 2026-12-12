@@ -20,7 +20,7 @@
     <a href="admin-setup.html" class="active">Admin setup</a>
     <a href="troubleshooting.html">Troubleshooting</a>
     <a href="glossary.html">Glossary</a>
-    <a href="release-0-7-0.html">Release 0.7.0</a>
+    <a href="release-0-8-0.html">Release 0.8.0</a>
   </nav>
 </header>
 
@@ -64,6 +64,7 @@
       <li><b>A service account.</b> Sync refuses to run over an anonymous bind.</li>
       <li><b><code>ldap_group_sync_enabled</code></b> for the interval loop. Without it the page says "Automatic sync is disabled; runs are manual-only" and only <b>Sync now</b> works.</li>
     </ul>
+    <p><b>One directory server.</b> HERD reads users and groups only from the server <code>LDAP_SERVER_URL</code> names and follows no referral. When your users or groups live on more than one server, point it at a server that holds the whole tree you search (in an Active Directory forest, a Global Catalog on port 3268, or 3269 for <code>ldaps://</code>), or set <code>LDAP_USER_BASE_DN</code> to the part of the tree the configured server holds. The attributes a Global Catalog must carry are listed in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>, "HERD reads the configured LDAP server only".</p>
 
     <h2 class="sec" id="mappings">Step one</h2>
     <p class="sectitle">Mapping groups</p>
@@ -124,7 +125,7 @@
     <ul class="list">
       <li><b>Membership converges to the directory.</b> HERD group memberships are added and removed to match the directory's member list; a member with no HERD account yet is provisioned first.</li>
       <li><b>An incomplete read never deletes memberships.</b> A member the directory cannot fully describe (missing email or username) is skipped, and when that happens removals for that group are suppressed for the run, since the skipped entry could be anyone.</li>
-      <li><b>An outage skips the group.</b> If the directory cannot be asked about a group, that group's reconcile is skipped entirely for the run rather than guessed at; the next run converges it.</li>
+      <li><b>An outage skips the group.</b> If the directory cannot be asked about a group, or does not hand over the group's whole member list, that group's reconcile is skipped entirely for the run rather than guessed at, and its members stay as they are; the next run converges it. While the group stays unread, the deactivation sweep holds back the deactivation of every directory account in its HERD group, with no time limit, and the run's Details say so (see <a href="#history">Run history</a>).</li>
       <li><b>Deactivated users are invisible to sync</b> in both directions: never removed from groups, never re-added.</li>
     </ul>
 
@@ -138,8 +139,9 @@
 
     <h2 class="sec" id="history">Reading the record</h2>
     <p class="sectitle">Run history</p>
-    <p>Each run lists its counts and, under <b>Details</b>, the per-item skips with reasons. Three things worth knowing when you read it:</p>
+    <p>Each run lists its counts and, under <b>Details</b>, the per-item skips with reasons. Four things worth knowing when you read it:</p>
     <ul class="list">
+      <li><b>Status.</b> A run is <code>running</code>, then one of <code>success</code> (nothing was skipped), <code>partial</code> (it finished but skipped something, and Details says what), <code>aborted</code> (the deactivation sweep's circuit breaker stopped it; Error gives the reason), or <code>failed</code> (the run itself broke; Error gives the reason). A run ends <code>partial</code> with a <code>sweep</code> entry whose reason is <code>enumeration_unavailable</code> when the directory's listing of accounts could not be read to its end, for example when it did not end within 2,000 pages of 500 entries. Such a run deactivates and reactivates no one; group sync is not affected. If every run ends that way, raise the directory's page size for HERD's service account to at least 500, or narrow <code>LDAP_USER_BASE_DN</code>; the details are in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>. A run that skipped a mapped group because the directory could not be read also has a <code>sweep</code> entry whose reason is <code>group_unread</code>, with <code>held</code>, the number of accounts whose deactivation it held back, and <code>held_passes</code>, the runs in a row that held (see <a href="#run">Running a sync</a>).</li>
       <li><b>A run showing "running (stale)"</b> has been running for over 30 minutes and likely belongs to a crashed process; a run orphaned by a crash is marked failed automatically.</li>
       <li><b>History is kept 90 days by default</b> when the interval loop runs; pruning rides that loop.</li>
       <li><b>A sync-now-only deployment prunes nothing:</b> rows accumulate until an admin clears them. That is deliberate, not a leak.</li>
