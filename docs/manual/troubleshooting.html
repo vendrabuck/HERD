@@ -20,7 +20,7 @@
     <a href="admin-setup.html">Admin setup</a>
     <a href="troubleshooting.html" class="active">Troubleshooting</a>
     <a href="glossary.html">Glossary</a>
-    <a href="release-0-7-0.html">Release 0.7.0</a>
+    <a href="release-0-8-0.html">Release 0.8.0</a>
   </nav>
 </header>
 
@@ -59,6 +59,15 @@
       <div class="acc-body"><p>HERD counts every sign-in attempt, right or wrong, against the network address it comes from, and this address has made too many in a short time. It does <strong>not</strong> mean your account is locked or that your password is wrong. Wait the number of seconds the message gives, then sign in again. Everyone behind one office router or VPN shares the same allowance, so if it keeps happening to a whole site, tell an admin; they can raise the limit.</p></div>
     </details>
 
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Sign-in says "Could not reach HERD"</span></summary>
+      <div class="acc-body"><p>The sign-in request got no answer, or HERD answered with a server error. On a deployment that signs you in through LDAP or Active Directory this is also what you see when HERD cannot ask the directory; it does not mean your password is wrong. Try again in a moment. If it keeps happening, tell an admin: the directory or the auth service is down.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Sign-in says "Invalid credentials"</span></summary>
+      <div class="acc-body"><p>The email or login name and the password do not match an account. In LDAP mode type your directory login name, which need not be an email address. A login name that matches more than one entry in the directory is refused the same way; an admin fixes the directory filter.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Single sign-on says it failed, was cancelled, or is unavailable</span></summary>
+      <div class="acc-body"><p>You come back to the sign-in page with one of three messages. "Sign-in was cancelled." means you stopped at the provider; press the button again. "Single sign-on is unavailable right now. Try again later." means HERD could not reach the provider. "Single sign-on failed. If this continues, contact an administrator." covers everything else, for example an email that already belongs to another HERD account, which HERD never links by itself. Send that message to your admin.</p></div></details>
+
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Registering says local registration is disabled</span></summary>
       <div class="acc-body"><p>Your company runs HERD against its corporate directory (LDAP/AD), so self-registration is off: the sign-in card shows no Register link, and the Register page, opened by its address, answers <code>Local registration is disabled; this deployment uses LDAP authentication.</code> when submitted. You don't need it: just <strong>sign in with your directory username and password</strong>; your account is created automatically on first login.</p></div></details>
 
@@ -77,6 +86,9 @@
         <div class="callout tip"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span><div><p><b>Send your admin exactly this:</b> "Can you add my user group to the device group(s) for the gear I need?" Then reload. (Admins: <a href="admin-setup.html#perms">setup step 5</a>.)</p></div></div>
         <p>Less commonly, in the topology palette: it says "No devices match the current filters." when every device you <em>can</em> see is reserved and its <b>Show reserved resources</b> toggle is off: flip it on. "Every device in this list is already on the canvas." means just that.</p>
       </div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">A page says "Could not load ..." with a Retry button</span></summary>
+      <div class="acc-body"><p>The page asked the server for its list and got no usable answer, so it says so instead of showing an empty list, and a form whose record did not load cannot be saved. The reason follows the sentence, for example "The server did not answer." Press <b>Retry</b>. If a list that was already on screen could not be refreshed, it stays visible under an amber "Could not refresh ..." notice with its own <b>Retry</b>.</p></div></details>
 
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">The Inventory list has devices but the topology palette is empty</span></summary>
       <div class="acc-body"><p>By design: the palette only shows <strong>DUTs</strong> (Management-type devices). If everything you can see is infrastructure switches, the palette stays empty (an admin reads "No devices with a Management driver yet."); switches are wired in automatically by the routing system, not dragged by hand.</p></div></details>
@@ -98,6 +110,9 @@
 
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Stuck in <span style="color:var(--res-pending-fg)">PENDING</span> past its start time</span></summary>
       <div class="acc-body"><p>The activation task runs about once a minute, so give it up to 60 seconds of drift. If it's been much longer than that, the task may have stalled &mdash; tell an admin to restart the reservations service.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">A message says an action "may have" happened</span></summary>
+      <div class="acc-body"><p>No usable answer came back for a cancel, release, delete, revoke, or save, so HERD cannot tell whether it went through. The message says so, for example "No usable answer came back, so the reservation may have been cancelled. Check the list before trying again.", and stays until you dismiss it. Look at the list, which is read again, before you repeat the action.</p></div></details>
 
     <h2 class="sec" id="redge">A red topology edge</h2>
     <p class="sectitle">The edge won't go green</p>
@@ -176,6 +191,18 @@
 
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Traefik fails to restart with a <code>not a directory</code> error after an upgrade</span></summary>
       <div class="acc-body"><p>A Traefik container created before 0.7.0 still mounts <code>infra/traefik/traefik.yml</code>, which 0.7.0 deleted, so a restart fails on the mount and leaves a root-owned directory at that path. After pulling, recreate Traefik with <code>make up</code> or <code>docker compose up -d</code> before anything restarts it. If the error has already happened, remove the directory with <code>sudo rmdir infra/traefik/traefik.yml</code>, then recreate.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Every LDAP sync run ends <code>partial</code> with <code>enumeration_unavailable</code></span></summary>
+      <div class="acc-body"><p>The deactivation sweep could not read the directory's list of accounts to its end, so it changed no account; group sync still ran. Usually the directory hands out fewer than 500 entries a page, or more than about a million accounts with an email sit under <code>LDAP_USER_BASE_DN</code>. Raise the service account's page size to at least 500, or narrow the base DN. The auth log line <code>ldap_enumeration_page_bound</code> carries <code>entries_seen</code>, which tells the two apart; see the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>. Where the run shows this: <a href="admin-ldap-sync.html#history">Run history</a>.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">A service will not start after an upgrade</span></summary>
+      <div class="acc-body"><p>Read its log (<code>docker compose logs &lt;service&gt;</code>). A line that says upgrading its schema failed means one of the release's migrations failed and the schema is unchanged; run the upgrade by hand to see the database's own message, fix the cause, and restart the service. A line that says the schema is stamped at a revision not in this build means the database was migrated by a newer release than the image you are running; start the newer release again, or downgrade the schema with it first. A line naming <code>config.json</code> means the settings saved on the config page can no longer be read; save them again on the config page, or repair or remove the file. Each case, with the exact commands, is in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">The config page shows no form, only reasons naming <code>config.json</code></span></summary>
+      <div class="acc-body"><p>A key placed in <code>config.json</code> by hand names a setting the page refuses, so the page shows "Could not load the saved configuration." with the reasons and refuses every save. Each reason names the key and ends with what to remove. Move any value you rely on into the environment first, remove the key with the command in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>, then press <b>Retry</b>.</p></div></details>
+
+    <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Every page answers <code>404 page not found</code>, or the stack never comes up</span></summary>
+      <div class="acc-body"><p>Traefik builds its routes from the containers through the <code>socket-proxy</code> container. If the proxy cannot reach the Docker socket, Traefik never starts; if Traefik runs but reads no routes, every path answers <code>404 page not found</code> in plain text. Read <code>docker compose logs socket-proxy</code> and <code>docker compose logs traefik</code>, fix the cause, then recreate (not restart) with <code>docker compose up -d</code>. Rootless Docker is not supported.</p></div></details>
 
     <details class="accordion"><summary><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg><span class="lbl">Can't delete a device</span></summary>
       <div class="acc-body"><p>A reservation still holds it. Deleting a device that any non-terminal reservation holds is refused with <code>device_in_use</code>, and the error names the reservation ids. This includes a switch or router that no one booked but that carries a live reservation's wiring as a transit hop; the error then lists those reservations as transit holders. Release or complete those reservations first, then delete. If you delete right after cancelling, the device can stay blocked for a few seconds while the wiring is released. There is no force option.</p><p>A device that is still cabled is refused too, with <code>device_cabled</code> and the number of connections that name it. The device page shows the count and a link to the Connections page. Delete those connections first (a device with no reservation can then be deleted straight away); there is no force option here either. If a reservation also holds the device, the reservation message comes first.</p></div></details>
