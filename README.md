@@ -17,6 +17,14 @@ The differentiator is the **AI topology pipeline**. A user describes what they n
 
 Industry classification: inventory control, automation, and work efficiency. HERD is not a security product.
 
+## Why lab gear sits idle
+
+People hold equipment they are not using for a sensible reason. Nothing promises the gear will be there tomorrow, and giving it back means rebuilding the setup later. A calendar cannot fix that, because a calendar only records who asked first.
+
+HERD helps with the first of those, and with seeing what is used. When a device you want is taken, the booking dialogs mark it Busy and say when it is free again. A reservation's holder and admins see its reserved device-hours against the hours in which an action through HERD touched its devices. A holder running a long unattended test can declare it, and the declaration is shown beside that figure.
+
+The figure covers only work done through HERD. A session opened directly on a device is not seen, and the reservation's Details tab and the Reporting page say so.
+
 ## What it looks like
 
 ![Topology editor showing a seeded six-switch ring topology](docs/img/topology.png)
@@ -73,16 +81,16 @@ HERD is tested at five levels.
 
 | Level | What runs | Where it runs |
 |---|---|---|
-| Unit | 13 backend pytest suites (the twelve services plus the shared `common` package), those with a database on in-memory SQLite; the frontend's vitest suite, run twice, under UTC and under `America/Los_Angeles`; the repo-root suite under `tests/unit/` (97 test modules on 2026-12-07): guards that scan the code for conventions, plus tests of the scripts, seed tools, and checked-in drivers | every pull request |
+| Unit | 13 backend pytest suites (the twelve services plus the shared `common` package), those with a database on in-memory SQLite; the frontend's vitest suite, run twice, under UTC and under `America/Los_Angeles`; the repo-root suite under `tests/unit/` (118 test modules on 2026-12-11): guards that scan the code for conventions, plus tests of the scripts, seed tools, and checked-in drivers | every pull request |
 | Functional | Each service's suite drives its own HTTP API in process; OpenAPI contract snapshots under `tests/contract/` fail when an endpoint or a schema field is added or removed, a field's required flag changes, or a non-nullable field changes type | every pull request |
-| Integration | Cross-service tests under `tests/integration/` against a running stack; the live-PostgreSQL suites (`services/*/tests/*_live_pg.py`, 38 on 2026-12-07) for races, locks, and migration parity on a real database | the cross-service tests and the migration parity suite on every pull request; all of them in the nightly and the release gate |
+| Integration | Cross-service tests under `tests/integration/` against a running stack; the live-PostgreSQL suites (`services/*/tests/*_live_pg.py`, 54 on 2026-12-11) for races, locks, and migration parity on a real database | the cross-service tests and the migration parity suite on every pull request; all of them in the nightly and the release gate |
 | Stress and load | Locust under `tests/load/`, headless, with p95 latency budgets on the request types it sees often enough to judge (`tests/load/p95_budgets.json`, [docs/LOAD_TESTING.md](docs/LOAD_TESTING.md)) | the nightly, the release gate |
 | Browser end-to-end | Selenium and Playwright under `tests/e2e/`: a smoke pass over every routed page; the tests that need an empty stack on an unseeded one, then the whole suite on a seeded one | smoke on every pull request; full suite in the nightly and the release gate |
 
 - **Pull request CI.** The CI workflow runs four jobs on each pull request, and CodeQL analyzes each one as well. `backend`, `frontend`, and `integration` are required checks; `nos-dialect`, which drives real Nokia SR Linux and FRRouting nodes from the checked-in lab, is advisory. A pull request merges only when every check is green, advisory ones included. A pull request that touches only documents runs only the repo-root guards.
-- **The release gate**, `make everything`, runs all of the above on a fresh stack in one pass, plus coverage, the live LDAP and OpenID Connect labs, and the network-OS lab. It passed on commit `d132bd31` on 2026-12-07 in 45 minutes with no failures.
+- **The release gate**, `make everything`, runs all of the above on a fresh stack in one pass, plus coverage, the live LDAP and OpenID Connect labs, and the network-OS lab. It passed on `096765aa`, the commit tagged `v0.8.0`, on 2026-12-11: 63,611 test executions across 80 pytest sessions and 2 vitest runs, none failed.
 - **The nightly** (`.github/workflows/nightly.yml`) runs the heavy suites that pull request CI skips, every day at 08:00 UTC.
-- **As-built specifications.** Ten area specifications under [docs/specs/](docs/specs/README.md) held 2,001 numbered rules on 2026-12-07 (for example `RES-STATUS-3`). Each rule still in force names the code that enforces it and the test that pins it, and a rule with no test says so. A drift guard, `tests/unit/test_spec_references.py`, fails the build when a spec names a path, symbol, or test that no longer exists.
+- **As-built specifications.** Ten area specifications under [docs/specs/](docs/specs/README.md) held 2,123 numbered rules on 2026-12-11 (for example `RES-STATUS-3`). Each rule still in force names the code that enforces it and the test that pins it, and a rule with no test says so. A drift guard, `tests/unit/test_spec_references.py`, fails the build when a spec names a path, symbol, or test that no longer exists.
 - **Mutation testing.** Mutation scores (mutants killed over killed plus survived) measured between 2026-11-28 and 2026-12-04: reservations 0.843, inventory 0.869, execution 0.780. Those three are the services measured by 2026-12-04; the other nine are not measured yet. A pull request that fixes a test carries a mutation proof: the test fails with the guarded code changed and passes without it.
 - **Adversarial review.** The merge rule for a code change is adversarial review: a reviewer tries to break it before it merges, and a new guard is attacked in both directions, with a broken input that should fail and an honest change that should pass. Dependency bumps merge on green checks.
 
