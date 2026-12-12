@@ -57,12 +57,12 @@
 
     <h2 class="sec" id="where">Finding it</h2>
     <p class="sectitle">Where it lives</p>
-    <p>Go to <b>Administration &rarr; LDAP Sync</b> (<code>/admin/ldap-sync</code>). It is admin only. The page opens even when sync is off and says so: on a local-auth deployment you get a gray banner ("This deployment uses local authentication; directory sync is inactive") and existing mappings stay viewable and deletable for cleanup, while <b>Create mapping</b> and <b>Sync now</b> stay disabled.</p>
+    <p>Open <b>Administration</b>, then <b>LDAP Sync</b> (<code>/admin/ldap-sync</code>). It is admin only. The page opens even when sync is off and says so: on any deployment not in LDAP mode, single sign-on included, you get a gray banner ("This deployment uses local authentication; directory sync is inactive") and existing mappings stay viewable and deletable for cleanup, while <b>Create mapping</b> and <b>Sync now</b> stay disabled.</p>
     <p>For the buttons to light up you need, in order:</p>
     <ul class="list">
       <li><b>HERD in LDAP mode</b> (<code>AUTH_METHOD=ldap</code>). The page confirms the mode before enabling anything.</li>
       <li><b>A service account.</b> Sync refuses to run over an anonymous bind.</li>
-      <li><b><code>ldap_group_sync_enabled</code></b> for the interval loop. Without it the page says "Automatic sync is disabled; runs are manual-only" and only <b>Sync now</b> works.</li>
+      <li><b><code>LDAP_GROUP_SYNC_ENABLED=true</code></b> for the interval loop, which runs every <code>LDAP_SYNC_INTERVAL_SECONDS</code> (3600 by default, at least 60). Without it the page says "Automatic sync is disabled; runs are manual-only" and only <b>Sync now</b> works.</li>
     </ul>
     <p><b>One directory server.</b> HERD reads users and groups only from the server <code>LDAP_SERVER_URL</code> names and follows no referral. When your users or groups live on more than one server, point it at a server that holds the whole tree you search (in an Active Directory forest, a Global Catalog on port 3268, or 3269 for <code>ldaps://</code>), or set <code>LDAP_USER_BASE_DN</code> to the part of the tree the configured server holds. The attributes a Global Catalog must carry are listed in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>, "HERD reads the configured LDAP server only".</p>
 
@@ -94,13 +94,13 @@
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 10px;">
                 <span style="font-size:14px;font-weight:600;color:var(--gray-900);">Sync runs</span>
-                <span class="hd-btn primary sm" data-anno="3" data-anno-pin="t" data-anno-arrow>Sync now</span>
+                <span class="hd-btn primary sm" data-anno="3" data-anno-pin="l" data-anno-arrow>Sync now</span>
               </div>
               <div class="hd-card">
-                <table class="hd-table">
-                  <thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th>Added</th><th>Removed</th><th>Skipped</th><th>Deactivated</th><th>Reactivated</th><th>Detail</th></tr></thead>
+                <table class="hd-table compact">
+                  <thead><tr><th>Started</th><th>Trigger</th><th>Status</th><th>Provisioned</th><th>Added</th><th>Removed</th><th>Skipped</th><th>Deactivated</th><th>Reactivated</th><th>Error</th><th>Detail</th></tr></thead>
                   <tbody>
-                    <tr data-anno="4" data-anno-pin="b" data-anno-arrow><td style="color:var(--gray-500)">08-31 09:00</td><td>interval</td><td><span class="hd-badge available">success</span></td><td>3</td><td>1</td><td>0</td><td>0</td><td>1</td><td style="color:var(--blue-700);font-size:12px;">Details</td></tr>
+                    <tr data-anno="4" data-anno-pin="b" data-anno-arrow><td style="color:var(--gray-500)">08-31 09:00</td><td>Interval</td><td><span class="hd-badge available">success</span></td><td>2</td><td>3</td><td>1</td><td>0</td><td>0</td><td>1</td><td style="color:var(--gray-400)">-</td><td style="color:var(--blue-700);font-size:12px;">Details</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -115,7 +115,7 @@
       <li><b>The status line.</b> Confirms the mode and the interval; on a manual-only deployment it reads "Automatic sync is disabled; runs are manual-only."</li>
       <li><b>A mapping row.</b> The directory DN, its cached display name, and the HERD group it drives. Deleting a mapping stops the syncing; the HERD group keeps its current members.</li>
       <li><b>Sync now.</b> Starts one run in the background; the history below polls while it runs.</li>
-      <li><b>A run row.</b> Counts for everything the run did, plus a Details expander for per-item skips and their reasons.</li>
+      <li><b>A run row.</b> Counts for everything the run did (accounts provisioned, memberships added, removed, and skipped, users deactivated and reactivated), the run's <b>Error</b> or a dash, and a <b>Details</b> expander for per-item skips and their reasons.</li>
     </ol>
 
     <h2 class="sec" id="run">Step two</h2>
@@ -131,7 +131,8 @@
 
     <h2 class="sec" id="sweep">The careful part</h2>
     <p class="sectitle">The deactivation sweep</p>
-    <p>Separately opted in, a sweep deactivates users who are no longer present in the directory, marking them with sync provenance. They are reactivated automatically when they reappear, but only if sync was what deactivated them: a manual activate or deactivate on the <b>Users</b> page always clears that provenance, so an admin's decision is never overridden by the directory.</p>
+    <p>Separately opted in, a sweep deactivates users who are no longer present in the directory, marking them with sync provenance. They are reactivated automatically when they reappear, but only if sync was what deactivated them: a manual activate or deactivate always clears that provenance, so an admin's decision is never overridden by the directory. Manual activation is API only, <code>POST /api/auth/users/{id}/activate</code> or <code>/deactivate</code> as an admin; the <b>Users</b> page has no such control.</p>
+    <p>Turn the sweep on with <code>LDAP_SYNC_DEACTIVATION_ENABLED=true</code>; mappings alone never deactivate anyone. By default an account counts as gone only when it is absent from the directory; <code>LDAP_DISABLED_FILTER</code>, a complete LDAP filter such as Active Directory's disabled-account bit, adds accounts the directory marks disabled. A circuit breaker guards against a bad read: a pass that would deactivate more than <code>LDAP_SYNC_DEACTIVATION_MAX_PERCENT</code> (20) percent of the swept users and also more than <code>LDAP_SYNC_DEACTIVATION_MIN_COUNT</code> (3) users deactivates no one and ends the run <code>aborted</code>; reactivations still apply.</p>
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
       <div><p>Deactivation is a flag flip, never a delete: the user's reservations and audit history stay intact, and login is blocked until reactivation.</p></div>
@@ -142,9 +143,9 @@
     <p>Each run lists its counts and, under <b>Details</b>, the per-item skips with reasons. Four things worth knowing when you read it:</p>
     <ul class="list">
       <li><b>Status.</b> A run is <code>running</code>, then one of <code>success</code> (nothing was skipped), <code>partial</code> (it finished but skipped something, and Details says what), <code>aborted</code> (the deactivation sweep's circuit breaker stopped it; Error gives the reason), or <code>failed</code> (the run itself broke; Error gives the reason). A run ends <code>partial</code> with a <code>sweep</code> entry whose reason is <code>enumeration_unavailable</code> when the directory's listing of accounts could not be read to its end, for example when it did not end within 2,000 pages of 500 entries. Such a run deactivates and reactivates no one; group sync is not affected. If every run ends that way, raise the directory's page size for HERD's service account to at least 500, or narrow <code>LDAP_USER_BASE_DN</code>; the details are in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>. A run that skipped a mapped group because the directory could not be read also has a <code>sweep</code> entry whose reason is <code>group_unread</code>, with <code>held</code>, the number of accounts whose deactivation it held back, and <code>held_passes</code>, the runs in a row that held (see <a href="#run">Running a sync</a>).</li>
-      <li><b>A run showing "running (stale)"</b> has been running for over 30 minutes and likely belongs to a crashed process; a run orphaned by a crash is marked failed automatically.</li>
-      <li><b>History is kept 90 days by default</b> when the interval loop runs; pruning rides that loop.</li>
-      <li><b>A sync-now-only deployment prunes nothing:</b> rows accumulate until an admin clears them. That is deliberate, not a leak.</li>
+      <li><b>A run showing "running (stale)"</b> has been running for over 30 minutes and may belong to a crashed process. The page only marks it; the row itself is set to failed at the start of the next run, interval or Sync now, once it is older than <code>LDAP_SYNC_RUN_STALE_SECONDS</code> (7200, two hours, by default, and never less than twice the sync interval).</li>
+      <li><b>History is kept <code>LDAP_SYNC_RUNS_RETENTION_DAYS</code> days, 90 by default,</b> when the interval loop runs; pruning rides that loop.</li>
+      <li><b>A sync-now-only deployment prunes nothing:</b> rows accumulate, and HERD offers no way to clear them. Turn on the interval loop (<code>LDAP_GROUP_SYNC_ENABLED</code>) to have the retention applied. That is deliberate, not a leak.</li>
     </ul>
 
     <div class="foot">

@@ -64,8 +64,8 @@
     <p>The moment your reservation activates, HERD gives it a <strong>fork</strong>: a private working copy of the topology it was created from. Everything you do in live-edit mode happens on that fork:</p>
     <ul class="list">
       <li><b>It exists from activation onward.</b> A <span class="badge pending">PENDING</span> reservation has no fork yet, so there is nothing to edit before it goes active.</li>
-      <li><b>It's yours.</b> Only the reservation owner (or an admin) can open it, and it's editable only while the reservation is <span class="badge active">ACTIVE</span>.</li>
-      <li><b>It has its own version history.</b> Every commit appends a fork version. The fork history panel lists them newest first, and each row offers <b>Preview</b> (a read-only render of that snapshot, with editing and Commit locked until you exit), <b>Diff</b> (against another version or your current draft, with added/removed devices and wires listed and highlighted on the canvas), and, while the reservation is <span class="badge active">ACTIVE</span>, <b>Restore</b>. Restoring copies that snapshot onto your draft: nothing is wired until you Commit, and Commit is what appends the version marked "restored".</li>
+      <li><b>It's yours.</b> Only the reservation owner can open it from the detail modal, and it's editable only while the reservation is <span class="badge active">ACTIVE</span>. An admin who does not own the reservation gets no <b>Edit topology</b> button and cannot commit from the editor. An admin can still read your fork and change its draft (through the API, or by opening the editor at its address); only you can commit it from the editor.</li>
+      <li><b>It has its own version history.</b> Every commit appends a fork version. The fork history panel lists them newest first, and each row offers <b>Preview</b> (a read-only render of that snapshot, with editing and Commit locked until you exit), <b>Diff</b> (against another version or your current draft, with added/removed devices and wires listed and highlighted on the canvas), and, while the reservation is <span class="badge active">ACTIVE</span>, <b>Restore</b>. Restoring copies that snapshot onto your draft: nothing is wired until you Commit, and Commit is what appends the version, marked with an amber "restore" chip.</li>
       <li><b>It outlives the reservation</b> &mdash; as a frozen, read-only <a href="#asbuilt">as-built record</a>.</li>
     </ul>
 
@@ -73,32 +73,27 @@
       <div class="shot-frame">
         <div class="shot-stage">
           <div class="hd"><div style="padding:20px;background:var(--gray-100);">
-            <div class="hd-card" style="max-width:520px;margin:0 auto;">
-              <div class="head">Fork history</div>
-              <div style="margin:10px 12px 0;padding:7px 10px;border:1px solid #fcd34d;background:#fffbeb;color:#92400e;font-size:12px;border-radius:6px;" data-anno="4" data-anno-pin="r" data-anno-arrow>Draft restored from version 2 (unsaved)</div>
-              <div style="display:flex;align-items:center;gap:8px;padding:11px 12px;border-bottom:1px solid var(--gray-100);font-size:13px;">
-                <span style="font-weight:600;color:var(--gray-900);white-space:nowrap;">Version 3</span>
-                <span style="color:var(--gray-400);font-size:12px;white-space:nowrap;">today 14:12</span>
-                <span style="flex:1"></span>
-                <span class="hd-btn secondary sm" data-anno="1" data-anno-pin="t" data-anno-arrow>Preview</span>
-                <span class="hd-btn secondary sm" data-anno="2" data-anno-pin="b" data-anno-arrow data-anno-color="blue">Diff</span>
-                <span class="hd-btn secondary sm" data-anno="3" data-anno-pin="r" data-anno-arrow>Restore</span>
+            <div class="hd-card" style="max-width:384px;margin:0 auto;">
+              <div class="head" style="display:flex;align-items:center;justify-content:space-between;">Fork version history <span style="color:var(--gray-400);font-size:18px;font-weight:400;line-height:1;">&times;</span></div>
+              <div style="padding:8px 16px;border-bottom:1px solid #fde68a;background:#fffbeb;color:#92400e;font-size:12px;" data-anno="4" data-anno-pin="r" data-anno-arrow>Draft restored from version 2 (unsaved)</div>
+              <div style="padding:12px 16px 34px;border-bottom:1px solid var(--gray-100);font-size:13px;">
+                <div style="display:flex;align-items:center;gap:8px;"><span style="font-weight:600;color:var(--gray-900);">v3</span><span style="font-size:12px;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">restore</span></div>
+                <div style="font-size:12px;color:var(--gray-500);">12/12/2026, 2:12:40 PM</div>
+                <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;">
+                  <span style="color:#9333ea;" data-anno="1" data-anno-pin="l" data-anno-arrow>Preview</span>
+                  <span style="color:var(--blue-600);" data-anno="2" data-anno-pin="b" data-anno-arrow data-anno-color="blue">Diff</span>
+                  <span style="color:#d97706;" data-anno="3" data-anno-pin="r" data-anno-arrow>Restore</span>
+                </div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;padding:11px 12px;border-bottom:1px solid var(--gray-100);font-size:13px;">
-                <span style="font-weight:600;color:var(--gray-900);white-space:nowrap;">Version 2</span>
-                <span style="color:var(--gray-400);font-size:12px;white-space:nowrap;">today 11:03</span>
-                <span style="flex:1"></span>
-                <span class="hd-btn secondary sm">Preview</span>
-                <span class="hd-btn secondary sm">Diff</span>
-                <span class="hd-btn secondary sm">Restore</span>
+              <div style="padding:12px 16px;border-bottom:1px solid var(--gray-100);font-size:13px;">
+                <div style="font-weight:600;color:var(--gray-900);">v2</div>
+                <div style="font-size:12px;color:var(--gray-500);">12/12/2026, 11:03:15 AM</div>
+                <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;"><span style="color:#9333ea;">Preview</span><span style="color:var(--blue-600);">Diff</span><span style="color:#d97706;">Restore</span></div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;padding:11px 12px;font-size:13px;">
-                <span style="font-weight:600;color:var(--gray-900);white-space:nowrap;">Version 1</span>
-                <span style="color:var(--gray-400);font-size:12px;white-space:nowrap;">yesterday 16:41</span>
-                <span style="flex:1"></span>
-                <span class="hd-btn secondary sm">Preview</span>
-                <span class="hd-btn secondary sm">Diff</span>
-                <span class="hd-btn secondary sm">Restore</span>
+              <div style="padding:12px 16px;font-size:13px;">
+                <div style="font-weight:600;color:var(--gray-900);">v1</div>
+                <div style="font-size:12px;color:var(--gray-500);">12/11/2026, 4:41:02 PM</div>
+                <div style="display:flex;gap:12px;margin-top:8px;font-size:12px;"><span style="color:#9333ea;">Preview</span><span style="color:var(--blue-600);">Diff</span><span style="color:#d97706;">Restore</span></div>
               </div>
             </div>
           </div></div>
@@ -110,8 +105,8 @@
     <ol class="legend">
       <li><b>Preview.</b> A read-only, ghosted render of that snapshot on the canvas, with a "Previewing version N" banner and an Exit control. Editing, the wiring dialog, and Commit all lock while it is up.</li>
       <li><b>Diff.</b> Compare against another version or your current draft: added and removed devices and wires list in the panel, and the affected edges highlight on the canvas. A Layer 3 Switch node whose routing intent changed, with its wires otherwise unchanged, lists separately as &ldquo;Routing changed on &lt;device&gt;: +A routes, -B routes&rdquo;.</li>
-      <li><b>Restore.</b> Copies that version's canvas onto your draft. Restore stages the draft; the next <b>Commit to reservation</b> is what applies it. Restore never reconciles by itself.</li>
-      <li><b>The amber chip.</b> A pending, unsaved restore. Commit to keep it, or keep editing on top of it.</li>
+      <li><b>Restore.</b> Copies that version's canvas onto your draft. Restore stages the draft; the next <b>Commit to reservation</b> is what applies it, and the version that commit appends carries the amber <b>restore</b> chip, like v3 here. Restore never reconciles by itself, and it is offered only while the reservation is <span class="badge active">ACTIVE</span>.</li>
+      <li><b>The amber notice.</b> "Draft restored from version N (unsaved)": a pending, unsaved restore. Commit to keep it, or keep editing on top of it.</li>
     </ol>
 
     <h2 class="sec" id="changes">Read this if you used the old behavior</h2>
@@ -131,7 +126,7 @@
     <p class="sectitle">Opening live-edit mode</p>
     <div class="steps">
       <div class="stepblock"><div class="stepbody"><h3 class="step">Open your <span class="badge active">ACTIVE</span> reservation</h3><p>Click its row on the <a href="user-reservations.html">Reservations</a> page to open the detail modal.</p></div></div>
-      <div class="stepblock"><div class="stepbody"><h3 class="step">Click <b>Edit topology</b></h3><p>The blue-outlined button in the tab bar. It's there only if you own the reservation (admins can open the fork too) and the reservation is active.</p></div></div>
+      <div class="stepblock"><div class="stepbody"><h3 class="step">Click <b>Edit topology</b></h3><p>The blue-outlined button in the tab bar. It's there only if you own the reservation and it is active; an admin who does not own it sees no <b>Edit topology</b> button and cannot commit.</p></div></div>
       <div class="stepblock"><div class="stepbody"><h3 class="step">You land on the canvas, in live-edit mode</h3><p>The editor loads the reservation's <strong>fork</strong>, not the parent topology, and a blue banner marks the mode.</p></div></div>
     </div>
 
@@ -140,7 +135,7 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology/9a81c0d2?reservationId=f1a2b3c4</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">sara.k</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">sara.k</span></span></div>
             <div class="hd-canvas" style="height:340px;">
               <script type="application/json" class="hd-edges">
                 [{"from":"#ln1","to":"#ln2","layer":"l1"},
@@ -149,7 +144,7 @@
               <div style="position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:5;background:#fff;border:2px solid var(--blue-400);border-radius:var(--radius-lg);box-shadow:var(--shadow-md);padding:12px 16px;max-width:560px;" data-anno="1" data-anno-pin="l" data-anno-arrow data-anno-pad="4">
                 <div style="display:flex;align-items:center;gap:8px;">
                   <span style="font-size:11px;font-weight:700;padding:2px 6px;border-radius:4px;background:var(--blue-600);color:#fff;white-space:nowrap;">EDITING LIVE RESERVATION</span>
-                  <span style="font-size:13px;font-weight:500;white-space:nowrap;">4 devices</span>
+                  <span style="font-size:13px;font-weight:500;white-space:nowrap;">3 devices</span>
                   <span style="font-size:11px;color:var(--gray-400);white-space:nowrap;" data-anno="2" data-anno-pin="t" data-anno-arrow data-anno-color="blue">Draft saved</span>
                   <span style="flex:1"></span>
                   <span class="hd-btn secondary sm" style="white-space:nowrap;">Cancel</span>
@@ -161,12 +156,12 @@
                 <span class="handle r"></span><div class="gl"></div><div class="nm">fw-edge-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Palo PA-460</div>
               </div>
               <div class="hd-node" id="ln2" style="left:400px;top:210px;">
-                <span class="handle l"></span><span class="handle r"></span><div class="gl"></div><div class="nm">l1-patch-mux</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">MRV L1 Switch</div>
+                <span class="handle l"></span><span class="handle r"></span><div class="gl"></div><div class="nm">core-rtr-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Juniper MX204</div>
               </div>
               <div class="hd-node" id="ln3" style="left:620px;top:140px;">
                 <span class="handle l"></span><div class="gl"></div><div class="nm">dut-server-14</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
               </div>
-              <span class="hd-elabel" style="left:300px;top:200px;white-space:nowrap;"><span class="layer l1">L1</span><span class="hops">1 hop</span></span>
+              <span class="hd-elabel" style="left:300px;top:200px;white-space:nowrap;"><span class="layer l1">L1</span><span class="hops">2 hops</span></span>
               <span class="hd-elabel" style="left:545px;top:195px;white-space:nowrap;"><span class="layer l2">L2</span><span class="port">ge-4 - eth1/2</span></span>
             </div>
           </div>
@@ -176,9 +171,9 @@
     </figure>
 
     <ol class="legend">
-      <li><b>The live-edit banner.</b> Shows the device count and the autosave status. Everything else on the canvas works exactly like the normal <a href="user-topology.html">editor</a>: drag devices, draw or remove L1/L2/L3 links, same red-edge checks.</li>
-      <li><b>Autosave status.</b> Cycles through "Saving draft&hellip;" and "Draft saved" as you work. See <a href="#editing">below</a>.</li>
-      <li><b>Commit to reservation.</b> The explicit save. Disabled while any edge is red &mdash; same rule as reserving. See <a href="#commit">Committing</a>.</li>
+      <li><b>The live-edit banner.</b> Shows the device count and the autosave status. Otherwise the canvas works like the normal <a href="user-topology.html">editor</a>: drag devices, draw or remove L1/L2/L3 links, same red-edge checks. Dynamic templates cannot be added here (the toast says "Dynamic instances are set when the reservation is created"), and the toolbar has no <b>Save</b>, <b>Reserve Topology</b>, or <b>Save as Template</b>: <b>Commit to reservation</b> is the save.</li>
+      <li><b>Autosave status.</b> Reads "Draft up to date" until you edit, then cycles through "Saving draft..." and "Draft saved" as you work. See <a href="#editing">below</a>.</li>
+      <li><b>Commit to reservation.</b> The explicit save. Disabled while any edge the editor's own check marks red (no path, uncabled port). See <a href="#commit">Committing</a>.</li>
     </ol>
 
     <h2 class="sec" id="editing">Work in progress is safe</h2>
@@ -195,11 +190,11 @@
     <p>A toast reports the result &mdash; <strong>"Fork saved as vN"</strong> with released, built, and unchanged counts &mdash; and expands to list the exact connections released and built.</p>
     <p>A line drawn on chosen ports that no cable path joins is never wired on other ports instead. The save still completes, and the toast names each such line by device and port under <strong>"N lines not wired: no cable path on the chosen ports"</strong>; that toast stays until you dismiss it.</p>
     <p>You can see such a line before you commit. Each draft autosave asks the server to check the drawing, and a line it reports turns red with the reason (for example <strong>no cable path on the chosen ports</strong>) on its label; hover the label for the full sentence. The live-edit bar counts these lines. They do not block <strong>Commit to reservation</strong>: the save wires every other line and skips these.</p>
-    <p>The commit also settles the reservation's membership. A canvas device that is not yet part of the reservation is added to it before the save runs, and a device you removed from the canvas is removed from the reservation after the save lands. If the add is refused, because the device is booked elsewhere or you are not allowed to add it, the commit fails with "These devices are not part of the reservation: &lt;ids&gt;" and nothing is wired. Admins get the same rule: adding a device to the reservation is the only way to wire it.</p>
+    <p>The commit also settles the reservation's membership. A canvas device that is not yet part of the reservation is added to it before the save runs, and a device you removed from the canvas is removed from the reservation after the save lands. If the add is refused, the commit stops and nothing is wired: for a device booked elsewhere in your window, the toast names each device as "busy in this window" and says when it is free again; for any other refusal it shows the server's reason. If a device leaves the reservation while the save runs, the save fails with "These devices are not part of the reservation: &lt;ids&gt;". There is no admin exception: adding a device to the reservation is the only way to wire it.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><span class="ttl">Red edges block the commit</span><p>Same as reserving: if any edge has no physical path, the commit button is disabled and the banner tells you how many edges to fix or remove. The server applies the same check, so there's no way around it.</p></div>
+      <div><span class="ttl">Red edges block the commit</span><p>Same as reserving: if any edge has no physical path, the commit button is disabled and the banner tells you how many edges to fix or remove. A line the server's draft check marks red does not block it; see above.</p></div>
     </div>
 
     <h2 class="sec" id="conflicts">When someone got there first</h2>
@@ -237,7 +232,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>Each blocking claim, spelled out.</b> One row per conflict: the port, the device it's on, and the reservation currently holding it. Use the reservation id with the <a href="user-reservations.html#calendar">calendar</a> to find out whose it is and when it frees up.</li>
+      <li><b>Each blocking claim, spelled out.</b> One row per conflict: the port, the device it's on, and the reservation currently holding it, each id cut to its first 8 characters. The <a href="user-reservations.html#calendar">calendar</a> does not show reservation ids (it labels each booking with its owner's name), and your Reservations list shows only your own, so to match the id to an owner, ask an admin to tick All reservations and search for the id; the row shows its owner.</li>
       <li><b>Nothing is lost.</b> Your drawing stays on the canvas exactly as you left it. Re-wire the conflicting connections onto free ports (or wait the other reservation out) and commit again.</li>
     </ol>
 
@@ -250,7 +245,7 @@
         <div class="shot-stage">
           <div class="hd"><div class="hd-modal-bg">
             <div class="hd-modal wide">
-              <div class="mhead"><h2>Reservation f1a2b3c4</h2><span class="x">&times;</span></div>
+              <div class="mhead"><h2>Reservation</h2><span class="x">&times;</span></div>
               <div class="mbody">
                 <div class="hd-mtabs">
                   <span class="hd-mtab">Details</span>
@@ -260,7 +255,7 @@
                   <span class="hd-mtab">Schedule</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:var(--gray-500);margin-bottom:10px;">
-                  <span>Applied fork version: <b style="color:var(--gray-700);">v3</b></span>
+                  <span>Applied fork version: <b style="color:var(--gray-700);">3</b></span>
                   <span style="padding:2px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;font-weight:500;">1 failed</span>
                   <span style="flex:1"></span>
                   <span class="hd-btn primary sm" style="white-space:nowrap;" data-anno="3" data-anno-pin="l" data-anno-arrow data-anno-color="blue">Retry failed</span>
@@ -309,20 +304,20 @@
 
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span>
-      <div><span class="ttl">Most failures fix themselves</span><p>A driver timeout or a switch login blip is transient: HERD auto-retries failed connections in the background with backoff. Reach for <b>Retry failed</b> when you don't want to wait.</p></div>
+      <div><span class="ttl">Most failures fix themselves</span><p>A driver timeout or a switch login blip is transient: HERD retries failed connections in the background about once a minute, until a connection has had 10 attempts in all (its first apply counts); after that only <b>Retry failed</b> drives it. Reach for <b>Retry failed</b> when you don't want to wait.</p></div>
     </div>
 
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
-      <div><span class="ttl">When retrying won't help</span><p>A failed connection marked <em>not retryable</em> can't be reapplied as recorded: its cabling path changed under the reservation, or HERD could not load the switch it runs through (the switch or its template is gone, or its driver package is broken), so the row explains that retrying is pointless. The fix is to <strong>re-save the fork wiring</strong> (open live-edit mode and commit again), which re-resolves the path against current inventory; for a broken driver package, have an admin fix and re-upload it first. Then retry. A re-save works only while the reservation is <span class="badge active">ACTIVE</span>: once it has ended, nothing in HERD re-drives such a row, so ask an admin to check the switch by hand.</p></div>
+      <div><span class="ttl">When retrying won't help</span><p>A failed connection marked <em>not retryable</em> can't be reapplied as recorded: its cabling path changed under the reservation, or HERD could not load the switch it runs through (the switch or its template is gone, or its driver package is broken), so the row explains that retrying is pointless. The fix is to <strong>re-save the fork wiring</strong> (open live-edit mode and commit again), which re-resolves the path against current inventory; for a broken driver package, have an admin fix and re-upload it first. Then retry. A re-save works only while the reservation is <span class="badge active">ACTIVE</span>. Once it has ended, a removal that failed because the switch's driver package was broken, its template was missing, or its stored settings were too deeply nested to be read whole can still be driven: ask an admin to fix that, then re-drive that reservation's failed removals <span class="badge admin-only">admin only</span>. That is an API call (<code>POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases</code>); there is no button for it, and the ended reservation's Wiring tab stays read-only. If the switch itself is gone, or the path could not be resolved, nothing in HERD re-drives the row, so ask an admin to check the switch by hand.</p></div>
     </div>
 
     <h2 class="sec" id="asbuilt">The paper trail</h2>
     <p class="sectitle">After the reservation ends</p>
     <p>Once the reservation is <span class="badge" style="background:var(--res-completed-bg);color:var(--res-completed-fg)">COMPLETED</span>, <span class="badge" style="background:var(--res-cancelled-bg);color:var(--res-cancelled-fg)">CANCELLED</span>, or <span class="badge failed">FAILED</span>, the fork freezes into the immutable <strong>as-built record</strong>: the last wiring the reservation was actually reconciled to.</p>
     <ul class="list">
-      <li><b>The detail modal's button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "As-built record (read-only)" banner. Nothing can edit it after this point.</li>
-      <li><b>The Wiring tab stays readable</b> as part of the record &mdash; but the <b>Retry failed</b> action is gone, since it's offered only while the reservation is active.</li>
+      <li><b>The owner's Edit topology button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "AS-BUILT RECORD (READ-ONLY)" banner. Nothing can edit it after this point. A reservation that ended before it ever went active never had a fork, so it has no as-built record to open.</li>
+      <li><b>The Wiring tab stays readable</b> as part of the record, and a gray <b>Frozen</b> chip beside the applied fork version marks the wiring as frozen. The <b>Retry failed</b> action is gone, since it's offered only while the reservation is active.</li>
     </ul>
 
     <figure class="shot">

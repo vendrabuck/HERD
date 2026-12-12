@@ -221,7 +221,10 @@ ol.legend li b{color:var(--gray-900);font-weight:600;}
 .badge.active{background:var(--res-active-bg);color:var(--res-active-fg);}
 .badge.pending{background:var(--res-pending-bg);color:var(--res-pending-fg);}
 .badge.failed{background:var(--res-failed-bg);color:var(--res-failed-fg);}
+.badge.completed{background:var(--res-completed-bg);color:var(--res-completed-fg);}
+.badge.cancelled{background:var(--res-cancelled-bg);color:var(--res-cancelled-fg);}
 .badge.admin-only{background:#faf5ff;color:var(--proposal);}
+.badge.not-pictured{background:transparent;color:var(--gray-500);border:1px dashed var(--gray-300);font-size:11px;font-weight:500;padding:1px 6px;}
 
 /* keycap */
 kbd{font-family:var(--font-mono);font-size:12px;background:#fff;border:1px solid var(--gray-300);border-bottom-width:2px;border-radius:5px;padding:1px 6px;color:var(--gray-700);box-shadow:0 1px 0 rgba(0,0,0,.04);}
