@@ -88,13 +88,13 @@ A non-admin owner sees the instance device of their own live reservation without
 
 ### Devices
 
-**Inventory > Add device**. Pick the template, fill in field data, optionally pick an initial device group. Devices auto-join `No Pool` if you don't pick one.
+**Administration, Add Device**, then click **Add Device** to open the form. Give a name, pick the template, set the topology type, and fill in field data. The form has no group field: every new device joins `No Pool`; move it into a real group under **Administration, Device Groups**.
 
 **Deleting a device** is refused with 409 while wiring depends on it: `device_in_use` when a live reservation books it or routes through it as a transit hop on its fork (the response lists `reservation_ids` and `transit_reservation_ids`), and `device_cabled` when any cabling connection still names it (remove the cables on the Connections page first). If reservations or cabling cannot be reached the delete fails closed with 503. There is no force flag. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#deleting-a-device-is-refused-with-409-device_in_use-409-device_cabled-or-503).
 
 ### Ports
 
-From an existing device's page, **Add ports**. Pick a port template, fill in field data, submit. Bulk port creation is supported.
+From an existing device's page, **+ Add Port**. Pick a port template, fill in field data, submit. **+ Add Multiple Ports** creates a run at once from a name prefix, a starting index, and a number of instances.
 
 **Deleting or renaming a port** is refused with 409 `port_cabled` while any cabling connection names it, because a cable records its ports by name (the response carries `connection_count` and `connection_ids`). Remove the cables on the Connections page first. If cabling cannot be reached the delete or rename fails closed with 503. Editing only a cabled port's field data is allowed. There is no force flag. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#deleting-or-renaming-a-port-is-refused-with-409-port_cabled-or-503).
 

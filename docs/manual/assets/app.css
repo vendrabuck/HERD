@@ -302,3 +302,7 @@
 .hd-dynrow .num{width:64px;border:1px solid var(--gray-300);border-radius:var(--radius-lg);padding:9px 10px;font-size:14px;background:#fff;color:var(--gray-900);}
 .hd-dynrow .rm{font-size:12px;color:#dc2626;flex:none;}
 .hd-addlink{display:inline-block;font-size:13px;font-weight:500;color:var(--blue-600);margin-top:2px;}
+
+/* manual audit 2026-12-12, lane E */
+.hd-table.compact{font-size:12px;}
+.hd-table.compact thead th,.hd-table.compact tbody td{padding:8px 5px;white-space:nowrap;}
