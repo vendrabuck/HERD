@@ -64,7 +64,7 @@
     <p>The moment your reservation activates, HERD gives it a <strong>fork</strong>: a private working copy of the topology it was created from. Everything you do in live-edit mode happens on that fork:</p>
     <ul class="list">
       <li><b>It exists from activation onward.</b> A <span class="badge pending">PENDING</span> reservation has no fork yet, so there is nothing to edit before it goes active.</li>
-      <li><b>It's yours.</b> Only the reservation owner can open it from the detail modal, and it's editable only while the reservation is <span class="badge active">ACTIVE</span>. An admin who does not own the reservation gets no <b>Edit topology</b> button and cannot commit from the editor.</li>
+      <li><b>It's yours.</b> Only the reservation owner can open it from the detail modal, and it's editable only while the reservation is <span class="badge active">ACTIVE</span>. An admin who does not own the reservation gets no <b>Edit topology</b> button and cannot commit from the editor. An admin can still read your fork and change its draft (through the API, or by opening the editor at its address); only you can commit it from the editor.</li>
       <li><b>It has its own version history.</b> Every commit appends a fork version. The fork history panel lists them newest first, and each row offers <b>Preview</b> (a read-only render of that snapshot, with editing and Commit locked until you exit), <b>Diff</b> (against another version or your current draft, with added/removed devices and wires listed and highlighted on the canvas), and, while the reservation is <span class="badge active">ACTIVE</span>, <b>Restore</b>. Restoring copies that snapshot onto your draft: nothing is wired until you Commit, and Commit is what appends the version, marked with an amber "restore" chip.</li>
       <li><b>It outlives the reservation</b> &mdash; as a frozen, read-only <a href="#asbuilt">as-built record</a>.</li>
     </ul>
@@ -144,7 +144,7 @@
               <div style="position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:5;background:#fff;border:2px solid var(--blue-400);border-radius:var(--radius-lg);box-shadow:var(--shadow-md);padding:12px 16px;max-width:560px;" data-anno="1" data-anno-pin="l" data-anno-arrow data-anno-pad="4">
                 <div style="display:flex;align-items:center;gap:8px;">
                   <span style="font-size:11px;font-weight:700;padding:2px 6px;border-radius:4px;background:var(--blue-600);color:#fff;white-space:nowrap;">EDITING LIVE RESERVATION</span>
-                  <span style="font-size:13px;font-weight:500;white-space:nowrap;">4 devices</span>
+                  <span style="font-size:13px;font-weight:500;white-space:nowrap;">3 devices</span>
                   <span style="font-size:11px;color:var(--gray-400);white-space:nowrap;" data-anno="2" data-anno-pin="t" data-anno-arrow data-anno-color="blue">Draft saved</span>
                   <span style="flex:1"></span>
                   <span class="hd-btn secondary sm" style="white-space:nowrap;">Cancel</span>
@@ -161,7 +161,7 @@
               <div class="hd-node" id="ln3" style="left:620px;top:140px;">
                 <span class="handle l"></span><div class="gl"></div><div class="nm">dut-server-14</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
               </div>
-              <span class="hd-elabel" style="left:300px;top:200px;white-space:nowrap;"><span class="layer l1">L1</span><span class="hops">1 hop</span></span>
+              <span class="hd-elabel" style="left:300px;top:200px;white-space:nowrap;"><span class="layer l1">L1</span><span class="hops">2 hops</span></span>
               <span class="hd-elabel" style="left:545px;top:195px;white-space:nowrap;"><span class="layer l2">L2</span><span class="port">ge-4 - eth1/2</span></span>
             </div>
           </div>
@@ -173,7 +173,7 @@
     <ol class="legend">
       <li><b>The live-edit banner.</b> Shows the device count and the autosave status. Otherwise the canvas works like the normal <a href="user-topology.html">editor</a>: drag devices, draw or remove L1/L2/L3 links, same red-edge checks. Dynamic templates cannot be added here (the toast says "Dynamic instances are set when the reservation is created"), and the toolbar has no <b>Save</b>, <b>Reserve Topology</b>, or <b>Save as Template</b>: <b>Commit to reservation</b> is the save.</li>
       <li><b>Autosave status.</b> Reads "Draft up to date" until you edit, then cycles through "Saving draft..." and "Draft saved" as you work. See <a href="#editing">below</a>.</li>
-      <li><b>Commit to reservation.</b> The explicit save. Disabled while any edge is red &mdash; same rule as reserving. See <a href="#commit">Committing</a>.</li>
+      <li><b>Commit to reservation.</b> The explicit save. Disabled while any edge the editor's own check marks red (no path, uncabled port). See <a href="#commit">Committing</a>.</li>
     </ol>
 
     <h2 class="sec" id="editing">Work in progress is safe</h2>
@@ -194,7 +194,7 @@
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><span class="ttl">Red edges block the commit</span><p>Same as reserving: if any edge has no physical path, the commit button is disabled and the banner tells you how many edges to fix or remove. The server applies the same check, so there's no way around it.</p></div>
+      <div><span class="ttl">Red edges block the commit</span><p>Same as reserving: if any edge has no physical path, the commit button is disabled and the banner tells you how many edges to fix or remove. A line the server's draft check marks red does not block it; see above.</p></div>
     </div>
 
     <h2 class="sec" id="conflicts">When someone got there first</h2>
@@ -232,7 +232,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>Each blocking claim, spelled out.</b> One row per conflict: the port, the device it's on, and the reservation currently holding it, each id cut to its first 8 characters. The <a href="user-reservations.html#calendar">calendar</a> does not show reservation ids (it labels each booking with its owner's name), and your Reservations list shows only your own, so to match the id to an owner ask an admin, whose list can show all reservations.</li>
+      <li><b>Each blocking claim, spelled out.</b> One row per conflict: the port, the device it's on, and the reservation currently holding it, each id cut to its first 8 characters. The <a href="user-reservations.html#calendar">calendar</a> does not show reservation ids (it labels each booking with its owner's name), and your Reservations list shows only your own, so to match the id to an owner, ask an admin to tick All reservations and search for the id; the row shows its owner.</li>
       <li><b>Nothing is lost.</b> Your drawing stays on the canvas exactly as you left it. Re-wire the conflicting connections onto free ports (or wait the other reservation out) and commit again.</li>
     </ol>
 
@@ -316,7 +316,7 @@
     <p class="sectitle">After the reservation ends</p>
     <p>Once the reservation is <span class="badge" style="background:var(--res-completed-bg);color:var(--res-completed-fg)">COMPLETED</span>, <span class="badge" style="background:var(--res-cancelled-bg);color:var(--res-cancelled-fg)">CANCELLED</span>, or <span class="badge failed">FAILED</span>, the fork freezes into the immutable <strong>as-built record</strong>: the last wiring the reservation was actually reconciled to.</p>
     <ul class="list">
-      <li><b>The owner's Edit topology button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "As-built record (read-only)" banner. Nothing can edit it after this point. A reservation that ended before it ever went active never had a fork, so it has no as-built record to open.</li>
+      <li><b>The owner's Edit topology button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "AS-BUILT RECORD (READ-ONLY)" banner. Nothing can edit it after this point. A reservation that ended before it ever went active never had a fork, so it has no as-built record to open.</li>
       <li><b>The Wiring tab stays readable</b> as part of the record, and a gray <b>Frozen</b> chip beside the applied fork version marks the wiring as frozen. The <b>Retry failed</b> action is gone, since it's offered only while the reservation is active.</li>
     </ul>
 
