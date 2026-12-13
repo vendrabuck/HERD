@@ -1,0 +1,97 @@
+# The reservation detail modal, Details tab, as the owner of an ACTIVE reservation
+# (user-reservations.html, "Drilling in"). Classify now, legend item 7, is not
+# pictured: only an admin sees it, and only on a finished reservation.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
+# reservation-detail): user2's ACTIVE reservation with the purpose "HA failover
+# regression", a purpose category, a long-running test declaration, and two dynamic
+# instances. The first step opens that row and only an ACTIVE one: earlier runs leave
+# ended rows with the same purpose in user2's list.
+alt = "The Reservation dialog on its Details tab for an ACTIVE reservation the reader owns: the tab bar, owner, status, start, end, purpose, purpose category, the activity table, the long-running test declaration, topology, devices, dynamic instances, and the Cancel and Release buttons."
+user = "user2"
+route = "/reservations"
+clip = 'role=dialog[name="Reservation" s]'
+viewport = [1280, 1500]
+margin = [28, 64, 28, 64]
+# Chrome only: the list behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: HA failover regression$/]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Reservation" s] >> text="ACTIVE"'
+
+[[steps]]
+action = "expect"
+selector = 'role=group[name="Activity through HERD" s] >> role=table'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Details" s]'
+side = "t"
+arrow = true
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'role=button[name="Inventory" s]'
+side = "t"
+arrow = true
+pad = 2
+color = "blue"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Routes" s]'
+side = "t"
+arrow = true
+pad = 2
+color = "blue"
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Wiring" s]'
+side = "t"
+arrow = true
+pad = 2
+color = "blue"
+
+[[pins]]
+n = 5
+selector = 'role=button[name="Schedule" s]'
+side = "t"
+arrow = true
+pad = 2
+color = "blue"
+
+[[pins]]
+n = 6
+selector = 'role=combobox[name="Purpose category" s]'
+side = "r"
+arrow = true
+pad = 4
+
+[[pins]]
+n = 8
+selector = 'role=group[name="Activity through HERD" s]'
+side = "r"
+arrow = true
+pad = 5
+
+[[pins]]
+n = 9
+selector = 'role=group[name="Long-running test" s]'
+side = "r"
+arrow = true
+pad = 5
+
+[[pins]]
+n = 10
+selector = 'div:has(> span:text-matches("^Dynamic instances \\(\\d+\\)$"))'
+side = "r"
+arrow = true
+pad = 4

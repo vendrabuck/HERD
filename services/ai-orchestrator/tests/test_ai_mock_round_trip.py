@@ -534,7 +534,7 @@ async def test_stack_twin_the_write_script_runs_schema_propose_schedule(
 async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, monkeypatch):
     """test_assistant_docs_lookup_on_the_mock_reads_the_manual, with the real
     documentation tools of ToolDispatcher over this checkout's docs/manual (the image
-    copies the same tree to /app/docs/manual): the query finds a page, read_doc reads
+    copies the same pages to /app/docs/manual): the query finds a page, read_doc reads
     it, and the answer names its title."""
     monkeypatch.setattr(docs_sources, "MANUAL_ROOT", _REPO_ROOT / "docs" / "manual")
     docs_sources.reset_caches()

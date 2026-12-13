@@ -49,8 +49,8 @@ FULL = "full"
 # The directories whose markdown files are documents ("" is the repository root).
 # A file is a document when it sits DIRECTLY in one of these (no subdirectory),
 # its name matches DOC_NAME, and it is not in NOT_DOCUMENTS. docs/manual/ is not
-# here: it is copied into the ai-orchestrator image, published as the manual, and
-# read by frontend, ai-orchestrator, and e2e tests. changelog.d/ holds the
+# here: its pages are copied into the ai-orchestrator image, and it is published as
+# the manual and read by frontend, ai-orchestrator, and e2e tests. changelog.d/ holds the
 # changelog fragments, which only scripts/changelog_fragments.py reads, and CI runs
 # that script only from tests/unit/, which docs-only mode runs too.
 DOC_DIRECTORIES = ("", "docs", "docs/design", "docs/specs", "process", "changelog.d")

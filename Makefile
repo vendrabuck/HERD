@@ -18,7 +18,7 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/manual_shots.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -273,7 +273,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
 	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
-	install frontend-install frontend-dev manual-index lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos \
+	install frontend-install frontend-dev manual-index manual-screenshots manual-screenshots-check lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos seed-manual \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
 	nos-up nos-down nos-status nos-logs nos-reset nos-attach nos-detach \
@@ -856,6 +856,18 @@ seed-frr:  ## Seed a running stack with the FRR live-config demo (the two slice1
 
 seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR lab nodes)
 	uv run python -m seedtools nos
+
+# The user manual's sample data (seedtools/manual.py), layered on `make seed`: the
+# rows the manual's real screenshots photograph that the standard seed does not make,
+# such as user2's ACTIVE "HA failover regression" reservation for the detail modal
+# figure. Idempotent and honest about time: it reuses its own ACTIVE reservation while
+# a day or more of it is left and otherwise ends it and books a fresh one, and it
+# releases or cancels only the rows its marker names. A rerun that finds everything
+# in place sends no write besides its two sign-ins. Run it after `make seed` and
+# before `make manual-screenshots`; it refuses an unseeded stack.
+# SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail".
+seed-manual:  ## Add the user manual's sample data to a running seeded stack (after make seed)
+	uv run python -m seedtools manual $(SEED_MANUAL_ARGS)
 
 # -- Gate stack helpers (internal, used by master, everything, and gate-down) --
 
@@ -2400,6 +2412,22 @@ frontend-dev:  ## Run the Vite dev server
 # commit both. tests/unit/test_manual_search_index.py fails while it is stale.
 manual-index:  ## Regenerate the manual's search index after a manual page edit
 	uv run python scripts/build_manual_search_index.py
+
+# The manual's real screenshots: scripts/manual_shots.py signs in to the running seeded
+# stack at E2E_HOST_BASE_URL (exported above from HERD_GATEWAY_BIND) as each figure's
+# seeded account, reaches the figure's state with read-only steps (every write request
+# is blocked), and rewrites the image and the block between the figure's markers. The
+# check target verifies the markers, that every figure's state is reachable, and that
+# every pinned element exists and is visible; it writes nothing and compares neither
+# the images nor the pin positions. Two captures close together on the same data are
+# byte-identical; captures hours apart may not be (hours and dates on the screens move).
+# MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
+# Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
+manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
+	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)
+
+manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing nothing
+	uv run python scripts/manual_shots.py --check $(MANUAL_SHOTS_ARGS)
 
 ## --- Lint and format ---
 

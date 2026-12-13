@@ -27,7 +27,8 @@ complete fails it with exit status 1 and one line naming the phase, the route,
 and the status (seedtools/cli.py, issue #1753).
 
 Run it as `python -m seedtools <subcommand>` (see seedtools/cli.py); `make seed`,
-`make seed-frr` and `make seed-nos` are the Makefile front doors. The modules
+`make seed-frr`, `make seed-nos`, and `make seed-manual` (the user manual's sample
+data, seedtools/manual.py, layered on a seeded stack) are the Makefile front doors. The modules
 split along the seams of the retired root module seed_devices_public.py: client
 (base URL, credential resolution, login, paginated reads), catalog (static
 templates and the generated fleet), drivers, inventory, groups, cabling,
