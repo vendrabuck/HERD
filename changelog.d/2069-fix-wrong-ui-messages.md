@@ -1,0 +1,1 @@
+- Fixed: three UI messages named things that are not there: the fork Restore confirmation now says Commit to reservation instead of Save, the LDAP Sync banner no longer says an OIDC deployment uses local authentication, and the hypervisor secret hints point to Administration, Secrets instead of the secrets API (#2069).

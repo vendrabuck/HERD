@@ -309,14 +309,14 @@ export function HypervisorsPage() {
         )}
         {secrets && secrets.length === 0 && (
           <p className="text-xs text-amber-600 mt-1">
-            No secrets exist yet. Create one via the secrets API first, then register the
-            hypervisor.
+            No secrets exist yet. Create one under Administration, Secrets first, then register
+            the hypervisor.
           </p>
         )}
         {secrets && secrets.length > 0 && pickableSecrets?.length === 0 && (
           <p className="text-xs text-amber-600 mt-1">
-            Every secret is managed by a service. Create a hypervisor credential via the
-            secrets API first, then register the hypervisor.
+            Every secret is managed by a service. Create a hypervisor credential under
+            Administration, Secrets first, then register the hypervisor.
           </p>
         )}
       </div>

@@ -298,7 +298,7 @@ export function ForkHistoryPanel({
       <ConfirmDialog
         open={!!restoreCandidate}
         title={`Restore v${restoreCandidate?.version_number ?? "?"}?`}
-        description="This replaces the fork's draft canvas with this version's snapshot. Nothing is wired until you run Save."
+        description="This replaces the fork's draft canvas with this version's snapshot. Nothing is wired until you click Commit to reservation."
         confirmLabel="Restore"
         onConfirm={handleRestoreConfirm}
         onCancel={() => setRestoreCandidate(null)}

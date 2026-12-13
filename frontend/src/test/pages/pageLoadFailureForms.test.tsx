@@ -701,7 +701,7 @@ const REFRESH_SPECS: RefreshSpec[] = [
       ok("/api/auth/admin/ldap-sync/runs", page([])),
       ok("/api/auth/groups", page([])),
     ],
-    content: () => screen.findByText(/This deployment uses local authentication/),
+    content: () => screen.findByText(/Directory sync runs only when HERD uses LDAP sign-in/),
   },
 ];
 

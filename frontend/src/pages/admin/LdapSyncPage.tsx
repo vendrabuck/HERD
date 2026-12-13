@@ -231,7 +231,7 @@ export function LdapSyncPage() {
         )}
         {statusState === "loaded" && !isLdapMode && (
           <div className="mb-4 px-4 py-3 rounded-lg border border-gray-200 bg-gray-50 text-sm text-gray-700">
-            This deployment uses local authentication; directory sync is inactive. Existing
+            Directory sync runs only when HERD uses LDAP sign-in; it is inactive. Existing
             mappings can still be viewed and cleaned up below.
           </div>
         )}

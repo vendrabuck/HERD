@@ -473,7 +473,19 @@ describe("HypervisorsPage", () => {
     const select = screen.getByLabelText("Secret") as HTMLSelectElement;
     expect(optionValues(select)).toEqual([{ value: "", disabled: false }]);
     expect(screen.getByText(/Every secret is managed by a service/)).toBeInTheDocument();
+    expect(screen.getByText(/under\s+Administration, Secrets first/)).toBeInTheDocument();
+    expect(screen.queryByText(/secrets API/)).not.toBeInTheDocument();
     expect(screen.queryByText(/No secrets exist yet/)).not.toBeInTheDocument();
+  });
+
+  it("no secrets at all: the hint points at Administration, Secrets, not the API", () => {
+    mockUseSecrets.mockReturnValue({ data: [] });
+    render(<HypervisorsPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Register Hypervisor" }));
+    expect(screen.getByText(/No secrets exist yet/)).toHaveTextContent(
+      /Create one under\s+Administration, Secrets first/,
+    );
+    expect(screen.queryByText(/secrets API/)).not.toBeInTheDocument();
   });
 
   const POINTS_AT_MANAGED = {

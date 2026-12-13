@@ -57,7 +57,7 @@
 
     <h2 class="sec" id="where">Finding it</h2>
     <p class="sectitle">Where it lives</p>
-    <p>Open <b>Administration</b>, then <b>LDAP Sync</b> (<code>/admin/ldap-sync</code>). It is admin only. The page opens even when sync is off and says so: on any deployment not in LDAP mode, single sign-on included, you get a gray banner ("This deployment uses local authentication; directory sync is inactive") and existing mappings stay viewable and deletable for cleanup, while <b>Create mapping</b> and <b>Sync now</b> stay disabled.</p>
+    <p>Open <b>Administration</b>, then <b>LDAP Sync</b> (<code>/admin/ldap-sync</code>). It is admin only. The page opens even when sync is off and says so: on any deployment not in LDAP mode, single sign-on included, you get a gray banner ("Directory sync runs only when HERD uses LDAP sign-in; it is inactive") and existing mappings stay viewable and deletable for cleanup, while <b>Create mapping</b> and <b>Sync now</b> stay disabled.</p>
     <p>For the buttons to light up you need, in order:</p>
     <ul class="list">
       <li><b>HERD in LDAP mode</b> (<code>AUTH_METHOD=ldap</code>). The page confirms the mode before enabling anything.</li>

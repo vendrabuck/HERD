@@ -223,7 +223,7 @@ describe("LdapSyncPage", () => {
       "Could not load directory sync status. The server did not answer.",
     );
     expect(
-      screen.queryByText(/This deployment uses local authentication/),
+      screen.queryByText(/Directory sync runs only when HERD uses LDAP sign-in/),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create mapping" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Sync now" })).toBeDisabled();
@@ -241,7 +241,7 @@ describe("LdapSyncPage", () => {
     });
     render(<LdapSyncPage />);
     expect(
-      screen.getByText(/This deployment uses local authentication; directory sync is inactive/),
+      screen.getByText(/Directory sync runs only when HERD uses LDAP sign-in; it is inactive/),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create mapping" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Sync now" })).toBeDisabled();
@@ -262,6 +262,8 @@ describe("LdapSyncPage", () => {
     expect(screen.getByRole("button", { name: "Create mapping" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Sync now" })).toBeDisabled();
     expect(screen.queryByText(/Automatic sync runs every/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Directory sync runs only when HERD uses LDAP sign-in/)).toBeInTheDocument();
+    expect(screen.queryByText(/local authentication/)).not.toBeInTheDocument();
     expect(screen.getByText(SAMPLE_MAPPING.group_dn)).toBeInTheDocument();
   });
 
