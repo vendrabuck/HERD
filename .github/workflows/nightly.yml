@@ -272,7 +272,7 @@ jobs:
       # Restart still runs; this step turns its failure back into a red run, before
       # the diagnostics, which then collect on it as on any failure.
       - name: Fail on the manual screenshots check
-        if: steps.manual_shots.outcome == 'failure'
+        if: ${{ !cancelled() && steps.manual_shots.outcome == 'failure' }}
         run: |
           echo "The manual screenshots check failed; its step log names the figure and the selector, or the seed step."
           exit 1

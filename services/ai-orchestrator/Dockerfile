@@ -51,7 +51,7 @@ COPY services/ai-orchestrator/app/ app/
 # (TEXT_EXTENSIONS in app/services/docs_sources.py), and the manual has only
 # top-level `.html` pages, so `assets/` (scripts, styles, and the screenshots
 # under assets/shots/) would only add weight. The dev override bind-mounts the
-# whole checkout directory over this path so an edit shows up without a
+# checkout's whole `docs/manual/` over this path so an edit shows up without a
 # rebuild; this service has no code dev mount, so nothing else here is live.
 COPY docs/manual/*.html /app/docs/manual/
 

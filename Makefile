@@ -2420,7 +2420,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # check target verifies the markers, that every figure's state is reachable, and that
 # every pinned element exists and is visible; it writes nothing and compares neither
 # the images nor the pin positions. Two captures close together on the same data are
-# byte-identical; captures days apart are not (hours and dates on the screens move).
+# byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack

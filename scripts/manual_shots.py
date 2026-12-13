@@ -74,7 +74,7 @@ every spec runs, not with `--only`). Check mode does everything except the scree
 and the writes, so it verifies the specs, the markers, that the seeded state is
 reachable, and that every pinned element exists and is visible; it does not compare
 the image or the pin positions. Two captures close together on the same data give the
-same bytes; captures days apart do not (the Activity table's reserved hours keep
+same bytes; captures hours apart may not (the Activity table's reserved hours keep
 counting, and dates and instance ids change whenever seed-manual books a new sample).
 
 The pure parts (spec parsing, the geometry, the block, the rewrite, the request guard)
