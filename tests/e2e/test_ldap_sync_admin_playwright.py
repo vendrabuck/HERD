@@ -86,9 +86,7 @@ def test_local_mode_banner_and_disabled_actions(pw_page):
     pw_page.goto(f"{HOST_BASE_URL}/admin/ldap-sync")
     expect(pw_page.get_by_text("LDAP Directory Sync")).to_be_visible()
     expect(
-        pw_page.get_by_text(
-            "This deployment uses local authentication; directory sync is inactive."
-        )
+        pw_page.get_by_text("Directory sync runs only when HERD uses LDAP sign-in; it is inactive.")
     ).to_be_visible()
 
     create_button = pw_page.get_by_role("button", name="Create mapping")
