@@ -2,12 +2,15 @@
 
 No browser and no stack: the figure spec parser and its refusals, word for word; the
 clip and percent geometry; the generated `.shot-stage` block; the marker rewrite, its
-idempotence and its refusals; the orphan-marker scan; the read-only request rule; the
-account lookup; and the wiring (lint lists, the Makefile targets, every committed spec
-parses and names a manual page). The browser half (signing in, running steps, measuring,
-the screenshot) is exercised without a HERD stack by
-`tests/e2e/test_manual_shots_engine_playwright.py`, and against a seeded stack by
-`make manual-screenshots-check`.
+idempotence, its line ends, and its refusals; the orphan-marker scan; the read-only
+request rule, the route guard that applies it, and the failure of a figure whose page
+tried a write; the not-visible refusal for a clip or pin, on fake locators; the account
+lookup; and the wiring (lint lists, the Makefile targets, every committed spec parses
+and names a manual page). These run in per-PR CI, so the guard is pinned there. The
+browser half (signing in, running steps, measuring, the screenshot) is exercised
+without a HERD stack by `tests/e2e/test_manual_shots_engine_playwright.py`, which runs
+in the nightly and the gates, not per PR, and against a seeded stack by `make
+manual-screenshots-check`.
 """
 
 from __future__ import annotations
@@ -448,6 +451,46 @@ def test_replace_block_refuses_bad_markers(page, message):
     assert str(info.value) == message
 
 
+def test_replace_block_refuses_another_figures_marker_between_the_markers():
+    other_start, other_end = ms.markers("user-reservations/calendar")
+    for inner in (f"{other_start}\nkeep me\n{other_end}", other_start, other_end):
+        page = PAGE.replace("<p>old mock</p>", inner)
+        with pytest.raises(ms.ShotError) as info:
+            ms.replace_block(page, FIG, BLOCK, "page.html")
+        assert str(info.value) == (
+            f"{FIG}: page.html has a marker of user-reservations/calendar between the start "
+            f"and end markers of {FIG}; give each figure its own block, outside the other's"
+        )
+
+
+def test_replace_block_keeps_crlf_line_ends():
+    page = PAGE.replace("\n", "\r\n")
+    out = ms.replace_block(page, FIG, BLOCK, "page.html")
+    assert out == ms.replace_block(PAGE, FIG, BLOCK, "page.html").replace("\n", "\r\n")
+    assert "\n" not in out.replace("\r\n", "")
+
+
+def test_replace_block_keeps_the_spaces_after_the_start_marker():
+    page = PAGE.replace(f"{START}\n", f"{START}  \n")
+    out = ms.replace_block(page, FIG, BLOCK, "page.html")
+    assert f"    {START}  \n    <div" in out
+    assert ms.replace_block(out, FIG, BLOCK, "page.html") == out
+
+
+def test_a_crlf_page_round_trips_through_read_and_write(tmp_path):
+    path = tmp_path / "page.html"
+    path.write_bytes(PAGE.replace("\n", "\r\n").encode())
+    text = ms.read_page(path)
+    assert text == PAGE.replace("\n", "\r\n")
+    ms.write_page(path, ms.replace_block(text, FIG, BLOCK, "page.html"))
+    written = path.read_bytes()
+    assert written.count(b"\r\n") == written.count(b"\n") > 0
+    # An LF page stays LF.
+    path.write_bytes(PAGE.encode())
+    ms.write_page(path, ms.replace_block(ms.read_page(path), FIG, BLOCK, "page.html"))
+    assert b"\r" not in path.read_bytes()
+
+
 def test_orphan_markers_names_a_marker_with_no_spec(tmp_path):
     (tmp_path / "a.html").write_text(PAGE)
     other = ms.markers("a/b")
@@ -483,10 +526,129 @@ def test_the_real_manual_has_no_orphan_markers():
         ("DELETE", "https://h/api/reservations/1", False),
         ("POST", "https://h/api/auth/login-options", False),
         ("POST", "https://h/api/x?next=/api/auth/login", False),
+        ("POST", "https://h:443/api/auth/login", True),
+        ("POST", "HTTPS://H/api/auth/login", True),
+        # Another origin, or the allowed path as a suffix of another path, is refused.
+        ("POST", "https://evil.example/api/auth/login", False),
+        ("POST", "https://h/api/inventory/api/auth/login", False),
+        ("POST", "http://h/api/auth/login", False),
+        ("POST", "https://h:8443/api/auth/login", False),
+        ("POST", "https://h.evil.example/api/auth/login", False),
+        ("POST", "https://h/x/api/auth/refresh", False),
+        ("GET", "https://elsewhere.example/font.woff2", True),
     ],
 )
 def test_only_reads_the_sign_in_and_the_refresh_are_allowed(method, url, allowed):
-    assert ms.is_allowed_request(method, url) is allowed
+    assert ms.is_allowed_request(method, url, "https://h") is allowed
+
+
+def test_the_allowed_writes_sit_under_the_base_url_s_path():
+    base = "https://h/herd/"
+    assert ms.is_allowed_request("POST", "https://h/herd/api/auth/login", base)
+    assert not ms.is_allowed_request("POST", "https://h/api/auth/login", base)
+
+
+class _FakeRequest:
+    def __init__(self, method: str, url: str) -> None:
+        self.method = method
+        self.url = url
+
+
+class _FakeRoute:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def continue_(self) -> None:
+        self.calls.append("continue")
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+
+
+def _guarded(method: str, url: str, base: str = "https://h") -> tuple[list[str], list[str]]:
+    blocked: list[str] = []
+    route = _FakeRoute()
+    ms.make_guard(blocked, base)(route, _FakeRequest(method, url))
+    return route.calls, blocked
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        ("GET", "https://h/api/reservations/?all=true"),
+        ("HEAD", "https://h/x"),
+        ("OPTIONS", "https://h/api/x"),
+        ("POST", "https://h/api/auth/login"),
+        ("POST", "https://h/api/auth/refresh"),
+    ],
+)
+def test_the_guard_lets_reads_the_sign_in_and_the_refresh_through(method, url):
+    assert _guarded(method, url) == (["continue"], [])
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_the_guard_aborts_and_records_a_write_to_an_api_path(method):
+    calls, blocked = _guarded(method, "https://h/api/reservations/1?force=1")
+    assert (calls, blocked) == (["abort"], [f"{method} https://h/api/reservations/1"])
+
+
+@pytest.mark.parametrize(
+    "url", ["https://evil.example/api/auth/login", "https://h/api/inventory/api/auth/login"]
+)
+def test_the_guard_aborts_a_sign_in_lookalike(url):
+    assert _guarded("POST", url) == (["abort"], [f"POST {url}"])
+
+
+def test_a_figure_with_a_blocked_request_fails_naming_it():
+    ms.refuse_writes([])
+    with pytest.raises(ms.ShotError) as info:
+        ms.refuse_writes(["PUT https://h/api/thing", "DELETE https://h/api/x"])
+    assert str(info.value) == (
+        "the page tried to write (PUT https://h/api/thing, DELETE https://h/api/x); a capture "
+        "is read-only, so a step must not save, and the request was blocked"
+    )
+
+
+class _FakeLocator:
+    """A Playwright locator for one element: attached, and visible or not."""
+
+    def __init__(self, visible: bool, box: dict | None) -> None:
+        self.visible = visible
+        self.box = box
+        self.first = self
+
+    def wait_for(self, state: str, timeout: int) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        if state == "visible" and not self.visible:
+            raise PlaywrightTimeout("Timeout exceeded")
+
+    def count(self) -> int:
+        return 1
+
+    def bounding_box(self):
+        return self.box
+
+
+class _FakeScope:
+    def __init__(self, locator: _FakeLocator) -> None:
+        self.locator = lambda selector: locator
+
+
+def test_a_hidden_pin_or_clip_is_refused_as_not_visible():
+    runner = ms._Run(None, "https://h", check=True)
+    hidden = _FakeLocator(visible=False, box=None)
+    with pytest.raises(ms.ShotError) as info:
+        runner._one(_FakeScope(hidden), "#gone", "pin 3", visible=True)
+    assert str(info.value) == "pin 3 (#gone): the element is not visible"
+    # A wait for attachment alone accepts it; measuring it is refused the same way.
+    found = runner._one(_FakeScope(hidden), "#gone", "pin 3")
+    with pytest.raises(ms.ShotError) as info:
+        runner._box(found, "clip", "role=dialog")
+    assert str(info.value) == "clip (role=dialog): the element is not visible"
+    shown = _FakeLocator(visible=True, box={"x": 1, "y": 2, "width": 3, "height": 4})
+    located = runner._one(_FakeScope(shown), "#a", "pin 1", visible=True)
+    assert runner._box(located, "pin 1", "#a") == ms.Box(1, 2, 3, 4)
 
 
 def test_credentials_of_a_seeded_account_come_from_the_catalog():

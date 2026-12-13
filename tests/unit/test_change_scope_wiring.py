@@ -978,16 +978,26 @@ def test_text_scan_finds_a_recipe_and_a_heavy_step_reading_a_document():
 
 
 def test_the_mount_and_image_scans_see_the_real_manual_but_no_document():
-    # The manual is copied and mounted; a document under docs/manual/ would be caught.
+    # The manual's pages are copied (ai-orchestrator copies only `docs/manual/*.html`,
+    # the files its docs corpus reads) and the whole manual is mounted by the dev
+    # override; a document under docs/manual/ would be caught.
     tracked = _tracked_files()
     manual = [p for p in tracked if p.startswith("docs/manual/")]
-    assert manual
+    pages = [p for p in manual if p.endswith(".html") and p.count("/") == 2]
+    assert pages and len(pages) < len(manual)
     copied = set()
     for context, dockerfile in _builds():
         context_rel = str(context.relative_to(REPO_ROOT)) if context != REPO_ROOT else ""
         copied |= copied_files(context_rel, copy_sources(dockerfile.read_text()), tracked)
-    assert set(manual) <= copied
+    assert set(pages) <= copied
     assert not (copied & set(_documents(tracked)))
+    mounted = set()
+    for compose in compose_files():
+        for source in compose_mount_sources(compose.read_text()):
+            rel = str((compose.parent / source).resolve().relative_to(REPO_ROOT, walk_up=True))
+            rel = "" if rel == "." else rel
+            mounted |= {p for p in manual if not rel or p.startswith(rel + "/")}
+    assert set(manual) <= mounted
 
 
 @pytest.mark.parametrize(

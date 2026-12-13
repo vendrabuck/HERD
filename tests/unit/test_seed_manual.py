@@ -141,6 +141,54 @@ def test_of_several_usable_the_newest_start_is_kept_and_the_rest_released():
     assert (plan.reuse, plan.release, plan.cancel) == (new, (old,), (stale,))
 
 
+def test_the_newest_start_wins_even_with_the_smaller_id():
+    old = _row("b", start=T0 - timedelta(days=2))
+    new = _row("a", start=T0 - timedelta(days=1))
+    plan = plan_detail_reservation([old, new], OWNER, TEMPLATE, T0)
+    assert (plan.reuse, plan.release) == (new, (old,))
+
+
+def _device(name: str, status: str = "AVAILABLE", kind: str = "PHYSICAL") -> dict:
+    return {"id": name, "name": name, "status": status, "topology_type": kind}
+
+
+def test_pick_devices_takes_the_first_available_physical_ones_by_name():
+    devices = [
+        _device("LAB-SW - c"),
+        _device("LAB-FW - c"),
+        _device("AAA-FW - cloud firewall", kind="CLOUD"),
+        _device("LAB-FW - a", status="RESERVED"),
+        _device("LAB-SW - a"),
+        _device("LAB-FW - b"),
+        _device("LAB-SW - b"),
+        _device("LAB-FW - d"),
+        _device("LAB-RTR - a"),
+    ]
+    assert manual.pick_devices(devices) == ["LAB-FW - b", "LAB-FW - c", "LAB-SW - a", "LAB-SW - b"]
+
+
+def test_a_device_without_a_topology_type_counts_as_physical():
+    devices = [{"id": n, "name": n, "status": "AVAILABLE"} for n in ("X-FW - 1", "X-FW - 2")]
+    devices += [_device("X-SW - 1"), _device("X-SW - 2")]
+    assert manual.pick_devices(devices) == ["X-FW - 1", "X-FW - 2", "X-SW - 1", "X-SW - 2"]
+
+
+def test_an_account_signs_in_once_per_run():
+    calls: list[str] = []
+
+    def connect(username: str) -> httpx.Client:
+        calls.append(username)
+        return httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+
+    story = Story(
+        httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200))), connect
+    )
+    first = story.account("user2")
+    assert story.account("user2") is first
+    story.account("user3")
+    assert calls == ["user2", "user3"]
+
+
 def test_rows_the_marker_does_not_name_are_never_planned():
     foreign = [
         _row("other-owner", user_id="someone-else", days=0.1),
@@ -214,19 +262,83 @@ def test_a_fresh_run_books_the_sample_complete(seeded, monkeypatch):
     )
 
 
-def test_a_run_a_day_later_reuses_and_books_nothing(seeded, monkeypatch):
+SIGN_IN = ("POST", "/auth/login")
+
+
+def _writes(stack: FakeStack) -> list[tuple[str, str]]:
+    """Every request the run sent that is not a read or a sign-in, in order."""
+    return [r for r in stack.requests if r[0] != "GET" and r != SIGN_IN]
+
+
+def _count_sign_ins(stack: FakeStack, username: str) -> list[int]:
+    email = stack.users[username]["email"].encode()
+    seen = [0]
+
+    def count(request: httpx.Request):
+        if request.url.path.endswith("/auth/login") and email in request.content:
+            seen[0] += 1
+        return None
+
+    stack.on_request = count
+    return seen
+
+
+def test_a_first_run_sends_exactly_the_creates_it_needs(seeded, monkeypatch):
+    stack = seeded.clone()
+    stack.requests.clear()
+    user2_sign_ins = _count_sign_ins(stack, "user2")
+    assert _run(stack, monkeypatch)[0] == 0
+    (sample,) = _samples(stack)
+    assert _writes(stack) == [
+        ("POST", "/inventory/drivers"),
+        ("POST", "/secrets/secrets"),
+        ("POST", "/inventory/hypervisors"),
+        ("POST", "/inventory/templates"),
+        ("POST", "/reservations/"),
+        ("PUT", f"/reservations/{sample['id']}/long-running"),
+    ]
+    # The superadmin and user2, once each.
+    assert stack.requests.count(SIGN_IN) == 2
+    assert user2_sign_ins == [1]
+
+
+def test_a_run_a_day_later_reuses_and_sends_no_write(seeded, monkeypatch):
     stack = seeded.clone()
     assert _run(stack, monkeypatch)[0] == 0
     (first,) = _samples(stack)
     stack.requests.clear()
+    user2_sign_ins = _count_sign_ins(stack, "user2")
     later = T0 + timedelta(days=1)
     code, out, err = _run(stack, monkeypatch, at=later)
     assert (code, err) == (0, "")
     assert _samples(stack) == [first] and first["status"] == "ACTIVE"
-    assert ("POST", "/reservations/") not in stack.requests
-    assert not [r for r in stack.requests if r[0] in ("PUT", "PATCH", "DELETE")]
+    assert _writes(stack) == []
+    assert stack.requests.count(SIGN_IN) == 2
+    assert user2_sign_ins == [1]
+    for line in (
+        "Exists driver: Manual Sample Hypervisor Driver",
+        "Exists hypervisor login: manual-sample-hypervisor-login",
+        "Exists hypervisor: Manual sample hypervisor",
+        "Exists dynamic template: client-vm",
+    ):
+        assert line in out, line
     assert _summary(out).startswith(f"reservation-detail: reused reservation {first['id'][:8]} ")
     assert [r["id"] for r in _usable_active(stack, later)] == [first["id"]]
+
+
+def test_a_reuse_that_ends_a_stale_booking_says_so(seeded, monkeypatch):
+    stack = seeded.clone()
+    assert _run(stack, monkeypatch)[0] == 0
+    (first,) = _samples(stack)
+    stale = dict(first, id=stack.new_id(), status="PENDING_PROVISION")
+    stack.reservations[stale["id"]] = stale
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1))
+    assert (code, err) == (0, "")
+    assert stale["status"] == "CANCELLED" and first["status"] == "ACTIVE"
+    assert _summary(out) == (
+        f"reservation-detail: reused reservation {first['id'][:8]} for user2: ACTIVE, "
+        f"6 devices, 2 dynamic requests, ends {first['end_time']}, ended 1 earlier"
+    )
 
 
 def test_a_run_near_the_end_releases_the_old_sample_and_books_a_new_one(seeded, monkeypatch):
@@ -311,6 +423,26 @@ def test_the_wait_for_provisioning_polls_until_its_deadline(seeded, monkeypatch)
     assert stack.requests.count(("GET", f"/reservations/{_samples(stack)[0]['id']}")) == polls
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [{"long_running_note": "another note"}, {"long_running_declared_at": None}],
+    ids=["only the note changed", "only the declaration cleared"],
+)
+def test_a_repair_declares_again_when_either_half_of_the_declaration_differs(
+    seeded, monkeypatch, damage
+):
+    stack = seeded.clone()
+    assert _run(stack, monkeypatch)[0] == 0
+    (sample,) = _samples(stack)
+    sample.update(damage)
+    stack.requests.clear()
+    code, out, _err = _run(stack, monkeypatch)
+    assert code == 0
+    assert sample["long_running_note"] == NOTE and sample["long_running_declared_at"]
+    assert "Declared the long-running test" in out
+    assert _writes(stack) == [("PUT", f"/reservations/{sample['id']}/long-running")]
+
+
 def test_a_repair_sets_the_category_and_the_declaration_back(seeded, monkeypatch):
     stack = seeded.clone()
     assert _run(stack, monkeypatch)[0] == 0
@@ -369,19 +501,63 @@ def test_a_failed_provisioning_is_refused(seeded, monkeypatch):
     )
 
 
-def test_a_refused_booking_is_refused_plainly(seeded, monkeypatch):
+VALIDATION_ERRORS = [
+    {"loc": ["body", "start_time"], "msg": "SECRET-TEXT start in the past", "type": "x"},
+    {"loc": ["body", "dynamic_requests", 0, "template_id"], "msg": "SECRET-TEXT", "type": "x"},
+    {"loc": ["body", "start_time"], "msg": "again", "type": "x"},
+    {"loc": ["body", "driver_said_SECRET"], "msg": "SECRET-TEXT", "type": "x"},
+    {"loc": "not a list", "msg": "SECRET-TEXT"},
+    "SECRET-TEXT",
+]
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "sentence"),
+    [
+        (
+            409,
+            "SECRET-TEXT conflict",
+            "a chosen device may be booked by someone else within the next 7 days",
+        ),
+        (
+            422,
+            VALIDATION_ERRORS,
+            "the stack found the request invalid in start_time, dynamic_requests: the start "
+            "time may be behind the stack's clock, or the purpose category 'qa_regression' "
+            "may be missing from its taxonomy",
+        ),
+        (
+            422,
+            "SECRET-TEXT unknown purpose category",
+            "the stack found the request invalid: the start time may be behind the stack's "
+            "clock, or the purpose category 'qa_regression' may be missing from its taxonomy",
+        ),
+        (503, "SECRET-TEXT", "see the reservations service's log"),
+        (403, "SECRET-TEXT", "see the reservations service's log"),
+    ],
+    ids=["409 conflict", "422 field errors", "422 sentence", "503", "403"],
+)
+def test_a_refused_booking_is_refused_by_its_status(seeded, monkeypatch, status, detail, sentence):
     stack = seeded.clone()
 
-    def conflict(request: httpx.Request):
+    def refuse(request: httpx.Request):
         if request.method == "POST" and request.url.path.endswith("/reservations/"):
-            return httpx.Response(409, json={"detail": "conflict"})
+            return httpx.Response(status, json={"detail": detail})
         return None
 
-    stack.on_request = conflict
-    assert _refusal(stack, monkeypatch) == (
-        "booking the sample reservation was refused (POST /api/reservations/ answered 409); "
-        "a device may be booked by someone else"
+    stack.on_request = refuse
+    message = _refusal(stack, monkeypatch)
+    assert message == (
+        f"booking the sample reservation was refused (POST /api/reservations/ answered "
+        f"{status}); {sentence}"
     )
+    assert "SECRET" not in message
+
+
+def test_a_422_that_is_not_json_names_no_field():
+    request = httpx.Request("POST", "https://h/api/reservations/")
+    response = httpx.Response(422, text="<html>proxy page</html>", request=request)
+    assert manual.invalid_fields(response, {"start_time": 1}) == []
 
 
 def test_too_few_available_devices_is_refused(seeded, monkeypatch):

@@ -227,16 +227,21 @@ jobs:
       # The manual's real screenshots against the product (scripts/manual_shots.py):
       # `make seed-manual` adds the manual's sample data (seedtools/manual.py), then
       # `make manual-screenshots-check` reaches every figure's state as its account and
-      # finds every pinned element, writing nothing. Red means a figure's screen drifted
-      # from its spec (a pin, step, or expect that no longer matches) or the sample data
-      # could not be made; the failing line names the figure and the selector, or the
-      # seed step and why. Fix the product or the spec, then recapture the figure with
-      # `make seed-manual manual-screenshots` and commit the image and the page.
+      # finds every pinned element, visible, writing nothing. It compares neither the
+      # images nor the pins' positions. Red means a figure's state or a pinned element
+      # is gone or hidden (a pin, step, or expect that no longer matches) or the sample
+      # data could not be made; the failing line names the figure and the selector, or
+      # the seed step and why. Fix the product or the spec, then recapture the figure
+      # with `make seed-manual manual-screenshots` and commit the image and the page.
       # Placement: after every e2e pass, whose tests count seeded rows, and after the
       # load test, which books reservations across the seeded inventory that this
       # step's held devices would refuse; before Config Save and Restart, which must
-      # stay the last test step.
+      # stay the last test step. It continues on error so a red check never skips
+      # Config Save and Restart; "Fail on the manual screenshots check" below fails
+      # the run after it.
       - name: Manual screenshots check (seed-manual, then manual-screenshots-check)
+        id: manual_shots
+        continue-on-error: true
         run: |
           make seed-manual
           make manual-screenshots-check
@@ -262,6 +267,15 @@ jobs:
         env:
           HERD_E2E_RESTART: "1"
         run: uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short -p no:randomly
+
+      # The manual screenshots check above continues on error so that Config Save and
+      # Restart still runs; this step turns its failure back into a red run, before
+      # the diagnostics, which then collect on it as on any failure.
+      - name: Fail on the manual screenshots check
+        if: steps.manual_shots.outcome == 'failure'
+        run: |
+          echo "The manual screenshots check failed; its step log names the figure and the selector, or the seed step."
+          exit 1
 
       # Issue #648: this ordering is an invariant in both directions. It must
       # come AFTER every test phase it is meant to cover (an `if: failure()`

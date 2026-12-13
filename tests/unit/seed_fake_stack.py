@@ -27,8 +27,11 @@ and hypervisors routes keep names unique (409). A reservation belongs to its
 caller, `GET /reservations/` lists the caller's own, and one booked with dynamic
 requests is born PENDING_PROVISION and turns `provision_outcome` (ACTIVE unless a
 test says otherwise) on the next read by id. Release, the purpose category, and
-the long-running declaration are kept on the row; a release or cancel of a row
-that is not live is a 409, as the service answers it. Listed devices carry
+the long-running declaration are kept on the row. A release of a row that is not
+ACTIVE answers 200 with the row unchanged, and a cancel of an ended row 204 with
+it unchanged, as the service answers them (`release_reservation` and
+`cancel_reservation` in services/reservations/app/services/reservation_service.py
+return such a row as it is). Listed devices carry
 `status` AVAILABLE and `topology_type` PHYSICAL, the values the seed's canvases
 default to, so the canvases are unchanged.
 
@@ -574,18 +577,16 @@ class FakeStack:
         reservation = self._owned(rid, caller)
         if reservation is None:
             return httpx.Response(404, json={"detail": "Reservation not found"})
-        if reservation["status"] not in ("PENDING", "PENDING_PROVISION", "ACTIVE"):
-            return httpx.Response(409, json={"detail": "not live"})
-        reservation["status"] = "CANCELLED"
+        if reservation["status"] in ("PENDING", "PENDING_PROVISION", "ACTIVE"):
+            reservation["status"] = "CANCELLED"
         return httpx.Response(204)
 
     def _release_reservation(self, rid, caller, **_):
         reservation = self._owned(rid, caller)
         if reservation is None:
             return httpx.Response(404, json={"detail": "Reservation not found"})
-        if reservation["status"] != "ACTIVE":
-            return httpx.Response(409, json={"detail": "not active"})
-        reservation["status"] = "COMPLETED"
+        if reservation["status"] == "ACTIVE":
+            reservation["status"] = "COMPLETED"
         return httpx.Response(200, json=reservation)
 
     def _set_category(self, body, rid, caller, **_):

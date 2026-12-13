@@ -862,7 +862,8 @@ seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR la
 # such as user2's ACTIVE "HA failover regression" reservation for the detail modal
 # figure. Idempotent and honest about time: it reuses its own ACTIVE reservation while
 # a day or more of it is left and otherwise ends it and books a fresh one, and it
-# releases or cancels only the rows its marker names. Run it after `make seed` and
+# releases or cancels only the rows its marker names. A rerun that finds everything
+# in place sends no write besides its two sign-ins. Run it after `make seed` and
 # before `make manual-screenshots`; it refuses an unseeded stack.
 # SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail".
 seed-manual:  ## Add the user manual's sample data to a running seeded stack (after make seed)
@@ -2416,13 +2417,16 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # stack at E2E_HOST_BASE_URL (exported above from HERD_GATEWAY_BIND) as each figure's
 # seeded account, reaches the figure's state with read-only steps (every write request
 # is blocked), and rewrites the image and the block between the figure's markers. The
-# check target verifies every spec's state, selectors, and markers and writes nothing.
+# check target verifies the markers, that every figure's state is reachable, and that
+# every pinned element exists and is visible; it writes nothing and compares neither
+# the images nor the pin positions. Two captures close together on the same data are
+# byte-identical; captures days apart are not (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)
 
-manual-screenshots-check:  ## Check every manual screenshot spec against the running seeded stack, writing nothing
+manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing nothing
 	uv run python scripts/manual_shots.py --check $(MANUAL_SHOTS_ARGS)
 
 ## --- Lint and format ---

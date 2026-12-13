@@ -50,11 +50,15 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
 What a run does with a figure: it opens the route as the spec's user, runs the steps,
 adds the css, waits for the network and the fonts to settle, and measures the clip and
 every pin. A step or pin selector that matches nothing, or more than one element where
-one is needed, fails the figure with a message that names the figure and the selector:
-that is the drift alarm the mocks never had. Every request the page sends other than
-GET, HEAD, and OPTIONS is blocked, save the sign-in and the token refresh, and a figure
-whose page tried to write fails, naming the request: a capture never changes the stack.
-In write mode it then takes the screenshot, writes
+one is needed, or a clip or pin element that is not visible (`display: none`,
+`visibility: hidden`), fails the figure with a message that names the figure and the
+selector, and the run goes on to the next figure: that is the drift alarm the mocks
+never had. It is an alarm for a missing state or element only: check mode compares
+neither the image nor the pins' positions with what is committed. Every request the
+page sends other than GET, HEAD, and OPTIONS is blocked, save a POST of the sign-in
+(`/api/auth/login`) or the token refresh (`/api/auth/refresh`) to the stack's own
+origin, and a figure whose page tried to write fails, naming the request: a capture
+never changes the stack. In write mode it then takes the screenshot, writes
 `docs/manual/assets/shots/<page>/<figure>.png` (only when the bytes differ), and
 rewrites the figure's block between the page's two markers:
 
@@ -63,13 +67,20 @@ rewrites the figure's block between the page's two markers:
 
 Only the text between the markers changes; the figure, its frame, its caption, and its
 legend are the author's. The markers go inside the figure's `<div class="shot-frame">`.
-A page without the markers, with a marker twice, or with the end before the start fails
-the figure. A marker on any manual page whose id has no spec fails the run (when every
-spec runs, not with `--only`). Check mode does everything except the screenshot and
-the writes, so it verifies the specs, the markers, and the seeded state.
+A page without the markers, with a marker twice, with the end before the start, or
+with another figure's marker between the two fails the figure. The page keeps its line
+ends (CRLF or LF). A marker on any manual page whose id has no spec fails the run (when
+every spec runs, not with `--only`). Check mode does everything except the screenshot
+and the writes, so it verifies the specs, the markers, that the seeded state is
+reachable, and that every pinned element exists and is visible; it does not compare
+the image or the pin positions. Two captures close together on the same data give the
+same bytes; captures days apart do not (the Activity table's reserved hours keep
+counting, and dates and instance ids change whenever seed-manual books a new sample).
 
-The pure parts (spec parsing, the geometry, the block, the rewrite) need no browser and
-are tested in `tests/unit/test_manual_shots.py`.
+The pure parts (spec parsing, the geometry, the block, the rewrite, the request guard)
+need no browser and are tested in `tests/unit/test_manual_shots.py`, which runs in
+per-PR CI; the browser half is `tests/e2e/test_manual_shots_engine_playwright.py`,
+which runs in the nightly and the gates.
 """
 
 from __future__ import annotations
@@ -85,6 +96,7 @@ import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -490,7 +502,9 @@ def replace_block(page_text: str, figure_id: str, block: str, page_label: str) -
     """`page_text` with the text between the figure's markers replaced by `block`.
 
     The block is indented like the start marker's line; the end marker goes on its own
-    line at the same indent. Nothing outside the markers changes.
+    line at the same indent. Nothing outside the markers changes: the page's line ends
+    (CRLF when the page has any, else LF) and any spaces right after the start marker
+    are kept. Another figure's marker between the two is refused, never deleted.
     """
     start, end = markers(figure_id)
     for marker, which in ((start, "start"), (end, "end")):
@@ -509,12 +523,31 @@ def replace_block(page_text: str, figure_id: str, block: str, page_label: str) -
     e = page_text.index(end)
     if e < s:
         raise ShotError(f"{figure_id}: {page_label} has the end marker before the start marker")
+    inside = MARKER.search(page_text, s + len(start), e)
+    if inside:
+        raise ShotError(
+            f"{figure_id}: {page_label} has a marker of {inside.group(1)} between the start "
+            f"and end markers of {figure_id}; give each figure its own block, outside the "
+            "other's"
+        )
+    newline = "\r\n" if "\r\n" in page_text else "\n"
     line_start = page_text.rfind("\n", 0, s) + 1
     indent = page_text[line_start:s]
     if indent.strip():
         indent = ""
-    body = "\n".join(indent + line if line else line for line in block.split("\n"))
-    return page_text[: s + len(start)] + "\n" + body + "\n" + indent + page_text[e:]
+    kept = re.match(r"[ \t]*", page_text[s + len(start) : e]).group()
+    body = newline.join(indent + line if line else line for line in block.split("\n"))
+    return page_text[: s + len(start)] + kept + newline + body + newline + indent + page_text[e:]
+
+
+def read_page(path: Path) -> str:
+    """A manual page's text with its line ends as they are on disk (no translation)."""
+    return path.read_bytes().decode("utf-8")
+
+
+def write_page(path: Path, text: str) -> None:
+    """Write a page's text as given, line ends included (no translation)."""
+    path.write_bytes(text.encode("utf-8"))
 
 
 def orphan_markers(manual_dir: Path, ids: set[str]) -> list[str]:
@@ -533,12 +566,58 @@ def orphan_markers(manual_dir: Path, ids: set[str]) -> list[str]:
 # ---------------------------------------------------------------- requests and accounts
 
 
-def is_allowed_request(method: str, url: str) -> bool:
-    """True for a request a capture may send: a read, the sign-in, or the token refresh."""
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """(scheme, host, port) of a URL, the port filled in for http and https."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+def is_allowed_request(method: str, url: str, base_url: str) -> bool:
+    """True for a request a capture may send: a read (any origin), or a POST of the
+    sign-in or the token refresh to the stack itself: the same origin as `base_url`
+    and exactly one of ALLOWED_WRITES under its path, a trailing slash aside."""
     if method.upper() in READ_METHODS:
         return True
-    path = url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-    return method.upper() == "POST" and path.endswith(ALLOWED_WRITES)
+    if method.upper() != "POST" or _origin(url) != _origin(base_url):
+        return False
+    prefix = urlsplit(base_url).path.rstrip("/")
+    path = urlsplit(url).path.rstrip("/")
+    return path in {prefix + write for write in ALLOWED_WRITES}
+
+
+def make_guard(blocked: list[str], base_url: str):
+    """The browser context's route handler: an allowed request continues; any other is
+    aborted and recorded in `blocked` as `<METHOD> <url without its query>`."""
+
+    def guard(route, request) -> None:
+        if is_allowed_request(request.method, request.url, base_url):
+            route.continue_()
+        else:
+            blocked.append(f"{request.method} {request.url.split('?', 1)[0]}")
+            route.abort()
+
+    return guard
+
+
+def not_visible(what: str, selector: str) -> str:
+    """The refusal for a clip or pin element that is found but not visible."""
+    return f"{what} ({selector}): the element is not visible"
+
+
+def refuse_writes(blocked: list[str]) -> None:
+    """Fail the figure when its page tried a request the guard blocked."""
+    if blocked:
+        raise ShotError(
+            f"the page tried to write ({', '.join(blocked)}); a capture is read-only, so a "
+            "step must not save, and the request was blocked"
+        )
 
 
 def _dotenv(name: str) -> str | None:
@@ -599,15 +678,7 @@ class _Run:
             reduced_motion="reduce",
         )
         blocked: list[str] = []
-
-        def guard(route, request) -> None:
-            if is_allowed_request(request.method, request.url):
-                route.continue_()
-            else:
-                blocked.append(f"{request.method} {request.url.split('?', 1)[0]}")
-                route.abort()
-
-        context.route("**/*", guard)
+        context.route("**/*", make_guard(blocked, self.base_url))
         return context, blocked
 
     def session(self, spec: FigureSpec) -> dict:
@@ -675,8 +746,11 @@ class _Run:
         page.on("requestfailed", ended)
         return page
 
-    def _one(self, scope, selector: str, what: str):
-        """The locator for exactly one element matching `selector`, after waiting for it."""
+    def _one(self, scope, selector: str, what: str, visible: bool = False):
+        """The locator for exactly one element matching `selector`, after waiting for it;
+        with `visible`, also waiting until that element is visible (a measured clip or
+        pin: `display: none` has no box, and `visibility: hidden` would be ringed over
+        nothing)."""
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
         locator = scope.locator(selector)
@@ -688,7 +762,19 @@ class _Run:
         count = locator.count()
         if count != 1:
             raise ShotError(f"{what}: {selector} matches {count} elements; it must match one")
+        if visible:
+            try:
+                locator.wait_for(state="visible", timeout=self.STEP_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                raise ShotError(not_visible(what, selector)) from None
         return locator
+
+    def _box(self, locator, what: str, selector: str) -> Box:
+        """The element's box; one that has none (hidden since it was found) is refused."""
+        raw = locator.bounding_box()
+        if raw is None:
+            raise ShotError(not_visible(what, selector))
+        return Box(raw["x"], raw["y"], raw["width"], raw["height"])
 
     def _step(self, page, i: int, step: Step) -> None:
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -739,23 +825,16 @@ class _Run:
             page.mouse.move(0, 0)
             page.evaluate("document.fonts.ready.then(() => true)")
             self._settle(page, "before the capture")
-            if blocked:
-                raise ShotError(
-                    f"the page tried to write ({', '.join(blocked)}); a capture is "
-                    "read-only, so a step must not save, and the request was blocked"
-                )
-            clip_el = self._one(page, spec.clip, "clip")
-            raw = clip_el.bounding_box()
-            clip = clip_box(
-                Box(raw["x"], raw["y"], raw["width"], raw["height"]), spec.margin, spec.viewport
-            )
+            refuse_writes(blocked)
+            clip_el = self._one(page, spec.clip, "clip", visible=True)
+            clip = clip_box(self._box(clip_el, "clip", spec.clip), spec.margin, spec.viewport)
             boxes: dict[int, Box] = {}
             for pin in spec.pins:
-                found = self._one(clip_el, pin.selector, f"pin {pin.n}").bounding_box()
+                what = f"pin {pin.n}"
+                found = self._one(clip_el, pin.selector, what, visible=True)
+                found_box = self._box(found, what, pin.selector)
                 try:
-                    pct = pin_percent(
-                        Box(found["x"], found["y"], found["width"], found["height"]), clip
-                    )
+                    pct = pin_percent(found_box, clip)
                 except ShotError as exc:
                     raise ShotError(f"pin {pin.n} ({pin.selector}): {exc}") from None
                 boxes[pin.n] = Box(*pct)
@@ -804,7 +883,7 @@ def run(
         try:
             if not page_path.is_file():
                 raise ShotError(f"{spec.id}: the page {label} does not exist")
-            page_text = page_path.read_text(encoding="utf-8")
+            page_text = read_page(page_path)
             # The markers are checked before the browser runs, so check mode reports a
             # missing one too.
             replace_block(page_text, spec.id, "", label)
@@ -828,7 +907,7 @@ def run(
             new_text = replace_block(page_text, spec.id, block, label)
             block_changed = new_text != page_text
             if block_changed:
-                page_path.write_text(new_text, encoding="utf-8")
+                write_page(page_path, new_text)
             out(
                 f"{spec.id}: {int(clip.w)}x{int(clip.h)} CSS px at scale {spec.scale}, "
                 f"{len(png)} bytes, {len(boxes)} pins; image "

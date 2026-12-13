@@ -24,8 +24,11 @@ Two guards cover the requests:
 - The response audit (`Audit`). A test-time hook on the seed's client records every
   response it receives and the seed's own frames that sent it; `pool.on_judged`
   records each judgment (`pool.expect`, `pool.send_with_retry`, `pool.best_effort`).
-  Over a fresh run with the FRR demo and the NOS lab on, and a rerun of it on a
-  population damaged so that every repair path runs, the audit fails when a
+  Over four runs (`Audited`): a fresh run with the FRR demo and the NOS lab on, a
+  rerun of it on a population damaged so that every repair path runs, and on the
+  fresh population `manual` (the manual's sample data) twice, once to book and once
+  after `_damage_manual` gives it a release, a cancel, and a repair, the audit fails
+  when a
   response reached the seed and no judge saw it, when the seed read a response's
   status, or anything httpx derives from it, before a judge saw it (every member
   of `httpx.Response` that reads the status is watched, and
@@ -33,8 +36,8 @@ Two guards cover the requests:
   one the audit does not watch), when a judge accepted a status that is neither a
   success (2xx) nor 409, when `best_effort` judged a route `pool.BEST_EFFORT_ROUTES`
   does not list (or a listed one went unjudged), and when a request site in
-  `seedtools` (a `client.<method>(` or `send_with_retry(` call) ran in neither
-  run. It covers every request the two runs send, at every call site, not one per
+  `seedtools` (a `client.<method>(` or `send_with_retry(` call) ran in none of the
+  four. It covers every request the four runs send, at every call site, not one per
   kind.
 - The walk. Every kind of request (method and route) a clean run with the labs off
   sends, and the one only a rerun sends, is failed in turn, its first request
@@ -44,10 +47,11 @@ Two guards cover the requests:
   the seed no longer sends. The walk does not cover the FRR and NOS labs' kinds;
   the audit does.
 
-No test here sleeps or reads a clock: a user-pool failure is judged by what
-`cli.main` returns once `run_full` has joined the pool's thread, and the fake
-answers a reservation ACTIVE at once, so the FRR demo's wait returns on its first
-poll.
+No test here sleeps, and no timing is judged by a clock: a user-pool failure is
+judged by what `cli.main` returns once `run_full` has joined the pool's thread, and
+the fake answers a reservation with no dynamic request ACTIVE at once, so the FRR
+demo's wait returns on its first poll. The `manual` runs replace the provisioning
+wait's sleep, and read the clock only to date the bookings they make.
 """
 
 from __future__ import annotations
@@ -663,7 +667,11 @@ def test_the_cli_docstring_lists_the_best_effort_routes_table():
 
 def _request_sites() -> list[tuple[str, int, int, str]]:
     """Every request call site in seedtools: a `client.<method>(` call or a
-    `send_with_retry(` call, as (module, first line, last line, source)."""
+    `send_with_retry(` call, as (module, first line, last line, source).
+
+    Its limit: a call on any other name than `client` (for example
+    `story.admin.get(`) is not seen as a request site; seedtools binds the httpx
+    client to a local `client` before it sends, so every site today is seen."""
     verbs = {"get", "post", "put", "patch", "delete", "request"}
     sites = []
     for path in sorted(SEEDTOOLS.glob("*.py")):

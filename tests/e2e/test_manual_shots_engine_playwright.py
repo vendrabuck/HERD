@@ -20,7 +20,8 @@ What they prove in a real Chromium:
 - the drift alarms: a pin selector that matches nothing, one that matches two
   elements, an `expect` whose state is never reached, and a missing marker each fail
   the figure with a message naming the figure and the selector, and the run goes on to
-  the next figure;
+  the next figure; so does a pin that is `display: none` or `visibility: hidden`, or a
+  hidden clip ("the element is not visible");
 - a step that would write is blocked in the browser and fails the figure naming the
   request, and the server never receives it;
 - annotate.js, unchanged, draws one ring and one numbered pin per box of a generated
@@ -91,6 +92,9 @@ body { margin: 0; font: 14px sans-serif; }
   <span class="p" id="b" style="left:200px;top:150px;width:150px;height:60px">Block</span>
   <span class="p twin" style="left:10px;top:250px;width:20px;height:20px">x</span>
   <span class="p twin" style="left:40px;top:250px;width:20px;height:20px">y</span>
+  <span class="p" id="none" style="display:none;left:80px;top:250px;width:20px;height:20px">n</span>
+  <span class="p" id="ghost" style="visibility:hidden;left:120px;top:250px;width:20px;height:20px"
+    >g</span>
 </div>
 <script>
 if (!localStorage.getItem("token")) location.href = "/login";
@@ -328,6 +332,32 @@ def test_drift_fails_the_figure_naming_it_and_the_selector(tmp_path, app, pw_bro
         'matches text="ACTIVE" within 2 s',
     ]
     assert [line.split(":", 1)[0] for line in lines] == ["page/fine"]
+
+
+def test_a_hidden_pin_fails_the_figure_and_the_next_figure_still_runs(tmp_path, app, pw_browser):
+    none = SPEC.format(extra="").replace('selector = "#b"', 'selector = "#none"')
+    ghost = SPEC.format(extra="").replace('selector = "#b"', 'selector = "#ghost"')
+    specs, manual = _setup(
+        tmp_path,
+        {"page/a-none": none, "page/b-ghost": ghost, "page/c-fine": SPEC.format(extra="")},
+        {"page": ["page/a-none", "page/b-ghost", "page/c-fine"]},
+    )
+    lines, problems = _run(specs, manual, app, pw_browser)
+    assert problems == [
+        "page/a-none: pin 2 (#none): the element is not visible",
+        "page/b-ghost: pin 2 (#ghost): the element is not visible",
+    ]
+    assert [line.split(":", 1)[0] for line in lines] == ["page/c-fine"]
+
+
+def test_a_hidden_clip_fails_the_figure(tmp_path, app, pw_browser):
+    # A CSS selector: a role selector skips a hidden element and would match nothing.
+    spec = SPEC.format(extra='css = "#dlg { visibility: hidden; }"').replace(
+        "clip = 'role=dialog[name=\"Reservation\" s]'", 'clip = "#dlg"'
+    )
+    specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
+    _, problems = _run(specs, manual, app, pw_browser, check=True)
+    assert problems == ["page/fig: clip (#dlg): the element is not visible"]
 
 
 def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_browser):
