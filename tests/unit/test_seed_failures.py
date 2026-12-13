@@ -24,8 +24,11 @@ Two guards cover the requests:
 - The response audit (`Audit`). A test-time hook on the seed's client records every
   response it receives and the seed's own frames that sent it; `pool.on_judged`
   records each judgment (`pool.expect`, `pool.send_with_retry`, `pool.best_effort`).
-  Over a fresh run with the FRR demo and the NOS lab on, and a rerun of it on a
-  population damaged so that every repair path runs, the audit fails when a
+  Over four runs (`Audited`): a fresh run with the FRR demo and the NOS lab on, a
+  rerun of it on a population damaged so that every repair path runs, and on the
+  fresh population `manual` (the manual's sample data) twice, once to book and once
+  after `_damage_manual` gives it a release, a cancel, and a repair, the audit fails
+  when a
   response reached the seed and no judge saw it, when the seed read a response's
   status, or anything httpx derives from it, before a judge saw it (every member
   of `httpx.Response` that reads the status is watched, and
@@ -33,8 +36,8 @@ Two guards cover the requests:
   one the audit does not watch), when a judge accepted a status that is neither a
   success (2xx) nor 409, when `best_effort` judged a route `pool.BEST_EFFORT_ROUTES`
   does not list (or a listed one went unjudged), and when a request site in
-  `seedtools` (a `client.<method>(` or `send_with_retry(` call) ran in neither
-  run. It covers every request the two runs send, at every call site, not one per
+  `seedtools` (a `client.<method>(` or `send_with_retry(` call) ran in none of the
+  four. It covers every request the four runs send, at every call site, not one per
   kind.
 - The walk. Every kind of request (method and route) a clean run with the labs off
   sends, and the one only a rerun sends, is failed in turn, its first request
@@ -44,10 +47,11 @@ Two guards cover the requests:
   the seed no longer sends. The walk does not cover the FRR and NOS labs' kinds;
   the audit does.
 
-No test here sleeps or reads a clock: a user-pool failure is judged by what
-`cli.main` returns once `run_full` has joined the pool's thread, and the fake
-answers a reservation ACTIVE at once, so the FRR demo's wait returns on its first
-poll.
+No test here sleeps, and no timing is judged by a clock: a user-pool failure is
+judged by what `cli.main` returns once `run_full` has joined the pool's thread, and
+the fake answers a reservation with no dynamic request ACTIVE at once, so the FRR
+demo's wait returns on its first poll. The `manual` runs replace the provisioning
+wait's sleep, and read the clock only to date the bookings they make.
 """
 
 from __future__ import annotations
@@ -66,7 +70,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from seedtools import cabling, catalog, cli, groups, inventory, pool, topologies, users
+from seedtools import cabling, catalog, cli, groups, inventory, manual, pool, topologies, users
 from seedtools import client as seed_client
 from seedtools import drivers as seed_drivers
 from seedtools.pool import SeedRequestError, failure_line, route_of
@@ -142,12 +146,28 @@ def _connect_to(stack: FakeStack, audit: Audit | None = None):
     return connect
 
 
+def _connect_account_to(stack: FakeStack, audit: Audit | None = None):
+    """`cli.connect_account` for the fake: the same sign-in, on the fake's client."""
+
+    def connect_account(username: str) -> httpx.Client:
+        account = next(a for a in cli.SEED_USERS if a["username"] == username)
+        client = stack.client()
+        if audit is not None:
+            client.event_hooks = {"request": [], "response": [audit.received]}
+        token = seed_client.login_as(client, account["email"], account["password"], username)
+        client.headers["Authorization"] = f"Bearer {token}"
+        return client
+
+    return connect_account
+
+
 def _main(
     stack: FakeStack, patch, argv: list[str] | None = None, audit: Audit | None = None
 ) -> tuple[int, str, str]:
     """`python -m seedtools <argv>` (`full` by default) against `stack`: (exit code,
     stdout, stderr)."""
     patch.setattr(cli, "connect", _connect_to(stack, audit))
+    patch.setattr(cli, "connect_account", _connect_account_to(stack, audit))
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         code = cli.main(argv or ["full"])
@@ -466,7 +486,9 @@ class Audited:
     """A fresh run with the FRR demo and the NOS lab on, then a rerun of it on a
     population damaged so that every repair path runs, under one Audit. The
     damage is all of a kind the rerun must repair, so it must end with the fresh
-    run's population again."""
+    run's population again. Then, on the fresh population, `manual` (the manual's
+    sample data) runs twice under the same Audit: once to book, and once after
+    `_damage_manual`, so its release, cancel, and repair paths run too."""
 
     def __init__(self) -> None:
         self.audit = Audit()
@@ -481,6 +503,10 @@ class Audited:
             self.damage = _damage(self.damaged)
             self.rerun = _main(self.damaged, patch, audit=self.audit)
             self.rerun_state = self.damaged.state()
+            patch.setattr(manual, "_sleep", lambda seconds: None)
+            self.manual_fresh = _main(stack, patch, ["manual"], audit=self.audit)
+            self.manual_damage = _damage_manual(stack)
+            self.manual_rerun = _main(stack, patch, ["manual"], audit=self.audit)
 
 
 def _device_id(stack: FakeStack, name: str) -> str:
@@ -519,13 +545,29 @@ def _damage(stack: FakeStack) -> list[str]:
     ]
 
 
+def _damage_manual(stack: FakeStack) -> list[str]:
+    """Give `manual`'s rerun a release, a cancel, and a repair to make."""
+    (booked,) = stack.reservations_with_purpose(manual.PURPOSE)
+    booked["purpose_category"] = None
+    near_end = dict(booked, id=stack.new_id(), end_time=manual.utc_now().isoformat())
+    stale = dict(booked, id=stack.new_id(), status="PENDING_PROVISION")
+    stack.reservations.update({near_end["id"]: near_end, stale["id"]: stale})
+    return ["the sample's purpose category", "a sample ending now", "a stale sample booking"]
+
+
 @pytest.fixture(scope="module")
 def audited(small_catalog) -> Audited:
     return Audited()
 
 
 def test_the_audited_runs_finish_and_the_rerun_repairs_every_damaged_row(audited):
-    assert [code for code, _out, _err in (audited.fresh, audited.rerun)] == [0, 0]
+    runs = (audited.fresh, audited.rerun, audited.manual_fresh, audited.manual_rerun)
+    assert [code for code, _out, _err in runs] == [0, 0, 0, 0], [err for *_, err in runs]
+    assert "reservation-detail: created reservation" in audited.manual_fresh[1]
+    manual_rerun = audited.manual_rerun[1]
+    assert "reservation-detail: reused reservation" in manual_rerun, audited.manual_damage
+    for line in ("Released reservation", "Cancelled reservation", "Set the purpose category"):
+        assert line in manual_rerun, line
     assert "Cancelled stale reservation" in audited.rerun[1]
     assert "Restored the admin role on 1 existing seed admin(s)" in audited.rerun[1]
     assert audited.rerun_state == audited.fresh_state, audited.damage
@@ -625,7 +667,11 @@ def test_the_cli_docstring_lists_the_best_effort_routes_table():
 
 def _request_sites() -> list[tuple[str, int, int, str]]:
     """Every request call site in seedtools: a `client.<method>(` call or a
-    `send_with_retry(` call, as (module, first line, last line, source)."""
+    `send_with_retry(` call, as (module, first line, last line, source).
+
+    Its limit: a call on any other name than `client` (for example
+    `story.admin.get(`) is not seen as a request site; seedtools binds the httpx
+    client to a local `client` before it sends, so every site today is seen."""
     verbs = {"get", "post", "put", "patch", "delete", "request"}
     sites = []
     for path in sorted(SEEDTOOLS.glob("*.py")):

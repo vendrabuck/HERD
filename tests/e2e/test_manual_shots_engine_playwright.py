@@ -1,0 +1,444 @@
+"""The manual screenshot tool's browser half, and annotate.js on its figures, with no stack.
+
+`scripts/manual_shots.py` signs in, runs a figure's read-only steps, measures the clip and
+the pins, takes the screenshot, and rewrites the figure's block; `make
+manual-screenshots-check` runs it against a seeded HERD stack. These tests run the same
+code against a small fake app this module serves itself on a free 127.0.0.1 port (a
+login form that answers `POST /api/auth/login`, and a page whose dialog opens after a
+slow read, laid out at fixed pixels so every percent is known), so a run of this file
+alone sends nothing to any stack: the conftest's session-scoped autouse
+`_ensure_config_seeded` is overridden here by a fixture of the same name that does
+nothing, as in `test_manual_search_playwright.py`.
+
+What they prove in a real Chromium:
+
+- write mode writes the PNG (its pixel size is the clip times the scale) and the block,
+  with each pin's box at the exact percent of the clip; a second run changes nothing,
+  byte for byte, and says so;
+- check mode reaches the same state and writes nothing;
+- each account signs in once per run, however many figures it takes;
+- the drift alarms: a pin selector that matches nothing, one that matches two
+  elements, an `expect` whose state is never reached, and a missing marker each fail
+  the figure with a message naming the figure and the selector, and the run goes on to
+  the next figure; so does a pin that is `display: none` or `visibility: hidden`, or a
+  hidden clip ("the element is not visible");
+- a step that would write is blocked in the browser and fails the figure naming the
+  request, and the server never receives it;
+- annotate.js, unchanged, draws one ring and one numbered pin per box of a generated
+  block, each ring around its box by the ring's padding: before the image has loaded
+  (the image is held back by the server), after it loads, and after the window is
+  resized to a narrower width.
+"""
+
+import http.server
+import importlib.util
+import json
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "manual_shots.py"
+ASSETS = REPO_ROOT / "docs" / "manual" / "assets"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("manual_shots", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["manual_shots"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ms = _load()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_config_seeded():
+    """Shadow tests/e2e/conftest.py's fixture of this name for this module only.
+
+    That fixture seeds a running stack's config service; these tests use no stack, so
+    for them it does nothing.
+    """
+    yield
+
+
+LOGIN_PAGE = """<!doctype html><html><body>
+<form id="f"><input id="login-email"><input id="login-password" type="password"
+placeholder="password"><button type="submit">Sign in</button></form>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const r = await fetch("/api/auth/login", {method: "POST", body: "{}"});
+  if (r.ok) { localStorage.setItem("token", "t"); location.href = "/topology"; }
+});
+</script></body></html>"""
+
+# The dialog sits at x 100, y 100, 400 by 300 CSS px; its pins at known places.
+FIGURE_PAGE = """<!doctype html><html><head><style>
+body { margin: 0; font: 14px sans-serif; }
+#dlg { display: none; position: absolute; left: 100px; top: 100px; width: 400px;
+       height: 300px; background: #fff; border: 0; outline: 1px solid #ccc; }
+.p { position: absolute; margin: 0; padding: 0; border: 0; background: #dbeafe; }
+</style></head><body>
+<button id="open" style="position:absolute;left:0;top:0">Open</button>
+<button id="save" style="position:absolute;left:0;top:30px">Save</button>
+<div id="dlg" role="dialog" aria-label="Reservation">
+  <button class="p" id="a" style="left:20px;top:30px;width:100px;height:40px">Details</button>
+  <span class="p" id="b" style="left:200px;top:150px;width:150px;height:60px">Block</span>
+  <span class="p twin" style="left:10px;top:250px;width:20px;height:20px">x</span>
+  <span class="p twin" style="left:40px;top:250px;width:20px;height:20px">y</span>
+  <span class="p" id="none" style="display:none;left:80px;top:250px;width:20px;height:20px">n</span>
+  <span class="p" id="ghost" style="visibility:hidden;left:120px;top:250px;width:20px;height:20px"
+    >g</span>
+</div>
+<script>
+if (!localStorage.getItem("token")) location.href = "/login";
+document.getElementById("open").addEventListener("click", async () => {
+  await fetch("/api/slow");
+  document.getElementById("dlg").style.display = "block";
+});
+document.getElementById("save").addEventListener("click", () => {
+  fetch("/api/thing", {method: "PUT", body: "{}"}).catch(() => {});
+});
+</script></body></html>"""
+
+
+class _App(http.server.BaseHTTPRequestHandler):
+    seen: list = []
+    hold_png = threading.Event()
+
+    def log_message(self, format, *args):  # noqa: A002 - the base class's signature
+        pass
+
+    def _send(self, body: bytes, kind: str = "text/html", status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802 - the base class's name
+        self.seen.append(("GET", self.path))
+        path = self.path.split("?", 1)[0]
+        if path == "/login":
+            self._send(LOGIN_PAGE.encode())
+        elif path == "/topology":
+            self._send(b"<!doctype html><p>topology</p>")
+        elif path == "/figure":
+            self._send(FIGURE_PAGE.encode())
+        elif path == "/api/slow":
+            time.sleep(0.4)
+            self._send(b"{}", "application/json")
+        elif path.startswith("/manual/"):
+            self._manual(path.removeprefix("/manual/"))
+        else:
+            self._send(b"not found", status=404)
+
+    def _manual(self, rel: str) -> None:
+        root = self.server.manual_root
+        target = (root / rel).resolve()
+        if root.resolve() not in target.parents or not target.is_file():
+            self._send(b"not found", status=404)
+            return
+        if target.suffix == ".png":
+            self.hold_png.wait(10)
+        kinds = {".css": "text/css", ".js": "text/javascript", ".png": "image/png"}
+        self._send(target.read_bytes(), kinds.get(target.suffix, "text/html"))
+
+    def do_POST(self):  # noqa: N802
+        self.seen.append(("POST", self.path))
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path == "/api/auth/login":
+            self._send(json.dumps({"access_token": "t"}).encode(), "application/json")
+        else:
+            self._send(b"{}", "application/json")
+
+    def do_PUT(self):  # noqa: N802
+        self.seen.append(("PUT", self.path))
+        self._send(b"{}", "application/json")
+
+
+@pytest.fixture
+def app(tmp_path):
+    _App.seen = []
+    _App.hold_png.set()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _App)
+    server.manual_root = tmp_path / "manual"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        _App.hold_png.set()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def _short_timeouts(monkeypatch):
+    monkeypatch.setattr(ms._Run, "STEP_TIMEOUT_MS", 2000)
+
+
+SPEC = """
+alt = "A dialog."
+user = "user2"
+route = "/figure"
+clip = 'role=dialog[name="Reservation" s]'
+viewport = [800, 600]
+margin = 20
+{extra}
+[[steps]]
+action = "click"
+selector = "#open"
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Reservation" s]'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Details" s]'
+side = "t"
+arrow = true
+pad = 2
+
+[[pins]]
+n = 2
+selector = "#b"
+side = "r"
+color = "blue"
+"""
+
+PAGE = """<!doctype html><html><head>
+<link rel="stylesheet" href="assets/manual.css" /><link rel="stylesheet" href="assets/app.css" />
+</head><body><main class="main" style="max-width:{width}px">
+<figure class="shot">
+  <div class="shot-frame">
+    {markers}
+  </div>
+  <p class="shotcap">Caption.</p>
+</figure>
+</main><script src="assets/annotate.js"></script></body></html>
+"""
+
+
+def _setup(tmp_path, specs: dict[str, str], pages: dict[str, list[str]], width: int = 900):
+    spec_dir = tmp_path / "specs"
+    for figure_id, text in specs.items():
+        path = spec_dir / f"{figure_id}.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    manual = tmp_path / "manual"
+    (manual / "assets").mkdir(parents=True)
+    for name in ("manual.css", "app.css", "annotate.js"):
+        shutil.copy(ASSETS / name, manual / "assets" / name)
+    for page, ids in pages.items():
+        marks = "\n    ".join(f"{a}\n    {b}" for a, b in map(ms.markers, ids))
+        (manual / f"{page}.html").write_text(PAGE.format(width=width, markers=marks))
+    return ms.load_specs(spec_dir), manual
+
+
+def _run(specs, manual, app, pw_browser, check=False):
+    lines: list[str] = []
+    problems = ms.run(specs, app, manual, check, lines.append, pw_browser)
+    return lines, problems
+
+
+def test_write_mode_writes_the_image_and_exact_pins_and_a_rerun_changes_nothing(
+    tmp_path, app, pw_browser
+):
+    specs, manual = _setup(tmp_path, {"page/fig": SPEC.format(extra="")}, {"page": ["page/fig"]})
+    lines, problems = _run(specs, manual, app, pw_browser)
+    assert problems == []
+    assert lines == [
+        "page/fig: 440x340 CSS px at scale 2, "
+        f"{(manual / 'assets/shots/page/fig.png').stat().st_size} bytes, 2 pins; "
+        "image updated, block updated"
+    ]
+    png = (manual / "assets/shots/page/fig.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    # The IHDR chunk: width and height in device pixels, the clip times the scale.
+    assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (880, 680)
+    page = (manual / "page.html").read_text()
+    # Clip: x 80 to 520, y 80 to 420. Pin 1 at (120, 130) 100x40; pin 2 at (300, 250) 150x60.
+    assert (
+        '<span class="shot-pin" style="left:9.09%;top:14.71%;width:22.73%;height:11.76%" '
+        'data-anno="1" data-anno-pin="t" data-anno-pad="2" data-anno-arrow aria-hidden="true">'
+    ) in page
+    assert (
+        '<span class="shot-pin" style="left:50%;top:50%;width:34.09%;height:17.65%" '
+        'data-anno="2" data-anno-pin="r" data-anno-color="blue" aria-hidden="true">'
+    ) in page
+    assert 'width="440" height="340" alt="A dialog."' in page
+
+    lines, problems = _run(specs, manual, app, pw_browser)
+    assert problems == []
+    assert lines[0].endswith("image unchanged, block unchanged")
+    assert (manual / "page.html").read_text() == page
+    assert (manual / "assets/shots/page/fig.png").read_bytes() == png
+
+
+def test_check_mode_reaches_the_state_and_writes_nothing(tmp_path, app, pw_browser):
+    specs, manual = _setup(tmp_path, {"page/fig": SPEC.format(extra="")}, {"page": ["page/fig"]})
+    before = (manual / "page.html").read_text()
+    lines, problems = _run(specs, manual, app, pw_browser, check=True)
+    assert (lines, problems) == (["page/fig: ok (2 pins found, as user2)"], [])
+    assert (manual / "page.html").read_text() == before
+    assert not (manual / "assets" / "shots").exists()
+
+
+def test_an_account_signs_in_once_for_all_its_figures(tmp_path, app, pw_browser):
+    specs, manual = _setup(
+        tmp_path,
+        {"page/one": SPEC.format(extra=""), "page/two": SPEC.format(extra="")},
+        {"page": ["page/one", "page/two"]},
+    )
+    _, problems = _run(specs, manual, app, pw_browser, check=True)
+    assert problems == []
+    assert _App.seen.count(("POST", "/api/auth/login")) == 1
+
+
+def test_drift_fails_the_figure_naming_it_and_the_selector(tmp_path, app, pw_browser):
+    missing = SPEC.format(extra="").replace('selector = "#b"', 'selector = "#gone"')
+    twins = SPEC.format(extra="").replace('selector = "#b"', 'selector = ".twin"')
+    unreached = SPEC.format(extra="").replace(
+        "selector = 'role=dialog[name=\"Reservation\" s]'\n\n[[pins]]",
+        "selector = 'text=\"ACTIVE\"'\n\n[[pins]]",
+    )
+    specs, manual = _setup(
+        tmp_path,
+        {
+            "page/missing": missing,
+            "page/twins": twins,
+            "page/unreached": unreached,
+            "page/nomarker": SPEC.format(extra=""),
+            "page/fine": SPEC.format(extra=""),
+        },
+        {"page": ["page/missing", "page/twins", "page/unreached", "page/fine"]},
+    )
+    lines, problems = _run(specs, manual, app, pw_browser)
+    label = str(manual / "page.html")
+    assert problems == [
+        "page/missing: pin 2: no element matches #gone within 2 s",
+        f"page/nomarker: {label} has no start marker {ms.markers('page/nomarker')[0]}; put "
+        "the start and end markers inside the figure's shot-frame",
+        "page/twins: pin 2: .twin matches 2 elements; it must match one",
+        "page/unreached: step 2 (expect): the state is not reached: nothing visible "
+        'matches text="ACTIVE" within 2 s',
+    ]
+    assert [line.split(":", 1)[0] for line in lines] == ["page/fine"]
+
+
+def test_a_hidden_pin_fails_the_figure_and_the_next_figure_still_runs(tmp_path, app, pw_browser):
+    none = SPEC.format(extra="").replace('selector = "#b"', 'selector = "#none"')
+    ghost = SPEC.format(extra="").replace('selector = "#b"', 'selector = "#ghost"')
+    specs, manual = _setup(
+        tmp_path,
+        {"page/a-none": none, "page/b-ghost": ghost, "page/c-fine": SPEC.format(extra="")},
+        {"page": ["page/a-none", "page/b-ghost", "page/c-fine"]},
+    )
+    lines, problems = _run(specs, manual, app, pw_browser)
+    assert problems == [
+        "page/a-none: pin 2 (#none): the element is not visible",
+        "page/b-ghost: pin 2 (#ghost): the element is not visible",
+    ]
+    assert [line.split(":", 1)[0] for line in lines] == ["page/c-fine"]
+
+
+def test_a_hidden_clip_fails_the_figure(tmp_path, app, pw_browser):
+    # A CSS selector: a role selector skips a hidden element and would match nothing.
+    spec = SPEC.format(extra='css = "#dlg { visibility: hidden; }"').replace(
+        "clip = 'role=dialog[name=\"Reservation\" s]'", 'clip = "#dlg"'
+    )
+    specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
+    _, problems = _run(specs, manual, app, pw_browser, check=True)
+    assert problems == ["page/fig: clip (#dlg): the element is not visible"]
+
+
+def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_browser):
+    spec = SPEC.format(extra="").replace(
+        '[[steps]]\naction = "click"\nselector = "#open"',
+        '[[steps]]\naction = "click"\nselector = "#save"\n\n'
+        '[[steps]]\naction = "click"\nselector = "#open"',
+    )
+    specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
+    _, problems = _run(specs, manual, app, pw_browser)
+    assert problems == [
+        f"page/fig: the page tried to write (PUT {app}/api/thing); a capture is read-only, "
+        "so a step must not save, and the request was blocked"
+    ]
+    assert ("PUT", "/api/thing") not in _App.seen
+
+
+def _rings(page) -> list[dict]:
+    """Each pin box's rect and the ring and pin annotate.js drew for it, stage-relative."""
+    return page.evaluate(
+        """() => {
+      const stage = document.querySelector('.shot-stage');
+      const s = stage.getBoundingClientRect();
+      const rings = [...stage.querySelectorAll('svg.anno-layer rect')];
+      const pins = [...stage.querySelectorAll('.anno-pin')];
+      return [...stage.querySelectorAll('.shot-pin')].map((el, i) => {
+        const r = el.getBoundingClientRect();
+        const ring = rings[i];
+        return {
+          n: el.dataset.anno, pad: Number(el.dataset.annoPad || 7),
+          box: [r.left - s.left, r.top - s.top, r.width, r.height],
+          ring: ring && ['x', 'y', 'width', 'height'].map(a => Number(ring.getAttribute(a))),
+          pin: pins[i] && pins[i].textContent,
+          stage: [s.width, s.height],
+        };
+      });
+    }"""
+    )
+
+
+def _assert_rings_fit(rings: list[dict], width: float) -> None:
+    assert [r["n"] for r in rings] == ["1", "2"]
+    for r in rings:
+        assert r["pin"] == r["n"]
+        x, y, w, h = r["box"]
+        pad = r["pad"]
+        assert r["ring"] == pytest.approx([x - pad, y - pad, w + 2 * pad, h + 2 * pad], abs=0.6)
+        assert r["stage"][0] == pytest.approx(width, abs=1)
+    # Pin 2's box is the clip's middle: half the stage across and down.
+    x, y, _, _ = rings[1]["box"]
+    assert (x, y) == pytest.approx((rings[1]["stage"][0] / 2, rings[1]["stage"][1] / 2), abs=0.6)
+
+
+def test_annotate_rings_the_boxes_before_and_after_the_image_loads_and_on_resize(
+    tmp_path, app, pw_browser
+):
+    specs, manual = _setup(
+        tmp_path, {"page/fig": SPEC.format(extra="")}, {"page": ["page/fig"]}, width=660
+    )
+    _, problems = _run(specs, manual, app, pw_browser)
+    assert problems == []
+    _App.hold_png.clear()
+    context = pw_browser.new_context(viewport={"width": 1000, "height": 900})
+    try:
+        page = context.new_page()
+        page.goto(f"{app}/manual/page.html", wait_until="domcontentloaded")
+        page.wait_for_function("document.querySelectorAll('.anno-pin').length === 2")
+        assert page.evaluate("document.querySelector('.shot-real img').complete") is False
+        # 660 px wide main; the frame's 1 px border on each side leaves 658 for the stage.
+        _assert_rings_fit(_rings(page), 658)
+        _App.hold_png.set()
+        page.wait_for_function("document.querySelector('.shot-real img').complete")
+        page.wait_for_timeout(200)
+        _assert_rings_fit(_rings(page), 658)
+        page.evaluate("document.querySelector('main').style.maxWidth = '400px'")
+        page.set_viewport_size({"width": 700, "height": 900})
+        page.wait_for_function(
+            "Math.abs(Number(document.querySelector('svg.anno-layer').getAttribute('width'))"
+            " - 398) < 1"
+        )
+        _assert_rings_fit(_rings(page), 398)
+    finally:
+        _App.hold_png.set()
+        context.close()
