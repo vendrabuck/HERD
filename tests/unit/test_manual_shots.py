@@ -7,10 +7,18 @@ each edge, a plain pin at each side, and the refusal of a mark that would leave 
 clip, of a zero-size element, of one partly or wholly outside the clip, and of a block
 with a corner side); the generated block (the `.shot-stage` and the full-size link);
 the marker rewrite, its idempotence, its line ends, and its refusals; the orphan-marker
-scan; the read-only request rule, the route guard that applies it, and the failure of a
-figure whose page tried a write; the not-visible refusal for a clip or pin, on fake
-locators; the account lookup; and the wiring (lint lists, the Makefile targets, every
-committed spec parses and names a manual page). These run in per-PR CI, so the guard
+scan; the step kinds (`fill`, `select`, `drag`, `upload`, `click` with `modifiers`, a
+signed-out `user = "none"`) and their refusals, word for word, an upload file outside
+its spec's folder included, the bytes an upload hands the page, and the drag's points
+and their viewport refusal; the request rule (the allowlists pinned as they are, each
+read-only POST at its exact path and every near miss of it refused, the device import
+only as an exact dry run and every other spelling refused), the route guard that
+applies it on fake routes (a read continues, an allowed POST is sent with no redirect
+followed, a redirect answer is aborted and recorded, a request that gets no answer is
+aborted unrecorded), and the failure of a figure whose page tried a write; the
+not-visible refusal for a clip or pin, on fake locators; the account lookup; and the
+wiring (lint lists, the Makefile targets, every committed spec parses and names a manual
+page). These run in per-PR CI, so the guard
 is pinned there. The browser half (signing in, running steps, measuring, the
 screenshot) is exercised without a HERD stack by
 `tests/e2e/test_manual_shots_engine_playwright.py`, which runs in the nightly and the
@@ -165,7 +173,7 @@ def test_margin_takes_one_number_or_four():
         (
             ('action = "click"', 'action = "submit"'),
             "user-reservations/detail-modal: step 1: unknown action 'submit'; known "
-            "actions: click, expect, goto, hover, press",
+            "actions: click, drag, expect, fill, goto, hover, press, select, upload",
         ),
         (
             ('selector = "#open"', 'route = "/x"'),
@@ -288,6 +296,270 @@ def test_load_specs_names_the_file_of_a_bad_spec(tmp_path):
     with pytest.raises(ms.SpecError) as info:
         ms.load_specs(tmp_path)
     assert str(info.value).startswith(f"{bad}: pin 2: side 'x'")
+
+
+# --- the step kinds: fill, select, drag, upload, click with modifiers, signed out ---------
+
+
+def _with_steps(steps: str) -> str:
+    """GOOD with its one step replaced by `steps` (TOML [[steps]] tables)."""
+    return GOOD.replace('[[steps]]\naction = "click"\nselector = "#open"\n', steps)
+
+
+def test_the_new_step_kinds_parse(tmp_path):
+    page = tmp_path / "quickstart"
+    page.mkdir()
+    (page / "sample.csv").write_text("name\nx\n")
+    (page / "fig.toml").write_text(
+        _with_steps(
+            '[[steps]]\naction = "fill"\nselector = "#q"\ntext = "HA pair"\n\n'
+            '[[steps]]\naction = "select"\nselector = "#kind"\noption = "Physical"\n\n'
+            '[[steps]]\naction = "drag"\nselector = "#card"\nto = "#pane"\n\n'
+            '[[steps]]\naction = "drag"\nselector = "#card"\nto = "#pane"\noffset = [40, -5]\n\n'
+            '[[steps]]\naction = "drag"\nselector = "#node"\noffset = [-120, 0]\n\n'
+            '[[steps]]\naction = "click"\nselector = "#b"\nmodifiers = ["Control", "Shift"]\n\n'
+            '[[steps]]\naction = "click"\nselector = "#next"\nuntil = "#row"\n'
+            'modifiers = ["Alt"]\n\n'
+            '[[steps]]\naction = "upload"\nselector = "#bulk-file"\nfile = "sample.csv"\n'
+        )
+    )
+    (spec,) = ms.load_specs(tmp_path)
+    assert spec.steps == (
+        ms.Step(action="fill", selector="#q", text="HA pair"),
+        ms.Step(action="select", selector="#kind", option="Physical"),
+        ms.Step(action="drag", selector="#card", to="#pane"),
+        ms.Step(action="drag", selector="#card", to="#pane", offset=(40, -5)),
+        ms.Step(action="drag", selector="#node", offset=(-120, 0)),
+        ms.Step(action="click", selector="#b", modifiers=("Control", "Shift")),
+        ms.Step(action="click", selector="#next", until="#row", modifiers=("Alt",)),
+        ms.Step(action="upload", selector="#bulk-file", file=(page / "sample.csv").resolve()),
+    )
+
+
+@pytest.mark.parametrize(
+    ("steps", "message"),
+    [
+        (
+            '[[steps]]\naction = "fill"\nselector = "#q"\n',
+            'step 1 (fill): needs "text"',
+        ),
+        (
+            '[[steps]]\naction = "fill"\nselector = "#q"\ntext = " "\n',
+            'step 1 (fill): "text" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "fill"\nselector = "#q"\ntext = 3\n',
+            'step 1 (fill): "text" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "select"\nselector = "#q"\n',
+            'step 1 (select): needs "option"',
+        ),
+        (
+            '[[steps]]\naction = "select"\nselector = "#q"\noption = "a"\ntext = "b"\n',
+            'step 1 (select): "text" does not apply to select',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\n',
+            'step 1 (drag): needs "to", "offset", or both',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\noffset = [1]\n',
+            'step 1 (drag): "offset" must be [x, y], whole CSS pixels from -4000 to 4000',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\noffset = [1.5, 2]\n',
+            'step 1 (drag): "offset" must be [x, y], whole CSS pixels from -4000 to 4000',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\noffset = [4001, 0]\n',
+            'step 1 (drag): "offset" must be [x, y], whole CSS pixels from -4000 to 4000',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\noffset = [true, 0]\n',
+            'step 1 (drag): "offset" must be [x, y], whole CSS pixels from -4000 to 4000',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#card"\nto = ""\n',
+            'step 1 (drag): "to" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\nto = "#c"\n',
+            'step 1 (click): "to" does not apply to click',
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\noffset = [1, 1]\n',
+            'step 1 (click): "offset" does not apply to click',
+        ),
+        (
+            '[[steps]]\naction = "hover"\nselector = "#b"\nmodifiers = ["Shift"]\n',
+            'step 1 (hover): "modifiers" does not apply to hover',
+        ),
+        (
+            '[[steps]]\naction = "drag"\nselector = "#b"\noffset = [1, 1]\nmodifiers = ["Shift"]\n',
+            'step 1 (drag): "modifiers" does not apply to drag',
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\nmodifiers = ["Ctrl"]\n',
+            'step 1 (click): "modifiers" must be a list of distinct keys from Alt, Control, '
+            "Meta, Shift",
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\nmodifiers = []\n',
+            'step 1 (click): "modifiers" must be a list of distinct keys from Alt, Control, '
+            "Meta, Shift",
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\nmodifiers = ["Shift", "Shift"]\n',
+            'step 1 (click): "modifiers" must be a list of distinct keys from Alt, Control, '
+            "Meta, Shift",
+        ),
+        (
+            '[[steps]]\naction = "click"\nselector = "#b"\nmodifiers = "Shift"\n',
+            'step 1 (click): "modifiers" must be a list of distinct keys from Alt, Control, '
+            "Meta, Shift",
+        ),
+        (
+            '[[steps]]\naction = "upload"\nselector = "#f"\n',
+            'step 1 (upload): needs "file"',
+        ),
+        (
+            '[[steps]]\naction = "fill"\nselector = "#q"\ntext = "a"\nfile = "x.csv"\n',
+            'step 1 (fill): "file" does not apply to fill',
+        ),
+    ],
+)
+def test_a_bad_new_step_is_refused_with_its_message(steps, message):
+    assert refused(_with_steps(steps)) == f"user-reservations/detail-modal: {message}"
+
+
+OUTSIDE = '"file" must be a relative path inside the spec\'s folder, with no ..'
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("../escape.csv", OUTSIDE),
+        ("sub/../../escape.csv", OUTSIDE),
+        ("/etc/hostname", OUTSIDE),
+        ("sub\\x.csv", OUTSIDE),
+        ("missing.csv", "\"file\" 'missing.csv' is not a file in {folder}"),
+        ("sub", "\"file\" 'sub' is not a file in {folder}"),
+        ("link.csv", "\"file\" 'link.csv' is not a file in {folder}"),
+    ],
+)
+def test_an_upload_file_outside_the_spec_folder_or_missing_is_refused(tmp_path, name, message):
+    page = tmp_path / "quickstart"
+    (page / "sub").mkdir(parents=True)
+    (tmp_path / "escape.csv").write_text("x")
+    # A link inside the folder that points outside it is refused too.
+    (page / "link.csv").symlink_to(tmp_path / "escape.csv")
+    path = page / "fig.toml"
+    path.write_text(
+        _with_steps(f'[[steps]]\naction = "upload"\nselector = "#f"\nfile = {name!r}\n')
+    )
+    with pytest.raises(ms.SpecError) as info:
+        ms.load_specs(tmp_path)
+    assert str(info.value) == f"{path}: step 1 (upload): " + message.format(folder=page)
+
+
+def test_an_upload_file_without_a_spec_path_is_looked_up_in_the_page_spec_folder():
+    # parse_spec with no path resolves the file under scripts/manual_shot_specs/<page>.
+    with pytest.raises(ms.SpecError) as info:
+        parse(_with_steps('[[steps]]\naction = "upload"\nselector = "#f"\nfile = "none.csv"\n'))
+    assert str(info.value) == (
+        "user-reservations/detail-modal: step 1 (upload): \"file\" 'none.csv' is not a file in "
+        f"{ms.SPEC_DIR / 'user-reservations'}"
+    )
+
+
+def test_upload_payload_hands_the_page_the_file_bytes_name_and_type(tmp_path):
+    csv = tmp_path / "devices.csv"
+    csv.write_bytes(b"name,template_name\r\nA,B\r\n")
+    assert ms.upload_payload(csv) == {
+        "name": "devices.csv",
+        "mimeType": "text/csv",
+        "buffer": b"name,template_name\r\nA,B\r\n",
+    }
+    blob = tmp_path / "blob.zzunknown"
+    blob.write_bytes(b"\x00")
+    assert ms.upload_payload(blob)["mimeType"] == "application/octet-stream"
+
+
+def test_a_signed_out_figure_parses_and_signs_in_as_no_one():
+    spec = parse(GOOD.replace('"user2"', '"none"'))
+    assert spec.user == ms.SIGNED_OUT == "none"
+    # No browser is needed: a signed-out figure never signs in.
+    assert ms._Run(None, "https://h", check=True).session(spec) is None
+
+
+@pytest.mark.parametrize("user", ["None", "nobody", "", "anonymous"])
+def test_only_the_exact_word_none_is_signed_out(user):
+    message = refused(GOOD.replace('"user2"', f'"{user}"'))
+    if user:
+        assert message.startswith(
+            f"user-reservations/detail-modal: user {user!r} is not a seeded account"
+        )
+    else:
+        assert message == 'user-reservations/detail-modal: "user" must be a non-empty string'
+
+
+# --- drag geometry ------------------------------------------------------------------------
+
+SOURCE = ms.Box(10, 20, 100, 40)  # centre (60, 40)
+TARGET = ms.Box(300, 200, 400, 300)  # centre (500, 350)
+
+
+def test_a_drag_starts_at_the_source_centre_and_drops_on_the_target_centre():
+    assert ms.drag_points(SOURCE, TARGET, None, (1000, 800)) == ((60, 40), (500, 350))
+
+
+def test_a_drag_offset_with_a_target_is_from_the_target_top_left():
+    assert ms.drag_points(SOURCE, TARGET, (25, -10), (1000, 800)) == ((60, 40), (325, 190))
+
+
+def test_a_drag_offset_alone_is_from_the_start():
+    assert ms.drag_points(SOURCE, None, (-30, 100), (1000, 800)) == ((60, 40), (30, 140))
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "offset", "message"),
+    [
+        (
+            SOURCE,
+            None,
+            (940, 0),
+            "the drag's drop point, x 1000 and y 40, lies outside the 1000x800 viewport",
+        ),
+        (
+            SOURCE,
+            None,
+            (0, -40.5),
+            "the drag's drop point, x 60 and y -0.5, lies outside the 1000x800 viewport",
+        ),
+        (
+            ms.Box(-100, 20, 100, 40),
+            TARGET,
+            None,
+            "the drag's start point, x -50 and y 40, lies outside the 1000x800 viewport",
+        ),
+        (
+            SOURCE,
+            ms.Box(900, 700, 300, 300),
+            None,
+            "the drag's drop point, x 1050 and y 850, lies outside the 1000x800 viewport",
+        ),
+    ],
+)
+def test_a_drag_point_outside_the_viewport_is_refused(source, target, offset, message):
+    with pytest.raises(ms.ShotError) as info:
+        ms.drag_points(source, target, offset, (1000, 800))
+    assert str(info.value) == message
+
+
+def test_a_drag_point_on_the_last_pixel_is_taken():
+    assert ms.drag_points(SOURCE, None, (939.5, 759.5), (1000, 800))[1] == (999.5, 799.5)
+    assert ms.drag_points(SOURCE, None, (-60, -40), (1000, 800))[1] == (0, 0)
 
 
 # --- geometry ----------------------------------------------------------------------------
@@ -855,6 +1127,135 @@ def test_the_allowed_writes_sit_under_the_base_url_s_path():
     base = "https://h/herd/"
     assert ms.is_allowed_request("POST", "https://h/herd/api/auth/login", base)
     assert not ms.is_allowed_request("POST", "https://h/api/auth/login", base)
+    assert ms.is_allowed_request("POST", "https://h/herd/api/inventory/devices/batch", base)
+    assert not ms.is_allowed_request("POST", "https://h/api/inventory/devices/batch", base)
+    dry = "/api/inventory/devices/import?format=csv&dry_run=true"
+    assert ms.is_allowed_request("POST", f"https://h/herd{dry}", base)
+    assert not ms.is_allowed_request("POST", f"https://h{dry}", base)
+
+
+def test_the_allowlists_are_exactly_these():
+    # A route joins a list only after its handler and everything it calls were read
+    # and write nothing; a new entry changes this test on purpose.
+    assert ms.ALLOWED_WRITES == ("/api/auth/login", "/api/auth/refresh")
+    assert ms.READ_ONLY_POSTS == (
+        "/api/inventory/devices/batch",
+        "/api/cabling/pathfind/batch",
+        "/api/reservations/availability",
+    )
+    assert ms.DRY_RUN_POSTS == {
+        "/api/inventory/devices/import": ("format=csv&dry_run=true", "format=json&dry_run=true"),
+    }
+    assert ms.READ_METHODS == ("GET", "HEAD", "OPTIONS")
+
+
+READ_ONLY = [f"https://h{path}" for path in ms.READ_ONLY_POSTS]
+
+
+@pytest.mark.parametrize("url", [*READ_ONLY, "https://h/api/reservations/availability?"])
+def test_each_read_only_post_is_allowed_at_its_exact_path(url):
+    assert ms.is_allowed_request("POST", url, "https://h")
+    assert ms.is_allowed_request("POST", url.replace("https://h", "https://h:443"), "https://h")
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        # A prefix, a suffix, a sibling, a trailing slash.
+        ("POST", "https://h/api/inventory/devices"),
+        ("POST", "https://h/api/inventory/devices/batchx"),
+        ("POST", "https://h/api/inventory/devices/batch/more"),
+        ("POST", "https://h/api/inventory/devices/batch/"),
+        ("POST", "https://h/api/inventory/devices/status/batch"),
+        ("POST", "https://h/x/api/inventory/devices/batch"),
+        ("POST", "https://h/api/cabling/pathfind/batch/"),
+        ("POST", "https://h/api/reservations/availability/"),
+        ("POST", "https://h/api/reservations/availabilityx"),
+        # The single pathfind route: read-only, but no page sends it, so not listed.
+        ("POST", "https://h/api/cabling/pathfind"),
+        # A query string on a read-only POST.
+        ("POST", "https://h/api/inventory/devices/batch?x=1"),
+        ("POST", "https://h/api/reservations/availability?dry_run=true"),
+        # Encoded, dot-segment, doubled-slash, parameter, and case spellings.
+        ("POST", "https://h/api/inventory/devices%2Fbatch"),
+        ("POST", "https://h/api/inventory/devices/%62atch"),
+        ("POST", "https://h/api/inventory/x/../devices/batch"),
+        ("POST", "https://h/api/inventory/./devices/batch"),
+        ("POST", "https://h/api/inventory//devices/batch"),
+        ("POST", "https://h/api/inventory/devices/batch;x=1"),
+        ("POST", "https://h/API/inventory/devices/batch"),
+        # Another origin: host, scheme, port, a look-alike host.
+        ("POST", "https://evil.example/api/inventory/devices/batch"),
+        ("POST", "http://h/api/inventory/devices/batch"),
+        ("POST", "https://h:8443/api/cabling/pathfind/batch"),
+        ("POST", "https://h.evil.example/api/reservations/availability"),
+        # Another method on an allowed path.
+        ("PUT", "https://h/api/inventory/devices/batch"),
+        ("PATCH", "https://h/api/cabling/pathfind/batch"),
+        ("DELETE", "https://h/api/reservations/availability"),
+        # Writes the pages send that must stay blocked: a list box saving its search,
+        # a live-edit draft autosave, the purpose preview, the topology validate.
+        ("PATCH", "https://h/api/user-profile/preferences"),
+        ("PUT", "https://h/api/reservations/1/fork/canvas"),
+        ("POST", "https://h/api/ai/classify-purpose/preview"),
+        ("POST", "https://h/api/cabling/topologies/1/validate"),
+        ("POST", "https://h/api/reservations/"),
+    ],
+)
+def test_a_near_miss_of_a_read_only_post_is_refused(method, url):
+    assert not ms.is_allowed_request(method, url, "https://h")
+
+
+DRY = "https://h/api/inventory/devices/import"
+
+
+@pytest.mark.parametrize("query", ["format=csv&dry_run=true", "format=json&dry_run=true"])
+def test_the_device_import_is_allowed_as_a_dry_run(query):
+    assert ms.is_allowed_request("POST", f"{DRY}?{query}", "https://h")
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        # The dry run absent, false, or spelled another way.
+        ("POST", DRY),
+        ("POST", f"{DRY}?"),
+        ("POST", f"{DRY}?format=csv"),
+        ("POST", f"{DRY}?dry_run=true"),
+        ("POST", f"{DRY}?format=csv&dry_run=false"),
+        ("POST", f"{DRY}?format=csv&dry_run=0"),
+        ("POST", f"{DRY}?format=csv&dry_run=1"),
+        ("POST", f"{DRY}?format=csv&dry_run=True"),
+        ("POST", f"{DRY}?format=csv&dry_run=yes"),
+        ("POST", f"{DRY}?format=csv&dry_run=tru"),
+        ("POST", f"{DRY}?format=csv&dry_run="),
+        ("POST", f"{DRY}?format=csv&dry_run"),
+        ("POST", f"{DRY}?format=csv&dry%5Frun=true"),
+        ("POST", f"{DRY}?format=csv&dry_run=%74rue"),
+        ("POST", f"{DRY}?format=csv&dry_run=true%00"),
+        # Repeated: the service reads the last value, so true then false would write.
+        ("POST", f"{DRY}?format=csv&dry_run=true&dry_run=false"),
+        ("POST", f"{DRY}?format=csv&dry_run=false&dry_run=true"),
+        ("POST", f"{DRY}?format=csv&dry_run=true&dry_run=true"),
+        # Another parameter, another order, another format, another separator.
+        ("POST", f"{DRY}?format=csv&dry_run=true&x=1"),
+        ("POST", f"{DRY}?dry_run=true&format=csv"),
+        ("POST", f"{DRY}?format=xml&dry_run=true"),
+        ("POST", f"{DRY}?format=csv;dry_run=true"),
+        ("POST", f"{DRY}?format=csv&&dry_run=true"),
+        # The path: a trailing slash, the other importers, a near miss.
+        ("POST", f"{DRY}/?format=csv&dry_run=true"),
+        ("POST", "https://h/api/inventory/templates/import?format=csv&dry_run=true"),
+        ("POST", "https://h/api/cabling/topologies/import?format=csv&dry_run=true"),
+        ("POST", "https://h/api/inventory/devices/importx?format=csv&dry_run=true"),
+        ("POST", "https://h/api/inventory/devices%2Fimport?format=csv&dry_run=true"),
+        # Another origin or method with the right query.
+        ("POST", "https://evil.example/api/inventory/devices/import?format=csv&dry_run=true"),
+        ("PUT", f"{DRY}?format=csv&dry_run=true"),
+    ],
+)
+def test_a_device_import_that_is_not_exactly_a_dry_run_is_refused(method, url):
+    assert not ms.is_allowed_request(method, url, "https://h")
 
 
 class _FakeRequest:
@@ -863,9 +1264,19 @@ class _FakeRequest:
         self.url = url
 
 
+class _FakeResponse:
+    def __init__(self, status: int, headers: dict | None = None) -> None:
+        self.status = status
+        self.headers = headers or {}
+
+
 class _FakeRoute:
-    def __init__(self) -> None:
-        self.calls: list[str] = []
+    """A Playwright route: records what the guard did with it."""
+
+    def __init__(self, answer=None, fulfill_error: bool = False) -> None:
+        self.calls: list = []
+        self.answer = answer if answer is not None else _FakeResponse(200)
+        self.fulfill_error = fulfill_error
 
     def continue_(self) -> None:
         self.calls.append("continue")
@@ -873,12 +1284,30 @@ class _FakeRoute:
     def abort(self) -> None:
         self.calls.append("abort")
 
+    def fetch(self, **kwargs):
+        self.calls.append(("fetch", kwargs))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
 
-def _guarded(method: str, url: str, base: str = "https://h") -> tuple[list[str], list[str]]:
+    def fulfill(self, **kwargs) -> None:
+        self.calls.append(("fulfill", kwargs["response"].status))
+        if self.fulfill_error:
+            from playwright.sync_api import Error as PlaywrightError
+
+            raise PlaywrightError("Route is already handled!")
+
+
+def _guarded(
+    method: str, url: str, base: str = "https://h", route: _FakeRoute | None = None
+) -> tuple[list, list[str]]:
     blocked: list[str] = []
-    route = _FakeRoute()
+    route = route or _FakeRoute()
     ms.make_guard(blocked, base)(route, _FakeRequest(method, url))
     return route.calls, blocked
+
+
+SENT = [("fetch", {"max_redirects": 0}), ("fulfill", 200)]
 
 
 @pytest.mark.parametrize(
@@ -887,12 +1316,66 @@ def _guarded(method: str, url: str, base: str = "https://h") -> tuple[list[str],
         ("GET", "https://h/api/reservations/?all=true"),
         ("HEAD", "https://h/x"),
         ("OPTIONS", "https://h/api/x"),
-        ("POST", "https://h/api/auth/login"),
-        ("POST", "https://h/api/auth/refresh"),
+        ("GET", "https://elsewhere.example/font.woff2"),
     ],
 )
-def test_the_guard_lets_reads_the_sign_in_and_the_refresh_through(method, url):
+def test_the_guard_lets_a_read_through_as_the_browser_sends_it(method, url):
     assert _guarded(method, url) == (["continue"], [])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://h/api/auth/login",
+        "https://h/api/auth/refresh",
+        *READ_ONLY,
+        f"{DRY}?format=json&dry_run=true",
+    ],
+)
+def test_the_guard_sends_an_allowed_post_itself_without_following_a_redirect(url):
+    assert _guarded("POST", url) == (SENT, [])
+
+
+@pytest.mark.parametrize("status", [200, 204, 299, 400, 404, 422, 500])
+def test_an_allowed_post_s_answer_that_is_not_a_redirect_reaches_the_page(status):
+    route = _FakeRoute(_FakeResponse(status))
+    calls, blocked = _guarded("POST", READ_ONLY[0], route=route)
+    assert (calls, blocked) == ([("fetch", {"max_redirects": 0}), ("fulfill", status)], [])
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "target"),
+    [
+        (300, "https://h/elsewhere", "https://h/elsewhere"),
+        (301, "/api/inventory/devices", "https://h/api/inventory/devices"),
+        (307, "https://evil.example/api/x?token=1", "https://evil.example/api/x"),
+        (308, "batch/", "https://h/api/inventory/devices/batch/"),
+        (399, "", "https://h/api/inventory/devices/batch"),
+    ],
+)
+def test_an_allowed_post_answered_with_a_redirect_is_aborted_and_recorded(status, location, target):
+    headers = {"location": location} if location else {}
+    route = _FakeRoute(_FakeResponse(status, headers))
+    calls, blocked = _guarded("POST", READ_ONLY[0] + "?", route=route)
+    assert calls == [("fetch", {"max_redirects": 0}), "abort"]
+    assert blocked == [
+        f"POST https://h/api/inventory/devices/batch answered {status}, a redirect to {target}"
+    ]
+
+
+def test_an_allowed_post_that_gets_no_answer_fails_as_a_request_and_is_not_recorded():
+    from playwright.sync_api import Error as PlaywrightError
+
+    route = _FakeRoute(PlaywrightError("net::ERR_CONNECTION_REFUSED"))
+    assert _guarded("POST", READ_ONLY[1], route=route) == (
+        [("fetch", {"max_redirects": 0}), "abort"],
+        [],
+    )
+
+
+def test_an_answer_the_page_no_longer_waits_for_is_dropped():
+    route = _FakeRoute(fulfill_error=True)
+    assert _guarded("POST", READ_ONLY[2], route=route) == (SENT, [])
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
@@ -902,10 +1385,24 @@ def test_the_guard_aborts_and_records_a_write_to_an_api_path(method):
 
 
 @pytest.mark.parametrize(
-    "url", ["https://evil.example/api/auth/login", "https://h/api/inventory/api/auth/login"]
+    "url",
+    [
+        "https://evil.example/api/auth/login",
+        "https://h/api/inventory/api/auth/login",
+        "https://evil.example/api/inventory/devices/batch",
+        "https://h/api/inventory/devices/batch/",
+    ],
 )
-def test_the_guard_aborts_a_sign_in_lookalike(url):
+def test_the_guard_aborts_a_lookalike(url):
     assert _guarded("POST", url) == (["abort"], [f"POST {url}"])
+
+
+def test_the_guard_aborts_a_committing_import_and_a_preference_save():
+    assert _guarded("POST", f"{DRY}?format=csv&dry_run=false") == (["abort"], [f"POST {DRY}"])
+    assert _guarded("PATCH", "https://h/api/user-profile/preferences") == (
+        ["abort"],
+        ["PATCH https://h/api/user-profile/preferences"],
+    )
 
 
 def test_a_figure_with_a_blocked_request_fails_naming_it():
