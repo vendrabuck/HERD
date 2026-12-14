@@ -29,69 +29,55 @@ selector = 'role=dialog[name="Reservation" s] >> text="ACTIVE"'
 action = "expect"
 selector = 'role=group[name="Activity through HERD" s] >> role=table'
 
+# No pin names its mark: the size rule gives the tabs and the drop-down plain pins and
+# the three full-width groups (8, 9, 10) brackets on their right edge.
 [[pins]]
 n = 1
 selector = 'role=button[name="Details" s]'
 side = "t"
-arrow = true
 pad = 2
 
 [[pins]]
 n = 2
 selector = 'role=button[name="Inventory" s]'
 side = "t"
-arrow = true
 pad = 2
-color = "blue"
 
 [[pins]]
 n = 3
 selector = 'role=button[name="Routes" s]'
 side = "t"
-arrow = true
 pad = 2
-color = "blue"
 
 [[pins]]
 n = 4
 selector = 'role=button[name="Wiring" s]'
 side = "t"
-arrow = true
 pad = 2
-color = "blue"
 
 [[pins]]
 n = 5
 selector = 'role=button[name="Schedule" s]'
 side = "t"
-arrow = true
 pad = 2
-color = "blue"
 
 [[pins]]
 n = 6
 selector = 'role=combobox[name="Purpose category" s]'
 side = "r"
-arrow = true
 pad = 4
 
 [[pins]]
 n = 8
 selector = 'role=group[name="Activity through HERD" s]'
 side = "r"
-arrow = true
-pad = 5
 
 [[pins]]
 n = 9
 selector = 'role=group[name="Long-running test" s]'
 side = "r"
-arrow = true
-pad = 5
 
 [[pins]]
 n = 10
 selector = 'div:has(> span:text-matches("^Dynamic instances \\(\\d+\\)$"))'
 side = "r"
-arrow = true
-pad = 4

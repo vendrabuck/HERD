@@ -24,10 +24,16 @@ What they prove in a real Chromium:
   hidden clip ("the element is not visible");
 - a step that would write is blocked in the browser and fails the figure naming the
   request, and the server never receives it;
-- annotate.js, unchanged, draws one ring and one numbered pin per box of a generated
-  block, each ring around its box by the ring's padding: before the image has loaded
-  (the image is held back by the server), after it loads, and after the window is
-  resized to a narrower width.
+- a pin whose mark would leave the clip fails the figure with the tool's message;
+- annotate.js draws one mark and one numbered pin per box of a generated block, a plain
+  pin and a bracket with no ring and no arrow, each exactly where the tool's
+  `mark_layout` puts it for the box as rendered: before the image has loaded (the image
+  is held back by the server), after it loads, and after the window is resized to a
+  narrower width;
+- each pin is a link to its legend item, named by its number and the item's bold lead:
+  Tab reaches the pins in order, focus on a pin highlights its item and dims the other
+  pin, Enter moves focus to the item, the item's button moves it back to the pin, and
+  the full-size image link shows only at phone width.
 """
 
 import http.server
@@ -204,14 +210,13 @@ selector = 'role=dialog[name="Reservation" s]'
 n = 1
 selector = 'role=button[name="Details" s]'
 side = "t"
-arrow = true
 pad = 2
 
 [[pins]]
 n = 2
 selector = "#b"
 side = "r"
-color = "blue"
+mark = "bracket"
 """
 
 PAGE = """<!doctype html><html><head>
@@ -223,6 +228,7 @@ PAGE = """<!doctype html><html><head>
   </div>
   <p class="shotcap">Caption.</p>
 </figure>
+<ol class="legend"><li><b>Details</b>: the tab.</li><li><b>The box.</b> A block.</li></ol>
 </main><script src="assets/annotate.js"></script></body></html>
 """
 
@@ -268,13 +274,16 @@ def test_write_mode_writes_the_image_and_exact_pins_and_a_rerun_changes_nothing(
     # Clip: x 80 to 520, y 80 to 420. Pin 1 at (120, 130) 100x40; pin 2 at (300, 250) 150x60.
     assert (
         '<span class="shot-pin" style="left:9.09%;top:14.71%;width:22.73%;height:11.76%" '
-        'data-anno="1" data-anno-pin="t" data-anno-pad="2" data-anno-arrow aria-hidden="true">'
+        'data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true">'
     ) in page
     assert (
         '<span class="shot-pin" style="left:50%;top:50%;width:34.09%;height:17.65%" '
-        'data-anno="2" data-anno-pin="r" data-anno-color="blue" aria-hidden="true">'
+        'data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true">'
     ) in page
     assert 'width="440" height="340" alt="A dialog."' in page
+    assert (
+        '<a class="shot-full" href="assets/shots/page/fig.png">Open the full-size image</a>'
+    ) in page
 
     lines, problems = _run(specs, manual, app, pw_browser)
     assert problems == []
@@ -360,6 +369,23 @@ def test_a_hidden_clip_fails_the_figure(tmp_path, app, pw_browser):
     assert problems == ["page/fig: clip (#dlg): the element is not visible"]
 
 
+def test_a_pin_whose_mark_leaves_the_clip_fails_the_figure(tmp_path, app, pw_browser):
+    # Pin 1's element starts 22 px inside the clip (20 px into the dialog, plus the 2 px
+    # left margin); a plain pin on its left needs 7 + 17 + 13 = 37 px there.
+    spec = (
+        SPEC.format(extra="")
+        .replace("margin = 20", "margin = [20, 20, 20, 2]")
+        .replace('side = "t"\npad = 2', 'side = "l"')
+    )
+    specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
+    _, problems = _run(specs, manual, app, pw_browser, check=True)
+    assert problems == [
+        'page/fig: pin 1 (role=button[name="Details" s]): the pin on the left side reaches '
+        "x -15, past the clip's left edge; widen the spec's margin on that side or choose "
+        "another side"
+    ]
+
+
 def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_browser):
     spec = SPEC.format(extra="").replace(
         '[[steps]]\naction = "click"\nselector = "#open"',
@@ -375,22 +401,28 @@ def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_br
     assert ("PUT", "/api/thing") not in _App.seen
 
 
-def _rings(page) -> list[dict]:
-    """Each pin box's rect and the ring and pin annotate.js drew for it, stage-relative."""
+def _marks(page) -> list[dict]:
+    """Each pin box (stage-relative) and the mark and pin annotate.js drew for it."""
     return page.evaluate(
         """() => {
       const stage = document.querySelector('.shot-stage');
       const s = stage.getBoundingClientRect();
-      const rings = [...stage.querySelectorAll('svg.anno-layer rect')];
       const pins = [...stage.querySelectorAll('.anno-pin')];
       return [...stage.querySelectorAll('.shot-pin')].map((el, i) => {
         const r = el.getBoundingClientRect();
-        const ring = rings[i];
+        const g = stage.querySelector('svg.anno-layer g[data-anno-n="' + el.dataset.anno + '"]');
+        const line = g && g.querySelector('polyline');
         return {
-          n: el.dataset.anno, pad: Number(el.dataset.annoPad || 7),
+          n: el.dataset.anno, pad: el.dataset.annoPad ? Number(el.dataset.annoPad) : null,
+          side: el.dataset.annoPin,
+          mark: el.dataset.annoShape === 'bracket' ? 'bracket' : 'pin',
           box: [r.left - s.left, r.top - s.top, r.width, r.height],
-          ring: ring && ['x', 'y', 'width', 'height'].map(a => Number(ring.getAttribute(a))),
-          pin: pins[i] && pins[i].textContent,
+          rings: g ? g.querySelectorAll('rect, ellipse, path, polygon').length : -1,
+          bracket: line
+            ? line.getAttribute('points').split(' ').map(p => p.split(',').map(Number))
+            : [],
+          pin: pins[i] && [pins[i].textContent, parseFloat(pins[i].style.left),
+                           parseFloat(pins[i].style.top), pins[i].tagName],
           stage: [s.width, s.height],
         };
       });
@@ -398,20 +430,26 @@ def _rings(page) -> list[dict]:
     )
 
 
-def _assert_rings_fit(rings: list[dict], width: float) -> None:
-    assert [r["n"] for r in rings] == ["1", "2"]
-    for r in rings:
-        assert r["pin"] == r["n"]
-        x, y, w, h = r["box"]
-        pad = r["pad"]
-        assert r["ring"] == pytest.approx([x - pad, y - pad, w + 2 * pad, h + 2 * pad], abs=0.6)
-        assert r["stage"][0] == pytest.approx(width, abs=1)
+def _assert_marks_match_the_tool(marks: list[dict], width: float) -> None:
+    """annotate.js draws each mark where `manual_shots.mark_layout` says, at this width."""
+    assert [m["n"] for m in marks] == ["1", "2"]
+    assert [m["mark"] for m in marks] == ["pin", "bracket"]
+    for m in marks:
+        assert m["stage"][0] == pytest.approx(width, abs=1)
+        assert m["rings"] == 0  # no ring, no arrow: a plain pin or a bracket only
+        want = ms.mark_layout(m["mark"], m["side"], m["pad"], ms.Box(*m["box"]), m["stage"])
+        text, x, y, tag = m["pin"]
+        assert (text, tag) == (m["n"], "A")
+        assert (x, y) == pytest.approx(want.pin, abs=0.6)
+        assert len(m["bracket"]) == len(want.bracket)
+        for got, exp in zip(m["bracket"], want.bracket, strict=True):
+            assert got == pytest.approx(list(exp), abs=0.6)
     # Pin 2's box is the clip's middle: half the stage across and down.
-    x, y, _, _ = rings[1]["box"]
-    assert (x, y) == pytest.approx((rings[1]["stage"][0] / 2, rings[1]["stage"][1] / 2), abs=0.6)
+    x, y, _, _ = marks[1]["box"]
+    assert (x, y) == pytest.approx((marks[1]["stage"][0] / 2, marks[1]["stage"][1] / 2), abs=0.6)
 
 
-def test_annotate_rings_the_boxes_before_and_after_the_image_loads_and_on_resize(
+def test_annotate_marks_the_boxes_before_and_after_the_image_loads_and_on_resize(
     tmp_path, app, pw_browser
 ):
     specs, manual = _setup(
@@ -427,18 +465,59 @@ def test_annotate_rings_the_boxes_before_and_after_the_image_loads_and_on_resize
         page.wait_for_function("document.querySelectorAll('.anno-pin').length === 2")
         assert page.evaluate("document.querySelector('.shot-real img').complete") is False
         # 660 px wide main; the frame's 1 px border on each side leaves 658 for the stage.
-        _assert_rings_fit(_rings(page), 658)
+        _assert_marks_match_the_tool(_marks(page), 658)
         _App.hold_png.set()
         page.wait_for_function("document.querySelector('.shot-real img').complete")
         page.wait_for_timeout(200)
-        _assert_rings_fit(_rings(page), 658)
+        _assert_marks_match_the_tool(_marks(page), 658)
         page.evaluate("document.querySelector('main').style.maxWidth = '400px'")
         page.set_viewport_size({"width": 700, "height": 900})
         page.wait_for_function(
             "Math.abs(Number(document.querySelector('svg.anno-layer').getAttribute('width'))"
             " - 398) < 1"
         )
-        _assert_rings_fit(_rings(page), 398)
+        _assert_marks_match_the_tool(_marks(page), 398)
     finally:
         _App.hold_png.set()
+        context.close()
+
+
+def test_a_pin_and_its_legend_item_are_linked_by_keyboard(tmp_path, app, pw_browser):
+    specs, manual = _setup(tmp_path, {"page/fig": SPEC.format(extra="")}, {"page": ["page/fig"]})
+    _, problems = _run(specs, manual, app, pw_browser)
+    assert problems == []
+    context = pw_browser.new_context(viewport={"width": 1000, "height": 900})
+    try:
+        page = context.new_page()
+        page.goto(f"{app}/manual/page.html")
+        page.wait_for_function("document.querySelectorAll('a.anno-pin').length === 2")
+        focused = "() => document.activeElement.getAttribute('aria-label')"
+        # The stage's pins come first in the tab order, in pin order.
+        page.keyboard.press("Tab")
+        assert page.evaluate(focused) == "Pin 1: Details, go to its legend item"
+        page.keyboard.press("Tab")
+        assert page.evaluate(focused) == "Pin 2: The box, go to its legend item"
+        # Focus on pin 2 highlights item 2 and dims pin 1.
+        state = """() => [document.querySelector('figure').classList.contains('anno-dim'),
+          [...document.querySelectorAll('ol.legend > li')]
+            .map(li => li.classList.contains('is-active')),
+          [...document.querySelectorAll('.anno-pin')]
+            .map(p => p.classList.contains('is-active'))]"""
+        assert page.evaluate(state) == [True, [False, True], [False, True]]
+        # Enter follows the pin: focus lands on its legend item.
+        page.keyboard.press("Enter")
+        page.wait_for_function("document.activeElement.tagName === 'LI'")
+        assert page.evaluate("document.activeElement.textContent") == "The box. A block."
+        assert page.evaluate(state) == [True, [False, True], [False, True]]
+        # The item's button goes back: Tab reaches it, Enter focuses pin 2 again.
+        page.keyboard.press("Tab")
+        assert page.evaluate(focused) == "Show pin 2, The box, in the figure"
+        page.keyboard.press("Enter")
+        assert page.evaluate(focused) == "Pin 2: The box, go to its legend item"
+        # The image link is offered only at phone width.
+        link = page.locator("a.shot-full")
+        assert not link.is_visible()
+        page.set_viewport_size({"width": 390, "height": 800})
+        assert link.is_visible()
+    finally:
         context.close()

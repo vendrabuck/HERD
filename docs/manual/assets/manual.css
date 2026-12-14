@@ -180,8 +180,38 @@ hr.rule{border:none;border-top:1px solid var(--border);margin:52px 0;}
    a transparent box at the pinned element's place, in percent, for annotate.js to ring */
 .shot-real > img{display:block;width:100%;height:auto;}
 .shot-real > .shot-pin{position:absolute;display:block;pointer-events:none;}
+/* the link to the full-size image a real screenshot carries; shown at phone width only */
+.shot-full{display:none;}
 .shotcap{font-size:13.5px;color:var(--gray-500);margin:11px 4px 0;text-wrap:pretty;}
 .shotcap b{color:var(--gray-700);font-weight:600;}
+
+/* marks and pins drawn by annotate.js: one colour, --anno. A pin with a legend item is a
+   link to it; hovering or focusing either one highlights both and dims the other marks
+   (the figure carries .anno-dim, the pair .is-active). A dimmed pin turns white with a
+   red number and border instead of fading, so its number keeps its contrast. */
+.anno-ring,.anno-bracket,.anno-arrow{stroke:var(--anno);}
+polygon.anno-arrow{fill:var(--anno);stroke:none;}
+.anno-mark{transition:opacity .15s;}
+.anno-dim .anno-mark{opacity:.25;}
+.anno-dim .anno-mark.is-active{opacity:1;}
+.anno-mark.is-active .anno-bracket,.anno-mark.is-active .anno-ring{stroke-width:3;}
+.anno-pin{
+  position:absolute;z-index:21;transform:translate(-50%,-50%);
+  width:22px;height:22px;border-radius:50%;box-sizing:border-box;
+  background:var(--anno);color:#fff;border:1.5px solid var(--anno);
+  font:700 12px/1 var(--font-sans);font-variant-numeric:tabular-nums;
+  display:flex;align-items:center;justify-content:center;text-decoration:none;
+  box-shadow:0 0 0 2px #fff,0 1px 3px rgba(0,0,0,.3);
+  transition:background-color .15s,color .15s,transform .15s,box-shadow .15s;
+}
+.anno-small .anno-pin{width:18px;height:18px;font-size:11px;}
+a.anno-pin:hover{color:#fff;text-decoration:none;}
+.anno-dim .anno-pin{background:#fff;color:var(--anno);}
+.anno-dim .anno-pin.is-active{background:var(--anno);color:#fff;}
+.anno-pin.is-active{transform:translate(-50%,-50%) scale(1.15);box-shadow:0 0 0 2px #fff,0 0 0 5px rgb(220 38 38 / 0.35);}
+a.anno-pin:focus{outline:none;}
+a.anno-pin:focus-visible{box-shadow:0 0 0 2px #fff,0 0 0 4px var(--blue-600);}
+a.anno-pin.is-active:focus-visible{box-shadow:0 0 0 2px #fff,0 0 0 4px var(--blue-600);}
 
 /* numbered legend that pairs with annotation pins */
 ol.legend{counter-reset:lg;list-style:none;margin:18px 0 8px;padding:0;display:grid;gap:11px;}
@@ -192,8 +222,25 @@ ol.legend li::before{
   background:var(--anno);color:#fff;font-weight:700;font-size:13px;
   display:flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums;
 }
-ol.legend.blue li::before{background:var(--blue-600);}
 ol.legend li b{color:var(--gray-900);font-weight:600;}
+/* a legend item linked to its pin (annotate.js): its highlight, its focus, and the
+   button over its number that shows the pin */
+ol.legend li[data-anno-n]{border-radius:var(--radius-md);transition:background-color .15s,box-shadow .15s;}
+/* the tint barely differs from the page, so a 3 px --anno bar at its left edge marks it */
+ol.legend li.is-active{background:var(--error-bg);box-shadow:0 0 0 6px var(--error-bg),-9px 0 0 0 var(--anno);}
+ol.legend li.is-active::before{box-shadow:0 0 0 3px rgb(220 38 38 / 0.35);}
+ol.legend li:focus{outline:none;}
+ol.legend li:focus-visible{outline:2px solid var(--blue-600);outline-offset:6px;}
+.anno-chip{
+  position:absolute;left:0;top:-1px;width:26px;height:26px;border-radius:var(--radius-full);
+  border:0;padding:0;margin:0;background:transparent;cursor:pointer;
+}
+.anno-chip:focus{outline:none;}
+.anno-chip:focus-visible{box-shadow:0 0 0 2px #fff,0 0 0 4px var(--blue-600);}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto;}
+  .anno-mark,.anno-pin,ol.legend li[data-anno-n]{transition:none;}
+}
 
 /* ---------- card grids on hub ---------- */
 .cardgrid{display:grid;gap:18px;}
@@ -300,11 +347,15 @@ kbd{font-family:var(--font-mono);font-size:12px;background:#fff;border:1px solid
   .cardgrid.c2,.cardgrid.c3{grid-template-columns:1fr;}
   h1.title{font-size:30px;}
   .stepblock{padding-left:52px;}
+  /* a real screenshot is too small to read at phone width: offer the image itself */
+  .shot-full{display:block;padding:9px 14px;border-top:1px solid var(--gray-200);background:var(--gray-50);font-size:14px;font-weight:500;}
 }
 
 /* ---------- print ---------- */
 @media print{
-  .manualbar,.side,#totop,.msearch,.cmd .copy,.navtoggle,.pagenav{display:none!important;}
+  .manualbar,.side,#totop,.msearch,.cmd .copy,.navtoggle,.pagenav,.shot-full{display:none!important;}
+  .anno-dim .anno-mark{opacity:1;}
+  .anno-dim .anno-pin{background:var(--anno);color:#fff;}
   body{background:#fff;}
   .shell{display:block;max-width:100%;padding:0;}
   .main{padding-top:0;}

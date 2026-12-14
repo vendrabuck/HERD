@@ -1,15 +1,34 @@
 /* HERD manual: annotation + canvas-edge engine.
-   Measures the LIVE DOM so rings, pins and arrows stay locked to
+   Measures the LIVE DOM so marks, pins and arrows stay locked to
    elements regardless of viewport size or font reflow.
 
    Annotations (declare on any element inside a .shot-stage):
      data-anno="1"                 number to show
-     data-anno-shape="rect|ellipse" ring shape (default rect)
-     data-anno-color="red|blue"    (default red)
-     data-anno-pad="8"             ring padding px (default 7)
-     data-anno-pin="tr|tl|br|bl|t|b|l|r"  pin corner (default tr)
-     data-anno-arrow               (presence) draw arrow pin->element
-     data-anno-noring              (presence) pin/arrow only, no ring
+     data-anno-shape="rect|ellipse|bracket"  mark shape (default rect, a ring);
+                                   bracket: a thin line along one edge of a large
+                                   block, `pad` out from it, the pin on its middle
+     data-anno-pad="8"             px between the element and its ring or bracket, and
+                                   the box a pin is placed out from (default 7)
+     data-anno-pin="tr|tl|br|bl|t|b|l|r"  where the pin sits (default tr); for a
+                                   bracket, the edge it sits on (t, b, l, r; a corner
+                                   uses its left or right letter)
+     data-anno-arrow               (presence) draw arrow pin to element (not on a bracket)
+     data-anno-noring              (presence) a plain pin, no ring
+
+   Every pin and mark is one colour, the manual's --anno; there is no colour option.
+   The geometry constants below are the ones scripts/manual_shots.py checks a real
+   screenshot's pins against (PIN_RADIUS, PIN_HALO, PIN_OFFSET, DEFAULT_PAD,
+   BRACKET_ARM there).
+
+   Pins and legends: a figure's legend is the <ol class="legend"> right after the
+   <figure> (the rule tests/unit/test_manual_figure_legends.py enforces), and pin N
+   explains legend item N. A pin whose item exists and is pictured is a link to that
+   item, named "Pin N: <the item's first bold text>, go to its legend item". Hovering
+   or focusing a pin, or hovering or focusing inside its legend item, highlights the
+   pin, its mark and the item and dims the figure's other marks; following a pin
+   scrolls to the item and focuses it; each pictured item gets a button over its
+   number that scrolls to the pin and focuses it. A pin with no item, or a figure
+   with no legend, is drawn but not linked.
 
    Canvas edges (inside a .hd-canvas):
      <script type="application/json" class="hd-edges">
@@ -18,8 +37,10 @@
    layer: l1|l2|l3 ; status: ok|nopath|none (overrides color red when nopath)
 */
 (function () {
-  var COLORS = { red: "#dc2626", blue: "#2563eb" };
+  var ANNO = "#dc2626"; // the fallback for var(--anno), set in manual.css
   var LAYER = { l1: "#9ca3af", l2: "#3b82f6", l3: "#22c55e" };
+  var PIN_R = 11, PIN_HALO = 2, PIN_OFF = 17, PAD = 7, ARM = 6;
+  var SMALL = 560, PIN_R_SMALL = 9;
 
   function svgEl(tag, attrs) {
     var e = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -31,6 +52,10 @@
     var t = target.getBoundingClientRect(), h = host.getBoundingClientRect();
     return { x: t.left - h.left, y: t.top - h.top, w: t.width, h: t.height,
              cx: t.left - h.left + t.width / 2, cy: t.top - h.top + t.height / 2 };
+  }
+
+  function reducedMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   }
 
   // ---------- canvas edges ----------
@@ -74,89 +99,235 @@
     canvas.insertBefore(svg, canvas.firstChild);
   }
 
-  // ---------- annotations ----------
-  function pinPos(r, corner, off) {
-    switch (corner) {
-      case "tl": return { x: r.x - off, y: r.y - off, ax: r.x, ay: r.y };
-      case "tr": return { x: r.x + r.w + off, y: r.y - off, ax: r.x + r.w, ay: r.y };
-      case "bl": return { x: r.x - off, y: r.y + r.h + off, ax: r.x, ay: r.y + r.h };
-      case "br": return { x: r.x + r.w + off, y: r.y + r.h + off, ax: r.x + r.w, ay: r.y + r.h };
-      case "t":  return { x: r.cx, y: r.y - off, ax: r.cx, ay: r.y };
-      case "b":  return { x: r.cx, y: r.y + r.h + off, ax: r.cx, ay: r.y + r.h };
-      case "l":  return { x: r.x - off, y: r.cy, ax: r.x, ay: r.cy };
-      case "r":  return { x: r.x + r.w + off, y: r.cy, ax: r.x + r.w, ay: r.cy };
-      default:   return { x: r.x + r.w + off, y: r.y - off, ax: r.x + r.w, ay: r.y };
+  // ---------- annotations: geometry ----------
+  // b: the padded box {x0, y0, x1, y1}. A plain or ringed pin sits PIN_OFF out from it
+  // on its side (both ways for a corner); (ax, ay) is where an arrow points.
+  function pinPos(b, side) {
+    var cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, o = PIN_OFF;
+    switch (side) {
+      case "tl": return { x: b.x0 - o, y: b.y0 - o, ax: b.x0, ay: b.y0 };
+      case "bl": return { x: b.x0 - o, y: b.y1 + o, ax: b.x0, ay: b.y1 };
+      case "br": return { x: b.x1 + o, y: b.y1 + o, ax: b.x1, ay: b.y1 };
+      case "t":  return { x: cx, y: b.y0 - o, ax: cx, ay: b.y0 };
+      case "b":  return { x: cx, y: b.y1 + o, ax: cx, ay: b.y1 };
+      case "l":  return { x: b.x0 - o, y: cy, ax: b.x0, ay: cy };
+      case "r":  return { x: b.x1 + o, y: cy, ax: b.x1, ay: cy };
+      default:   return { x: b.x1 + o, y: b.y0 - o, ax: b.x1, ay: b.y0 };
     }
   }
 
+  // A bracket: a line `pad` out from one edge of the element r, as long as that edge (so
+  // brackets on stacked blocks never touch), with an ARM back toward the element at each
+  // end: arm, corner, corner, arm. Its pin is the middle of the line.
+  function bracketOf(r, pad, side) {
+    var edge = side.length === 2 ? side.charAt(1) : side;
+    var x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h, cx = r.cx, cy = r.cy, v;
+    if (edge === "l") { v = x0 - pad; return { pts: [[v + ARM, y0], [v, y0], [v, y1], [v + ARM, y1]], x: v, y: cy }; }
+    if (edge === "t") { v = y0 - pad; return { pts: [[x0, v + ARM], [x0, v], [x1, v], [x1, v + ARM]], x: cx, y: v }; }
+    if (edge === "b") { v = y1 + pad; return { pts: [[x0, v - ARM], [x0, v], [x1, v], [x1, v - ARM]], x: cx, y: v }; }
+    v = x1 + pad;
+    return { pts: [[v - ARM, y0], [v, y0], [v, y1], [v - ARM, y1]], x: v, y: cy };
+  }
+
+  // ---------- annotations: legend links ----------
+  function legendOf(figure) {
+    var next = figure && figure.nextElementSibling;
+    return next && next.tagName === "OL" && next.classList.contains("legend") ? next : null;
+  }
+
+  function itemFor(figure, n) {
+    var legend = legendOf(figure);
+    if (!legend || !/^[1-9][0-9]*$/.test(n)) return null;
+    var items = [];
+    for (var i = 0; i < legend.children.length; i++)
+      if (legend.children[i].tagName === "LI") items.push(legend.children[i]);
+    var li = items[Number(n) - 1];
+    return li && !li.hasAttribute("data-not-pictured") ? li : null;
+  }
+
+  function leadOf(li) {
+    var b = li.querySelector("b, strong");
+    var text = (b ? b.textContent : li.textContent).replace(/\s+/g, " ").trim();
+    if (!b) text = text.split(/[:.]/)[0];
+    return text.replace(/[.:;,]+$/, "").trim();
+  }
+
+  var figureCount = 0;
+  function idFor(li, figure, n) {
+    if (li.id) return li.id;
+    if (!figure.hasAttribute("data-anno-figure")) figure.setAttribute("data-anno-figure", String(++figureCount));
+    var base = "legend-" + figure.getAttribute("data-anno-figure") + "-" + n, id = base, k = 2;
+    while (document.getElementById(id)) id = base + "-" + k++;
+    li.id = id;
+    return id;
+  }
+
+  function scrollTo(el) {
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" });
+  }
+
+  // One state per figure: the number the mouse is over and the number that holds focus.
+  // Hover wins while it lasts, so the mouse can preview while focus stays put.
+  function stateOf(figure) {
+    if (!figure._anno) figure._anno = { hover: null, focus: null };
+    return figure._anno;
+  }
+
+  function render(figure) {
+    var st = stateOf(figure), active = st.hover !== null ? st.hover : st.focus;
+    figure.classList.toggle("anno-dim", active !== null);
+    figure.querySelectorAll(".anno-pin, .anno-mark").forEach(function (node) {
+      node.classList.toggle("is-active", node.getAttribute("data-anno-n") === active);
+    });
+    var legend = legendOf(figure);
+    if (!legend) return;
+    for (var i = 0; i < legend.children.length; i++) {
+      var li = legend.children[i];
+      li.classList.toggle("is-active", li.getAttribute("data-anno-n") === active && active !== null);
+    }
+  }
+
+  function track(node, figure, n) {
+    node.addEventListener("mouseenter", function () { stateOf(figure).hover = n; render(figure); });
+    node.addEventListener("mouseleave", function () {
+      var st = stateOf(figure);
+      if (st.hover === n) { st.hover = null; render(figure); }
+    });
+    node.addEventListener("focusin", function () { stateOf(figure).focus = n; render(figure); });
+    node.addEventListener("focusout", function () {
+      var st = stateOf(figure);
+      if (st.focus === n) { st.focus = null; render(figure); }
+    });
+  }
+
+  function linkItem(li, figure, n, pin) {
+    if (li._annoPin) { li._annoPin = pin; return; }
+    li._annoPin = pin;
+    li.setAttribute("data-anno-n", n);
+    if (!li.hasAttribute("tabindex")) li.setAttribute("tabindex", "-1");
+    var chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "anno-chip";
+    chip.setAttribute("aria-label", "Show pin " + n + ", " + leadOf(li) + ", in the figure");
+    chip.addEventListener("click", function () {
+      var target = li._annoPin;
+      if (!target) return;
+      scrollTo(target);
+      target.focus({ preventScroll: true });
+    });
+    li.insertBefore(chip, li.firstChild);
+    track(li, figure, n);
+  }
+
+  function makePin(el, stage) {
+    var n = el.getAttribute("data-anno");
+    var figure = stage.closest("figure");
+    var li = figure ? itemFor(figure, n) : null;
+    var pin;
+    if (li) {
+      pin = document.createElement("a");
+      pin.href = "#" + idFor(li, figure, n);
+      pin.setAttribute("aria-label", "Pin " + n + ": " + leadOf(li) + ", go to its legend item");
+      pin.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        scrollTo(li);
+        li.focus({ preventScroll: true });
+      });
+      track(pin, figure, n);
+      linkItem(li, figure, n, pin);
+    } else {
+      pin = document.createElement("span");
+      pin.setAttribute("aria-hidden", "true");
+    }
+    pin.className = "anno-pin";
+    pin.setAttribute("data-anno-n", n);
+    pin.textContent = n;
+    el._annoPin = pin;
+    return pin;
+  }
+
+  // ---------- annotations: drawing ----------
   function annotate(stage) {
     var old = stage.querySelector("svg.anno-layer");
     if (old) old.remove();
-    stage.querySelectorAll(".anno-pin").forEach(function (p) { p.remove(); });
 
     var marks = stage.querySelectorAll("[data-anno]");
-    if (!marks.length) return;
+    var keep = [];
     var W = stage.clientWidth, H = stage.clientHeight;
-    var svg = svgEl("svg", { class: "anno-layer", width: W, height: H, viewBox: "0 0 " + W + " " + H });
+    // a stage narrower than SMALL px (a phone) gets 18 px pins (manual.css .anno-small)
+    var small = W > 0 && W < SMALL;
+    stage.classList.toggle("anno-small", small);
+    var svg = svgEl("svg", { class: "anno-layer", width: W, height: H, viewBox: "0 0 " + W + " " + H,
+      "aria-hidden": "true" });
     svg.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:20;overflow:visible;";
 
     marks.forEach(function (el) {
       var n = el.getAttribute("data-anno");
-      var color = COLORS[el.getAttribute("data-anno-color")] || COLORS.red;
-      var pad = parseFloat(el.getAttribute("data-anno-pad") || "7");
+      var pad = parseFloat(el.getAttribute("data-anno-pad") || String(PAD));
+      if (isNaN(pad)) pad = PAD;
       var shape = el.getAttribute("data-anno-shape") || "rect";
-      var corner = el.getAttribute("data-anno-pin") || "tr";
+      var side = el.getAttribute("data-anno-pin") || "tr";
       var r = rel(el, stage);
+      var b = { x0: r.x - pad, y0: r.y - pad, x1: r.x + r.w + pad, y1: r.y + r.h + pad };
+      var g = svgEl("g", { class: "anno-mark", "data-anno-n": n });
+      var pp;
 
-      if (el.getAttribute("data-anno-noring") === null && !el.hasAttribute("data-anno-noring")) {
-        if (shape === "ellipse") {
-          svg.appendChild(svgEl("ellipse", {
-            cx: r.cx, cy: r.cy, rx: r.w / 2 + pad + 4, ry: r.h / 2 + pad,
-            fill: "none", stroke: color, "stroke-width": 2.5
-          }));
-        } else {
-          var rad = Math.min(12, r.h / 2 + pad);
-          svg.appendChild(svgEl("rect", {
-            x: r.x - pad, y: r.y - pad, width: r.w + pad * 2, height: r.h + pad * 2,
-            rx: rad, ry: rad, fill: "none", stroke: color, "stroke-width": 2.5
-          }));
+      if (shape === "bracket") {
+        var br = bracketOf(r, pad, side);
+        g.appendChild(svgEl("polyline", {
+          class: "anno-bracket", points: br.pts.map(function (p) { return p[0] + "," + p[1]; }).join(" "),
+          fill: "none", stroke: ANNO, "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round"
+        }));
+        pp = { x: br.x, y: br.y };
+      } else {
+        if (!el.hasAttribute("data-anno-noring")) {
+          if (shape === "ellipse") {
+            g.appendChild(svgEl("ellipse", {
+              class: "anno-ring", cx: r.cx, cy: r.cy, rx: r.w / 2 + pad + 4, ry: r.h / 2 + pad,
+              fill: "none", stroke: ANNO, "stroke-width": 2
+            }));
+          } else {
+            var rad = Math.min(12, r.h / 2 + pad);
+            g.appendChild(svgEl("rect", {
+              class: "anno-ring", x: b.x0, y: b.y0, width: b.x1 - b.x0, height: b.y1 - b.y0,
+              rx: rad, ry: rad, fill: "none", stroke: ANNO, "stroke-width": 2
+            }));
+          }
         }
+        pp = pinPos(b, side);
       }
+      // keep the pin, its white ring included, inside the stage
+      var edge = (small ? PIN_R_SMALL : PIN_R) + PIN_HALO;
+      pp.x = Math.max(edge, Math.min(W - edge, pp.x));
+      pp.y = Math.max(edge, Math.min(H - edge, pp.y));
 
-      var off = 17;
-      var pp = pinPos({ x: r.x - pad, y: r.y - pad, w: r.w + pad * 2, h: r.h + pad * 2,
-                        cx: r.cx, cy: r.cy }, corner, off);
-      // clamp pin into stage
-      pp.x = Math.max(13, Math.min(W - 13, pp.x));
-      pp.y = Math.max(13, Math.min(H - 13, pp.y));
-
-      if (el.hasAttribute("data-anno-arrow")) {
-        var line = svgEl("path", {
-          d: "M" + pp.x + "," + pp.y + " L" + pp.ax + "," + pp.ay,
-          stroke: color, "stroke-width": 2.5, fill: "none"
-        });
-        svg.appendChild(line);
-        // arrowhead
-        var ang = Math.atan2(pp.ay - pp.y, pp.ax - pp.x);
-        var ah = 8;
+      if (shape !== "bracket" && el.hasAttribute("data-anno-arrow")) {
+        g.appendChild(svgEl("path", {
+          class: "anno-arrow", d: "M" + pp.x + "," + pp.y + " L" + pp.ax + "," + pp.ay,
+          stroke: ANNO, "stroke-width": 2, fill: "none"
+        }));
+        var ang = Math.atan2(pp.ay - pp.y, pp.ax - pp.x), ah = 8;
         var p = pp.ax + "," + pp.ay
           + " " + (pp.ax - ah * Math.cos(ang - 0.5)) + "," + (pp.ay - ah * Math.sin(ang - 0.5))
           + " " + (pp.ax - ah * Math.cos(ang + 0.5)) + "," + (pp.ay - ah * Math.sin(ang + 0.5));
-        svg.appendChild(svgEl("polygon", { points: p, fill: color }));
+        g.appendChild(svgEl("polygon", { class: "anno-arrow", points: p, fill: ANNO }));
       }
+      svg.appendChild(g);
 
-      var pin = document.createElement("span");
-      pin.className = "anno-pin";
-      pin.textContent = n;
-      pin.style.cssText = "position:absolute;left:" + pp.x + "px;top:" + pp.y + "px;"
-        + "transform:translate(-50%,-50%);width:25px;height:25px;border-radius:50%;"
-        + "background:" + color + ";color:#fff;font:700 13px/1 var(--font-sans);"
-        + "display:flex;align-items:center;justify-content:center;z-index:21;"
-        + "box-shadow:0 0 0 2.5px #fff,0 1px 4px rgba(0,0,0,.35);font-variant-numeric:tabular-nums;";
-      stage.appendChild(pin);
+      // a pin is made once and moved on every redraw, so focus on it survives a redraw
+      var pin = el._annoPin && el._annoPin.parentNode === stage ? el._annoPin : makePin(el, stage);
+      pin.style.left = pp.x + "px";
+      pin.style.top = pp.y + "px";
+      if (pin.parentNode !== stage) stage.appendChild(pin);
+      keep.push(pin);
     });
 
-    stage.insertBefore(svg, stage.firstChild);
+    stage.querySelectorAll(".anno-pin").forEach(function (p) {
+      if (keep.indexOf(p) < 0) p.remove();
+    });
+    if (marks.length) stage.insertBefore(svg, stage.firstChild);
+    var figure = stage.closest("figure");
+    if (figure) render(figure);
   }
 
   function redrawAll() {

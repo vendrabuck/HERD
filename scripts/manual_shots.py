@@ -3,10 +3,11 @@
 The manual under `docs/manual/` drew its screens as HTML mocks, and an audit found about
 sixty mocks that did not match the product. This tool replaces a mock with a screenshot
 of the real screen, taken by headless Chromium (Playwright) against a seeded stack, and
-keeps the numbered pins: `docs/manual/assets/annotate.js` draws rings and pins on any
+keeps the numbered pins: `docs/manual/assets/annotate.js` draws marks and pins on any
 element inside a `.shot-stage` that carries `data-anno`, so the generated figure places
 one transparent box per pin over the image, at the pinned element's recorded position
-in percent, and annotate.js draws on those boxes as it does on mock elements.
+in percent, and annotate.js draws on those boxes as it does on mock elements (a bracket
+or a plain pin here, by the rule under `[[pins]]`).
 
 Usage, from the repo root (or `make manual-screenshots`, `make manual-screenshots-check`):
 
@@ -43,15 +44,22 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   (`selector`), `expect` (`selector`: wait until it is visible; the way a spec states
   the seeded state it needs), `goto` (`route`), or `press` (`key`).
 - `[[pins]]`: `n` (the legend number), `selector` (looked up INSIDE the clip element and
-  matching exactly one element), and the annotate.js options `side` (`tl`, `tr`, `bl`,
-  `br`, `t`, `b`, `l`, `r`; default `tr`), `color` (`red` or `blue`; default `red`),
-  `arrow`, `noring`, `ellipse` (booleans), and `pad` (ring padding in CSS pixels).
+  matching exactly one element), `mark` (`bracket` or `pin`; left out, the element's
+  measured size decides: one at least 240 CSS px wide AND 36 tall is a block and gets a
+  `bracket`, a thin line on one edge with the pin on its middle; anything smaller gets
+  a plain `pin` with no ring), `side` (`tl`, `tr`, `bl`, `br`, `t`, `b`, `l`, `r`; the
+  edge a bracket sits on, so only `t`, `b`, `l`, or `r` for one, or where a plain pin
+  sits; left out, `r` for a bracket and `tr` for a pin), and `pad` (CSS pixels between
+  the element and its bracket, or the box a plain pin is placed out from; default 7).
+  Every pin is drawn in the one annotation colour; there is no colour option. The whole
+  mark, pin included, must fit inside the clip (`choose_mark`, `mark_layout`).
 
 What a run does with a figure: it opens the route as the spec's user, runs the steps,
 adds the css, waits for the network and the fonts to settle, and measures the clip and
 every pin. A step or pin selector that matches nothing, or more than one element where
-one is needed, or a clip or pin element that is not visible (`display: none`,
-`visibility: hidden`), fails the figure with a message that names the figure and the
+one is needed, a clip or pin element that is not visible (`display: none`,
+`visibility: hidden`), or a pin whose mark would not fit inside the clip, fails the
+figure with a message that names the figure and the
 selector, and the run goes on to the next figure: that is the drift alarm the mocks
 never had. It is an alarm for a missing state or element only: check mode compares
 neither the image nor the pins' positions with what is committed. Every request the
@@ -60,7 +68,8 @@ page sends other than GET, HEAD, and OPTIONS is blocked, save a POST of the sign
 origin, and a figure whose page tried to write fails, naming the request: a capture
 never changes the stack. In write mode it then takes the screenshot, writes
 `docs/manual/assets/shots/<page>/<figure>.png` (only when the bytes differ), and
-rewrites the figure's block between the page's two markers:
+rewrites the figure's block (the `.shot-stage` and, after it, a link to the image that
+manual.css shows only at phone width) between the page's two markers:
 
     <!-- shot:<page>/<figure>:start -->
     <!-- shot:<page>/<figure>:end -->
@@ -72,10 +81,11 @@ with another figure's marker between the two fails the figure. The page keeps it
 ends (CRLF or LF). A marker on any manual page whose id has no spec fails the run (when
 every spec runs, not with `--only`). Check mode does everything except the screenshot
 and the writes, so it verifies the specs, the markers, that the seeded state is
-reachable, and that every pinned element exists and is visible; it does not compare
-the image or the pin positions. Two captures close together on the same data give the
-same bytes; captures hours apart may not (the Activity table's reserved hours keep
-counting, and dates and instance ids change whenever seed-manual books a new sample).
+reachable, that every pinned element exists and is visible, and that its mark fits;
+it does not compare the image or the pin positions. Two captures close together on the
+same data give the same bytes; captures hours apart may not (the Activity table's
+reserved hours keep counting, and dates and instance ids change whenever seed-manual
+books a new sample).
 
 The pure parts (spec parsing, the geometry, the block, the rewrite, the request guard)
 need no browser and are tested in `tests/unit/test_manual_shots.py`, which runs in
@@ -107,7 +117,22 @@ MANUAL_DIR = REPO_ROOT / "docs" / "manual"
 SHOTS_DIR = "assets/shots"
 
 PIN_SIDES = ("tl", "tr", "bl", "br", "t", "b", "l", "r")
-PIN_COLORS = ("red", "blue")
+EDGE_SIDES = ("t", "b", "l", "r")
+EDGE_NAMES = {"t": "top", "b": "bottom", "l": "left", "r": "right"}
+MARKS = ("bracket", "pin")
+
+# The mark geometry, in CSS pixels; `docs/manual/assets/annotate.js` draws with the same
+# numbers (its PIN_R, PIN_HALO, PIN_OFF, PAD, and ARM), and the engine test in
+# tests/e2e/test_manual_shots_engine_playwright.py compares the two.
+PIN_RADIUS = 11  # a pin is a 22 px disc
+PIN_HALO = 2  # with a 2 px white ring around it
+PIN_OFFSET = 17  # a plain pin's centre, out from the padded box on its side
+DEFAULT_PAD = 7  # the padded box: the element grown by `pad`, 7 when the spec has none
+BRACKET_ARM = 6  # a bracket's two short arms, back toward the element
+# The mark-choice rule: an element at least this wide AND this tall is a block and gets
+# a bracket; anything smaller (a tab, a button, a field) gets a plain pin.
+BLOCK_MIN_WIDTH = 240
+BLOCK_MIN_HEIGHT = 36
 ACTIONS = {
     "click": ("selector",),
     "hover": ("selector",),
@@ -116,7 +141,7 @@ ACTIONS = {
     "press": ("key",),
 }
 STEP_KEYS = {"action", "selector", "route", "key", "until", "max"}
-PIN_KEYS = {"n", "selector", "side", "color", "arrow", "noring", "ellipse", "pad"}
+PIN_KEYS = {"n", "selector", "side", "mark", "pad"}
 TOP_KEYS = {
     "alt",
     "user",
@@ -160,14 +185,22 @@ class Box:
 
 @dataclass(frozen=True)
 class Pin:
+    """One `[[pins]]` entry; `side` and `mark` are None when the spec leaves them out."""
+
     n: int
     selector: str
-    side: str = "tr"
-    color: str = "red"
-    arrow: bool = False
-    noring: bool = False
-    ellipse: bool = False
+    side: str | None = None
+    mark: str | None = None
     pad: int | None = None
+
+
+@dataclass(frozen=True)
+class Placed:
+    """A measured pin: its box in percent of the clip, its mark, and its side."""
+
+    box: Box
+    mark: str
+    side: str
 
 
 @dataclass(frozen=True)
@@ -298,28 +331,21 @@ def _parse_pin(where: str, i: int, data: object) -> Pin:
     if "selector" not in data:
         raise SpecError(f'{label}: needs "selector"')
     _text(label, data, "selector")
-    side = data.get("side", "tr")
-    if side not in PIN_SIDES:
+    side = data.get("side")
+    if side is not None and side not in PIN_SIDES:
         raise SpecError(f"{label}: side {side!r} is not one of {', '.join(PIN_SIDES)}")
-    color = data.get("color", "red")
-    if color not in PIN_COLORS:
-        raise SpecError(f"{label}: color {color!r} is not one of {', '.join(PIN_COLORS)}")
-    for flag in ("arrow", "noring", "ellipse"):
-        if flag in data and not isinstance(data[flag], bool):
-            raise SpecError(f'{label}: "{flag}" must be true or false')
+    mark = data.get("mark")
+    if mark is not None and mark not in MARKS:
+        raise SpecError(f"{label}: mark {mark!r} is not one of {', '.join(MARKS)}")
+    if mark == "bracket" and side is not None and side not in EDGE_SIDES:
+        raise SpecError(
+            f"{label}: a bracket sits on one edge; side {side!r} is not one of "
+            f"{', '.join(EDGE_SIDES)}"
+        )
     pad = data.get("pad")
     if pad is not None and (not _whole(pad) or not 0 <= pad <= 40):
         raise SpecError(f'{label}: "pad" must be a whole number from 0 to 40')
-    return Pin(
-        n=n,
-        selector=data["selector"],
-        side=side,
-        color=color,
-        arrow=data.get("arrow", False),
-        noring=data.get("noring", False),
-        ellipse=data.get("ellipse", False),
-        pad=pad,
-    )
+    return Pin(n=n, selector=data["selector"], side=side, mark=mark, pad=pad)
 
 
 def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpec:
@@ -451,6 +477,122 @@ def pin_percent(pin: Box, clip: Box) -> tuple[float, float, float, float]:
     )
 
 
+SIDE_NAMES = {
+    "tl": "top left",
+    "tr": "top right",
+    "bl": "bottom left",
+    "br": "bottom right",
+    **EDGE_NAMES,
+}
+
+
+def choose_mark(pin: Pin, element: Box) -> tuple[str, str]:
+    """The pin's (mark, side): the spec's `mark`, else by the element's measured size.
+
+    The rule: an element at least BLOCK_MIN_WIDTH wide and BLOCK_MIN_HEIGHT tall (CSS
+    pixels) is a block and gets a `bracket`; any other element gets a plain `pin`. The
+    side is the spec's `side`, else `r` for a bracket and `tr` for a pin. A bracket sits
+    on one edge, so a block whose spec names a corner side is refused.
+    """
+    block = element.w >= BLOCK_MIN_WIDTH and element.h >= BLOCK_MIN_HEIGHT
+    mark = pin.mark or ("bracket" if block else "pin")
+    side = pin.side or ("r" if mark == "bracket" else "tr")
+    if mark == "bracket" and side not in EDGE_SIDES:
+        raise ShotError(
+            f"the element is a block ({_num(element.w)}x{_num(element.h)} CSS px, at least "
+            f"{BLOCK_MIN_WIDTH}x{BLOCK_MIN_HEIGHT}), so it gets a bracket on one edge, and "
+            f'side {side!r} is a corner; set side to t, b, l, or r, or mark = "pin"'
+        )
+    return mark, side
+
+
+@dataclass(frozen=True)
+class MarkLayout:
+    """Where annotate.js draws a mark, in CSS pixels from the clip's top left: the pin's
+    centre and, for a bracket, its four points (arm, corner, corner, arm)."""
+
+    pin: tuple[float, float]
+    bracket: tuple[tuple[float, float], ...] = ()
+
+
+def mark_layout(
+    mark: str, side: str, pad: int | None, element: Box, size: tuple[float, float]
+) -> MarkLayout:
+    """The mark's geometry for `element` (relative to the clip, whose size is `size`).
+
+    The padded box is the element grown by `pad` (DEFAULT_PAD when None) on every side.
+    A bracket is a line on the padded box's `side` edge, as long as the element's own
+    edge (so brackets on blocks stacked closer than twice the pad never touch), with a
+    BRACKET_ARM arm back toward the element at each end, and its pin is centred on the
+    middle of that line.
+    A plain pin's centre is PIN_OFFSET out from the padded box on its side (both ways for
+    a corner). The whole mark, the pin with its white ring included, must lie inside the
+    clip, or the pin would be pushed onto the element it marks: refused, naming the
+    edge it crosses.
+    """
+    width, height = size
+    p = DEFAULT_PAD if pad is None else pad
+    x0, y0 = element.x - p, element.y - p
+    x1, y1 = element.x + element.w + p, element.y + element.h + p
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    arm = BRACKET_ARM
+    bracket: tuple[tuple[float, float], ...] = ()
+    if mark == "bracket":
+        ex0, ey0 = element.x, element.y
+        ex1, ey1 = element.x + element.w, element.y + element.h
+        if side == "r":
+            bracket = ((x1 - arm, ey0), (x1, ey0), (x1, ey1), (x1 - arm, ey1))
+            pin = (x1, cy)
+        elif side == "l":
+            bracket = ((x0 + arm, ey0), (x0, ey0), (x0, ey1), (x0 + arm, ey1))
+            pin = (x0, cy)
+        elif side == "t":
+            bracket = ((ex0, y0 + arm), (ex0, y0), (ex1, y0), (ex1, y0 + arm))
+            pin = (cx, y0)
+        else:
+            bracket = ((ex0, y1 - arm), (ex0, y1), (ex1, y1), (ex1, y1 - arm))
+            pin = (cx, y1)
+    else:
+        off = PIN_OFFSET
+        px = {"l": x0 - off, "r": x1 + off, "t": cx, "b": cx}.get(
+            side, x0 - off if side.endswith("l") else x1 + off
+        )
+        py = {"t": y0 - off, "b": y1 + off, "l": cy, "r": cy}.get(
+            side, y0 - off if side.startswith("t") else y1 + off
+        )
+        pin = (px, py)
+    reach = PIN_RADIUS + PIN_HALO
+    xs = [pt[0] for pt in bracket] + [pin[0] - reach, pin[0] + reach]
+    ys = [pt[1] for pt in bracket] + [pin[1] - reach, pin[1] + reach]
+    where = f"the {mark} on the {SIDE_NAMES[side]} side"
+    hint = "widen the spec's margin on that side or choose another side"
+    if min(xs) < 0:
+        raise ShotError(f"{where} reaches x {_num(min(xs))}, past the clip's left edge; {hint}")
+    if max(xs) > width:
+        raise ShotError(
+            f"{where} reaches x {_num(max(xs))}, past the clip's right edge at "
+            f"{_num(width)}; {hint}"
+        )
+    if min(ys) < 0:
+        raise ShotError(f"{where} reaches y {_num(min(ys))}, past the clip's top edge; {hint}")
+    if max(ys) > height:
+        raise ShotError(
+            f"{where} reaches y {_num(max(ys))}, past the clip's bottom edge at "
+            f"{_num(height)}; {hint}"
+        )
+    return MarkLayout(pin=pin, bracket=bracket)
+
+
+def place_pin(pin: Pin, element: Box, clip: Box) -> Placed:
+    """A measured pin element, placed: its percent box, its mark, and its side; refused
+    when the element is not inside the clip, has no area, or its mark does not fit."""
+    box = Box(*pin_percent(element, clip))
+    mark, side = choose_mark(pin, element)
+    relative = Box(element.x - clip.x, element.y - clip.y, element.w, element.h)
+    mark_layout(mark, side, pin.pad, relative, (clip.w, clip.h))
+    return Placed(box=box, mark=mark, side=side)
+
+
 # ---------------------------------------------------------------- the block
 
 
@@ -459,11 +601,17 @@ def _num(value: float) -> str:
     return text or "0"
 
 
-def render_block(spec: FigureSpec, size: tuple[int, int], boxes: dict[int, Box]) -> str:
-    """The `.shot-stage` that goes between the markers.
+FULL_SIZE_LINK = "Open the full-size image"
 
-    `size` is the clip's size in CSS pixels; `boxes` the pins' percent boxes by number
-    (left, top, width, height in a Box).
+
+def render_block(spec: FigureSpec, size: tuple[int, int], placed: dict[int, Placed]) -> str:
+    """The `.shot-stage` that goes between the markers, then the full-size image link.
+
+    `size` is the clip's size in CSS pixels; `placed` the pins by number, each with its
+    percent box (left, top, width, height), its mark, and its side. A bracket is written
+    as `data-anno-shape="bracket"` and a plain pin as `data-anno-noring`, the attributes
+    annotate.js reads. The link (`.shot-full`, shown by manual.css only at phone width)
+    opens the image itself.
     """
     lines = [
         '<div class="shot-stage shot-real">',
@@ -471,23 +619,18 @@ def render_block(spec: FigureSpec, size: tuple[int, int], boxes: dict[int, Box])
         f'alt="{html.escape(spec.alt)}" loading="lazy" decoding="async" />',
     ]
     for pin in spec.pins:
-        b = boxes[pin.n]
-        attrs = [f'data-anno="{pin.n}"', f'data-anno-pin="{pin.side}"']
-        if pin.color != "red":
-            attrs.append(f'data-anno-color="{pin.color}"')
-        if pin.ellipse:
-            attrs.append('data-anno-shape="ellipse"')
+        p = placed[pin.n]
+        b = p.box
+        attrs = [f'data-anno="{pin.n}"', f'data-anno-pin="{p.side}"']
+        attrs.append('data-anno-shape="bracket"' if p.mark == "bracket" else "data-anno-noring")
         if pin.pad is not None:
             attrs.append(f'data-anno-pad="{pin.pad}"')
-        if pin.arrow:
-            attrs.append("data-anno-arrow")
-        if pin.noring:
-            attrs.append("data-anno-noring")
         style = f"left:{_num(b.x)}%;top:{_num(b.y)}%;width:{_num(b.w)}%;height:{_num(b.h)}%"
         lines.append(
             f'  <span class="shot-pin" style="{style}" {" ".join(attrs)} aria-hidden="true"></span>'
         )
     lines.append("</div>")
+    lines.append(f'<a class="shot-full" href="{spec.image}">{FULL_SIZE_LINK}</a>')
     return "\n".join(lines)
 
 
@@ -810,8 +953,8 @@ class _Run:
                     f"on {step.selector}"
                 )
 
-    def figure(self, spec: FigureSpec) -> tuple[bytes | None, Box, dict[int, Box]]:
-        """Reach the spec's state; return (png or None in check mode, clip, pin boxes)."""
+    def figure(self, spec: FigureSpec) -> tuple[bytes | None, Box, dict[int, Placed]]:
+        """Reach the spec's state; return (png or None in check mode, clip, placed pins)."""
         context, blocked = self._context(spec, self.session(spec))
         try:
             page = self._page(context)
@@ -828,16 +971,15 @@ class _Run:
             refuse_writes(blocked)
             clip_el = self._one(page, spec.clip, "clip", visible=True)
             clip = clip_box(self._box(clip_el, "clip", spec.clip), spec.margin, spec.viewport)
-            boxes: dict[int, Box] = {}
+            boxes: dict[int, Placed] = {}
             for pin in spec.pins:
                 what = f"pin {pin.n}"
                 found = self._one(clip_el, pin.selector, what, visible=True)
                 found_box = self._box(found, what, pin.selector)
                 try:
-                    pct = pin_percent(found_box, clip)
+                    boxes[pin.n] = place_pin(pin, found_box, clip)
                 except ShotError as exc:
                     raise ShotError(f"pin {pin.n} ({pin.selector}): {exc}") from None
-                boxes[pin.n] = Box(*pct)
             png = None
             if not self.check:
                 png = page.screenshot(
