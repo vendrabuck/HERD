@@ -183,6 +183,8 @@ Adding or converting a figure, end to end:
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
    `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account, the
    route, read-only steps, the clip, the pins with their legend numbers, the alt text.
+   A pin entry takes only `n`, `selector`, `mark`, `side`, and `pad`; leave `mark` out
+   and the tool chooses it by the rule in "How figures are marked" below.
    Prefer selectors by role and accessible name; each must match exactly one element on a
    stack where `make seed-manual` has run many times, which leaves ended rows with the
    same purpose (the detail-modal spec opens only the `ACTIVE` row for that reason); the
@@ -200,7 +202,8 @@ Adding or converting a figure, end to end:
    `docs/manual/assets/shots/`, the index, and any seed piece with its tests.
 
 What `make manual-screenshots-check` proves: each figure's state is reachable as its
-account, and every pinned element exists and is visible. What it does not prove: it
+account, every pinned element exists and is visible, and every pin's mark fits inside
+the clip. What it does not prove: it
 compares neither the image nor the pins' positions with what is committed, so a screen
 that changed under unchanged selectors passes with a stale image. Recapture a figure when
 its screen is meant to change.
@@ -243,21 +246,61 @@ element, so look (section 5).
 
 ### How figures are marked
 
-This section states only what main draws on 2026-12-14. A change to how pins are drawn
-rewrites this section and rechecks section 3's figure steps and its "What
+This section states only what main draws from PR #2079 (2026-12-14) on. A change to how pins are
+drawn rewrites this section and rechecks section 3's figure steps and its "What
 `make manual-screenshots-check` proves" paragraph, which describe the same tool.
 
 `docs/manual/assets/annotate.js` draws a numbered pin beside every element inside a
-`.shot-stage` that carries `data-anno="N"`, and a ring around it unless it carries
-`data-anno-noring`. The attributes
-`data-anno-pin` (the side or corner), `data-anno-color` (`red` or `blue`),
-`data-anno-shape` (`rect` or `ellipse`), `data-anno-arrow`, `data-anno-noring`, and
-`data-anno-pad` choose where and how. On a mock
-the attributes sit on the drawn elements. On a real screenshot `scripts/manual_shots.py`
-writes one transparent `<span class="shot-pin">` per pin over the image, at the pinned
-element's recorded box, carrying the same attributes from the spec's `[[pins]]` entries
-(`side`, `color`, `arrow`, `noring`, `ellipse`, `pad`). The legend's numbers come from a
-CSS counter on `<ol class="legend">` in `docs/manual/assets/manual.css`.
+`.shot-stage` that carries `data-anno="N"`. Every pin and mark is one colour, the
+manual's `--anno` red (`#dc2626`); `data-anno-color` is not read, and no page carries it.
+On a mock the attributes sit on the drawn elements, and the mock keeps the marks its
+author wrote: a ring by default, a plain pin with `data-anno-noring`, an ellipse with
+`data-anno-shape="ellipse"`, an arrow with `data-anno-arrow`, the pin's side or corner in
+`data-anno-pin`, and `data-anno-pad`.
+
+On a real screenshot `scripts/manual_shots.py` writes one transparent
+`<span class="shot-pin">` per pin over the image, at the pinned element's recorded box,
+with `data-anno-pin` and either `data-anno-shape="bracket"` or `data-anno-noring` (and
+`data-anno-pad` when the spec sets `pad`). A spec's `[[pins]]` entry takes exactly
+`n`, `selector`, `mark`, `side`, and `pad`. The mark is the spec's `mark` (`bracket` or
+`pin`), or, when it is left out, the measured size decides:
+
+- An element at least 240 CSS px wide and 36 tall is a block and gets a bracket: a thin
+  line `pad` px out from one edge (`side`: `t`, `b`, `l`, or `r`, default `r`; a block
+  whose `side` is a corner fails the figure), as long as that edge, with the pin on its
+  middle.
+- A bracket is never shorter than its own pin: when the edge it would run along (the
+  height for `l` or `r`, the width for `t` or `b`) is under 64 CSS px, the block gets a
+  plain pin instead, and a spec that sets `mark = "bracket"` there fails the figure.
+- A bracket's `pad` is 14 by default and never less, so its pin and white ring stay
+  1 px clear of the element; a smaller `pad` with `mark = "bracket"` is refused when the
+  spec is read, and a block that would get a bracket with it fails the figure.
+- Anything smaller gets a plain pin with no ring, its centre `pad` (default 7) plus
+  17 px out from the element on its `side` (default `tr`; both ways for a corner).
+
+The whole mark, pin and white ring included, must fit inside the clip, or the figure
+fails naming the edge it crosses. A spec that still uses an old key, `color`, `arrow`,
+`noring`, or `ellipse`, is refused when it is read: `unknown key "<key>"; known keys:
+mark, n, pad, selector, side`.
+
+Pins and legend items are linked both ways, on every figure, by annotate.js alone. A
+pin whose legend item is pictured is a link named "Pin N: <lead>, go to its legend
+item", the lead being the item's first bold text (its text up to the first colon or full
+stop when it has none) without trailing punctuation; the item gets a button over its
+number, "Show pin N, <lead>, in the figure". A pin with no item, or on a not-pictured
+item, is drawn but not linked or focusable. Hovering or focusing a pin, hovering its
+item, or focusing inside the item from the keyboard highlights the pair and dims the
+rest; a mouse press inside an item does not hold the highlight. The keyboard model: a
+figure's pins are one tab stop, a group named "Figure pins" (role `toolbar`), in pin
+order whatever the order of the annotated elements; Right or Down moves to the next pin
+and Left or Up to the previous one, wrapping at the ends, Home and End go to the first
+and last, and Enter follows the pin to its item. A legend's buttons are one tab stop the
+same way, and Tab from an item a pin led to reaches that item's button. A key press drops
+a mouse hover's highlight, so focus wins.
+
+The legend's numbers come from a CSS counter on `<ol class="legend">` in
+`docs/manual/assets/manual.css`. DEVELOPMENT.md, "Branch protection and releases" (the
+"Manual figures and legends" and "Real screenshots" paragraphs) is the reference.
 
 ## 4. Pages, release pages, and search
 
@@ -289,7 +332,7 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
 
 1. The guards:
    `env -u VIRTUAL_ENV uv run --frozen pytest tests/unit/test_manual_figure_legends.py tests/unit/test_manual_release_pages.py tests/unit/test_manual_search_index.py -q`,
-   and `(cd frontend && npx vitest run src/test/manual/manualSearch.test.ts)` (run
+   and `(cd frontend && npx vitest run src/test/manual)` (run
    `make frontend-install` first if `frontend/node_modules` is missing or stale). A change
    to the capture tool or the seed also runs `tests/unit/test_manual_shots.py`,
    `tests/unit/test_seed_manual.py`, the whole `tests/unit` suite with
@@ -355,7 +398,10 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
 
 What runs without you: per pull request, the backend job runs `tests/unit` (the three
 manual guards and `tests/unit/test_manual_shots.py` among them) and the frontend job runs
-the vitest suite with `frontend/src/test/manual/manualSearch.test.ts`. Not per pull
+the vitest suite with `frontend/src/test/manual/manualSearch.test.ts` and
+`frontend/src/test/manual/manualAnnotate.test.ts`, which runs annotate.js on every
+manual page except the release pages and fails when a figure's pins are out of pin
+order or are not one tab stop. Not per pull
 request: the e2e suite, which holds `tests/e2e/test_manual_search_playwright.py` and
 `tests/e2e/test_manual_shots_engine_playwright.py`, runs in the nightly and the gates. The
 nightly (`.github/workflows/nightly.yml`) also runs `make seed-manual` then
