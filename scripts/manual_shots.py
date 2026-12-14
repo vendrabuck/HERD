@@ -59,8 +59,9 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   drag and drop such as a palette card's), or `upload` (`selector`, an
   `<input type="file">`; `file`, a path relative to the spec's own folder,
   `scripts/manual_shot_specs/<page>/`, with no `..`, naming a file that exists when the
-  spec is read; the tool reads the file and hands the page its bytes, its name, and a
-  type from its extension).
+  spec is read and is not a `.toml` file, since every `.toml` file there is taken for a
+  figure spec (a CSV or JSON sample sits beside the spec); the tool reads the file and
+  hands the page its bytes, its name, and a type from its extension).
 - `[[pins]]`: `n` (the legend number), `selector` (looked up INSIDE the clip element and
   matching exactly one element), `mark` (`bracket` or `pin`; left out, the element's
   measured size decides: one at least 240 CSS px wide AND 36 tall is a block and gets a
@@ -90,8 +91,8 @@ and the token refresh, which open and renew its session. The browser's requests 
 guard (`is_allowed_request`, `make_guard`): GET, HEAD, and OPTIONS go through, and of
 the rest only these POSTs to the stack's own origin (its scheme, host, and port) do:
 
-- the sign-in (`/api/auth/login`) and the token refresh (`/api/auth/refresh`), with any
-  query and a trailing slash aside;
+- the sign-in (`/api/auth/login`) and the token refresh (`/api/auth/refresh`), at
+  exactly that path and with no query string, as the frontend sends them;
 - three POSTs that only read, at exactly their path and with no query string
   (`READ_ONLY_POSTS`): `/api/inventory/devices/batch` (the topology editor loads its
   devices), `/api/cabling/pathfind/batch` (the editor's and the Routes tab's paths),
@@ -104,15 +105,16 @@ the rest only these POSTs to the stack's own origin (its scheme, host, and port)
 
 Paths and queries are compared character for character as the browser sends them,
 never decoded, so a request that differs from an allowed one by a prefix, a suffix, a
-percent-encoding, its origin, or its method is blocked, and so is a read-only POST or a
-dry run with a trailing slash or another query.
+trailing slash, a doubled slash, a dot segment, a percent-encoding, its query, its
+origin, or its method is blocked.
 The guard sends an allowed POST itself and never follows a redirect: a 3xx answer is
 not handed to the page and counts as blocked. Every other request is blocked, and a
-figure whose page tried one fails, naming it (`PATCH /api/user-profile/preferences`,
+figure whose page sent one fails, naming it (`PATCH /api/user-profile/preferences`,
 for one, which a list's search box sends half a second after it is typed into). The
-check runs once, after the page has settled before the capture (`refuse_writes`): a
-request the page sends after that is still blocked but does not fail the figure. In
-write mode it then takes the screenshot, writes
+check (`refuse_writes`) runs twice: after the page has settled before the capture, and
+again after the pins are measured and, in write mode, the screenshot taken; a request
+the page sends after that is still blocked but does not fail the figure. In write mode
+the run then writes
 `docs/manual/assets/shots/<page>/<figure>.png` (only when the bytes differ), and
 rewrites the figure's block (the `.shot-stage` and, after it, a link to the image that
 manual.css shows only at phone width) between the page's two markers:
@@ -240,7 +242,8 @@ SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEEDED_USER = re.compile(r"^(admin|user)([1-9][0-9]*)$")
 
 # Requests a capture may send that write: the sign-in and the token refresh, a POST to
-# the stack's own origin, any query, a trailing slash aside.
+# the stack's own origin at exactly this path with no query string, as the frontend
+# sends them (`frontend/src/api/auth.ts`, `frontend/src/api/client.ts`).
 ALLOWED_WRITES = ("/api/auth/login", "/api/auth/refresh")
 # POSTs that read: each route's handler and everything it calls were read and write
 # nothing (no row, no outbox event, no usage meter, no stored cache). Allowed only to
@@ -421,6 +424,11 @@ def _upload_file(label: str, value: str, folder: Path) -> Path:
     if rel.is_absolute() or ".." in rel.parts or "\\" in value:
         raise SpecError(
             f'{label}: "file" must be a relative path inside the spec\'s folder, with no ..'
+        )
+    if rel.suffix == ".toml":
+        raise SpecError(
+            f'{label}: "file" must not be a .toml file: every .toml file under '
+            "scripts/manual_shot_specs is taken for a figure spec"
         )
     target = (folder / rel).resolve()
     if folder.resolve() not in target.parents or not target.is_file():
@@ -944,22 +952,21 @@ def is_allowed_request(method: str, url: str, base_url: str) -> bool:
     """True for a request a capture may send: a read (GET, HEAD, OPTIONS, any origin),
     or a POST to the stack itself (the same scheme, host, and port as `base_url`) at a
     path under `base_url`'s own path that is
-    - one of ALLOWED_WRITES, the sign-in or the token refresh, with any query and a
-      trailing slash aside;
-    - one of READ_ONLY_POSTS exactly, with no query string;
+    - one of ALLOWED_WRITES (the sign-in or the token refresh) or of READ_ONLY_POSTS
+      exactly, with no query string;
     - a key of DRY_RUN_POSTS exactly, with a query string that is exactly one of its
       values.
     The path and the query are compared as the browser sends them, never decoded, so
-    an encoded, dot-segment, or doubled-slash spelling of an allowed path is refused."""
+    an encoded, dot-segment, doubled-slash, or trailing-slash spelling of an allowed
+    path is refused."""
     if method.upper() in READ_METHODS:
         return True
     if method.upper() != "POST" or _origin(url) != _origin(base_url):
         return False
     prefix = urlsplit(base_url).path.rstrip("/")
     parts = urlsplit(url)
-    if parts.path.rstrip("/") in {prefix + write for write in ALLOWED_WRITES}:
-        return True
-    if not parts.query and parts.path in {prefix + read for read in READ_ONLY_POSTS}:
+    exact = {prefix + path for path in (*ALLOWED_WRITES, *READ_ONLY_POSTS)}
+    if not parts.query and parts.path in exact:
         return True
     return any(
         parts.path == prefix + path and parts.query in queries
@@ -1028,11 +1035,12 @@ def not_visible(what: str, selector: str) -> str:
 
 
 def refuse_writes(blocked: list[str]) -> None:
-    """Fail the figure when its page tried a request the guard blocked."""
+    """Fail the figure when the guard blocked a request its page sent: a write it
+    refused, or an allowed POST answered with a redirect it did not follow."""
     if blocked:
         raise ShotError(
-            f"the page tried to write ({', '.join(blocked)}); a capture is read-only, so a "
-            "step must not save, and the request was blocked"
+            f"the capture blocked a request the page sent ({', '.join(blocked)}); a "
+            "capture is read-only, so a step must not save, and a redirect is not followed"
         )
 
 
@@ -1202,6 +1210,8 @@ class _Run:
         """Press the mouse on the source, move it to the drop point in DRAG_STEPS
         moves, and release it (`drag_points`): the pointer events a React Flow handle
         reads, and in Chromium the HTML5 drag and drop a palette card starts."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
         source = self._one(page, step.selector, what, visible=True)
         source.scroll_into_view_if_needed()
         target_box = None
@@ -1216,6 +1226,16 @@ class _Run:
             )
         except ShotError as exc:
             raise ShotError(f"{what}: {exc}") from None
+        # Hovering first has Playwright check that the source takes the pointer at its
+        # centre, the drag's start: another element over it fails the step here instead
+        # of taking the press.
+        try:
+            source.hover(timeout=self.STEP_TIMEOUT_MS)
+        except PlaywrightTimeout:
+            raise ShotError(
+                f"{what}: {step.selector} cannot take the pointer (hidden, moving, or under "
+                f"another element) within {self.STEP_TIMEOUT_MS // 1000} s"
+            ) from None
         page.mouse.move(*start)
         page.mouse.down()
         page.mouse.move(*end, steps=self.DRAG_STEPS)
@@ -1242,7 +1262,14 @@ class _Run:
         elif step.action == "hover":
             self._one(page, step.selector, what).hover()
         elif step.action == "fill":
-            self._one(page, step.selector, what).fill(step.text)
+            field = self._one(page, step.selector, what)
+            try:
+                field.fill(step.text, timeout=self.STEP_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                raise ShotError(
+                    f"{what}: {step.selector} cannot be filled (not a visible, enabled, "
+                    f"editable field) within {self.STEP_TIMEOUT_MS // 1000} s"
+                ) from None
         elif step.action == "select":
             try:
                 self._one(page, step.selector, what).select_option(
@@ -1251,10 +1278,16 @@ class _Run:
             except PlaywrightTimeout:
                 raise ShotError(
                     f"{what}: {step.selector} has no option {step.option!r} (by value or "
-                    f"label) within {self.STEP_TIMEOUT_MS // 1000} s"
+                    f"label), or is not selectable, within {self.STEP_TIMEOUT_MS // 1000} s"
                 ) from None
         elif step.action == "upload":
-            self._one(page, step.selector, what).set_input_files(upload_payload(step.file))
+            field = self._one(page, step.selector, what)
+            try:
+                field.set_input_files(upload_payload(step.file), timeout=self.STEP_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                raise ShotError(
+                    f"{what}: {step.selector} took no file within {self.STEP_TIMEOUT_MS // 1000} s"
+                ) from None
         elif step.action == "drag":
             self._drag(page, step, what)
         elif step.until is None:
@@ -1305,7 +1338,12 @@ class _Run:
                     animations="disabled",
                     caret="hide",
                 )
-            self.sessions[spec.user] = context.storage_state()
+            # Again, for a request the page sent while the pins were measured and the
+            # image taken (a debounced save that fired late): the image may show a state
+            # the product would have saved.
+            refuse_writes(blocked)
+            if spec.user != SIGNED_OUT:
+                self.sessions[spec.user] = context.storage_state()
             return png, clip, boxes
         finally:
             context.close()

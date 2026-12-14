@@ -534,8 +534,8 @@ def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_br
     specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
     _, problems = _run(specs, manual, app, pw_browser)
     assert problems == [
-        f"page/fig: the page tried to write (PUT {app}/api/thing); a capture is read-only, "
-        "so a step must not save, and the request was blocked"
+        f"page/fig: the capture blocked a request the page sent (PUT {app}/api/thing); a "
+        "capture is read-only, so a step must not save, and a redirect is not followed"
     ]
     assert ("PUT", "/api/thing") not in _App.seen
 
@@ -814,7 +814,8 @@ def test_fill_select_and_a_control_click_reach_their_state(tmp_path, app, pw_bro
     )
     assert lines == ["page/reach: ok (1 pins found, as user2)"]
     assert problems == [
-        "page/missing: step 1 (select): #kind has no option 'Nope' (by value or label) within 2 s",
+        "page/missing: step 1 (select): #kind has no option 'Nope' (by value or label), or is "
+        "not selectable, within 2 s",
         "page/plain: step 9 (expect): the state is not reached: nothing visible matches "
         "#sel-a.selected within 2 s",
     ]
@@ -868,8 +869,9 @@ def test_an_upload_reaches_the_stack_only_as_a_dry_run(tmp_path, app, pw_browser
     )
     assert lines == ["page/dry: ok (1 pins found, as user2)"]
     assert problems == [
-        f"page/commit: the page tried to write (POST {app}/api/inventory/devices/import); "
-        "a capture is read-only, so a step must not save, and the request was blocked"
+        f"page/commit: the capture blocked a request the page sent (POST "
+        f"{app}/api/inventory/devices/import); a capture is read-only, so a step must not "
+        "save, and a redirect is not followed"
     ]
     # The dry run reached the server once, with the whole file; the commit never did.
     posts = [path for method, path in _App.seen if method == "POST" and "import" in path]
@@ -890,9 +892,9 @@ def test_a_read_only_post_goes_through_and_a_redirect_is_not_followed(tmp_path, 
     )
     assert lines == ["page/batch: ok (1 pins found, as user2)"]
     assert problems == [
-        f"page/redirect: the page tried to write (POST {app}/api/cabling/pathfind/batch "
-        f"answered 307, a redirect to {app}/api/elsewhere); a capture is read-only, so a "
-        "step must not save, and the request was blocked"
+        f"page/redirect: the capture blocked a request the page sent (POST "
+        f"{app}/api/cabling/pathfind/batch answered 307, a redirect to {app}/api/elsewhere); "
+        "a capture is read-only, so a step must not save, and a redirect is not followed"
     ]
     assert _App.bodies["/api/inventory/devices/batch"] == b'{"device_ids": []}'
     # The server answered the redirect, and nothing followed it.
@@ -904,8 +906,9 @@ def test_typing_into_a_box_that_saves_a_preference_fails_the_figure(tmp_path, ap
     spec = _steps_spec(_step("fill", selector="#pref", text="HA failover"))
     _, problems = _check(tmp_path, app, pw_browser, {"page/pref": spec})
     assert problems == [
-        f"page/pref: the page tried to write (PATCH {app}/api/user-profile/preferences); a "
-        "capture is read-only, so a step must not save, and the request was blocked"
+        f"page/pref: the capture blocked a request the page sent (PATCH "
+        f"{app}/api/user-profile/preferences); a capture is read-only, so a step must not "
+        "save, and a redirect is not followed"
     ]
     assert not [hit for hit in _App.seen if hit[0] == "PATCH"]
 

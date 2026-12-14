@@ -188,8 +188,9 @@ Adding or converting a figure, end to end:
    `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (`none`
    for a figure taken signed out, such as the sign-in page), the route, steps that save
    nothing (`click`, with `modifiers` for a multi-select; `hover`, `expect`, `goto`,
-   `press`, `fill`, `select`, `drag`, and `upload`, whose file sits beside the spec; the
-   module docstring has each step's keys), the clip, the pins with their legend
+   `press`, `fill`, `select`, `drag`, and `upload`, whose file sits beside the spec and
+   is never a `.toml` file, since the tool takes every `.toml` file there for a spec;
+   the module docstring has each step's keys), the clip, the pins with their legend
    numbers, the alt text.
    A pin entry takes only `n`, `selector`, `mark`, `side`, and `pad`; leave `mark` out
    and the tool chooses it by the rule in "How figures are marked" below.

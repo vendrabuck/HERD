@@ -15,11 +15,14 @@ read-only POST at its exact path and every near miss of it refused, the device i
 only as an exact dry run and every other spelling refused), the route guard that
 applies it on fake routes (a read continues, an allowed POST is sent with no redirect
 followed, a redirect answer is aborted and recorded, a request that gets no answer is
-aborted unrecorded), and the failure of a figure whose page tried a write; the
-not-visible refusal for a clip or pin, on fake locators; the account lookup; and the
-wiring (lint lists, the Makefile targets, every committed spec parses and names a manual
-page). These run in per-PR CI, so the guard
-is pinned there. The browser half (signing in, running steps, measuring, the
+aborted unrecorded), and the failure of a figure whose page sent a blocked request;
+`_Run.figure` on fake browser objects (a request blocked before the capture, or while
+the pins are measured or the image taken, fails the figure; a signed-out figure stores
+no session) and `_Run._step`'s timeouts (a fill, a select, an upload, and a drag's
+hover wait the step budget and fail naming the step); the not-visible refusal for a
+clip or pin, on fake locators; the account lookup; and the wiring (lint lists, the
+Makefile targets, every committed spec parses and names a manual page). These run in
+per-PR CI, so the guard is pinned there. The browser half (signing in, running steps, measuring, the
 screenshot) is exercised without a HERD stack by
 `tests/e2e/test_manual_shots_engine_playwright.py`, which runs in the nightly and the
 gates, not per PR, and against a seeded stack by `make manual-screenshots-check`.
@@ -427,6 +430,28 @@ def test_the_new_step_kinds_parse(tmp_path):
             '[[steps]]\naction = "fill"\nselector = "#q"\ntext = "a"\nfile = "x.csv"\n',
             'step 1 (fill): "file" does not apply to fill',
         ),
+        # The type of an upload's file and a select's option, checked before either is
+        # used: a number would otherwise reach Path() as a TypeError, or a Step.
+        (
+            '[[steps]]\naction = "upload"\nselector = "#f"\nfile = 3\n',
+            'step 1 (upload): "file" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "upload"\nselector = "#f"\nfile = ""\n',
+            'step 1 (upload): "file" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "upload"\nselector = "#f"\nfile = ["a.csv"]\n',
+            'step 1 (upload): "file" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "select"\nselector = "#kind"\noption = 3\n',
+            'step 1 (select): "option" must be a non-empty string',
+        ),
+        (
+            '[[steps]]\naction = "select"\nselector = "#kind"\noption = " "\n',
+            'step 1 (select): "option" must be a non-empty string',
+        ),
     ],
 )
 def test_a_bad_new_step_is_refused_with_its_message(steps, message):
@@ -434,6 +459,10 @@ def test_a_bad_new_step_is_refused_with_its_message(steps, message):
 
 
 OUTSIDE = '"file" must be a relative path inside the spec\'s folder, with no ..'
+TOML = (
+    '"file" must not be a .toml file: every .toml file under scripts/manual_shot_specs '
+    "is taken for a figure spec"
+)
 
 
 @pytest.mark.parametrize(
@@ -461,6 +490,24 @@ def test_an_upload_file_outside_the_spec_folder_or_missing_is_refused(tmp_path, 
     with pytest.raises(ms.SpecError) as info:
         ms.load_specs(tmp_path)
     assert str(info.value) == f"{path}: step 1 (upload): " + message.format(folder=page)
+
+
+@pytest.mark.parametrize("name", ["sample.toml", "sub/sample.toml"])
+def test_an_upload_file_that_is_toml_is_refused(name):
+    # load_specs reads every <page>/*.toml as a figure and refuses one deeper, so a TOML
+    # sample beside its spec would stop the run on the sample itself; the step names
+    # the reason instead (checked before the file is looked for).
+    message = refused(
+        _with_steps(f'[[steps]]\naction = "upload"\nselector = "#f"\nfile = {name!r}\n')
+    )
+    assert message == f"user-reservations/detail-modal: step 1 (upload): {TOML}"
+    # Any other extension is looked for as usual.
+    message = refused(
+        _with_steps('[[steps]]\naction = "upload"\nselector = "#f"\nfile = "a.tom"\n')
+    )
+    assert message.endswith(
+        "\"file\" 'a.tom' is not a file in " + str(ms.SPEC_DIR / "user-reservations")
+    )
 
 
 def test_an_upload_file_without_a_spec_path_is_looked_up_in_the_page_spec_folder():
@@ -1098,8 +1145,25 @@ def test_the_real_manual_has_no_orphan_markers():
         ("HEAD", "https://h/x", True),
         ("OPTIONS", "https://h/api/x", True),
         ("POST", "https://h/api/auth/login", True),
-        ("POST", "https://h/api/auth/refresh?x=1", True),
-        ("POST", "https://h/api/auth/refresh/", True),
+        ("POST", "https://h/api/auth/refresh", True),
+        ("POST", "https://h/api/auth/refresh?", True),
+        # The sign-in and the refresh only as the frontend sends them: exact path, no
+        # query; a trailing or doubled slash, a dot segment, an encoding, or a query is
+        # refused, as for the read-only POSTs.
+        ("POST", "https://h/api/auth/refresh?x=1", False),
+        ("POST", "https://h/api/auth/login?next=/x", False),
+        ("POST", "https://h/api/auth/refresh/", False),
+        ("POST", "https://h/api/auth/login/", False),
+        ("POST", "https://h/api/auth/login//", False),
+        ("POST", "https://h/api/auth/refresh///?x=1", False),
+        ("POST", "https://h//api/auth/login", False),
+        ("POST", "https://h/api//auth/login", False),
+        ("POST", "https://h/api/auth/./login", False),
+        ("POST", "https://h/api/x/../auth/login", False),
+        ("POST", "https://h/api/auth/%6Cogin", False),
+        ("POST", "https://h/api/auth%2Flogin", False),
+        ("POST", "https://h/api/auth/login;x=1", False),
+        ("POST", "https://h/API/auth/login", False),
         ("POST", "https://h/api/auth/logout", False),
         ("POST", "https://h/api/reservations/", False),
         ("PUT", "https://h/api/auth/login", False),
@@ -1410,8 +1474,9 @@ def test_a_figure_with_a_blocked_request_fails_naming_it():
     with pytest.raises(ms.ShotError) as info:
         ms.refuse_writes(["PUT https://h/api/thing", "DELETE https://h/api/x"])
     assert str(info.value) == (
-        "the page tried to write (PUT https://h/api/thing, DELETE https://h/api/x); a capture "
-        "is read-only, so a step must not save, and the request was blocked"
+        "the capture blocked a request the page sent (PUT https://h/api/thing, DELETE "
+        "https://h/api/x); a capture is read-only, so a step must not save, and a redirect "
+        "is not followed"
     )
 
 
@@ -1455,6 +1520,248 @@ def test_a_hidden_pin_or_clip_is_refused_as_not_visible():
     shown = _FakeLocator(visible=True, box={"x": 1, "y": 2, "width": 3, "height": 4})
     located = runner._one(_FakeScope(shown), "#a", "pin 1", visible=True)
     assert runner._box(located, "pin 1", "#a") == ms.Box(1, 2, 3, 4)
+
+
+class _StuckElement:
+    """One element whose every action times out, recording the timeout it was given."""
+
+    def __init__(self) -> None:
+        self.first = self
+        self.timeouts: list = []
+
+    def wait_for(self, state: str, timeout: int) -> None:
+        pass
+
+    def count(self) -> int:
+        return 1
+
+    def bounding_box(self):
+        return {"x": 10, "y": 10, "width": 20, "height": 20}
+
+    def scroll_into_view_if_needed(self) -> None:
+        pass
+
+    def _stuck(self, *args, timeout=None, **kwargs):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        self.timeouts.append(timeout)
+        raise PlaywrightTimeout("Timeout exceeded")
+
+    fill = select_option = set_input_files = hover = _stuck
+
+
+class _StuckPage:
+    def __init__(self, element: _StuckElement) -> None:
+        self.locator = lambda selector: element
+        self.viewport_size = {"width": 1280, "height": 1000}
+
+
+@pytest.mark.parametrize(
+    ("step", "message"),
+    [
+        (
+            ms.Step(action="fill", selector="#q", text="HA"),
+            "step 1 (fill): #q cannot be filled (not a visible, enabled, editable field) "
+            "within 15 s",
+        ),
+        (
+            ms.Step(action="select", selector="#kind", option="Nope"),
+            "step 1 (select): #kind has no option 'Nope' (by value or label), or is not "
+            "selectable, within 15 s",
+        ),
+        (
+            ms.Step(action="upload", selector="#f", file=Path(__file__)),
+            "step 1 (upload): #f took no file within 15 s",
+        ),
+        (
+            ms.Step(action="drag", selector="#card", offset=(5, 5)),
+            "step 1 (drag): #card cannot take the pointer (hidden, moving, or under another "
+            "element) within 15 s",
+        ),
+    ],
+)
+def test_a_step_that_times_out_fails_in_the_step_budget_naming_the_step(step, message):
+    # Each action waits the tool's 15 s step budget, not Playwright's 30 s default, and
+    # its timeout becomes a message that names the step and its selector.
+    element = _StuckElement()
+    runner = ms._Run(None, "https://h", check=True)
+    with pytest.raises(ms.ShotError) as info:
+        runner._step(_StuckPage(element), 1, step)
+    assert str(info.value) == message
+    assert element.timeouts == [ms._Run.STEP_TIMEOUT_MS] == [15_000]
+
+
+# A figure on fake browser objects, to pin `_Run.figure`'s own checks per PR: the clip
+# and the pin are at fixed boxes, and the page sends one blocked request at a chosen
+# moment (`goto`, `measure <selector>`, or `screenshot`).
+FIGURE = """
+alt = "A dialog."
+user = "user2"
+route = "/reservations"
+clip = "#clip"
+
+[[pins]]
+n = 1
+selector = "#a"
+"""
+BOXES = {
+    "#clip": {"x": 100, "y": 100, "width": 600, "height": 400},
+    "#a": {"x": 300, "y": 300, "width": 50, "height": 20},
+}
+PREFERENCES = "https://h/api/user-profile/preferences"
+
+
+class _FakeMouse:
+    def move(self, *args, **kwargs) -> None:
+        pass
+
+
+class _FakeElement:
+    def __init__(self, page, selector: str) -> None:
+        self.page = page
+        self.selector = selector
+        self.first = self
+
+    def wait_for(self, state: str, timeout: int) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        if self.selector not in self.page.boxes:
+            raise PlaywrightTimeout("Timeout exceeded")
+
+    def count(self) -> int:
+        return 1 if self.selector in self.page.boxes else 0
+
+    def locator(self, selector: str):
+        return _FakeElement(self.page, selector)
+
+    def bounding_box(self):
+        self.page.context.moment(f"measure {self.selector}")
+        return self.page.boxes[self.selector]
+
+
+class _FakePage:
+    def __init__(self, context, boxes: dict) -> None:
+        self.context = context
+        self.boxes = boxes
+        self.mouse = _FakeMouse()
+
+    def on(self, event: str, handler) -> None:
+        pass
+
+    def goto(self, url: str) -> None:
+        self.context.moment("goto")
+
+    def wait_for_timeout(self, ms_: int) -> None:
+        pass
+
+    def evaluate(self, script: str):
+        return True
+
+    def locator(self, selector: str):
+        return _FakeElement(self, selector)
+
+    def screenshot(self, **kwargs) -> bytes:
+        self.context.moment("screenshot")
+        return b"png"
+
+
+class _FakeContext:
+    def __init__(self, browser, storage_state) -> None:
+        self.browser = browser
+        self.storage = storage_state
+        self.guard = None
+        self.closed = False
+
+    def route(self, pattern: str, handler) -> None:
+        self.guard = handler
+
+    def new_page(self):
+        return _FakePage(self, self.browser.boxes)
+
+    def moment(self, name: str) -> None:
+        if name == self.browser.writes_at:
+            self.guard(_FakeRoute(), _FakeRequest("PATCH", PREFERENCES))
+
+    def storage_state(self) -> dict:
+        return {"state": "after the figure"}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBrowser:
+    def __init__(self, writes_at: str | None = None, boxes: dict | None = None) -> None:
+        self.writes_at = writes_at
+        self.boxes = BOXES if boxes is None else boxes
+        self.contexts: list[_FakeContext] = []
+
+    def new_context(self, storage_state=None, **kwargs):
+        context = _FakeContext(self, storage_state)
+        self.contexts.append(context)
+        return context
+
+
+def _fake_run(check: bool, writes_at: str | None = None, boxes: dict | None = None):
+    browser = _FakeBrowser(writes_at, boxes)
+    runner = ms._Run(browser, "https://h", check=check)
+    runner.QUIET_MS = 0
+    runner.sessions["user2"] = {"state": "signed in"}
+    return runner, browser
+
+
+BLOCKED = (
+    f"the capture blocked a request the page sent (PATCH {PREFERENCES}); a capture is "
+    "read-only, so a step must not save, and a redirect is not followed"
+)
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_a_figure_on_fake_pages_is_measured_and_keeps_its_session(check):
+    runner, browser = _fake_run(check)
+    png, clip, placed = runner.figure(parse(FIGURE))
+    assert png == (None if check else b"png")
+    assert clip == ms.Box(76, 76, 648, 448)
+    assert list(placed) == [1]
+    assert browser.contexts[0].storage == {"state": "signed in"}
+    assert browser.contexts[0].closed
+    assert runner.sessions == {"user2": {"state": "after the figure"}}
+
+
+@pytest.mark.parametrize(
+    ("check", "writes_at"),
+    [(True, "measure #a"), (False, "measure #a"), (False, "screenshot")],
+)
+def test_a_request_blocked_while_the_figure_is_measured_or_taken_fails_it(check, writes_at):
+    # A request the page sends after the settle before the capture (a debounced save
+    # firing late) still fails the figure, and its state is not kept as the session.
+    runner, browser = _fake_run(check, writes_at)
+    with pytest.raises(ms.ShotError) as info:
+        runner.figure(parse(FIGURE))
+    assert str(info.value) == BLOCKED
+    assert browser.contexts[0].closed
+    assert runner.sessions == {"user2": {"state": "signed in"}}
+
+
+def test_a_request_blocked_before_the_capture_fails_the_figure_before_it_is_measured():
+    # The first check runs before the clip is looked up: a page that saved fails as a
+    # save, not as the missing clip the save may have caused.
+    runner, _ = _fake_run(True, "goto", boxes={})
+    with pytest.raises(ms.ShotError) as info:
+        runner.figure(parse(FIGURE))
+    assert str(info.value) == BLOCKED
+    runner, _ = _fake_run(True, None, boxes={})
+    with pytest.raises(ms.ShotError) as info:
+        runner.figure(parse(FIGURE))
+    assert str(info.value) == "clip: no element matches #clip within 15 s"
+
+
+def test_a_signed_out_figure_keeps_no_session():
+    # The signed-out figure starts with no session and stores none: a figure whose
+    # steps signed in must not leave that state under the key "none".
+    runner, browser = _fake_run(False)
+    runner.figure(parse(FIGURE.replace('"user2"', '"none"')))
+    assert browser.contexts[0].storage is None
+    assert runner.sessions == {"user2": {"state": "signed in"}}
 
 
 def test_credentials_of_a_seeded_account_come_from_the_catalog():
