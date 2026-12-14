@@ -584,6 +584,8 @@ describe("every real manual page keeps its pins in order, one stop and one name 
       (g) => g.getAttribute("aria-label"),
     );
     expect(new Set(names).size).toBe(names.length);
+    // and every one comes from its caption: no real figure falls back to "Figure pins"
+    expect(names.filter((n) => !(n as string).startsWith("Pins: "))).toEqual([]);
     for (const legend of document.querySelectorAll("ol.legend")) {
       const chips = [...legend.querySelectorAll("button.anno-chip")];
       if (!chips.length) continue;

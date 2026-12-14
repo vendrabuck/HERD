@@ -246,7 +246,7 @@ element, so look (section 5).
 
 ### How figures are marked
 
-This section states only what main draws from PR #2079 (2026-12-14) on. A change to how pins are
+This section states what main draws since PR #2079. A change to how pins are
 drawn rewrites this section and rechecks section 3's figure steps and its "What
 `make manual-screenshots-check` proves" paragraph, which describe the same tool.
 
@@ -266,12 +266,13 @@ with `data-anno-pin` and either `data-anno-shape="bracket"` or `data-anno-noring
 `pin`), or, when it is left out, the measured size decides:
 
 - An element at least 240 CSS px wide and 36 tall is a block and gets a bracket: a thin
-  line `pad` px out from one edge (`side`: `t`, `b`, `l`, or `r`, default `r`; a block
-  whose `side` is a corner fails the figure), as long as that edge, with the pin on its
-  middle.
+  line `pad` px out from one edge (`side`: `t`, `b`, `l`, or `r`, default `r`), as long
+  as that edge, with the pin on its middle. A block whose `side` is a corner fails the
+  figure, unless the rule below gives it a plain pin first.
 - A bracket is never shorter than its own pin: when the edge it would run along (the
-  height for `l` or `r`, the width for `t` or `b`) is under 64 CSS px, the block gets a
-  plain pin instead, and a spec that sets `mark = "bracket"` there fails the figure.
+  height for `l` or `r`, or for a corner side, the width for `t` or `b`) is under 64 CSS
+  px, the block gets a plain pin instead, on the spec's `side` (default `tr`), and a spec
+  that sets `mark = "bracket"` there fails the figure.
 - A bracket's `pad` is 14 by default and never less, so its pin and white ring stay
   1 px clear of the element; a smaller `pad` with `mark = "bracket"` is refused when the
   spec is read, and a block that would get a bracket with it fails the figure.
@@ -291,8 +292,10 @@ number, "Show pin N, <lead>, in the figure". A pin with no item, or on a not-pic
 item, is drawn but not linked or focusable. Hovering or focusing a pin, hovering its
 item, or focusing inside the item from the keyboard highlights the pair and dims the
 rest; a mouse press inside an item does not hold the highlight. The keyboard model: a
-figure's pins are one tab stop, a group named "Figure pins" (role `toolbar`), in pin
-order whatever the order of the annotated elements; Right or Down moves to the next pin
+figure's pins are one tab stop, a group (role `toolbar`) named "Pins: <the caption's
+bold lead>", or "Figure pins" when the caption has no bold text, so give every caption a
+bold lead that differs from the others on its page; the pins come in pin order whatever
+the order of the annotated elements, and Right or Down moves to the next pin
 and Left or Up to the previous one, wrapping at the ends, Home and End go to the first
 and last, and Enter follows the pin to its item. A legend's buttons are one tab stop the
 same way, and Tab from an item a pin led to reaches that item's button. A key press drops
@@ -401,7 +404,8 @@ manual guards and `tests/unit/test_manual_shots.py` among them) and the frontend
 the vitest suite with `frontend/src/test/manual/manualSearch.test.ts` and
 `frontend/src/test/manual/manualAnnotate.test.ts`, which runs annotate.js on every
 manual page except the release pages and fails when a figure's pins are out of pin
-order or are not one tab stop. Not per pull
+order or are not one tab stop, or when a pin group's name does not come from its
+caption's bold lead or repeats another on the page. Not per pull
 request: the e2e suite, which holds `tests/e2e/test_manual_search_playwright.py` and
 `tests/e2e/test_manual_shots_engine_playwright.py`, runs in the nightly and the gates. The
 nightly (`.github/workflows/nightly.yml`) also runs `make seed-manual` then
