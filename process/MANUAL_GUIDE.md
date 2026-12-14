@@ -178,11 +178,20 @@ Adding or converting a figure, end to end:
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
    tests beside `tests/unit/test_seed_manual.py`). A figure's state is never made by a
-   write from the capture: the tool blocks every write request but the sign-in and the
-   token refresh.
+   write from the capture: the tool blocks every request that is not GET, HEAD, or
+   OPTIONS, save the sign-in, the token refresh, three POSTs that only read (the
+   topology editor's device and path loads, the new-reservation form's availability),
+   and the device import as a dry run (DEVELOPMENT.md, "Real screenshots", lists them
+   exactly). A step that types into a list's search box fails the figure, since the box
+   saves the search as a preference; a filtered list comes from the seed.
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
-   `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account, the
-   route, read-only steps, the clip, the pins with their legend numbers, the alt text.
+   `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (`none`
+   for a figure taken signed out, such as the sign-in page), the route, steps that save
+   nothing (`click`, with `modifiers` for a multi-select; `hover`, `expect`, `goto`,
+   `press`, `fill`, `select`, `drag`, and `upload`, whose file sits beside the spec and
+   is never a `.toml` file, since the tool takes every `.toml` file there for a spec;
+   the module docstring has each step's keys), the clip, the pins with their legend
+   numbers, the alt text.
    A pin entry takes only `n`, `selector`, `mark`, `side`, and `pad`; leave `mark` out
    and the tool chooses it by the rule in "How figures are marked" below.
    Prefer selectors by role and accessible name; each must match exactly one element on a

@@ -24,6 +24,20 @@ What they prove in a real Chromium:
   hidden clip ("the element is not visible");
 - a step that would write is blocked in the browser and fails the figure naming the
   request, and the server never receives it;
+- the step kinds: `fill` and `select` (by label and by value) reach their state, and a
+  missing option fails the figure; a `click` with `modifiers = ["Control"]` adds to a
+  selection the plain click replaces; `drag` drops an HTML5 draggable card at an offset
+  from the target's top left, joins two handles by a pointer drag, and moves a knob by
+  an offset alone, and a drop point past the viewport fails the figure; `upload` hands
+  the page the spec folder's file, whose dry-run import (`format=csv&dry_run=true`)
+  reaches the server with the whole file while the committing import is blocked; a
+  figure signed out (`user = "none"`) sends no sign-in, before and after a signed-in
+  figure;
+- a read-only POST (`/api/inventory/devices/batch`) reaches the server with its body,
+  and an allowed POST the server answers with a 307 fails the figure, its target never
+  requested; typing into a box that saves a preference (a debounced
+  `PATCH /api/user-profile/preferences`, as the product's list searches send) fails the
+  figure, and the server never receives the PATCH;
 - a pin whose mark would leave the clip fails the figure with the tool's message;
 - annotate.js draws one mark and one numbered pin per box of a generated block, a plain
   pin and a bracket with no ring and no arrow, each exactly where the tool's
@@ -121,8 +135,107 @@ document.getElementById("save").addEventListener("click", () => {
 </script></body></html>"""
 
 
+# The new step kinds' page: a stage at x 20, y 20, 760 by 560 CSS px, holding a search
+# box, a box that saves a preference 500 ms after it is typed into (as the product's
+# list searches do: 300 ms for the search, then 200 ms in the preference store), a
+# select, two nodes a Control click selects together, a palette card dragged by
+# HTML5 drag and drop, two handles joined by a pointer drag, a knob moved by an offset,
+# a file input with a dry run and a committing import, a read-only POST, and a POST the
+# server answers with a redirect.
+STEPS_PAGE = """<!doctype html><html><head><style>
+body { margin: 0; font: 14px sans-serif; }
+#stage { position: absolute; left: 20px; top: 20px; width: 760px; height: 560px;
+         outline: 1px solid #ccc; }
+#stage > * { position: absolute; margin: 0; }
+.selected { outline: 2px solid blue; }
+</style></head><body><div id="stage">
+<input id="q" style="left:10px;top:10px;width:150px">
+<span id="echo" style="left:180px;top:10px"></span>
+<input id="pref" style="left:10px;top:40px;width:150px">
+<select id="kind" style="left:10px;top:70px"><option value="">Any</option>
+  <option value="PHYSICAL">Physical</option><option value="CLOUD">Cloud</option></select>
+<span id="echo-kind" style="left:180px;top:70px"></span>
+<div id="sel-a" style="left:10px;top:110px;width:60px;height:30px">A</div>
+<div id="sel-b" style="left:90px;top:110px;width:60px;height:30px">B</div>
+<div id="card" draggable="true" style="left:10px;top:160px;width:80px;height:30px;
+  background:#eee">card</div>
+<div id="zone" style="left:300px;top:150px;width:400px;height:150px;background:#f5f5f5"></div>
+<span id="dropped" style="left:300px;top:310px"></span>
+<div id="h1" style="left:10px;top:220px;width:16px;height:16px;background:#888"></div>
+<div id="h2" style="left:200px;top:220px;width:16px;height:16px;background:#888"></div>
+<span id="linked" style="left:240px;top:220px"></span>
+<div id="knob" style="left:10px;top:260px;width:20px;height:20px;background:#444"></div>
+<span id="moved" style="left:60px;top:260px"></span>
+<input id="file" type="file" style="left:10px;top:330px">
+<button id="dry" style="left:10px;top:370px">Dry run</button>
+<button id="commit" style="left:100px;top:370px">Import now</button>
+<span id="report" style="left:200px;top:370px"></span>
+<button id="batch" style="left:10px;top:410px">Batch</button>
+<span id="batch-ok" style="left:100px;top:410px"></span>
+<button id="redirect" style="left:10px;top:450px">Paths</button>
+<span id="pin" style="left:600px;top:500px;width:40px;height:20px;background:#dbeafe">p</span>
+</div>
+<script>
+if (!localStorage.getItem("token")) location.href = "/login";
+const $ = (id) => document.getElementById(id);
+$("q").addEventListener("input", (e) => { $("echo").textContent = e.target.value; });
+let timer;
+$("pref").addEventListener("input", (e) => {
+  clearTimeout(timer);
+  timer = setTimeout(() => fetch("/api/user-profile/preferences",
+    {method: "PATCH", body: JSON.stringify({search: e.target.value})}).catch(() => {}), 500);
+});
+$("kind").addEventListener("change", (e) => { $("echo-kind").textContent = e.target.value; });
+for (const id of ["sel-a", "sel-b"]) {
+  $(id).addEventListener("click", (e) => {
+    if (!e.ctrlKey) {
+      document.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected"));
+    }
+    $(id).classList.add("selected");
+  });
+}
+$("card").addEventListener("dragstart",
+  (e) => e.dataTransfer.setData("application/x-card", "card"));
+$("zone").addEventListener("dragover", (e) => e.preventDefault());
+$("zone").addEventListener("drop", (e) => {
+  e.preventDefault();
+  $("dropped").textContent =
+    e.dataTransfer.getData("application/x-card") + " " + e.clientX + "," + e.clientY;
+});
+let from = null, knobX = null;
+$("h1").addEventListener("mousedown", () => { from = "h1"; });
+$("knob").addEventListener("mousedown", (e) => { knobX = e.clientX; });
+document.addEventListener("mouseup", (e) => {
+  const over = document.elementFromPoint(e.clientX, e.clientY);
+  if (from && over && over.id === "h2") $("linked").textContent = "linked";
+  if (knobX !== null) $("moved").textContent = String(e.clientX - knobX);
+  from = null; knobX = null;
+});
+async function importFile(dry) {
+  const form = new FormData();
+  form.append("file", $("file").files[0]);
+  try {
+    const r = await fetch("/api/inventory/devices/import?format=csv&dry_run=" + dry,
+      {method: "POST", body: form});
+    $("report").textContent = (await r.json()).report;
+  } catch (e) { $("report").textContent = "failed"; }
+}
+$("dry").addEventListener("click", () => importFile(true));
+$("commit").addEventListener("click", () => importFile(false));
+$("batch").addEventListener("click", async () => {
+  const r = await fetch("/api/inventory/devices/batch",
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: '{"device_ids": []}'});
+  $("batch-ok").textContent = "batch " + r.status;
+});
+$("redirect").addEventListener("click", () => {
+  fetch("/api/cabling/pathfind/batch", {method: "POST", body: "{}"}).catch(() => {});
+});
+</script></body></html>"""
+
+
 class _App(http.server.BaseHTTPRequestHandler):
     seen: list = []
+    bodies: dict = {}
     hold_png = threading.Event()
 
     def log_message(self, format, *args):  # noqa: A002 - the base class's signature
@@ -144,6 +257,8 @@ class _App(http.server.BaseHTTPRequestHandler):
             self._send(b"<!doctype html><p>topology</p>")
         elif path == "/figure":
             self._send(FIGURE_PAGE.encode())
+        elif path == "/steps":
+            self._send(STEPS_PAGE.encode())
         elif path == "/api/slow":
             time.sleep(0.4)
             self._send(b"{}", "application/json")
@@ -165,9 +280,21 @@ class _App(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         self.seen.append(("POST", self.path))
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        if self.path == "/api/auth/login":
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.bodies[self.path] = body
+        path = self.path.split("?", 1)[0]
+        if path == "/api/auth/login":
             self._send(json.dumps({"access_token": "t"}).encode(), "application/json")
+        elif path == "/api/inventory/devices/import":
+            # The sample file's rows each start "dev-"; a body without the file has none.
+            rows = body.count(b"\ndev-")
+            dry = "dry" if self.path.endswith("dry_run=true") else "commit"
+            self._send(json.dumps({"report": f"{dry} {rows} rows"}).encode(), "application/json")
+        elif path == "/api/cabling/pathfind/batch":
+            self.send_response(307)
+            self.send_header("Location", "/api/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self._send(b"{}", "application/json")
 
@@ -175,10 +302,15 @@ class _App(http.server.BaseHTTPRequestHandler):
         self.seen.append(("PUT", self.path))
         self._send(b"{}", "application/json")
 
+    def do_PATCH(self):  # noqa: N802
+        self.seen.append(("PATCH", self.path))
+        self._send(b"{}", "application/json")
+
 
 @pytest.fixture
 def app(tmp_path):
     _App.seen = []
+    _App.bodies = {}
     _App.hold_png.set()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _App)
     server.manual_root = tmp_path / "manual"
@@ -402,8 +534,8 @@ def test_a_step_that_writes_is_blocked_and_fails_the_figure(tmp_path, app, pw_br
     specs, manual = _setup(tmp_path, {"page/fig": spec}, {"page": ["page/fig"]})
     _, problems = _run(specs, manual, app, pw_browser)
     assert problems == [
-        f"page/fig: the page tried to write (PUT {app}/api/thing); a capture is read-only, "
-        "so a step must not save, and the request was blocked"
+        f"page/fig: the capture blocked a request the page sent (PUT {app}/api/thing); a "
+        "capture is read-only, so a step must not save, and a redirect is not followed"
     ]
     assert ("PUT", "/api/thing") not in _App.seen
 
@@ -621,3 +753,188 @@ def test_pins_on_a_mock_out_of_dom_order_dims_clicks_and_hover(tmp_path, app, pw
         assert page.evaluate(dim) == [False, []]
     finally:
         context.close()
+
+
+# --- the step kinds: fill, select, click with modifiers, drag, upload, signed out ----------
+
+STEP_SPEC = """
+alt = "Steps."
+user = "{user}"
+route = "{route}"
+clip = "{clip}"
+viewport = [800, 600]
+margin = 20
+{steps}
+[[pins]]
+n = 1
+selector = "{pin}"
+"""
+
+
+def _steps_spec(steps: str, user="user2", route="/steps", clip="#stage", pin="#pin") -> str:
+    return STEP_SPEC.format(steps=steps, user=user, route=route, clip=clip, pin=pin)
+
+
+def _step(action: str, **keys) -> str:
+    lines = [f'[[steps]]\naction = "{action}"']
+    for key, value in keys.items():
+        lines.append(f"{key} = {json.dumps(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def _check(tmp_path, app, pw_browser, specs: dict[str, str]):
+    specs_parsed, manual = _setup(tmp_path, specs, {"page": sorted(specs)})
+    return _run(specs_parsed, manual, app, pw_browser, check=True)
+
+
+def test_fill_select_and_a_control_click_reach_their_state(tmp_path, app, pw_browser):
+    reach = (
+        _step("fill", selector="#q", text="HA pair")
+        + _step("select", selector="#kind", option="Cloud")
+        + _step("select", selector="#kind", option="PHYSICAL")
+        + _step("click", selector="#sel-a")
+        + _step("click", selector="#sel-b", modifiers=["Control"])
+        + _step("expect", selector='#echo:text-is("HA pair")')
+        + _step("expect", selector='#echo-kind:text-is("PHYSICAL")')
+        + _step("expect", selector="#sel-b.selected")
+        + _step("expect", selector="#sel-a.selected")
+    )
+    # Without the modifier the second click replaces the selection.
+    plain = reach.replace('modifiers = ["Control"]\n', "")
+    missing = _step("select", selector="#kind", option="Nope")
+    lines, problems = _check(
+        tmp_path,
+        app,
+        pw_browser,
+        {
+            "page/reach": _steps_spec(reach),
+            "page/plain": _steps_spec(plain),
+            "page/missing": _steps_spec(missing),
+        },
+    )
+    assert lines == ["page/reach: ok (1 pins found, as user2)"]
+    assert problems == [
+        "page/missing: step 1 (select): #kind has no option 'Nope' (by value or label), or is "
+        "not selectable, within 2 s",
+        "page/plain: step 9 (expect): the state is not reached: nothing visible matches "
+        "#sel-a.selected within 2 s",
+    ]
+
+
+def test_a_drag_drops_a_card_joins_two_handles_and_moves_by_an_offset(tmp_path, app, pw_browser):
+    # The card's centre is (70, 195); the zone's top left is (320, 170), so the drop at
+    # offset [30, 40] lands at (350, 210). The knob's centre is (40, 290).
+    drags = (
+        _step("drag", selector="#card", to="#zone", offset=[30, 40])
+        + _step("expect", selector='#dropped:text-is("card 350,210")')
+        + _step("drag", selector="#h1", to="#h2")
+        + _step("expect", selector='#linked:text-is("linked")')
+        + _step("drag", selector="#knob", offset=[50, 0])
+        + _step("expect", selector='#moved:text-is("50")')
+    )
+    far = _step("drag", selector="#knob", offset=[760, 0])
+    lines, problems = _check(
+        tmp_path,
+        app,
+        pw_browser,
+        {"page/drags": _steps_spec(drags), "page/far": _steps_spec(far)},
+    )
+    assert lines == ["page/drags: ok (1 pins found, as user2)"]
+    assert problems == [
+        "page/far: step 1 (drag): the drag's drop point, x 800 and y 290, lies outside the "
+        "800x600 viewport"
+    ]
+
+
+SAMPLE_CSV = b"name,template_name\r\ndev-a,T\r\ndev-b,T\r\ndev-c,T\r\n"
+DRY_RUN = "/api/inventory/devices/import?format=csv&dry_run=true"
+
+
+def test_an_upload_reaches_the_stack_only_as_a_dry_run(tmp_path, app, pw_browser):
+    folder = tmp_path / "specs" / "page"
+    folder.mkdir(parents=True)
+    (folder / "sample.csv").write_bytes(SAMPLE_CSV)
+    upload = _step("upload", selector="#file", file="sample.csv")
+    dry = (
+        upload
+        + _step("click", selector="#dry")
+        + _step("expect", selector='#report:text-is("dry 3 rows")')
+    )
+    commit = upload + _step("click", selector="#commit")
+    lines, problems = _check(
+        tmp_path,
+        app,
+        pw_browser,
+        {"page/commit": _steps_spec(commit), "page/dry": _steps_spec(dry)},
+    )
+    assert lines == ["page/dry: ok (1 pins found, as user2)"]
+    assert problems == [
+        f"page/commit: the capture blocked a request the page sent (POST "
+        f"{app}/api/inventory/devices/import); a capture is read-only, so a step must not "
+        "save, and a redirect is not followed"
+    ]
+    # The dry run reached the server once, with the whole file; the commit never did.
+    posts = [path for method, path in _App.seen if method == "POST" and "import" in path]
+    assert posts == [DRY_RUN]
+    assert SAMPLE_CSV in _App.bodies[DRY_RUN]
+
+
+def test_a_read_only_post_goes_through_and_a_redirect_is_not_followed(tmp_path, app, pw_browser):
+    batch = _step("click", selector="#batch") + _step(
+        "expect", selector='#batch-ok:text-is("batch 200")'
+    )
+    redirect = _step("click", selector="#redirect")
+    lines, problems = _check(
+        tmp_path,
+        app,
+        pw_browser,
+        {"page/batch": _steps_spec(batch), "page/redirect": _steps_spec(redirect)},
+    )
+    assert lines == ["page/batch: ok (1 pins found, as user2)"]
+    assert problems == [
+        f"page/redirect: the capture blocked a request the page sent (POST "
+        f"{app}/api/cabling/pathfind/batch answered 307, a redirect to {app}/api/elsewhere); "
+        "a capture is read-only, so a step must not save, and a redirect is not followed"
+    ]
+    assert _App.bodies["/api/inventory/devices/batch"] == b'{"device_ids": []}'
+    # The server answered the redirect, and nothing followed it.
+    assert ("POST", "/api/cabling/pathfind/batch") in _App.seen
+    assert not [hit for hit in _App.seen if hit[1] == "/api/elsewhere"]
+
+
+def test_typing_into_a_box_that_saves_a_preference_fails_the_figure(tmp_path, app, pw_browser):
+    spec = _steps_spec(_step("fill", selector="#pref", text="HA failover"))
+    _, problems = _check(tmp_path, app, pw_browser, {"page/pref": spec})
+    assert problems == [
+        f"page/pref: the capture blocked a request the page sent (PATCH "
+        f"{app}/api/user-profile/preferences); a capture is read-only, so a step must not "
+        "save, and a redirect is not followed"
+    ]
+    assert not [hit for hit in _App.seen if hit[0] == "PATCH"]
+
+
+def test_a_signed_out_figure_signs_in_as_no_one(tmp_path, app, pw_browser):
+    out = _steps_spec(
+        _step("expect", selector="#login-email"),
+        user="none",
+        route="/login",
+        clip="#f",
+        pin="#login-email",
+    ).replace(
+        "margin = 20",
+        'margin = 40\ncss = "#f { position: absolute; left: 100px; top: 100px; width: 400px; }"',
+    )
+    lines, problems = _check(
+        tmp_path,
+        app,
+        pw_browser,
+        {"page/a-out": out, "page/b-in": SPEC.format(extra=""), "page/c-out": out},
+    )
+    assert problems == []
+    assert lines == [
+        "page/a-out: ok (1 pins found, signed out)",
+        "page/b-in: ok (2 pins found, as user2)",
+        "page/c-out: ok (1 pins found, signed out)",
+    ]
+    # Only user2 signed in; the signed-out figures, before and after it, sent no sign-in.
+    assert _App.seen.count(("POST", "/api/auth/login")) == 1
