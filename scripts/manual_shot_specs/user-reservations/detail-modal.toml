@@ -29,8 +29,9 @@ selector = 'role=dialog[name="Reservation" s] >> text="ACTIVE"'
 action = "expect"
 selector = 'role=group[name="Activity through HERD" s] >> role=table'
 
-# No pin names its mark: the size rule gives the tabs and the drop-down plain pins and
-# the three full-width groups (8, 9, 10) brackets on their right edge.
+# No pin names its mark: the size rule gives the tabs and the drop-down plain pins, the
+# two tall full-width groups (8, 9) brackets on their right edge, and the dynamic
+# instances group (10), whose 40 px height is under a bracket's 64, a plain pin.
 [[pins]]
 n = 1
 selector = 'role=button[name="Details" s]'

@@ -58,7 +58,7 @@ n = 2
 selector = "#b"
 side = "r"
 mark = "bracket"
-pad = 4
+pad = 16
 
 [[pins]]
 n = 1
@@ -94,7 +94,7 @@ def test_a_good_spec_parses_with_its_defaults_and_sorted_pins():
     )
     assert [p.n for p in spec.pins] == [1, 2]
     assert spec.pins[0] == ms.Pin(n=1, selector="#a")
-    assert spec.pins[1] == ms.Pin(n=2, selector="#b", side="r", mark="bracket", pad=4)
+    assert spec.pins[1] == ms.Pin(n=2, selector="#b", side="r", mark="bracket", pad=16)
     assert spec.steps == (ms.Step(action="click", selector="#open"),)
 
 
@@ -199,18 +199,24 @@ def test_margin_takes_one_number_or_four():
             "is not one of t, b, l, r",
         ),
         (
-            ("pad = 4", 'pad = 4\ncolor = "blue"'),
+            ("pad = 16", 'pad = 16\ncolor = "blue"'),
             'user-reservations/detail-modal: pin 2: unknown key "color"; known keys: mark, n, '
             "pad, selector, side",
         ),
         (
-            ("pad = 4", "pad = 4\narrow = true"),
+            ("pad = 16", "pad = 16\narrow = true"),
             'user-reservations/detail-modal: pin 2: unknown key "arrow"; known keys: mark, n, '
             "pad, selector, side",
         ),
         (
-            ("pad = 4", "pad = 41"),
+            ("pad = 16", "pad = 41"),
             'user-reservations/detail-modal: pin 2: "pad" must be a whole number from 0 to 40',
+        ),
+        # A bracket's pad is at least 14 (the pin's radius 11, its 2 px ring, 1 px gap).
+        (
+            ("pad = 16", "pad = 13"),
+            'user-reservations/detail-modal: pin 2: a bracket\'s "pad" must be at least 14, '
+            "so its pin stays clear of the element",
         ),
         (
             ("n = 2", "n = 0"),
@@ -346,8 +352,11 @@ def test_pin_percent_refuses_a_pin_off_the_image(pin, message):
 
 def test_the_size_rule_gives_a_block_a_bracket_and_anything_smaller_a_pin():
     pin = ms.Pin(n=1, selector="#a")
+    top = ms.Pin(n=1, selector="#a", side="t")
     # A block is at least 240 wide AND 36 tall; one pixel short on either axis is a pin.
-    assert ms.choose_mark(pin, ms.Box(0, 0, 240, 36)) == ("bracket", "r")
+    assert ms.choose_mark(top, ms.Box(0, 0, 240, 36)) == ("bracket", "t")
+    assert ms.choose_mark(top, ms.Box(0, 0, 239.9, 36)) == ("pin", "t")
+    assert ms.choose_mark(top, ms.Box(0, 0, 240, 35.9)) == ("pin", "t")
     assert ms.choose_mark(pin, ms.Box(0, 0, 718, 292)) == ("bracket", "r")
     assert ms.choose_mark(pin, ms.Box(0, 0, 239.9, 300)) == ("pin", "tr")
     assert ms.choose_mark(pin, ms.Box(0, 0, 800, 35.9)) == ("pin", "tr")
@@ -355,10 +364,64 @@ def test_the_size_rule_gives_a_block_a_bracket_and_anything_smaller_a_pin():
     assert ms.choose_mark(pin, ms.Box(0, 0, 0, 0)) == ("pin", "tr")
 
 
+def test_a_bracket_is_never_shorter_than_its_pin():
+    # The edge a bracket runs along is at least 64 CSS px: the height for l and r, the
+    # width for t and b. Under that the block gets a plain pin, on the spec's side or tr.
+    pin = ms.Pin(n=1, selector="#a")
+    assert ms.choose_mark(pin, ms.Box(0, 0, 718, 64)) == ("bracket", "r")
+    assert ms.choose_mark(pin, ms.Box(0, 0, 718, 63.9)) == ("pin", "tr")
+    assert ms.choose_mark(pin, ms.Box(0, 0, 718, 40)) == ("pin", "tr")
+    right = ms.Pin(n=10, selector="#a", side="r")
+    assert ms.choose_mark(right, ms.Box(0, 0, 718, 40)) == ("pin", "r")
+    assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="l"), ms.Box(0, 0, 300, 63.9)) == (
+        "pin",
+        "l",
+    )
+    # A t or b bracket runs along the width, which a block has at 240 or more.
+    assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="b"), ms.Box(0, 0, 240, 40)) == (
+        "bracket",
+        "b",
+    )
+    # The real detail modal's dynamic instances group, 718 by 40: a plain pin.
+    assert ms.choose_mark(right, ms.Box(0, 0, 718, 40.5)) == ("pin", "r")
+
+
+@pytest.mark.parametrize(
+    ("side", "element", "message"),
+    [
+        (
+            "r",
+            ms.Box(0, 0, 60, 30),
+            "a bracket on the right edge would be 30 CSS px long, shorter than the 64 a "
+            'bracket needs; choose another side or mark = "pin"',
+        ),
+        (
+            "t",
+            ms.Box(0, 0, 63.9, 300),
+            "a bracket on the top edge would be 63.9 CSS px long, shorter than the 64 a "
+            'bracket needs; choose another side or mark = "pin"',
+        ),
+    ],
+)
+def test_a_bracket_the_spec_asks_for_on_a_short_edge_is_refused(side, element, message):
+    with pytest.raises(ms.ShotError) as info:
+        ms.choose_mark(ms.Pin(n=1, selector="#a", side=side, mark="bracket"), element)
+    assert str(info.value) == message
+    # 64 exactly is long enough.
+    long_enough = ms.Box(0, 0, 64, 64)
+    assert ms.choose_mark(ms.Pin(n=1, selector="#a", side=side, mark="bracket"), long_enough) == (
+        "bracket",
+        side,
+    )
+
+
 def test_the_spec_mark_and_side_win_over_the_size_rule():
     big, small = ms.Box(0, 0, 700, 200), ms.Box(0, 0, 60, 30)
     assert ms.choose_mark(ms.Pin(n=1, selector="#a", mark="pin"), big) == ("pin", "tr")
-    assert ms.choose_mark(ms.Pin(n=1, selector="#a", mark="bracket"), small) == ("bracket", "r")
+    assert ms.choose_mark(ms.Pin(n=1, selector="#a", mark="bracket"), ms.Box(0, 0, 60, 64)) == (
+        "bracket",
+        "r",
+    )
     assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="l"), big) == ("bracket", "l")
     assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="bl"), small) == ("pin", "bl")
     assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="t", mark="pin"), big) == ("pin", "t")
@@ -373,8 +436,9 @@ def test_a_block_whose_spec_names_a_corner_is_refused():
     )
 
 
-# The element is 300x100 at (100, 100) in a 600x400 clip; pad 7 makes the padded box
-# x 93 to 407, y 93 to 207. A bracket is a line on the padded edge as long as the
+# The element is 300x100 at (100, 100) in a 600x400 clip. A plain pin's default pad 7
+# makes the padded box x 93 to 407, y 93 to 207; a bracket's default pad 14 makes it
+# x 86 to 414, y 86 to 214. A bracket is a line on the padded edge as long as the
 # element's own edge, with 6 px arms; its pin is the middle of the line.
 ELEMENT = ms.Box(100, 100, 300, 100)
 
@@ -382,10 +446,10 @@ ELEMENT = ms.Box(100, 100, 300, 100)
 @pytest.mark.parametrize(
     ("side", "pin", "bracket"),
     [
-        ("r", (407, 150), ((401, 100), (407, 100), (407, 200), (401, 200))),
-        ("l", (93, 150), ((99, 100), (93, 100), (93, 200), (99, 200))),
-        ("t", (250, 93), ((100, 99), (100, 93), (400, 93), (400, 99))),
-        ("b", (250, 207), ((100, 201), (100, 207), (400, 207), (400, 201))),
+        ("r", (414, 150), ((408, 100), (414, 100), (414, 200), (408, 200))),
+        ("l", (86, 150), ((92, 100), (86, 100), (86, 200), (92, 200))),
+        ("t", (250, 86), ((100, 92), (100, 86), (400, 86), (400, 92))),
+        ("b", (250, 214), ((100, 208), (100, 214), (400, 214), (400, 208))),
     ],
 )
 def test_a_bracket_at_each_edge(side, pin, bracket):
@@ -412,42 +476,58 @@ def test_a_plain_pin_at_each_side(side, pin):
 
 
 def test_pad_moves_the_bracket_and_the_pin():
-    layout = ms.mark_layout("bracket", "r", 0, ELEMENT, (600, 400))
-    assert layout.pin == (400, 150)
-    assert layout.bracket[1] == (400, 100)
+    layout = ms.mark_layout("bracket", "r", 20, ELEMENT, (600, 400))
+    assert layout.pin == (420, 150)
+    assert layout.bracket[1] == (420, 100)
     assert ms.mark_layout("pin", "t", 2, ELEMENT, (600, 400)).pin == (250, 81)
+
+
+def test_a_bracket_s_pin_never_covers_its_element():
+    # At the default pad and at the minimum 14, the pin's disc and white ring (13 px from
+    # its centre) end 1 px short of the element's edge, on every side.
+    for pad in (None, 14):
+        for side in ("r", "l", "t", "b"):
+            px, py = ms.mark_layout("bracket", side, pad, ELEMENT, (600, 400)).pin
+            gap = {"r": px - 400, "l": 100 - px, "t": 100 - py, "b": py - 200}[side]
+            assert gap - (ms.PIN_RADIUS + ms.PIN_HALO) == 1
+    with pytest.raises(ms.ShotError) as info:
+        ms.mark_layout("bracket", "r", 13, ELEMENT, (600, 400))
+    assert str(info.value) == (
+        "a bracket's pad is 13, under 14, so its pin would cover the element; leave pad out, "
+        'set it to 14 or more, or mark = "pin"'
+    )
 
 
 @pytest.mark.parametrize(
     ("mark", "side", "element", "message"),
     [
-        # The bracket's pin (radius 11, 2 px white ring) sits on a line 7 px out: it
-        # needs 20 px of clip beyond the element on that side.
+        # The bracket's pin (radius 11, 2 px white ring) sits on a line 14 px out: it
+        # needs 27 px of clip beyond the element on that side.
         (
             "bracket",
             "r",
-            ms.Box(100, 100, 481, 100),
+            ms.Box(100, 100, 474, 100),
             "the bracket on the right side reaches x 601, past the clip's right edge at "
             "600; widen the spec's margin on that side or choose another side",
         ),
         (
             "bracket",
             "l",
-            ms.Box(19, 100, 300, 100),
+            ms.Box(26, 100, 300, 100),
             "the bracket on the left side reaches x -1, past the clip's left edge; widen "
             "the spec's margin on that side or choose another side",
         ),
         (
             "bracket",
             "t",
-            ms.Box(100, 19, 300, 100),
+            ms.Box(100, 26, 300, 100),
             "the bracket on the top side reaches y -1, past the clip's top edge; widen the "
             "spec's margin on that side or choose another side",
         ),
         (
             "bracket",
             "b",
-            ms.Box(100, 100, 300, 281),
+            ms.Box(100, 100, 300, 274),
             "the bracket on the bottom side reaches y 401, past the clip's bottom edge at "
             "400; widen the spec's margin on that side or choose another side",
         ),
@@ -471,7 +551,7 @@ def test_pad_moves_the_bracket_and_the_pin():
             "bracket",
             "r",
             ms.Box(-10, -10, 620, 420),
-            "the bracket on the right side reaches x 630, past the clip's right edge at "
+            "the bracket on the right side reaches x 637, past the clip's right edge at "
             "600; widen the spec's margin on that side or choose another side",
         ),
     ],
@@ -483,8 +563,8 @@ def test_a_mark_that_would_leave_the_clip_is_refused(mark, side, element, messag
 
 
 def test_a_mark_that_just_fits_is_taken():
-    # 20 px beyond the element on the right: the pin's ring touches the clip edge.
-    assert ms.mark_layout("bracket", "r", None, ms.Box(100, 100, 480, 100), (600, 400)).pin == (
+    # 27 px beyond the element on the right: the pin's ring touches the clip edge.
+    assert ms.mark_layout("bracket", "r", None, ms.Box(100, 100, 473, 100), (600, 400)).pin == (
         587,
         150,
     )
@@ -515,7 +595,7 @@ def test_place_pin_measures_chooses_and_checks():
         # inside the clip, but its bracket's pin is not
         (
             ms.Box(200, 300, 485, 100),
-            "the bracket on the right side reaches x 605, past the clip's right edge at "
+            "the bracket on the right side reaches x 612, past the clip's right edge at "
             "600; widen the spec's margin on that side or choose another side",
         ),
     ],
@@ -547,7 +627,7 @@ def test_render_block_is_an_image_one_box_per_pin_and_the_full_size_link():
         '  <span class="shot-pin" style="left:9.93%;top:14.36%;width:7.46%;height:4%" '
         'data-anno="1" data-anno-pin="tr" data-anno-noring aria-hidden="true"></span>\n'
         '  <span class="shot-pin" style="left:0%;top:50%;width:100%;height:3.27%" '
-        'data-anno="2" data-anno-pin="r" data-anno-shape="bracket" data-anno-pad="4" '
+        'data-anno="2" data-anno-pin="r" data-anno-shape="bracket" data-anno-pad="16" '
         'aria-hidden="true"></span>\n'
         "</div>\n"
         '<a class="shot-full" href="assets/shots/user-reservations/detail-modal.png">Open the '

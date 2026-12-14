@@ -8,7 +8,8 @@
                                    bracket: a thin line along one edge of a large
                                    block, `pad` out from it, the pin on its middle
      data-anno-pad="8"             px between the element and its ring or bracket, and
-                                   the box a pin is placed out from (default 7)
+                                   the box a pin is placed out from (default 7; 14 for
+                                   a bracket, so its pin clears the element)
      data-anno-pin="tr|tl|br|bl|t|b|l|r"  where the pin sits (default tr); for a
                                    bracket, the edge it sits on (t, b, l, r; a corner
                                    uses its left or right letter)
@@ -18,7 +19,7 @@
    Every pin and mark is one colour, the manual's --anno; there is no colour option.
    The geometry constants below are the ones scripts/manual_shots.py checks a real
    screenshot's pins against (PIN_RADIUS, PIN_HALO, PIN_OFFSET, DEFAULT_PAD,
-   BRACKET_ARM there).
+   BRACKET_PAD, BRACKET_ARM there).
 
    Pins and legends: a figure's legend is the <ol class="legend"> right after the
    <figure> (the rule tests/unit/test_manual_figure_legends.py enforces), and pin N
@@ -40,6 +41,8 @@
   var ANNO = "#dc2626"; // the fallback for var(--anno), set in manual.css
   var LAYER = { l1: "#9ca3af", l2: "#3b82f6", l3: "#22c55e" };
   var PIN_R = 11, PIN_HALO = 2, PIN_OFF = 17, PAD = 7, ARM = 6;
+  // a bracket's default pad: its pin, white ring included, stays 1 px clear of the element
+  var BRACKET_PAD = PIN_R + PIN_HALO + 1;
   var SMALL = 560, PIN_R_SMALL = 9;
 
   function svgEl(tag, attrs) {
@@ -263,9 +266,10 @@
 
     marks.forEach(function (el) {
       var n = el.getAttribute("data-anno");
-      var pad = parseFloat(el.getAttribute("data-anno-pad") || String(PAD));
-      if (isNaN(pad)) pad = PAD;
       var shape = el.getAttribute("data-anno-shape") || "rect";
+      var defPad = shape === "bracket" ? BRACKET_PAD : PAD;
+      var pad = parseFloat(el.getAttribute("data-anno-pad") || String(defPad));
+      if (isNaN(pad)) pad = defPad;
       var side = el.getAttribute("data-anno-pin") || "tr";
       var r = rel(el, stage);
       var b = { x0: r.x - pad, y0: r.y - pad, x1: r.x + r.w + pad, y1: r.y + r.h + pad };

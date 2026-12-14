@@ -46,11 +46,14 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
 - `[[pins]]`: `n` (the legend number), `selector` (looked up INSIDE the clip element and
   matching exactly one element), `mark` (`bracket` or `pin`; left out, the element's
   measured size decides: one at least 240 CSS px wide AND 36 tall is a block and gets a
-  `bracket`, a thin line on one edge with the pin on its middle; anything smaller gets
-  a plain `pin` with no ring), `side` (`tl`, `tr`, `bl`, `br`, `t`, `b`, `l`, `r`; the
-  edge a bracket sits on, so only `t`, `b`, `l`, or `r` for one, or where a plain pin
-  sits; left out, `r` for a bracket and `tr` for a pin), and `pad` (CSS pixels between
-  the element and its bracket, or the box a plain pin is placed out from; default 7).
+  `bracket`, a thin line on one edge with the pin on its middle, unless that edge (the
+  height for `l` or `r`, the width for `t` or `b`) is under 64 CSS px, when it gets a
+  plain pin; anything smaller gets a plain `pin` with no ring; a `bracket` asked for on
+  an edge under 64 px is refused), `side` (`tl`, `tr`, `bl`, `br`, `t`, `b`, `l`, `r`;
+  the edge a bracket sits on, so only `t`, `b`, `l`, or `r` for one, or where a plain
+  pin sits; left out, `r` for a bracket and `tr` for a pin), and `pad` (CSS pixels
+  between the element and its bracket, default 14 and never less, so the bracket's pin
+  stays clear of the element; or the box a plain pin is placed out from, default 7).
   Every pin is drawn in the one annotation colour; there is no colour option. The whole
   mark, pin included, must fit inside the clip (`choose_mark`, `mark_layout`).
 
@@ -127,12 +130,19 @@ MARKS = ("bracket", "pin")
 PIN_RADIUS = 11  # a pin is a 22 px disc
 PIN_HALO = 2  # with a 2 px white ring around it
 PIN_OFFSET = 17  # a plain pin's centre, out from the padded box on its side
-DEFAULT_PAD = 7  # the padded box: the element grown by `pad`, 7 when the spec has none
+DEFAULT_PAD = 7  # a plain pin's padded box: the element grown by `pad`, 7 by default
+# A bracket's line sits `pad` out from its edge, 14 by default and never less, so the
+# pin on its middle, with its white ring, stays 1 px clear of the element it marks.
+BRACKET_PAD = PIN_RADIUS + PIN_HALO + 1
 BRACKET_ARM = 6  # a bracket's two short arms, back toward the element
 # The mark-choice rule: an element at least this wide AND this tall is a block and gets
 # a bracket; anything smaller (a tab, a button, a field) gets a plain pin.
 BLOCK_MIN_WIDTH = 240
 BLOCK_MIN_HEIGHT = 36
+# A bracket is never shorter than its own pin: the edge it runs along (the height for
+# an `l` or `r` bracket, the width for a `t` or `b` one) is at least this long, or the
+# block gets a plain pin instead.
+BRACKET_MIN_LENGTH = 64
 ACTIONS = {
     "click": ("selector",),
     "hover": ("selector",),
@@ -345,6 +355,11 @@ def _parse_pin(where: str, i: int, data: object) -> Pin:
     pad = data.get("pad")
     if pad is not None and (not _whole(pad) or not 0 <= pad <= 40):
         raise SpecError(f'{label}: "pad" must be a whole number from 0 to 40')
+    if mark == "bracket" and pad is not None and pad < BRACKET_PAD:
+        raise SpecError(
+            f'{label}: a bracket\'s "pad" must be at least {BRACKET_PAD}, so its pin stays '
+            "clear of the element"
+        )
     return Pin(n=n, selector=data["selector"], side=side, mark=mark, pad=pad)
 
 
@@ -492,7 +507,11 @@ def choose_mark(pin: Pin, element: Box) -> tuple[str, str]:
     The rule: an element at least BLOCK_MIN_WIDTH wide and BLOCK_MIN_HEIGHT tall (CSS
     pixels) is a block and gets a `bracket`; any other element gets a plain `pin`. The
     side is the spec's `side`, else `r` for a bracket and `tr` for a pin. A bracket sits
-    on one edge, so a block whose spec names a corner side is refused.
+    on one edge, so a block whose spec names a corner side is refused. A bracket is
+    never shorter than its own pin: when the edge it would run along (the element's
+    height for `l` or `r`, its width for `t` or `b`) is under BRACKET_MIN_LENGTH, a
+    block gets a plain pin instead (on the spec's side, else `tr`), and a spec that
+    asks for `mark = "bracket"` is refused.
     """
     block = element.w >= BLOCK_MIN_WIDTH and element.h >= BLOCK_MIN_HEIGHT
     mark = pin.mark or ("bracket" if block else "pin")
@@ -503,6 +522,16 @@ def choose_mark(pin: Pin, element: Box) -> tuple[str, str]:
             f"{BLOCK_MIN_WIDTH}x{BLOCK_MIN_HEIGHT}), so it gets a bracket on one edge, and "
             f'side {side!r} is a corner; set side to t, b, l, or r, or mark = "pin"'
         )
+    if mark == "bracket":
+        length = element.h if side in ("l", "r") else element.w
+        if length < BRACKET_MIN_LENGTH:
+            if pin.mark == "bracket":
+                raise ShotError(
+                    f"a bracket on the {EDGE_NAMES[side]} edge would be {_num(length)} CSS px "
+                    f"long, shorter than the {BRACKET_MIN_LENGTH} a bracket needs; choose "
+                    f'another side or mark = "pin"'
+                )
+            return "pin", pin.side or "tr"
     return mark, side
 
 
@@ -520,18 +549,27 @@ def mark_layout(
 ) -> MarkLayout:
     """The mark's geometry for `element` (relative to the clip, whose size is `size`).
 
-    The padded box is the element grown by `pad` (DEFAULT_PAD when None) on every side.
-    A bracket is a line on the padded box's `side` edge, as long as the element's own
-    edge (so brackets on blocks stacked closer than twice the pad never touch), with a
-    BRACKET_ARM arm back toward the element at each end, and its pin is centred on the
-    middle of that line.
+    The padded box is the element grown by `pad` on every side (when None, DEFAULT_PAD
+    for a plain pin and BRACKET_PAD for a bracket). A bracket is a line on the padded
+    box's `side` edge, as long as the element's own edge (so brackets on blocks stacked
+    closer than twice the pad never touch), with a BRACKET_ARM arm back toward the
+    element at each end, and its pin is centred on the middle of that line; a bracket's
+    pad under BRACKET_PAD is refused, since its pin would cover the element.
     A plain pin's centre is PIN_OFFSET out from the padded box on its side (both ways for
     a corner). The whole mark, the pin with its white ring included, must lie inside the
     clip, or the pin would be pushed onto the element it marks: refused, naming the
     edge it crosses.
     """
     width, height = size
-    p = DEFAULT_PAD if pad is None else pad
+    if pad is None:
+        p = BRACKET_PAD if mark == "bracket" else DEFAULT_PAD
+    else:
+        p = pad
+    if mark == "bracket" and p < BRACKET_PAD:
+        raise ShotError(
+            f"a bracket's pad is {p}, under {BRACKET_PAD}, so its pin would cover the "
+            f'element; leave pad out, set it to {BRACKET_PAD} or more, or mark = "pin"'
+        )
     x0, y0 = element.x - p, element.y - p
     x1, y1 = element.x + element.w + p, element.y + element.h + p
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
