@@ -949,7 +949,8 @@ _gate-ai-mock-off:
 # - `_gate-purpose-report`, after the switch: prints the ended reservations with no
 #   suggestion and the reservations not ended, by status, and never fails the gate
 #   (its recipe line starts with `-`, and the script exits 0 in this mode). A
-#   reservation still live at the switch ends later and is then classified by
+#   reservation that has not ended when `_gate-purpose-check` reads, a few
+#   seconds before the switch, ends later and is then classified by
 #   `.env`'s provider: with SEED_FRR=1 the FRR demo's 8-hour reservation, and a
 #   load-phase reservation whose release locust cut off when the run stopped (it
 #   ends 5 minutes after its create). The report's `not ended` count is the number

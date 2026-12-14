@@ -2721,7 +2721,7 @@ the full list.
 | `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables; a negative value stops startup |
 | `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables; a negative value stops startup |
 | `PURPOSE_CATEGORIES` | `qa_regression,support_case_replication,feature_development,customer_demo_poc,training,performance_benchmark,other` | Category list, comma-separated |
-| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`; the AI mock stacks of the gates, CI, and the nightly pin `86400`, issue #1408; the stack a successful `make everything` leaves up runs the override's `5`, after `_gate-purpose-drain` has classified on the mock, and dismissed, every ended reservation it found with no suggestion; a reservation still live then is classified by `.env`'s provider when it ends, issue #2076); at least `1` |
+| `PURPOSE_CLASSIFY_INTERVAL_SECONDS` | `60` | Purpose loop period (the dev and test override pins `5`; the AI mock stacks of the gates, CI, and the nightly pin `86400`, issue #1408; the stack a successful `make everything` leaves up runs the override's `5`, after `_gate-purpose-drain` has classified on the mock, and dismissed, every ended reservation it found with no suggestion; a reservation that had not ended when `_gate-purpose-check` read is classified by `.env`'s provider when it ends, issue #2076); at least `1` |
 | `PURPOSE_CLASSIFY_BATCH_SIZE` | `20` | Rows classified per tick; at least `1` |
 | `PURPOSE_CLASSIFY_MAX_ATTEMPTS` | `3` | Per-row attempt cap for the sweep; at least `1` |
 | `PURPOSE_CLASSIFY_TIMEOUT_SECONDS` | `30.0` | Per-call classifier timeout; finite and above `0` |
