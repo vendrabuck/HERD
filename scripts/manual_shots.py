@@ -17,16 +17,21 @@ Usage, from the repo root (or `make manual-screenshots`, `make manual-screenshot
 
 The stack's address is `E2E_HOST_BASE_URL` (the Makefile exports it from
 `HERD_GATEWAY_BIND`, `make gateway-url`), or `--base-url`. The stack must be seeded
-(`make seed`): every figure signs in as a seeded account.
+(`make seed`): every figure but a signed-out one signs in as a seeded account, the
+superadmin, or an account the manual's story creates (`make seed-manual` registers it).
 
 A figure spec is one TOML file, `scripts/manual_shot_specs/<page>/<figure>.toml`; the
 figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. Keys:
 
 - `alt` (required): the image's alt text.
 - `user` (required): the account that signs in: `superadmin` (SUPERADMIN_EMAIL and
-  SUPERADMIN_PASSWORD from the environment or the repo-root `.env`), or a seeded
-  `adminN` or `userN` from `seedtools/catalog.py`. Each account signs in once per run;
-  its session is reused for every figure it takes.
+  SUPERADMIN_PASSWORD from the environment or the repo-root `.env`), a seeded `adminN`
+  or `userN` from `seedtools/catalog.py`, an account the manual's story creates
+  (`seedtools.manual.MANUAL_ACCOUNTS`, today `newcomer`, which `make seed-manual`
+  registers; its email and password come from there), or `none` for a figure taken
+  signed out (the sign-in page: no account signs in, and the figure starts with no
+  session).
+  Each account signs in once per run; its session is reused for every figure it takes.
 - `route` (required): the path the browser opens first, such as `/reservations`.
 - `clip` (required): a Playwright selector for the one element the image shows.
 - `viewport`: `[width, height]` in CSS pixels, default `[1280, 1000]`; the clip and its
@@ -38,11 +43,28 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   the same on every host.
 - `css`: a style sheet added after the steps, before anything is measured; for chrome
   only (a flat backdrop behind a dialog), never to change what the product shows.
-- `[[steps]]`: read-only steps that reach the state, in order. `action` is one of
+- `[[steps]]`: steps that reach the state, in order; none may save (the request guard
+  below fails a figure whose page tried). `action` is one of
   `click` (`selector`; with `until`, click again, at most `max` times, default 10,
-  until the `until` selector matches, the way to page through a list), `hover`
-  (`selector`), `expect` (`selector`: wait until it is visible; the way a spec states
-  the seeded state it needs), `goto` (`route`), or `press` (`key`).
+  until the `until` selector matches, the way to page through a list; with
+  `modifiers`, a list of distinct keys from Alt, Control, Meta, and Shift, held down
+  during each click: the topology canvas adds a node to the selection on a Control
+  click in headless Chromium on Linux, Meta on macOS), `hover` (`selector`), `expect`
+  (`selector`: wait until it is visible; the way a spec states the seeded state it
+  needs), `goto` (`route`), `press` (`key`), `fill` (`selector`, `text`: replace the
+  field's value with the text), `select` (`selector`, `option`: choose the option of a
+  `<select>` whose value or label is `option`), `drag` (`selector`, the element the
+  drag starts on, at its centre; `to`, a selector whose element's centre is the drop
+  point, or with `offset`, `[x, y]` CSS px, the point that far from that element's top
+  left; `offset` alone drops that far from the start; at least one of the two; both
+  points must lie inside the viewport; the mouse is pressed, moved in 12 steps, and
+  released, which drives both the canvas's pointer drags and, in Chromium, an HTML5
+  drag and drop such as a palette card's), or `upload` (`selector`, an
+  `<input type="file">`; `file`, a path relative to the spec's own folder,
+  `scripts/manual_shot_specs/<page>/`, with no `..`, naming a file that exists when the
+  spec is read and is not a `.toml` file, since every `.toml` file there is taken for a
+  figure spec (a CSV or JSON sample sits beside the spec); the tool reads the file and
+  hands the page its bytes, its name, and a type from its extension).
 - `[[pins]]`: `n` (the legend number), `selector` (looked up INSIDE the clip element and
   matching exactly one element), `mark` (`bracket` or `pin`; left out, the element's
   measured size decides: one at least 240 CSS px wide AND 36 tall is a block and gets a
@@ -65,11 +87,37 @@ one is needed, a clip or pin element that is not visible (`display: none`,
 figure with a message that names the figure and the
 selector, and the run goes on to the next figure: that is the drift alarm the mocks
 never had. It is an alarm for a missing state or element only: check mode compares
-neither the image nor the pins' positions with what is committed. Every request the
-page sends other than GET, HEAD, and OPTIONS is blocked, save a POST of the sign-in
-(`/api/auth/login`) or the token refresh (`/api/auth/refresh`) to the stack's own
-origin, and a figure whose page tried to write fails, naming the request: a capture
-never changes the stack. In write mode it then takes the screenshot, writes
+neither the image nor the pins' positions with what is committed.
+
+A capture never changes the stack's data: the only writes it may send are the sign-in
+and the token refresh, which open and renew its session. The browser's requests pass a
+guard (`is_allowed_request`, `make_guard`): GET, HEAD, and OPTIONS go through, and of
+the rest only these POSTs to the stack's own origin (its scheme, host, and port) do:
+
+- the sign-in (`/api/auth/login`) and the token refresh (`/api/auth/refresh`), at
+  exactly that path and with no query string, as the frontend sends them;
+- three POSTs that only read, at exactly their path and with no query string
+  (`READ_ONLY_POSTS`): `/api/inventory/devices/batch` (the topology editor loads its
+  devices), `/api/cabling/pathfind/batch` (the editor's and the Routes tab's paths),
+  and `/api/reservations/availability` (the reservation forms' availability check);
+  each route's service code was read and writes nothing;
+- the device import `/api/inventory/devices/import` only as a dry run
+  (`DRY_RUN_POSTS`): its query string must be exactly `format=csv&dry_run=true` or
+  `format=json&dry_run=true`, since the service reads `dry_run` from the query alone
+  and rolls a dry run back.
+
+Paths and queries are compared character for character as the browser sends them,
+never decoded, so a request that differs from an allowed one by a prefix, a suffix, a
+trailing slash, a doubled slash, a dot segment, a percent-encoding, its query, its
+origin, or its method is blocked.
+The guard sends an allowed POST itself and never follows a redirect: a 3xx answer is
+not handed to the page and counts as blocked. Every other request is blocked, and a
+figure whose page sent one fails, naming it (`PATCH /api/user-profile/preferences`,
+for one, which a list's search box sends half a second after it is typed into). The
+check (`refuse_writes`) runs twice: after the page has settled before the capture, and
+again after the pins are measured and, in write mode, the screenshot taken; a request
+the page sends after that is still blocked but does not fail the figure. In write mode
+the run then writes
 `docs/manual/assets/shots/<page>/<figure>.png` (only when the bytes differ), and
 rewrites the figure's block (the `.shot-stage` and, after it, a link to the image that
 manual.css shows only at phone width) between the page's two markers:
@@ -90,9 +138,9 @@ same data give the same bytes; captures hours apart may not (the Activity table'
 reserved hours keep counting, and dates and instance ids change whenever seed-manual
 books a new sample).
 
-The pure parts (spec parsing, the geometry, the block, the rewrite, the request guard)
-need no browser and are tested in `tests/unit/test_manual_shots.py`, which runs in
-per-PR CI; the browser half is `tests/e2e/test_manual_shots_engine_playwright.py`,
+The pure parts (spec parsing, the geometry, the drag's points, the block, the rewrite,
+the request guard) need no browser and are tested in `tests/unit/test_manual_shots.py`,
+which runs in per-PR CI; the browser half is `tests/e2e/test_manual_shots_engine_playwright.py`,
 which runs in the nightly and the gates.
 """
 
@@ -101,6 +149,7 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import mimetypes
 import os
 import re
 import sys
@@ -109,7 +158,7 @@ import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -143,14 +192,39 @@ BLOCK_MIN_HEIGHT = 36
 # an `l` or `r` bracket, the width for a `t` or `b` one) is at least this long, or the
 # block gets a plain pin instead.
 BRACKET_MIN_LENGTH = 64
+# Each step action and the keys it requires; OPTIONAL_KEYS adds the keys it may take.
 ACTIONS = {
     "click": ("selector",),
     "hover": ("selector",),
     "expect": ("selector",),
     "goto": ("route",),
     "press": ("key",),
+    "fill": ("selector", "text"),
+    "select": ("selector", "option"),
+    "drag": ("selector",),
+    "upload": ("selector", "file"),
 }
-STEP_KEYS = {"action", "selector", "route", "key", "until", "max"}
+OPTIONAL_KEYS = {"click": ("until", "max", "modifiers"), "drag": ("to", "offset")}
+STEP_KEYS = {
+    "action",
+    "selector",
+    "route",
+    "key",
+    "until",
+    "max",
+    "modifiers",
+    "text",
+    "option",
+    "to",
+    "offset",
+    "file",
+}
+# The keys a click may hold down (Playwright's names).
+MODIFIERS = ("Alt", "Control", "Meta", "Shift")
+# A drag's offset bound, in CSS pixels either way: the largest viewport.
+OFFSET_LIMIT = 4000
+# The `user` of a figure taken signed out: no account signs in, the browser has no session.
+SIGNED_OUT = "none"
 PIN_KEYS = {"n", "selector", "side", "mark", "pad"}
 TOP_KEYS = {
     "alt",
@@ -170,8 +244,30 @@ REQUIRED = ("alt", "user", "route", "clip")
 SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SEEDED_USER = re.compile(r"^(admin|user)([1-9][0-9]*)$")
 
-# Requests a capture may send that are not reads: the sign-in and the token refresh.
+# Requests a capture may send that write: the sign-in and the token refresh, a POST to
+# the stack's own origin at exactly this path with no query string, as the frontend
+# sends them (`frontend/src/api/auth.ts`, `frontend/src/api/client.ts`).
 ALLOWED_WRITES = ("/api/auth/login", "/api/auth/refresh")
+# POSTs that read: each route's handler and everything it calls were read and write
+# nothing (no row, no outbox event, no usage meter, no stored cache). Allowed only to
+# the stack's own origin, at exactly this path, with no query string.
+# - inventory `POST /devices/batch` (get_devices_batch): the editor hydrates its canvas;
+# - cabling `POST /pathfind/batch` (pathfind_batch_endpoint): the editor's and the
+#   Routes tab's edge paths;
+# - reservations `POST /availability` (get_availability): the new-reservation form.
+READ_ONLY_POSTS = (
+    "/api/inventory/devices/batch",
+    "/api/cabling/pathfind/batch",
+    "/api/reservations/availability",
+)
+# The device import, allowed only as a dry run (inventory `import_devices_endpoint`,
+# which reads `dry_run` from the query string alone and, when it is true, runs the
+# import on a rehearsal session that is rolled back). The query string must be exactly
+# one of these, character for character: a dry run that is absent, false, repeated,
+# spelled another way, or joined by another parameter is blocked.
+DRY_RUN_POSTS = {
+    "/api/inventory/devices/import": ("format=csv&dry_run=true", "format=json&dry_run=true"),
+}
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 
 
@@ -221,6 +317,12 @@ class Step:
     key: str | None = None
     until: str | None = None
     max: int = 10
+    modifiers: tuple[str, ...] = ()
+    text: str | None = None
+    option: str | None = None
+    to: str | None = None
+    offset: tuple[int, int] | None = None
+    file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +380,8 @@ def _route(where: str, value: object, key: str = "route") -> str:
 
 def check_user(where: str, user: object) -> str:
     """The account name, when it is `superadmin`, a seeded adminN or userN, or an
-    account the manual's story creates (`seedtools.manual.MANUAL_ACCOUNTS`)."""
+    account the manual's story creates (`seedtools.manual.MANUAL_ACCOUNTS`). The spec
+    parser takes `none` (SIGNED_OUT) before it calls this, so the refusal names it too."""
     from seedtools.catalog import NUM_ADMINS, NUM_USERS
     from seedtools.manual import MANUAL_ACCOUNTS
 
@@ -291,12 +394,57 @@ def check_user(where: str, user: object) -> str:
             return user
     raise SpecError(
         f"{where}: user {user!r} is not a seeded account; use superadmin, "
-        f"admin1 to admin{NUM_ADMINS}, user1 to user{NUM_USERS}, or one the manual's "
-        f"story creates ({', '.join(story)})"
+        f"admin1 to admin{NUM_ADMINS}, user1 to user{NUM_USERS}, one the manual's "
+        f"story creates ({', '.join(story)}), or {SIGNED_OUT} for a figure taken signed out"
     )
 
 
-def _parse_step(where: str, i: int, data: object) -> Step:
+def _modifiers(label: str, value: object) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(m, str) and m in MODIFIERS for m in value)
+        or len(set(value)) != len(value)
+    ):
+        raise SpecError(
+            f'{label}: "modifiers" must be a list of distinct keys from {", ".join(MODIFIERS)}'
+        )
+    return tuple(value)
+
+
+def _offset(label: str, value: object) -> tuple[int, int]:
+    if not (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(_whole(v) and -OFFSET_LIMIT <= v <= OFFSET_LIMIT for v in value)
+    ):
+        raise SpecError(
+            f'{label}: "offset" must be [x, y], whole CSS pixels from -{OFFSET_LIMIT} to '
+            f"{OFFSET_LIMIT}"
+        )
+    return value[0], value[1]
+
+
+def _upload_file(label: str, value: str, folder: Path) -> Path:
+    """The file an upload step names: a relative path inside the spec's own folder
+    (`folder`, the `<page>` directory), which must exist when the spec is read."""
+    rel = Path(value)
+    if rel.is_absolute() or ".." in rel.parts or "\\" in value:
+        raise SpecError(
+            f'{label}: "file" must be a relative path inside the spec\'s folder, with no ..'
+        )
+    if rel.suffix == ".toml":
+        raise SpecError(
+            f'{label}: "file" must not be a .toml file: every .toml file under '
+            "scripts/manual_shot_specs is taken for a figure spec"
+        )
+    target = (folder / rel).resolve()
+    if folder.resolve() not in target.parents or not target.is_file():
+        raise SpecError(f'{label}: "file" {value!r} is not a file in {folder}')
+    return target
+
+
+def _parse_step(where: str, i: int, data: object, folder: Path) -> Step:
     label = f"{where}: step {i}"
     if not isinstance(data, dict):
         raise SpecError(f"{label}: must be a table")
@@ -310,9 +458,7 @@ def _parse_step(where: str, i: int, data: object) -> Step:
     for key in ACTIONS[action]:
         if key not in data:
             raise SpecError(f'{label}: needs "{key}"')
-    allowed = set(ACTIONS[action]) | {"action"}
-    if action == "click":
-        allowed |= {"until", "max"}
+    allowed = set(ACTIONS[action]) | set(OPTIONAL_KEYS.get(action, ())) | {"action"}
     stray = sorted(set(data) - allowed)
     if stray:
         raise SpecError(f'{label}: "{stray[0]}" does not apply to {action}')
@@ -320,7 +466,9 @@ def _parse_step(where: str, i: int, data: object) -> Step:
         raise SpecError(f'{label}: "max" needs "until"')
     if "max" in data and (not _whole(data["max"]) or not 1 <= data["max"] <= 100):
         raise SpecError(f'{label}: "max" must be a whole number from 1 to 100')
-    for key in ("selector", "until", "key"):
+    if action == "drag" and "to" not in data and "offset" not in data:
+        raise SpecError(f'{label}: needs "to", "offset", or both')
+    for key in ("selector", "until", "key", "text", "option", "to", "file"):
         if key in data:
             _text(label, data, key)
     return Step(
@@ -330,6 +478,12 @@ def _parse_step(where: str, i: int, data: object) -> Step:
         key=data.get("key"),
         until=data.get("until"),
         max=data.get("max", 10),
+        modifiers=_modifiers(label, data["modifiers"]) if "modifiers" in data else (),
+        text=data.get("text"),
+        option=data.get("option"),
+        to=data.get("to"),
+        offset=_offset(label, data["offset"]) if "offset" in data else None,
+        file=_upload_file(label, data["file"], folder) if "file" in data else None,
     )
 
 
@@ -385,7 +539,7 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
         if key not in data:
             raise SpecError(f'{where}: missing required key "{key}"')
         _text(where, data, key)
-    user = check_user(where, data["user"])
+    user = data["user"] if data["user"] == SIGNED_OUT else check_user(where, data["user"])
     viewport = data.get("viewport", [1280, 1000])
     if not (
         isinstance(viewport, list)
@@ -414,7 +568,10 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
     raw_pins = data.get("pins", [])
     if not isinstance(raw_steps, list) or not isinstance(raw_pins, list):
         raise SpecError(f'{where}: "steps" and "pins" must be arrays of tables')
-    steps = tuple(_parse_step(where, i, s) for i, s in enumerate(raw_steps, 1))
+    # An upload's file sits in the spec's own folder: the file's folder when the spec
+    # was read from one, else scripts/manual_shot_specs/<page>.
+    folder = path.parent if path else SPEC_DIR / page
+    steps = tuple(_parse_step(where, i, s, folder) for i, s in enumerate(raw_steps, 1))
     pins = tuple(_parse_pin(where, i, p) for i, p in enumerate(raw_pins, 1))
     if not pins:
         raise SpecError(f"{where}: a figure needs at least one pin")
@@ -640,6 +797,36 @@ def place_pin(pin: Pin, element: Box, clip: Box) -> Placed:
     return Placed(box=box, mark=mark, side=side)
 
 
+def drag_points(
+    source: Box,
+    target: Box | None,
+    offset: tuple[int, int] | None,
+    viewport: tuple[int, int],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """A drag's start and drop points in the page, CSS pixels.
+
+    It starts at the source element's centre. With a target element it drops at the
+    target's centre, or `offset` from the target's top left when the step gives one;
+    without a target it drops `offset` from the start. Both points must lie inside
+    the viewport (the mouse cannot reach past it): refused otherwise, naming the point.
+    """
+    start = (source.x + source.w / 2, source.y + source.h / 2)
+    if target is None:
+        assert offset is not None
+        end = (start[0] + offset[0], start[1] + offset[1])
+    elif offset is None:
+        end = (target.x + target.w / 2, target.y + target.h / 2)
+    else:
+        end = (target.x + offset[0], target.y + offset[1])
+    for name, (x, y) in (("start", start), ("drop", end)):
+        if not (0 <= x < viewport[0] and 0 <= y < viewport[1]):
+            raise ShotError(
+                f"the drag's {name} point, x {_num(x)} and y {_num(y)}, lies outside the "
+                f"{viewport[0]}x{viewport[1]} viewport"
+            )
+    return start, end
+
+
 # ---------------------------------------------------------------- the block
 
 
@@ -770,30 +957,84 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 
 
 def is_allowed_request(method: str, url: str, base_url: str) -> bool:
-    """True for a request a capture may send: a read (any origin), or a POST of the
-    sign-in or the token refresh to the stack itself: the same origin as `base_url`
-    and exactly one of ALLOWED_WRITES under its path, a trailing slash aside."""
+    """True for a request a capture may send: a read (GET, HEAD, OPTIONS, any origin),
+    or a POST to the stack itself (the same scheme, host, and port as `base_url`) at a
+    path under `base_url`'s own path that is
+    - one of ALLOWED_WRITES (the sign-in or the token refresh) or of READ_ONLY_POSTS
+      exactly, with no query string;
+    - a key of DRY_RUN_POSTS exactly, with a query string that is exactly one of its
+      values.
+    The path and the query are compared as the browser sends them, never decoded, so
+    an encoded, dot-segment, doubled-slash, or trailing-slash spelling of an allowed
+    path is refused."""
     if method.upper() in READ_METHODS:
         return True
     if method.upper() != "POST" or _origin(url) != _origin(base_url):
         return False
     prefix = urlsplit(base_url).path.rstrip("/")
-    path = urlsplit(url).path.rstrip("/")
-    return path in {prefix + write for write in ALLOWED_WRITES}
+    parts = urlsplit(url)
+    exact = {prefix + path for path in (*ALLOWED_WRITES, *READ_ONLY_POSTS)}
+    if not parts.query and parts.path in exact:
+        return True
+    return any(
+        parts.path == prefix + path and parts.query in queries
+        for path, queries in DRY_RUN_POSTS.items()
+    )
 
 
 def make_guard(blocked: list[str], base_url: str):
-    """The browser context's route handler: an allowed request continues; any other is
-    aborted and recorded in `blocked` as `<METHOD> <url without its query>`."""
+    """The browser context's route handler.
+
+    A read continues. Any other request `is_allowed_request` refuses is aborted and
+    recorded in `blocked` as `<METHOD> <url without its query>`. An allowed POST is
+    sent by the guard itself (`route.fetch` with no redirect followed) and its answer
+    handed to the page, so a redirect can never carry the browser on to an unchecked
+    request: an answer from 300 to 399 is not handed on, the request is aborted, and
+    `blocked` records `<METHOD> <url> answered <status>, a redirect to <target>`
+    (queries left out). An allowed POST that gets no answer is aborted as a failed
+    request and not recorded."""
 
     def guard(route, request) -> None:
-        if is_allowed_request(request.method, request.url, base_url):
+        from playwright.sync_api import Error as PlaywrightError
+
+        method = request.method
+        if method.upper() in READ_METHODS:
             route.continue_()
-        else:
-            blocked.append(f"{request.method} {request.url.split('?', 1)[0]}")
+            return
+        if not is_allowed_request(method, request.url, base_url):
+            blocked.append(f"{method} {request.url.split('?', 1)[0]}")
             route.abort()
+            return
+        try:
+            response = route.fetch(max_redirects=0)
+        except PlaywrightError:
+            route.abort()
+            return
+        if 300 <= response.status <= 399:
+            target = urljoin(request.url, response.headers.get("location", ""))
+            blocked.append(
+                f"{method} {request.url.split('?', 1)[0]} answered {response.status}, a "
+                f"redirect to {target.split('?', 1)[0]}"
+            )
+            route.abort()
+            return
+        try:
+            route.fulfill(response=response)
+        except PlaywrightError:
+            # The page gave up on the request while it was answered (an aborted
+            # fetch); there is nothing left to hand the answer to.
+            pass
 
     return guard
+
+
+def upload_payload(path: Path) -> dict:
+    """The file an upload step gives the page, as bytes the tool read itself (its name,
+    its type by extension, its content). Never a path: Chromium leaves a file read from
+    disk out of the request body a route handler sees, so the guard's own send of an
+    allowed POST (`make_guard`) would carry the form without the file."""
+    kind = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return {"name": path.name, "mimeType": kind, "buffer": path.read_bytes()}
 
 
 def not_visible(what: str, selector: str) -> str:
@@ -802,11 +1043,12 @@ def not_visible(what: str, selector: str) -> str:
 
 
 def refuse_writes(blocked: list[str]) -> None:
-    """Fail the figure when its page tried a request the guard blocked."""
+    """Fail the figure when the guard blocked a request its page sent: a write it
+    refused, or an allowed POST answered with a redirect it did not follow."""
     if blocked:
         raise ShotError(
-            f"the page tried to write ({', '.join(blocked)}); a capture is read-only, so a "
-            "step must not save, and the request was blocked"
+            f"the capture blocked a request the page sent ({', '.join(blocked)}); a "
+            "capture is read-only, so a step must not save, and a redirect is not followed"
         )
 
 
@@ -874,7 +1116,11 @@ class _Run:
         context.route("**/*", make_guard(blocked, self.base_url))
         return context, blocked
 
-    def session(self, spec: FigureSpec) -> dict:
+    def session(self, spec: FigureSpec) -> dict | None:
+        """The account's signed-in storage state, signing in the first time; None for
+        a signed-out figure, which signs in as no one."""
+        if spec.user == SIGNED_OUT:
+            return None
         if spec.user in self.sessions:
             return self.sessions[spec.user]
         email, password = credentials(spec.user)
@@ -969,6 +1215,43 @@ class _Run:
             raise ShotError(not_visible(what, selector))
         return Box(raw["x"], raw["y"], raw["width"], raw["height"])
 
+    DRAG_STEPS = 12
+
+    def _drag(self, page, step: Step, what: str) -> None:
+        """Press the mouse on the source, move it to the drop point in DRAG_STEPS
+        moves, and release it (`drag_points`): the pointer events a React Flow handle
+        reads, and in Chromium the HTML5 drag and drop a palette card starts."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        source = self._one(page, step.selector, what, visible=True)
+        source.scroll_into_view_if_needed()
+        target_box = None
+        if step.to is not None:
+            target = self._one(page, step.to, what, visible=True)
+            target_box = self._box(target, what, step.to)
+        source_box = self._box(source, what, step.selector)
+        viewport = page.viewport_size
+        try:
+            start, end = drag_points(
+                source_box, target_box, step.offset, (viewport["width"], viewport["height"])
+            )
+        except ShotError as exc:
+            raise ShotError(f"{what}: {exc}") from None
+        # Hovering first has Playwright check that the source takes the pointer at its
+        # centre, the drag's start: another element over it fails the step here instead
+        # of taking the press.
+        try:
+            source.hover(timeout=self.STEP_TIMEOUT_MS)
+        except PlaywrightTimeout:
+            raise ShotError(
+                f"{what}: {step.selector} cannot take the pointer (hidden, moving, or under "
+                f"another element) within {self.STEP_TIMEOUT_MS // 1000} s"
+            ) from None
+        page.mouse.move(*start)
+        page.mouse.down()
+        page.mouse.move(*end, steps=self.DRAG_STEPS)
+        page.mouse.up()
+
     def _step(self, page, i: int, step: Step) -> None:
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
@@ -989,13 +1272,42 @@ class _Run:
                 ) from None
         elif step.action == "hover":
             self._one(page, step.selector, what).hover()
+        elif step.action == "fill":
+            field = self._one(page, step.selector, what)
+            try:
+                field.fill(step.text, timeout=self.STEP_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                raise ShotError(
+                    f"{what}: {step.selector} cannot be filled (not a visible, enabled, "
+                    f"editable field) within {self.STEP_TIMEOUT_MS // 1000} s"
+                ) from None
+        elif step.action == "select":
+            try:
+                self._one(page, step.selector, what).select_option(
+                    step.option, timeout=self.STEP_TIMEOUT_MS
+                )
+            except PlaywrightTimeout:
+                raise ShotError(
+                    f"{what}: {step.selector} has no option {step.option!r} (by value or "
+                    f"label), or is not selectable, within {self.STEP_TIMEOUT_MS // 1000} s"
+                ) from None
+        elif step.action == "upload":
+            field = self._one(page, step.selector, what)
+            try:
+                field.set_input_files(upload_payload(step.file), timeout=self.STEP_TIMEOUT_MS)
+            except PlaywrightTimeout:
+                raise ShotError(
+                    f"{what}: {step.selector} took no file within {self.STEP_TIMEOUT_MS // 1000} s"
+                ) from None
+        elif step.action == "drag":
+            self._drag(page, step, what)
         elif step.until is None:
-            self._one(page, step.selector, what).click()
+            self._one(page, step.selector, what).click(modifiers=list(step.modifiers))
         else:
             for _ in range(step.max):
                 if page.locator(step.until).count():
                     return
-                self._one(page, step.selector, what).click()
+                self._one(page, step.selector, what).click(modifiers=list(step.modifiers))
                 self._settle(page, what)
             if not page.locator(step.until).count():
                 raise ShotError(
@@ -1037,7 +1349,12 @@ class _Run:
                     animations="disabled",
                     caret="hide",
                 )
-            self.sessions[spec.user] = context.storage_state()
+            # Again, for a request the page sent while the pins were measured and the
+            # image taken (a debounced save that fired late): the image may show a state
+            # the product would have saved.
+            refuse_writes(blocked)
+            if spec.user != SIGNED_OUT:
+                self.sessions[spec.user] = context.storage_state()
             return png, clip, boxes
         finally:
             context.close()
@@ -1088,7 +1405,8 @@ def run(
                 first = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
                 raise ShotError(f"{spec.id}: {first}") from None
             if check:
-                out(f"{spec.id}: ok ({len(boxes)} pins found, as {spec.user})")
+                who = "signed out" if spec.user == SIGNED_OUT else f"as {spec.user}"
+                out(f"{spec.id}: ok ({len(boxes)} pins found, {who})")
                 continue
             image = manual_dir / spec.image
             image.parent.mkdir(parents=True, exist_ok=True)
