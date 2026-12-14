@@ -6,9 +6,11 @@ HA booking with its fork history and a FAILED wiring row, a finished, a future, 
 another owner's booking, three rows waiting in Purpose Review, user2's bell and
 settings, the empty account and the saved list settings); a run on a stack that holds
 them sends no write and signs each account in once; a run touches no row its pieces'
-markers do not name, the one exception being Purpose Review dismissals, which name
-only ended rows another piece's marker names; and a stack a piece cannot use stops
-the run with exit 1 and one plain sentence on stderr.
+markers do not name (a story topology's marker is on its canvas, and one of a story
+name without it stops the run before any write to it or booking from it); a run
+stopped anywhere in `purpose-queue` is finished by the next with the same three rows
+waiting; and a stack a piece cannot use stops the run with exit 1 and one plain
+sentence on stderr.
 
 Two layers, as in test_seed_manual.py: the pure rules (`plan_week`, `plan_future`,
 `plan_finished`, `fork_steps`, `wiring_story_state`, the markers) over hand-made
@@ -21,6 +23,9 @@ test_seed_failures.py (`Audited`).
 
 from __future__ import annotations
 
+import copy
+import itertools
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -698,8 +703,9 @@ def _refusal(stack: FakeStack, monkeypatch, **run) -> str:
         ("Manual sample router", {"poll_interval_seconds": 300}),
         ("Manual sample patch switch", {"field_data": {"ip": "192.0.2.202"}}),
         ("Manual sample DUT 1", {"template_id": "another-template"}),
+        ("Manual sample DUT 2", {"field_data": {"ip": "10.1.1.1"}}),
     ],
-    ids=["poll interval", "the knob removed", "template"],
+    ids=["poll interval", "the knob removed", "template", "address"],
 )
 def test_a_sample_device_someone_changed_is_refused_not_changed(storied, monkeypatch, name, change):
     stack = storied.clone()
@@ -897,3 +903,402 @@ def test_a_new_booking_whose_fork_is_not_one_snapshot_is_refused(storied, monkey
         f"reservation {fresh['id'][:8]}'s new fork holds 2 version(s), not the one "
         "activation snapshot the story starts from"
     )
+
+
+# -- a story topology is the story's only by its mark, checked before any write -------
+
+
+def _add_topology(stack: FakeStack, owner: str, name: str, canvas: dict) -> dict:
+    """A topology a person made: older than the story's, with the given canvas."""
+    topology = {
+        "id": stack.new_id(),
+        "name": name,
+        "created_by": stack.users[owner]["id"],
+        "revision": 1,
+        "created_at": "2026-01-01T00:00:00Z",
+        "canvas_data": canvas,
+    }
+    stack.topologies[topology["id"]] = topology
+    return topology
+
+
+def _canvas_of(stack: FakeStack, *names: str, mark: str = "") -> dict:
+    nodes = [
+        {"id": f"{mark}n{i}", "data": {"device": {"id": _device(stack, name)["id"]}}}
+        for i, name in enumerate(names)
+    ]
+    return {"nodes": nodes, "edges": []}
+
+
+def _bookings(stack: FakeStack) -> list[tuple[str, str]]:
+    return [w for w in _writes(stack) if w == ("POST", "/reservations/")]
+
+
+def _unmarked(name: str) -> str:
+    return (
+        f"user2 has a topology {name!r} the story did not make (its canvas is empty or has "
+        "a node without the 'manual-sample-' mark); seed-manual books, edits, and builds on "
+        "no topology it did not make, so rename or delete that topology and run again"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "devices"),
+    [
+        ("HA failover pair", ("AAA-LB - 10.9.1.1", "AAA-LB - 10.9.1.2")),
+        ("Spine-leaf", ()),
+        ("VPC peering", ("AAA-SRV - 10.9.2.1",)),
+    ],
+    ids=["a person's HA pair", "an empty one", "a person's one-server canvas"],
+)
+def test_a_story_named_topology_the_story_did_not_mark_is_refused_and_left(
+    populated, monkeypatch, name, devices
+):
+    stack = populated.clone()
+    theirs = _add_topology(stack, "user2", name, _canvas_of(stack, *devices))
+    before = copy.deepcopy(theirs)
+    assert _refusal(stack, monkeypatch) == _unmarked(name)
+    assert stack.topologies[theirs["id"]] == before
+    assert [w for w in _writes(stack) if w[1].startswith("/cabling/topologies")] == []
+    assert [r for r in stack.reservations.values() if r["topology_id"] == theirs["id"]] == []
+
+
+def test_a_person_s_older_ha_topology_stops_the_drill_before_it_books(storied, monkeypatch):
+    """The reviewer's case: the drill must book again, and an older "HA failover pair"
+    of user2's holding two load balancers is there; nothing is booked on it."""
+    stack = storied.clone()
+    (drill,) = _rows_of(stack, "user2", FORK_PURPOSE)
+    drill["status"] = "CANCELLED"
+    pair = ("AAA-LB - 10.9.1.1", "AAA-LB - 10.9.1.2")
+    _add_topology(stack, "user2", "HA failover pair", _canvas_of(stack, *pair))
+    assert _refusal(stack, monkeypatch, only=("fork-story",)) == _unmarked("HA failover pair")
+    assert _bookings(stack) == []
+
+
+def test_a_node_without_the_mark_unmarks_the_whole_canvas():
+    marked = {"nodes": [{"id": "manual-sample-n0"}, {"id": "manual-sample-n1"}]}
+    assert manual.is_story_canvas(marked)
+    assert not manual.is_story_canvas({"nodes": [*marked["nodes"], {"id": "dndnode_7"}]})
+    assert not manual.is_story_canvas({"nodes": []})
+    assert not manual.is_story_canvas(None)
+
+
+@pytest.mark.parametrize(
+    ("name", "lost", "piece"),
+    [
+        ("HA failover pair", "Manual sample DUT 2", "fork-story"),
+        ("Spine-leaf", "Manual sample L3 switch", "reservation-variety"),
+    ],
+    ids=["HA pair without a DUT", "spine-leaf without its switch"],
+)
+def test_a_marked_topology_whose_canvas_lost_a_story_device_is_refused_before_booking(
+    storied, monkeypatch, name, lost, piece
+):
+    stack = storied.clone()
+    for row in stack.reservations.values():
+        if row["purpose"] in (FORK_PURPOSE, SPINE_PURPOSE):
+            row["status"] = "CANCELLED"  # each piece must book again
+    canvas = _topology(stack, name)["canvas_data"]
+    gone = _device(stack, lost)["id"]
+    canvas["nodes"] = [n for n in canvas["nodes"] if n["data"]["device"]["id"] != gone]
+    assert _refusal(stack, monkeypatch, only=(piece,)) == (
+        f"user2's topology {name!r} carries the story's mark but its canvas has no node for "
+        f"{lost}; seed-manual books a story topology only while its canvas is the story's, "
+        "so delete that topology and run again (the story-topologies piece makes it anew)"
+    )
+    assert _bookings(stack) == []
+
+
+def test_a_run_stopped_between_creating_a_topology_and_saving_it_is_finished_next(
+    populated, monkeypatch
+):
+    stack = populated.clone()
+    assert _run(stack, monkeypatch, only=("sample-gear",))[0] == 0
+    user2 = stack.users["user2"]["id"]
+
+    def names() -> list[str]:
+        return sorted(t["name"] for t in stack.topologies.values() if t["created_by"] == user2)
+
+    stack.fail_on = ("PUT", "/cabling/topologies/[^/]+", 1, 500)
+    assert _run(stack, monkeypatch, only=("story-topologies",))[0] == 1
+    assert names() == ["Spine-leaf (manual sample, being made)"]
+    stack.fail_on = None
+    code, out, err = _run(stack, monkeypatch, only=("story-topologies",))
+    assert (code, err) == (0, "")
+    assert "Finishing topology: Spine-leaf (a stopped run's)" in out
+    assert "story-topologies: 3 topologies for user2, 2 created, 3 canvases saved" in out
+    assert names() == sorted(manual.STORY_TOPOLOGIES)
+    assert all(
+        manual.is_story_canvas(_topology(stack, n)["canvas_data"]) for n in manual.STORY_TOPOLOGIES
+    )
+
+
+def test_another_account_s_topology_of_a_story_name_is_never_named(storied, monkeypatch):
+    """The owner check is the seed's own: a listing that ignores `owner=mine` still
+    never makes another account's topology the story's (or a reason to refuse)."""
+    stack = storied.clone()
+    stack.topology_owner_filter = False
+    theirs = _add_topology(
+        stack, "user3", "HA failover pair", _canvas_of(stack, "AAA-LB - 10.9.1.1")
+    )
+    before = copy.deepcopy(theirs)
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1))
+    assert (code, err) == (0, ""), out
+    assert stack.topologies[theirs["id"]] == before
+
+
+def test_an_uplink_router_user2_cannot_see_is_not_made_a_leaf(storied, monkeypatch):
+    """The L3 switch's eth1 leads to a router user2's listing leaves out: it is not
+    taken as an uplink; the routers user2 sees are, and their ports are taken, so the
+    run stops on the cable it cannot make."""
+    stack = storied.clone()
+    hidden = _device(stack, "AAA-RTR - 10.9.0.1")["id"]
+
+    def hide(request: httpx.Request):
+        owner = request.headers.get("authorization") == "Bearer t:user2@herd.dev"
+        if request.method == "GET" and request.url.path.endswith("/inventory/devices") and owner:
+            with stack.lock:
+                page = stack._handle(request).json()
+            page["items"] = [d for d in page["items"] if d["id"] != hidden]
+            return httpx.Response(200, json=page)
+        return None
+
+    stack.on_request = hide
+    assert _refusal(stack, monkeypatch, only=("sample-gear",)) == (
+        "the sample cable eth1 to eth32 was not made: a port at one of its ends carries a "
+        "connection outside the plan; seed-manual changes no cable it did not make"
+    )
+
+
+# -- the sample objects of reservation-detail are the story's only by their marks ------
+
+
+def _plant(stack: FakeStack, kind: str) -> None:
+    bravo = stack.device_groups["Lab Bravo"]["id"]
+    if kind == "driver":
+        stack.drivers[manual.HV_DRIVER_NAME] = {
+            "id": stack.new_id(),
+            "name": manual.HV_DRIVER_NAME,
+            "connection_type": "Management",
+        }
+    elif kind == "login":
+        stack.secrets[manual.HV_LOGIN_NAME] = {
+            "id": stack.new_id(),
+            "name": manual.HV_LOGIN_NAME,
+            "type": "password",
+            "description": "the lab's real hypervisor login",
+        }
+    else:
+        stack.hypervisors[manual.HYPERVISOR_NAME] = {
+            "id": stack.new_id(),
+            "name": manual.HYPERVISOR_NAME,
+            "enabled": True,
+            "device_group_id": bravo,
+            "hypervisor_type": "proxmox" if kind == "hypervisor type" else "mock",
+            "endpoint": "https://pve.lab.example:8006"
+            if kind == "hypervisor endpoint"
+            else manual.HYPERVISOR_ENDPOINT,
+        }
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        (
+            "driver",
+            "a driver named 'Manual Sample Hypervisor Driver' exists and is not a Hypervisor "
+            "driver; seed-manual uses only a driver it uploaded, so rename or remove that driver",
+        ),
+        (
+            "login",
+            "a secret named 'manual-sample-hypervisor-login' exists and is not the sample's "
+            "login (another type or description); seed-manual builds only on a login it "
+            "created, so rename or remove that secret",
+        ),
+        (
+            "hypervisor type",
+            "the hypervisor 'Manual sample hypervisor' exists and is not the sample's mock "
+            "(another type or endpoint); seed-manual builds only on a hypervisor it created, "
+            "so rename or remove that hypervisor",
+        ),
+        (
+            "hypervisor endpoint",
+            "the hypervisor 'Manual sample hypervisor' exists and is not the sample's mock "
+            "(another type or endpoint); seed-manual builds only on a hypervisor it created, "
+            "so rename or remove that hypervisor",
+        ),
+    ],
+)
+def test_a_sample_object_of_the_samples_name_it_did_not_make_is_refused(
+    populated, monkeypatch, kind, message
+):
+    stack = populated.clone()
+    _plant(stack, kind)
+    assert _refusal(stack, monkeypatch, only=("reservation-detail",)) == message
+    built = [w for w in _writes(stack) if w[1] in ("/inventory/templates", "/reservations/")]
+    assert built == []
+
+
+# -- purpose-queue: a run stopped anywhere converges on the three -------------------------
+
+
+@pytest.fixture(scope="module")
+def before_queue(populated) -> FakeStack:
+    """The story with every piece but purpose-queue in place."""
+    stack = populated.clone()
+    others = tuple(p.name for p in manual.STORY if p.name != "purpose-queue")
+    with pytest.MonkeyPatch.context() as patch:
+        code, out, err = _run(stack, patch, only=others)
+    assert (code, err) == (0, ""), out
+    return stack
+
+
+def _waiting(stack: FakeStack) -> list[tuple[str, str, bool]]:
+    """What Purpose Review holds or will hold once the sweep classifies: every ended
+    row whose suggestion is not dismissed, as (owner, purpose, suggested)."""
+    names = {u["id"]: u["username"] for u in stack.users.values()}
+    return sorted(
+        (names[r["user_id"]], r["purpose"], bool(r["purpose_suggestion"]))
+        for r in stack.reservations.values()
+        if r["status"] in manual.ENDED and not r["purpose_suggestion_dismissed_at"]
+    )
+
+
+def test_a_purpose_queue_run_stopped_before_any_of_its_requests_converges_on_three(
+    before_queue, monkeypatch
+):
+    """Stopped before its first request, its second, and so on to its last (that
+    request and every later one answer 503), the next run leaves exactly the three
+    queue rows waiting, each suggested, and the run after it sends no write."""
+    probe = before_queue.clone()
+    sent: list[httpx.Request] = []
+    probe.on_request = lambda request: sent.append(request)
+    assert _run(probe, monkeypatch, only=("purpose-queue",))[0] == 0
+    three = sorted((owner, purpose, True) for owner, purpose, _ in manual.QUEUE_BOOKINGS)
+    assert _waiting(probe) == three
+    assert len(sent) > 20
+    for stop_at in range(1, len(sent) + 1):
+        stack = before_queue.clone()
+        count = itertools.count(1)
+
+        def stop(request, k=stop_at, count=count):
+            if next(count) >= k:
+                return httpx.Response(503, json={"detail": "stopped"})
+            return None
+
+        stack.on_request = stop
+        assert _run(stack, monkeypatch, only=("purpose-queue",))[0] == 1, stop_at
+        stack.on_request = None
+        code, out, err = _run(stack, monkeypatch, only=("purpose-queue",))
+        assert (code, err) == (0, ""), (stop_at, out)
+        assert _waiting(stack) == three, (stop_at, out)
+        stack.requests.clear()
+        assert _run(stack, monkeypatch, only=("purpose-queue",))[0] == 0
+        assert _writes(stack) == [], stop_at
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            "not_eligible",
+            "reservation {short} (Nightly qa_regression pass on the 9.4 firmware) is not "
+            "eligible for classification: the stack did not queue it when it ended; is the "
+            "stack's purpose classification on? (GET /ai/status)",
+        ),
+        (
+            "no_such_code",
+            "classifying reservation {short}'s purpose answered 409; see the reservations "
+            "service's log",
+        ),
+    ],
+)
+def test_a_classify_conflict_other_than_already_suggested_is_refused(
+    populated, monkeypatch, error, message
+):
+    stack = populated.clone()
+
+    def conflict(request: httpx.Request):
+        if request.method == "POST" and request.url.path.endswith("/classify"):
+            return httpx.Response(409, json={"detail": {"error": error}})
+        return None
+
+    stack.on_request = conflict
+    refusal = _refusal(stack, monkeypatch, only=("purpose-queue",))
+    (row,) = _rows_of(stack, *manual.QUEUE_BOOKINGS[0][:2])
+    assert refusal == message.format(short=row["id"][:8])
+
+
+# -- the bell and the sign-ins ------------------------------------------------------------
+
+
+def test_the_bell_reads_every_page_so_a_rerun_stays_write_free(storied, monkeypatch):
+    """More than one page of notifications, the one marked read far down: a rerun
+    still sees it and marks nothing, even with an unread one about the story on the
+    first page."""
+    stack = storied.clone()
+    user2 = stack.users["user2"]["id"]
+    (drill,) = _rows_of(stack, "user2", FORK_PURPOSE)
+    newer = [{"device_id": "x"}] * 250 + [{"reservation_id": drill["id"]}]
+    for data in newer:
+        stack.notifications.append(
+            {
+                "id": stack.new_id(),
+                "user_id": user2,
+                "event_type": "x",
+                "title": "Newer",
+                "data": data,
+                "read_at": None,
+                "created_at": "2026-12-13T00:00:00Z",
+            }
+        )
+    stack.requests.clear()
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1), only=("notifications",))
+    assert (code, err) == (0, "")
+    assert "notifications: nothing to do" in out
+    assert _writes(stack) == []
+
+
+@pytest.mark.parametrize(
+    ("username", "piece", "status", "tail"),
+    [
+        (
+            "newcomer",
+            "accounts-and-prefs",
+            429,
+            "the stack's sign-in allowance for this address is spent (IAM-LOGIN-7), so wait a "
+            "minute and run again",
+        ),
+        ("newcomer", "accounts-and-prefs", 503, "see the auth service's log"),
+        (
+            "user2",
+            "story-topologies",
+            429,
+            "the stack's sign-in allowance for this address is spent (IAM-LOGIN-7), so wait a "
+            "minute and run again",
+        ),
+        ("user2", "story-topologies", 500, "see the auth service's log"),
+    ],
+    ids=["newcomer 429", "newcomer 503", "user2 429", "user2 500"],
+)
+def test_a_sign_in_refused_but_not_with_401_is_worded_by_status_and_registers_nothing(
+    populated, monkeypatch, username, piece, status, tail
+):
+    """The newcomer is registered only after a 401; a 429 or a 5xx on its sign-in (or
+    any account's) stops the run in words of its own, with no register request."""
+    stack = populated.clone()
+    email = f"{username}@herd.dev"
+
+    def refuse(request: httpx.Request):
+        if (
+            request.url.path.endswith("/auth/login")
+            and json.loads(request.content)["email"] == email
+        ):
+            return httpx.Response(status, json={"detail": "SECRET-TEXT"})
+        return None
+
+    stack.on_request = refuse
+    assert _refusal(stack, monkeypatch, only=(piece,)) == (
+        f"{username} could not sign in (POST /api/auth/login answered {status}); {tail}"
+    )
+    assert ("POST", "/auth/register") not in stack.requests

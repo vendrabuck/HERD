@@ -95,6 +95,9 @@ class FakeStack:
         self.closed_emails: set[str] = set()
         self.classify_outcome = "ok"
         self.wiring_reads_before_rows = 0
+        # False makes `GET /cabling/topologies?owner=mine` list every account's
+        # topologies, for a test of the seed's own owner check.
+        self.topology_owner_filter = True
         self.now: datetime | None = None
         self.enforce_device_group_boundaries = True
         self.requests: list[tuple[str, str]] = []
@@ -601,7 +604,9 @@ class FakeStack:
         items = [
             {k: v for k, v in t.items() if k != "canvas_data"}
             for t in self.topologies.values()
-            if query.get("owner") != "mine" or t.get("created_by") == caller["id"]
+            if not self.topology_owner_filter
+            or query.get("owner") != "mine"
+            or t.get("created_by") == caller["id"]
         ]
         return self._page(items, query)
 
@@ -730,7 +735,12 @@ class FakeStack:
     def _create_secret(self, body, **_):
         if body["name"] in self.secrets:
             return httpx.Response(409, json={"detail": "A secret with this name already exists"})
-        secret = {"id": self._id(), "name": body["name"], "type": body["type"]}
+        secret = {
+            "id": self._id(),
+            "name": body["name"],
+            "type": body["type"],
+            "description": body.get("description"),
+        }
         self.secrets[body["name"]] = secret
         return httpx.Response(201, json=secret)
 
@@ -979,10 +989,14 @@ class FakeStack:
         version.update(restored_from_id=vid, author_name=caller["username"])
         return self._add_version(did, version)
 
-    def _list_notifications(self, caller, **_):
+    def _list_notifications(self, query, caller, **_):
+        # Newest first, paged by `offset` and `limit` (default 50, at most 200), as
+        # the notifications service pages it.
         own = [n for n in reversed(self.notifications) if n["user_id"] == caller["id"]]
         unread = sum(1 for n in own if n["read_at"] is None)
-        return httpx.Response(200, json={"items": own, "total": len(own), "unread": unread})
+        offset, limit = int(query.get("offset", 0)), min(int(query.get("limit", 50)), 200)
+        page = own[offset : offset + limit]
+        return httpx.Response(200, json={"items": page, "total": len(own), "unread": unread})
 
     def _read_notification(self, nid, caller, **_):
         found = next(

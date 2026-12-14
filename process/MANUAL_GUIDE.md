@@ -179,8 +179,25 @@ Adding or converting a figure, end to end:
    `make stack-up STACK=<name> STACK_PORT_BASE=<base>` from a checkout with a fresh
    `.env` (`make init`), then `make seed` and `make seed-manual` with the same `STACK`
    and `STACK_PORT_BASE`. Under `STACK` the three targets read that stack's own URL
-   whatever the environment holds; the superadmin is read as above, the environment
+   whatever the environment holds, and `SEED_MANUAL_ARGS` and `MANUAL_SHOTS_ARGS` may
+   carry only `--only` options; the superadmin is read as above, the environment
    first, then the `.env` of the checkout make runs in.
+   From a worktree (no `.env`), never copy the stack's `.env` in: give its bind address
+   on the command line and its superadmin in the environment, read from the `.env` of
+   the checkout that brought it up. For the capture stack `herd-capture` on base 20000:
+
+   ```
+   E=<the checkout that brought the stack up>/.env
+   export SUPERADMIN_EMAIL="$(sed -n 's/^SUPERADMIN_EMAIL=//p' "$E")"
+   export SUPERADMIN_PASSWORD="$(sed -n 's/^SUPERADMIN_PASSWORD=//p' "$E")"
+   make gateway-url STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   make seed-manual STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   make manual-screenshots-check STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   ```
+
+   `make gateway-url` must print `https://192.168.1.27:20443` before anything else runs;
+   without `HERD_GATEWAY_BIND` it prints `https://localhost:20443`, an address that stack
+   never answers.
    Since the story grew to eight pieces, a capture stack also keeps the story's sample
    gear, user2's three topologies, the live-edited, finished, and future bookings,
    user5's booking, three Purpose Review rows, the `newcomer` account, and saved list

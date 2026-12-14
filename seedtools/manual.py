@@ -23,7 +23,10 @@ change because another piece took a device):
   its templates, DYN-REQ-9) and its login `manual-sample-hypervisor-login` in the
   secrets service. Each of those four is looked up by name and created only when
   absent, and none is ever removed, so a run that finds them and a usable sample
-  sends no write at all (its two sign-ins aside).
+  sends no write at all (its two sign-ins aside). One of those names that is not the
+  sample's (a driver of another kind, a login of another type or description, a
+  hypervisor of another type or endpoint, disabled, or outside Lab Bravo) is refused
+  before anything is built on it.
 - `sample-gear` (admin writes, permanent): the story's own simulated gear, every name
   starting "Manual sample". The checked-in `drivers/mock_l3` and `drivers/mock_l1`,
   uploaded as `Manual Sample Layer 3 Switch Driver` and `Manual Sample Layer 1 Switch
@@ -41,8 +44,10 @@ change because another piece took a device):
   v3 restored from v1. All five devices join Lab Bravo. Each object is looked up by
   name (a config version by its description, v3 by `restored_from_id`) and created
   only when absent; one of the sample's name that differs (a driver of another kind,
-  a template on another driver, a device on another template, field, or poll interval,
-  a cable port another connection holds) is refused, never changed.
+  a template on another driver, a device on another template, address, sample field,
+  or poll interval, a cable port another connection holds) is refused, never changed.
+  On a device that matches, what a stopped run left out is completed: its ports, its
+  Lab Bravo membership, its cables, its config versions.
 - `story-topologies` (user2, permanent): "Spine-leaf" (the L3 switch, its two cabled
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
@@ -50,9 +55,16 @@ change because another piece took a device):
   an L2 edge, and the two sample firewalls, unlinked), and "VPC peering" (the first
   AVAILABLE server). Every pick is among the devices user2 can see (Lab Bravo's on the
   standard seed); the switches, which a non-admin's device listing leaves out
-  (INV-VIS-4), are read as the superadmin. Each is found by name among user2's own topologies
-  (another account's topology of the same name is never used) and given its canvas
-  only while it has none.
+  (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
+  listed row, whatever the listing's filter does), its name is the story's, and its
+  canvas has at least one node and every node id starts with TOPOLOGY_MARK, which the
+  story puts on the nodes it saves and the editor never gives a node. A topology of
+  user2's with a story name and no mark is refused before any piece writes to or
+  books from it; another account's is never named. A missing one is created under
+  `provisional_name` and given its marked canvas and its real name in one save, so a
+  run stopped between the two leaves a provisional name the next run finishes; a
+  marked one is never saved again. Before any booking, "HA failover pair" must still
+  hold both sample DUTs and "Spine-leaf" the L3 switch (`story_canvas_refusal`).
 - `fork-story` (user2, the week rule below): user2 books "HA failover pair", purpose
   FORK_PURPOSE, and live-edits the booking's fork: v1 is the activation snapshot; v2
   adds an L1 link between the two sample firewalls, whose only path runs through the
@@ -62,7 +74,10 @@ change because another piece took a device):
   got and runs only the missing steps; a fork whose history is no prefix of the story
   is released and booked again. The run then waits, at most WIRING_WAIT_SECONDS, for
   the wiring to hold an ACTIVE L1 row, an ACTIVE L2 row, and the FAILED L1 row on the
-  patch switch. Marker: owner user2, the exact purpose, the HA topology.
+  patch switch. That row's attempt count then grows with each wiring retry tick (one a
+  minute by default) until the retry cap parks it, about three minutes after the
+  drill's last reconcile, so capture the Wiring tab after that. Marker: owner user2,
+  the exact purpose, the HA topology.
 - `reservation-variety`: (a) user2 books "Spine-leaf", waits for ACTIVE and for
   execution to apply its wiring, and releases it, once (the newest COMPLETED marked
   booking is kept forever); (b) user2 books "VPC peering" three days out for one day,
@@ -74,15 +89,19 @@ change because another piece took a device):
   times, each purpose naming a category key (on the AI mock that key is the
   suggestion), the third with an owner category that disagrees; admin1 asks Classify
   now on each that has no suggestion. Then admin1 classifies, where needed, and
-  dismisses the suggestion of every ended row another piece's marker names, so only
-  the three wait in Purpose Review. A queue row a reviewer dismissed is replaced by a
-  new booking. Marker: the owner, the exact purpose, no topology.
+  dismisses the suggestion of every other ended row of the queue's markers (what a
+  stopped run left) and of every ended row another piece's marker names, so of the
+  story's rows only the three wait in Purpose Review (a used stack's own ended rows
+  may wait there too). A queue row a reviewer dismissed is replaced by a new booking.
+  Marker: the owner, the exact purpose, no topology.
 - `notifications` (user2): extends the future booking's end by two hours once (its
   end is one day after its start until then), which makes a "Reservation updated"
   notification; marks read the oldest notification about one of user2's marked
-  bookings when none of those is read; turns off device health notifications when on.
+  bookings when none of those is read (every page of the bell is read); turns off
+  device health notifications when on.
 - `accounts-and-prefs`: `newcomer` (MANUAL_ACCOUNTS) signs in, or is registered when
-  its sign-in is refused, and must see no device; the saved list settings: user2's
+  its sign-in is refused with 401 (any other refusal stops the run), and must see no
+  device; the saved list settings: user2's
   topologies filtered to Mine, admin2's topology search "Partial Mesh Gap", admin3's
   inventory search naming a cabled seeded firewall, admin4's naming the sample
   router, each written only when it differs.
@@ -135,7 +154,7 @@ import httpx
 from .cabling import CREATED as CABLE_CREATED
 from .cabling import EXISTED as CABLE_EXISTED
 from .cabling import ensure_connection, listed_connections
-from .client import BASE, REPO_ROOT, fetch_all_items
+from .client import BASE, LISTING_MAX_PAGES, REPO_ROOT, fetch_all_items, listing_unended
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
 from .inventory import ensure_ports
 from .pool import SeedRequestError, expect
@@ -215,10 +234,7 @@ class Story:
             try:
                 self._accounts[username] = self.connect_account(username)
             except SeedRequestError as exc:
-                raise ManualSeedRefused(
-                    f"{username} could not sign in ({exc.method} {exc.route} answered "
-                    f"{exc.status}); is the stack seeded? Run `make seed` first"
-                ) from None
+                raise ManualSeedRefused(sign_in_refusal(username, exc)) from None
         return self._accounts[username]
 
     def user_id(self, username: str) -> str:
@@ -243,6 +259,21 @@ class Story:
                 f"the stack is not seeded: it has no device group {name!r}; run `make seed` first"
             )
         return self._device_groups[name]
+
+
+def sign_in_refusal(username: str, exc: SeedRequestError) -> str:
+    """The sentence for a refused sign-in, worded by its status: a 401 asks whether the
+    stack is seeded, a 429 says the stack's sign-in allowance is spent, anything else
+    points at the auth service's log; never the stack's own text."""
+    head = f"{username} could not sign in ({exc.method} {exc.route} answered {exc.status})"
+    if exc.status == 401:
+        return f"{head}; is the stack seeded? Run `make seed` first"
+    if exc.status == 429:
+        return (
+            f"{head}; the stack's sign-in allowance for this address is spent "
+            "(IAM-LOGIN-7), so wait a minute and run again"
+        )
+    return f"{head}; see the auth service's log"
 
 
 @dataclass(frozen=True)
@@ -280,9 +311,10 @@ def ensure_dynamic_template(story: Story) -> str:
 
     Each of the four objects (the driver, the hypervisor's login, the hypervisor, the
     template) is looked up by name first and created only when absent, so a run that
-    finds them all sends no write. An existing hypervisor of that name that is disabled
-    or not in Lab Bravo, or an existing `client-vm` that is not a dynamic template on
-    it, is refused, never changed.
+    finds them all sends no write. An existing driver of that name of another kind, a
+    login of another type or description, a hypervisor of another type or endpoint,
+    disabled, or not in Lab Bravo, or a `client-vm` that is not a dynamic template on
+    it, is refused, never changed, before anything is built on it.
     """
     client = story.admin
     bravo = story.device_group_id(DEVICE_GROUP)
@@ -329,26 +361,29 @@ def ensure_dynamic_template(story: Story) -> str:
 
 
 def _ensure_driver(client: httpx.Client) -> str:
-    listing = fetch_all_items(client, f"{BASE}/inventory/drivers")
-    found = next((d for d in listing if d["name"] == HV_DRIVER_NAME), None)
-    if found is not None:
-        print(f"  Exists driver: {HV_DRIVER_NAME} ({found['id']})")
-        return found["id"]
-    zip_bytes = _make_driver_zip_from_dir(HV_DRIVER_DIR)
-    return get_or_create_driver(client, HV_DRIVER_NAME, "Hypervisor", zip_bytes=zip_bytes)
+    return _ensure_package_driver(client, HV_DRIVER_NAME, "Hypervisor", HV_DRIVER_DIR)
+
+
+HV_LOGIN_DESCRIPTION = "Login for the manual's sample mock hypervisor (no real host)"
 
 
 def _ensure_hypervisor_login(client: httpx.Client) -> str:
     listed = expect(client.get(f"{BASE}/secrets/secrets"), {200}).json()
     found = next((s for s in listed if s["name"] == HV_LOGIN_NAME), None)
     if found is not None:
+        if found.get("type") != "password" or found.get("description") != HV_LOGIN_DESCRIPTION:
+            raise ManualSeedRefused(
+                f"a secret named {HV_LOGIN_NAME!r} exists and is not the sample's login "
+                "(another type or description); seed-manual builds only on a login it "
+                "created, so rename or remove that secret"
+            )
         print(f"  Exists hypervisor login: {HV_LOGIN_NAME}")
         return found["id"]
     # A throwaway login for a hypervisor that does not exist; the mock recipe ignores it.
     body = {
         "name": HV_LOGIN_NAME,
         "type": "password",
-        "description": "Login for the manual's sample mock hypervisor (no real host)",
+        "description": HV_LOGIN_DESCRIPTION,
         "data": {"username": "manual-sample", "password": "manual-sample-mock"},
     }
     created = expect(client.post(f"{BASE}/secrets/secrets", json=body), {201}).json()
@@ -360,6 +395,12 @@ def _ensure_hypervisor(client: httpx.Client, login_id: str, group_id: str) -> di
     listing = fetch_all_items(client, f"{BASE}/inventory/hypervisors")
     found = next((h for h in listing if h["name"] == HYPERVISOR_NAME), None)
     if found is not None:
+        if found.get("hypervisor_type") != "mock" or found.get("endpoint") != HYPERVISOR_ENDPOINT:
+            raise ManualSeedRefused(
+                f"the hypervisor {HYPERVISOR_NAME!r} exists and is not the sample's mock "
+                f"(another type or endpoint); seed-manual builds only on a hypervisor it "
+                "created, so rename or remove that hypervisor"
+            )
         if not found.get("enabled") or str(found.get("device_group_id")) != str(group_id):
             raise ManualSeedRefused(
                 f"the hypervisor {HYPERVISOR_NAME!r} is disabled or not in {DEVICE_GROUP!r}, "
@@ -736,16 +777,15 @@ def _ensure_gear_device(
     client: httpx.Client, devices: list[dict], name: str, template_id: str, extra: dict
 ) -> dict:
     """A sample device looked up by name; created when absent. One that exists on
-    another template, or whose fields or poll interval differ from the sample's, is
-    refused, never changed."""
+    another template, or whose address, other sample fields, or poll interval differ
+    from the sample's, is refused, never changed."""
     field_data = {"ip": extra.get("ip", "192.0.2.200"), "login": "admin", "password": "admin123"}
     field_data.update(extra.get("fields", {}))
     poll = extra.get("poll_interval_seconds")
     found = _by_name(devices, name)
     if found is not None:
-        same_fields = all(
-            (found.get("field_data") or {}).get(k) == v for k, v in extra.get("fields", {}).items()
-        )
+        marked = {"ip": field_data["ip"], **extra.get("fields", {})}
+        same_fields = all((found.get("field_data") or {}).get(k) == v for k, v in marked.items())
         if (
             str(found.get("template_id")) != str(template_id)
             or not same_fields
@@ -1018,18 +1058,76 @@ TOPOLOGY_DESCRIPTIONS = {
 }
 
 
+# The story's mark on a topology: every node id of its canvas starts with it (the
+# editor names the nodes it adds otherwise), the way FAILOVER_EDGE_ID marks the drill's
+# link. A topology is the story's only when user2 owns it, its name is a story name,
+# and its canvas has at least one node and every node carries the mark.
+TOPOLOGY_MARK = "manual-sample-"
+
+
+def provisional_name(name: str) -> str:
+    """The name a story topology is created under; the canvas save renames it in the
+    same request, so a run stopped between the two leaves a name no person types by
+    accident, and the next run finishes that topology."""
+    return f"{name} (manual sample, being made)"
+
+
+def is_story_canvas(canvas: dict | None) -> bool:
+    """True when the canvas has at least one node and every node id carries
+    TOPOLOGY_MARK."""
+    nodes = (canvas or {}).get("nodes") or []
+    return bool(nodes) and all(str(n.get("id", "")).startswith(TOPOLOGY_MARK) for n in nodes)
+
+
+def marked_canvas(canvas: dict) -> dict:
+    """`canvas` with TOPOLOGY_MARK put before every node id (and every edge's ends)."""
+    ids = {n["id"]: f"{TOPOLOGY_MARK}{n['id']}" for n in canvas.get("nodes") or []}
+    nodes = [{**n, "id": ids[n["id"]]} for n in canvas.get("nodes") or []]
+    edges = [
+        {**e, "source": ids[e["source"]], "target": ids[e["target"]]}
+        for e in canvas.get("edges") or []
+    ]
+    return {**canvas, "nodes": nodes, "edges": edges}
+
+
+def _owner_topologies(story: Story) -> list[dict]:
+    """The story owner's own topologies, oldest first, read once per run. Another
+    account's topology is never named, whatever the listing's `owner` filter does."""
+
+    def read() -> list[dict]:
+        owner = story.user_id(STORY_OWNER)
+        listing = fetch_all_items(
+            story.account(STORY_OWNER), f"{BASE}/cabling/topologies", params={"owner": "mine"}
+        )
+        mine = [t for t in listing if str(t.get("created_by")) == owner]
+        return sorted(mine, key=lambda t: (t.get("created_at") or "", str(t["id"])))
+
+    return story.remember("owner-topologies", read)
+
+
+def _topology_detail(story: Story, topology_id: str) -> dict:
+    client = story.account(STORY_OWNER)
+    return expect(client.get(f"{BASE}/cabling/topologies/{topology_id}"), {200}).json()
+
+
 def own_topologies(story: Story) -> dict[str, dict]:
-    """The story owner's own topologies with the story's names, by name (the oldest
-    of a name when there are several). Another account's topology of the same name is
-    never named."""
-    owner = story.user_id(STORY_OWNER)
-    listing = fetch_all_items(
-        story.account(STORY_OWNER), f"{BASE}/cabling/topologies", params={"owner": "mine"}
-    )
+    """The story's topologies by name, each read with its canvas (the oldest of a name
+    when there are several). Refused when the story owner holds a topology of a story
+    name whose canvas does not carry the story's mark (`is_story_canvas`): the story
+    books, edits, and builds on no topology it cannot prove it made."""
     found: dict[str, dict] = {}
-    for t in sorted(listing, key=lambda t: (t.get("created_at") or "", str(t["id"]))):
-        if str(t.get("created_by")) == owner and t["name"] in STORY_TOPOLOGIES:
-            found.setdefault(t["name"], t)
+    for t in _owner_topologies(story):
+        if t["name"] not in STORY_TOPOLOGIES:
+            continue
+        detail = _topology_detail(story, t["id"])
+        if not is_story_canvas(detail.get("canvas_data")):
+            raise ManualSeedRefused(
+                f"{STORY_OWNER} has a topology {t['name']!r} the story did not make (its "
+                f"canvas is empty or has a node without the {TOPOLOGY_MARK!r} mark); "
+                "seed-manual books, edits, and builds on no topology it did not make, so "
+                "rename or delete that topology and run again"
+            )
+        found.setdefault(t["name"], detail)
     return found
 
 
@@ -1072,7 +1170,9 @@ def story_canvases(story: Story) -> dict[str, dict]:
     duts = [devices[n]["id"] for n in DUT_NAMES]
     ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], [(0, 1, "L1"), (0, 1, "L2")], lookup)
     vpc = build_canvas([server[0]["id"]], [], lookup)
-    return {TOPO_SPINE: spine, TOPO_HA: ha, TOPO_VPC: vpc}
+    return {
+        name: marked_canvas(c) for name, c in ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc))
+    }
 
 
 def canvas_device_ids(canvas: dict | None) -> list[str]:
@@ -1088,35 +1188,46 @@ def canvas_device_ids(canvas: dict | None) -> list[str]:
 def seed_story_topologies(story: Story) -> str:
     """The `story-topologies` piece; returns its summary line.
 
-    Each of the three is found by name among user2's own topologies, created as user2
-    when absent, and given its canvas only while it has none (a canvas with nodes is
-    never replaced), the standard seed's rule (`seedtools/topologies.py`)."""
+    Each of the three is found among user2's own topologies by its name and the
+    story's mark (`own_topologies`, which refuses an unmarked one of a story name).
+    One that is missing is created as user2 under its provisional name and then given
+    its marked canvas and its real name in one save; a topology of the provisional
+    name with no canvas, which a stopped run left, is finished the same way. A found
+    one is never saved again, and its canvas must hold the story's devices
+    (`story_canvas_refusal`)."""
     client = story.account(STORY_OWNER)
     found = own_topologies(story)
     canvases: dict[str, dict] | None = None
     created = filled = 0
     for name in STORY_TOPOLOGIES:
-        topology = found.get(name)
+        if name in found:
+            print(f"  Exists topology: {name}")
+            story_canvas_refusal(story, name, found[name])
+            continue
+        topology = None
+        for t in _owner_topologies(story):
+            if t["name"] == provisional_name(name):
+                detail = _topology_detail(story, t["id"])
+                if not (detail.get("canvas_data") or {}).get("nodes"):
+                    topology = detail
+                    print(f"  Finishing topology: {name} (a stopped run's)")
+                    break
         if topology is None:
-            topology = expect(
-                client.post(f"{BASE}/cabling/topologies", json={"name": name}), {201}
-            ).json()
+            body = {"name": provisional_name(name)}
+            topology = expect(client.post(f"{BASE}/cabling/topologies", json=body), {201}).json()
             print(f"  Created topology: {name}")
             created += 1
-        detail = expect(client.get(f"{BASE}/cabling/topologies/{topology['id']}"), {200}).json()
-        if (detail.get("canvas_data") or {}).get("nodes"):
-            print(f"  Exists topology: {name}")
-        else:
-            canvases = canvases or story_canvases(story)
-            body = {
-                "canvas_data": canvases[name],
-                "description": TOPOLOGY_DESCRIPTIONS[name],
-                "expected_revision": detail["revision"],
-            }
-            expect(client.put(f"{BASE}/cabling/topologies/{topology['id']}", json=body), {200})
-            print(f"  Saved the canvas of {name}")
-            filled += 1
-        found[name] = topology
+        canvases = canvases or story_canvases(story)
+        body = {
+            "name": name,
+            "canvas_data": canvases[name],
+            "description": TOPOLOGY_DESCRIPTIONS[name],
+            "expected_revision": topology["revision"],
+        }
+        url = f"{BASE}/cabling/topologies/{topology['id']}"
+        found[name] = expect(client.put(url, json=body), {200}).json()
+        print(f"  Saved the canvas of {name}")
+        filled += 1
     story._cache["topologies"] = found
     return (
         f"{len(STORY_TOPOLOGIES)} topologies for {STORY_OWNER}, {created} created, "
@@ -1124,21 +1235,33 @@ def seed_story_topologies(story: Story) -> str:
     )
 
 
+def story_canvas_refusal(story: Story, name: str, topology: dict) -> None:
+    """Refuse a marked story topology whose canvas lacks a device the story books on
+    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf"."""
+    gear = _gear(story)
+    needs = {TOPO_HA: DUT_NAMES, TOPO_SPINE: (L3_SWITCH_NAME,)}.get(name, ())
+    present = set(canvas_device_ids(topology.get("canvas_data")))
+    missing = [n for n in needs if str(gear[n]["id"]) not in present]
+    if missing:
+        raise ManualSeedRefused(
+            f"{STORY_OWNER}'s topology {name!r} carries the story's mark but its canvas has "
+            f"no node for {' and '.join(missing)}; seed-manual books a story topology only "
+            "while its canvas is the story's, so delete that topology and run again (the "
+            "story-topologies piece makes it anew)"
+        )
+
+
 def story_topology(story: Story, name: str) -> dict:
-    """One of the story's topologies with its canvas; refused when it has none."""
+    """One of the story's topologies with its canvas, checked before any booking:
+    refused when the story owner has none of that name, or when its canvas lacks a
+    device the story books on it."""
     found = story.remember("topologies", lambda: own_topologies(story)).get(name)
     if found is None:
         raise ManualSeedRefused(
             f"{STORY_OWNER} has no topology {name!r}; run the story-topologies piece first"
         )
-    url = f"{BASE}/cabling/topologies/{found['id']}"
-    client = story.account(STORY_OWNER)
-    detail = expect(client.get(url), {200}).json()
-    if not canvas_device_ids(detail.get("canvas_data")):
-        raise ManualSeedRefused(
-            f"the topology {name!r} has no devices; run the story-topologies piece first"
-        )
-    return detail
+    story_canvas_refusal(story, name, found)
+    return found
 
 
 # -- bookings shared by fork-story and reservation-variety -----------------------------
@@ -1404,7 +1527,7 @@ PENDING_START_IN = timedelta(days=3)
 PENDING_DAYS = 1
 PENDING_MIN_LEAD = timedelta(days=1)
 PEER_OWNER = "user5"
-PEER_PURPOSE = "Throughput baseline"
+PEER_PURPOSE = "Throughput baseline of the storage pair, run 3"
 PEER_CATEGORY = "performance_benchmark"
 STG_PATTERN = re.compile(r"^[A-Z]+-STG - ")
 ENDED = ("COMPLETED", "CANCELLED", "FAILED")
@@ -1657,17 +1780,19 @@ def _find_client_vm(story: Story) -> str | None:
 
 
 def seed_purpose_queue(story: Story) -> str:
-    """The `purpose-queue` piece; returns its summary line."""
+    """The `purpose-queue` piece; returns its summary line.
+
+    Per queue booking: of its marked rows a reviewer has not dismissed, the newest
+    COMPLETED one is kept and every live one ended; with none kept, a new one is
+    booked and released. Then admin1 classifies, where needed, and dismisses every
+    other ended row of the queue's markers (the leftovers of a stopped run) and every
+    ended row another piece's marker names, so a rerun after a run stopped anywhere
+    leaves the three kept rows as the story's only rows waiting in Purpose Review."""
     client = story.account(QUEUE_REVIEWER)
-    queue_ids = []
+    queue_ids = set()
     made = 0
     for owner, purpose, category in QUEUE_BOOKINGS:
-        owner_id = story.user_id(owner)
-        mine = [
-            r
-            for r in own_reservations(story, owner)
-            if is_topology_marked(r, owner_id, purpose, None)
-        ]
+        mine = _queue_rows(story, owner, purpose)
         # A row a reviewer dismissed has left the queue; a new one takes its place.
         keep, live = plan_finished(
             [r for r in mine if not r.get("purpose_suggestion_dismissed_at")]
@@ -1676,10 +1801,16 @@ def seed_purpose_queue(story: Story) -> str:
         if keep is None:
             keep = _book_and_release(story, owner, purpose, category)
             made += 1
-        queue_ids.append(str(keep["id"]))
+        queue_ids.add(str(keep["id"]))
         _classify(client, keep)
+    leftovers = [
+        r
+        for owner, purpose, _category in QUEUE_BOOKINGS
+        for r in _queue_rows(story, owner, purpose)
+        if str(r["id"]) not in queue_ids
+    ]
     dismissed = 0
-    for row in _story_marked_rows(story):
+    for row in [*leftovers, *_story_marked_rows(story)]:
         if row.get("status") not in ENDED or row.get("purpose_suggestion_dismissed_at"):
             continue
         suggested = row.get("purpose_suggestion") or _classify(client, row)
@@ -1692,6 +1823,14 @@ def seed_purpose_queue(story: Story) -> str:
         f"{len(queue_ids)} finished bookings in the queue ({made} made now), "
         f"{dismissed} other suggestion(s) of the story dismissed"
     )
+
+
+def _queue_rows(story: Story, owner: str, purpose: str) -> list[dict]:
+    """The owner's rows the queue marker names: the owner, the exact purpose, no topology."""
+    owner_id = story.user_id(owner)
+    return [
+        r for r in own_reservations(story, owner) if is_topology_marked(r, owner_id, purpose, None)
+    ]
 
 
 def _book_and_release(story: Story, owner: str, purpose: str, category: str | None) -> dict:
@@ -1715,22 +1854,32 @@ def _book_and_release(story: Story, owner: str, purpose: str, category: str | No
 def _held(story: Story) -> set[str]:
     """The devices the story's VPC peering topology books, kept out of the queue's picks."""
     topology = story.remember("topologies", lambda: own_topologies(story)).get(TOPO_VPC)
-    if topology is None:
-        return set()
-    client = story.account(STORY_OWNER)
-    detail = expect(client.get(f"{BASE}/cabling/topologies/{topology['id']}"), {200}).json()
-    return set(canvas_device_ids(detail.get("canvas_data")))
+    return set(canvas_device_ids((topology or {}).get("canvas_data")))
 
 
 def _classify(client: httpx.Client, row: dict) -> dict | None:
     """Ask for a suggestion now when the row has none; the suggestion, or None. A 409
-    `already_suggested` means the sweep classified it first, which is as good."""
+    `already_suggested` means the sweep classified it first, which is as good; a 409
+    `not_eligible` (the stack did not queue the row for classification when it ended)
+    and any other 409 are refused, each in its own words."""
     if row.get("purpose_suggestion"):
         return row["purpose_suggestion"]
     url = f"{BASE}/reservations/admin/purpose-review/{row['id']}/classify"
     response = expect(client.post(url), {200, 409})
     if response.status_code == 409:
-        return {"already": True}
+        code = _conflict_error(response)
+        if code == "already_suggested":
+            return {"already": True}
+        if code == "not_eligible":
+            raise ManualSeedRefused(
+                f"reservation {_short(row)} ({row['purpose']}) is not eligible for "
+                "classification: the stack did not queue it when it ended; is the stack's "
+                "purpose classification on? (GET /ai/status)"
+            )
+        raise ManualSeedRefused(
+            f"classifying reservation {_short(row)}'s purpose answered 409; see the "
+            "reservations service's log"
+        )
     answer = response.json()
     if answer.get("outcome") != "ok":
         raise ManualSeedRefused(
@@ -1739,6 +1888,15 @@ def _classify(client: httpx.Client, row: dict) -> dict | None:
         )
     print(f"  Classified reservation {_short(row)} ({row['purpose']})")
     return answer.get("purpose_suggestion")
+
+
+def _conflict_error(response: httpx.Response) -> str | None:
+    """The `detail.error` code of a 409, or None when it has none."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    return detail.get("error") if isinstance(detail, dict) else None
 
 
 # -- notifications: user2's bell and its settings ---------------------------------------
@@ -1759,14 +1917,8 @@ def seed_notifications(story: Story) -> str:
             expect(client.patch(f"{BASE}/reservations/{future['id']}", json=body), {200})
             print(f"  Extended reservation {_short(future)} by {EXTENSION.seconds // 3600} h")
             done.append("extended the future booking")
-    ours = {
-        str(r["id"])
-        for r in _story_marked_rows(story)
-        if str(r.get("user_id")) == story.user_id(STORY_OWNER)
-    }
-    listing = expect(
-        client.get(f"{BASE}/notifications/notifications", params={"limit": 200}), {200}
-    ).json()["items"]
+    ours = {str(r["id"]) for r in _story_marked_rows(story)}
+    listing = _all_notifications(client)
     about_ours = [n for n in listing if str((n.get("data") or {}).get("reservation_id")) in ours]
     if about_ours and not any(n.get("read_at") for n in about_ours):
         oldest = min(about_ours, key=lambda n: (n["created_at"], str(n["id"])))
@@ -1780,6 +1932,23 @@ def seed_notifications(story: Story) -> str:
         print("  Turned off device health notifications")
         done.append("turned off device health")
     return ", ".join(done) if done else "nothing to do"
+
+
+NOTIFICATION_PAGE = 200  # the notifications listing's largest `limit`
+
+
+def _all_notifications(client: httpx.Client) -> list[dict]:
+    """Every notification of the signed-in account, newest first, page by page (the
+    listing pages by `offset`, not `skip`, so `fetch_all_items` does not fit it)."""
+    url = f"{BASE}/notifications/notifications"
+    items: list[dict] = []
+    for _page in range(LISTING_MAX_PAGES):
+        params = {"limit": NOTIFICATION_PAGE, "offset": len(items)}
+        page = expect(client.get(url, params=params), {200}).json()
+        items.extend(page["items"])
+        if len(page["items"]) < NOTIFICATION_PAGE or len(items) >= page["total"]:
+            return items
+    raise listing_unended("GET", url)
 
 
 def _find_future(story: Story) -> dict | None:
@@ -1821,18 +1990,17 @@ PREFERENCES = (
 
 
 def _ensure_account(story: Story, account: dict) -> bool:
-    """Sign the account in; register it first when the sign-in is refused with 401.
-    True when it was registered now. An account the stack holds under another
-    password (the register answers 409 after a refused sign-in) is refused."""
+    """Sign the account in; register it first when the sign-in is refused with 401
+    (any other refusal stops the run, worded by `sign_in_refusal`, and registers
+    nothing). True when it was registered now. An account the stack holds under
+    another password (the register answers 409 after a refused sign-in) is refused."""
     username = account["username"]
     try:
         story._accounts[username] = story.connect_account(username)
         return False
     except SeedRequestError as exc:
         if exc.status != 401:
-            raise ManualSeedRefused(
-                f"{username} could not sign in ({exc.method} {exc.route} answered {exc.status})"
-            ) from None
+            raise ManualSeedRefused(sign_in_refusal(username, exc)) from None
     body = {k: account[k] for k in ("email", "username", "password")}
     client = story.admin
     response = expect(client.post(f"{BASE}/auth/register", json=body), {201, 409})

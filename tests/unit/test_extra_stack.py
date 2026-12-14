@@ -93,6 +93,8 @@ LEAKY_ENV = (
     "HERD_E2E_ARTIFACT_DIR",
     "SEED_BASE_URL",
     "E2E_BASE_URL",
+    "MANUAL_SHOTS_ARGS",
+    "SEED_MANUAL_ARGS",
     "MAKEFLAGS",
     "MFLAGS",
     "MAKELEVEL",
@@ -751,29 +753,49 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
     assert seen["E2E_BASE_URL"] == "https://traefik"
 
 
-@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
-@pytest.mark.parametrize(
-    ("target", "tool"),
-    [
-        ("seed-manual", "python -m seedtools manual"),
-        ("manual-screenshots", "python scripts/manual_shots.py"),
-        ("manual-screenshots-check", "python scripts/manual_shots.py --check"),
-    ],
-)
-def test_the_manual_targets_under_stack_address_only_the_stack(tmp_path, target, tool):
-    """The manual's sample data and screenshots aimed at an extra stack never land on
-    another stack, whatever the environment or the command line names: seedtools
-    reads SEED_BASE_URL first (then HERD_BASE_URL) and scripts/manual_shots.py reads
-    E2E_HOST_BASE_URL, and under STACK each is the stack's own URL. A stub `uv`
-    records the three variables the tool sees, and docker is asked only reads."""
-    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
-    env, calls = _stub_docker(tmp_path)
+MANUAL_TARGETS = [
+    ("seed-manual", "python -m seedtools manual", "SEED_MANUAL_ARGS", "--only fork-story"),
+    (
+        "manual-screenshots",
+        "python scripts/manual_shots.py",
+        "MANUAL_SHOTS_ARGS",
+        "--only user-reservations/detail-modal --only=quickstart/empty-inventory",
+    ),
+    (
+        "manual-screenshots-check",
+        "python scripts/manual_shots.py --check",
+        "MANUAL_SHOTS_ARGS",
+        "--only user-reservations/detail-modal",
+    ),
+]
+
+
+def _stub_uv(calls: Path) -> Path:
+    """A stub `uv` that records the three URL variables the tool sees and its
+    arguments, one line per run, in uv.log beside the docker log."""
     uv = calls.parent / "bin" / "uv"
     uv.write_text(
         "#!/bin/sh\n"
         f'echo "$SEED_BASE_URL|$HERD_BASE_URL|$E2E_HOST_BASE_URL|$*" >> "{calls.parent}/uv.log"\n'
     )
     uv.chmod(uv.stat().st_mode | stat.S_IXUSR)
+    return calls.parent / "uv.log"
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("target", "tool", "variable", "options"), MANUAL_TARGETS)
+def test_the_manual_targets_under_stack_address_only_the_stack(
+    tmp_path, target, tool, variable, options
+):
+    """The manual's sample data and screenshots aimed at an extra stack never land on
+    another stack, whatever the environment or the command line names: seedtools
+    reads SEED_BASE_URL first (then HERD_BASE_URL) and scripts/manual_shots.py reads
+    E2E_HOST_BASE_URL, and under STACK each is the stack's own URL; the target's own
+    option variable passes its --only options through. A stub `uv` records the three
+    variables and the arguments the tool sees, and docker is asked only reads."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    env, calls = _stub_docker(tmp_path)
+    log = _stub_uv(calls)
     elsewhere = {
         "SEED_BASE_URL": "https://elsewhere/api",
         "HERD_BASE_URL": "https://elsewhere/api",
@@ -781,14 +803,82 @@ def test_the_manual_targets_under_stack_address_only_the_stack(tmp_path, target,
     }
     env.update(elsewhere)
     given = [f"{k}={v}" for k, v in elsewhere.items()]
-    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", *given, target)
+    args = ("STACK=herd-x", "STACK_PORT_BASE=20000", *given, f"{variable}={options}", target)
+    result = _make(root, env, *args)
     assert result.returncode == 0, result.stdout + result.stderr
-    (line,) = (calls.parent / "uv.log").read_text().splitlines()
+    (line,) = log.read_text().splitlines()
     stack = f"https://{BOUND}:20443"
-    assert line == f"{stack}/api|{stack}/api|{stack}|run {tool}"
+    assert line == f"{stack}/api|{stack}/api|{stack}|run {tool} {options}"
     # Docker is asked only the ownership check's reads (scripts/extra_stack.sh owned).
     docker_calls = (calls.parent / "env.log").read_text().splitlines()
     assert [c for c in docker_calls if _stray_call(c, "herd-x")] == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("target", "tool", "variable", "_options"), MANUAL_TARGETS)
+@pytest.mark.parametrize(
+    ("given", "refused"),
+    [
+        ("--base-url https://elsewhere", "--base-url https://elsewhere"),
+        ("--only a --base-url=https://elsewhere", "--base-url=https://elsewhere"),
+        ("--b https://elsewhere", "--b https://elsewhere"),
+        ("'--base-url' elsewhere", "'--base-url'"),
+        ("--only a;true", "a;true"),
+        ("--specs /tmp/x", "--specs"),
+    ],
+    ids=[
+        "--base-url",
+        "--base-url=",
+        "an abbreviation",
+        "quoted",
+        "a shell word",
+        "another option",
+    ],
+)
+def test_an_option_variable_under_stack_carries_only_only(
+    tmp_path, target, tool, variable, _options, given, refused
+):
+    """Under STACK the targets' option variables may carry nothing that could aim a
+    tool elsewhere: scripts/manual_shots.py's --base-url (in any form argparse takes)
+    would beat E2E_HOST_BASE_URL. Make refuses at parse time, naming the words, before
+    the tool runs and before docker is asked anything."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    env, calls = _stub_docker(tmp_path)
+    log = _stub_uv(calls)
+    result = _make(
+        root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", f"{variable}={given}", target
+    )
+    assert result.returncode == 2
+    assert (
+        "STACK=herd-x takes only --only <value> in MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS, "
+        f"not {refused}: another option, such as --base-url, could aim a tool at a stack "
+        "other than herd-x.  Stop."
+    ) in result.stderr
+    assert not log.exists()
+    docker_log = calls.parent / "env.log"
+    assert not docker_log.exists() or docker_log.read_text() == ""
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_a_checkout_without_env_takes_the_stack_s_bind_address_from_the_command_line(tmp_path):
+    """A worktree has no `.env`: there `make gateway-url STACK=... STACK_PORT_BASE=...`
+    names localhost, an address a stack bound to one NIC never serves, and
+    HERD_GATEWAY_BIND=<address> on the command line gives the stack's real URL to
+    every manual target."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(tmp_path)
+    log = _stub_uv(calls)
+    stack = ("STACK=herd-x", "STACK_PORT_BASE=20000")
+    unbound = _make(root, env, *stack, "gateway-url")
+    assert (unbound.returncode, unbound.stdout) == (0, "https://localhost:20443\n")
+    bound = _make(root, env, *stack, f"HERD_GATEWAY_BIND={BOUND}", "gateway-url")
+    assert (bound.returncode, bound.stdout) == (0, f"https://{BOUND}:20443\n")
+    result = _make(root, env, *stack, f"HERD_GATEWAY_BIND={BOUND}", "seed-manual")
+    assert result.returncode == 0, result.stderr
+    url = f"https://{BOUND}:20443"
+    assert log.read_text().splitlines() == [
+        f"{url}/api|{url}/api|{url}|run python -m seedtools manual"
+    ]
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")

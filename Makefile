@@ -185,6 +185,18 @@ override STACK_REFUSED := $(filter-out $(STACK_TARGETS),$(or $(MAKECMDGOALS),hel
 ifneq ($(STACK_REFUSED),)
 $(error STACK=$(STACK) does not work with $(STACK_REFUSED) (it would act on a project other than the stack, or is not needed for one); the targets that work with STACK: $(STACK_TARGETS))
 endif
+# The manual targets' option variables reach their tools' command lines, where an
+# option could name another stack (scripts/manual_shots.py's --base-url, in any
+# abbreviation, beats E2E_HOST_BASE_URL), so under STACK each word of
+# MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS must be --only, --only=<value>, or a value:
+# letters, digits, and - _ / . only, not starting with -. A quote, a $, or any other
+# character the shell would rewrite is refused with them.
+override STACK_ARG_CHARS := $(STACK_NAME_CHARS) A B C D E F G H I J K L M N O P Q R S T U V W X Y Z / .
+override stack_arg_ok = $(or $(filter --only,$(1)),$(if $(call strip_chars,$(patsubst --only=%,%,$(1)),$(STACK_ARG_CHARS)),,$(if $(filter -%,$(patsubst --only=%,only=%,$(1))),,ok)))
+override STACK_ARGS_REFUSED := $(strip $(foreach w,$(MANUAL_SHOTS_ARGS) $(SEED_MANUAL_ARGS),$(if $(call stack_arg_ok,$(w)),,$(w))))
+ifneq ($(STACK_ARGS_REFUSED),)
+$(error STACK=$(STACK) takes only --only <value> in MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS, not $(STACK_ARGS_REFUSED): another option, such as --base-url, could aim a tool at a stack other than $(STACK))
+endif
 override STACK_PORTS := $(foreach p,80 443 8080 5433 4222 8222 4444 7900,$(shell echo $$(($(STACK_PORT_BASE) + $(p)))))
 override HERD_GATEWAY_HTTP_PORT := $(word 1,$(STACK_PORTS))
 override HERD_GATEWAY_HTTPS_PORT := $(word 2,$(STACK_PORTS))
@@ -871,12 +883,16 @@ seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR la
 # the detail modal figure, the story's simulated gear, user2's topologies and a
 # live-edited booking, more bookings, a Purpose Review queue, notifications, an empty
 # account, saved list settings). Idempotent and honest about time: a week-long booking
-# is reused while a day or more of it is left and otherwise ended and booked afresh,
-# and a piece ends, edits, or dismisses only rows its own marker, or another piece's,
-# names. A rerun that finds everything in place sends no write besides its sign-ins.
-# Run it after `make seed` and before `make manual-screenshots`; it refuses an
-# unseeded stack. Under STACK it seeds that stack (SEED_BASE_URL is the stack's).
-# SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail".
+# is reused while a day or more of it is left and otherwise ended and booked afresh;
+# a piece books from, ends, edits, or dismisses only rows a marker of the story names
+# (a story topology's marker is on its canvas), and a row of a story name that no
+# marker names stops the run before anything is written to it. A rerun that finds
+# everything in place sends no write besides its sign-ins. Run it after `make seed`
+# and before `make manual-screenshots`; it refuses an unseeded stack. Under STACK it
+# seeds that stack (SEED_BASE_URL is the stack's; from a checkout with no `.env`, give
+# HERD_GATEWAY_BIND and the superadmin's credentials, docs/specs/DEVELOPMENT.md).
+# SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail";
+# under STACK it may carry only --only options.
 seed-manual:  ## Add the user manual's sample data to a running seeded stack (after make seed)
 	uv run python -m seedtools manual $(SEED_MANUAL_ARGS)
 
@@ -2493,7 +2509,8 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # the images nor the pin positions. Two captures close together on the same data are
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
-# Under STACK both targets read that stack (E2E_HOST_BASE_URL is the stack's).
+# Under STACK both targets read that stack (E2E_HOST_BASE_URL is the stack's), and
+# MANUAL_SHOTS_ARGS may carry only --only options, so no --base-url can beat it.
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)
