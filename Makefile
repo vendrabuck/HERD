@@ -187,16 +187,24 @@ $(error STACK=$(STACK) does not work with $(STACK_REFUSED) (it would act on a pr
 endif
 # The manual targets' option variables reach their tools' command lines, where an
 # option could name another stack (scripts/manual_shots.py's --base-url, in any
-# abbreviation, beats E2E_HOST_BASE_URL), so under STACK each word of
-# MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS must be --only, --only=<value>, or a value:
-# letters, digits, and - _ / . only, not starting with -. A quote, a $, or any other
-# character the shell would rewrite is refused with them.
+# abbreviation, beats E2E_HOST_BASE_URL), so under STACK each word of the unexpanded
+# text of MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS ($(value ...), not what it expands
+# to here) must be --only, --only=<value>, or a value: letters, digits, and - _ / .
+# only, not starting with -. A quote, a $, or any other character the shell would
+# rewrite is refused with them; refusing every $ refuses every make reference too,
+# such as $(if $@,...), which is empty here and an option in the recipe. The judged
+# text is then pinned with override :=, so the recipe expands exactly that text
+# whether the variable came from the command line, the environment, or MAKEFLAGS.
+# Makefile text added with a second -f or MAKEFILES can rewrite any recipe; this
+# check does not look at it.
 override STACK_ARG_CHARS := $(STACK_NAME_CHARS) A B C D E F G H I J K L M N O P Q R S T U V W X Y Z / .
 override stack_arg_ok = $(or $(filter --only,$(1)),$(if $(call strip_chars,$(patsubst --only=%,%,$(1)),$(STACK_ARG_CHARS)),,$(if $(filter -%,$(patsubst --only=%,only=%,$(1))),,ok)))
-override STACK_ARGS_REFUSED := $(strip $(foreach w,$(MANUAL_SHOTS_ARGS) $(SEED_MANUAL_ARGS),$(if $(call stack_arg_ok,$(w)),,$(w))))
+override STACK_ARGS_REFUSED := $(strip $(foreach w,$(value MANUAL_SHOTS_ARGS) $(value SEED_MANUAL_ARGS),$(if $(call stack_arg_ok,$(w)),,$(w))))
 ifneq ($(STACK_ARGS_REFUSED),)
 $(error STACK=$(STACK) takes only --only <value> in MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS, not $(STACK_ARGS_REFUSED): another option, such as --base-url, could aim a tool at a stack other than $(STACK))
 endif
+override MANUAL_SHOTS_ARGS := $(value MANUAL_SHOTS_ARGS)
+override SEED_MANUAL_ARGS := $(value SEED_MANUAL_ARGS)
 override STACK_PORTS := $(foreach p,80 443 8080 5433 4222 8222 4444 7900,$(shell echo $$(($(STACK_PORT_BASE) + $(p)))))
 override HERD_GATEWAY_HTTP_PORT := $(word 1,$(STACK_PORTS))
 override HERD_GATEWAY_HTTPS_PORT := $(word 2,$(STACK_PORTS))
@@ -2510,7 +2518,8 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
 # Under STACK both targets read that stack (E2E_HOST_BASE_URL is the stack's), and
-# MANUAL_SHOTS_ARGS may carry only --only options, so no --base-url can beat it.
+# MANUAL_SHOTS_ARGS may carry only --only options (its unexpanded text is judged and
+# pinned, see STACK_ARGS_REFUSED), so no --base-url given in it can beat that URL.
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)

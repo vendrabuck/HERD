@@ -936,9 +936,9 @@ def _bookings(stack: FakeStack) -> list[tuple[str, str]]:
 
 def _unmarked(name: str) -> str:
     return (
-        f"user2 has a topology {name!r} the story did not make (its canvas is empty or has "
-        "a node without the 'manual-sample-' mark); seed-manual books, edits, and builds on "
-        "no topology it did not make, so rename or delete that topology and run again"
+        f"user2 has a topology {name!r} the story did not make (its canvas is empty or no "
+        "node of it carries the 'manual-sample-' mark); seed-manual books, edits, and builds "
+        "on no topology it did not make, so rename or delete that topology and run again"
     )
 
 
@@ -1007,6 +1007,65 @@ def test_a_marked_topology_whose_canvas_lost_a_story_device_is_refused_before_bo
         "so delete that topology and run again (the story-topologies piece makes it anew)"
     )
     assert _bookings(stack) == []
+
+
+def test_a_story_topology_a_person_added_a_node_to_is_refused_in_its_own_words(
+    storied, monkeypatch
+):
+    """The story made it, then a node the editor names its own way was added: the
+    refusal says so instead of saying the story did not make it."""
+    stack = storied.clone()
+    spine = _topology(stack, "Spine-leaf")
+    added = _canvas_of(stack, "AAA-SRV - 10.9.2.1")["nodes"][0]
+    spine["canvas_data"]["nodes"].append({**added, "id": "dndnode_7"})
+    before = copy.deepcopy(spine)
+    assert _refusal(stack, monkeypatch) == (
+        "user2's topology 'Spine-leaf' has nodes with the story's 'manual-sample-' mark and "
+        "a node without it, which the story never saves (an edit in the editor adds one); "
+        "seed-manual books and builds only on a canvas that is wholly the story's, so rename "
+        "or delete that topology and run again (the story-topologies piece makes it anew)"
+    )
+    assert stack.topologies[spine["id"]] == before
+    assert _writes(stack) == []
+
+
+@pytest.mark.parametrize(
+    "devices",
+    [
+        ("AAA-LB - 10.9.1.1",),
+        (
+            "AAA-LB - 10.9.1.1",
+            "AAA-LB - 10.9.1.2",
+            "Manual sample DUT 1",
+            "Manual sample DUT 2",
+        ),
+        ("AAA-SRV - 10.9.2.1", "AAA-SRV - 10.9.2.2"),
+        (),
+    ],
+    ids=["one load balancer", "a clone of the HA pair", "two servers", "one node, no device"],
+)
+def test_a_marked_vpc_peering_that_is_not_one_server_is_refused_before_booking(
+    populated, monkeypatch, devices
+):
+    """The reviewer's case: a clone of a story topology carries the mark, so a marked
+    "VPC peering" the story did not make is adopted unless its canvas is checked; one
+    that is not exactly one node naming a server stops the run before anything is
+    booked on it, and it is left as it was."""
+    stack = populated.clone()
+    assert _run(stack, monkeypatch, only=("sample-gear",))[0] == 0
+    canvas = _canvas_of(stack, *devices, mark="manual-sample-")
+    if not devices:
+        canvas["nodes"] = [{"id": "manual-sample-n0", "data": {}}]
+    theirs = _add_topology(stack, "user2", "VPC peering", canvas)
+    before = copy.deepcopy(theirs)
+    assert _refusal(stack, monkeypatch) == (
+        "user2's topology 'VPC peering' carries the story's mark but its canvas is not one "
+        "node naming a server (a clone of another story topology carries the mark too); "
+        "seed-manual books a story topology only while its canvas is the story's, so delete "
+        "that topology and run again (the story-topologies piece makes it anew)"
+    )
+    assert stack.topologies[theirs["id"]] == before
+    assert [r for r in stack.reservations.values() if r["topology_id"] == theirs["id"]] == []
 
 
 def test_a_run_stopped_between_creating_a_topology_and_saving_it_is_finished_next(

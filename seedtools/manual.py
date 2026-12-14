@@ -58,13 +58,16 @@ change because another piece took a device):
   (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
   listed row, whatever the listing's filter does), its name is the story's, and its
   canvas has at least one node and every node id starts with TOPOLOGY_MARK, which the
-  story puts on the nodes it saves and the editor never gives a node. A topology of
-  user2's with a story name and no mark is refused before any piece writes to or
-  books from it; another account's is never named. A missing one is created under
+  story puts on the nodes it saves and the editor never gives a node it adds (a clone
+  of a story topology copies the nodes, mark included). A topology of user2's with a
+  story name and no mark, or with marked nodes and a node without the mark, is
+  refused before any piece writes to or books from it; another account's is never
+  named. A missing one is created under
   `provisional_name` and given its marked canvas and its real name in one save, so a
   run stopped between the two leaves a provisional name the next run finishes; a
   marked one is never saved again. Before any booking, "HA failover pair" must still
-  hold both sample DUTs and "Spine-leaf" the L3 switch (`story_canvas_refusal`).
+  hold both sample DUTs, "Spine-leaf" the L3 switch, and "VPC peering" must be one
+  node naming a server user2 can see (`story_canvas_refusal`).
 - `fork-story` (user2, the week rule below): user2 books "HA failover pair", purpose
   FORK_PURPOSE, and live-edits the booking's fork: v1 is the activation snapshot; v2
   adds an L1 link between the two sample firewalls, whose only path runs through the
@@ -1120,14 +1123,25 @@ def own_topologies(story: Story) -> dict[str, dict]:
         if t["name"] not in STORY_TOPOLOGIES:
             continue
         detail = _topology_detail(story, t["id"])
-        if not is_story_canvas(detail.get("canvas_data")):
+        canvas = detail.get("canvas_data")
+        if is_story_canvas(canvas):
+            found.setdefault(t["name"], detail)
+            continue
+        nodes = (canvas or {}).get("nodes") or []
+        if any(str(n.get("id", "")).startswith(TOPOLOGY_MARK) for n in nodes):
             raise ManualSeedRefused(
-                f"{STORY_OWNER} has a topology {t['name']!r} the story did not make (its "
-                f"canvas is empty or has a node without the {TOPOLOGY_MARK!r} mark); "
-                "seed-manual books, edits, and builds on no topology it did not make, so "
-                "rename or delete that topology and run again"
+                f"{STORY_OWNER}'s topology {t['name']!r} has nodes with the story's "
+                f"{TOPOLOGY_MARK!r} mark and a node without it, which the story never saves "
+                "(an edit in the editor adds one); seed-manual books and builds only on a "
+                "canvas that is wholly the story's, so rename or delete that topology and "
+                "run again (the story-topologies piece makes it anew)"
             )
-        found.setdefault(t["name"], detail)
+        raise ManualSeedRefused(
+            f"{STORY_OWNER} has a topology {t['name']!r} the story did not make (its "
+            f"canvas is empty or no node of it carries the {TOPOLOGY_MARK!r} mark); "
+            "seed-manual books, edits, and builds on no topology it did not make, so "
+            "rename or delete that topology and run again"
+        )
     return found
 
 
@@ -1237,7 +1251,24 @@ def seed_story_topologies(story: Story) -> str:
 
 def story_canvas_refusal(story: Story, name: str, topology: dict) -> None:
     """Refuse a marked story topology whose canvas lacks a device the story books on
-    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf"."""
+    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf";
+    and a "VPC peering" whose canvas is not one node naming a server user2 can see (a
+    clone of another story topology carries the mark too)."""
+    if name == TOPO_VPC:
+        servers = {
+            str(d["id"]) for d in visible_devices(story) if SRV_PATTERN.match(d.get("name", ""))
+        }
+        ids = canvas_device_ids(topology.get("canvas_data"))
+        nodes = (topology.get("canvas_data") or {}).get("nodes") or []
+        if len(nodes) != 1 or len(ids) != 1 or ids[0] not in servers:
+            raise ManualSeedRefused(
+                f"{STORY_OWNER}'s topology {name!r} carries the story's mark but its canvas "
+                "is not one node naming a server (a clone of another story topology carries "
+                "the mark too); seed-manual books a story topology only while its canvas is "
+                "the story's, so delete that topology and run again (the story-topologies "
+                "piece makes it anew)"
+            )
+        return
     gear = _gear(story)
     needs = {TOPO_HA: DUT_NAMES, TOPO_SPINE: (L3_SWITCH_NAME,)}.get(name, ())
     present = set(canvas_device_ids(topology.get("canvas_data")))

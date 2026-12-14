@@ -859,6 +859,93 @@ def test_an_option_variable_under_stack_carries_only_only(
     assert not docker_log.exists() or docker_log.read_text() == ""
 
 
+def _given_by(route: str, variable: str, value: str, env: dict) -> tuple[dict, tuple]:
+    """The environment and the command-line words that hand `value` to make in
+    `variable` by one route. MAKEFLAGS expands its text once while make reads it,
+    so there a `$` is doubled to arrive as one, and a space is escaped."""
+    if route == "command line":
+        return env, (f"{variable}={value}",)
+    if route == "environment":
+        return {**env, variable: value}, ()
+    escaped = value.replace("$", "$$").replace(" ", "\\ ")
+    return {**env, "MAKEFLAGS": f" -- {variable}={escaped}"}, ()
+
+
+ROUTES = ["command line", "environment", "MAKEFLAGS"]
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("target", "tool", "variable", "_options"), MANUAL_TARGETS)
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize(
+    ("given", "refused"),
+    [
+        (
+            "$(if $@,--base-url https://elsewhere.invalid)",
+            "$(if $@,--base-url https://elsewhere.invalid)",
+        ),
+        (
+            "--only x$(if $@, --base-url https://elsewhere.invalid)",
+            "x$(if $@, --base-url https://elsewhere.invalid)",
+        ),
+        (
+            "${if $@,--base-url https://elsewhere.invalid}",
+            "${if $@,--base-url https://elsewhere.invalid}",
+        ),
+        (
+            "$(if $(GATEWAY_URL),--base-url https://elsewhere.invalid)",
+            "$(if $(GATEWAY_URL),--base-url https://elsewhere.invalid)",
+        ),
+    ],
+    ids=["$@ alone", "$@ after --only", "braces", "a variable set later"],
+)
+def test_make_syntax_in_an_option_variable_under_stack_is_refused_unexpanded(
+    tmp_path, target, tool, variable, _options, route, given, refused
+):
+    """A value in make syntax can be empty where the guard reads it and an option
+    where the recipe expands it: `$@` is empty while make reads the Makefile and the
+    target's name in the recipe, and GATEWAY_URL is set further down the Makefile
+    than the guard. Under STACK the guard judges the unexpanded text, so any `$`
+    refuses the value, by every route a variable reaches make, with the same words
+    and before the tool runs or docker is asked anything."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    env, calls = _stub_docker(tmp_path)
+    log = _stub_uv(calls)
+    env, words = _given_by(route, variable, given, env)
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", *words, target)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert (
+        "STACK=herd-x takes only --only <value> in MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS, "
+        f"not {refused}: another option, such as --base-url, could aim a tool at a stack "
+        "other than herd-x.  Stop."
+    ) in result.stderr
+    assert not log.exists()
+    docker_log = calls.parent / "env.log"
+    assert not docker_log.exists() or docker_log.read_text() == ""
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("target", "tool", "variable", "options"), MANUAL_TARGETS)
+@pytest.mark.parametrize("route", ROUTES)
+def test_the_judged_option_text_is_what_the_tool_gets_by_every_route(
+    tmp_path, target, tool, variable, options, route
+):
+    """Under STACK the guard pins the text it judged (override :=), so the tool gets
+    exactly that text whichever route brought it, even past a later plain assignment
+    in the Makefile (one is appended here). Without the pin that assignment would beat
+    a value from the environment; a command-line or MAKEFLAGS value beats it anyway."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    with (root / "Makefile").open("a") as makefile:
+        makefile.write(f"\n{variable} = --base-url https://elsewhere.invalid\n")
+    env, calls = _stub_docker(tmp_path)
+    log = _stub_uv(calls)
+    env, words = _given_by(route, variable, options, env)
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", *words, target)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (line,) = log.read_text().splitlines()
+    assert line.split("|")[3] == f"run {tool} {options}"
+
+
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
 def test_a_checkout_without_env_takes_the_stack_s_bind_address_from_the_command_line(tmp_path):
     """A worktree has no `.env`: there `make gateway-url STACK=... STACK_PORT_BASE=...`
