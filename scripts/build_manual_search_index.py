@@ -50,13 +50,14 @@ What a record is:
   with no text is dropped.
 - Indexed text is every text node outside the excluded chrome: `<script>`, `<style>`,
   `<template>`, `<noscript>`, `<header>`, `<nav>`, `<aside>`, and any element whose
-  class includes `foot`, `pagenav`, or `shot-stage` (the drawn UI mockups, whose labels
-  would otherwise glue into tokens such as `InventoryTopologyReservations`) or whose id
-  is `totop`. Heading, eyebrow, and dt
-  text is not repeated in the body. Character references are decoded; every start or
-  end tag except the inline phrasing tags (`a`, `abbr`, `b`, `cite`, `code`, `em`, `i`,
-  `kbd`, `mark`, `q`, `s`, `small`, `strong`, `sub`, `sup`, `u`, `var`) counts as a word
-  break; each whitespace run (`&nbsp;` included) collapses to one space.
+  class includes `foot`, `pagenav`, `shot-full` (a real screenshot's phone-width link
+  to its image), or `shot-stage` (the drawn UI mockups, whose labels would otherwise
+  glue into tokens such as `InventoryTopologyReservations`) or whose id is `totop`.
+  Heading, eyebrow, and dt text is not repeated in the body. Character references are
+  decoded; every start or end tag except the inline phrasing tags (`a`, `abbr`, `b`,
+  `cite`, `code`, `em`, `i`, `kbd`, `mark`, `q`, `s`, `small`, `strong`, `sub`, `sup`,
+  `u`, `var`) counts as a word break; each whitespace run (`&nbsp;` included) collapses
+  to one space.
 - `docs/manual/assets/manual.js` reads a page the same way when a reader arrives from a
   result (issue #1361), to find each query term's first match in the section and open
   the closed `<details>` around it, so a change to these rules (the boundaries, the
@@ -106,7 +107,7 @@ SIZE_BUDGET_BYTES = 400_000
 RELEASE_NAME = re.compile(r"^release-(\d+)-(\d+)-(\d+)\.html$")
 PAGE_NAME = re.compile(r"^[a-z0-9-]+\.html$")
 EXCLUDED_TAGS = frozenset("script style template noscript header nav aside".split())
-EXCLUDED_CLASSES = frozenset({"foot", "pagenav", "shot-stage"})
+EXCLUDED_CLASSES = frozenset({"foot", "pagenav", "shot-full", "shot-stage"})
 EXCLUDED_IDS = frozenset({"totop"})
 INLINE_TAGS = frozenset("a abbr b cite code em i kbd mark q s small strong sub sup u var".split())
 VOID_TAGS = frozenset(

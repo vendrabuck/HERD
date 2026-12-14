@@ -73,7 +73,7 @@
                   <div class="hd-field"><label class="hd-label">Name</label><div class="hd-input" data-anno="1" data-anno-pin="r" data-anno-arrow>fw-edge-01</div></div>
                   <div class="hd-field"><label class="hd-label">Template</label><div class="hd-select" data-anno="2" data-anno-pin="r" data-anno-arrow>Palo PA-460</div></div>
                   <div class="hd-row2">
-                    <div class="hd-field"><label class="hd-label">Topology type</label><div class="hd-select" data-anno="3" data-anno-pin="l" data-anno-arrow data-anno-color="blue">Physical</div></div>
+                    <div class="hd-field"><label class="hd-label">Topology type</label><div class="hd-select" data-anno="3" data-anno-pin="l" data-anno-arrow>Physical</div></div>
                     <div class="hd-field"><label class="hd-label">Status</label><div class="hd-select">Available</div></div>
                   </div>
                   <div class="hd-field"><label class="hd-label">Health-poll interval (seconds)</label><div class="hd-input" style="color:var(--gray-400);">leave blank to inherit from template</div><p class="hd-help">Minimum 30. Blank means use the template default, or no polling if the template has none.</p></div>
@@ -116,7 +116,7 @@
             <div class="hd-body">
               <div class="hd-h1">All Devices <span class="count">(10)</span></div>
               <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start;">
-                <div class="hd-card" style="flex:0 0 200px;max-width:100%;padding:12px 14px;" data-anno="4" data-anno-pin="b" data-anno-arrow data-anno-color="blue">
+                <div class="hd-card" style="flex:0 0 200px;max-width:100%;padding:12px 14px;" data-anno="4" data-anno-pin="b" data-anno-arrow>
                   <div class="hd-field"><label class="hd-label">Search devices</label><div class="hd-input" style="color:var(--gray-400);">Search devices by name...</div></div>
                   <div class="hd-field"><label class="hd-label">Status</label><div class="hd-select">All</div></div>
                   <div class="hd-field"><label class="hd-label">Template</label><div class="hd-select">All</div></div>
@@ -130,7 +130,7 @@
                       <tbody>
                         <tr><td class="chev" data-anno="1" data-anno-pin="l" data-anno-arrow><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="transform:rotate(90deg)"><path d="m9 18 6-6-6-6"/></svg></td><td><input type="checkbox" disabled /></td><td class="name">fw-edge-01</td><td><span class="tmpl"><span class="hd-glyph physical"></span>Palo PA-460</span></td><td><span class="hd-badge physical">PHYSICAL</span></td><td><span class="hd-badge available">AVAILABLE</span></td><td class="mono">3f9a1c02</td><td><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:15px;height:15px;color:var(--gray-400);" aria-label="Duplicate device"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></td></tr>
                         <tr class="hd-ports"><td colspan="8"><div class="hd-portgrid">
-                          <div class="pr"><span class="pp">eth1/1</span><span class="conn" data-anno="2" data-anno-pin="r" data-anno-arrow data-anno-color="blue">l1-patch-mux, ge-0</span></div>
+                          <div class="pr"><span class="pp">eth1/1</span><span class="conn" data-anno="2" data-anno-pin="r" data-anno-arrow>l1-patch-mux, ge-0</span></div>
                           <div class="pr"><span class="pp">eth1/2</span><span class="conn">l1-patch-mux, ge-1</span></div>
                           <div class="pr"><span class="pp">eth1/3</span><span class="none" data-anno="3" data-anno-pin="r" data-anno-arrow>Not connected</span></div>
                         </div></td></tr>
@@ -186,7 +186,7 @@
                   <div style="display:flex;align-items:center;gap:10px;padding:2px 0;"><span style="font-size:14px;color:var(--gray-900)">l1-patch-mux</span><span style="font-size:12px;color:var(--gray-500)">Change</span></div>
                 </div>
                 <div class="hd-field"><label class="hd-label">Port B</label><div class="hd-select">ge-2</div></div>
-                <div class="hd-field"><label class="hd-label">Connection Type</label><div class="hd-input" data-anno="3" data-anno-pin="l" data-anno-arrow data-anno-color="blue">ethernet</div></div>
+                <div class="hd-field"><label class="hd-label">Connection Type</label><div class="hd-input" data-anno="3" data-anno-pin="l" data-anno-arrow>ethernet</div></div>
                 <div class="hd-field" style="margin-bottom:0;"><label class="hd-label">Notes</label><div class="hd-textarea" style="min-height:48px;color:var(--gray-500)">Rack 4, blue cable</div></div>
               </div>
               <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Create</span></div>
@@ -241,7 +241,7 @@
                 <div class="hd-field"><label class="hd-label">File</label><div style="font-size:13px;color:var(--gray-700);">devices.csv</div></div>
                 <div class="hd-field"><label class="hd-label">Format</label><div class="hd-select" style="width:160px;">CSV</div></div>
                 <div style="border:1px solid var(--gray-200);border-radius:var(--radius-lg);padding:12px;">
-                  <p style="font-size:14px;font-weight:500;color:var(--gray-900);margin:0 0 14px;" data-anno-pad="4" data-anno="1" data-anno-pin="t" data-anno-arrow data-anno-color="blue">Dry-run preview: 3 row(s), 1 create, 1 update, 0 skip, 1 reject</p>
+                  <p style="font-size:14px;font-weight:500;color:var(--gray-900);margin:0 0 14px;" data-anno-pad="4" data-anno="1" data-anno-pin="t" data-anno-arrow>Dry-run preview: 3 row(s), 1 create, 1 update, 0 skip, 1 reject</p>
                   <ul style="list-style:none;margin:0;padding:0;font-size:12px;color:#dc2626;">
                     <li data-anno-pad="4" data-anno="2" data-anno-pin="b" data-anno-arrow>Row 3 (switch-03): template not found by name: 'Nope'</li>
                   </ul>
