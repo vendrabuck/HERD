@@ -28,6 +28,7 @@ aspirational.
 | How is the code organized, which helper is the one to use? | [`CONVENTIONS.md`](CONVENTIONS.md) |
 | How do I install, run, gate, and release? | [`DEVELOPMENT.md`](DEVELOPMENT.md) |
 | How do I write and run tests? | [`TESTING.md`](TESTING.md) |
+| How do I change the user manual? | [`../../process/MANUAL_GUIDE.md`](../../process/MANUAL_GUIDE.md) |
 
 A specification links to those documents instead of repeating them. It never
 restates the full permission matrix, an ADR's argument, or a how-to.

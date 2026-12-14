@@ -1,5 +1,7 @@
 # Brief for Claude Design: bring the HERD manual up to v0.8.0
 
+Superseded for later work: its "Working rules" and "Conventions you must keep" are replaced by [MANUAL_GUIDE.md](MANUAL_GUIDE.md), and the next brief starts from [MANUAL_UPDATE_BRIEF_TEMPLATE.md](MANUAL_UPDATE_BRIEF_TEMPLATE.md); this brief is kept as the record of what was asked for 0.8.0.
+
 Repo: vendrabuck/HERD, branch main at `096765aa` (this brief was drafted against
 main 9b445af7 and brought up to the merged release commit 096765aa, version 0.8.0; no
 commit between the two touched `docs/manual/`). The manual is the HTML under
