@@ -23,12 +23,21 @@ What it pins:
   `_master-stack-up` call, with no command after it in that line that assigns,
   exports, or unsets COMPOSE_FILE (on the command itself or as a word of it).
 - `everything` calls `_gate-ai-mock-off` in that line after `test-e2e-seeded` and
-  before `ok=1`, passing its failure on. Before it, after `test-e2e-seeded`, that line
-  calls `_gate-purpose-drain` (issue #2076: the purpose backlog is classified on the
-  mock while the ai-orchestrator still answers from it), and after it, before `ok=1`,
-  `_gate-purpose-check`; each passes its failure on, as the off step does. Each runs
-  exactly `uv run python scripts/purpose_drain.py` with its mode, `drain` or `check`,
-  and nothing else. `_gate-ai-mock-off` runs exactly
+  before `ok=1`, passing its failure on. The purpose steps (issue #2076) are in that
+  line too, in this order: `_gate-purpose-drain`, `_gate-purpose-check`,
+  `_gate-ai-mock-off`, `_gate-purpose-report`, then `ok=1`, so the backlog is drained
+  and checked while the ai-orchestrator still answers from the mock. After the drain
+  the line runs no sub-make but the three later steps and `test-e2e-stop`
+  (AFTER_THE_DRAIN), so the drain follows every suite phase, the load run included.
+  The drain, the check, and the off step each pass their failure on (the scanner's
+  rule: not the right side of `||` or `|`, only `&&` after them in every enclosing
+  list, no `-` prefix, no `exit` or `exec` ahead of them) and are called as a bare
+  `$(MAKE) <target>`: no option such as `-i` or `-n`, no assignment on the call. Each
+  of the three purpose targets has exactly one rule line, and its recipe runs exactly
+  `uv run python scripts/purpose_drain.py` with its mode (`drain`, `check`, or
+  `report`), no assignment on it, nothing else; the drain's and the check's failure
+  fails their recipe, and the report's recipe line starts with `-`, so its failure
+  never does (the script also exits 0 in that mode). `_gate-ai-mock-off` runs exactly
   `$(GATE_COMPOSE) -f <each file of TEST_STACK_COMPOSE_FILE but the mock's> up -d
   --no-deps --remove-orphans --wait --wait-timeout 120` followed by every service
   docker-compose.ai-mock.yml overrides other than ai-mock itself, so the stack left
@@ -71,7 +80,15 @@ mapping. A stack job is recognised only by the commands listed above, spelled ou
 the workflow: a script file, a `uses:` action, or a make target other than those four
 that starts a stack is not seen, and a `docker compose -f docker-compose.yml up` in a
 job with the mock (an explicit `-f` outranks COMPOSE_FILE) counts as on the mock. The
-scanner's own Limits in test_pg_live_gate_wiring.py apply.
+scanner's own Limits in test_pg_live_gate_wiring.py apply; for the purpose steps that
+means `.IGNORE`, `MAKEFLAGS` set in the Makefile, a global `SHELL` or `.SHELLFLAGS`,
+and a command behind `false &&` are not seen. Read conservatively: an honest option on
+a purpose step's call (`$(MAKE) -s _gate-purpose-drain`), an assignment on it, and a
+recipe spelled another way (`uv run --frozen python ...`) are refused. The order and
+AFTER_THE_DRAIN rules read sub-make commands in source order, so a phase run by a
+script or a sub-make's own recipe after the drain is not seen. The detector tests
+below run the scans on a synthetic recipe and on mutants of the real Makefile, one
+change each, in both directions.
 """
 
 from __future__ import annotations
@@ -84,6 +101,7 @@ import pytest
 import yaml
 
 from .test_pg_live_gate_wiring import (
+    _TARGET_SPECIFIC,
     MAKEFILE_PATH,
     REPO_ROOT,
     ShellCommand,
@@ -100,7 +118,17 @@ STACK_CALLS = ("_master-stack-up", "test-integration", "test-e2e")
 OFF_TARGET = "_gate-ai-mock-off"
 DRAIN_TARGET = "_gate-purpose-drain"
 CHECK_TARGET = "_gate-purpose-check"
-PURPOSE_STEPS = {DRAIN_TARGET: "drain", CHECK_TARGET: "check"}
+REPORT_TARGET = "_gate-purpose-report"
+# Each purpose step's script mode, and whether its failure must fail its recipe.
+PURPOSE_STEPS = {
+    DRAIN_TARGET: ("drain", True),
+    CHECK_TARGET: ("check", True),
+    REPORT_TARGET: ("report", False),
+}
+# The only sub-make targets everything's stack line may run after the drain: the
+# steps that follow it, and test-e2e-stop, which stops the Selenium container and
+# books no reservation.
+AFTER_THE_DRAIN = {CHECK_TARGET, OFF_TARGET, REPORT_TARGET, "test-e2e-stop"}
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 JOBS_WITH_THE_MOCK = {("ci.yml", "integration"), ("nightly.yml", "full-stack")}
 # Jobs that run a stack without the mock on purpose, each with its reason. None does
@@ -168,6 +196,14 @@ def gate_problems(makefile_text: str) -> list[str]:
     return problems
 
 
+def _sub_make_targets(command: ShellCommand) -> list[str]:
+    """The targets a sub-make command names (its words after the make word that are
+    neither an option nor a `NAME=value` assignment); empty for any other command."""
+    if not command.words or command.words[0] not in _MAKE_WORDS:
+        return []
+    return [w for w in command.words[1:] if not w.startswith("-") and "=" not in w]
+
+
 def _off_problems(commands: list[ShellCommand]) -> list[str]:
     off = _sub_make_index(commands, OFF_TARGET)
     seeded = _sub_make_index(commands, "test-e2e-seeded")
@@ -179,42 +215,74 @@ def _off_problems(commands: list[ShellCommand]) -> list[str]:
         problems.append(f"everything calls {OFF_TARGET} before its seeded e2e pass")
     if ok is None or ok < off:
         problems.append(f"everything sets ok=1 before {OFF_TARGET}")
-    drain = _sub_make_index(commands, DRAIN_TARGET)
-    check = _sub_make_index(commands, CHECK_TARGET)
-    if drain is None:
-        problems.append(f"everything does not call {DRAIN_TARGET}")
-    elif drain > off or seeded is None or drain < seeded:
+    steps = {t: _sub_make_index(commands, t) for t in (DRAIN_TARGET, CHECK_TARGET, REPORT_TARGET)}
+    for target, index in steps.items():
+        if index is None:
+            problems.append(f"everything does not call {target}")
+    drain, check, report = steps[DRAIN_TARGET], steps[CHECK_TARGET], steps[REPORT_TARGET]
+    order = [drain, check, off, report, ok]
+    if None not in order and order != sorted(order):
         problems.append(
-            f"everything calls {DRAIN_TARGET} outside its place: after the seeded e2e "
-            f"pass, before {OFF_TARGET}"
+            f"everything does not run {DRAIN_TARGET}, {CHECK_TARGET}, {OFF_TARGET}, "
+            f"{REPORT_TARGET}, and ok=1 in that order"
         )
-    if check is None:
-        problems.append(f"everything does not call {CHECK_TARGET}")
-    elif check < off or ok is None or check > ok:
-        problems.append(
-            f"everything calls {CHECK_TARGET} outside its place: after {OFF_TARGET}, before ok=1"
-        )
-    for target, index in ((OFF_TARGET, off), (DRAIN_TARGET, drain), (CHECK_TARGET, check)):
-        if index is not None and (
-            not commands[index].failure_fails_the_recipe or commands[index].after_an_exit
-        ):
+    if drain is not None:
+        late = [
+            target
+            for command in commands[drain + 1 :]
+            for target in _sub_make_targets(command)
+            if target not in AFTER_THE_DRAIN
+        ]
+        if late:
+            problems.append(f"everything runs {late} after {DRAIN_TARGET}")
+    for target in (OFF_TARGET, DRAIN_TARGET, CHECK_TARGET):
+        index = off if target == OFF_TARGET else steps[target]
+        if index is None:
+            continue
+        command = commands[index]
+        if not command.failure_fails_the_recipe or command.after_an_exit:
             problems.append(f"everything drops the failure of {target}")
+        if command.env or command.words[1:] != (target,):
+            problems.append(
+                f"everything calls {target} as {command.words} with {command.env}, "
+                f"not as a bare sub-make"
+            )
     return problems
 
 
+def _rule_lines(makefile_text: str, target: str) -> int:
+    rule = re.compile(rf"^{re.escape(target)}\s*:(?!=)")
+    return sum(
+        1
+        for line in makefile_text.splitlines()
+        if rule.match(line) and not _TARGET_SPECIFIC.match(line)
+    )
+
+
 def purpose_step_problems(makefile_text: str) -> list[str]:
-    """Each purpose step runs the script in its own mode and nothing else."""
+    """Each purpose step has one rule and runs the script in its own mode and nothing
+    else; the drain's and the check's failure fails their recipe, the report's never
+    does."""
     problems = []
-    for target, mode in PURPOSE_STEPS.items():
-        try:
-            commands = recipe_commands(makefile_text, target)
-        except StopIteration:
-            problems.append(f"there is no {target} target")
-            continue
-        real = [c.words for c in commands if c.words]
+    for target, (mode, must_fail) in PURPOSE_STEPS.items():
+        rules = _rule_lines(makefile_text, target)
+        if rules != 1:
+            problems.append(f"{target} has {rules} rule lines, expected 1")
+            if rules == 0:
+                continue
+        commands = recipe_commands(makefile_text, target)
+        real = [c for c in commands if c.words or c.env]
         expected = ("uv", "run", "python", "scripts/purpose_drain.py", mode)
-        if real != [expected]:
-            problems.append(f"{target} runs {real}, expected {[expected]}")
+        if [(c.words, c.env) for c in real] != [(expected, ())]:
+            problems.append(
+                f"{target} runs {[(c.words, c.env) for c in real]}, expected {expected}"
+            )
+            continue
+        command = real[0]
+        if command.after_an_exit or command.failure_fails_the_recipe is not must_fail:
+            problems.append(
+                f"{target}'s failure {'does not fail' if must_fail else 'can fail'} its recipe"
+            )
     return problems
 
 
@@ -541,8 +609,9 @@ everything: gate-clean
 \t\t$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
 \t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
 \t\t$(MAKE) _gate-purpose-drain && \\
-\t\t$(MAKE) _gate-ai-mock-off && \\
 \t\t$(MAKE) _gate-purpose-check && \\
+\t\t$(MAKE) _gate-ai-mock-off && \\
+\t\t$(MAKE) _gate-purpose-report && \\
 \t\tok=1
 
 _gate-ai-mock-off:
@@ -554,6 +623,9 @@ _gate-purpose-drain:
 
 _gate-purpose-check:
 \tuv run python scripts/purpose_drain.py check
+
+_gate-purpose-report:
+\t-uv run python scripts/purpose_drain.py report
 
 dev: certs
 \tdocker compose up --build -d
@@ -582,6 +654,7 @@ _TRAP = "\t@trap '$(MAKE) _master-stack-down' EXIT INT TERM; \\\n"
 _OFF = "\t\t$(MAKE) _gate-ai-mock-off && \\\n"
 _DRAIN = "\t\t$(MAKE) _gate-purpose-drain && \\\n"
 _CHECK = "\t\t$(MAKE) _gate-purpose-check && \\\n"
+_REPORT = "\t\t$(MAKE) _gate-purpose-report && \\\n"
 _SEEDED = "\t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
 
 
@@ -600,20 +673,28 @@ _SEEDED = "\t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
         (_INTEGRATION, _INTEGRATION.replace("$(MAKE)", "COMPOSE_FILE=docker-compose.yml $(MAKE)")),
         # everything leaves the stack on the mock, or says ok first.
         (_OFF, ""),
-        (_OFF + _CHECK + "\t\tok=1", _CHECK + "\t\tok=1; \\\n\t\t$(MAKE) _gate-ai-mock-off"),
+        (_OFF + _REPORT + "\t\tok=1", "\t\tok=1; \\\n" + _OFF + _REPORT.replace(" && \\", "")),
         (_OFF, "\t\t{ $(MAKE) _gate-ai-mock-off || true; } && \\\n"),
-        # The purpose drain dropped, moved after the switch or before the seeded pass,
-        # or its failure dropped (issue #2076).
+        # The purpose drain dropped, moved after the switch, before the seeded pass, or
+        # before any other phase, or its failure dropped (issue #2076).
         (_DRAIN, ""),
-        (_DRAIN + _OFF, _OFF + _DRAIN),
+        (_DRAIN + _CHECK + _OFF, _CHECK + _OFF + _DRAIN),
         (_SEEDED + _DRAIN, _DRAIN + _SEEDED),
+        (_DRAIN, _DRAIN + "\t\t$(MAKE) test-load && \\\n"),
         (_DRAIN, "\t\t$(MAKE) _gate-purpose-drain || true; \\\n"),
-        # The check dropped, moved before the switch or after ok=1, or its failure
-        # dropped.
+        (_DRAIN, "\t\t$(MAKE) -i _gate-purpose-drain && \\\n"),
+        (_DRAIN, "\t\tSEED_BASE_URL=https://elsewhere $(MAKE) _gate-purpose-drain && \\\n"),
+        # The check dropped, moved after the switch or before the drain, or its
+        # failure dropped.
         (_CHECK, ""),
-        (_OFF + _CHECK, _CHECK + _OFF),
-        (_CHECK + "\t\tok=1", "\t\tok=1; \\\n\t\t$(MAKE) _gate-purpose-check"),
+        (_CHECK + _OFF, _OFF + _CHECK),
+        (_DRAIN + _CHECK, _CHECK + _DRAIN),
         (_CHECK, "\t\t$(MAKE) _gate-purpose-check; \\\n"),
+        (_CHECK, "\t\t$(MAKE) -n _gate-purpose-check && \\\n"),
+        # The report dropped, run before the switch, or after ok=1.
+        (_REPORT, ""),
+        (_OFF + _REPORT, _REPORT + _OFF),
+        (_REPORT + "\t\tok=1", "\t\tok=1; \\\n" + _REPORT.replace(" && \\", "")),
     ],
     ids=[
         "no-export",
@@ -628,11 +709,18 @@ _SEEDED = "\t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
         "no-drain",
         "drain-after-off",
         "drain-before-seeded",
+        "a-phase-after-the-drain",
         "drain-failure-dropped",
+        "drain-with-a-make-option",
+        "drain-with-an-assignment",
         "no-check",
-        "check-before-off",
-        "check-after-ok",
+        "check-after-off",
+        "check-before-drain",
         "check-failure-dropped",
+        "check-with-a-make-option",
+        "no-report",
+        "report-before-off",
+        "report-after-ok",
     ],
 )
 def test_gate_scan_refuses_a_broken_gate(old: str, new: str):
@@ -1003,6 +1091,28 @@ def test_on_the_mock_the_helpers_expect_the_mock_files_values_over_the_environme
         ("purpose_drain.py drain\n", "purpose_drain.py drain || true\n"),
         ("purpose_drain.py drain\n", "purpose_drain.py drain --seconds 99999\n"),
         ("_gate-purpose-check:\n", "_gate-purpose-chek:\n"),
+        ("_gate-purpose-report:\n", "_gate-purpose-reprt:\n"),
+        (
+            "\tuv run python scripts/purpose_drain.py drain\n",
+            "\t-uv run python scripts/purpose_drain.py drain\n",
+        ),
+        (
+            "\tuv run python scripts/purpose_drain.py check\n",
+            "\t-uv run python scripts/purpose_drain.py check\n",
+        ),
+        (
+            "\t-uv run python scripts/purpose_drain.py report\n",
+            "\tuv run python scripts/purpose_drain.py report\n",
+        ),
+        (
+            "\tuv run python scripts/purpose_drain.py drain\n",
+            "\tSEED_BASE_URL=https://elsewhere uv run python scripts/purpose_drain.py drain\n",
+        ),
+        (
+            "\tuv run python scripts/purpose_drain.py drain\n",
+            "\texit 0\n\tuv run python scripts/purpose_drain.py drain\n",
+        ),
+        ("up: dev\n", "up: dev\n\n_gate-purpose-drain:\n\t@true\n"),
     ],
     ids=[
         "drain-runs-nothing",
@@ -1011,8 +1121,209 @@ def test_on_the_mock_the_helpers_expect_the_mock_files_values_over_the_environme
         "drain-or-true",
         "drain-other-bound",
         "no-check-target",
+        "no-report-target",
+        "drain-failure-ignored",
+        "check-failure-ignored",
+        "report-can-fail",
+        "drain-with-an-assignment",
+        "drain-after-an-exit",
+        "drain-defined-twice",
     ],
 )
 def test_purpose_step_scan_refuses_another_command(old: str, new: str):
     assert old in _SOUND, old
     assert purpose_step_problems(_SOUND.replace(old, new, 1)), new
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (
+            "\tuv run python scripts/purpose_drain.py drain\n",
+            "\t@uv run python scripts/purpose_drain.py drain\n",
+        ),
+        (
+            "\tuv run python scripts/purpose_drain.py check\n",
+            "\tuv  run  python scripts/purpose_drain.py   check\n",
+        ),
+        ("_gate-purpose-drain:\n", "# The drain.\n_gate-purpose-drain:\n"),
+    ],
+    ids=["an-at-prefix", "extra-spaces", "a-comment-above"],
+)
+def test_purpose_step_scan_accepts_an_honest_spelling(old: str, new: str):
+    assert old in _SOUND, old
+    assert purpose_step_problems(_SOUND.replace(old, new, 1)) == []
+
+
+# --- Mutants of the real Makefile ----------------------------------------------------
+#
+# The scans above run on a small synthetic recipe; these run them on the real Makefile
+# with one change each, so a scan that reads the synthetic recipe right but the real
+# one wrong (the real line holds every phase, the load `if`, and test-e2e-stop) fails
+# here. Each change asserts its text is in the Makefile, so a Makefile edit that moves
+# one of these lines fails loudly instead of leaving a mutant that changes nothing.
+
+_REAL_DRAIN = "\t\t$(MAKE) _gate-purpose-drain && \\\n"
+_REAL_CHECK = "\t\t$(MAKE) _gate-purpose-check && \\\n"
+_REAL_OFF = "\t\t$(MAKE) _gate-ai-mock-off && \\\n"
+_REAL_REPORT = "\t\t$(MAKE) _gate-purpose-report && \\\n"
+_REAL_SEEDED = "\t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
+_REAL_LOAD_IF = '\t\t[ "$$sig" = 0 ] && if [ "$(EVERYTHING_LOAD)" != "0" ]; then \\\n'
+_REAL_INTEGRATION = "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
+_REAL_STOP = (
+    '\t\t[ "$$sig" = 0 ] && $(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n'
+)
+_REAL_NOLOAD = "\t$(MAKE) everything EVERYTHING_LOAD=0\n"
+_REAL_DRAIN_RECIPE = "\tuv run python scripts/purpose_drain.py drain\n"
+_REAL_CHECK_RECIPE = "\tuv run python scripts/purpose_drain.py check\n"
+_REAL_REPORT_RECIPE = "\t-uv run python scripts/purpose_drain.py report\n"
+
+
+def _once(text: str, old: str) -> None:
+    assert text.count(old) == 1, old
+
+
+def _replace(old: str, new: str):
+    def mutate(text: str) -> str:
+        _once(text, old)
+        return text.replace(old, new)
+
+    return mutate
+
+
+def _move(line: str, *, before: str | None = None, after: str | None = None):
+    """Take `line` out and put it back just before `before` or just after `after`."""
+
+    def mutate(text: str) -> str:
+        _once(text, line)
+        text = text.replace(line, "")
+        anchor = before or after
+        _once(text, anchor)
+        return text.replace(anchor, line + anchor if before else anchor + line)
+
+    return mutate
+
+
+def _swap(first: str, second: str):
+    def mutate(text: str) -> str:
+        _once(text, first)
+        _once(text, second)
+        marker = "\0swap\0"
+        return text.replace(first, marker).replace(second, first).replace(marker, second)
+
+    return mutate
+
+
+def _in_everything(mutate):
+    """Apply `mutate` to the `everything` recipe only (from its rule line to the next
+    rule, `everything-noload`), since master's recipe holds some of the same lines."""
+
+    def within(text: str) -> str:
+        start = text.index("\neverything: ")
+        end = text.index("\neverything-noload:", start)
+        return text[:start] + mutate(text[start:end]) + text[end:]
+
+    return within
+
+
+def _into_noload(line: str):
+    """Take `line` out of everything and call its step from everything-noload instead."""
+
+    def mutate(text: str) -> str:
+        _once(text, line)
+        _once(text, _REAL_NOLOAD)
+        call = "\t" + line.strip().removesuffix("\\").removesuffix("&&").strip() + "\n"
+        return text.replace(line, "").replace(_REAL_NOLOAD, call + _REAL_NOLOAD)
+
+    return mutate
+
+
+def _append(rule: str):
+    def mutate(text: str) -> str:
+        return text + rule
+
+    return mutate
+
+
+_REAL_MUTANTS = {
+    # Must fail: the drain before the load phase, the seeded pass, or a suite phase.
+    "drain-before-load": (_move(_REAL_DRAIN, before=_REAL_LOAD_IF), True),
+    "drain-before-seeded": (_move(_REAL_DRAIN, before=_REAL_SEEDED), True),
+    "drain-before-integration": (
+        _in_everything(_move(_REAL_DRAIN, before=_REAL_INTEGRATION)),
+        True,
+    ),
+    # Must fail: the drain or the check after the switch.
+    "drain-after-off": (_move(_REAL_DRAIN, after=_REAL_OFF), True),
+    "check-after-off": (_move(_REAL_CHECK, after=_REAL_OFF), True),
+    # Must fail: either made unable to fail the gate.
+    "drain-recipe-dash": (_replace(_REAL_DRAIN_RECIPE, "\t-" + _REAL_DRAIN_RECIPE[1:]), True),
+    "check-recipe-dash": (_replace(_REAL_CHECK_RECIPE, "\t-" + _REAL_CHECK_RECIPE[1:]), True),
+    "drain-or-true": (
+        _replace(_REAL_DRAIN, "\t\t{ $(MAKE) _gate-purpose-drain || true; } && \\\n"),
+        True,
+    ),
+    "check-or-true": (
+        _replace(_REAL_CHECK, "\t\t{ $(MAKE) _gate-purpose-check || true; } && \\\n"),
+        True,
+    ),
+    "drain-recipe-or-true": (
+        _replace(_REAL_DRAIN_RECIPE, _REAL_DRAIN_RECIPE.replace("drain\n", "drain || true\n")),
+        True,
+    ),
+    "drain-make-ignore-errors": (
+        _replace(_REAL_DRAIN, "\t\t$(MAKE) -i _gate-purpose-drain && \\\n"),
+        True,
+    ),
+    "check-make-dry-run": (
+        _replace(_REAL_CHECK, "\t\t$(MAKE) -n _gate-purpose-check && \\\n"),
+        True,
+    ),
+    "drain-defined-again-as-true": (_append("\n_gate-purpose-drain:\n\t@true\n"), True),
+    "check-defined-again-as-true": (_append("\n_gate-purpose-check:\n\t@true\n"), True),
+    # Must fail: either removed or commented out.
+    "drain-removed": (_replace(_REAL_DRAIN, ""), True),
+    "check-removed": (_replace(_REAL_CHECK, ""), True),
+    "drain-commented-out": (_replace(_REAL_DRAIN, "\t\t# " + _REAL_DRAIN[2:]), True),
+    "check-commented-out": (_replace(_REAL_CHECK, "\t\t# " + _REAL_CHECK[2:]), True),
+    # Must fail: either present only in a different target.
+    "drain-only-in-noload": (_into_noload(_REAL_DRAIN), True),
+    "check-only-in-noload": (_into_noload(_REAL_CHECK), True),
+    # Must fail: the report run before the switch, made able to fail, or removed.
+    "report-before-off": (_move(_REAL_REPORT, before=_REAL_OFF), True),
+    "report-recipe-can-fail": (_replace(_REAL_REPORT_RECIPE, "\t" + _REAL_REPORT_RECIPE[2:]), True),
+    "report-removed": (_replace(_REAL_REPORT, ""), True),
+    # Must pass: a comment, whitespace, and unrelated or harmless reorders.
+    "a-comment-above-the-drain": (
+        _replace("_gate-purpose-drain:\n", "# A comment.\n_gate-purpose-drain:\n"),
+        False,
+    ),
+    "spaces-in-the-recipes": (
+        _replace(_REAL_DRAIN_RECIPE, "\tuv  run python  scripts/purpose_drain.py  drain\n"),
+        False,
+    ),
+    "test-e2e-stop-after-the-drain": (_move(_REAL_STOP, after=_REAL_DRAIN), False),
+    "ldap-and-oidc-tests-swapped": (
+        _in_everything(
+            _swap(
+                '\t@echo "=== Live LDAP auth tests ==="\n\t$(MAKE) _gate-ldap-tests\n',
+                '\t@echo "=== Live OIDC auth tests ==="\n\t$(MAKE) _gate-oidc-tests\n',
+            )
+        ),
+        False,
+    ),
+}
+
+
+def purpose_problems(makefile_text: str) -> list[str]:
+    return gate_problems(makefile_text) + purpose_step_problems(makefile_text)
+
+
+@pytest.mark.parametrize("name", list(_REAL_MUTANTS))
+def test_the_scans_judge_each_mutant_of_the_real_makefile(name: str):
+    mutate, broken = _REAL_MUTANTS[name]
+    text = MAKEFILE_PATH.read_text()
+    mutated = mutate(text)
+    assert mutated != text
+    problems = purpose_problems(mutated)
+    assert bool(problems) is broken, problems

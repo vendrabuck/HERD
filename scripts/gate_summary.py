@@ -253,8 +253,9 @@ GATE_HEADERS: tuple[Header, ...] = (
     Header(
         "Draining purpose classification on the AI mock (each suggestion it makes is dismissed)"
     ),
+    Header("Checking no ended reservation waits for purpose classification (still on the AI mock)"),
     Header("Taking the stack off the AI mock (the stack left up uses .env's provider)"),
-    Header("Checking no ended reservation waits for purpose classification"),
+    Header("Reporting what .env's provider may still classify (a reading, never fails the gate)"),
     Header("everything complete: gate stack left running and seeded at $(GATEWAY_URL)", end=True),
 )
 

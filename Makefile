@@ -280,7 +280,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-up nos-down nos-status nos-logs nos-reset nos-attach nos-detach \
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
-	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
+	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check _gate-purpose-report gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
 	_assert-gateway-ports-free _assert-gate-ports-free \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
@@ -746,10 +746,12 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 		[ "$$sig" = 0 ] && $(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== Draining purpose classification on the AI mock (each suggestion it makes is dismissed) ===" && \
 		$(MAKE) _gate-purpose-drain && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Checking no ended reservation waits for purpose classification (still on the AI mock) ===" && \
+		$(MAKE) _gate-purpose-check && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
 		$(MAKE) _gate-ai-mock-off && \
-		[ "$$sig" = 0 ] && echo "" && echo "=== Checking no ended reservation waits for purpose classification ===" && \
-		$(MAKE) _gate-purpose-check && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Reporting what .env's provider may still classify (a reading, never fails the gate) ===" && \
+		$(MAKE) _gate-purpose-report && \
 		ok=1 && if [ "$$sig" != 0 ]; then ok=0; false; fi
 	@echo ""
 	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
@@ -918,13 +920,12 @@ _master-stack-down:
 # taking `.env`'s AI provider again, and the ai-mock container, no service of those
 # files, is removed as an orphan. The recreated reservations runs its purpose sweep
 # every 5 seconds, the literal docker-compose.override.yml pins, whatever `.env`'s
-# PURPOSE_CLASSIFY_INTERVAL_SECONDS says. That is why `_gate-purpose-drain` runs just
-# before this step: the sweep then finds no ended reservation left to send to the
-# provider (issue #2076). A failed run needs none of this: _master-stack-down removes
-# the whole stack, ai-mock included (an orphan to a `down` without the mock file, a
-# service to one with it). `--wait` returns only once both recreated services are
-# healthy, and fails the recipe (so `everything` fails) when one is not within 120
-# seconds.
+# PURPOSE_CLASSIFY_INTERVAL_SECONDS says, and once at its startup. That is why
+# `_gate-purpose-drain` and `_gate-purpose-check` run just before this step (issue
+# #2076). A failed run needs none of this: _master-stack-down removes the whole
+# stack, ai-mock included (an orphan to a `down` without the mock file, a service to
+# one with it). `--wait` returns only once both recreated services are healthy, and
+# fails the recipe (so `everything` fails) when one is not within 120 seconds.
 _gate-ai-mock-off:
 	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
 
@@ -932,24 +933,38 @@ _gate-ai-mock-off:
 # reservations sweeps once a day (docker-compose.ai-mock.yml), so every reservation the
 # suites end waits, stamped, for a suggestion, and the provider `.env` names would
 # classify them all once `_gate-ai-mock-off` has run. scripts/purpose_drain.py (its
-# docstring has the rules) works through product routes only:
-# - `_gate-purpose-drain`, run by `everything` while the ai-orchestrator is still on
-#   the mock: refuses unless GET /api/ai/status names the mock's model, then runs
-#   Classify now on every ended reservation with no suggestion and dismisses each
-#   suggestion it gets, so the Purpose Review page stays empty; a row that had a
-#   suggestion before is never touched. It prints one line of counts and fails (so
-#   `everything` fails) when a row is left or its 900-second bound runs out.
-# - `_gate-purpose-check`, run by `everything` after the switch: fails when an ended
-#   reservation still has no suggestion, and prints how many have not ended yet.
-# - `gate-purpose-drain`, by hand, for a gate stack that an older `everything` left
-#   up: puts this checkout's gate stack's ai-orchestrator on the mock (the three
-#   compose files, ai-mock and ai-orchestrator only, so reservations keeps its
-#   5-second sweep, which classifies on the mock too), drains, takes the stack off
-#   the mock, and checks. A row that sweep classifies before the drain lists the rows
-#   (at most PURPOSE_CLASSIFY_BATCH_SIZE a tick) keeps its mock suggestion undismissed.
-#   A drain that fails stops the target there with the stack still on the mock;
-#   `make _gate-ai-mock-off` puts it back on `.env`'s provider.
-# Both steps sign in once, as the seed does (seedtools/client.py), at the seed's base
+# docstring has the rules) works through product routes only. `everything` runs:
+# - `_gate-purpose-drain`, while the ai-orchestrator is still on the mock: refuses
+#   unless GET /api/ai/status reports the mock's model, then, in passes until a
+#   listing finds nothing to do (at most 5 passes), runs Classify now on every ended
+#   reservation it lists with no suggestion and dismisses each suggestion it gets, so
+#   the Purpose Review page does not list them; a suggestion that existed before the
+#   step saw its row is never touched. It prints one line of counts and fails (so
+#   `everything` fails) when a row is left, the passes run out, or its 900-second
+#   bound runs out.
+# - `_gate-purpose-check`, still on the mock: fails when an ended reservation has no
+#   suggestion. Its read follows the drain's last listing by seconds; only a
+#   reservation that ends in between can fail it.
+# - `_gate-ai-mock-off`, above.
+# - `_gate-purpose-report`, after the switch: prints the ended reservations with no
+#   suggestion and the reservations not ended, by status, and never fails the gate
+#   (its recipe line starts with `-`, and the script exits 0 in this mode). A
+#   reservation still live at the switch ends later and is then classified by
+#   `.env`'s provider: with SEED_FRR=1 the FRR demo's 8-hour reservation, and a
+#   load-phase reservation whose release locust cut off when the run stopped (it
+#   ends 5 minutes after its create). The report's `not ended` count is the number
+#   of live rows at its reading.
+# `gate-purpose-drain`, by hand, for a gate stack that an older `everything` left up:
+# puts this checkout's gate stack's ai-orchestrator on the mock (the three compose
+# files, ai-mock and ai-orchestrator only, so reservations keeps its 5-second sweep,
+# which then classifies on the mock too), then runs the same four steps. It is not
+# scoped to gate rows: every ended reservation on that stack with no suggestion is
+# classified on the mock and dismissed, a demo reservation that ended after the gate
+# included, and such a row is then never classified by `.env`'s provider. A row the
+# 5-second sweep classifies before the drain lists it keeps its mock suggestion
+# undismissed. A drain or check that fails stops the target there with the stack
+# still on the mock; `make _gate-ai-mock-off` puts it back on `.env`'s provider.
+# Each step signs in once, as the seed does (seedtools/client.py), at the seed's base
 # URL (HERD_BASE_URL, which this Makefile exports, unless SEED_BASE_URL is set).
 _gate-purpose-drain:
 	uv run python scripts/purpose_drain.py drain
@@ -957,14 +972,18 @@ _gate-purpose-drain:
 _gate-purpose-check:
 	uv run python scripts/purpose_drain.py check
 
+_gate-purpose-report:
+	-uv run python scripts/purpose_drain.py report
+
 gate-purpose-drain:  ## Classify a running gate stack's purpose backlog on the AI mock, dismiss it, and return to .env's provider
 	@if [ -z "$$($(GATE_COMPOSE) ps -q --status running reservations)" ]; then \
 		echo "gate-purpose-drain: no running gate stack ($(GATE_PROJECT)) to drain"; exit 1; \
 	fi
 	COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE) $(GATE_COMPOSE) up -d --no-deps --wait --wait-timeout 120 ai-mock ai-orchestrator
 	$(MAKE) _gate-purpose-drain
-	$(MAKE) _gate-ai-mock-off
 	$(MAKE) _gate-purpose-check
+	$(MAKE) _gate-ai-mock-off
+	$(MAKE) _gate-purpose-report
 
 ## --- Docker Compose ---
 
