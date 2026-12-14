@@ -12,13 +12,14 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # format-checked locally and in CI. Today this is the seedtools seeding package
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
 # index generator (issue #1298), the CI change-scope classifier, the gate summary
-# script (issue #1664), the `make init` script (issue #1310), all of tests/ (the e2e, integration, contract,
+# script (issue #1664), the `make init` script (issue #1310), the gate's purpose
+# drain (issue #2076), all of tests/ (the e2e, integration, contract,
 # load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/manual_shots.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/manual_shots.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/purpose_drain.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -279,7 +280,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-up nos-down nos-status nos-logs nos-reset nos-attach nos-detach \
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
-	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _everything-seed _clean-images _test-e2e-run \
+	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
 	_assert-gateway-ports-free _assert-gate-ports-free \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
@@ -743,8 +744,12 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 			echo "" && echo "=== Skipping load tests (EVERYTHING_LOAD=0) ==="; \
 		fi && \
 		[ "$$sig" = 0 ] && $(MAKE) test-e2e-stop COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Draining purpose classification on the AI mock (each suggestion it makes is dismissed) ===" && \
+		$(MAKE) _gate-purpose-drain && \
 		[ "$$sig" = 0 ] && echo "" && echo "=== Taking the stack off the AI mock (the stack left up uses .env's provider) ===" && \
 		$(MAKE) _gate-ai-mock-off && \
+		[ "$$sig" = 0 ] && echo "" && echo "=== Checking no ended reservation waits for purpose classification ===" && \
+		$(MAKE) _gate-purpose-check && \
 		ok=1 && if [ "$$sig" != 0 ]; then ok=0; false; fi
 	@echo ""
 	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
@@ -910,14 +915,56 @@ _master-stack-down:
 # The end of a successful `everything` (issue #1408): the gate stack it leaves up
 # serves the demo, so its ai-orchestrator and reservations are recreated from the two
 # compose files `make up` reads (explicit -f wins over the phase's COMPOSE_FILE),
-# taking `.env`'s AI provider and purpose-classify interval again, and the ai-mock
-# container, no service of those files, is removed as an orphan. A failed run needs
-# none of this: _master-stack-down removes the whole stack, ai-mock included (an
-# orphan to a `down` without the mock file, a service to one with it). `--wait`
-# returns only once both recreated services are healthy, and fails the recipe (so
-# `everything` fails) when one is not within 120 seconds.
+# taking `.env`'s AI provider again, and the ai-mock container, no service of those
+# files, is removed as an orphan. The recreated reservations runs its purpose sweep
+# every 5 seconds, the literal docker-compose.override.yml pins, whatever `.env`'s
+# PURPOSE_CLASSIFY_INTERVAL_SECONDS says. That is why `_gate-purpose-drain` runs just
+# before this step: the sweep then finds no ended reservation left to send to the
+# provider (issue #2076). A failed run needs none of this: _master-stack-down removes
+# the whole stack, ai-mock included (an orphan to a `down` without the mock file, a
+# service to one with it). `--wait` returns only once both recreated services are
+# healthy, and fails the recipe (so `everything` fails) when one is not within 120
+# seconds.
 _gate-ai-mock-off:
 	$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps --remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
+
+# The purpose-classification backlog of a gate (issue #2076). During the stack phase
+# reservations sweeps once a day (docker-compose.ai-mock.yml), so every reservation the
+# suites end waits, stamped, for a suggestion, and the provider `.env` names would
+# classify them all once `_gate-ai-mock-off` has run. scripts/purpose_drain.py (its
+# docstring has the rules) works through product routes only:
+# - `_gate-purpose-drain`, run by `everything` while the ai-orchestrator is still on
+#   the mock: refuses unless GET /api/ai/status names the mock's model, then runs
+#   Classify now on every ended reservation with no suggestion and dismisses each
+#   suggestion it gets, so the Purpose Review page stays empty; a row that had a
+#   suggestion before is never touched. It prints one line of counts and fails (so
+#   `everything` fails) when a row is left or its 900-second bound runs out.
+# - `_gate-purpose-check`, run by `everything` after the switch: fails when an ended
+#   reservation still has no suggestion, and prints how many have not ended yet.
+# - `gate-purpose-drain`, by hand, for a gate stack that an older `everything` left
+#   up: puts this checkout's gate stack's ai-orchestrator on the mock (the three
+#   compose files, ai-mock and ai-orchestrator only, so reservations keeps its
+#   5-second sweep, which classifies on the mock too), drains, takes the stack off
+#   the mock, and checks. A row that sweep classifies before the drain lists the rows
+#   (at most PURPOSE_CLASSIFY_BATCH_SIZE a tick) keeps its mock suggestion undismissed.
+#   A drain that fails stops the target there with the stack still on the mock;
+#   `make _gate-ai-mock-off` puts it back on `.env`'s provider.
+# Both steps sign in once, as the seed does (seedtools/client.py), at the seed's base
+# URL (HERD_BASE_URL, which this Makefile exports, unless SEED_BASE_URL is set).
+_gate-purpose-drain:
+	uv run python scripts/purpose_drain.py drain
+
+_gate-purpose-check:
+	uv run python scripts/purpose_drain.py check
+
+gate-purpose-drain:  ## Classify a running gate stack's purpose backlog on the AI mock, dismiss it, and return to .env's provider
+	@if [ -z "$$($(GATE_COMPOSE) ps -q --status running reservations)" ]; then \
+		echo "gate-purpose-drain: no running gate stack ($(GATE_PROJECT)) to drain"; exit 1; \
+	fi
+	COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE) $(GATE_COMPOSE) up -d --no-deps --wait --wait-timeout 120 ai-mock ai-orchestrator
+	$(MAKE) _gate-purpose-drain
+	$(MAKE) _gate-ai-mock-off
+	$(MAKE) _gate-purpose-check
 
 ## --- Docker Compose ---
 

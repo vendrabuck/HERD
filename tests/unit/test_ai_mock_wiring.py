@@ -23,7 +23,12 @@ What it pins:
   `_master-stack-up` call, with no command after it in that line that assigns,
   exports, or unsets COMPOSE_FILE (on the command itself or as a word of it).
 - `everything` calls `_gate-ai-mock-off` in that line after `test-e2e-seeded` and
-  before `ok=1`, passing its failure on; `_gate-ai-mock-off` runs exactly
+  before `ok=1`, passing its failure on. Before it, after `test-e2e-seeded`, that line
+  calls `_gate-purpose-drain` (issue #2076: the purpose backlog is classified on the
+  mock while the ai-orchestrator still answers from it), and after it, before `ok=1`,
+  `_gate-purpose-check`; each passes its failure on, as the off step does. Each runs
+  exactly `uv run python scripts/purpose_drain.py` with its mode, `drain` or `check`,
+  and nothing else. `_gate-ai-mock-off` runs exactly
   `$(GATE_COMPOSE) -f <each file of TEST_STACK_COMPOSE_FILE but the mock's> up -d
   --no-deps --remove-orphans --wait --wait-timeout 120` followed by every service
   docker-compose.ai-mock.yml overrides other than ai-mock itself, so the stack left
@@ -93,6 +98,9 @@ EXPORT_WORDS = ("export", f"COMPOSE_FILE=${{{VARIABLE}}}")
 GATES = ("master", "everything")
 STACK_CALLS = ("_master-stack-up", "test-integration", "test-e2e")
 OFF_TARGET = "_gate-ai-mock-off"
+DRAIN_TARGET = "_gate-purpose-drain"
+CHECK_TARGET = "_gate-purpose-check"
+PURPOSE_STEPS = {DRAIN_TARGET: "drain", CHECK_TARGET: "check"}
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 JOBS_WITH_THE_MOCK = {("ci.yml", "integration"), ("nightly.yml", "full-stack")}
 # Jobs that run a stack without the mock on purpose, each with its reason. None does
@@ -171,8 +179,42 @@ def _off_problems(commands: list[ShellCommand]) -> list[str]:
         problems.append(f"everything calls {OFF_TARGET} before its seeded e2e pass")
     if ok is None or ok < off:
         problems.append(f"everything sets ok=1 before {OFF_TARGET}")
-    if not commands[off].failure_fails_the_recipe or commands[off].after_an_exit:
-        problems.append(f"everything drops the failure of {OFF_TARGET}")
+    drain = _sub_make_index(commands, DRAIN_TARGET)
+    check = _sub_make_index(commands, CHECK_TARGET)
+    if drain is None:
+        problems.append(f"everything does not call {DRAIN_TARGET}")
+    elif drain > off or seeded is None or drain < seeded:
+        problems.append(
+            f"everything calls {DRAIN_TARGET} outside its place: after the seeded e2e "
+            f"pass, before {OFF_TARGET}"
+        )
+    if check is None:
+        problems.append(f"everything does not call {CHECK_TARGET}")
+    elif check < off or ok is None or check > ok:
+        problems.append(
+            f"everything calls {CHECK_TARGET} outside its place: after {OFF_TARGET}, before ok=1"
+        )
+    for target, index in ((OFF_TARGET, off), (DRAIN_TARGET, drain), (CHECK_TARGET, check)):
+        if index is not None and (
+            not commands[index].failure_fails_the_recipe or commands[index].after_an_exit
+        ):
+            problems.append(f"everything drops the failure of {target}")
+    return problems
+
+
+def purpose_step_problems(makefile_text: str) -> list[str]:
+    """Each purpose step runs the script in its own mode and nothing else."""
+    problems = []
+    for target, mode in PURPOSE_STEPS.items():
+        try:
+            commands = recipe_commands(makefile_text, target)
+        except StopIteration:
+            problems.append(f"there is no {target} target")
+            continue
+        real = [c.words for c in commands if c.words]
+        expected = ("uv", "run", "python", "scripts/purpose_drain.py", mode)
+        if real != [expected]:
+            problems.append(f"{target} runs {real}, expected {[expected]}")
     return problems
 
 
@@ -462,6 +504,10 @@ def test_the_dev_and_prod_stacks_never_name_the_mock():
     assert dev_problems(MAKEFILE_PATH.read_text()) == []
 
 
+def test_the_purpose_steps_run_the_drain_script():
+    assert purpose_step_problems(MAKEFILE_PATH.read_text()) == []
+
+
 def test_the_ci_integration_and_nightly_jobs_run_on_the_mock():
     value = stack_file_value(MAKEFILE_PATH.read_text())
     assert workflow_problems(_workflows(), value) == []
@@ -494,12 +540,20 @@ everything: gate-clean
 \t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
 \t\t$(MAKE) test-e2e COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
 \t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\
+\t\t$(MAKE) _gate-purpose-drain && \\
 \t\t$(MAKE) _gate-ai-mock-off && \\
+\t\t$(MAKE) _gate-purpose-check && \\
 \t\tok=1
 
 _gate-ai-mock-off:
 \t$(GATE_COMPOSE) -f docker-compose.yml -f docker-compose.override.yml up -d --no-deps \\
 \t\t--remove-orphans --wait --wait-timeout 120 ai-orchestrator reservations
+
+_gate-purpose-drain:
+\tuv run python scripts/purpose_drain.py drain
+
+_gate-purpose-check:
+\tuv run python scripts/purpose_drain.py check
 
 dev: certs
 \tdocker compose up --build -d
@@ -518,6 +572,7 @@ def test_scans_accept_the_sound_makefile():
         == []
     )
     assert dev_problems(_SOUND) == []
+    assert purpose_step_problems(_SOUND) == []
 
 
 _EXPORT = "\t\texport COMPOSE_FILE=$(TEST_STACK_COMPOSE_FILE); \\\n"
@@ -525,6 +580,9 @@ _UP = "\t\t$(MAKE) _master-stack-up && \\\n"
 _INTEGRATION = "\t\t$(MAKE) test-integration COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
 _TRAP = "\t@trap '$(MAKE) _master-stack-down' EXIT INT TERM; \\\n"
 _OFF = "\t\t$(MAKE) _gate-ai-mock-off && \\\n"
+_DRAIN = "\t\t$(MAKE) _gate-purpose-drain && \\\n"
+_CHECK = "\t\t$(MAKE) _gate-purpose-check && \\\n"
+_SEEDED = "\t\t$(MAKE) test-e2e-seeded COMPOSE_PROJECT_NAME=$(GATE_PROJECT) && \\\n"
 
 
 # Each replacement hits the first occurrence, which is in master unless it names
@@ -542,8 +600,20 @@ _OFF = "\t\t$(MAKE) _gate-ai-mock-off && \\\n"
         (_INTEGRATION, _INTEGRATION.replace("$(MAKE)", "COMPOSE_FILE=docker-compose.yml $(MAKE)")),
         # everything leaves the stack on the mock, or says ok first.
         (_OFF, ""),
-        (_OFF + "\t\tok=1", "\t\tok=1; \\\n\t\t$(MAKE) _gate-ai-mock-off"),
+        (_OFF + _CHECK + "\t\tok=1", _CHECK + "\t\tok=1; \\\n\t\t$(MAKE) _gate-ai-mock-off"),
         (_OFF, "\t\t{ $(MAKE) _gate-ai-mock-off || true; } && \\\n"),
+        # The purpose drain dropped, moved after the switch or before the seeded pass,
+        # or its failure dropped (issue #2076).
+        (_DRAIN, ""),
+        (_DRAIN + _OFF, _OFF + _DRAIN),
+        (_SEEDED + _DRAIN, _DRAIN + _SEEDED),
+        (_DRAIN, "\t\t$(MAKE) _gate-purpose-drain || true; \\\n"),
+        # The check dropped, moved before the switch or after ok=1, or its failure
+        # dropped.
+        (_CHECK, ""),
+        (_OFF + _CHECK, _CHECK + _OFF),
+        (_CHECK + "\t\tok=1", "\t\tok=1; \\\n\t\t$(MAKE) _gate-purpose-check"),
+        (_CHECK, "\t\t$(MAKE) _gate-purpose-check; \\\n"),
     ],
     ids=[
         "no-export",
@@ -555,6 +625,14 @@ _OFF = "\t\t$(MAKE) _gate-ai-mock-off && \\\n"
         "never-off",
         "ok-before-off",
         "off-failure-dropped",
+        "no-drain",
+        "drain-after-off",
+        "drain-before-seeded",
+        "drain-failure-dropped",
+        "no-check",
+        "check-before-off",
+        "check-after-ok",
+        "check-failure-dropped",
     ],
 )
 def test_gate_scan_refuses_a_broken_gate(old: str, new: str):
@@ -914,3 +992,27 @@ def test_on_the_mock_the_helpers_expect_the_mock_files_values_over_the_environme
     monkeypatch.delenv("COMPOSE_FILE")
     assert _ai_helpers.stack_ai_setting("AI_MODEL") == "qwen-from-env"
     assert _ai_helpers.ai_provider_configured() is False
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("\tuv run python scripts/purpose_drain.py drain\n", ""),
+        ("purpose_drain.py drain\n", "purpose_drain.py check\n"),
+        ("purpose_drain.py check\n", "purpose_drain.py drain\n"),
+        ("purpose_drain.py drain\n", "purpose_drain.py drain || true\n"),
+        ("purpose_drain.py drain\n", "purpose_drain.py drain --seconds 99999\n"),
+        ("_gate-purpose-check:\n", "_gate-purpose-chek:\n"),
+    ],
+    ids=[
+        "drain-runs-nothing",
+        "drain-checks",
+        "check-drains",
+        "drain-or-true",
+        "drain-other-bound",
+        "no-check-target",
+    ],
+)
+def test_purpose_step_scan_refuses_another_command(old: str, new: str):
+    assert old in _SOUND, old
+    assert purpose_step_problems(_SOUND.replace(old, new, 1)), new
