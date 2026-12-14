@@ -50,17 +50,15 @@ nothing is left for the reader to fill, or list what is.]
 [Copy the structure of the previous release page: name it and its line ranges. Give the
 title, the h1, the sidebar lists, the relmeta values (version, release date, tagged
 commit), the dek, the `#what`, `#highlights`, `#upgrade`, `#quality`, `#boundaries`, and
-`#manual` content, each fact with its source. The quality bar's numbers come from the gate
-log, never from the previous page.]
+`#manual` content, each fact with its source.]
+
+[The quality figures, with the gate log they were read from.]
 
 ## B. Repoint the existing pages ([N] files)
 
-[The three edits the rule in `docs/specs/DEVELOPMENT.md` allows, "Branch protection and
-releases": the header link on every page, the sidebar entry on every release page, and
-the demotion of the previous release page. A table of file, line, today's text, and the
-new text. Then any other version text on ordinary pages that is stale on release day,
-with file and line. Add the new release to the hard-coded list in
-`frontend/src/test/manual/manualSearch.test.ts`.]
+[A table of file, line, today's text, and the new text for each edit the release-page
+rule allows (`process/MANUAL_GUIDE.md`, section 4). Then any other version text on
+ordinary pages that is stale on release day, with file and line.]
 
 ## C. Content that is missing
 
@@ -92,9 +90,9 @@ does not look for them on a page.]
 - [Release-specific searches, for example: `grep -l "release-[previous]" docs/manual/*.html`
   lists only the release pages; `grep -n "[previous version]" docs/manual/*.html` outside
   the release pages finds only the deliberate hits, listed here with their lines.]
-- [The pages and figures to render and look at for this release, at 1440 and 390 pixels
-  wide.]
-- Every UI string in Parts C and D was checked once against the source line cited; every
-  mismatch is in the PR body.
+- [The pages and figures to render and look at for this release, at 1440, 1100, and 390
+  pixels wide.]
+- Every UI string in Parts C and D: [the strings rechecked, or "all"], with every mismatch
+  in the PR body.
 - The PR body lists every page touched, cites the brief part for each change, and states
   which Part E items were verified unchanged.

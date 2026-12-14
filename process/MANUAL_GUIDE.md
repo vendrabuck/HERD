@@ -8,13 +8,17 @@ What one release adds goes in a per-release brief written from
 [MANUAL_UPDATE_BRIEF_TEMPLATE.md](MANUAL_UPDATE_BRIEF_TEMPLATE.md); a brief never copies
 this guide.
 
-The operative detail of the tools lives in the developer guides, and this guide links
-there instead of repeating it: [DEVELOPMENT.md](../docs/specs/DEVELOPMENT.md) ("Seeding",
-"CI, nightly, and CodeQL", "Branch protection and releases", "Style rules") and
+The operative detail of the tools lives in the developer guides; this guide gives the
+steps and repeats only what a step cannot be followed without:
+[DEVELOPMENT.md](../docs/specs/DEVELOPMENT.md) ("Seeding", "CI, nightly, and CodeQL",
+"Branch protection and releases", "Style rules") and
 [TESTING.md](../docs/specs/TESTING.md) ("Unit-test harnesses and conventions"). Where
-this guide and those documents disagree, they win and this guide is corrected. Where a
-brief and this guide disagree, this guide wins unless the brief names the rule it sets
-aside and why.
+this guide and those documents disagree, they win and this guide is corrected. No guard
+reads this guide or the brief template: `tests/unit/test_spec_references.py` checks the
+documents under `docs/specs/` only, so a path, target, or command named in either can go
+stale without a test failing. Check a command before you trust it; a reviewer checks each
+path and target. Where a brief and this guide disagree, this guide wins unless the brief
+names the rule it sets aside and why.
 
 The rules below come from the work of 2026-12-12 and 2026-12-13: PR #2063 (an audit of
 every non-release page against the product, 125 findings on 16 pages, 62 of them false
@@ -26,15 +30,18 @@ manual and in an e2e test).
 ## 1. Who does the work, and in what order
 
 The manual is edited in this repository, on a branch from main, by the agent or person
-who also checks it. There is no outside handoff. Until 0.8.0 each release's refresh was
-written up for Claude Design, then a separate product; the briefs
-`process/MANUAL_UPDATE_BRIEF_0.3.0.md` to `process/MANUAL_UPDATE_BRIEF_0.8.0.md` are the
-record of what was asked then, and their working rules and conventions are superseded by
-this guide.
+who also checks it. There is no outside handoff. Until 0.7.0 each release's refresh was
+written up for Claude Design. The 0.8.0 brief kept that title, but an agent in this
+repository carried it out (PR #2051). The briefs `process/MANUAL_UPDATE_BRIEF_0.3.0.md` to
+`process/MANUAL_UPDATE_BRIEF_0.8.0.md` are the record of what was asked then, and this
+guide supersedes their working rules and conventions.
 
-A Claude agent invokes the `herd-design` skill before it draws or restyles a mock or
-changes the manual's CSS: the skill holds HERD's colors, type, and components. The skill
-decides how a drawing looks, never what a screen shows; the product decides that.
+If the `herd-design` skill is available to you (it is not part of this repository),
+invoke it before you draw or restyle a mock or change the manual's CSS: it holds HERD's
+colors, type, and components. Without it, reuse the existing `hd-*` classes of
+`docs/manual/assets/app.css` and copy the nearest existing mock. Either way, the skill or
+the existing mocks decide how a drawing looks, never what a screen shows; the product
+decides that.
 
 The order of work:
 
@@ -51,7 +58,8 @@ When several writers work at once, each owns a disjoint set of pages, and each s
 file (`docs/manual/glossary.html`, `docs/manual/assets/app.css`,
 `docs/manual/assets/manual.css`) has one owner. Only the person who integrates the
 branches regenerates `docs/manual/assets/search-index.js`, once, after the merge of the
-branches, as #2063 did.
+branches, as #2063 did. Until then, `tests/unit/test_manual_search_index.py` fails on each
+writer's branch for the stale index only; that one failure is expected there.
 
 An agent-authored manual PR gets an adversarial review before merge. The reviewer gets
 the pages and the code, treats the brief as unverified, attacks every line the author
@@ -74,7 +82,7 @@ How to check each kind:
 | Who may do it: role, owner, reservation status, setting | The condition that renders the control in the component, and the service's own check; `docs/ROLES.md`; the rule in `docs/specs/<area>.md` |
 | A server message or status code | The service source that produces it; quote the code's string |
 | A default, a limit, an interval | The service's Settings field, its row in `docs/ENV_VARS.md`, and the spec rule |
-| What is stored, sent, logged, or kept, and for how long | The service code and the spec rule, including every setting that changes the answer |
+| What is stored, sent, logged, or kept, and for how long | The service code of the route the UI actually calls (find the call in the component first; a service can have two routes for one feature), the spec rule, and every setting that changes the answer |
 | How a screen looks | A real screenshot of it (section 3), or the component's render order for a mock |
 
 A message assembled from parts in the code (a template literal, a formatted string) is
@@ -87,10 +95,12 @@ The kinds of error the #2063 audit found, each with one example and the rule it 
   Administration menu (`frontend/src/lib/adminNav.ts`) and opens an inline form. Rule:
   find the control in the component and the route that reaches it before you name it.
 - The wrong person. The live-editing page said the reservation owner or an admin can open
-  a fork; `canEditFork` in
-  `frontend/src/components/reservations/ReservationDetailModal.tsx` is true for the owner
-  only. Rule: read the condition that renders the control and the service's check; an
-  admin seeing everything is never the default assumption.
+  a fork from the detail modal. The Edit topology button renders only for the owner of an
+  ACTIVE reservation with a topology (`canEditFork` in
+  `frontend/src/components/reservations/ReservationDetailModal.tsx`), while the service
+  still lets an admin read the fork and change its draft (RES-FORK-4), and the page now
+  says both. Rule: read the condition that renders the control and the service's own
+  check, and write what each allows when they differ.
 - A figure that is not the real screen. The reservation detail modal had pins 1 to 7 over a
   legend of 10 items, and the utilization report mock was headed "Utilization" where the
   product says "Utilization Report" (`frontend/src/pages/ReportingPage.tsx`). Rule: a real
@@ -106,9 +116,9 @@ The kinds of error the #2063 audit found, each with one example and the rule it 
   or awaiting classification (AI-CONV-13 in `docs/specs/ai-features.md`). Rule: name every
   setting that changes the answer.
 - A quoted message the product never shows. A troubleshooting entry was titled "Can't drop
-  the device here"; no such message exists, and the real refusal is the toast built in
-  `frontend/src/lib/canvasConnect.ts`, "Cannot connect PHYSICAL and CLOUD devices:
-  topology types must match". Rule: copy a quoted message from the code, character for
+  the device here"; no such message exists, and the real refusal is the toast built from a template in
+  `frontend/src/lib/canvasConnect.ts`, which reads "Cannot connect PHYSICAL and CLOUD
+  devices: topology types must match" when the drag starts on a physical device. Rule: copy a quoted message from the code, character for
   character, and search the code for it before you write it.
 - A stale statement, true in an earlier release. Rule: when you touch a section, check the
   whole section, not only the sentence you came for.
@@ -133,7 +143,7 @@ priority"). #2074 found and filed #2075 that way.
 
 Two wording rules carried over from the release briefs. Hardening is described by what
 the product does now, never by what a fixed defect allowed, and no advisory identifier,
-severity, or advisory text goes into the manual or its PR. A page names a stack by the
+severity, or advisory text goes into the manual or its PR. A line you add names a stack by the
 reader's own address (`https://<your-host>`), never a loopback or private network address.
 
 ## 3. Figures
@@ -142,8 +152,8 @@ reader's own address (`https://<your-host>`), never a loopback or private networ
 
 A figure is a screenshot of the real screen, captured from a running seeded stack by
 `scripts/manual_shots.py`. On 2026-12-14 one figure is real,
-`user-reservations/detail-modal`; the others are HTML mocks and are converted page by
-page. DEVELOPMENT.md, "Seeding" (the `make seed-manual` paragraph) and "Branch protection
+`user-reservations/detail-modal`; the others are HTML mocks, turned into real screenshots
+one figure at a time. DEVELOPMENT.md, "Seeding" (the `make seed-manual` paragraph) and "Branch protection
 and releases" (the "Real screenshots" paragraph) are the reference; the module docstring
 of `scripts/manual_shots.py` lists every spec key.
 
@@ -151,8 +161,19 @@ Adding or converting a figure, end to end:
 
 1. A stack. Captures read a running seeded stack (`make seed`); `make seed-manual` then
    writes the manual's sample data to it. Use only a stack the session's lead names for
-   the purpose. In a worktree, pass the stack's address as DEVELOPMENT.md says
-   (`E2E_HOST_BASE_URL`).
+   the purpose. A worktree has no `.env`, so pass that stack and its superadmin in the
+   environment. `make seed-manual` reads the API address from `SEED_BASE_URL` or
+   `HERD_BASE_URL` (the stack's address followed by `/api`) and the superadmin from
+   `SEED_EMAIL` and `SEED_PASSWORD` or `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`
+   (DEVELOPMENT.md, "Seeding"); without them it seeds `https://localhost/api` as
+   `admin@example.com`. `make manual-screenshots` and `make manual-screenshots-check` read
+   the stack's address from `E2E_HOST_BASE_URL`, and a figure whose `user` is `superadmin`
+   reads `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`. None of the three targets runs
+   under `STACK=`. `make seed-manual` changes the stack it runs on and never undoes it:
+   user2 holds an ACTIVE reservation on four devices for 7 days, and a driver, a
+   hypervisor, a secret, and a template stay behind (DEVELOPMENT.md, "Seeding"). Do not
+   run it on a stack whose seeded e2e or load tests will run afterwards. The nightly runs
+   it after both for that reason.
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
@@ -162,8 +183,10 @@ Adding or converting a figure, end to end:
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
    `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account, the
    route, read-only steps, the clip, the pins with their legend numbers, the alt text.
-   Prefer selectors by role and accessible name; the nightly check then holds them to the
-   product. A spec's `css` is for chrome only, never to change what the product shows.
+   Prefer selectors by role and accessible name; each must match exactly one element on a
+   stack where `make seed-manual` has run many times, which leaves ended rows with the
+   same purpose (the detail-modal spec opens only the `ACTIVE` row for that reason); the
+   nightly check then holds them to the product. A spec's `css` is for chrome only, never to change what the product shows.
 4. The markup. Inside the figure's `<div class="shot-frame">`, replace the mock's
    `<div class="shot-stage">` with the two markers
    `<!-- shot:<page>/<figure>:start -->` and `<!-- shot:<page>/<figure>:end -->`.
@@ -182,11 +205,9 @@ compares neither the image nor the pins' positions with what is committed, so a 
 that changed under unchanged selectors passes with a stale image. Recapture a figure when
 its screen is meant to change.
 
-Byte stability: two captures close together on the same data give byte-identical images
-and blocks; captures hours apart may not, because the Activity table's reserved hours keep
-counting and dates and instance ids change whenever `make seed-manual` books a new sample.
-So recapture on purpose, never on a schedule, and use `MANUAL_SHOTS_ARGS="--only ..."` so
-a PR commits only the images it meant to change.
+Recapture on purpose, never on a schedule, and use `MANUAL_SHOTS_ARGS="--only ..."` so a
+PR commits only the images it meant to change; why captures hours apart differ is in
+DEVELOPMENT.md, "Real screenshots".
 
 ### When a mock is still allowed
 
@@ -196,9 +217,12 @@ brought to by a `make seed-manual` piece. A mock is `<figure class="shot">` draw
 tabs, rows, and buttons are the component's, in the component's order, for the role and
 status the caption names.
 
-A mock added from now on, and every mock left on a page when that page is converted, ends
-its caption with the sentence "Drawn, not captured: <reason>." naming why the screen could
-not be captured. The mocks on pages not yet converted do not carry that sentence yet.
+A mock that is added from now on, and a mock that a PR looks at while it converts figures
+on the same page and deliberately keeps, ends its caption with the sentence "Drawn, not
+captured: <reason>.", naming in the reader's terms why the screen could not be captured.
+No test checks this sentence; the reviewer does. Pages on main do not follow it yet:
+`docs/manual/user-reservations.html` has one captured figure and three mocks without the
+sentence, and the next PR that converts a figure there adds it to the mocks it keeps.
 
 ### Pins and legends
 
@@ -219,11 +243,13 @@ element, so look (section 5).
 
 ### How figures are marked
 
-This section states only what main draws on 2026-12-14; a change to how pins are drawn
-rewrites this section and nothing else in the guide.
+This section states only what main draws on 2026-12-14. A change to how pins are drawn
+rewrites this section and rechecks section 3's figure steps and its "What
+`make manual-screenshots-check` proves" paragraph, which describe the same tool.
 
-`docs/manual/assets/annotate.js` draws a ring around every element inside a `.shot-stage`
-that carries `data-anno="N"`, and a numbered pin beside it. The attributes
+`docs/manual/assets/annotate.js` draws a numbered pin beside every element inside a
+`.shot-stage` that carries `data-anno="N"`, and a ring around it unless it carries
+`data-anno-noring`. The attributes
 `data-anno-pin` (the side or corner), `data-anno-color` (`red` or `blue`),
 `data-anno-shape` (`rect` or `ellipse`), `data-anno-arrow`, `data-anno-noring`, and
 `data-anno-pad` choose where and how. On a mock
@@ -239,9 +265,10 @@ CSS counter on `<ol class="legend">` in `docs/manual/assets/manual.css`.
   paragraph that starts "Each release also gets a manual page"), enforced by
   `tests/unit/test_manual_release_pages.py`. An old release page is a record: it is not
   audited, the legend guard skips it, and a release edits it only in the three ways that
-  paragraph names. A release that adds a page also extends the hard-coded release list in
-  `frontend/src/test/manual/manualSearch.test.ts` ("has eight release pages" on
-  2026-12-14) in the same PR.
+  paragraph names. A release that adds a page also extends both hard-coded release lists in
+  `frontend/src/test/manual/manualSearch.test.ts` (the "has eight release pages" test and
+  the `ranks release-0-%i-0.html first for its version` table on 2026-12-14), whose file
+  pattern covers only `0.N.0` releases, in the same PR.
 - Search: the same paragraph sets the markup rules (every section boundary has an `id`,
   every page loads `assets/manual.js` once). After the last page edit run
   `make manual-index` and commit `docs/manual/assets/search-index.js` with the pages;
@@ -262,12 +289,16 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
 
 1. The guards:
    `env -u VIRTUAL_ENV uv run --frozen pytest tests/unit/test_manual_figure_legends.py tests/unit/test_manual_release_pages.py tests/unit/test_manual_search_index.py -q`,
-   and `cd frontend && npx vitest run src/test/manual/manualSearch.test.ts` (run
+   and `(cd frontend && npx vitest run src/test/manual/manualSearch.test.ts)` (run
    `make frontend-install` first if `frontend/node_modules` is missing or stale). A change
    to the capture tool or the seed also runs `tests/unit/test_manual_shots.py`,
    `tests/unit/test_seed_manual.py`, the whole `tests/unit` suite with
    `--ignore=tests/nos_lab`, and `ruff check .` and `ruff format --check .` for the whole
-   repository.
+   repository. A change to `docs/manual/assets/annotate.js`,
+   `docs/manual/assets/manual.js`, `docs/manual/assets/manual.css`, or
+   `scripts/manual_shots.py` also runs
+   `env -u VIRTUAL_ENV uv run --frozen pytest tests/e2e/test_manual_shots_engine_playwright.py tests/e2e/test_manual_search_playwright.py -q`,
+   which needs no stack and which per-PR CI does not run.
 2. The links. No guard checks every `href`: the search index guard checks only its own
    anchors and the sidebar targets. This prints each relative link whose file or `id` is
    missing:
@@ -277,6 +308,7 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
    import pathlib, re
    root = pathlib.Path("docs/manual")
    ids = {f.name: set(re.findall(r'\sid="([^"]+)"', f.read_text())) for f in root.glob("*.html")}
+   assert ids, "no pages under docs/manual: run this from the repository root"
    bad = 0
    for f in sorted(root.glob("*.html")):
        for href in re.findall(r'\shref="([^"]+)"', f.read_text()):
@@ -293,10 +325,10 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
    ```
 
 3. Look at the pages. Render every changed page from disk (`file://` URLs, no stack) in
-   headless Chromium at 1440 and 390 pixels wide and read the images: every pin on its
-   element, nothing clipped, no figure or table wider than its frame. The #2063 audit
-   also found figures overflowing at 1100 pixels; check that width for a changed figure.
-   Playwright is in the repository's Python environment:
+   headless Chromium at 1440, 1100, and 390 pixels wide and read the images: every pin on
+   its element, nothing clipped, no figure or table wider than its frame (the #2063 audit
+   left figures overflowing at 1100). Playwright is in the repository's Python
+   environment:
 
    ```sh
    env -u VIRTUAL_ENV uv run --frozen python - <out-dir> <page.html> ... <<'EOF'
@@ -306,7 +338,7 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
    with sync_playwright() as p:
        browser = p.chromium.launch()
        for name in sys.argv[2:]:
-           for width in (1440, 390):
+           for width in (1440, 1100, 390):
                page = browser.new_page(viewport={"width": width, "height": 900})
                page.goto(pathlib.Path("docs/manual", name).resolve().as_uri())
                page.screenshot(path=out / f"{name}-{width}.png", full_page=True)
@@ -327,10 +359,9 @@ the vitest suite with `frontend/src/test/manual/manualSearch.test.ts`. Not per p
 request: the e2e suite, which holds `tests/e2e/test_manual_search_playwright.py` and
 `tests/e2e/test_manual_shots_engine_playwright.py`, runs in the nightly and the gates. The
 nightly (`.github/workflows/nightly.yml`) also runs `make seed-manual` then
-`make manual-screenshots-check` after its load test and before Config Save and Restart,
-in a step that continues on error, and its later step "Fail on the manual screenshots
-check" fails the run. A red check names the figure and the selector, or the seed step;
-fix the product or the spec, then recapture.
+`make manual-screenshots-check` and fails the run when the check fails (where and why:
+DEVELOPMENT.md, "Real screenshots"). A red check names the figure and the selector, or
+the seed step; fix the product or the spec, then recapture.
 
 ## 6. What a change elsewhere owes the manual
 
@@ -341,11 +372,13 @@ change. #2073 changed the LDAP Sync page's banner; its first push left the old s
 which per-PR CI does not run, and a follow-up commit on the same PR fixed both and
 regenerated the index. So:
 
-1. Search for the old text everywhere it can be quoted:
-   `git grep -n -F '<old text>' -- docs/manual tests/e2e scripts/manual_shot_specs docs`.
-   For a message assembled from parts, search a fixed fragment.
-2. Update each hit: the manual sentence (checked as in section 2), the e2e assertion, a
-   spec selector, the same sentence in `docs/USER_GUIDE.md` or another reader document.
+1. Search the whole repository for the old text: `git grep -n -F '<fragment>'`, where the
+   fragment is a few words that sit on one line in the source. JSX and the manual's HTML
+   wrap long text across lines, so a whole-sentence search can miss them. For a message
+   assembled from parts, search a fixed fragment of it.
+2. Update each hit except `docs/manual/assets/search-index.js`, which `make manual-index`
+   regenerates: the manual sentence (checked as in section 2), the e2e assertion, a spec
+   selector, the same sentence in `docs/USER_GUIDE.md` or another reader document.
 3. Run `make manual-index` if a page changed, and commit the index.
 4. If the screen is in a real screenshot, recapture it, or say in the PR that a recapture
    is owed: the check does not compare images.
@@ -361,13 +394,17 @@ brief in `process/`, runs docs-only. `make change-scope BASE=origin/main` answer
 Style: the rules in DEVELOPMENT.md, "Style rules", hold for every page. In the manual
 that means no em-dash or en-dash, no arrow, no box-drawing character, no bullet glyph, and
 no emoji, written either as a character or as an HTML entity (`&mdash;`, `&ndash;`,
-`&rarr;`) in any line you add or rewrite. Older untouched lines still hold some entities;
-leave a line you do not change alone. A password input in a mock has the placeholder
-`password`. Scan the lines you added:
+`&rarr;`) in any line you add or rewrite. The one exception is a release page's card and
+"Also" links, which keep the trailing `&rarr;` of the previous release page so the release
+pages match; the scan below flags those, and they are the only hits to keep. Older
+untouched lines still hold some entities; leave a line you do not change alone. A password
+input in a mock has the placeholder `password`. Scan every line you added, in any file (a
+new file is in the diff only after `git add -N <file>`):
 
 ```sh
-git diff origin/main -- docs/manual process | grep '^+' | LC_ALL=C.UTF-8 grep -nP '[\x{2013}\x{2014}\x{2022}\x{2190}-\x{21FF}\x{2500}-\x{257F}\x{2600}-\x{27BF}\x{1F300}-\x{1FAFF}]|&(mdash|ndash|rarr|larr|harr);'
+git diff --merge-base origin/main | grep '^+' | LC_ALL=C.UTF-8 grep -nP '[\x{2013}\x{2014}\x{2022}\x{2190}-\x{21FF}\x{2500}-\x{257F}\x{2600}-\x{27BF}\x{1F300}-\x{1FAFF}]|&(mdash|ndash|rarr|larr|harr);'
 ```
 
-It prints nothing when the lines are clean. Stage files by name, and put no
+It prints nothing when the lines are clean (a change to this guide shows the lines that
+quote the entities above, which are expected). Stage files by name, and put no
 `Co-Authored-By` line or other attribution in a commit or PR.
