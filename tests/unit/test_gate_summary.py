@@ -7,7 +7,10 @@ Unit tests run the parser and the summary over recorded gate output: green.txt i
 from a real green `make everything` log (every phase header, every pytest and vitest
 summary line, the seeded e2e exempt block, both locust runs with a periodic table
 before each shutdown; its unseeded e2e header renamed to the title the recipe
-prints since issue #1307, its counts left as recorded), and
+prints since issue #1307, its counts left as recorded, and the headers of the three
+purpose steps around the off step added as the recipe prints them since issue #2076,
+with no lines of theirs; `_older_run` takes them out again to stand for a log written
+before #2076), and
 seeded_e2e_failure_tail.txt from a real red one (a seeded e2e failure, make's error
 lines, the trapped teardown). The other cases (a truncated
 log, a no-load run, a failure in gate-clean or in a sub-step) are built from those
@@ -158,6 +161,16 @@ SEEDED = "E2E tests (seeded, no skips allowed)"
 UNSEEDED = "E2E tests (unseeded, empty_stack only)"
 OIDC_MODE = "OIDC-mode stack tests (gate auth switched to OIDC)"
 TAKE_OFF_MOCK = "Taking the stack off the AI mock (the stack left up uses .env's provider)"
+DRAIN_PURPOSE = (
+    "Draining purpose classification on the AI mock (each suggestion it makes is dismissed)"
+)
+CHECK_PURPOSE = (
+    "Checking no ended reservation waits for purpose classification (still on the AI mock)"
+)
+REPORT_PURPOSE = (
+    "Reporting what .env's provider may still classify (a reading, never fails the gate)"
+)
+PURPOSE_STEPS = (DRAIN_PURPOSE, CHECK_PURPOSE, REPORT_PURPOSE)
 OIDC_LOAD_LINE = (
     "OIDC sign-in load (locust 2.47.0, 5 users, 30 s): 1310 requests, 0 failures (0.00%), "
     "44.59 req/s; median 7 ms, p95 73 ms, p99 80 ms, max 125 ms"
@@ -289,7 +302,10 @@ def test_a_green_run_lists_every_phase_ok_with_the_counts_the_log_holds():
         "Seeding gate stack",
         SEEDED,
         "Load / stress tests",
+        DRAIN_PURPOSE,
+        CHECK_PURPOSE,
         TAKE_OFF_MOCK,
+        REPORT_PURPOSE,
     ]
     assert set(statuses.values()) == {"ok"}
     for title, cells in GREEN_COUNTS.items():
@@ -580,22 +596,52 @@ def test_a_missing_percentile_table_keeps_the_request_figures():
 # --- EVERYTHING_LOAD=0 --------------------------------------------------------------
 
 
+def _older_run() -> list[str]:
+    """The recorded green run as a gate before issue #2076 printed it: no purpose step
+    headers."""
+    dropped = {header(title) for title in PURPOSE_STEPS}
+    lines = []
+    for line in GREEN:
+        if lines and lines[-1] in dropped and line == "":
+            lines.pop()
+            continue
+        lines.append(line)
+    assert not dropped & set(lines)
+    return lines
+
+
+def test_a_log_from_before_the_purpose_steps_still_summarizes():
+    text = summary(_older_run())
+    statuses = row_status(text)
+    assert [t for t in statuses if t in PURPOSE_STEPS] == list(PURPOSE_STEPS)
+    assert {statuses[t] for t in PURPOSE_STEPS} == {"not run"}
+    assert {s for t, s in statuses.items() if t not in PURPOSE_STEPS} == {"ok"}
+    assert statuses[TAKE_OFF_MOCK] == "ok"
+    for title, cells in GREEN_COUNTS.items():
+        assert counts_and_notes(text, title) == f"not recorded {cells}", title
+    assert text.splitlines()[1] == (
+        "=== Gate summary: everything passed (summarized from a log; times and exit "
+        "status not recorded) ==="
+    )
+    assert LOAD_LINE in text.splitlines()
+
+
 def _no_load_run() -> list[str]:
     oidc_load = GREEN.index(header("OIDC sign-in load (locust OidcLoginUser, 30 s)"))
     oidc_e2e = GREEN.index(header("OIDC browser e2e against the gate stack"))
     load = GREEN.index(header("Load / stress tests"))
-    take_off = GREEN.index(header(TAKE_OFF_MOCK))
+    drain = GREEN.index(header(DRAIN_PURPOSE))
     return (
         GREEN[:oidc_load]
         + [header("Skipping the OIDC sign-in load (OIDC_STACK_LOAD=0)"), ""]
         + GREEN[oidc_e2e:load]
         + [header("Skipping load tests (EVERYTHING_LOAD=0)"), ""]
-        + GREEN[take_off:]
+        + GREEN[drain:]
     )
 
 
 def test_a_no_load_run_shows_both_load_runs_skipped():
-    times = {header("Skipping load tests (EVERYTHING_LOAD=0)"): 10.0, header(TAKE_OFF_MOCK): 13.0}
+    times = {header("Skipping load tests (EVERYTHING_LOAD=0)"): 10.0, header(DRAIN_PURPOSE): 13.0}
     text = summary(_no_load_run(), gs.Outcome(exit_status=0, started_at=0.0, ended_at=20.0), times)
     statuses = row_status(text)
     assert statuses["Load / stress tests"] == "skipped"
@@ -1585,7 +1631,7 @@ def test_a_failing_teardown_is_listed_after_the_failure_never_as_its_caller():
 
 def test_a_step_failing_after_the_skipped_load_phase_is_named_not_the_load_phase():
     no_load = _no_load_run()
-    lines = no_load[: no_load.index(header(TAKE_OFF_MOCK))] + [
+    lines = no_load[: no_load.index(header(DRAIN_PURPOSE))] + [
         "make[2]: *** [Makefile:770: test-e2e-stop] Error 1",
         "",
         header("Tearing down ephemeral gate stack"),
@@ -2321,7 +2367,7 @@ def test_the_gate_s_bytes_pass_through_unchanged_then_the_summary_and_its_status
     output = run.output()
     assert output[: len(_PAYLOAD)] == _PAYLOAD
     tail = output[len(_PAYLOAD) :].decode()
-    verdict = "passed in " if status == 0 else f'FAILED in "{TAKE_OFF_MOCK}" after '
+    verdict = "passed in " if status == 0 else f'FAILED in "{REPORT_PURPOSE}" after '
     assert tail.startswith(f"\n=== Gate summary: everything {verdict}"), tail[:300]
     assert tail.splitlines()[1].endswith(f"(exit {status}) ===")
     assert LOAD_LINE in tail.splitlines()
