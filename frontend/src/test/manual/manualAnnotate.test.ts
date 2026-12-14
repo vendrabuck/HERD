@@ -298,7 +298,39 @@ describe("hover and focus highlight the pair and dim the rest", () => {
   });
 });
 
+describe("each figure's pin group is named by its caption's bold lead", () => {
+  it("gives two figures on one page two names", () => {
+    document.body.innerHTML =
+      FIGURE.replace(
+        '<p class="shotcap">Caption.</p>',
+        '<p class="shotcap"><b>The reservations list.</b> Everyone\'s bookings.</p>',
+      ) +
+      OUT_OF_ORDER.replace(
+        "</div></div></figure>",
+        '</div></div><p class="shotcap"><strong>The detail modal:</strong> one row.</p></figure>',
+      );
+    run();
+    expect(
+      [...document.querySelectorAll(".anno-pins")].map((g) =>
+        g.getAttribute("aria-label"),
+      ),
+    ).toEqual(["Pins: The reservations list", "Pins: The detail modal"]);
+  });
+});
+
 describe("a mouse press in a legend item does not hold the highlight", () => {
+  it("lets keyboard focus highlight the item again after a mouse press in it", async () => {
+    const user = userEvent.setup();
+    await user.click(item(1));
+    await user.hover(document.getElementById("after") as HTMLElement);
+    expect(state()).toEqual(REST);
+    // the press is over: keyboard focus reaching inside item 1 highlights pair 1
+    (item(1).querySelector("button") as HTMLButtonElement).focus();
+    await user.tab();
+    expect(document.activeElement).toBe(item(1).querySelector("a"));
+    expect(state()).toEqual([true, ["1"], ["1"], [1]]);
+  });
+
   it("leaves nothing dimmed after a click in an item's text and the pointer leaving", async () => {
     const user = userEvent.setup();
     await user.click(item(2));
@@ -393,6 +425,7 @@ describe("following a pin and its item's button", () => {
     ]);
     const group = document.querySelector(".anno-pins") as HTMLElement;
     expect(group.getAttribute("role")).toBe("toolbar");
+    // this caption has no bold lead, so the group gets the fallback name
     expect(group.getAttribute("aria-label")).toBe("Figure pins");
     expect(
       [...document.querySelectorAll("a.anno-pin")].map((p) =>
@@ -507,7 +540,7 @@ describe("pins in pin order, one tab stop, arrow keys inside", () => {
   });
 });
 
-describe("every real manual page keeps its pins in order, one stop per group", () => {
+describe("every real manual page keeps its pins in order, one stop and one name per group", () => {
   const pages = nodeFs
     .readdirSync(MANUAL)
     .filter((f) => f.endsWith(".html") && !f.startsWith("release-"))
@@ -546,6 +579,11 @@ describe("every real manual page keeps its pins in order, one stop per group", (
         links[0].textContent as string,
       ]);
     }
+    // every pin group on the page has its own name
+    const names = [...document.querySelectorAll(".anno-pins[role=toolbar]")].map(
+      (g) => g.getAttribute("aria-label"),
+    );
+    expect(new Set(names).size).toBe(names.length);
     for (const legend of document.querySelectorAll("ol.legend")) {
       const chips = [...legend.querySelectorAll("button.anno-chip")];
       if (!chips.length) continue;

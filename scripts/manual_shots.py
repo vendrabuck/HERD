@@ -511,11 +511,17 @@ def choose_mark(pin: Pin, element: Box) -> tuple[str, str]:
     never shorter than its own pin: when the edge it would run along (the element's
     height for `l` or `r`, its width for `t` or `b`) is under BRACKET_MIN_LENGTH, a
     block gets a plain pin instead (on the spec's side, else `tr`), and a spec that
-    asks for `mark = "bracket"` is refused.
+    asks for `mark = "bracket"` is refused. That fallback comes before the corner
+    refusal: a corner side names its left or right letter's edge, so a block too short
+    for a bracket on that edge gets a plain pin at the corner.
     """
     block = element.w >= BLOCK_MIN_WIDTH and element.h >= BLOCK_MIN_HEIGHT
     mark = pin.mark or ("bracket" if block else "pin")
     side = pin.side or ("r" if mark == "bracket" else "tr")
+    if mark == "bracket" and pin.mark is None:
+        edge = side[-1] if side in ("tl", "tr", "bl", "br") else side
+        if (element.h if edge in ("l", "r") else element.w) < BRACKET_MIN_LENGTH:
+            return "pin", pin.side or "tr"
     if mark == "bracket" and side not in EDGE_SIDES:
         raise ShotError(
             f"the element is a block ({_num(element.w)}x{_num(element.h)} CSS px, at least "
@@ -523,15 +529,14 @@ def choose_mark(pin: Pin, element: Box) -> tuple[str, str]:
             f'side {side!r} is a corner; set side to t, b, l, or r, or mark = "pin"'
         )
     if mark == "bracket":
+        # Only a bracket the spec asked for reaches here with a short edge.
         length = element.h if side in ("l", "r") else element.w
         if length < BRACKET_MIN_LENGTH:
-            if pin.mark == "bracket":
-                raise ShotError(
-                    f"a bracket on the {EDGE_NAMES[side]} edge would be {_num(length)} CSS px "
-                    f"long, shorter than the {BRACKET_MIN_LENGTH} a bracket needs; choose "
-                    f'another side or mark = "pin"'
-                )
-            return "pin", pin.side or "tr"
+            raise ShotError(
+                f"a bracket on the {EDGE_NAMES[side]} edge would be {_num(length)} CSS px "
+                f"long, shorter than the {BRACKET_MIN_LENGTH} a bracket needs; choose "
+                f'another side or mark = "pin"'
+            )
     return mark, side
 
 

@@ -386,6 +386,25 @@ def test_a_bracket_is_never_shorter_than_its_pin():
     assert ms.choose_mark(right, ms.Box(0, 0, 718, 40.5)) == ("pin", "r")
 
 
+def test_a_block_too_short_for_a_bracket_gets_a_pin_at_its_corner_side():
+    # The length fallback comes before the corner refusal: a corner names its left or
+    # right letter's edge, so `tr` measures the height.
+    corner = ms.Pin(n=1, selector="#a", side="tr")
+    assert ms.choose_mark(corner, ms.Box(0, 0, 718, 40)) == ("pin", "tr")
+    assert ms.choose_mark(corner, ms.Box(0, 0, 718, 63.9)) == ("pin", "tr")
+    assert ms.choose_mark(ms.Pin(n=1, selector="#a", side="bl"), ms.Box(0, 0, 300, 63.9)) == (
+        "pin",
+        "bl",
+    )
+    # At 64 the block is long enough for a bracket, so its corner side is refused.
+    with pytest.raises(ms.ShotError) as info:
+        ms.choose_mark(corner, ms.Box(0, 0, 718, 64))
+    assert str(info.value) == (
+        "the element is a block (718x64 CSS px, at least 240x36), so it gets a bracket on "
+        "one edge, and side 'tr' is a corner; set side to t, b, l, or r, or mark = \"pin\""
+    )
+
+
 @pytest.mark.parametrize(
     ("side", "element", "message"),
     [
@@ -429,9 +448,9 @@ def test_the_spec_mark_and_side_win_over_the_size_rule():
 
 def test_a_block_whose_spec_names_a_corner_is_refused():
     with pytest.raises(ms.ShotError) as info:
-        ms.choose_mark(ms.Pin(n=1, selector="#a", side="tr"), ms.Box(0, 0, 718, 40.5))
+        ms.choose_mark(ms.Pin(n=1, selector="#a", side="tr"), ms.Box(0, 0, 718, 64.5))
     assert str(info.value) == (
-        "the element is a block (718x40.5 CSS px, at least 240x36), so it gets a bracket on "
+        "the element is a block (718x64.5 CSS px, at least 240x36), so it gets a bracket on "
         "one edge, and side 'tr' is a corner; set side to t, b, l, or r, or mark = \"pin\""
     )
 

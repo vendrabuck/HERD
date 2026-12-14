@@ -34,8 +34,10 @@
    button over its number that scrolls to the pin and focuses it. A pin with no item,
    or a figure with no legend, is drawn but not linked.
 
-   Keyboard: a stage's pins sit in one <div class="anno-pins" role="toolbar"
-   aria-label="Figure pins">, in pin-number order whatever the order of the annotated
+   Keyboard: a stage's pins sit in one <div class="anno-pins" role="toolbar">, named
+   "Pins: <the caption's first bold text, without trailing punctuation>" (or "Figure
+   pins" when the figure's .shotcap has no bold text), so each figure's group has its
+   own name, in pin-number order whatever the order of the annotated
    elements, and are ONE tab stop (a roving tabindex: the current pin has tabindex 0,
    the others -1). Right or Down moves to the next pin, Left or Up to the previous
    one, wrapping at either end; Home and End go to the first and last. A legend's
@@ -423,7 +425,10 @@
     var linked = pinsOf(group);
     if (linked.length) {
       group.setAttribute("role", "toolbar");
-      group.setAttribute("aria-label", "Figure pins");
+      var fig = stage.closest("figure");
+      var cap = fig && fig.querySelector(".shotcap b, .shotcap strong");
+      var capText = cap ? cap.textContent.replace(/\s+/g, " ").trim().replace(/[.:;,]+$/, "") : "";
+      group.setAttribute("aria-label", capText ? "Pins: " + capText : "Figure pins");
       group.removeAttribute("aria-hidden");
       keepStop(linked);
     } else {
