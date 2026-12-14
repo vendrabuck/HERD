@@ -1,0 +1,1 @@
+- Docs: `docs/specs/DEVELOPMENT.md` lists `scripts/purpose_drain.py` in the `ROOT_PY` files that `make lint` covers; #2078 added it to the Makefile and to both ruff steps of ci.yml but not to that list.
