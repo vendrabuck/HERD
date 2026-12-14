@@ -277,18 +277,22 @@ def _route(where: str, value: object, key: str = "route") -> str:
 
 
 def check_user(where: str, user: object) -> str:
-    """The account name, when it is `superadmin` or a seeded adminN or userN."""
+    """The account name, when it is `superadmin`, a seeded adminN or userN, or an
+    account the manual's story creates (`seedtools.manual.MANUAL_ACCOUNTS`)."""
     from seedtools.catalog import NUM_ADMINS, NUM_USERS
+    from seedtools.manual import MANUAL_ACCOUNTS
 
+    story = [a["username"] for a in MANUAL_ACCOUNTS]
     if isinstance(user, str):
-        if user == "superadmin":
+        if user == "superadmin" or user in story:
             return user
         m = SEEDED_USER.match(user)
         if m and int(m.group(2)) <= (NUM_ADMINS if m.group(1) == "admin" else NUM_USERS):
             return user
     raise SpecError(
         f"{where}: user {user!r} is not a seeded account; use superadmin, "
-        f"admin1 to admin{NUM_ADMINS}, or user1 to user{NUM_USERS}"
+        f"admin1 to admin{NUM_ADMINS}, user1 to user{NUM_USERS}, or one the manual's "
+        f"story creates ({', '.join(story)})"
     )
 
 
@@ -831,11 +835,14 @@ def credentials(user: str) -> tuple[str, str]:
             )
         return email, password
     from seedtools.catalog import SEED_USERS
+    from seedtools.manual import MANUAL_ACCOUNTS
 
-    for account in SEED_USERS:
+    for account in (*SEED_USERS, *MANUAL_ACCOUNTS):
         if account["username"] == user:
             return account["email"], account["password"]
-    raise ShotError(f"{user}: not in seedtools.catalog.SEED_USERS")
+    raise ShotError(
+        f"{user}: not in seedtools.catalog.SEED_USERS nor seedtools.manual.MANUAL_ACCOUNTS"
+    )
 
 
 # ---------------------------------------------------------------- the browser part

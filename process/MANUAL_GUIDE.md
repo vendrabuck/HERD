@@ -168,12 +168,23 @@ Adding or converting a figure, end to end:
    (DEVELOPMENT.md, "Seeding"); without them it seeds `https://localhost/api` as
    `admin@example.com`. `make manual-screenshots` and `make manual-screenshots-check` read
    the stack's address from `E2E_HOST_BASE_URL`, and a figure whose `user` is `superadmin`
-   reads `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`. None of the three targets runs
-   under `STACK=`. `make seed-manual` changes the stack it runs on and never undoes it:
+   reads `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`. All three targets run
+   under `STACK=` (below). `make seed-manual` changes the stack it runs on and never undoes it:
    user2 holds an ACTIVE reservation on four devices for 7 days, and a driver, a
    hypervisor, a secret, and a template stay behind (DEVELOPMENT.md, "Seeding"). Do not
    run it on a stack whose seeded e2e or load tests will run afterwards. The nightly runs
    it after both for that reason.
+   The figures are captured from a dedicated capture stack, never from the live demo: an
+   extra stack (DEVELOPMENT.md, "A second stack") brought up with
+   `make stack-up STACK=<name> STACK_PORT_BASE=<base>` from a checkout with a fresh
+   `.env` (`make init`), then `make seed` and `make seed-manual` with the same `STACK`
+   and `STACK_PORT_BASE`. Under `STACK` the three targets read that stack's own URL
+   whatever the environment holds; the superadmin is read as above, the environment
+   first, then the `.env` of the checkout make runs in.
+   Since the story grew to eight pieces, a capture stack also keeps the story's sample
+   gear, user2's three topologies, the live-edited, finished, and future bookings,
+   user5's booking, three Purpose Review rows, the `newcomer` account, and saved list
+   settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding").
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and

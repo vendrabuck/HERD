@@ -60,6 +60,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs
 
 import httpx
@@ -84,6 +85,15 @@ class FakeStack:
         self.secrets: dict[str, dict] = {}
         self.hypervisors: dict[str, dict] = {}
         self.provision_outcome = "ACTIVE"
+        self.config_versions: dict[str, list[dict]] = {}
+        self.forks: dict[str, dict] = {}
+        self.notifications: list[dict] = []
+        self.notification_events: dict[str, dict] = {}
+        self.profile_filters: dict[str, dict] = {}
+        self.closed_emails: set[str] = set()
+        self.classify_outcome = "ok"
+        self.wiring_reads_before_rows = 0
+        self.now: datetime | None = None
         self.enforce_device_group_boundaries = True
         self.requests: list[tuple[str, str]] = []
         self.in_flight = 0
@@ -106,6 +116,51 @@ class FakeStack:
             "devices": set(),
             "permissions": set(),
         }
+
+    # The accounts and devices the manual's story reads that the shrunk catalog of the
+    # seed tests lacks (seedtools/manual.py): Lab Bravo users and admins past it, and
+    # four routers, two load balancers, two servers, and two storage devices in Lab
+    # Bravo, named to sort before every catalog device of their kind.
+    STORY_ACCOUNTS = ("admin1", "admin2", "admin3", "admin4", "user2", "user5", "user8", "user11")
+    STORY_DEVICES = (
+        *(f"AAA-RTR - 10.9.0.{i}" for i in range(1, 5)),
+        "AAA-LB - 10.9.1.1",
+        "AAA-LB - 10.9.1.2",
+        "AAA-SRV - 10.9.2.1",
+        "AAA-SRV - 10.9.2.2",
+        "AAA-STG - 10.9.3.1",
+        "AAA-STG - 10.9.3.2",
+    )
+
+    def add_story_population(self) -> None:
+        """Add STORY_ACCOUNTS (those missing) and STORY_DEVICES to a seeded stack, the
+        devices on its first device template, each with ports eth1 to eth32, in Lab
+        Bravo. `newcomer` (the manual's own account) is not registered and its sign-in
+        is refused until it is, as on a stack that never ran the story."""
+        with self.lock:
+            for username in self.STORY_ACCOUNTS:
+                if username not in self.users:
+                    role = "admin" if username.startswith("admin") else "user"
+                    self.users[username] = {
+                        "id": self._id(),
+                        "username": username,
+                        "email": f"{username}@herd.dev",
+                        "role": role,
+                    }
+            template = next(t for t in self.templates.values() if t["template_type"] == "device")
+            bravo = self.device_groups["Lab Bravo"]["devices"]
+            for name in self.STORY_DEVICES:
+                device = {
+                    "id": self._id(),
+                    "name": name,
+                    "template_id": template["id"],
+                    "topology_type": "PHYSICAL",
+                    "field_data": {"ip": name.split(" - ")[1]},
+                }
+                self.devices[device["id"]] = device
+                self.ports[device["id"]] = [f"eth{i}" for i in range(1, 33)]
+                bravo.add(device["id"])
+            self.closed_emails.add("newcomer@herd.dev")
 
     def new_id(self) -> str:
         """A fresh id from the fake's counter, for a row a test adds by hand."""
@@ -132,6 +187,12 @@ class FakeStack:
         "reservations",
         "secrets",
         "hypervisors",
+        "config_versions",
+        "forks",
+        "notifications",
+        "notification_events",
+        "profile_filters",
+        "closed_emails",
     )
 
     def clone(self) -> FakeStack:
@@ -141,6 +202,7 @@ class FakeStack:
                 setattr(other, name, copy.deepcopy(getattr(self, name)))
             other._last_id = self._last_id
             other.provision_outcome = self.provision_outcome
+            other.now = self.now
         return other
 
     def client(self) -> httpx.Client:
@@ -238,6 +300,32 @@ class FakeStack:
             (r"DELETE /reservations/(?P<rid>[^/]+)", self._cancel_reservation),
             (r"PUT /reservations/(?P<rid>[^/]+)/release", self._release_reservation),
             (r"PATCH /reservations/(?P<rid>[^/]+)/purpose-category", self._set_category),
+            (r"PATCH /reservations/(?P<rid>[^/]+)", self._patch_reservation),
+            (r"GET /reservations/(?P<rid>[^/]+)/fork", self._get_fork),
+            (r"GET /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)", self._get_version),
+            (r"POST /reservations/(?P<rid>[^/]+)/fork/save", self._save_fork),
+            (
+                r"POST /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)/restore",
+                self._restore_fork,
+            ),
+            (r"GET /reservations/(?P<rid>[^/]+)/wiring-status", self._wiring_status),
+            (
+                r"POST /reservations/admin/purpose-review/(?P<rid>[^/]+)/classify",
+                self._classify,
+            ),
+            (r"POST /reservations/admin/purpose-review/(?P<rid>[^/]+)/dismiss", self._dismiss),
+            (r"GET /inventory/devices/(?P<did>[^/]+)/config-versions", self._list_versions),
+            (r"POST /inventory/devices/(?P<did>[^/]+)/config-versions", self._create_version),
+            (
+                r"POST /inventory/devices/(?P<did>[^/]+)/config-versions/(?P<vid>[^/]+)/restore",
+                self._restore_version,
+            ),
+            (r"GET /notifications/notifications", self._list_notifications),
+            (r"PATCH /notifications/notifications/(?P<nid>[^/]+)/read", self._read_notification),
+            (r"GET /notifications/notifications/preferences", self._get_events),
+            (r"PUT /notifications/notifications/preferences", self._put_events),
+            (r"GET /user-profile/preferences", self._get_profile),
+            (r"PATCH /user-profile/preferences", self._patch_profile),
             (r"PUT /reservations/(?P<rid>[^/]+)/long-running", self._declare_long_running),
             (r"POST /secrets/secrets", self._create_secret),
             (
@@ -257,6 +345,8 @@ class FakeStack:
     # -- auth ----------------------------------------------------------------------
 
     def _login(self, body, **_):
+        if body["email"] in self.closed_emails:
+            return httpx.Response(401, json={"detail": "Invalid credentials"})
         return httpx.Response(200, json={"access_token": f"t:{body['email']}"})
 
     def _caller(self, authorization: str) -> dict:
@@ -281,6 +371,7 @@ class FakeStack:
         }
         self.users[body["username"]] = user
         self.groups["Not Grouped"]["members"].append(user["id"])
+        self.closed_emails.discard(body["email"])
         return httpx.Response(201, json=user)
 
     def _user_by_id(self, uid: str) -> dict | None:
@@ -368,7 +459,14 @@ class FakeStack:
         self.device_groups["No Pool"]["devices"].add(device["id"])
         return httpx.Response(201, json=device)
 
-    def _list_devices(self, query, **_):
+    def _list_devices(self, query, caller, **_):
+        # A non-admin in no user group but "Not Grouped" sees no device (INV-VIS-1);
+        # every other caller sees every device (the fake models no grant).
+        grouped = any(
+            caller["id"] in g["members"] for n, g in self.groups.items() if n != "Not Grouped"
+        )
+        if caller.get("role") == "user" and not grouped:
+            return self._page([], query)
         listed = [
             {"status": "AVAILABLE", "topology_type": "PHYSICAL", **d} for d in self.devices.values()
         ]
@@ -497,11 +595,22 @@ class FakeStack:
             200, json={"created": created, "rejected": len(rows) - created, "rows": rows}
         )
 
-    def _list_topologies(self, query, **_):
-        return self._page(list(self.topologies.values()), query)
+    def _list_topologies(self, query, caller, **_):
+        items = [
+            {k: v for k, v in t.items() if k != "canvas_data"}
+            for t in self.topologies.values()
+            if query.get("owner") != "mine" or t.get("created_by") == caller["id"]
+        ]
+        return self._page(items, query)
 
-    def _create_topology(self, body, **_):
-        topology = {"id": self._id(), "name": body["name"], "revision": 0}
+    def _create_topology(self, body, caller, **_):
+        topology = {
+            "id": self._id(),
+            "name": body["name"],
+            "revision": 0,
+            "created_by": caller["id"],
+            "created_at": self._stamp(),
+        }
         self.topologies[topology["id"]] = topology
         return httpx.Response(201, json=topology)
 
@@ -539,10 +648,15 @@ class FakeStack:
             {"id": self._id(), "template_id": d["template_id"]}
             for d in body.get("dynamic_requests", [])
         ]
+        later = (
+            self.now is not None
+            and body.get("start_time")
+            and datetime.fromisoformat(body["start_time"]) > self.now + timedelta(minutes=5)
+        )
         reservation = {
             "id": self._id(),
             "user_id": caller["id"],
-            "status": "PENDING_PROVISION" if dynamic else "ACTIVE",
+            "status": "PENDING_PROVISION" if dynamic else "PENDING" if later else "ACTIVE",
             "device_ids": body["device_ids"],
             "topology_id": body.get("topology_id"),
             "purpose": body.get("purpose"),
@@ -552,8 +666,11 @@ class FakeStack:
             "dynamic_requests": dynamic,
             "long_running_declared_at": None,
             "long_running_note": None,
+            "purpose_suggestion": None,
+            "purpose_suggestion_dismissed_at": None,
         }
         self.reservations[reservation["id"]] = reservation
+        self._notify(caller["id"], "Reservation confirmed", reservation["id"])
         return httpx.Response(201, json=reservation)
 
     def _owned(self, rid: str, caller: dict) -> dict | None:
@@ -624,6 +741,274 @@ class FakeStack:
 
     def _list_hypervisors(self, query, **_):
         return self._page(list(self.hypervisors.values()), query)
+
+    # -- the manual's story (seedtools/manual.py's later pieces) ------------------------
+
+    def _stamp(self) -> str:
+        """A creation time that grows with the id counter, so order by time is order made."""
+        return (datetime(2026, 12, 12) + timedelta(seconds=self._last_id)).isoformat() + "Z"
+
+    def _notify(self, user_id: str, title: str, reservation_id: str) -> None:
+        self.notifications.append(
+            {
+                "id": self._id(),
+                "user_id": user_id,
+                "event_type": title.lower().replace(" ", "."),
+                "title": title,
+                "data": {"reservation_id": reservation_id},
+                "read_at": None,
+                "created_at": self._stamp(),
+            }
+        )
+
+    def _patch_reservation(self, body, rid, caller, **_):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if "end_time" in body and body["end_time"] != reservation["end_time"]:
+            reservation["end_time"] = body["end_time"]
+            self._notify(caller["id"], "Reservation updated", rid)
+        return httpx.Response(200, json=reservation)
+
+    def _fork_of(self, rid: str, caller: dict, create: bool = False):
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return None, httpx.Response(404, json={"detail": "Reservation not found"})
+        fork = self.forks.get(rid)
+        if fork is None:
+            if not create or reservation["status"] != "ACTIVE":
+                return None, httpx.Response(404, json={"detail": "Fork not found"})
+            parent = self.topologies.get(reservation.get("topology_id") or "", {})
+            canvas = copy.deepcopy(parent.get("canvas_data") or {"nodes": [], "edges": []})
+            fork = {"id": self._id(), "versions": [], "draft": canvas, "marker": None}
+            fork["versions"].append(self._version(fork, canvas))
+            self.forks[rid] = fork
+        return fork, None
+
+    def _version(self, fork: dict, canvas: dict) -> dict:
+        return {
+            "id": self._id(),
+            "fork_id": fork["id"],
+            "version_number": len(fork["versions"]) + 1,
+            "restored_from_id": fork["marker"],
+            "canvas_data": copy.deepcopy(canvas),
+        }
+
+    def _get_fork(self, rid, caller, **_):
+        fork, refusal = self._fork_of(rid, caller, create=True)
+        if refusal is not None:
+            return refusal
+        versions = [
+            {k: v for k, v in version.items() if k != "canvas_data"}
+            for version in reversed(fork["versions"])
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "id": fork["id"],
+                "reservation_id": rid,
+                "canvas_data": fork["draft"],
+                "draft_restored_from_id": fork["marker"],
+                "versions": versions,
+            },
+        )
+
+    def _get_version(self, rid, vid, caller, **_):
+        fork, refusal = self._fork_of(rid, caller)
+        if refusal is not None:
+            return refusal
+        version = next((v for v in fork["versions"] if v["id"] == vid), None)
+        if version is None:
+            return httpx.Response(404, json={"detail": "Version not found"})
+        return httpx.Response(200, json=version)
+
+    def _live_fork(self, rid: str, caller: dict):
+        fork, refusal = self._fork_of(rid, caller)
+        if refusal is not None:
+            return None, refusal
+        if self.reservations[rid]["status"] != "ACTIVE":
+            return None, httpx.Response(409, json={"detail": "requires ACTIVE"})
+        return fork, None
+
+    def _save_fork(self, body, rid, caller, **_):
+        fork, refusal = self._live_fork(rid, caller)
+        if refusal is not None:
+            return refusal
+        version = self._version(fork, body["canvas_data"])
+        fork["versions"].append(version)
+        fork["draft"], fork["marker"] = copy.deepcopy(body["canvas_data"]), None
+        return httpx.Response(
+            200,
+            json={
+                "fork_id": fork["id"],
+                "version_number": version["version_number"],
+                "released": [],
+                "built": [],
+            },
+        )
+
+    def _restore_fork(self, rid, vid, caller, **_):
+        fork, refusal = self._live_fork(rid, caller)
+        if refusal is not None:
+            return refusal
+        version = next((v for v in fork["versions"] if v["id"] == vid), None)
+        if version is None:
+            return httpx.Response(404, json={"detail": "Version not found"})
+        fork["draft"], fork["marker"] = copy.deepcopy(version["canvas_data"]), vid
+        return httpx.Response(
+            200,
+            json={
+                "id": fork["id"],
+                "valid": True,
+                "invalid_edges": [],
+                "draft_restored_from_id": vid,
+            },
+        )
+
+    def _wiring_status(self, rid, caller, **_):
+        """The rows a reconcile of the fork's latest version would leave: each L1 edge
+        one ACTIVE l1 row, each L2 edge one ACTIVE l2 row, except an L1 edge whose two
+        devices are both cabled to one device carrying `mock_fail_actions` naming
+        `connect_ports` (a refusing patch switch): a FAILED l1 row on that switch. No
+        row until `wiring_reads_before_rows` reads have passed."""
+        reservation = self._owned(rid, caller)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        fork = self.forks.get(rid)
+        if self.wiring_reads_before_rows > 0 or fork is None:
+            self.wiring_reads_before_rows -= 1
+            return httpx.Response(
+                200, json={"last_applied_fork_version": None, "connections": [], "frozen": False}
+            )
+        latest = fork["versions"][-1]
+        canvas = latest["canvas_data"]
+        node_device = {
+            n["id"]: ((n.get("data") or {}).get("device") or {}).get("id")
+            for n in canvas.get("nodes") or []
+        }
+        refusing = {
+            d["id"]
+            for d in self.devices.values()
+            if "connect_ports" in str((d.get("field_data") or {}).get("mock_fail_actions", ""))
+        }
+        rows = []
+        for edge in canvas.get("edges") or []:
+            layer = (edge.get("data") or {}).get("layer")
+            ends = {node_device.get(edge["source"]), node_device.get(edge["target"])}
+            via = [
+                switch
+                for switch in refusing
+                if all(
+                    any(
+                        {c["device_a_id"], c["device_b_id"]} == {end, switch}
+                        for c in self.connections
+                    )
+                    for end in ends
+                )
+            ]
+            if layer == "L1" and via:
+                rows.append({"layer": "l1", "status": "FAILED", "switch_device_id": via[0]})
+            elif layer in ("L1", "L2"):
+                rows.append(
+                    {"layer": layer.lower(), "status": "ACTIVE", "switch_device_id": "seeded"}
+                )
+        return httpx.Response(
+            200,
+            json={
+                "last_applied_fork_version": latest["version_number"],
+                "connections": rows,
+                "frozen": reservation["status"] != "ACTIVE",
+            },
+        )
+
+    def _classify(self, rid, **_):
+        reservation = self.reservations.get(rid)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if reservation["status"] not in ("COMPLETED", "CANCELLED", "FAILED"):
+            return httpx.Response(409, json={"detail": {"error": "not_eligible"}})
+        if reservation.get("purpose_suggestion"):
+            return httpx.Response(409, json={"detail": {"error": "already_suggested"}})
+        if self.classify_outcome != "ok":
+            return httpx.Response(
+                200, json={"outcome": self.classify_outcome, "purpose_suggestion": None}
+            )
+        reservation["purpose_suggestion"] = {
+            "distribution": [{"category": "other", "probability": 0.8}]
+        }
+        return httpx.Response(
+            200, json={"outcome": "ok", "purpose_suggestion": reservation["purpose_suggestion"]}
+        )
+
+    def _dismiss(self, rid, **_):
+        reservation = self.reservations.get(rid)
+        if reservation is None:
+            return httpx.Response(404, json={"detail": "Reservation not found"})
+        if not reservation.get("purpose_suggestion"):
+            return httpx.Response(409, json={"detail": "Reservation has no suggestion to accept"})
+        reservation["purpose_suggestion_dismissed_at"] = "2026-12-12T00:00:00Z"
+        return httpx.Response(200, json=reservation)
+
+    def _list_versions(self, did, query, **_):
+        versions = sorted(self.config_versions.get(did, []), key=lambda v: -v["version_number"])
+        return self._page(versions, query)
+
+    def _add_version(self, did: str, version: dict) -> httpx.Response:
+        if did not in self.devices:
+            return httpx.Response(404, json={"detail": "Device not found"})
+        versions = self.config_versions.setdefault(did, [])
+        version.update(id=self._id(), version_number=len(versions) + 1)
+        versions.append(version)
+        return httpx.Response(201, json=version)
+
+    def _create_version(self, body, did, caller, **_):
+        version = {"config": body["config"], "description": body.get("description")}
+        version.update(restored_from_id=None, author_name=caller["username"])
+        return self._add_version(did, version)
+
+    def _restore_version(self, body, did, vid, caller, **_):
+        source = next((v for v in self.config_versions.get(did, []) if v["id"] == vid), None)
+        if source is None:
+            return httpx.Response(404, json={"detail": "Config version not found"})
+        description = (body or {}).get(
+            "description"
+        ) or f"Restored from v{source['version_number']}"
+        version = {"config": source["config"], "description": description}
+        version.update(restored_from_id=vid, author_name=caller["username"])
+        return self._add_version(did, version)
+
+    def _list_notifications(self, caller, **_):
+        own = [n for n in reversed(self.notifications) if n["user_id"] == caller["id"]]
+        unread = sum(1 for n in own if n["read_at"] is None)
+        return httpx.Response(200, json={"items": own, "total": len(own), "unread": unread})
+
+    def _read_notification(self, nid, caller, **_):
+        found = next(
+            (n for n in self.notifications if n["id"] == nid and n["user_id"] == caller["id"]),
+            None,
+        )
+        if found is None:
+            return httpx.Response(404, json={"detail": "Notification not found"})
+        found["read_at"] = found["read_at"] or "2026-12-12T00:00:00Z"
+        return httpx.Response(200, json=found)
+
+    def _get_events(self, caller, **_):
+        events = self.notification_events.get(caller["id"], {})
+        return httpx.Response(200, json={"channels": {"in_app": True}, "events": events})
+
+    def _put_events(self, body, caller, **_):
+        events = self.notification_events.setdefault(caller["id"], {})
+        events.update(body.get("events") or {})
+        return httpx.Response(200, json={"channels": {"in_app": True}, "events": events})
+
+    def _get_profile(self, caller, **_):
+        filters = self.profile_filters.get(caller["id"], {})
+        return httpx.Response(200, json={"saved_filters": filters, "page_sizes": {}, "extras": {}})
+
+    def _patch_profile(self, body, caller, **_):
+        filters = self.profile_filters.setdefault(caller["id"], {})
+        filters.update(body.get("saved_filters") or {})
+        return httpx.Response(200, json={"saved_filters": filters, "page_sizes": {}, "extras": {}})
 
     # -- the seeded population, ids replaced by names ---------------------------------
 

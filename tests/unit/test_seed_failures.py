@@ -147,10 +147,16 @@ def _connect_to(stack: FakeStack, audit: Audit | None = None):
 
 
 def _connect_account_to(stack: FakeStack, audit: Audit | None = None):
-    """`cli.connect_account` for the fake: the same sign-in, on the fake's client."""
+    """`cli.connect_account` for the fake: the same sign-in, on the fake's client. An
+    account is looked up in the (shrunk) catalog, then in the manual's own accounts,
+    then among the fake's users by name (the story's accounts past the shrunk
+    catalog, `FakeStack.add_story_population`); the fake does not check passwords."""
 
     def connect_account(username: str) -> httpx.Client:
-        account = next(a for a in cli.SEED_USERS if a["username"] == username)
+        accounts = (*cli.SEED_USERS, *manual.MANUAL_ACCOUNTS)
+        account = next((a for a in accounts if a["username"] == username), None)
+        if account is None:
+            account = {"email": stack.users[username]["email"], "password": "unchecked"}
         client = stack.client()
         if audit is not None:
             client.event_hooks = {"request": [], "response": [audit.received]}
@@ -504,6 +510,8 @@ class Audited:
             self.rerun = _main(self.damaged, patch, audit=self.audit)
             self.rerun_state = self.damaged.state()
             patch.setattr(manual, "_sleep", lambda seconds: None)
+            stack.add_story_population()
+            stack.now = manual.utc_now()
             self.manual_fresh = _main(stack, patch, ["manual"], audit=self.audit)
             self.manual_damage = _damage_manual(stack)
             self.manual_rerun = _main(stack, patch, ["manual"], audit=self.audit)
@@ -546,13 +554,22 @@ def _damage(stack: FakeStack) -> list[str]:
 
 
 def _damage_manual(stack: FakeStack) -> list[str]:
-    """Give `manual`'s rerun a release, a cancel, and a repair to make."""
+    """Give `manual`'s rerun a release, a cancel, and a repair to make, and the
+    fork-story a booking whose fork history is not the story's."""
     (booked,) = stack.reservations_with_purpose(manual.PURPOSE)
     booked["purpose_category"] = None
     near_end = dict(booked, id=stack.new_id(), end_time=manual.utc_now().isoformat())
     stale = dict(booked, id=stack.new_id(), status="PENDING_PROVISION")
     stack.reservations.update({near_end["id"]: near_end, stale["id"]: stale})
-    return ["the sample's purpose category", "a sample ending now", "a stale sample booking"]
+    (drill,) = stack.reservations_with_purpose(manual.FORK_PURPOSE)
+    fork = stack.forks[drill["id"]]
+    fork["versions"].append(dict(fork["versions"][-1], id=stack.new_id(), version_number=4))
+    return [
+        "the sample's purpose category",
+        "a sample ending now",
+        "a stale sample booking",
+        "a fourth version on the drill's fork",
+    ]
 
 
 @pytest.fixture(scope="module")

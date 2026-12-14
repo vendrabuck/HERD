@@ -129,17 +129,20 @@ def test_margin_takes_one_number_or_four():
         (
             ('user = "user2"', 'user = "user1001"'),
             "user-reservations/detail-modal: user 'user1001' is not a seeded account; use "
-            "superadmin, admin1 to admin50, or user1 to user1000",
+            "superadmin, admin1 to admin50, user1 to user1000, or one the manual's story "
+            "creates (newcomer)",
         ),
         (
             ('user = "user2"', 'user = "jordan"'),
             "user-reservations/detail-modal: user 'jordan' is not a seeded account; use "
-            "superadmin, admin1 to admin50, or user1 to user1000",
+            "superadmin, admin1 to admin50, user1 to user1000, or one the manual's story "
+            "creates (newcomer)",
         ),
         (
             ('user = "user2"', 'user = "user02"'),
             "user-reservations/detail-modal: user 'user02' is not a seeded account; use "
-            "superadmin, admin1 to admin50, or user1 to user1000",
+            "superadmin, admin1 to admin50, user1 to user1000, or one the manual's story "
+            "creates (newcomer)",
         ),
         (
             ("clip = ", "viewport = [1280]\nclip = "),
@@ -964,6 +967,25 @@ def test_credentials_of_a_seeded_account_come_from_the_catalog():
     email, password = ms.credentials("user2")
     assert email == "user2@herd.dev"
     assert password == "user2user2xx"
+
+
+def test_an_account_the_manual_story_creates_is_a_figures_user():
+    """T5: `newcomer` (seedtools.manual.MANUAL_ACCOUNTS) is accepted as `user`, and
+    its credentials are the ones the seed registers it with."""
+    from seedtools.manual import MANUAL_ACCOUNTS
+
+    spec = parse(GOOD.replace('user = "user2"', 'user = "newcomer"'))
+    assert spec.user == "newcomer"
+    (account,) = MANUAL_ACCOUNTS
+    assert ms.credentials("newcomer") == (account["email"], account["password"])
+
+
+def test_an_unknown_account_has_no_credentials():
+    with pytest.raises(ms.ShotError) as info:
+        ms.credentials("jordan")
+    assert str(info.value) == (
+        "jordan: not in seedtools.catalog.SEED_USERS nor seedtools.manual.MANUAL_ACCOUNTS"
+    )
 
 
 def test_credentials_of_the_superadmin_come_from_the_environment(monkeypatch):

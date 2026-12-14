@@ -143,7 +143,8 @@ override STACK_PORT_BASES := 10000 20000 30000 40000 50000
 override STACK_NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 - _
 override STACK_TARGETS := stack-up stack-down gateway-url down logs \
 	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load \
-	seed seed-frr seed-nos migrate $(addprefix migrate-,$(DB_SERVICES))
+	seed seed-frr seed-nos seed-manual manual-screenshots manual-screenshots-check \
+	migrate $(addprefix migrate-,$(DB_SERVICES))
 override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
 # The goal checks below read MAKECMDGOALS, which make sets to the goals given (origin
 # `default`) or leaves unset when there are none (origin `undefined`). A value from
@@ -866,12 +867,15 @@ seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR la
 
 # The user manual's sample data (seedtools/manual.py), layered on `make seed`: the
 # rows the manual's real screenshots photograph that the standard seed does not make,
-# such as user2's ACTIVE "HA failover regression" reservation for the detail modal
-# figure. Idempotent and honest about time: it reuses its own ACTIVE reservation while
-# a day or more of it is left and otherwise ends it and books a fresh one, and it
-# releases or cancels only the rows its marker names. A rerun that finds everything
-# in place sends no write besides its two sign-ins. Run it after `make seed` and
-# before `make manual-screenshots`; it refuses an unseeded stack.
+# one STORY of eight pieces (user2's ACTIVE "HA failover regression" reservation for
+# the detail modal figure, the story's simulated gear, user2's topologies and a
+# live-edited booking, more bookings, a Purpose Review queue, notifications, an empty
+# account, saved list settings). Idempotent and honest about time: a week-long booking
+# is reused while a day or more of it is left and otherwise ended and booked afresh,
+# and a piece ends, edits, or dismisses only rows its own marker, or another piece's,
+# names. A rerun that finds everything in place sends no write besides its sign-ins.
+# Run it after `make seed` and before `make manual-screenshots`; it refuses an
+# unseeded stack. Under STACK it seeds that stack (SEED_BASE_URL is the stack's).
 # SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail".
 seed-manual:  ## Add the user manual's sample data to a running seeded stack (after make seed)
 	uv run python -m seedtools manual $(SEED_MANUAL_ARGS)
@@ -2489,6 +2493,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # the images nor the pin positions. Two captures close together on the same data are
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
+# Under STACK both targets read that stack (E2E_HOST_BASE_URL is the stack's).
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)

@@ -752,6 +752,46 @@ def test_the_environment_and_the_command_line_cannot_redirect_a_stack(tmp_path):
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("target", "tool"),
+    [
+        ("seed-manual", "python -m seedtools manual"),
+        ("manual-screenshots", "python scripts/manual_shots.py"),
+        ("manual-screenshots-check", "python scripts/manual_shots.py --check"),
+    ],
+)
+def test_the_manual_targets_under_stack_address_only_the_stack(tmp_path, target, tool):
+    """The manual's sample data and screenshots aimed at an extra stack never land on
+    another stack, whatever the environment or the command line names: seedtools
+    reads SEED_BASE_URL first (then HERD_BASE_URL) and scripts/manual_shots.py reads
+    E2E_HOST_BASE_URL, and under STACK each is the stack's own URL. A stub `uv`
+    records the three variables the tool sees, and docker is asked only reads."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    env, calls = _stub_docker(tmp_path)
+    uv = calls.parent / "bin" / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        f'echo "$SEED_BASE_URL|$HERD_BASE_URL|$E2E_HOST_BASE_URL|$*" >> "{calls.parent}/uv.log"\n'
+    )
+    uv.chmod(uv.stat().st_mode | stat.S_IXUSR)
+    elsewhere = {
+        "SEED_BASE_URL": "https://elsewhere/api",
+        "HERD_BASE_URL": "https://elsewhere/api",
+        "E2E_HOST_BASE_URL": "https://elsewhere",
+    }
+    env.update(elsewhere)
+    given = [f"{k}={v}" for k, v in elsewhere.items()]
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", *given, target)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (line,) = (calls.parent / "uv.log").read_text().splitlines()
+    stack = f"https://{BOUND}:20443"
+    assert line == f"{stack}/api|{stack}/api|{stack}|run {tool}"
+    # Docker is asked only the ownership check's reads (scripts/extra_stack.sh owned).
+    docker_calls = (calls.parent / "env.log").read_text().splitlines()
+    assert [c for c in docker_calls if _stray_call(c, "herd-x")] == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
 def test_each_stack_keeps_its_e2e_artifacts_and_load_stats_apart(tmp_path):
     """Two stacks' `test-e2e` and `test-load` runs never write to one directory:
     under STACK both default to a directory named after the stack; a value the
@@ -1148,9 +1188,11 @@ def test_every_default_port_is_under_the_smallest_base_so_stacks_are_disjoint():
 # logs, test-e2e (and _test-e2e-run, test-e2e-seeded's sub-make), test-e2e-stop,
 # migrate and migrate-<svc> through a bare `docker compose`, which takes the
 # exported COMPOSE_PROJECT_NAME and COMPOSE_FILE; gateway-url, the test suites,
-# and the seeds through the exported URLs (their test code's `docker compose` is
-# bare too). The test below proves it for each with a stub docker, and that every
-# other target is refused before Docker is asked anything.
+# the seeds (seed-manual's seedtools reads SEED_BASE_URL), and the manual's
+# screenshot targets (scripts/manual_shots.py reads E2E_HOST_BASE_URL) through the
+# exported URLs (their test code's `docker compose` is bare too; the seeds and the
+# screenshot tool call no docker at all). The test below proves it for each with a
+# stub docker, and that every other target is refused before Docker is asked anything.
 ALLOWED_UNDER_STACK = frozenset(
     {
         "stack-up",
@@ -1169,6 +1211,9 @@ ALLOWED_UNDER_STACK = frozenset(
         "seed",
         "seed-frr",
         "seed-nos",
+        "seed-manual",
+        "manual-screenshots",
+        "manual-screenshots-check",
         "migrate",
         *(f"migrate-{svc}" for svc in _makefile_value("DB_SERVICES").split()),
     }
