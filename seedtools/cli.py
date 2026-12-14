@@ -108,7 +108,7 @@ from .inventory import (
     get_or_create_device,
     get_or_create_template,
 )
-from .manual import STORY, ManualSeedRefused, Story, run_story
+from .manual import MANUAL_ACCOUNTS, STORY, ManualSeedRefused, Story, run_story
 from .nos_lab import seed_nos_lab
 from .pool import USER_POOL_SIZE, WAITS, BackgroundJob, SeedRequestError, failure_line
 from .timing import PhaseTimes
@@ -125,10 +125,15 @@ def connect() -> httpx.Client:
 
 
 def connect_account(username: str) -> httpx.Client:
-    """Build an httpx client signed in as one seeded account (`seedtools.catalog`)."""
-    account = next((a for a in SEED_USERS if a["username"] == username), None)
+    """Build an httpx client signed in as one seeded account (`seedtools.catalog`) or
+    one the manual's story creates (`seedtools.manual.MANUAL_ACCOUNTS`)."""
+    accounts = (*SEED_USERS, *MANUAL_ACCOUNTS)
+    account = next((a for a in accounts if a["username"] == username), None)
     if account is None:
-        raise ManualSeedRefused(f"{username} is not a seeded account (seedtools/catalog.py)")
+        raise ManualSeedRefused(
+            f"{username} is not a seeded account (seedtools/catalog.py) nor one the "
+            "manual's story creates (seedtools/manual.py)"
+        )
     client = httpx.Client(verify=False, timeout=30.0)
     token = login_as(client, account["email"], account["password"], username)
     client.headers["Authorization"] = f"Bearer {token}"

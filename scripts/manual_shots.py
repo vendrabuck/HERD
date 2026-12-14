@@ -17,17 +17,20 @@ Usage, from the repo root (or `make manual-screenshots`, `make manual-screenshot
 
 The stack's address is `E2E_HOST_BASE_URL` (the Makefile exports it from
 `HERD_GATEWAY_BIND`, `make gateway-url`), or `--base-url`. The stack must be seeded
-(`make seed`): every figure but a signed-out one signs in as a seeded account or the
-superadmin.
+(`make seed`): every figure but a signed-out one signs in as a seeded account, the
+superadmin, or an account the manual's story creates (`make seed-manual` registers it).
 
 A figure spec is one TOML file, `scripts/manual_shot_specs/<page>/<figure>.toml`; the
 figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. Keys:
 
 - `alt` (required): the image's alt text.
 - `user` (required): the account that signs in: `superadmin` (SUPERADMIN_EMAIL and
-  SUPERADMIN_PASSWORD from the environment or the repo-root `.env`), or a seeded
-  `adminN` or `userN` from `seedtools/catalog.py`, or `none` for a figure taken signed
-  out (the sign-in page: no account signs in, and the figure starts with no session).
+  SUPERADMIN_PASSWORD from the environment or the repo-root `.env`), a seeded `adminN`
+  or `userN` from `seedtools/catalog.py`, an account the manual's story creates
+  (`seedtools.manual.MANUAL_ACCOUNTS`, today `newcomer`, which `make seed-manual`
+  registers; its email and password come from there), or `none` for a figure taken
+  signed out (the sign-in page: no account signs in, and the figure starts with no
+  session).
   Each account signs in once per run; its session is reused for every figure it takes.
 - `route` (required): the path the browser opens first, such as `/reservations`.
 - `clip` (required): a Playwright selector for the one element the image shows.
@@ -376,18 +379,23 @@ def _route(where: str, value: object, key: str = "route") -> str:
 
 
 def check_user(where: str, user: object) -> str:
-    """The account name, when it is `superadmin` or a seeded adminN or userN."""
+    """The account name, when it is `superadmin`, a seeded adminN or userN, or an
+    account the manual's story creates (`seedtools.manual.MANUAL_ACCOUNTS`). The spec
+    parser takes `none` (SIGNED_OUT) before it calls this, so the refusal names it too."""
     from seedtools.catalog import NUM_ADMINS, NUM_USERS
+    from seedtools.manual import MANUAL_ACCOUNTS
 
+    story = [a["username"] for a in MANUAL_ACCOUNTS]
     if isinstance(user, str):
-        if user == "superadmin":
+        if user == "superadmin" or user in story:
             return user
         m = SEEDED_USER.match(user)
         if m and int(m.group(2)) <= (NUM_ADMINS if m.group(1) == "admin" else NUM_USERS):
             return user
     raise SpecError(
         f"{where}: user {user!r} is not a seeded account; use superadmin, "
-        f"admin1 to admin{NUM_ADMINS}, or user1 to user{NUM_USERS}"
+        f"admin1 to admin{NUM_ADMINS}, user1 to user{NUM_USERS}, one the manual's "
+        f"story creates ({', '.join(story)}), or {SIGNED_OUT} for a figure taken signed out"
     )
 
 
@@ -1069,11 +1077,14 @@ def credentials(user: str) -> tuple[str, str]:
             )
         return email, password
     from seedtools.catalog import SEED_USERS
+    from seedtools.manual import MANUAL_ACCOUNTS
 
-    for account in SEED_USERS:
+    for account in (*SEED_USERS, *MANUAL_ACCOUNTS):
         if account["username"] == user:
             return account["email"], account["password"]
-    raise ShotError(f"{user}: not in seedtools.catalog.SEED_USERS")
+    raise ShotError(
+        f"{user}: not in seedtools.catalog.SEED_USERS nor seedtools.manual.MANUAL_ACCOUNTS"
+    )
 
 
 # ---------------------------------------------------------------- the browser part

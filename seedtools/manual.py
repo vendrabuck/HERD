@@ -7,7 +7,8 @@ people in the manual's story would: one STORY of named pieces, each the data one
 figures need. Run it after `make seed` (it refuses a stack that is not seeded) and
 before `make manual-screenshots`.
 
-Pieces today:
+The pieces, in STORY order (`reservation-detail` first, so its device picks never
+change because another piece took a device):
 
 - `reservation-detail` (figure `user-reservations/detail-modal`): user2 holds an ACTIVE
   reservation, purpose "HA failover regression", purpose category `qa_regression`, two
@@ -22,12 +23,97 @@ Pieces today:
   its templates, DYN-REQ-9) and its login `manual-sample-hypervisor-login` in the
   secrets service. Each of those four is looked up by name and created only when
   absent, and none is ever removed, so a run that finds them and a usable sample
-  sends no write at all (its two sign-ins aside).
+  sends no write at all (its two sign-ins aside). One of those names that is not the
+  sample's (a driver of another kind, a login of another type or description, a
+  hypervisor of another type or endpoint, disabled, or outside Lab Bravo) is refused
+  before anything is built on it.
+- `sample-gear` (admin writes, permanent): the story's own simulated gear, every name
+  starting "Manual sample". The checked-in `drivers/mock_l3` and `drivers/mock_l1`,
+  uploaded as `Manual Sample Layer 3 Switch Driver` and `Manual Sample Layer 1 Switch
+  Driver`; a template on each; `Manual sample L3 switch` (ports eth1 to eth8, a config
+  version "Lab addressing" with its interfaces, virtual router, and routes), its eth1
+  and eth2 cabled to eth32 (a port the standard seed leaves free) of the first two
+  AVAILABLE routers user2 can see, by name, or of the routers its cables already
+  reach; `Manual sample patch switch` (non-exclusive, ports 0/0/1
+  to 0/0/8) whose device field `mock_fail_actions` is `connect_ports`, the mock
+  driver's documented failure knob, so every cross-connect on it is refused;
+  `Manual sample DUT 1` and `2` on the seeded `Helix HF-3300` template, each eth1
+  cabled to the patch switch and nothing else; and `Manual sample router` on the
+  seeded `Aerendir RTR-9000` template, polled every 60 s, with a config history written
+  as admin1: v1 "Baseline", v2 "Move to the test VLAN" (another description and VLAN),
+  v3 restored from v1. All five devices join Lab Bravo. Each object is looked up by
+  name (a config version by its description, v3 by `restored_from_id`) and created
+  only when absent; one of the sample's name that differs (a driver of another kind,
+  a template on another driver, a device on another template, address, sample field,
+  or poll interval, a cable port another connection holds) is refused, never changed.
+  On a device that matches, what a stopped run left out is completed: its ports, its
+  Lab Bravo membership, its cables, its config versions.
+- `story-topologies` (user2, permanent): "Spine-leaf" (the L3 switch, its two cabled
+  routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
+  edge; the switch's node carries routing intent, one route out of each uplink),
+  "HA failover pair" (the first two AVAILABLE load balancers by name, with an L1 and
+  an L2 edge, and the two sample firewalls, unlinked), and "VPC peering" (the first
+  AVAILABLE server). Every pick is among the devices user2 can see (Lab Bravo's on the
+  standard seed); the switches, which a non-admin's device listing leaves out
+  (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
+  listed row, whatever the listing's filter does), its name is the story's, and its
+  canvas has at least one node and every node id starts with TOPOLOGY_MARK, which the
+  story puts on the nodes it saves and the editor never gives a node it adds (a clone
+  of a story topology copies the nodes, mark included). A topology of user2's with a
+  story name and no mark, or with marked nodes and a node without the mark, is
+  refused before any piece writes to or books from it; another account's is never
+  named. A missing one is created under
+  `provisional_name` and given its marked canvas and its real name in one save, so a
+  run stopped between the two leaves a provisional name the next run finishes; a
+  marked one is never saved again. Before any booking, "HA failover pair" must still
+  hold both sample DUTs, "Spine-leaf" the L3 switch, and "VPC peering" must be one
+  node naming a server user2 can see (`story_canvas_refusal`).
+- `fork-story` (user2, the week rule below): user2 books "HA failover pair", purpose
+  FORK_PURPOSE, and live-edits the booking's fork: v1 is the activation snapshot; v2
+  adds an L1 link between the two sample firewalls, whose only path runs through the
+  refusing patch switch, so a real reconcile records that hop FAILED; v3 restores v1
+  and adds the link again (v3 carries the restore mark and the FAILED row stays); then
+  v2 is restored onto the draft and left unsaved. `fork_steps` reads how far a fork
+  got and runs only the missing steps; a fork whose history is no prefix of the story
+  is released and booked again. The run then waits, at most WIRING_WAIT_SECONDS, for
+  the wiring to hold an ACTIVE L1 row, an ACTIVE L2 row, and the FAILED L1 row on the
+  patch switch. That row's attempt count then grows with each wiring retry tick (one a
+  minute by default) until the retry cap parks it, about three minutes after the
+  drill's last reconcile, so capture the Wiring tab after that. Marker: owner user2,
+  the exact purpose, the HA topology.
+- `reservation-variety`: (a) user2 books "Spine-leaf", waits for ACTIVE and for
+  execution to apply its wiring, and releases it, once (the newest COMPLETED marked
+  booking is kept forever); (b) user2 books "VPC peering" three days out for one day,
+  PENDING, kept while it starts a day or more away, else cancelled (or released, once
+  it has started) and booked again; (c) user5 books the first two AVAILABLE storage
+  devices user2 can see for 7 days, the week rule. Marker of each: the owner, the exact
+  purpose, and the topology it was booked from (none for (c)).
+- `purpose-queue`: user8 and user11 book a server for an hour and release it, three
+  times, each purpose naming a category key (on the AI mock that key is the
+  suggestion), the third with an owner category that disagrees; admin1 asks Classify
+  now on each that has no suggestion. Then admin1 classifies, where needed, and
+  dismisses the suggestion of every other ended row of the queue's markers (what a
+  stopped run left) and of every ended row another piece's marker names, so of the
+  story's rows only the three wait in Purpose Review (a used stack's own ended rows
+  may wait there too). A queue row a reviewer dismissed is replaced by a new booking.
+  Marker: the owner, the exact purpose, no topology.
+- `notifications` (user2): extends the future booking's end by two hours once (its
+  end is one day after its start until then), which makes a "Reservation updated"
+  notification; marks read the oldest notification about one of user2's marked
+  bookings when none of those is read (every page of the bell is read); turns off
+  device health notifications when on.
+- `accounts-and-prefs`: `newcomer` (MANUAL_ACCOUNTS) signs in, or is registered when
+  its sign-in is refused with 401 (any other refusal stops the run), and must see no
+  device; the saved list settings: user2's
+  topologies filtered to Mine, admin2's topology search "Partial Mesh Gap", admin3's
+  inventory search naming a cabled seeded firewall, admin4's naming the sample
+  router, each written only when it differs.
 
-A later figure adds its data as another `Piece` in STORY (a finished reservation for an
-admin, notifications, report data): a function that takes the `Story` and returns its
-summary line, reusing `Story.account` (one sign-in per account per run) and the shared
-lookups here.
+Every piece follows the rules of the first: a marker, a time rule, a lookup before any
+create, no write to a row its marker does not name, every account signed in once per
+run (`Story.account`), every request judged by `pool.expect`. A run on a stack that
+holds the whole story sends no write at all; it signs in the superadmin and nine
+accounts.
 
 The reservation rule (`plan_detail_reservation`, pure, so it is unit-tested alone):
 
@@ -68,9 +154,14 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from .client import BASE, REPO_ROOT, fetch_all_items
+from .cabling import CREATED as CABLE_CREATED
+from .cabling import EXISTED as CABLE_EXISTED
+from .cabling import ensure_connection, listed_connections
+from .client import BASE, LISTING_MAX_PAGES, REPO_ROOT, fetch_all_items, listing_unended
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
+from .inventory import ensure_ports
 from .pool import SeedRequestError, expect
+from .topologies import build_canvas
 
 # -- the story's fixed names ----------------------------------------------------------
 
@@ -131,6 +222,8 @@ class Story:
     sleep: Callable[[float], None] | None = None
     _accounts: dict[str, httpx.Client] = field(default_factory=dict)
     _device_groups: dict[str, str] | None = None
+    _user_ids: dict[str, str] = field(default_factory=dict)
+    _cache: dict[str, object] = field(default_factory=dict)
 
     def clock(self) -> datetime:
         return (self.now or utc_now)()
@@ -144,11 +237,21 @@ class Story:
             try:
                 self._accounts[username] = self.connect_account(username)
             except SeedRequestError as exc:
-                raise ManualSeedRefused(
-                    f"{username} could not sign in ({exc.method} {exc.route} answered "
-                    f"{exc.status}); is the stack seeded? Run `make seed` first"
-                ) from None
+                raise ManualSeedRefused(sign_in_refusal(username, exc)) from None
         return self._accounts[username]
+
+    def user_id(self, username: str) -> str:
+        """The account's id, read once per run from `GET /auth/me` as that account."""
+        if username not in self._user_ids:
+            me = expect(self.account(username).get(f"{BASE}/auth/me"), {200}).json()
+            self._user_ids[username] = str(me["id"])
+        return self._user_ids[username]
+
+    def remember(self, key: str, compute: Callable[[], object]) -> object:
+        """A value computed once per run (a lookup two pieces share)."""
+        if key not in self._cache:
+            self._cache[key] = compute()
+        return self._cache[key]
 
     def device_group_id(self, name: str) -> str:
         if self._device_groups is None:
@@ -159,6 +262,21 @@ class Story:
                 f"the stack is not seeded: it has no device group {name!r}; run `make seed` first"
             )
         return self._device_groups[name]
+
+
+def sign_in_refusal(username: str, exc: SeedRequestError) -> str:
+    """The sentence for a refused sign-in, worded by its status: a 401 asks whether the
+    stack is seeded, a 429 says the stack's sign-in allowance is spent, anything else
+    points at the auth service's log; never the stack's own text."""
+    head = f"{username} could not sign in ({exc.method} {exc.route} answered {exc.status})"
+    if exc.status == 401:
+        return f"{head}; is the stack seeded? Run `make seed` first"
+    if exc.status == 429:
+        return (
+            f"{head}; the stack's sign-in allowance for this address is spent "
+            "(IAM-LOGIN-7), so wait a minute and run again"
+        )
+    return f"{head}; see the auth service's log"
 
 
 @dataclass(frozen=True)
@@ -196,9 +314,10 @@ def ensure_dynamic_template(story: Story) -> str:
 
     Each of the four objects (the driver, the hypervisor's login, the hypervisor, the
     template) is looked up by name first and created only when absent, so a run that
-    finds them all sends no write. An existing hypervisor of that name that is disabled
-    or not in Lab Bravo, or an existing `client-vm` that is not a dynamic template on
-    it, is refused, never changed.
+    finds them all sends no write. An existing driver of that name of another kind, a
+    login of another type or description, a hypervisor of another type or endpoint,
+    disabled, or not in Lab Bravo, or a `client-vm` that is not a dynamic template on
+    it, is refused, never changed, before anything is built on it.
     """
     client = story.admin
     bravo = story.device_group_id(DEVICE_GROUP)
@@ -245,26 +364,29 @@ def ensure_dynamic_template(story: Story) -> str:
 
 
 def _ensure_driver(client: httpx.Client) -> str:
-    listing = fetch_all_items(client, f"{BASE}/inventory/drivers")
-    found = next((d for d in listing if d["name"] == HV_DRIVER_NAME), None)
-    if found is not None:
-        print(f"  Exists driver: {HV_DRIVER_NAME} ({found['id']})")
-        return found["id"]
-    zip_bytes = _make_driver_zip_from_dir(HV_DRIVER_DIR)
-    return get_or_create_driver(client, HV_DRIVER_NAME, "Hypervisor", zip_bytes=zip_bytes)
+    return _ensure_package_driver(client, HV_DRIVER_NAME, "Hypervisor", HV_DRIVER_DIR)
+
+
+HV_LOGIN_DESCRIPTION = "Login for the manual's sample mock hypervisor (no real host)"
 
 
 def _ensure_hypervisor_login(client: httpx.Client) -> str:
     listed = expect(client.get(f"{BASE}/secrets/secrets"), {200}).json()
     found = next((s for s in listed if s["name"] == HV_LOGIN_NAME), None)
     if found is not None:
+        if found.get("type") != "password" or found.get("description") != HV_LOGIN_DESCRIPTION:
+            raise ManualSeedRefused(
+                f"a secret named {HV_LOGIN_NAME!r} exists and is not the sample's login "
+                "(another type or description); seed-manual builds only on a login it "
+                "created, so rename or remove that secret"
+            )
         print(f"  Exists hypervisor login: {HV_LOGIN_NAME}")
         return found["id"]
     # A throwaway login for a hypervisor that does not exist; the mock recipe ignores it.
     body = {
         "name": HV_LOGIN_NAME,
         "type": "password",
-        "description": "Login for the manual's sample mock hypervisor (no real host)",
+        "description": HV_LOGIN_DESCRIPTION,
         "data": {"username": "manual-sample", "password": "manual-sample-mock"},
     }
     created = expect(client.post(f"{BASE}/secrets/secrets", json=body), {201}).json()
@@ -276,6 +398,12 @@ def _ensure_hypervisor(client: httpx.Client, login_id: str, group_id: str) -> di
     listing = fetch_all_items(client, f"{BASE}/inventory/hypervisors")
     found = next((h for h in listing if h["name"] == HYPERVISOR_NAME), None)
     if found is not None:
+        if found.get("hypervisor_type") != "mock" or found.get("endpoint") != HYPERVISOR_ENDPOINT:
+            raise ManualSeedRefused(
+                f"the hypervisor {HYPERVISOR_NAME!r} exists and is not the sample's mock "
+                f"(another type or endpoint); seed-manual builds only on a hypervisor it "
+                "created, so rename or remove that hypervisor"
+            )
         if not found.get("enabled") or str(found.get("device_group_id")) != str(group_id):
             raise ManualSeedRefused(
                 f"the hypervisor {HYPERVISOR_NAME!r} is disabled or not in {DEVICE_GROUP!r}, "
@@ -337,7 +465,13 @@ def plan_detail_reservation(
     reservations: list[dict], owner_id: str, template_id: str, now: datetime
 ) -> Plan:
     """The time rule over the owner's reservations; rows not marked are never named."""
-    marked = [r for r in reservations if is_marked(r, owner_id, template_id)]
+    return plan_week([r for r in reservations if is_marked(r, owner_id, template_id)], now)
+
+
+def plan_week(marked: list[dict], now: datetime) -> Plan:
+    """The week-long time rule over rows a piece's marker named: keep the newest-start
+    ACTIVE one with at least REUSE_MIN_REMAINING left; release the other ACTIVE ones;
+    cancel PENDING and PENDING_PROVISION ones; leave ended ones alone."""
     live = [r for r in marked if r.get("status") in LIVE]
     usable = [
         r
@@ -384,21 +518,14 @@ def pick_devices(devices: list[dict]) -> list[str]:
 def seed_reservation_detail(story: Story) -> str:
     """The `reservation-detail` piece; returns its summary line."""
     template_id = ensure_dynamic_template(story)
+    story.remember("client-vm", lambda: template_id)
     client = story.account(STORY_OWNER)
-    owner_id = expect(client.get(f"{BASE}/auth/me"), {200}).json()["id"]
+    owner_id = story.user_id(STORY_OWNER)
     rows = fetch_all_items(client, f"{BASE}/reservations/")
     now = story.clock()
     plan = plan_detail_reservation(rows, owner_id, template_id, now)
 
-    ended = []
-    for r in plan.release:
-        expect(client.put(f"{BASE}/reservations/{r['id']}/release"), {200})
-        print(f"  Released reservation {_short(r)} (ends within {REUSE_MIN_REMAINING.days} day)")
-        ended.append(r)
-    for r in plan.cancel:
-        expect(client.delete(f"{BASE}/reservations/{r['id']}"), {204})
-        print(f"  Cancelled reservation {_short(r)} (left {r['status']} by an earlier run)")
-        ended.append(r)
+    ended = apply_week(story, STORY_OWNER, plan)
 
     if plan.reuse is not None:
         reservation = plan.reuse
@@ -438,25 +565,26 @@ def _book(story: Story, client: httpx.Client, template_id: str, now: datetime) -
     return _wait_for_active(story, client, created)
 
 
-def booking_refusal(exc: SeedRequestError, response: httpx.Response, body: dict) -> str:
+def booking_refusal(
+    exc: SeedRequestError, response: httpx.Response, body: dict, what: str = "the sample"
+) -> str:
     """The sentence for a refused booking, by its status. A 422 names the fields the
     stack refused, but only names this module sent (the keys of `body`), never the
-    stack's own text."""
+    stack's own text. `what` names the booking (`the sample` for reservation-detail)."""
+    category = body.get("purpose_category") or CATEGORY
     head = (
-        f"booking the sample reservation was refused ({exc.method} {exc.route} answered "
-        f"{exc.status})"
+        f"booking {what} reservation was refused ({exc.method} {exc.route} answered {exc.status})"
     )
     if exc.status == 409:
-        return (
-            f"{head}; a chosen device may be booked by someone else within the next "
-            f"{WINDOW.days} days"
-        )
+        days = (parse_time(body["end_time"]) - parse_time(body["start_time"])).days
+        when = f"within the next {days} days" if days > 1 else "in the booking's window"
+        return f"{head}; a chosen device may be booked by someone else {when}"
     if exc.status == 422:
         fields = invalid_fields(response, body)
         where = f" in {', '.join(fields)}" if fields else ""
         return (
             f"{head}; the stack found the request invalid{where}: the start time may be "
-            f"behind the stack's clock, or the purpose category {CATEGORY!r} may be missing "
+            f"behind the stack's clock, or the purpose category {category!r} may be missing "
             "from its taxonomy"
         )
     return f"{head}; see the reservations service's log"
@@ -486,10 +614,14 @@ def _wait_for_active(story: Story, client: httpx.Client, reservation: dict) -> d
     waited = 0.0
     while reservation["status"] != "ACTIVE":
         if reservation["status"] in ("FAILED", "CANCELLED", "COMPLETED"):
+            why = (
+                "its dynamic instances were not provisioned (see the execution service's log)"
+                if reservation.get("dynamic_requests")
+                else "see the reservations service's log"
+            )
             raise ManualSeedRefused(
                 f"reservation {_short(reservation)} ended {reservation['status']} instead of "
-                "turning ACTIVE; its dynamic instances were not provisioned (see the "
-                "execution service's log)"
+                f"turning ACTIVE; {why}"
             )
         if waited >= PROVISION_WAIT_SECONDS:
             raise ManualSeedRefused(
@@ -522,6 +654,1458 @@ def _complete(client: httpx.Client, reservation: dict) -> dict:
     return reservation
 
 
+# -- sample-gear: the story's own simulated gear (permanent, admin writes) -------------
+
+L3_DRIVER_NAME = "Manual Sample Layer 3 Switch Driver"
+L3_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "mock_l3")
+L1_DRIVER_NAME = "Manual Sample Layer 1 Switch Driver"
+L1_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "mock_l1")
+L3_TEMPLATE_NAME = "Manual sample L3 switch"
+PATCH_TEMPLATE_NAME = "Manual sample patch switch"
+L3_SWITCH_NAME = "Manual sample L3 switch"
+PATCH_SWITCH_NAME = "Manual sample patch switch"
+DUT_NAMES = ("Manual sample DUT 1", "Manual sample DUT 2")
+CONFIG_DEVICE_NAME = "Manual sample router"
+# Seeded templates (seedtools/catalog.py) the sample devices are made on.
+DUT_TEMPLATE_NAME = "Helix HF-3300"
+CONFIG_TEMPLATE_NAME = "Aerendir RTR-9000"
+PORT_TEMPLATE_NAME = "1Gb Copper"
+# The mock L1 driver's documented failure knob (drivers/mock_l1/driver.py): a
+# device field `mock_fail_actions` arrives as HERD_mock_fail_actions, and every
+# action it names answers success=False. The patch switch refuses every cross-connect.
+FAIL_KNOB = "mock_fail_actions"
+FAIL_ACTIONS = "connect_ports"
+GEAR_POLL_SECONDS = 60
+# Each device's ports: the switches and DUTs get eth1 to eth8, the patch switch the
+# seeded L1 switches' backplane names on slot 0.
+L3_SWITCH_PORTS = ("eth", 8)
+DUT_PORTS = ("eth", 8)
+PATCH_PORTS = ("0/0/", 8)
+# The L3 switch's two uplinks go to the first two Lab Bravo routers by name, on a
+# port the standard seed leaves free (it cables eth1 to eth7 of every DUT).
+ROUTER_PATTERN = re.compile(r"^[A-Z]+-RTR - ")
+UPLINK_ROUTER_PORT = "eth32"
+L3_UPLINKS = ("eth1", "eth2")
+# The patch switch: each DUT's eth1 lands on one of its ports, and nothing else does.
+PATCH_CABLES = ((DUT_NAMES[0], "eth1", "0/0/1"), (DUT_NAMES[1], "eth1", "0/0/2"))
+
+L3_CONFIG_DESCRIPTION = "Lab addressing"
+L3_CONFIG = {
+    "interfaces": [
+        {"name": "eth1", "ip": "10.20.1.1/30", "zone": "trust"},
+        {"name": "eth2", "ip": "10.20.2.1/30", "zone": "trust"},
+    ],
+    "virtual_routers": [{"name": "default", "interfaces": ["eth1", "eth2"]}],
+    "routes": [
+        {"destination": "10.30.1.0/24", "next_hop": "10.20.1.2", "interface": "eth1"},
+        {"destination": "10.30.2.0/24", "next_hop": "10.20.2.2", "interface": "eth2"},
+    ],
+    "description": "Spine for the manual's spine-leaf sample",
+}
+# The config device's history (admin-health-config): v1, v2 changing the description
+# and the VLAN, v3 restored from v1 (the restore route names it "Restored from v1").
+CONFIG_AUTHOR = "admin1"
+CONFIG_V1 = ("Baseline", {"hostname": "lab-edge-1", "vlan": 100, "description": "Lab edge router"})
+CONFIG_V2 = (
+    "Move to the test VLAN",
+    {"hostname": "lab-edge-1", "vlan": 120, "description": "Lab edge router, test VLAN"},
+)
+
+GEAR_SECTIONS = [
+    {
+        "name": "Network",
+        "fields": [
+            {"key": "ip", "label": "IP Address", "type": "string", "required": True},
+            {"key": "login", "label": "Login", "type": "string", "required": True},
+            {"key": "password", "label": "Password", "type": "password", "required": True},
+        ],
+    }
+]
+PATCH_SECTIONS = GEAR_SECTIONS + [
+    {
+        "name": "Simulation",
+        "fields": [
+            {
+                "key": FAIL_KNOB,
+                "label": "Refused actions (mock driver)",
+                "type": "string",
+                "required": False,
+            }
+        ],
+    }
+]
+
+
+def _by_name(items: list[dict], name: str) -> dict | None:
+    return next((i for i in items if i.get("name") == name), None)
+
+
+def _ensure_package_driver(client: httpx.Client, name: str, kind: str, package: str) -> str:
+    """A checked-in driver package uploaded under `name`, looked up first."""
+    found = _by_name(fetch_all_items(client, f"{BASE}/inventory/drivers"), name)
+    if found is not None:
+        if found.get("connection_type") != kind:
+            raise ManualSeedRefused(
+                f"a driver named {name!r} exists and is not a {kind} driver; seed-manual "
+                "uses only a driver it uploaded, so rename or remove that driver"
+            )
+        print(f"  Exists driver: {name}")
+        return found["id"]
+    if not all(
+        os.path.isfile(os.path.join(package, f)) for f in ("driver.py", "driver_metadata.json")
+    ):
+        raise ManualSeedRefused(f"the driver package {package} is not in this checkout")
+    return get_or_create_driver(client, name, kind, zip_bytes=_make_driver_zip_from_dir(package))
+
+
+def _ensure_template(client: httpx.Client, templates: list[dict], body: dict) -> str:
+    """A device template looked up by name; created when absent. An existing one on
+    another driver is refused, never changed."""
+    found = _by_name(templates, body["name"])
+    if found is not None:
+        if str(found.get("driver_id")) != str(body["driver_id"]):
+            raise ManualSeedRefused(
+                f"a template named {body['name']!r} exists on another driver; seed-manual "
+                "uses only a template it created, so rename or remove that template"
+            )
+        print(f"  Exists template: {body['name']}")
+        return found["id"]
+    created = expect(client.post(f"{BASE}/inventory/templates", json=body), {201}).json()
+    print(f"  Created template: {body['name']}")
+    templates.append(created)
+    return created["id"]
+
+
+def _ensure_gear_device(
+    client: httpx.Client, devices: list[dict], name: str, template_id: str, extra: dict
+) -> dict:
+    """A sample device looked up by name; created when absent. One that exists on
+    another template, or whose address, other sample fields, or poll interval differ
+    from the sample's, is refused, never changed."""
+    field_data = {"ip": extra.get("ip", "192.0.2.200"), "login": "admin", "password": "admin123"}
+    field_data.update(extra.get("fields", {}))
+    poll = extra.get("poll_interval_seconds")
+    found = _by_name(devices, name)
+    if found is not None:
+        marked = {"ip": field_data["ip"], **extra.get("fields", {})}
+        same_fields = all((found.get("field_data") or {}).get(k) == v for k, v in marked.items())
+        if (
+            str(found.get("template_id")) != str(template_id)
+            or not same_fields
+            or (poll is not None and found.get("poll_interval_seconds") != poll)
+        ):
+            raise ManualSeedRefused(
+                f"the device {name!r} exists and is not the sample's (another template, "
+                "field, or poll interval); seed-manual changes no device, so remove it and "
+                "run again"
+            )
+        print(f"  Exists device: {name}")
+        return found
+    body: dict = {
+        "name": name,
+        "template_id": template_id,
+        "topology_type": "PHYSICAL",
+        "field_data": field_data,
+    }
+    if poll is not None:
+        body["poll_interval_seconds"] = poll
+    created = expect(client.post(f"{BASE}/inventory/devices", json=body), {201}).json()
+    print(f"  Created device: {name}")
+    devices.append(created)
+    return created
+
+
+def _template_id(templates: list[dict], name: str) -> str:
+    found = _by_name(templates, name)
+    if found is None:
+        raise ManualSeedRefused(
+            f"the stack is not seeded: it has no template {name!r}; run `make seed` first"
+        )
+    return found["id"]
+
+
+def visible_devices(story: Story) -> list[dict]:
+    """Every device the story's owner can see, read once per run."""
+    return story.remember(
+        "visible-devices",
+        lambda: fetch_all_items(story.account(STORY_OWNER), f"{BASE}/inventory/devices"),
+    )
+
+
+def first_by_name(
+    devices: list[dict], pattern: re.Pattern, count: int, what: str, exclude=()
+) -> list[dict]:
+    """The first `count` AVAILABLE physical devices whose names match, by name."""
+    found = sorted(
+        (
+            d
+            for d in devices
+            if pattern.match(d.get("name") or "")
+            and d.get("status") == "AVAILABLE"
+            and d.get("topology_type", "PHYSICAL") == "PHYSICAL"
+            and d["id"] not in exclude
+        ),
+        key=lambda d: d["name"],
+    )[:count]
+    if len(found) < count:
+        raise ManualSeedRefused(
+            f"{STORY_OWNER} can see {len(found)} AVAILABLE {what}(s) and the story needs "
+            f"{count}; is the stack seeded, or are they all reserved?"
+        )
+    return found
+
+
+def seed_sample_gear(story: Story) -> str:
+    """The `sample-gear` piece; returns its summary line."""
+    client = story.admin
+    bravo = story.device_group_id(DEVICE_GROUP)
+    l3_driver = _ensure_package_driver(client, L3_DRIVER_NAME, "Layer 3 Switch", L3_DRIVER_DIR)
+    l1_driver = _ensure_package_driver(client, L1_DRIVER_NAME, "Layer 1 Switch", L1_DRIVER_DIR)
+    templates = fetch_all_items(client, f"{BASE}/inventory/templates")
+    dut_template = _template_id(templates, DUT_TEMPLATE_NAME)
+    config_template = _template_id(templates, CONFIG_TEMPLATE_NAME)
+    port_template = _template_id(templates, PORT_TEMPLATE_NAME)
+    l3_template = _ensure_template(
+        client,
+        templates,
+        {
+            "name": L3_TEMPLATE_NAME,
+            "template_type": "device",
+            "description": "A simulated Layer 3 switch (the manual's sample gear)",
+            "sections": GEAR_SECTIONS,
+            "driver_id": l3_driver,
+            "vendor": "Generic",
+            "model": "L3-Switch-8",
+        },
+    )
+    patch_template = _ensure_template(
+        client,
+        templates,
+        {
+            "name": PATCH_TEMPLATE_NAME,
+            "template_type": "device",
+            "description": "A simulated Layer 1 patch switch (the manual's sample gear)",
+            "sections": PATCH_SECTIONS,
+            "driver_id": l1_driver,
+            "exclusive": False,
+            "vendor": "Generic",
+            "model": "L1-Patch-8",
+        },
+    )
+
+    devices = fetch_all_items(client, f"{BASE}/inventory/devices")
+    l3 = _ensure_gear_device(client, devices, L3_SWITCH_NAME, l3_template, {"ip": "192.0.2.201"})
+    patch = _ensure_gear_device(
+        client,
+        devices,
+        PATCH_SWITCH_NAME,
+        patch_template,
+        {"ip": "192.0.2.202", "fields": {FAIL_KNOB: FAIL_ACTIONS}},
+    )
+    duts = [
+        _ensure_gear_device(client, devices, name, dut_template, {"ip": f"192.0.2.{203 + i}"})
+        for i, name in enumerate(DUT_NAMES)
+    ]
+    router = _ensure_gear_device(
+        client,
+        devices,
+        CONFIG_DEVICE_NAME,
+        config_template,
+        {"ip": "192.0.2.210", "poll_interval_seconds": GEAR_POLL_SECONDS},
+    )
+    gear = [l3, patch, *duts, router]
+
+    ports = 0
+    for device, (prefix, count) in [
+        (l3, L3_SWITCH_PORTS),
+        (patch, PATCH_PORTS),
+        (duts[0], DUT_PORTS),
+        (duts[1], DUT_PORTS),
+    ]:
+        ports += ensure_ports(client, device["id"], port_template, [(prefix, count)])
+    if ports:
+        print(f"  Created {ports} port(s)")
+
+    group = expect(client.get(f"{BASE}/inventory/device-groups/{bravo}"), {200}).json()
+    members = {str(m["device_id"]) for m in group.get("devices", [])}
+    missing = [d["id"] for d in gear if str(d["id"]) not in members]
+    if missing:
+        expect(
+            client.post(
+                f"{BASE}/inventory/device-groups/{bravo}/devices/bulk",
+                json={"device_ids": missing},
+            ),
+            {200},
+        )
+        print(f"  Added {len(missing)} device(s) to {DEVICE_GROUP}")
+
+    by_name = {d["name"]: d for d in gear}
+    cables = [
+        (by_name[dut]["id"], port, patch["id"], patch_port)
+        for dut, port, patch_port in PATCH_CABLES
+    ]
+    cables += [
+        (l3["id"], uplink, r["id"], UPLINK_ROUTER_PORT)
+        for uplink, r in zip(L3_UPLINKS, uplink_routers(story, l3["id"]))
+    ]
+    made = 0
+    for a, port_a, b, port_b in cables:
+        outcome = ensure_connection(client, a, port_a, b, port_b)
+        if outcome == CABLE_CREATED:
+            made += 1
+        elif outcome != CABLE_EXISTED:
+            raise ManualSeedRefused(
+                f"the sample cable {port_a} to {port_b} was not made: {outcome}; seed-manual "
+                "changes no cable it did not make"
+            )
+    if made:
+        print(f"  Created {made} cable(s)")
+
+    versions = _ensure_l3_config(client, l3["id"]) + _ensure_config_history(story, router["id"])
+    return (
+        f"{len(gear)} devices ({L3_SWITCH_NAME}, {PATCH_SWITCH_NAME} refusing "
+        f"{FAIL_ACTIONS}, {len(duts)} DUTs, {CONFIG_DEVICE_NAME}), {len(cables)} cables, "
+        f"{versions} config version(s) written now"
+    )
+
+
+def uplink_routers(story: Story, l3_id: str) -> list[dict]:
+    """The two routers the L3 switch's uplinks go to: the ones its listed cables
+    already reach, by its port order, else the first two AVAILABLE Lab Bravo routers
+    the story's owner can see, by name."""
+    devices = {d["id"]: d for d in visible_devices(story)}
+    listed = listed_connections(story.admin, l3_id)
+    chosen = []
+    for uplink in L3_UPLINKS:
+        for c in listed:
+            for mine, port, other in (
+                ("device_a_id", "port_a", "device_b_id"),
+                ("device_b_id", "port_b", "device_a_id"),
+            ):
+                if str(c[mine]) == str(l3_id) and c[port] == uplink and str(c[other]) in devices:
+                    chosen.append(devices[str(c[other])])
+    if len(chosen) == len(L3_UPLINKS):
+        return chosen
+    return first_by_name(list(devices.values()), ROUTER_PATTERN, len(L3_UPLINKS), "router")
+
+
+def _config_versions(client: httpx.Client, device_id: str) -> list[dict]:
+    url = f"{BASE}/inventory/devices/{device_id}/config-versions"
+    return fetch_all_items(client, url)
+
+
+def _ensure_l3_config(client: httpx.Client, l3_id: str) -> int:
+    """The L3 switch's addressing, one config version found by its description."""
+    if any(v.get("description") == L3_CONFIG_DESCRIPTION for v in _config_versions(client, l3_id)):
+        return 0
+    body = {"config": L3_CONFIG, "description": L3_CONFIG_DESCRIPTION}
+    expect(client.post(f"{BASE}/inventory/devices/{l3_id}/config-versions", json=body), {201})
+    print(f"  Created config version of {L3_SWITCH_NAME}: {L3_CONFIG_DESCRIPTION}")
+    return 1
+
+
+def _ensure_config_history(story: Story, device_id: str) -> int:
+    """v1 and v2 found by their descriptions, v3 by its `restored_from_id` naming v1;
+    each written as admin1 only when missing, in order."""
+    client = story.account(CONFIG_AUTHOR)
+    url = f"{BASE}/inventory/devices/{device_id}/config-versions"
+    versions = _config_versions(client, device_id)
+    written = 0
+    found = {}
+    for description, config in (CONFIG_V1, CONFIG_V2):
+        match = [v for v in versions if v.get("description") == description]
+        if match:
+            found[description] = min(match, key=lambda v: v["version_number"])
+            continue
+        body = {"config": config, "description": description}
+        found[description] = expect(client.post(url, json=body), {201}).json()
+        print(f"  Created config version of {CONFIG_DEVICE_NAME}: {description}")
+        written += 1
+    v1 = found[CONFIG_V1[0]]
+    if not any(str(v.get("restored_from_id")) == str(v1["id"]) for v in versions):
+        expect(client.post(f"{url}/{v1['id']}/restore", json={}), {201})
+        print(f"  Restored {CONFIG_DEVICE_NAME}'s config from v{v1['version_number']}")
+        written += 1
+    return written
+
+
+# -- story-topologies: user2's three topologies (permanent) ----------------------------
+
+TOPO_SPINE = "Spine-leaf"
+TOPO_HA = "HA failover pair"
+TOPO_VPC = "VPC peering"
+STORY_TOPOLOGIES = (TOPO_SPINE, TOPO_HA, TOPO_VPC)
+LB_PATTERN = re.compile(r"^[A-Z]+-LB - ")
+SRV_PATTERN = re.compile(r"^[A-Z]+-SRV - ")
+# The L3 switch's routing intent on the Spine-leaf canvas (the Routing panel): one
+# route out of each uplink, each next hop inside its interface's subnet, each in the
+# virtual router its interface is bound to (L3_CONFIG).
+SPINE_ROUTES = [
+    {
+        "destination": "10.30.1.0/24",
+        "next_hop": "10.20.1.2",
+        "interface": "eth1",
+        "virtual_router": "default",
+    },
+    {
+        "destination": "10.30.2.0/24",
+        "next_hop": "10.20.2.2",
+        "interface": "eth2",
+        "virtual_router": "default",
+    },
+]
+TOPOLOGY_DESCRIPTIONS = {
+    TOPO_SPINE: "A spine switch with two routed leaves (the manual's sample)",
+    TOPO_HA: "Two load balancers in an HA pair, two firewalls on the patch switch",
+    TOPO_VPC: "One server for a VPC peering test",
+}
+
+
+# The story's mark on a topology: every node id of its canvas starts with it (the
+# editor names the nodes it adds otherwise), the way FAILOVER_EDGE_ID marks the drill's
+# link. A topology is the story's only when user2 owns it, its name is a story name,
+# and its canvas has at least one node and every node carries the mark.
+TOPOLOGY_MARK = "manual-sample-"
+
+
+def provisional_name(name: str) -> str:
+    """The name a story topology is created under; the canvas save renames it in the
+    same request, so a run stopped between the two leaves a name no person types by
+    accident, and the next run finishes that topology."""
+    return f"{name} (manual sample, being made)"
+
+
+def is_story_canvas(canvas: dict | None) -> bool:
+    """True when the canvas has at least one node and every node id carries
+    TOPOLOGY_MARK."""
+    nodes = (canvas or {}).get("nodes") or []
+    return bool(nodes) and all(str(n.get("id", "")).startswith(TOPOLOGY_MARK) for n in nodes)
+
+
+def marked_canvas(canvas: dict) -> dict:
+    """`canvas` with TOPOLOGY_MARK put before every node id (and every edge's ends)."""
+    ids = {n["id"]: f"{TOPOLOGY_MARK}{n['id']}" for n in canvas.get("nodes") or []}
+    nodes = [{**n, "id": ids[n["id"]]} for n in canvas.get("nodes") or []]
+    edges = [
+        {**e, "source": ids[e["source"]], "target": ids[e["target"]]}
+        for e in canvas.get("edges") or []
+    ]
+    return {**canvas, "nodes": nodes, "edges": edges}
+
+
+def _owner_topologies(story: Story) -> list[dict]:
+    """The story owner's own topologies, oldest first, read once per run. Another
+    account's topology is never named, whatever the listing's `owner` filter does."""
+
+    def read() -> list[dict]:
+        owner = story.user_id(STORY_OWNER)
+        listing = fetch_all_items(
+            story.account(STORY_OWNER), f"{BASE}/cabling/topologies", params={"owner": "mine"}
+        )
+        mine = [t for t in listing if str(t.get("created_by")) == owner]
+        return sorted(mine, key=lambda t: (t.get("created_at") or "", str(t["id"])))
+
+    return story.remember("owner-topologies", read)
+
+
+def _topology_detail(story: Story, topology_id: str) -> dict:
+    client = story.account(STORY_OWNER)
+    return expect(client.get(f"{BASE}/cabling/topologies/{topology_id}"), {200}).json()
+
+
+def own_topologies(story: Story) -> dict[str, dict]:
+    """The story's topologies by name, each read with its canvas (the oldest of a name
+    when there are several). Refused when the story owner holds a topology of a story
+    name whose canvas does not carry the story's mark (`is_story_canvas`): the story
+    books, edits, and builds on no topology it cannot prove it made."""
+    found: dict[str, dict] = {}
+    for t in _owner_topologies(story):
+        if t["name"] not in STORY_TOPOLOGIES:
+            continue
+        detail = _topology_detail(story, t["id"])
+        canvas = detail.get("canvas_data")
+        if is_story_canvas(canvas):
+            found.setdefault(t["name"], detail)
+            continue
+        nodes = (canvas or {}).get("nodes") or []
+        if any(str(n.get("id", "")).startswith(TOPOLOGY_MARK) for n in nodes):
+            raise ManualSeedRefused(
+                f"{STORY_OWNER}'s topology {t['name']!r} has nodes with the story's "
+                f"{TOPOLOGY_MARK!r} mark and a node without it, which the story never saves "
+                "(an edit in the editor adds one); seed-manual books and builds only on a "
+                "canvas that is wholly the story's, so rename or delete that topology and "
+                "run again (the story-topologies piece makes it anew)"
+            )
+        raise ManualSeedRefused(
+            f"{STORY_OWNER} has a topology {t['name']!r} the story did not make (its "
+            f"canvas is empty or no node of it carries the {TOPOLOGY_MARK!r} mark); "
+            "seed-manual books, edits, and builds on no topology it did not make, so "
+            "rename or delete that topology and run again"
+        )
+    return found
+
+
+def _gear(story: Story) -> dict[str, dict]:
+    """The sample gear by name, read once per run as the superadmin (a non-admin's
+    device listing holds Management devices only, INV-VIS-4, so user2's would miss
+    the switches); refused when a piece of it is missing."""
+    names = (L3_SWITCH_NAME, PATCH_SWITCH_NAME, *DUT_NAMES)
+
+    def read() -> dict[str, dict]:
+        listing = fetch_all_items(story.admin, f"{BASE}/inventory/devices")
+        return {d["name"]: d for d in listing if d.get("name") in names}
+
+    devices = story.remember("gear", read)
+    missing = [n for n in names if n not in devices]
+    if missing:
+        raise ManualSeedRefused(
+            f"the stack has no {', '.join(missing)}; run the sample-gear piece first"
+        )
+    return devices
+
+
+def story_canvases(story: Story) -> dict[str, dict]:
+    """The canvas each story topology gets when it has none: pure picks over the
+    devices the owner can see (see `seed_story_topologies`)."""
+    devices = _gear(story)
+    l3 = devices[L3_SWITCH_NAME]
+    leaves = uplink_routers(story, l3["id"])
+    taken = {d["id"] for d in leaves}
+    more = first_by_name(visible_devices(story), ROUTER_PATTERN, 2, "router", exclude=taken)
+    pair = first_by_name(visible_devices(story), LB_PATTERN, 2, "load balancer")
+    server = first_by_name(visible_devices(story), SRV_PATTERN, 1, "server")
+    lookup = {d["id"]: d for d in [*visible_devices(story), *devices.values()]}
+    spine = build_canvas(
+        [l3["id"], leaves[0]["id"], leaves[1]["id"], more[0]["id"], more[1]["id"]],
+        [(0, 1, "L3"), (0, 2, "L3"), (1, 3, "L1"), (2, 4, "L2")],
+        lookup,
+    )
+    spine["nodes"][0]["data"]["l3"] = {"routes": SPINE_ROUTES}
+    duts = [devices[n]["id"] for n in DUT_NAMES]
+    ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], [(0, 1, "L1"), (0, 1, "L2")], lookup)
+    vpc = build_canvas([server[0]["id"]], [], lookup)
+    return {
+        name: marked_canvas(c) for name, c in ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc))
+    }
+
+
+def canvas_device_ids(canvas: dict | None) -> list[str]:
+    """The device ids a canvas's nodes name, in node order, each once."""
+    ids: list[str] = []
+    for node in (canvas or {}).get("nodes") or []:
+        device = ((node.get("data") or {}).get("device") or {}).get("id")
+        if device and device not in ids:
+            ids.append(str(device))
+    return ids
+
+
+def seed_story_topologies(story: Story) -> str:
+    """The `story-topologies` piece; returns its summary line.
+
+    Each of the three is found among user2's own topologies by its name and the
+    story's mark (`own_topologies`, which refuses an unmarked one of a story name).
+    One that is missing is created as user2 under its provisional name and then given
+    its marked canvas and its real name in one save; a topology of the provisional
+    name with no canvas, which a stopped run left, is finished the same way. A found
+    one is never saved again, and its canvas must hold the story's devices
+    (`story_canvas_refusal`)."""
+    client = story.account(STORY_OWNER)
+    found = own_topologies(story)
+    canvases: dict[str, dict] | None = None
+    created = filled = 0
+    for name in STORY_TOPOLOGIES:
+        if name in found:
+            print(f"  Exists topology: {name}")
+            story_canvas_refusal(story, name, found[name])
+            continue
+        topology = None
+        for t in _owner_topologies(story):
+            if t["name"] == provisional_name(name):
+                detail = _topology_detail(story, t["id"])
+                if not (detail.get("canvas_data") or {}).get("nodes"):
+                    topology = detail
+                    print(f"  Finishing topology: {name} (a stopped run's)")
+                    break
+        if topology is None:
+            body = {"name": provisional_name(name)}
+            topology = expect(client.post(f"{BASE}/cabling/topologies", json=body), {201}).json()
+            print(f"  Created topology: {name}")
+            created += 1
+        canvases = canvases or story_canvases(story)
+        body = {
+            "name": name,
+            "canvas_data": canvases[name],
+            "description": TOPOLOGY_DESCRIPTIONS[name],
+            "expected_revision": topology["revision"],
+        }
+        url = f"{BASE}/cabling/topologies/{topology['id']}"
+        found[name] = expect(client.put(url, json=body), {200}).json()
+        print(f"  Saved the canvas of {name}")
+        filled += 1
+    story._cache["topologies"] = found
+    return (
+        f"{len(STORY_TOPOLOGIES)} topologies for {STORY_OWNER}, {created} created, "
+        f"{filled} canvases saved"
+    )
+
+
+def story_canvas_refusal(story: Story, name: str, topology: dict) -> None:
+    """Refuse a marked story topology whose canvas lacks a device the story books on
+    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf";
+    and a "VPC peering" whose canvas is not one node naming a server user2 can see (a
+    clone of another story topology carries the mark too)."""
+    if name == TOPO_VPC:
+        servers = {
+            str(d["id"]) for d in visible_devices(story) if SRV_PATTERN.match(d.get("name", ""))
+        }
+        ids = canvas_device_ids(topology.get("canvas_data"))
+        nodes = (topology.get("canvas_data") or {}).get("nodes") or []
+        if len(nodes) != 1 or len(ids) != 1 or ids[0] not in servers:
+            raise ManualSeedRefused(
+                f"{STORY_OWNER}'s topology {name!r} carries the story's mark but its canvas "
+                "is not one node naming a server (a clone of another story topology carries "
+                "the mark too); seed-manual books a story topology only while its canvas is "
+                "the story's, so delete that topology and run again (the story-topologies "
+                "piece makes it anew)"
+            )
+        return
+    gear = _gear(story)
+    needs = {TOPO_HA: DUT_NAMES, TOPO_SPINE: (L3_SWITCH_NAME,)}.get(name, ())
+    present = set(canvas_device_ids(topology.get("canvas_data")))
+    missing = [n for n in needs if str(gear[n]["id"]) not in present]
+    if missing:
+        raise ManualSeedRefused(
+            f"{STORY_OWNER}'s topology {name!r} carries the story's mark but its canvas has "
+            f"no node for {' and '.join(missing)}; seed-manual books a story topology only "
+            "while its canvas is the story's, so delete that topology and run again (the "
+            "story-topologies piece makes it anew)"
+        )
+
+
+def story_topology(story: Story, name: str) -> dict:
+    """One of the story's topologies with its canvas, checked before any booking:
+    refused when the story owner has none of that name, or when its canvas lacks a
+    device the story books on it."""
+    found = story.remember("topologies", lambda: own_topologies(story)).get(name)
+    if found is None:
+        raise ManualSeedRefused(
+            f"{STORY_OWNER} has no topology {name!r}; run the story-topologies piece first"
+        )
+    story_canvas_refusal(story, name, found)
+    return found
+
+
+# -- bookings shared by fork-story and reservation-variety -----------------------------
+
+
+def book(story: Story, owner: str, body: dict, what: str, *, wait_active: bool = True) -> dict:
+    """Book as `owner`; a refusal is worded by its status (`booking_refusal`). With
+    `wait_active`, polls until the row is ACTIVE (`_wait_for_active`)."""
+    client = story.account(owner)
+    response = client.post(f"{BASE}/reservations/", json=body)
+    try:
+        created = expect(response, {201}).json()
+    except SeedRequestError as exc:
+        raise ManualSeedRefused(booking_refusal(exc, response, body, what)) from None
+    print(f"  Booked reservation {_short(created)} for {owner} ({created['status']})")
+    return _wait_for_active(story, client, created) if wait_active else created
+
+
+RELEASE_WHY = f"ends within {REUSE_MIN_REMAINING.days} day"
+CANCEL_WHY = "left {status} by an earlier run"
+
+
+def apply_week(
+    story: Story,
+    owner: str,
+    plan: Plan,
+    release_why: str = RELEASE_WHY,
+    cancel_why: str = CANCEL_WHY,
+) -> list[dict]:
+    """End what a plan ends, as `owner`: release its ACTIVE rows, cancel its pending
+    ones, each with a printed line saying why (`cancel_why` may name `{status}`).
+    Returns the ended rows."""
+    client = story.account(owner)
+    ended = []
+    for r in plan.release:
+        expect(client.put(f"{BASE}/reservations/{r['id']}/release"), {200})
+        print(f"  Released reservation {_short(r)} ({release_why})")
+        ended.append(r)
+    for r in plan.cancel:
+        expect(client.delete(f"{BASE}/reservations/{r['id']}"), {204})
+        print(f"  Cancelled reservation {_short(r)} ({cancel_why.format(status=r['status'])})")
+        ended.append(r)
+    return ended
+
+
+def own_reservations(story: Story, owner: str) -> list[dict]:
+    return fetch_all_items(story.account(owner), f"{BASE}/reservations/")
+
+
+def window(now: datetime, days: float = WINDOW.days, start_in: timedelta = timedelta(0)):
+    start = now + start_in
+    return start.isoformat(), (start + timedelta(days=days)).isoformat()
+
+
+# -- fork-story: a live-edited booking of "HA failover pair" (7 days) -------------------
+
+FORK_PURPOSE = "Failover drill on the HA pair"
+FORK_CATEGORY = "qa_regression"
+# The link the drill adds between the two firewalls; its only path runs through the
+# sample patch switch, whose driver refuses the cross-connect, so its wiring row FAILS.
+FAILOVER_EDGE_ID = "manual-sample-failover-link"
+WIRING_WAIT_SECONDS = 120
+
+
+def is_fork_marked(row: dict, owner_id: str, topology_id: str) -> bool:
+    """The fork-story marker: the owner, the exact purpose, and the HA topology."""
+    return (
+        str(row.get("user_id")) == str(owner_id)
+        and row.get("purpose") == FORK_PURPOSE
+        and str(row.get("topology_id")) == str(topology_id)
+    )
+
+
+def with_failover_edge(canvas: dict, dut_ids: list[str]) -> dict:
+    """`canvas` plus the drill's L1 link between the two sample firewalls' nodes;
+    refused when either node is missing. An existing edge of that id is replaced."""
+    nodes = {
+        str(((n.get("data") or {}).get("device") or {}).get("id")): n["id"]
+        for n in canvas.get("nodes") or []
+    }
+    if not all(d in nodes for d in dut_ids):
+        raise ManualSeedRefused(
+            f"the fork's canvas has no node for {DUT_NAMES[0]} and {DUT_NAMES[1]}; the "
+            f"{TOPO_HA!r} topology is not the story's"
+        )
+    edges = [e for e in canvas.get("edges") or [] if e.get("id") != FAILOVER_EDGE_ID]
+    edges.append(
+        {
+            "id": FAILOVER_EDGE_ID,
+            "source": nodes[dut_ids[0]],
+            "target": nodes[dut_ids[1]],
+            "data": {"layer": "L1", "isProposal": False},
+        }
+    )
+    return {**canvas, "edges": edges}
+
+
+def fork_steps(fork: dict) -> list[str] | None:
+    """The steps a fork still needs, or None when its history is not a prefix of the
+    story's. The story: v1 is the activation snapshot; v2 adds the failover link;
+    v3 is v1 restored with the link added again (so v3 carries the restore chip and
+    the link's FAILED row stays); then v2 is restored onto the draft and left unsaved."""
+    versions = sorted(fork.get("versions") or [], key=lambda v: v["version_number"])
+    marker = fork.get("draft_restored_from_id")
+    if not versions:
+        return None
+    if len(versions) == 1:
+        return ["save-v2", "restore-v1", "save-v3", "restore-v2"]
+    v1 = versions[0]
+    if len(versions) == 2:
+        if versions[1].get("restored_from_id"):
+            return None
+        if str(marker) == str(v1["id"]):
+            return ["save-v3", "restore-v2"]
+        return ["restore-v1", "save-v3", "restore-v2"]
+    if len(versions) == 3 and str(versions[2].get("restored_from_id")) == str(v1["id"]):
+        return [] if str(marker) == str(versions[1]["id"]) else ["restore-v2"]
+    return None
+
+
+def seed_fork_story(story: Story) -> str:
+    """The `fork-story` piece; returns its summary line."""
+    client = story.account(STORY_OWNER)
+    owner_id = story.user_id(STORY_OWNER)
+    topology = story_topology(story, TOPO_HA)
+    marked = [
+        r
+        for r in own_reservations(story, STORY_OWNER)
+        if is_fork_marked(r, owner_id, topology["id"])
+    ]
+    now = story.clock()
+    plan = plan_week(marked, now)
+    ended = apply_week(story, STORY_OWNER, plan)
+    reservation = plan.reuse
+    fork = None
+    if reservation is not None:
+        fork = _fork(client, reservation)
+        if fork_steps(fork) is None:
+            expect(client.put(f"{BASE}/reservations/{reservation['id']}/release"), {200})
+            print(
+                f"  Released reservation {_short(reservation)} (its fork history is not the "
+                "story's)"
+            )
+            ended.append(reservation)
+            reservation = fork = None
+        else:
+            ends = reservation["end_time"]
+            print(f"  Reusing reservation {_short(reservation)} (ACTIVE, ends {ends})")
+    if reservation is None:
+        start, end = window(now)
+        body = {
+            "device_ids": canvas_device_ids(topology["canvas_data"]),
+            "topology_id": topology["id"],
+            "purpose": FORK_PURPOSE,
+            "purpose_category": FORK_CATEGORY,
+            "start_time": start,
+            "end_time": end,
+        }
+        reservation = book(story, STORY_OWNER, body, "the live-editing sample")
+        fork = _fork(client, reservation)
+        if fork_steps(fork) is None:
+            raise ManualSeedRefused(
+                f"reservation {_short(reservation)}'s new fork holds "
+                f"{len(fork.get('versions') or [])} version(s), not the one activation "
+                "snapshot the story starts from"
+            )
+    steps = fork_steps(fork) or []
+    dut_ids = [_gear(story)[name]["id"] for name in DUT_NAMES]
+    _apply_fork_steps(client, reservation, fork, steps, dut_ids)
+    wiring = _wait_for_failed_hop(story, client, reservation)
+    word = (
+        "reused"
+        if plan.reuse is not None and reservation is plan.reuse
+        else ("replaced" if ended else "created")
+    )
+    return (
+        f"{word} reservation {_short(reservation)} for {STORY_OWNER} on {TOPO_HA!r}: "
+        f"{len(steps)} fork step(s) now, wiring {wiring}"
+    )
+
+
+def _fork(client: httpx.Client, reservation: dict) -> dict:
+    return expect(client.get(f"{BASE}/reservations/{reservation['id']}/fork"), {200}).json()
+
+
+def _apply_fork_steps(
+    client: httpx.Client, reservation: dict, fork: dict, steps: list[str], dut_ids: list[str]
+) -> None:
+    """Run the story's remaining fork steps in order: a save sends v1's canvas plus
+    the failover link; a restore names v1 or v2."""
+    url = f"{BASE}/reservations/{reservation['id']}/fork"
+    versions = sorted(fork.get("versions") or [], key=_version_number)
+    for step in steps:
+        if step in ("save-v2", "save-v3"):
+            base = expect(client.get(f"{url}/versions/{versions[0]['id']}"), {200}).json()
+            canvas = with_failover_edge(base.get("canvas_data") or {}, dut_ids)
+            saved = expect(client.post(f"{url}/save", json={"canvas_data": canvas}), {200})
+            print(f"  Saved fork version {saved.json()['version_number']}")
+            versions = sorted(_fork(client, reservation)["versions"], key=_version_number)
+        else:
+            target = versions[0] if step == "restore-v1" else versions[1]
+            expect(client.post(f"{url}/versions/{target['id']}/restore"), {200})
+            print(f"  Restored fork version {target['version_number']} onto the draft")
+
+
+def _version_number(version: dict) -> int:
+    return version["version_number"]
+
+
+def wiring_story_state(status: dict, patch_id: str) -> str | None:
+    """None when the wiring holds the story's rows (an ACTIVE L1 row, an ACTIVE L2
+    row, and a FAILED L1 row on the sample patch switch), else what is missing."""
+    rows = status.get("connections") or []
+
+    def has(layer: str, state: str, on_patch: bool | None = None) -> bool:
+        return any(
+            str(r.get("layer")).upper() == layer
+            and r.get("status") == state
+            and (on_patch is None or (str(r.get("switch_device_id")) == str(patch_id)) == on_patch)
+            for r in rows
+        )
+
+    missing = [
+        what
+        for what, present in (
+            ("an ACTIVE L1 row", has("L1", "ACTIVE", on_patch=False)),
+            ("an ACTIVE L2 row", has("L2", "ACTIVE")),
+            (f"a FAILED L1 row on {PATCH_SWITCH_NAME}", has("L1", "FAILED", on_patch=True)),
+        )
+        if not present
+    ]
+    return ", ".join(missing) if missing else None
+
+
+def _wait_for_failed_hop(story: Story, client: httpx.Client, reservation: dict) -> str:
+    """Poll the reservation's wiring until it holds the story's rows
+    (`wiring_story_state`); refused when it does not within WIRING_WAIT_SECONDS."""
+    patch_id = _gear(story)[PATCH_SWITCH_NAME]["id"]
+    url = f"{BASE}/reservations/{reservation['id']}/wiring-status"
+    waited = 0.0
+    while True:
+        status = expect(client.get(url), {200}).json()
+        missing = wiring_story_state(status, patch_id)
+        if missing is None:
+            rows = status.get("connections") or []
+            return f"{len(rows)} rows, the failover link FAILED"
+        if waited >= WIRING_WAIT_SECONDS:
+            raise ManualSeedRefused(
+                f"reservation {_short(reservation)}'s wiring still lacks {missing} after "
+                f"{WIRING_WAIT_SECONDS} s (see the execution service's log)"
+            )
+        story.pause(POLL_SECONDS)
+        waited += POLL_SECONDS
+
+
+# -- reservation-variety: a finished, a future, and another owner's booking ------------
+
+SPINE_PURPOSE = "Spine-leaf bring-up"
+SPINE_CATEGORY = "feature_development"
+PENDING_PURPOSE = "Firmware upgrade rehearsal"
+PENDING_CATEGORY = "qa_regression"
+PENDING_START_IN = timedelta(days=3)
+PENDING_DAYS = 1
+PENDING_MIN_LEAD = timedelta(days=1)
+PEER_OWNER = "user5"
+PEER_PURPOSE = "Throughput baseline of the storage pair, run 3"
+PEER_CATEGORY = "performance_benchmark"
+STG_PATTERN = re.compile(r"^[A-Z]+-STG - ")
+ENDED = ("COMPLETED", "CANCELLED", "FAILED")
+
+
+def is_topology_marked(row: dict, owner_id: str, purpose: str, topology_id: str | None) -> bool:
+    """A booking piece's marker: the owner, the exact purpose, and the topology it was
+    booked from (None for a booking of bare devices)."""
+    booked_from = row.get("topology_id")
+    return (
+        str(row.get("user_id")) == str(owner_id)
+        and row.get("purpose") == purpose
+        and (str(booked_from) if booked_from else None)
+        == (str(topology_id) if topology_id else None)
+    )
+
+
+def plan_finished(marked: list[dict]) -> tuple[dict | None, list[dict]]:
+    """The finished booking's rule: (the newest-start COMPLETED row to keep, or None;
+    the live rows to end). A live ACTIVE row with no COMPLETED one is a stopped run's,
+    and releasing it finishes the booking."""
+    done = sorted(
+        (r for r in marked if r.get("status") == "COMPLETED"),
+        key=lambda r: (parse_time(r["start_time"]), str(r["id"])),
+        reverse=True,
+    )
+    live = [r for r in marked if r.get("status") in LIVE]
+    return (done[0] if done else None), live
+
+
+FINISH_WHY = "a booking an earlier run left live"
+
+
+def end_all(live: list[dict]) -> Plan:
+    """A plan that keeps nothing and ends every live row: release ACTIVE, cancel the rest."""
+    return Plan(
+        reuse=None,
+        release=tuple(r for r in live if r["status"] == "ACTIVE"),
+        cancel=tuple(r for r in live if r["status"] != "ACTIVE"),
+    )
+
+
+def plan_future(marked: list[dict], now: datetime) -> Plan:
+    """The future booking's rule: keep the newest-start PENDING row that starts at
+    least PENDING_MIN_LEAD from now; cancel every other PENDING one; release an ACTIVE
+    one (it has started); leave ended ones alone."""
+    usable = sorted(
+        (
+            r
+            for r in marked
+            if r.get("status") == "PENDING"
+            and parse_time(r["start_time"]) - now >= PENDING_MIN_LEAD
+        ),
+        key=lambda r: (parse_time(r["start_time"]), str(r["id"])),
+        reverse=True,
+    )
+    reuse = usable[0] if usable else None
+    others = [r for r in marked if r.get("status") in LIVE and r is not reuse]
+    return Plan(
+        reuse=reuse,
+        release=tuple(r for r in others if r["status"] == "ACTIVE"),
+        cancel=tuple(r for r in others if r["status"] != "ACTIVE"),
+    )
+
+
+def seed_reservation_variety(story: Story) -> str:
+    """The `reservation-variety` piece; returns its summary line."""
+    return "; ".join((_finished_booking(story), _future_booking(story), _peer_booking(story)))
+
+
+def _finished_booking(story: Story) -> str:
+    """(a) user2 books Spine-leaf, waits for ACTIVE and its first wiring pass, and
+    releases it: a COMPLETED booking with an as-built record, made once."""
+    client = story.account(STORY_OWNER)
+    topology = story_topology(story, TOPO_SPINE)
+    owner_id = story.user_id(STORY_OWNER)
+    marked = [
+        r
+        for r in own_reservations(story, STORY_OWNER)
+        if is_topology_marked(r, owner_id, SPINE_PURPOSE, topology["id"])
+    ]
+    keep, live = plan_finished(marked)
+    if keep is not None:
+        apply_week(story, STORY_OWNER, end_all(live), release_why=FINISH_WHY)
+        return f"finished booking {_short(keep)} on {TOPO_SPINE!r} kept (COMPLETED)"
+    # A stopped run's ACTIVE booking (the newest start) is finished below; any other
+    # live one is ended now.
+    active = sorted(
+        (r for r in live if r["status"] == "ACTIVE"),
+        key=lambda r: (parse_time(r["start_time"]), str(r["id"])),
+        reverse=True,
+    )
+    rest = [r for r in live if not active or r is not active[0]]
+    apply_week(story, STORY_OWNER, end_all(rest), release_why=FINISH_WHY)
+    if active:
+        reservation = active[0]
+    else:
+        start, end = window(story.clock())
+        body = {
+            "device_ids": canvas_device_ids(topology["canvas_data"]),
+            "topology_id": topology["id"],
+            "purpose": SPINE_PURPOSE,
+            "purpose_category": SPINE_CATEGORY,
+            "start_time": start,
+            "end_time": end,
+        }
+        reservation = book(story, STORY_OWNER, body, "the finished sample")
+    _fork(client, reservation)
+    _wait_for_wiring_pass(story, client, reservation)
+    released = expect(client.put(f"{BASE}/reservations/{reservation['id']}/release"), {200})
+    print(f"  Released reservation {_short(reservation)} ({released.json()['status']})")
+    return f"finished booking {_short(reservation)} on {TOPO_SPINE!r} made (COMPLETED)"
+
+
+def _wait_for_wiring_pass(story: Story, client: httpx.Client, reservation: dict) -> None:
+    """Poll until execution has applied a fork version of the reservation (its
+    activation's wiring), so the release tears down settled wiring; refused when it
+    has not within WIRING_WAIT_SECONDS."""
+    url = f"{BASE}/reservations/{reservation['id']}/wiring-status"
+    waited = 0.0
+    while expect(client.get(url), {200}).json().get("last_applied_fork_version") is None:
+        if waited >= WIRING_WAIT_SECONDS:
+            raise ManualSeedRefused(
+                f"reservation {_short(reservation)}'s wiring was not applied within "
+                f"{WIRING_WAIT_SECONDS} s (see the execution service's log); the next run "
+                "releases it"
+            )
+        story.pause(POLL_SECONDS)
+        waited += POLL_SECONDS
+
+
+def _future_booking(story: Story) -> str:
+    """(b) user2's PENDING booking of VPC peering, three days out for one day."""
+    topology = story_topology(story, TOPO_VPC)
+    owner_id = story.user_id(STORY_OWNER)
+    marked = [
+        r
+        for r in own_reservations(story, STORY_OWNER)
+        if is_topology_marked(r, owner_id, PENDING_PURPOSE, topology["id"])
+    ]
+    now = story.clock()
+    plan = plan_future(marked, now)
+    ended = apply_week(
+        story,
+        STORY_OWNER,
+        plan,
+        release_why="it has started",
+        cancel_why=f"it starts within {PENDING_MIN_LEAD.days} day",
+    )
+    if plan.reuse is not None:
+        reservation, word = plan.reuse, "kept"
+    else:
+        start, end = window(now, PENDING_DAYS, PENDING_START_IN)
+        body = {
+            "device_ids": canvas_device_ids(topology["canvas_data"]),
+            "topology_id": topology["id"],
+            "purpose": PENDING_PURPOSE,
+            "purpose_category": PENDING_CATEGORY,
+            "start_time": start,
+            "end_time": end,
+        }
+        reservation = book(story, STORY_OWNER, body, "the future sample", wait_active=False)
+        word = "replaced" if ended else "made"
+    story._cache["future-booking"] = reservation
+    status, starts = reservation["status"], reservation["start_time"]
+    return f"future booking {_short(reservation)} {word} ({status}, starts {starts})"
+
+
+def _peer_booking(story: Story) -> str:
+    """(c) user5's ACTIVE week-long booking of two Lab Bravo storage devices, with the
+    reservation-detail time rule."""
+    owner_id = story.user_id(PEER_OWNER)
+    marked = [
+        r
+        for r in own_reservations(story, PEER_OWNER)
+        if is_topology_marked(r, owner_id, PEER_PURPOSE, None)
+    ]
+    now = story.clock()
+    plan = plan_week(marked, now)
+    ended = apply_week(story, PEER_OWNER, plan)
+    if plan.reuse is not None:
+        reservation, word = plan.reuse, "kept"
+    else:
+        start, end = window(now)
+        devices = first_by_name(visible_devices(story), STG_PATTERN, 2, "storage device")
+        body = {
+            "device_ids": [d["id"] for d in devices],
+            "purpose": PEER_PURPOSE,
+            "purpose_category": PEER_CATEGORY,
+            "start_time": start,
+            "end_time": end,
+        }
+        reservation = book(story, PEER_OWNER, body, "the other owner's sample")
+        word = "replaced" if ended else "made"
+    ends = reservation["end_time"]
+    return f"{PEER_OWNER}'s booking {_short(reservation)} {word} (ACTIVE, ends {ends})"
+
+
+# -- purpose-queue: three finished bookings waiting in Purpose Review --------------------
+
+QUEUE_REVIEWER = "admin1"
+# (owner, purpose, owner's category or None). On the AI mock a purpose that names a
+# category key is suggested that category (infra/ai-mock/ai_mock.py), so the three
+# suggest two categories, and the third's owner category disagrees with its suggestion.
+QUEUE_BOOKINGS = (
+    ("user8", "Nightly qa_regression pass on the 9.4 firmware", None),
+    ("user11", "Line-rate performance_benchmark of the new optics", None),
+    ("user8", "Retest for a customer, qa_regression of ticket 4411", "support_case_replication"),
+)
+QUEUE_DAYS = 1 / 24
+
+
+def _story_marked_rows(story: Story) -> list[dict]:
+    """Every reservation another piece's marker names, from its owner's listing."""
+    template_id = story.remember("client-vm", lambda: _find_client_vm(story))
+    topologies = story.remember("topologies", lambda: own_topologies(story))
+    user2 = story.user_id(STORY_OWNER)
+    rows = []
+    for r in own_reservations(story, STORY_OWNER):
+        if template_id is not None and is_marked(r, user2, template_id):
+            rows.append(r)
+            continue
+        for purpose, name in (
+            (FORK_PURPOSE, TOPO_HA),
+            (SPINE_PURPOSE, TOPO_SPINE),
+            (PENDING_PURPOSE, TOPO_VPC),
+        ):
+            topology = topologies.get(name)
+            if topology is not None and is_topology_marked(r, user2, purpose, topology["id"]):
+                rows.append(r)
+                break
+    peer = story.user_id(PEER_OWNER)
+    rows += [
+        r
+        for r in own_reservations(story, PEER_OWNER)
+        if is_topology_marked(r, peer, PEER_PURPOSE, None)
+    ]
+    return rows
+
+
+def _find_client_vm(story: Story) -> str | None:
+    """The sample `client-vm` template's id, read only (None when absent)."""
+    listing = fetch_all_items(story.admin, f"{BASE}/inventory/templates")
+    hypervisors = fetch_all_items(story.admin, f"{BASE}/inventory/hypervisors")
+    hv = _by_name(hypervisors, HYPERVISOR_NAME)
+    found = _by_name(listing, DYNAMIC_TEMPLATE_NAME)
+    if found is None or hv is None or str(found.get("hypervisor_id")) != str(hv["id"]):
+        return None
+    return found["id"]
+
+
+def seed_purpose_queue(story: Story) -> str:
+    """The `purpose-queue` piece; returns its summary line.
+
+    Per queue booking: of its marked rows a reviewer has not dismissed, the newest
+    COMPLETED one is kept and every live one ended; with none kept, a new one is
+    booked and released. Then admin1 classifies, where needed, and dismisses every
+    other ended row of the queue's markers (the leftovers of a stopped run) and every
+    ended row another piece's marker names, so a rerun after a run stopped anywhere
+    leaves the three kept rows as the story's only rows waiting in Purpose Review."""
+    client = story.account(QUEUE_REVIEWER)
+    queue_ids = set()
+    made = 0
+    for owner, purpose, category in QUEUE_BOOKINGS:
+        mine = _queue_rows(story, owner, purpose)
+        # A row a reviewer dismissed has left the queue; a new one takes its place.
+        keep, live = plan_finished(
+            [r for r in mine if not r.get("purpose_suggestion_dismissed_at")]
+        )
+        apply_week(story, owner, end_all(live), release_why=FINISH_WHY)
+        if keep is None:
+            keep = _book_and_release(story, owner, purpose, category)
+            made += 1
+        queue_ids.add(str(keep["id"]))
+        _classify(client, keep)
+    leftovers = [
+        r
+        for owner, purpose, _category in QUEUE_BOOKINGS
+        for r in _queue_rows(story, owner, purpose)
+        if str(r["id"]) not in queue_ids
+    ]
+    dismissed = 0
+    for row in [*leftovers, *_story_marked_rows(story)]:
+        if row.get("status") not in ENDED or row.get("purpose_suggestion_dismissed_at"):
+            continue
+        suggested = row.get("purpose_suggestion") or _classify(client, row)
+        if suggested:
+            url = f"{BASE}/reservations/admin/purpose-review/{row['id']}/dismiss"
+            expect(client.post(url), {200})
+            print(f"  Dismissed the suggestion on reservation {_short(row)} ({row['purpose']})")
+            dismissed += 1
+    return (
+        f"{len(queue_ids)} finished bookings in the queue ({made} made now), "
+        f"{dismissed} other suggestion(s) of the story dismissed"
+    )
+
+
+def _queue_rows(story: Story, owner: str, purpose: str) -> list[dict]:
+    """The owner's rows the queue marker names: the owner, the exact purpose, no topology."""
+    owner_id = story.user_id(owner)
+    return [
+        r for r in own_reservations(story, owner) if is_topology_marked(r, owner_id, purpose, None)
+    ]
+
+
+def _book_and_release(story: Story, owner: str, purpose: str, category: str | None) -> dict:
+    devices = first_by_name(visible_devices(story), SRV_PATTERN, 1, "server", exclude=_held(story))
+    start, end = window(story.clock(), QUEUE_DAYS)
+    body = {
+        "device_ids": [devices[0]["id"]],
+        "purpose": purpose,
+        "start_time": start,
+        "end_time": end,
+    }
+    if category:
+        body["purpose_category"] = category
+    reservation = book(story, owner, body, "a Purpose Review sample")
+    client = story.account(owner)
+    done = expect(client.put(f"{BASE}/reservations/{reservation['id']}/release"), {200}).json()
+    print(f"  Released reservation {_short(reservation)} ({done['status']})")
+    return done
+
+
+def _held(story: Story) -> set[str]:
+    """The devices the story's VPC peering topology books, kept out of the queue's picks."""
+    topology = story.remember("topologies", lambda: own_topologies(story)).get(TOPO_VPC)
+    return set(canvas_device_ids((topology or {}).get("canvas_data")))
+
+
+def _classify(client: httpx.Client, row: dict) -> dict | None:
+    """Ask for a suggestion now when the row has none; the suggestion, or None. A 409
+    `already_suggested` means the sweep classified it first, which is as good; a 409
+    `not_eligible` (the stack did not queue the row for classification when it ended)
+    and any other 409 are refused, each in its own words."""
+    if row.get("purpose_suggestion"):
+        return row["purpose_suggestion"]
+    url = f"{BASE}/reservations/admin/purpose-review/{row['id']}/classify"
+    response = expect(client.post(url), {200, 409})
+    if response.status_code == 409:
+        code = _conflict_error(response)
+        if code == "already_suggested":
+            return {"already": True}
+        if code == "not_eligible":
+            raise ManualSeedRefused(
+                f"reservation {_short(row)} ({row['purpose']}) is not eligible for "
+                "classification: the stack did not queue it when it ended; is the stack's "
+                "purpose classification on? (GET /ai/status)"
+            )
+        raise ManualSeedRefused(
+            f"classifying reservation {_short(row)}'s purpose answered 409; see the "
+            "reservations service's log"
+        )
+    answer = response.json()
+    if answer.get("outcome") != "ok":
+        raise ManualSeedRefused(
+            f"classifying reservation {_short(row)}'s purpose answered "
+            f"{answer.get('outcome')!r}; is the stack's AI classifier on? (GET /ai/status)"
+        )
+    print(f"  Classified reservation {_short(row)} ({row['purpose']})")
+    return answer.get("purpose_suggestion")
+
+
+def _conflict_error(response: httpx.Response) -> str | None:
+    """The `detail.error` code of a 409, or None when it has none."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    return detail.get("error") if isinstance(detail, dict) else None
+
+
+# -- notifications: user2's bell and its settings ---------------------------------------
+
+HEALTH_EVENT = "device.health_transition"
+EXTENSION = timedelta(hours=2)
+
+
+def seed_notifications(story: Story) -> str:
+    """The `notifications` piece; returns its summary line."""
+    client = story.account(STORY_OWNER)
+    done = []
+    future = story._cache.get("future-booking") or _find_future(story)
+    if future is not None:
+        start, end = parse_time(future["start_time"]), parse_time(future["end_time"])
+        if end - start == timedelta(days=PENDING_DAYS):
+            body = {"end_time": (end + EXTENSION).isoformat()}
+            expect(client.patch(f"{BASE}/reservations/{future['id']}", json=body), {200})
+            print(f"  Extended reservation {_short(future)} by {EXTENSION.seconds // 3600} h")
+            done.append("extended the future booking")
+    ours = {str(r["id"]) for r in _story_marked_rows(story)}
+    listing = _all_notifications(client)
+    about_ours = [n for n in listing if str((n.get("data") or {}).get("reservation_id")) in ours]
+    if about_ours and not any(n.get("read_at") for n in about_ours):
+        oldest = min(about_ours, key=lambda n: (n["created_at"], str(n["id"])))
+        expect(client.patch(f"{BASE}/notifications/notifications/{oldest['id']}/read"), {200})
+        print(f"  Marked read: {oldest['title']}")
+        done.append("marked one read")
+    prefs = expect(client.get(f"{BASE}/notifications/notifications/preferences"), {200}).json()
+    if (prefs.get("events") or {}).get(HEALTH_EVENT, True) is not False:
+        body = {"events": {HEALTH_EVENT: False}}
+        expect(client.put(f"{BASE}/notifications/notifications/preferences", json=body), {200})
+        print("  Turned off device health notifications")
+        done.append("turned off device health")
+    return ", ".join(done) if done else "nothing to do"
+
+
+NOTIFICATION_PAGE = 200  # the notifications listing's largest `limit`
+
+
+def _all_notifications(client: httpx.Client) -> list[dict]:
+    """Every notification of the signed-in account, newest first, page by page (the
+    listing pages by `offset`, not `skip`, so `fetch_all_items` does not fit it)."""
+    url = f"{BASE}/notifications/notifications"
+    items: list[dict] = []
+    for _page in range(LISTING_MAX_PAGES):
+        params = {"limit": NOTIFICATION_PAGE, "offset": len(items)}
+        page = expect(client.get(url, params=params), {200}).json()
+        items.extend(page["items"])
+        if len(page["items"]) < NOTIFICATION_PAGE or len(items) >= page["total"]:
+            return items
+    raise listing_unended("GET", url)
+
+
+def _find_future(story: Story) -> dict | None:
+    topology = story.remember("topologies", lambda: own_topologies(story)).get(TOPO_VPC)
+    if topology is None:
+        return None
+    owner_id = story.user_id(STORY_OWNER)
+    rows = [
+        r
+        for r in own_reservations(story, STORY_OWNER)
+        if is_topology_marked(r, owner_id, PENDING_PURPOSE, topology["id"])
+        and r.get("status") == "PENDING"
+    ]
+    return max(rows, key=lambda r: parse_time(r["start_time"]), default=None)
+
+
+# -- accounts-and-prefs: an account with nothing, and saved list settings ----------------
+
+# Accounts the manual's story creates (the capture tool reads them as it reads
+# seedtools/catalog.py's SEED_USERS). `newcomer` registers like anyone (auth puts it in
+# "Not Grouped", which no device group is granted to), so it sees no device: the empty
+# inventory.
+MANUAL_ACCOUNTS = (
+    {
+        "username": "newcomer",
+        "email": "newcomer@herd.dev",
+        "password": "newcomer-sample-1",
+        "role": None,
+    },
+)
+# A cabled seeded DUT for admin3's inventory search: the first Aerendir firewall the
+# catalog generates (every seeded DUT has eth1 to eth7 cabled).
+PREFERENCES = (
+    (STORY_OWNER, "topologies", {"search": "", "owner": "mine"}),
+    ("admin2", "topologies", {"search": "Partial Mesh Gap"}),
+    ("admin3", "inventory", {"search": None}),
+    ("admin4", "inventory", {"search": CONFIG_DEVICE_NAME}),
+)
+
+
+def _ensure_account(story: Story, account: dict) -> bool:
+    """Sign the account in; register it first when the sign-in is refused with 401
+    (any other refusal stops the run, worded by `sign_in_refusal`, and registers
+    nothing). True when it was registered now. An account the stack holds under
+    another password (the register answers 409 after a refused sign-in) is refused."""
+    username = account["username"]
+    try:
+        story._accounts[username] = story.connect_account(username)
+        return False
+    except SeedRequestError as exc:
+        if exc.status != 401:
+            raise ManualSeedRefused(sign_in_refusal(username, exc)) from None
+    body = {k: account[k] for k in ("email", "username", "password")}
+    client = story.admin
+    response = expect(client.post(f"{BASE}/auth/register", json=body), {201, 409})
+    if response.status_code == 409:
+        raise ManualSeedRefused(
+            f"an account {username!r} exists and refused the story's sign-in; seed-manual "
+            "changes no account, so remove it and run again"
+        )
+    print(f"  Registered {username}")
+    story.account(username)
+    return True
+
+
+def cabled_dut_name() -> str:
+    from .catalog import DEVICES
+
+    return next(d["name"] for d in DEVICES if d["template"] == "Aerendir FW-2200")
+
+
+def seed_accounts_and_prefs(story: Story) -> str:
+    """The `accounts-and-prefs` piece; returns its summary line."""
+    done = []
+    for account in MANUAL_ACCOUNTS:
+        if _ensure_account(story, account):
+            done.append(f"registered {account['username']}")
+        client = story.account(account["username"])
+        listing = client.get(f"{BASE}/inventory/devices", params={"limit": 1})
+        seen = expect(listing, {200}).json()["total"]
+        if seen:
+            raise ManualSeedRefused(
+                f"{account['username']} can see {seen} device(s); the empty-inventory figure "
+                "needs an account no device group is granted to"
+            )
+    for username, key, value in PREFERENCES:
+        if key == "inventory" and value["search"] is None:
+            value = {"search": cabled_dut_name()}
+        client = story.account(username)
+        stored = expect(client.get(f"{BASE}/user-profile/preferences"), {200}).json()
+        if (stored.get("saved_filters") or {}).get(key) != value:
+            body = {"saved_filters": {key: value}}
+            expect(client.patch(f"{BASE}/user-profile/preferences", json=body), {200})
+            print(f"  Saved {username}'s {key} list setting")
+            done.append(f"{username} {key}")
+    return ", ".join(done) if done else "nothing to do"
+
+
 STORY: tuple[Piece, ...] = (
     Piece("reservation-detail", ("user-reservations/detail-modal",), seed_reservation_detail),
+    Piece(
+        "sample-gear",
+        (
+            "user-topology/editor",
+            "user-topology/routing-panel",
+            "user-live-editing/wiring-tab",
+            "admin-health-config/*",
+        ),
+        seed_sample_gear,
+    ),
+    Piece(
+        "story-topologies",
+        ("user-topology/*", "user-reservations/new-reservation", "user-ai/prompt"),
+        seed_story_topologies,
+    ),
+    Piece("fork-story", ("user-live-editing/*", "user-topology/list"), seed_fork_story),
+    Piece(
+        "reservation-variety",
+        ("user-reservations/list", "user-reservations/calendar", "user-live-editing/as-built"),
+        seed_reservation_variety,
+    ),
+    Piece("purpose-queue", ("admin-purpose-review/queue",), seed_purpose_queue),
+    Piece("notifications", ("user-notifications/*",), seed_notifications),
+    Piece(
+        "accounts-and-prefs",
+        ("quickstart/empty-inventory", "user-topology/list", "admin-equipment/device-row"),
+        seed_accounts_and_prefs,
+    ),
 )

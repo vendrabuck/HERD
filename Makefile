@@ -143,7 +143,8 @@ override STACK_PORT_BASES := 10000 20000 30000 40000 50000
 override STACK_NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 - _
 override STACK_TARGETS := stack-up stack-down gateway-url down logs \
 	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load \
-	seed seed-frr seed-nos migrate $(addprefix migrate-,$(DB_SERVICES))
+	seed seed-frr seed-nos seed-manual manual-screenshots manual-screenshots-check \
+	migrate $(addprefix migrate-,$(DB_SERVICES))
 override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
 # The goal checks below read MAKECMDGOALS, which make sets to the goals given (origin
 # `default`) or leaves unset when there are none (origin `undefined`). A value from
@@ -184,6 +185,26 @@ override STACK_REFUSED := $(filter-out $(STACK_TARGETS),$(or $(MAKECMDGOALS),hel
 ifneq ($(STACK_REFUSED),)
 $(error STACK=$(STACK) does not work with $(STACK_REFUSED) (it would act on a project other than the stack, or is not needed for one); the targets that work with STACK: $(STACK_TARGETS))
 endif
+# The manual targets' option variables reach their tools' command lines, where an
+# option could name another stack (scripts/manual_shots.py's --base-url, in any
+# abbreviation, beats E2E_HOST_BASE_URL), so under STACK each word of the unexpanded
+# text of MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS ($(value ...), not what it expands
+# to here) must be --only, --only=<value>, or a value: letters, digits, and - _ / .
+# only, not starting with -. A quote, a $, or any other character the shell would
+# rewrite is refused with them; refusing every $ refuses every make reference too,
+# such as $(if $@,...), which is empty here and an option in the recipe. The judged
+# text is then pinned with override :=, so the recipe expands exactly that text
+# whether the variable came from the command line, the environment, or MAKEFLAGS.
+# Makefile text added with a second -f or MAKEFILES can rewrite any recipe; this
+# check does not look at it.
+override STACK_ARG_CHARS := $(STACK_NAME_CHARS) A B C D E F G H I J K L M N O P Q R S T U V W X Y Z / .
+override stack_arg_ok = $(or $(filter --only,$(1)),$(if $(call strip_chars,$(patsubst --only=%,%,$(1)),$(STACK_ARG_CHARS)),,$(if $(filter -%,$(patsubst --only=%,only=%,$(1))),,ok)))
+override STACK_ARGS_REFUSED := $(strip $(foreach w,$(value MANUAL_SHOTS_ARGS) $(value SEED_MANUAL_ARGS),$(if $(call stack_arg_ok,$(w)),,$(w))))
+ifneq ($(STACK_ARGS_REFUSED),)
+$(error STACK=$(STACK) takes only --only <value> in MANUAL_SHOTS_ARGS and SEED_MANUAL_ARGS, not $(STACK_ARGS_REFUSED): another option, such as --base-url, could aim a tool at a stack other than $(STACK))
+endif
+override MANUAL_SHOTS_ARGS := $(value MANUAL_SHOTS_ARGS)
+override SEED_MANUAL_ARGS := $(value SEED_MANUAL_ARGS)
 override STACK_PORTS := $(foreach p,80 443 8080 5433 4222 8222 4444 7900,$(shell echo $$(($(STACK_PORT_BASE) + $(p)))))
 override HERD_GATEWAY_HTTP_PORT := $(word 1,$(STACK_PORTS))
 override HERD_GATEWAY_HTTPS_PORT := $(word 2,$(STACK_PORTS))
@@ -866,13 +887,20 @@ seed-nos:  ## Seed a running stack with the NOS test lab (real SR Linux + FRR la
 
 # The user manual's sample data (seedtools/manual.py), layered on `make seed`: the
 # rows the manual's real screenshots photograph that the standard seed does not make,
-# such as user2's ACTIVE "HA failover regression" reservation for the detail modal
-# figure. Idempotent and honest about time: it reuses its own ACTIVE reservation while
-# a day or more of it is left and otherwise ends it and books a fresh one, and it
-# releases or cancels only the rows its marker names. A rerun that finds everything
-# in place sends no write besides its two sign-ins. Run it after `make seed` and
-# before `make manual-screenshots`; it refuses an unseeded stack.
-# SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail".
+# one STORY of eight pieces (user2's ACTIVE "HA failover regression" reservation for
+# the detail modal figure, the story's simulated gear, user2's topologies and a
+# live-edited booking, more bookings, a Purpose Review queue, notifications, an empty
+# account, saved list settings). Idempotent and honest about time: a week-long booking
+# is reused while a day or more of it is left and otherwise ended and booked afresh;
+# a piece books from, ends, edits, or dismisses only rows a marker of the story names
+# (a story topology's marker is on its canvas), and a row of a story name that no
+# marker names stops the run before anything is written to it. A rerun that finds
+# everything in place sends no write besides its sign-ins. Run it after `make seed`
+# and before `make manual-screenshots`; it refuses an unseeded stack. Under STACK it
+# seeds that stack (SEED_BASE_URL is the stack's; from a checkout with no `.env`, give
+# HERD_GATEWAY_BIND and the superadmin's credentials, docs/specs/DEVELOPMENT.md).
+# SEED_MANUAL_ARGS passes options, e.g. SEED_MANUAL_ARGS="--only reservation-detail";
+# under STACK it may carry only --only options.
 seed-manual:  ## Add the user manual's sample data to a running seeded stack (after make seed)
 	uv run python -m seedtools manual $(SEED_MANUAL_ARGS)
 
@@ -2489,6 +2517,9 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 # the images nor the pin positions. Two captures close together on the same data are
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
+# Under STACK both targets read that stack (E2E_HOST_BASE_URL is the stack's), and
+# MANUAL_SHOTS_ARGS may carry only --only options (its unexpanded text is judged and
+# pinned, see STACK_ARGS_REFUSED), so no --base-url given in it can beat that URL.
 # Specs: scripts/manual_shot_specs/<page>/<figure>.toml; docs/specs/DEVELOPMENT.md.
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)

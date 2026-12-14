@@ -203,6 +203,11 @@ def test_rows_the_marker_does_not_name_are_never_planned():
 # -- the subcommand against the fake stack ---------------------------------------------
 
 
+# The piece this module pins; the story's later pieces are pinned in
+# test_seed_manual_story.py.
+DETAIL_ONLY = ("manual", "--only", "reservation-detail")
+
+
 @pytest.fixture(scope="module")
 def seeded() -> FakeStack:
     stack = FakeStack()
@@ -212,7 +217,7 @@ def seeded() -> FakeStack:
     return stack
 
 
-def _run(stack: FakeStack, monkeypatch, at: datetime = T0, argv=("manual",)):
+def _run(stack: FakeStack, monkeypatch, at: datetime = T0, argv=DETAIL_ONLY):
     monkeypatch.setattr(manual, "utc_now", lambda: at)
     monkeypatch.setattr(manual, "_sleep", lambda seconds: None)
     return _main(stack, monkeypatch, list(argv))
@@ -417,7 +422,7 @@ def test_the_wait_for_provisioning_polls_until_its_deadline(seeded, monkeypatch)
     slept: list[float] = []
     monkeypatch.setattr(manual, "utc_now", lambda: T0)
     monkeypatch.setattr(manual, "_sleep", slept.append)
-    assert _main(stack, monkeypatch, ["manual"])[0] == 1
+    assert _main(stack, monkeypatch, list(DETAIL_ONLY))[0] == 1
     polls = manual.PROVISION_WAIT_SECONDS // manual.POLL_SECONDS
     assert slept == [manual.POLL_SECONDS] * polls
     assert stack.requests.count(("GET", f"/reservations/{_samples(stack)[0]['id']}")) == polls
@@ -613,8 +618,12 @@ def test_an_unknown_piece_is_refused_before_anything_is_sent():
 
     story = Story(httpx.Client(transport=httpx.MockTransport(no_account)), no_account)
     with pytest.raises(ManualSeedRefused) as info:
-        run_story(story, only=["reservation-detail", "notifications"])
-    assert str(info.value) == "no piece named notifications; the pieces are reservation-detail"
+        run_story(story, only=["reservation-detail", "calendar"])
+    assert str(info.value) == (
+        "no piece named calendar; the pieces are accounts-and-prefs, fork-story, "
+        "notifications, purpose-queue, reservation-detail, reservation-variety, "
+        "sample-gear, story-topologies"
+    )
 
 
 def test_the_cli_offers_each_piece_by_name():
@@ -622,5 +631,6 @@ def test_the_cli_offers_each_piece_by_name():
     assert parser.parse_args(["manual", "--only", "reservation-detail"]).only == [
         "reservation-detail"
     ]
+    assert parser.parse_args(["manual", "--only", "notifications"]).only == ["notifications"]
     with pytest.raises(SystemExit):
-        parser.parse_args(["manual", "--only", "notifications"])
+        parser.parse_args(["manual", "--only", "calendar"])

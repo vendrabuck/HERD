@@ -168,12 +168,40 @@ Adding or converting a figure, end to end:
    (DEVELOPMENT.md, "Seeding"); without them it seeds `https://localhost/api` as
    `admin@example.com`. `make manual-screenshots` and `make manual-screenshots-check` read
    the stack's address from `E2E_HOST_BASE_URL`, and a figure whose `user` is `superadmin`
-   reads `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`. None of the three targets runs
-   under `STACK=`. `make seed-manual` changes the stack it runs on and never undoes it:
+   reads `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`. All three targets run
+   under `STACK=` (below). `make seed-manual` changes the stack it runs on and never undoes it:
    user2 holds an ACTIVE reservation on four devices for 7 days, and a driver, a
    hypervisor, a secret, and a template stay behind (DEVELOPMENT.md, "Seeding"). Do not
    run it on a stack whose seeded e2e or load tests will run afterwards. The nightly runs
    it after both for that reason.
+   The figures are captured from a dedicated capture stack, never from the live demo: an
+   extra stack (DEVELOPMENT.md, "A second stack") brought up with
+   `make stack-up STACK=<name> STACK_PORT_BASE=<base>` from a checkout with a fresh
+   `.env` (`make init`), then `make seed` and `make seed-manual` with the same `STACK`
+   and `STACK_PORT_BASE`. Under `STACK` the three targets read that stack's own URL
+   whatever the environment holds, and `SEED_MANUAL_ARGS` and `MANUAL_SHOTS_ARGS` may
+   carry only `--only` options; the superadmin is read as above, the environment
+   first, then the `.env` of the checkout make runs in.
+   From a worktree (no `.env`), never copy the stack's `.env` in: give its bind address
+   on the command line and its superadmin in the environment, read from the `.env` of
+   the checkout that brought it up. For the capture stack `herd-capture` on base 20000:
+
+   ```
+   E=<the checkout that brought the stack up>/.env
+   export SUPERADMIN_EMAIL="$(sed -n 's/^SUPERADMIN_EMAIL=//p' "$E")"
+   export SUPERADMIN_PASSWORD="$(sed -n 's/^SUPERADMIN_PASSWORD=//p' "$E")"
+   make gateway-url STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   make seed-manual STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   make manual-screenshots-check STACK=herd-capture STACK_PORT_BASE=20000 HERD_GATEWAY_BIND=192.168.1.27
+   ```
+
+   `make gateway-url` must print `https://192.168.1.27:20443` before anything else runs;
+   without `HERD_GATEWAY_BIND` it prints `https://localhost:20443`, an address that stack
+   never answers.
+   Since the story grew to eight pieces, a capture stack also keeps the story's sample
+   gear, user2's three topologies, the live-edited, finished, and future bookings,
+   user5's booking, three Purpose Review rows, the `newcomer` account, and saved list
+   settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding").
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
@@ -185,8 +213,9 @@ Adding or converting a figure, end to end:
    exactly). A step that types into a list's search box fails the figure, since the box
    saves the search as a preference; a filtered list comes from the seed.
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
-   `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (`none`
-   for a figure taken signed out, such as the sign-in page), the route, steps that save
+   `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (a
+   seeded one, one the story creates such as `newcomer`, or `none` for a figure taken
+   signed out, such as the sign-in page), the route, steps that save
    nothing (`click`, with `modifiers` for a multi-select; `hover`, `expect`, `goto`,
    `press`, `fill`, `select`, `drag`, and `upload`, whose file sits beside the spec and
    is never a `.toml` file, since the tool takes every `.toml` file there for a spec;
