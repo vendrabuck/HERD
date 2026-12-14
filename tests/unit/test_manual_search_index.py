@@ -160,7 +160,7 @@ class _BoundaryScan(HTMLParser):
     """
 
     _EXCLUDED_TAGS = frozenset("script style template noscript header nav aside".split())
-    _EXCLUDED_CLASSES = frozenset({"foot", "pagenav", "shot-stage"})
+    _EXCLUDED_CLASSES = frozenset({"foot", "pagenav", "shot-full", "shot-stage"})
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -1152,9 +1152,11 @@ def test_shot_stage_mockups_are_excluded_but_their_captions_are_not(manual: Path
         manual / "guide.html",
         "<p>Body two.</p>",
         '<p>Body two.</p><figure class="shot"><div class="shot-frame"><div class="shot-stage">'
-        "<span>Inventory</span><span>Topology</span><h2>Dialog</h2></div></div>"
+        "<span>Inventory</span><span>Topology</span><h2>Dialog</h2></div>"
+        '<a class="shot-full" href="assets/shots/a.png">Open the full-size image</a></div>'
         '<p class="shotcap"><b>The caption.</b></p></figure>',
     )
+    # Neither the mockup nor a real screenshot's phone-width image link is indexed.
     assert _records(manual, "guide.html")[2]["text"] == "Body two. The caption."
 
 

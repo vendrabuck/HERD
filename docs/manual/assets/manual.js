@@ -251,7 +251,7 @@ var HERDManualSearch = (function () {
   // two readers differ fails the frontend test that compares this reader's
   // records with the index on every real page, once a page uses that markup.
   var EXCLUDED_TAGS = ["script", "style", "template", "noscript", "header", "nav", "aside"];
-  var EXCLUDED_CLASSES = ["foot", "pagenav", "shot-stage"];
+  var EXCLUDED_CLASSES = ["foot", "pagenav", "shot-full", "shot-stage"];
   var EXCLUDED_IDS = ["totop"];
   var INLINE_TAGS = ["a", "abbr", "b", "cite", "code", "em", "i", "kbd", "mark", "q", "s",
     "small", "strong", "sub", "sup", "u", "var"];
