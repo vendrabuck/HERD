@@ -31,9 +31,16 @@ What they prove in a real Chromium:
   is held back by the server), after it loads, and after the window is resized to a
   narrower width;
 - each pin is a link to its legend item, named by its number and the item's bold lead:
-  Tab reaches the pins in order, focus on a pin highlights its item and dims the other
-  pin, Enter moves focus to the item, the item's button moves it back to the pin, and
-  the full-size image link shows only at phone width.
+  the pins are one tab stop and the legend's buttons another (the page has two stops
+  where it had four), the arrow keys, Home, and End move among the pins, focus on a pin
+  highlights its item and dims the other pin, Enter moves focus to the item, Tab from
+  the item reaches its button, which moves focus back to the pin, and the full-size
+  image link shows only at phone width;
+- on a mock figure whose annotated elements come in DOM order 3, 1, 2, the pins are in
+  pin order and the arrows walk them 1, 2, 3 and wrap; a dimmed mark's computed
+  opacity is 0.7; a mouse click in a legend item's text, or a text selection there,
+  leaves nothing dimmed once the pointer leaves; and a key press hands the highlight
+  from a resting mouse back to the focused pin.
 """
 
 import http.server
@@ -95,7 +102,7 @@ body { margin: 0; font: 14px sans-serif; }
 <button id="save" style="position:absolute;left:0;top:30px">Save</button>
 <div id="dlg" role="dialog" aria-label="Reservation">
   <button class="p" id="a" style="left:20px;top:30px;width:100px;height:40px">Details</button>
-  <span class="p" id="b" style="left:200px;top:150px;width:150px;height:60px">Block</span>
+  <span class="p" id="b" style="left:200px;top:150px;width:150px;height:80px">Block</span>
   <span class="p twin" style="left:10px;top:250px;width:20px;height:20px">x</span>
   <span class="p twin" style="left:40px;top:250px;width:20px;height:20px">y</span>
   <span class="p" id="none" style="display:none;left:80px;top:250px;width:20px;height:20px">n</span>
@@ -271,13 +278,13 @@ def test_write_mode_writes_the_image_and_exact_pins_and_a_rerun_changes_nothing(
     # The IHDR chunk: width and height in device pixels, the clip times the scale.
     assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (880, 680)
     page = (manual / "page.html").read_text()
-    # Clip: x 80 to 520, y 80 to 420. Pin 1 at (120, 130) 100x40; pin 2 at (300, 250) 150x60.
+    # Clip: x 80 to 520, y 80 to 420. Pin 1 at (120, 130) 100x40; pin 2 at (300, 250) 150x80.
     assert (
         '<span class="shot-pin" style="left:9.09%;top:14.71%;width:22.73%;height:11.76%" '
         'data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true">'
     ) in page
     assert (
-        '<span class="shot-pin" style="left:50%;top:50%;width:34.09%;height:17.65%" '
+        '<span class="shot-pin" style="left:50%;top:50%;width:34.09%;height:23.53%" '
         'data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true">'
     ) in page
     assert 'width="440" height="340" alt="A dialog."' in page
@@ -471,7 +478,8 @@ def test_annotate_marks_the_boxes_before_and_after_the_image_loads_and_on_resize
         page.wait_for_timeout(200)
         _assert_marks_match_the_tool(_marks(page), 658)
         page.evaluate("document.querySelector('main').style.maxWidth = '400px'")
-        page.set_viewport_size({"width": 700, "height": 900})
+        # 800 wide: above 720, where a real screenshot keeps a 640 px floor.
+        page.set_viewport_size({"width": 800, "height": 900})
         page.wait_for_function(
             "Math.abs(Number(document.querySelector('svg.anno-layer').getAttribute('width'))"
             " - 398) < 1"
@@ -492,10 +500,26 @@ def test_a_pin_and_its_legend_item_are_linked_by_keyboard(tmp_path, app, pw_brow
         page.goto(f"{app}/manual/page.html")
         page.wait_for_function("document.querySelectorAll('a.anno-pin').length === 2")
         focused = "() => document.activeElement.getAttribute('aria-label')"
-        # The stage's pins come first in the tab order, in pin order.
-        page.keyboard.press("Tab")
+        # The pins are one tab stop and the legend's buttons another: two stops, then the
+        # page is done (the old build had four, a pin or a button each).
+        stops = []
+        for _ in range(3):
+            page.keyboard.press("Tab")
+            stops.append(page.evaluate(focused))
+        assert stops == [
+            "Pin 1: Details, go to its legend item",
+            "Show pin 1, Details, in the figure",
+            None,
+        ]
+        page.keyboard.press("Shift+Tab")
+        page.keyboard.press("Shift+Tab")
         assert page.evaluate(focused) == "Pin 1: Details, go to its legend item"
-        page.keyboard.press("Tab")
+        # Arrows move among the pins, End and Home go to the ends, and Right wraps.
+        page.keyboard.press("ArrowRight")
+        assert page.evaluate(focused) == "Pin 2: The box, go to its legend item"
+        page.keyboard.press("ArrowRight")
+        assert page.evaluate(focused) == "Pin 1: Details, go to its legend item"
+        page.keyboard.press("End")
         assert page.evaluate(focused) == "Pin 2: The box, go to its legend item"
         # Focus on pin 2 highlights item 2 and dims pin 1.
         state = """() => [document.querySelector('figure').classList.contains('anno-dim'),
@@ -514,10 +538,86 @@ def test_a_pin_and_its_legend_item_are_linked_by_keyboard(tmp_path, app, pw_brow
         assert page.evaluate(focused) == "Show pin 2, The box, in the figure"
         page.keyboard.press("Enter")
         assert page.evaluate(focused) == "Pin 2: The box, go to its legend item"
+        page.keyboard.press("Home")
+        assert page.evaluate(focused) == "Pin 1: Details, go to its legend item"
         # The image link is offered only at phone width.
         link = page.locator("a.shot-full")
         assert not link.is_visible()
         page.set_viewport_size({"width": 390, "height": 800})
         assert link.is_visible()
+    finally:
+        context.close()
+
+
+MOCK_PAGE = """<!doctype html><html><head>
+<link rel="stylesheet" href="assets/manual.css" /><link rel="stylesheet" href="assets/app.css" />
+</head><body><main class="main" style="max-width:900px">
+<figure class="shot"><div class="shot-frame"><div class="shot-stage" style="height:300px">
+  <div data-anno="3" data-anno-noring
+    style="position:absolute;left:600px;top:40px;width:80px;height:30px">c</div>
+  <div data-anno="1" data-anno-noring
+    style="position:absolute;left:100px;top:40px;width:80px;height:30px">a</div>
+  <div data-anno="2" data-anno-noring
+    style="position:absolute;left:350px;top:40px;width:80px;height:30px">b</div>
+</div></div></figure>
+<ol class="legend">
+  <li><b>First</b>: the first control on the screen.</li>
+  <li><b>Second</b>: the second control on the screen.</li>
+  <li><b>Third</b>: the third control on the screen.</li>
+</ol>
+<p id="after" style="height:400px">After.</p>
+</main><script src="assets/annotate.js"></script></body></html>
+"""
+
+
+def test_pins_on_a_mock_out_of_dom_order_dims_clicks_and_hover(tmp_path, app, pw_browser):
+    _, manual = _setup(tmp_path, {}, {})
+    (manual / "mock.html").write_text(MOCK_PAGE)
+    context = pw_browser.new_context(viewport={"width": 1000, "height": 900})
+    try:
+        page = context.new_page()
+        page.goto(f"{app}/manual/mock.html")
+        page.wait_for_function("document.querySelectorAll('a.anno-pin').length === 3")
+        text = "() => document.activeElement.textContent"
+        dim = """() => [document.querySelector('figure').classList.contains('anno-dim'),
+          [...document.querySelectorAll('.anno-pin.is-active')].map(p => p.textContent)]"""
+        # The pins are in pin order in the DOM and the arrows walk them 1, 2, 3 and wrap.
+        assert page.evaluate(
+            "[...document.querySelectorAll('.anno-pins > .anno-pin')].map(p => p.textContent)"
+        ) == ["1", "2", "3"]
+        page.keyboard.press("Tab")
+        walked = [page.evaluate(text)]
+        for _ in range(3):
+            page.keyboard.press("ArrowRight")
+            walked.append(page.evaluate(text))
+        assert walked == ["1", "2", "3", "1"]
+        # A dimmed mark fades to 0.7, the active one stays at 1.
+        opacity = """n => getComputedStyle(document.querySelector(
+          'svg.anno-layer g[data-anno-n="' + n + '"]')).opacity"""
+        assert page.evaluate(dim) == [True, ["1"]]
+        page.wait_for_timeout(300)  # the .15s fade
+        assert page.evaluate(opacity, "2") == "0.7"
+        assert page.evaluate(opacity, "1") == "1"
+        # A key press hands the highlight from a resting mouse back to the focused pin.
+        page.hover("ol.legend > li:nth-child(3)")
+        assert page.evaluate(dim) == [True, ["3"]]
+        page.keyboard.press("Shift")
+        assert page.evaluate(dim) == [True, ["1"]]
+        # A click in an item's text, then the pointer leaving: nothing stays dimmed.
+        page.keyboard.press("Escape")
+        page.evaluate("document.activeElement.blur()")
+        page.mouse.move(0, 0)
+        page.click("ol.legend > li:nth-child(2)", position={"x": 200, "y": 10})
+        page.hover("#after")
+        assert page.evaluate(dim) == [False, []]
+        # A text selection in an item still works and leaves nothing dimmed.
+        box = page.locator("ol.legend > li:nth-child(2)").bounding_box()
+        page.mouse.move(box["x"] + 120, box["y"] + 10)
+        page.mouse.down()
+        page.mouse.move(box["x"] + 300, box["y"] + 10, steps=5)
+        page.mouse.up()
+        assert len(page.evaluate("window.getSelection().toString()")) > 5
+        page.hover("#after")
+        assert page.evaluate(dim) == [False, []]
     finally:
         context.close()

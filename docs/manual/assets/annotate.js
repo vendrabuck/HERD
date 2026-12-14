@@ -24,12 +24,25 @@
    Pins and legends: a figure's legend is the <ol class="legend"> right after the
    <figure> (the rule tests/unit/test_manual_figure_legends.py enforces), and pin N
    explains legend item N. A pin whose item exists and is pictured is a link to that
-   item, named "Pin N: <the item's first bold text>, go to its legend item". Hovering
-   or focusing a pin, or hovering or focusing inside its legend item, highlights the
-   pin, its mark and the item and dims the figure's other marks; following a pin
-   scrolls to the item and focuses it; each pictured item gets a button over its
-   number that scrolls to the pin and focuses it. A pin with no item, or a figure
-   with no legend, is drawn but not linked.
+   item, named "Pin N: <lead>, go to its legend item", where <lead> is the item's
+   first bold text (its text up to the first colon or full stop when it has none),
+   without trailing punctuation. Hovering or focusing a pin, hovering its legend item,
+   or focusing inside the item from the keyboard highlights the pin, its mark and the
+   item and dims the figure's other marks (focus that a mouse press puts inside an
+   item does not, so clicking or selecting its text leaves the figure as it was);
+   following a pin scrolls to the item and focuses it; each pictured item gets a
+   button over its number that scrolls to the pin and focuses it. A pin with no item,
+   or a figure with no legend, is drawn but not linked.
+
+   Keyboard: a stage's pins sit in one <div class="anno-pins" role="toolbar"
+   aria-label="Figure pins">, in pin-number order whatever the order of the annotated
+   elements, and are ONE tab stop (a roving tabindex: the current pin has tabindex 0,
+   the others -1). Right or Down moves to the next pin, Left or Up to the previous
+   one, wrapping at either end; Home and End go to the first and last. A legend's
+   buttons are one tab stop the same way. Following a pin makes its item's button the
+   legend's stop, so Tab from the item reaches it, and the button makes its pin the
+   figure's stop. Any key press drops a mouse hover's highlight, so keyboard focus
+   wins over a resting mouse.
 
    Canvas edges (inside a .hd-canvas):
      <script type="application/json" class="hd-edges">
@@ -196,18 +209,61 @@
       var st = stateOf(figure);
       if (st.hover === n) { st.hover = null; render(figure); }
     });
-    node.addEventListener("focusin", function () { stateOf(figure).focus = n; render(figure); });
+    // A mouse press inside a legend item (on its text, a link, its button) may move focus
+    // there; that focus does not hold the highlight, which hover already shows.
+    if (node.tagName === "LI") {
+      node.addEventListener("mousedown", function () {
+        node._annoPress = true;
+        setTimeout(function () { node._annoPress = false; }, 0);
+      });
+    }
+    node.addEventListener("focusin", function () {
+      if (node._annoPress) return;
+      stateOf(figure).focus = n;
+      render(figure);
+    });
     node.addEventListener("focusout", function () {
       var st = stateOf(figure);
       if (st.focus === n) { st.focus = null; render(figure); }
     });
   }
 
+  // ---------- annotations: one tab stop per group (roving tabindex) ----------
+  var ROVE_KEYS = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1, Home: "first", End: "last" };
+
+  function setStop(list, el) {
+    list.forEach(function (x) { x.setAttribute("tabindex", x === el ? "0" : "-1"); });
+  }
+
+  // `members()` lists the group in order; focus on a member makes it the group's stop.
+  function rove(node, members) {
+    node.addEventListener("focus", function () { setStop(members(), node); });
+    node.addEventListener("keydown", function (ev) {
+      var k = ROVE_KEYS[ev.key];
+      if (!k || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      var list = members(), i = list.indexOf(node);
+      if (i < 0) return;
+      var j = k === "first" ? 0 : k === "last" ? list.length - 1 : (i + k + list.length) % list.length;
+      ev.preventDefault();
+      list[j].focus();
+    });
+  }
+
+  // Keep exactly one member of the group at tabindex 0: the current one, else the first.
+  function keepStop(list) {
+    var cur = null;
+    list.forEach(function (x) { if (!cur && x.getAttribute("tabindex") === "0") cur = x; });
+    setStop(list, cur || list[0]);
+  }
+
+  function chipsOf(legend) {
+    return legend ? [].slice.call(legend.querySelectorAll("button.anno-chip")) : [];
+  }
+
   function linkItem(li, figure, n, pin) {
     if (li._annoPin) { li._annoPin = pin; return; }
     li._annoPin = pin;
     li.setAttribute("data-anno-n", n);
-    if (!li.hasAttribute("tabindex")) li.setAttribute("tabindex", "-1");
     var chip = document.createElement("button");
     chip.type = "button";
     chip.className = "anno-chip";
@@ -219,10 +275,29 @@
       target.focus({ preventScroll: true });
     });
     li.insertBefore(chip, li.firstChild);
+    li._annoChip = chip;
+    var legend = legendOf(figure);
+    rove(chip, function () { return chipsOf(legend); });
+    // The item is focusable only while a pin has sent focus to it, so a click on its text
+    // never focuses it.
+    li.addEventListener("blur", function () {
+      if (li._annoTabindex) { li.removeAttribute("tabindex"); li._annoTabindex = false; }
+    });
     track(li, figure, n);
   }
 
-  function makePin(el, stage) {
+  function followPin(li, figure) {
+    if (!li.hasAttribute("tabindex")) { li.setAttribute("tabindex", "-1"); li._annoTabindex = true; }
+    if (li._annoChip) setStop(chipsOf(legendOf(figure)), li._annoChip);
+    scrollTo(li);
+    li.focus({ preventScroll: true });
+  }
+
+  function pinsOf(group) {
+    return [].slice.call(group.querySelectorAll("a.anno-pin"));
+  }
+
+  function makePin(el, stage, group) {
     var n = el.getAttribute("data-anno");
     var figure = stage.closest("figure");
     var li = figure ? itemFor(figure, n) : null;
@@ -233,9 +308,9 @@
       pin.setAttribute("aria-label", "Pin " + n + ": " + leadOf(li) + ", go to its legend item");
       pin.addEventListener("click", function (ev) {
         ev.preventDefault();
-        scrollTo(li);
-        li.focus({ preventScroll: true });
+        followPin(li, figure);
       });
+      rove(pin, function () { return pinsOf(group); });
       track(pin, figure, n);
       linkItem(li, figure, n, pin);
     } else {
@@ -254,7 +329,20 @@
     var old = stage.querySelector("svg.anno-layer");
     if (old) old.remove();
 
-    var marks = stage.querySelectorAll("[data-anno]");
+    // Pins in pin-number order, whatever the order of the annotated elements, so the
+    // reading order and the arrow keys go 1, 2, 3.
+    var marks = [].slice.call(stage.querySelectorAll("[data-anno]"));
+    var num = function (el) {
+      var v = Number(el.getAttribute("data-anno"));
+      return isNaN(v) ? 1e9 : v;
+    };
+    marks.sort(function (a, b) { return num(a) - num(b); });
+    var group = stage._annoPins;
+    if (!group || group.parentNode !== stage) {
+      group = document.createElement("div");
+      group.className = "anno-pins";
+      stage._annoPins = group;
+    }
     var keep = [];
     var W = stage.clientWidth, H = stage.clientHeight;
     // a stage narrower than SMALL px (a phone) gets 18 px pins (manual.css .anno-small)
@@ -319,19 +407,42 @@
       svg.appendChild(g);
 
       // a pin is made once and moved on every redraw, so focus on it survives a redraw
-      var pin = el._annoPin && el._annoPin.parentNode === stage ? el._annoPin : makePin(el, stage);
+      var pin = el._annoPin && el._annoPin.parentNode === group ? el._annoPin : makePin(el, stage, group);
       pin.style.left = pp.x + "px";
       pin.style.top = pp.y + "px";
-      if (pin.parentNode !== stage) stage.appendChild(pin);
       keep.push(pin);
     });
 
     stage.querySelectorAll(".anno-pin").forEach(function (p) {
       if (keep.indexOf(p) < 0) p.remove();
     });
-    if (marks.length) stage.insertBefore(svg, stage.firstChild);
+    // Put the pins in order; a pin already in its place is not moved, so it keeps focus.
+    keep.forEach(function (pin, i) {
+      if (group.children[i] !== pin) group.insertBefore(pin, group.children[i] || null);
+    });
+    var linked = pinsOf(group);
+    if (linked.length) {
+      group.setAttribute("role", "toolbar");
+      group.setAttribute("aria-label", "Figure pins");
+      group.removeAttribute("aria-hidden");
+      keepStop(linked);
+    } else {
+      group.removeAttribute("role");
+      group.removeAttribute("aria-label");
+      group.setAttribute("aria-hidden", "true");
+    }
+    if (marks.length) {
+      stage.insertBefore(svg, stage.firstChild);
+      if (group.parentNode !== stage) stage.appendChild(group);
+    } else if (group.parentNode === stage) {
+      group.remove();
+    }
     var figure = stage.closest("figure");
-    if (figure) render(figure);
+    if (figure) {
+      var chips = chipsOf(legendOf(figure));
+      if (chips.length) keepStop(chips);
+      render(figure);
+    }
   }
 
   function redrawAll() {
@@ -353,6 +464,13 @@
     var ro = new ResizeObserver(schedule);
     document.querySelectorAll(".shot-stage, .hd-canvas").forEach(function (n) { ro.observe(n); });
   }
+  // A key press hands the highlight back to keyboard focus: a mouse resting on a pin or
+  // an item would otherwise keep its own pair lit while focus moves elsewhere.
+  document.addEventListener("keydown", function () {
+    document.querySelectorAll("figure").forEach(function (figure) {
+      if (figure._anno && figure._anno.hover !== null) { figure._anno.hover = null; render(figure); }
+    });
+  }, true);
   // expose for manual re-trigger (e.g. when an <details> opens)
   window.HERDannotate = redrawAll;
   document.addEventListener("toggle", function (e) {

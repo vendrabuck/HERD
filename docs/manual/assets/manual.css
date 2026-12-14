@@ -188,15 +188,19 @@ hr.rule{border:none;border-top:1px solid var(--border);margin:52px 0;}
 /* marks and pins drawn by annotate.js: one colour, --anno. A pin with a legend item is a
    link to it; hovering or focusing either one highlights both and dims the other marks
    (the figure carries .anno-dim, the pair .is-active). A dimmed pin turns white with a
-   red number and border instead of fading, so its number keeps its contrast. */
+   red number and border instead of fading, so its number keeps its contrast; a dimmed
+   ring or bracket fades to .7, which keeps it at 3.23:1 against white. */
 .anno-ring,.anno-bracket,.anno-arrow{stroke:var(--anno);}
 polygon.anno-arrow{fill:var(--anno);stroke:none;}
 .anno-mark{transition:opacity .15s;}
-.anno-dim .anno-mark{opacity:.25;}
+.anno-dim .anno-mark{opacity:.7;}
 .anno-dim .anno-mark.is-active{opacity:1;}
 .anno-mark.is-active .anno-bracket,.anno-mark.is-active .anno-ring{stroke-width:3;}
+/* the pins' group (one tab stop, arrow keys inside) covers the stage without taking
+   any room or any pointer event of its own */
+.anno-pins{position:absolute;inset:0;pointer-events:none;}
 .anno-pin{
-  position:absolute;z-index:21;transform:translate(-50%,-50%);
+  position:absolute;z-index:21;pointer-events:auto;transform:translate(-50%,-50%);
   width:22px;height:22px;border-radius:50%;box-sizing:border-box;
   background:var(--anno);color:#fff;border:1.5px solid var(--anno);
   font:700 12px/1 var(--font-sans);font-variant-numeric:tabular-nums;
@@ -347,6 +351,10 @@ kbd{font-family:var(--font-mono);font-size:12px;background:#fff;border:1px solid
   .cardgrid.c2,.cardgrid.c3{grid-template-columns:1fr;}
   h1.title{font-size:30px;}
   .stepblock{padding-left:52px;}
+  /* a real screenshot scales no lower than 640 px wide and the frame scrolls sideways,
+     so its fixed-size pins stay off the details they mark; the image link stays too */
+  .shot-frame:has(> .shot-real){overflow-x:auto;}
+  .shot-real{min-width:640px;}
   /* a real screenshot is too small to read at phone width: offer the image itself */
   .shot-full{display:block;padding:9px 14px;border-top:1px solid var(--gray-200);background:var(--gray-50);font-size:14px;font-weight:500;}
 }
@@ -356,6 +364,11 @@ kbd{font-family:var(--font-mono);font-size:12px;background:#fff;border:1px solid
   .manualbar,.side,#totop,.msearch,.cmd .copy,.navtoggle,.pagenav,.shot-full{display:none!important;}
   .anno-dim .anno-mark{opacity:1;}
   .anno-dim .anno-pin{background:var(--anno);color:#fff;}
+  .anno-mark.is-active .anno-bracket,.anno-mark.is-active .anno-ring{stroke-width:2;}
+  .anno-pin.is-active,a.anno-pin:focus-visible{transform:translate(-50%,-50%);box-shadow:0 0 0 2px #fff;}
+  ol.legend li.is-active{background:none;box-shadow:none;}
+  ol.legend li.is-active::before{box-shadow:none;}
+  ol.legend li:focus-visible,.anno-chip:focus-visible{outline:none;box-shadow:none;}
   body{background:#fff;}
   .shell{display:block;max-width:100%;padding:0;}
   .main{padding-top:0;}

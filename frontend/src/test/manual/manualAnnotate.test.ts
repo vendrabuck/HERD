@@ -5,9 +5,13 @@
 // annotate.js's exact text from disk, as manualSearch.test.ts does with manual.js, and
 // run it inside jsdom over a small figure and legend: each pin with a pictured legend
 // item becomes a link named by its number and the item's bold lead; hovering or
-// focusing a pin or its item highlights the pair and dims the rest; following a pin
-// moves focus to its item; the item's button moves focus back to the pin; a legend
-// item with no pin and a pin with no item are left unlinked. jsdom has no layout, so
+// focusing a pin or its item highlights the pair and dims the rest, and a mouse press
+// in an item does not hold it; following a pin moves focus to its item; the item's
+// button moves focus back to the pin; a legend item with no pin and a pin with no item
+// are left unlinked; the pins and the legend's buttons are one tab stop each, in pin
+// order, with arrow keys, Home, and End inside; and every real manual page keeps that
+// order and one stop per group. The dimmed marks' opacity is read from manual.css and
+// held to 3:1 against white. jsdom has no layout, so
 // where marks sit is not tested here: the engine test
 // tests/e2e/test_manual_shots_engine_playwright.py measures that in Chromium against
 // scripts/manual_shots.py's geometry, and drives the same keyboard path there.
@@ -17,17 +21,25 @@ import userEvent from "@testing-library/user-event";
 interface NodeFs {
   readFileSync(path: URL, encoding: "utf-8"): string;
 }
+interface NodeFsDir {
+  readdirSync(path: URL): string[];
+}
 const nodeFs = (
   globalThis as unknown as {
     process: { getBuiltinModule(id: string): unknown };
   }
-).process.getBuiltinModule("node:fs") as NodeFs;
+).process.getBuiltinModule("node:fs") as NodeFs & NodeFsDir;
 
 // A variable base keeps Vite from rewriting `new URL(..., import.meta.url)`
 // into an asset import, which its fs.allow check would refuse.
 const HERE = import.meta.url;
+const MANUAL = new URL("../../../../docs/manual/", HERE);
 const annotateJs = nodeFs.readFileSync(
-  new URL("../../../../docs/manual/assets/annotate.js", HERE),
+  new URL("assets/annotate.js", MANUAL),
+  "utf-8",
+);
+const manualCss = nodeFs.readFileSync(
+  new URL("assets/manual.css", MANUAL),
   "utf-8",
 );
 
@@ -43,12 +55,26 @@ const FIGURE = `
 </div></div><p class="shotcap">Caption.</p></figure>
 <!-- the legend comes right after the figure -->
 <ol class="legend">
-  <li><b>Owner</b>: who holds it.</li>
+  <li><b>Owner</b>: who holds it, as <a href="#after">the list</a> shows.</li>
   <li><strong>The activity.</strong> One row per device.</li>
   <li data-not-pictured="admin only"><span class="badge not-pictured">not pictured</span> <b>Classify now</b>: admins.</li>
   <li><b>Unpinned</b>: an item no pin points at.</li>
 </ol>
-<p>After.</p>`;
+<p id="after">After.</p>`;
+
+// Three pictured items whose annotated elements come in DOM order 3, 1, 2.
+const OUT_OF_ORDER = `
+<figure class="shot"><div class="shot-frame"><div class="shot-stage">
+  <div data-anno="3" data-anno-noring>c</div>
+  <div data-anno="1" data-anno-noring>a</div>
+  <div data-anno="2" data-anno-noring>b</div>
+</div></div></figure>
+<ol class="legend">
+  <li><b>First</b>: one.</li>
+  <li><b>Second</b>: two.</li>
+  <li><b>Third</b>: three.</li>
+</ol>
+<p id="after">After, with <a href="#top">a link</a>.</p>`;
 
 function run(): void {
   new Function(annotateJs)();
@@ -104,8 +130,14 @@ beforeEach(() => {
 
 afterEach(() => {
   document.body.innerHTML = "";
+  window.history.replaceState(null, "", window.location.pathname);
   vi.unstubAllGlobals();
 });
+
+function label(): string {
+  const el = document.activeElement as HTMLElement;
+  return el.getAttribute("aria-label") ?? el.tagName;
+}
 
 describe("annotate.js draws every pin and mark in one colour", () => {
   it("draws a pin per data-anno, a ring, a bracket, and no colour but --anno's", () => {
@@ -139,7 +171,19 @@ describe("a pin with a pictured legend item is a link to it", () => {
     );
     expect(pin("1").getAttribute("href")).toBe("#" + item(1).id);
     expect(item(1).id).toBe("legend-1-1");
-    expect(item(1).getAttribute("tabindex")).toBe("-1");
+    // An item is focusable only while a pin has sent focus to it.
+    expect(item(1).hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("names a pin by the text before the first colon when its item has no bold lead", () => {
+    document.body.innerHTML = FIGURE.replace(
+      "<li><b>Owner</b>: who holds it,",
+      "<li>Owner field: who holds it,",
+    );
+    run();
+    expect(pin("1").getAttribute("aria-label")).toBe(
+      "Pin 1: Owner field, go to its legend item",
+    );
   });
 
   it("keeps an item's own id", () => {
@@ -238,6 +282,61 @@ describe("hover and focus highlight the pair and dim the rest", () => {
     item(2).dispatchEvent(new MouseEvent("mouseleave"));
     expect(state()).toEqual([true, ["1"], ["1"], [1]]);
   });
+
+  it("hands the highlight back to keyboard focus on a key press, over a resting mouse", async () => {
+    const user = userEvent.setup();
+    item(2).dispatchEvent(new MouseEvent("mouseenter"));
+    expect(state()).toEqual([true, ["2"], ["2"], [2]]);
+    await user.tab();
+    expect(label()).toBe("Pin 1: Owner, go to its legend item");
+    expect(state()).toEqual([true, ["1"], ["1"], [1]]);
+    // the mouse still rests on item 2, and a key that moves nothing still hands over
+    pin("1").focus();
+    item(2).dispatchEvent(new MouseEvent("mouseenter"));
+    await user.keyboard("{Shift}");
+    expect(state()).toEqual([true, ["1"], ["1"], [1]]);
+  });
+});
+
+describe("a mouse press in a legend item does not hold the highlight", () => {
+  it("leaves nothing dimmed after a click in an item's text and the pointer leaving", async () => {
+    const user = userEvent.setup();
+    await user.click(item(2));
+    expect(document.activeElement).not.toBe(item(2));
+    await user.hover(document.getElementById("after") as HTMLElement);
+    expect(state()).toEqual(REST);
+  });
+
+  it("leaves nothing dimmed after a click on a link inside an item", async () => {
+    const user = userEvent.setup();
+    const link = item(1).querySelector("a") as HTMLAnchorElement;
+    await user.click(link);
+    expect(document.activeElement).toBe(link);
+    await user.hover(document.getElementById("after") as HTMLElement);
+    expect(state()).toEqual(REST);
+  });
+
+  it("still lets the reader select an item's text", async () => {
+    const user = userEvent.setup();
+    const text = item(2).lastChild as Text;
+    await user.pointer([
+      { keys: "[MouseLeft>]", target: item(2), node: text, offset: 1 },
+      { node: text, offset: 13 },
+      { keys: "[/MouseLeft]" },
+    ]);
+    expect(window.getSelection()?.toString()).toBe("One row per ");
+    await user.hover(document.getElementById("after") as HTMLElement);
+    expect(state()).toEqual(REST);
+  });
+
+  it("still highlights when focus reaches inside the item from the keyboard", async () => {
+    const user = userEvent.setup();
+    const link = item(1).querySelector("a") as HTMLAnchorElement;
+    (item(1).querySelector("button") as HTMLButtonElement).focus();
+    await user.tab();
+    expect(document.activeElement).toBe(link);
+    expect(state()).toEqual([true, ["1"], ["1"], [1]]);
+  });
 });
 
 describe("following a pin and its item's button", () => {
@@ -252,6 +351,10 @@ describe("following a pin and its item's button", () => {
     expect(window.location.hash).toBe("");
     // focus inside the item keeps the pair highlighted
     expect(state()).toEqual([true, ["1"], ["1"], [1]]);
+    expect(item(1).getAttribute("tabindex")).toBe("-1");
+    // leaving the item makes it unfocusable again
+    (item(1).querySelector("button") as HTMLButtonElement).focus();
+    expect(item(1).hasAttribute("tabindex")).toBe(false);
   });
 
   it("scrolls without animation when the reader asks for reduced motion", () => {
@@ -274,23 +377,28 @@ describe("following a pin and its item's button", () => {
     expect(document.activeElement).toBe(item(2));
   });
 
-  it("reaches the pins by Tab, in order, then the items' buttons", async () => {
+  it("makes the pins one tab stop and the legend's buttons another", async () => {
     const user = userEvent.setup();
     const seen: string[] = [];
     for (let i = 0; i < 4; i++) {
       await user.tab();
-      seen.push(
-        (document.activeElement as HTMLElement).getAttribute(
-          "aria-label",
-        ) as string,
-      );
+      seen.push(label());
     }
+    // the pins' stop, the buttons' stop, then the link in item 1, then out of the page
     expect(seen).toEqual([
       "Pin 1: Owner, go to its legend item",
-      "Pin 2: The activity, go to its legend item",
       "Show pin 1, Owner, in the figure",
-      "Show pin 2, The activity, in the figure",
+      "A",
+      "BODY",
     ]);
+    const group = document.querySelector(".anno-pins") as HTMLElement;
+    expect(group.getAttribute("role")).toBe("toolbar");
+    expect(group.getAttribute("aria-label")).toBe("Figure pins");
+    expect(
+      [...document.querySelectorAll("a.anno-pin")].map((p) =>
+        p.getAttribute("tabindex"),
+      ),
+    ).toEqual(["0", "-1"]);
   });
 
   it("moves focus from an item's button back to its pin, with Enter or Space", async () => {
@@ -306,6 +414,173 @@ describe("following a pin and its item's button", () => {
     chip.focus();
     await user.keyboard(" ");
     expect(document.activeElement).toBe(pin("2"));
+  });
+});
+
+describe("pins in pin order, one tab stop, arrow keys inside", () => {
+  beforeEach(() => {
+    document.body.innerHTML = OUT_OF_ORDER;
+    run();
+  });
+
+  it("puts the pins in pin order whatever the order of the elements", async () => {
+    expect(
+      [...document.querySelectorAll(".anno-pins > .anno-pin")].map(
+        (p) => p.textContent,
+      ),
+    ).toEqual(["1", "2", "3"]);
+    const user = userEvent.setup();
+    await user.tab();
+    expect(label()).toBe("Pin 1: First, go to its legend item");
+  });
+
+  it("moves among the pins with the arrows, wrapping, and Home and End", async () => {
+    const user = userEvent.setup();
+    await user.tab();
+    const seen: string[] = [];
+    for (const key of [
+      "{ArrowRight}",
+      "{ArrowRight}",
+      "{ArrowRight}",
+      "{ArrowLeft}",
+      "{Home}",
+      "{End}",
+      "{ArrowDown}",
+      "{ArrowUp}",
+    ]) {
+      await user.keyboard(key);
+      seen.push((document.activeElement as HTMLElement).textContent as string);
+    }
+    expect(seen).toEqual(["2", "3", "1", "3", "1", "3", "1", "3"]);
+    // the pin last reached is the group's one stop
+    expect(
+      [...document.querySelectorAll("a.anno-pin")].map((p) =>
+        p.getAttribute("tabindex"),
+      ),
+    ).toEqual(["-1", "-1", "0"]);
+    await user.tab();
+    expect(label()).toBe("Show pin 1, First, in the figure");
+    await user.tab({ shift: true });
+    expect(label()).toBe("Pin 3: Third, go to its legend item");
+  });
+
+  it("leaves an arrow with a modifier to the browser", async () => {
+    const user = userEvent.setup();
+    await user.tab();
+    await user.keyboard("{Shift>}{ArrowRight}{/Shift}");
+    expect(label()).toBe("Pin 1: First, go to its legend item");
+  });
+
+  it("moves among the legend's buttons the same way, and the way back works", async () => {
+    const user = userEvent.setup();
+    await user.tab();
+    await user.tab();
+    expect(label()).toBe("Show pin 1, First, in the figure");
+    await user.keyboard("{ArrowDown}");
+    expect(label()).toBe("Show pin 2, Second, in the figure");
+    await user.keyboard("{End}");
+    expect(label()).toBe("Show pin 3, Third, in the figure");
+    await user.keyboard("{ArrowRight}");
+    expect(label()).toBe("Show pin 1, First, in the figure");
+    await user.keyboard("{End}{Enter}");
+    // the button sends focus to its pin, which becomes the pins' stop
+    expect(label()).toBe("Pin 3: Third, go to its legend item");
+    // Enter on pin 3 lands on item 3; Tab from there reaches item 3's button
+    await user.keyboard("{Home}{ArrowRight}{Enter}");
+    expect(document.activeElement).toBe(item(2));
+    await user.tab();
+    expect(label()).toBe("Show pin 2, Second, in the figure");
+    await user.keyboard("{Enter}");
+    expect(label()).toBe("Pin 2: Second, go to its legend item");
+    // one stop each still: the pins, the buttons, the page's link
+    (document.activeElement as HTMLElement).blur();
+    const seen: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      await user.tab();
+      seen.push(label());
+    }
+    expect(seen).toEqual([
+      "Pin 2: Second, go to its legend item",
+      "Show pin 2, Second, in the figure",
+      "A",
+    ]);
+  });
+});
+
+describe("every real manual page keeps its pins in order, one stop per group", () => {
+  const pages = nodeFs
+    .readdirSync(MANUAL)
+    .filter((f) => f.endsWith(".html") && !f.startsWith("release-"))
+    .sort();
+
+  it("finds the pages with pins", () => {
+    expect(pages.length).toBeGreaterThan(10);
+  });
+
+  it.each(pages)("%s", async (file) => {
+    const html = nodeFs.readFileSync(new URL(file, MANUAL), "utf-8");
+    const body = /<body[^>]*>([\s\S]*)<\/body>/.exec(html);
+    document.body.innerHTML = (body ? body[1] : html).replace(
+      /<script[\s\S]*?<\/script>/g,
+      "",
+    );
+    run();
+    const user = userEvent.setup();
+    for (const group of document.querySelectorAll<HTMLElement>(".anno-pins")) {
+      const all = [...group.children].map((p) => Number(p.textContent));
+      expect(all).toEqual([...all].sort((a, b) => a - b));
+      const links = [...group.querySelectorAll<HTMLElement>("a.anno-pin")];
+      if (!links.length) continue;
+      expect(links.map((p) => p.getAttribute("tabindex"))).toEqual(
+        links.map((_, i) => (i === 0 ? "0" : "-1")),
+      );
+      // the arrows walk the linked pins in pin order and wrap
+      links[0].focus();
+      const walked: string[] = [];
+      for (let i = 0; i < links.length; i++) {
+        await user.keyboard("{ArrowRight}");
+        walked.push((document.activeElement as HTMLElement).textContent as string);
+      }
+      expect(walked).toEqual([
+        ...links.slice(1).map((p) => p.textContent as string),
+        links[0].textContent as string,
+      ]);
+    }
+    for (const legend of document.querySelectorAll("ol.legend")) {
+      const chips = [...legend.querySelectorAll("button.anno-chip")];
+      if (!chips.length) continue;
+      expect(chips.filter((c) => c.getAttribute("tabindex") === "0")).toEqual([
+        chips[0],
+      ]);
+    }
+  });
+});
+
+describe("a dimmed mark keeps 3:1 against white", () => {
+  // sRGB relative luminance of 0 to 255 channels, and the contrast ratio, WCAG 2.1
+  const lum = (rgb: number[]): number => {
+    const l = rgb.map((c) => {
+      const v = c / 255;
+      return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
+  };
+  const ratio = (a: number, b: number) =>
+    (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+
+  it("fades a dimmed ring or bracket to .7, whose blend on white is at least 3:1", () => {
+    const rule = /\.anno-dim \.anno-mark\{opacity:([0-9.]+);\}/.exec(manualCss);
+    expect(rule).not.toBeNull();
+    const opacity = Number((rule as RegExpExecArray)[1]);
+    expect(opacity).toBe(0.7);
+    const anno = (/--anno:(#[0-9a-f]{6});/.exec(manualCss) as RegExpExecArray)[1];
+    const blend = [1, 3, 5].map(
+      (i) => parseInt(anno.slice(i, i + 2), 16) * opacity + 255 * (1 - opacity),
+    );
+    const white = lum([255, 255, 255]);
+    expect(ratio(lum(blend), white)).toBeGreaterThanOrEqual(3);
+    // gray-50, the dialog's row tint, too
+    expect(ratio(lum(blend), lum([249, 250, 251]))).toBeGreaterThanOrEqual(3);
   });
 });
 
