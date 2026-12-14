@@ -552,10 +552,11 @@ describe("every real manual page keeps its pins in order, one stop and one name 
 
   it.each(pages)("%s", async (file) => {
     const html = nodeFs.readFileSync(new URL(file, MANUAL), "utf-8");
-    const body = /<body[^>]*>([\s\S]*)<\/body>/.exec(html);
-    document.body.innerHTML = (body ? body[1] : html).replace(
-      /<script[\s\S]*?<\/script>/g,
-      "",
+    // Parse the page and move its body over without the scripts; annotate.js is run by hand below.
+    const page = new DOMParser().parseFromString(html, "text/html");
+    page.querySelectorAll("script").forEach((s) => s.remove());
+    document.body.replaceChildren(
+      ...[...page.body.childNodes].map((node) => document.importNode(node, true)),
     );
     run();
     const user = userEvent.setup();

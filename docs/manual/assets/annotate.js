@@ -306,7 +306,8 @@
     var pin;
     if (li) {
       pin = document.createElement("a");
-      pin.href = "#" + idFor(li, figure, n);
+      // The id is page text: encode it so the link is a fragment whatever it holds.
+      pin.href = "#" + encodeURIComponent(idFor(li, figure, n));
       pin.setAttribute("aria-label", "Pin " + n + ": " + leadOf(li) + ", go to its legend item");
       pin.addEventListener("click", function (ev) {
         ev.preventDefault();
