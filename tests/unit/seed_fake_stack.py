@@ -65,6 +65,8 @@ from urllib.parse import parse_qs
 
 import httpx
 
+# Topology keys `FakeStack.state()` leaves out (see there).
+_UNSTATED = ("revision", "created_by", "created_at")
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -1054,10 +1056,13 @@ class FakeStack:
                     for n, g in self.device_groups.items()
                 },
                 # The revision counts writes, so a run that refreshes a canvas
-                # (the FRR demo's) moves it without changing what is stored.
+                # (the FRR demo's) moves it without changing what is stored; the
+                # owner and creation time the manual's story reads are left out too,
+                # so the population digest of test_seed_full_run.py is unchanged.
                 "topologies": sorted(
                     json.dumps(
-                        named({k: v for k, v in t.items() if k != "revision"}), sort_keys=True
+                        named({k: v for k, v in t.items() if k not in _UNSTATED}),
+                        sort_keys=True,
                     )
                     for t in self.topologies.values()
                 ),
