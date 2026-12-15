@@ -581,17 +581,21 @@ def test_too_few_available_devices_is_refused(seeded, monkeypatch):
 
 def test_a_client_vm_template_that_is_not_ours_is_never_booked(seeded, monkeypatch):
     stack = seeded.clone()
-    stack.templates["client-vm"] = {
+    foreign = {
         "id": stack.new_id(),
         "name": "client-vm",
         "template_type": "dynamic",
         "hypervisor_id": stack.new_id(),
+        "icon": None,
     }
+    stack.templates["client-vm"] = dict(foreign)
     assert _refusal(stack, monkeypatch) == (
         "a template named 'client-vm' exists and is not a dynamic template on "
         "'Manual sample hypervisor'; seed-manual books only a template it created, so rename "
         "or remove that template"
     )
+    # Refused before the icon fill: a null icon on someone else's template stays null.
+    assert stack.templates["client-vm"] == foreign
     assert _samples(stack) == []
 
 

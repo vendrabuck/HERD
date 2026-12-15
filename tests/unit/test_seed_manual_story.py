@@ -735,16 +735,20 @@ def test_a_driver_of_the_samples_name_and_another_kind_is_refused(populated, mon
 
 def test_a_template_of_the_samples_name_on_another_driver_is_refused(populated, monkeypatch):
     stack = populated.clone()
-    stack.templates[manual.PATCH_TEMPLATE_NAME] = {
+    foreign = {
         "id": stack.new_id(),
         "name": manual.PATCH_TEMPLATE_NAME,
         "template_type": "device",
         "driver_id": "someone-elses",
+        "icon": None,
     }
+    stack.templates[manual.PATCH_TEMPLATE_NAME] = dict(foreign)
     assert _refusal(stack, monkeypatch, only=("sample-gear",)) == (
         "a template named 'Manual sample patch switch' exists on another driver; seed-manual "
         "uses only a template it created, so rename or remove that template"
     )
+    # Refused before the icon fill: a null icon on someone else's template stays null.
+    assert stack.templates[manual.PATCH_TEMPLATE_NAME] == foreign
 
 
 def test_an_uplink_port_someone_cabled_is_refused_and_left(populated, monkeypatch):

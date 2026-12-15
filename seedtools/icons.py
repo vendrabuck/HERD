@@ -10,9 +10,8 @@ canvas draw them, on the blue PHYSICAL node, the purple dynamic node, and white.
 
 Same class, same icon, whatever the vendor. `icon_for` is the ONE lookup, and it
 refuses a class with no glyph rather than seeding a blank icon. The icon rides on
-every device and port row a template's devices answer with and is copied into
-saved canvases, so each data URL stays under ICON_MAX_CHARS
-(tests/unit/test_seed_icons.py).
+the row of every device made from the template and is copied into saved canvases,
+so each data URL stays within ICON_MAX_CHARS (tests/unit/test_seed_icons.py).
 """
 
 import base64
