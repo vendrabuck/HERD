@@ -6,7 +6,9 @@ dictionaries under one lock, since the seed's user pool calls it from several
 threads. It answers the way the services do where the seed's result depends on
 it: a duplicate name is a 409, a registration adds the account to "Not Grouped",
 a new device joins "No Pool", the bulk connection route reports per row, and a
-group-member add of an existing member is a 409. Both connection routes refuse a
+group-member add of an existing member is a 409. A template is created with a null
+`icon` unless its body names one, and a template update changes only the fields
+its body names. Both connection routes refuse a
 row whose two devices are each in a device group and share none, the way
 cabling's device-group boundary does while it is on (its default; issue #1753):
 `enforce_device_group_boundaries` is True unless a test turns it off, and the
@@ -37,9 +39,9 @@ default to, so the canvases are unchanged.
 
 `FakeStack.state()` is the seeded population with every server-made id replaced by
 the name it belongs to, so two runs compare equal exactly when they created the
-same accounts, roles, groups, memberships, devices, ports, connections, device
-groups, permissions, and topology canvases, whatever order they ran in and
-whatever ids the fake handed out.
+same accounts, roles, groups, memberships, templates and their icons, devices,
+ports, connections, device groups, permissions, and topology canvases, whatever
+order they ran in and whatever ids the fake handed out.
 
 `fail_on` makes one route fail: a request whose method and path match it, from
 the given count on, answers that status, which is how the tests stop a run part
@@ -270,6 +272,7 @@ class FakeStack:
             (r"GET /inventory/drivers", self._list_drivers),
             (r"POST /inventory/templates", self._create_template),
             (r"GET /inventory/templates", self._list_templates),
+            (r"PUT /inventory/templates/(?P<tid>[^/]+)", self._update_template),
             (r"POST /inventory/devices", self._create_device),
             (r"GET /inventory/devices", self._list_devices),
             (r"GET /inventory/devices/(?P<did>[^/]+)", self._get_device),
@@ -446,9 +449,17 @@ class FakeStack:
     def _create_template(self, body, **_):
         if body["name"] in self.templates:
             return httpx.Response(409, json={"detail": "exists"})
-        template = {"id": self._id(), **body}
+        template = {"id": self._id(), "icon": None, **body}
         self.templates[body["name"]] = template
         return httpx.Response(201, json=template)
+
+    def _update_template(self, body, tid, **_):
+        # Only the fields the body names change (INV-TPL-15); the seed renames nothing.
+        template = next((t for t in self.templates.values() if t["id"] == tid), None)
+        if template is None:
+            return httpx.Response(404, json={"detail": "Template not found"})
+        template.update(body)
+        return httpx.Response(200, json=template)
 
     def _list_templates(self, query, **_):
         kind = query.get("template_type")
@@ -1054,7 +1065,14 @@ class FakeStack:
                     n: sorted(named(m) for m in g["members"]) for n, g in self.groups.items()
                 },
                 "drivers": sorted(self.drivers),
-                "templates": {n: named(t) for n, t in self.templates.items()},
+                # Icons apart from the rest of each template, so the digest of
+                # test_seed_full_run.py, which pins a seed that set no icon, leaves
+                # them out (see there).
+                "templates": {
+                    n: named({k: v for k, v in t.items() if k != "icon"})
+                    for n, t in self.templates.items()
+                },
+                "template_icons": {n: t.get("icon") for n, t in self.templates.items()},
                 "devices": sorted(
                     json.dumps(named(d), sort_keys=True) for d in self.devices.values()
                 ),

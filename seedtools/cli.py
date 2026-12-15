@@ -102,6 +102,7 @@ from .groups import (
     get_or_create_device_group,
     get_or_create_group,
 )
+from .icons import LAYER_1_SWITCH, SWITCH, icon_for
 from .inventory import (
     create_l1_switch_ports,
     create_ports,
@@ -260,6 +261,7 @@ def _run_full_phases(
             driver_id=driver_id,
             vendor=tmpl["vendor"],
             model=tmpl["model"],
+            icon=tmpl["icon"],
         )
 
     # L1 switch template (non-exclusive: shared infrastructure)
@@ -273,6 +275,7 @@ def _run_full_phases(
         exclusive=False,
         vendor="Generic",
         model="L1-Switch-256",
+        icon=icon_for(LAYER_1_SWITCH),
     )
 
     # L2 switch template (non-exclusive: shared infrastructure). No
@@ -290,6 +293,7 @@ def _run_full_phases(
         exclusive=False,
         vendor="Generic",
         model="L2-Switch-48",
+        icon=icon_for(SWITCH),
     )
 
     # Cisco Catalyst 6509 demo template (non-exclusive: shared infrastructure)
@@ -303,8 +307,11 @@ def _run_full_phases(
         exclusive=False,
         vendor="Cisco",
         model="Catalyst 6509",
+        icon=icon_for(SWITCH),
     )
 
+    # No icon on a port template: the frontend draws no port template icon, and a
+    # port row carries its template's icon (template_icon) on every port read.
     port_template_id = get_or_create_template(
         client, "1Gb Copper", "port", "1Gb copper Ethernet port", PORT_SECTIONS
     )

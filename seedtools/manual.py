@@ -22,11 +22,13 @@ change because another piece took a device):
   `Manual sample hypervisor` (type `mock`, device group Lab Bravo, so user2 may book
   its templates, DYN-REQ-9) and its login `manual-sample-hypervisor-login` in the
   secrets service. Each of those four is looked up by name and created only when
-  absent, and none is ever removed, so a run that finds them and a usable sample
-  sends no write at all (its two sign-ins aside). One of those names that is not the
-  sample's (a driver of another kind, a login of another type or description, a
-  hypervisor of another type or endpoint, disabled, or outside Lab Bravo) is refused
-  before anything is built on it.
+  absent, and none is ever removed; the template is made with the virtual machine
+  icon (seedtools/icons.py), and one found with a null icon is given it, the only
+  change a run makes to any of the four. So a run that finds them, the icon set,
+  and a usable sample sends no write at all (its two sign-ins aside). One of those
+  names that is not the sample's (a driver of another kind, a login of another type
+  or description, a hypervisor of another type or endpoint, disabled, or outside Lab
+  Bravo) is refused before anything is built on it.
 - `sample-gear` (admin writes, permanent): the story's own simulated gear, every name
   starting "Manual sample". The checked-in `drivers/mock_l3` and `drivers/mock_l1`,
   uploaded as `Manual Sample Layer 3 Switch Driver` and `Manual Sample Layer 1 Switch
@@ -47,7 +49,9 @@ change because another piece took a device):
   a template on another driver, a device on another template, address, sample field,
   or poll interval, a cable port another connection holds) is refused, never changed.
   On a device that matches, what a stopped run left out is completed: its ports, its
-  Lab Bravo membership, its cables, its config versions.
+  Lab Bravo membership, its cables, its config versions. The two templates are made
+  with the Layer 3 and Layer 1 switch icons (seedtools/icons.py), and one found with
+  a null icon is given its icon; an icon already set is kept.
 - `story-topologies` (user2, permanent): "Spine-leaf" (the L3 switch, its two cabled
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
@@ -159,7 +163,8 @@ from .cabling import EXISTED as CABLE_EXISTED
 from .cabling import ensure_connection, listed_connections
 from .client import BASE, LISTING_MAX_PAGES, REPO_ROOT, fetch_all_items, listing_unended
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
-from .inventory import ensure_ports
+from .icons import LAYER_1_SWITCH, LAYER_3_SWITCH, VIRTUAL_MACHINE, icon_for
+from .inventory import ensure_ports, fill_template_icon
 from .pool import SeedRequestError, expect
 from .topologies import build_canvas
 
@@ -313,8 +318,10 @@ def ensure_dynamic_template(story: Story) -> str:
     """The `client-vm` dynamic template on the sample hypervisor; returns its id.
 
     Each of the four objects (the driver, the hypervisor's login, the hypervisor, the
-    template) is looked up by name first and created only when absent, so a run that
-    finds them all sends no write. An existing driver of that name of another kind, a
+    template) is looked up by name first and created only when absent; a found
+    template whose icon is null is given the virtual machine icon
+    (`inventory.fill_template_icon`). So a run that finds them all, the icon set,
+    sends no write. An existing driver of that name of another kind, a
     login of another type or description, a hypervisor of another type or endpoint,
     disabled, or not in Lab Bravo, or a `client-vm` that is not a dynamic template on
     it, is refused, never changed, before anything is built on it.
@@ -340,6 +347,7 @@ def ensure_dynamic_template(story: Story) -> str:
                 "created, so rename or remove that template"
             )
         print(f"  Exists dynamic template: {DYNAMIC_TEMPLATE_NAME}")
+        fill_template_icon(client, found, icon_for(VIRTUAL_MACHINE))
         return found["id"]
     body = {
         "name": DYNAMIC_TEMPLATE_NAME,
@@ -349,6 +357,7 @@ def ensure_dynamic_template(story: Story) -> str:
         "hypervisor_id": hypervisor["id"],
         "vendor": "Generic",
         "model": "Client VM",
+        "icon": icon_for(VIRTUAL_MACHINE),
         "sections": [
             {
                 "name": "Instance",
@@ -760,7 +769,8 @@ def _ensure_package_driver(client: httpx.Client, name: str, kind: str, package: 
 
 def _ensure_template(client: httpx.Client, templates: list[dict], body: dict) -> str:
     """A device template looked up by name; created when absent. An existing one on
-    another driver is refused, never changed."""
+    another driver is refused, never changed; one on the sample's driver whose icon
+    is null is given the body's icon (`inventory.fill_template_icon`)."""
     found = _by_name(templates, body["name"])
     if found is not None:
         if str(found.get("driver_id")) != str(body["driver_id"]):
@@ -769,6 +779,7 @@ def _ensure_template(client: httpx.Client, templates: list[dict], body: dict) ->
                 "uses only a template it created, so rename or remove that template"
             )
         print(f"  Exists template: {body['name']}")
+        fill_template_icon(client, found, body.get("icon"))
         return found["id"]
     created = expect(client.post(f"{BASE}/inventory/templates", json=body), {201}).json()
     print(f"  Created template: {body['name']}")
@@ -876,6 +887,7 @@ def seed_sample_gear(story: Story) -> str:
             "driver_id": l3_driver,
             "vendor": "Generic",
             "model": "L3-Switch-8",
+            "icon": icon_for(LAYER_3_SWITCH),
         },
     )
     patch_template = _ensure_template(
@@ -890,6 +902,7 @@ def seed_sample_gear(story: Story) -> str:
             "exclusive": False,
             "vendor": "Generic",
             "model": "L1-Patch-8",
+            "icon": icon_for(LAYER_1_SWITCH),
         },
     )
 

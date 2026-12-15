@@ -20,6 +20,7 @@ from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import SECTIONS
 from .client import BASE
 from .drivers import _make_frr_driver_zip, get_or_create_driver
+from .icons import ROUTER, icon_for
 from .inventory import get_or_create_management_device, get_or_create_template
 from .pool import best_effort, expect
 from .topologies import (
@@ -77,6 +78,7 @@ def seed_frr_demo(client: httpx.Client) -> None:
         driver_id=frr_driver_id,
         vendor="FRRouting",
         model="FRR (slice1 lab)",
+        icon=icon_for(ROUTER),
     )
     device_ids: list[str] = []
     for dev in FRR_LAB_DEVICES:

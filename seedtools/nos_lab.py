@@ -10,6 +10,7 @@ from .cabling import CREATED, EXISTED, ensure_connection
 from .catalog import PORT_SECTIONS, SECTIONS
 from .client import REPO_ROOT
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
+from .icons import DEVICE_UNDER_TEST, LAYER_3_SWITCH, SWITCH, icon_for
 from .inventory import (
     create_ports,
     get_or_create_device,
@@ -89,6 +90,7 @@ def seed_nos_lab(client: httpx.Client) -> None:
         driver_id=srl_driver_id,
         vendor="Nokia",
         model="SR Linux",
+        icon=icon_for(SWITCH),
     )
     frr_l3_template_id = get_or_create_template(
         client,
@@ -100,6 +102,7 @@ def seed_nos_lab(client: httpx.Client) -> None:
         driver_id=frr_l3_driver_id,
         vendor="FRRouting",
         model="FRR (nos-test lab)",
+        icon=icon_for(LAYER_3_SWITCH),
     )
     dut_template_id = get_or_create_template(
         client,
@@ -111,6 +114,7 @@ def seed_nos_lab(client: httpx.Client) -> None:
         driver_id=dut_driver_id,
         vendor="Generic",
         model="NOS Lab DUT",
+        icon=icon_for(DEVICE_UNDER_TEST),
     )
     port_template_id = get_or_create_template(
         client, "1Gb Copper", "port", "1Gb copper Ethernet port", PORT_SECTIONS

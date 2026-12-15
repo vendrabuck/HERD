@@ -1,8 +1,12 @@
 """Static seed catalog: templates, sizing constants, and the generated fleet.
 
 Pure data and pure functions, no HTTP. The module-level SEED_USERS and DEVICES
-are generated once at import so every subcommand sees the same fleet.
+are generated once at import so every subcommand sees the same fleet. Each
+template's icon is its device class's (seedtools/icons.py); the four client OS
+templates share the neutral endpoint glyph.
 """
+
+from .icons import ENDPOINT, icon_for
 
 SECTIONS = [
     {
@@ -80,6 +84,7 @@ def _network_template(vendor: str, device_class: str, model: str) -> dict:
         "vendor": vendor,
         "model": model,
         "sections": SECTIONS,
+        "icon": icon_for(device_class),
     }
 
 
@@ -94,6 +99,7 @@ DEVICE_TEMPLATES = [
         "vendor": "Microsoft",
         "model": "Windows 10",
         "sections": CLIENT_SECTIONS,
+        "icon": icon_for(ENDPOINT),
     },
     {
         "name": "Windows 11 Client",
@@ -101,6 +107,7 @@ DEVICE_TEMPLATES = [
         "vendor": "Microsoft",
         "model": "Windows 11",
         "sections": CLIENT_SECTIONS,
+        "icon": icon_for(ENDPOINT),
     },
     {
         "name": "macOS Client",
@@ -108,6 +115,7 @@ DEVICE_TEMPLATES = [
         "vendor": "Apple",
         "model": "macOS",
         "sections": CLIENT_SECTIONS,
+        "icon": icon_for(ENDPOINT),
     },
     {
         "name": "Ubuntu Client",
@@ -115,6 +123,7 @@ DEVICE_TEMPLATES = [
         "vendor": "Canonical",
         "model": "Ubuntu",
         "sections": CLIENT_SECTIONS,
+        "icon": icon_for(ENDPOINT),
     },
 ]
 
