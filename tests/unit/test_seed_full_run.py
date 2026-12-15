@@ -118,12 +118,15 @@ def test_the_full_run_creates_the_documented_population(clean_state):
 # serial, one-request-per-row seed of main 2fefff6a (before issue #1307) produced it
 # on this same fake. To derive it again after a change to seed_fake_stack.py, run
 # that commit's seedtools (`git archive 2fefff6a seedtools`) against FakeStack and
-# hash its state the same way; never derive it from the seed under test.
+# hash its state the same way; never derive it from the seed under test. That seed
+# set no template icon, so the state's `template_icons` is left out of the hash; the
+# icons are pinned in tests/unit/test_seed_icons.py.
 SERIAL_SEED_STATE_SHA256 = "358e01176662c545922a17eff9d14c4849447048fa757251d21dfda21acc5808"
 
 
 def test_the_population_is_the_one_the_serial_seed_created(clean_state):
-    digest = hashlib.sha256(json.dumps(clean_state, sort_keys=True).encode()).hexdigest()
+    hashed = {k: v for k, v in clean_state.items() if k != "template_icons"}
+    digest = hashlib.sha256(json.dumps(hashed, sort_keys=True).encode()).hexdigest()
     assert digest == SERIAL_SEED_STATE_SHA256
 
 

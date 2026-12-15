@@ -540,6 +540,7 @@ def _damage(stack: FakeStack) -> list[str]:
     stack.device_groups["Lab Bravo"]["devices"].discard(_device_id(stack, "L2-Edge-03"))
     (reservation,) = stack.reservations.values()
     reservation["topology_id"] = None
+    stack.templates["L1-Switch-256"]["icon"] = None
     return [
         "a seed admin's role",
         "a topology's canvas",
@@ -550,6 +551,7 @@ def _damage(stack: FakeStack) -> list[str]:
         "a Lab Admins member",
         "a Lab Bravo device",
         "the FRR reservation's topology",
+        "a seeded template's icon",
     ]
 
 
@@ -564,11 +566,13 @@ def _damage_manual(stack: FakeStack) -> list[str]:
     (drill,) = stack.reservations_with_purpose(manual.FORK_PURPOSE)
     fork = stack.forks[drill["id"]]
     fork["versions"].append(dict(fork["versions"][-1], id=stack.new_id(), version_number=4))
+    stack.templates[manual.DYNAMIC_TEMPLATE_NAME]["icon"] = None
     return [
         "the sample's purpose category",
         "a sample ending now",
         "a stale sample booking",
         "a fourth version on the drill's fork",
+        "the sample template's icon",
     ]
 
 

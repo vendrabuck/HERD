@@ -22,7 +22,13 @@ def get_or_create_template(
     model: str | None = None,
     part_number: str | None = None,
     poll_interval_seconds: int | None = None,
+    icon: str | None = None,
 ) -> str:
+    """The id of the `template_type` template named `name`, created when absent.
+
+    A template of that name and type that exists already is the seed's own and is
+    reused as it is, except that a null icon is given `icon` (`fill_template_icon`).
+    """
     body: dict = {
         "name": name,
         "template_type": template_type,
@@ -41,6 +47,8 @@ def get_or_create_template(
         body["part_number"] = part_number
     if poll_interval_seconds is not None:
         body["poll_interval_seconds"] = poll_interval_seconds
+    if icon is not None:
+        body["icon"] = icon
     resp = expect(client.post(f"{BASE}/inventory/templates", json=body), {201, 409})
     if resp.status_code == 201:
         tid = resp.json()["id"]
@@ -55,8 +63,33 @@ def get_or_create_template(
     for t in expect(listing, {200}).json()["items"]:
         if t["name"] == name:
             print(f"  Exists template: {name} ({t['id']})")
+            fill_template_icon(client, t, icon)
             return t["id"]
     raise not_listed(resp, f"{template_type} template named {name!r}")
+
+
+def fill_template_icon(client: httpx.Client, template: dict, icon: str | None) -> bool:
+    """Give the listed `template` the seed's `icon` when its icon is null; returns
+    whether it wrote.
+
+    The one template write a seed run makes on a template that exists. Only a null
+    (or absent) icon is filled: an icon already set, by the seed or by anyone, an
+    empty one included, is kept, and a template the seed gives no icon is left
+    alone. The update names `icon` alone, and `PUT /inventory/templates/{id}`
+    changes only the fields its body names (INV-TPL-15); it records the seed's
+    account as `modified_by` and advances `updated_at` (INV-TPL-30). Any answer but
+    200 raises SeedRequestError. On success `template` holds the icon, so a caller
+    that keeps the listing sees it.
+    """
+    if icon is None or template.get("icon") is not None:
+        return False
+    expect(
+        client.put(f"{BASE}/inventory/templates/{template['id']}", json={"icon": icon}),
+        {200},
+    )
+    template["icon"] = icon
+    print(f"  Set the icon of template: {template['name']}")
+    return True
 
 
 def get_or_create_device(
