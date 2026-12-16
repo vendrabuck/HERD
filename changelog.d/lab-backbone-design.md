@@ -1,0 +1,1 @@
+- Docs: ADR 0019 proposes lab backbone awareness: a feature and a functional specification for wiring devices whose switches are joined by a backbone HERD uses and never configures, with shared trunks, protected uplinks, VLAN blocks, read-only discovery, admin-reviewed AI suggestions, and a lab map. Nothing in it is built yet.
