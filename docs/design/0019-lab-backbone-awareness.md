@@ -1,7 +1,7 @@
 # Decision: Lab Backbone Awareness
 
-Status: Proposed 2026-12-15. The owner decided D1 to D4 the same day, each as recommended. D5
-and D6 are open. No code in this document.
+Status: Accepted 2026-12-15. The owner decided D1 to D6 that day: all as recommended except D5,
+where the choice is to warn only. No code in this document.
 
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in
@@ -40,16 +40,14 @@ says which VLANs the trunk carries.
 
 ## Decisions for the owner
 
-The rest of this document is written as if D5 and D6 were also accepted as recommended.
-
 | # | Question | Recommendation | Main alternative | Decision |
 |---|---|---|---|---|
 | D1 | Is this a new microservice? | No. Cabling owns the facts, execution reads the switches, ai-orchestrator suggests. | A thirteenth service that owns discovery and the map | Accepted |
 | D2 | May HERD ever change a backbone port? | Never, not even to add a VLAN to an uplink. The network team gives HERD a block of VLAN numbers that already crosses the backbone. | An opt-in, per uplink, that lets HERD add and remove its own VLANs | Accepted: HERD may not change the VLANs of an uplink |
 | D3 | What is the AI's part? | It suggests and explains. Switches supply the facts, and an admin confirms them. | The AI writes the network model directly | Accepted: the AI only ever suggests, and an admin must approve |
 | D4 | Must core switches be in the inventory? | No. The backbone is one named object with attachment points. | Every switch and cable on the way is recorded | Accepted |
-| D5 | What happens when the backbone no longer matches the record? | Warn, stop using it for new wiring after two contradicting reads, and leave live reservations alone. | Warn only | Open |
-| D6 | How much Layer 3 is in the first version? | Protect and display only. | HERD also builds routes across the backbone | Open |
+| D5 | What happens when the backbone no longer matches the record? | Warn, stop using it for new wiring after two contradicting reads, and leave live reservations alone. | Warn only | Warn only: inform the admins, and cut nothing that is running |
+| D6 | How much Layer 3 is in the first version? | Protect and display only. | HERD also builds routes across the backbone | Accepted |
 
 D2 has a cost that depends on the vendor. Where a trunk carries a range of VLANs by
 default or by an allowed list, the network team sets the range once. Where each VLAN names
@@ -126,7 +124,7 @@ shows how many reservations use it, when it was last confirmed, and whether the 
 agreed.
 
 **Be told about changes.** When a read contradicts the record, the map marks the link and
-the admins get a notification.
+the admins get a notification. HERD changes nothing by itself: the admin decides.
 
 ## 1.6 What differs by layer
 
@@ -414,9 +412,10 @@ cannot discover stays in that state and loses nothing.
   other. The admin vouches for that.
 - **BB-DISC-10.** A contradiction is a neighbor with a different identity, or a block number the
   port no longer carries. A neighbor that is merely missing counts only when the port is up.
-- **BB-DISC-11.** A switch whose attachments to a domain are all `drifted` is not used for a link
-  that is not yet wired. Live links are not touched (BB-PATH-2). Admins are notified once for
-  each change of health.
+- **BB-DISC-11.** Drift only informs. Admins are notified once for each change of health, the lab map
+  marks the attachment, and validation shows a warning, which does not block, on a new link that
+  would cross it. HERD goes on using the attachment until an admin changes the record. Live links
+  are not touched.
 
 ## 2.9 The discovery document
 
