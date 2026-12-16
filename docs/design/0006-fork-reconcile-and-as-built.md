@@ -634,3 +634,51 @@ line. An unconstrained edge with no path is not listed there; validation reports
 `validate_canvas_edges` refuses an unsatisfiable port-constrained edge with the reason
 `no_port_path` everywhere the edge pass runs (both validate routes, reservation create,
 import, and the fork canvas PUT and restore), before the save is attempted.
+
+## Amendment: a port claim at activation is retried, and the refusal is shown (2026-12-16)
+
+The issue #721 amendment above made every 409 from cabling's fork create final at
+activation, the port claim included, on the reasoning that "a claimed port is still
+claimed on the next tick, exactly like a foreign device is still foreign". That holds
+for the next tick but not for the reservation's life: the other booking ends, its fork
+is archived, and the port is free, yet the refused reservation stayed `ACTIVE` with no
+wiring until the reservations service restarted, and nothing told its owner. The
+refusal also lived only in process memory and a WARNING line.
+
+**The change.** A port claim is no longer final. `_create_reservation_fork_best_effort`
+still does not retry any 409 or 422 within its call, but it adds only the final
+refusals (the endpoint-membership 409, a 422, any other 409, and a refusal whose body
+cannot be read) to `_fork_membership_refused`. The expiration sweep's missing-fork
+backstop asks cabling again for a port-claimed reservation on every tick while it is
+`ACTIVE`; a refusal is cabling's answer, not a failure, so it never spends the backstop's
+give-up counter, and once the port is free the create succeeds and stages the initial
+wiring through the existing path. A port claim is recognised only by its shape: a 409
+whose detail is an object with a non-empty `conflicts` list of well-formed entries
+(`_claimed_ports`); anything else is the reason `other` and stays final as before.
+
+**The record.** Every refusal is stored on the reservation (migration 0025):
+`wiring_refusal` holds a fixed reason (`port_claimed`, `device_not_in_reservation`,
+`other`) and, for a port claim, the conflicting ports as validated
+`{device_id, port}` pairs, at most 50, the rest counted, never cabling's message and
+never the id of the booking that holds the port; `wiring_refused_at` is when the value
+last changed. The row is written only while `ACTIVE` and only when the value changes,
+so a minute-by-minute retry neither moves `updated_at` nor warns every minute (a
+repeated refusal logs at INFO). The record is cleared when a fork is created
+(activation, the sweep, a lazy create on read) and when the sweep's active-fork listing
+names the reservation. Writing it is best-effort, in its own session, so a database
+failure never breaks activation, the sweep, or the fork read. The reservation answers
+it as `wiring_refusal` to its owner and admins only; `ports` names only conflicts on the
+reservation's own devices, and conflicts on other gear (the hidden transit of the
+issue #1008 amendment above) are only counted.
+
+**The race the retry opens.** A reservation that ends between the backstop's select and
+its create can still get an `ACTIVE` fork: the terminal transition's own archive call
+may have run before the fork existed. The standing reconciler of Decision 5 already
+closes it: the next tick's archive step archives every `ACTIVE` fork whose reservation is
+terminal, and it runs before that tick's backstop, so a port the orphan held is free for
+that tick's retries. The initial `reservation.wiring_changed` staged for the orphan is
+not acted on, because execution acts on that event only for an `ACTIVE` reservation.
+No new code was needed for it; `test_wiring_refusal.py` pins the sequence.
+
+**Rules.** `docs/specs/reservations.md` RES-FORK-2, RES-FORK-14, and the new RES-FORK-21
+(the record and the answer) and RES-FORK-22 (the user interface).

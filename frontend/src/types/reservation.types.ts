@@ -117,6 +117,29 @@ export interface Reservation {
   // filled only on the items GET /reservations/ lists, null on every other answer
   // (the calendar included). Optional so fixtures and older responses stay valid.
   activity?: ReservationActivitySummary | null;
+  // Why cabling refused to set up this reservation's wiring when it started,
+  // or null when nothing was refused. Read only through `shownWiringRefusal`
+  // in src/lib/wiringRefusal.ts, which checks every field it renders.
+  // Optional so fixtures and older servers' answers stay valid.
+  wiring_refusal?: WiringRefusal | null;
+}
+
+// A port of the reservation's own devices that another active booking holds.
+export interface WiringRefusalPort {
+  device_id: string;
+  port: string;
+}
+
+// The refusal behind an ACTIVE reservation with no wiring. `ports` names only
+// ports on the reservation's own devices; `other_ports` counts held ports on
+// equipment in between, which are never named. While `retrying` is true the
+// server tries again every minute, and the field turns null once it succeeds.
+export interface WiringRefusal {
+  reason: "port_claimed" | "device_not_in_reservation" | "other";
+  retrying: boolean;
+  ports: WiringRefusalPort[];
+  other_ports: number;
+  refused_at: string;
 }
 
 // The figures the reservations list carries on each item (issue #1946). Both

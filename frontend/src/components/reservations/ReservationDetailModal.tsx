@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import { Modal } from "@/components/ui/Modal";
@@ -32,6 +32,7 @@ import {
   suggestionTopShare,
 } from "@/lib/purposeClassify";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import { EDIT_TOPOLOGY_REFUSED_TEXT, shownWiringRefusal } from "@/lib/wiringRefusal";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
@@ -39,6 +40,7 @@ import { ReservationInventoryTab } from "./ReservationInventoryTab";
 import { ReservationRoutesTab } from "./ReservationRoutesTab";
 import { ReservationStatusTab } from "./ReservationStatusTab";
 import { ReservationWiringTab } from "./ReservationWiringTab";
+import { WiringRefusalNotice } from "./WiringRefusalNotice";
 import { AIApplyConfirmModal } from "./AIApplyConfirmModal";
 import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
@@ -156,6 +158,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // the reservation, always) the modal shows the list row's snapshot.
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
+  const editTopologyReasonId = useId();
 
   if (!reservation) return null;
 
@@ -234,6 +237,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     reservation.status === "CANCELLED" ||
     reservation.status === "FAILED";
   const canEditFork = isOwner && reservation.status === "ACTIVE" && !!reservation.topology_id;
+  // An ACTIVE reservation whose wiring cabling refused has no fork: the
+  // editor's fork read would ask cabling to create it, be refused, and leave
+  // the editor unable to load. So Edit topology is disabled, with the reason,
+  // until the refusal clears (the live read polls while the server retries).
+  const wiringRefusal = shownWiringRefusal(reservation);
   const canViewAsBuilt = isOwner && isEnded && !!reservation.topology_id;
 
   // Both open the reservation's fork view (ADR 0006 Decision 6): the editor loads
@@ -280,10 +288,18 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               {canEditFork && (
                 <button
                   onClick={openForkView}
-                  className="text-xs px-2.5 py-1.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50"
+                  disabled={!!wiringRefusal}
+                  title={wiringRefusal ? EDIT_TOPOLOGY_REFUSED_TEXT : undefined}
+                  aria-describedby={wiringRefusal ? editTopologyReasonId : undefined}
+                  className="text-xs px-2.5 py-1.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50 disabled:opacity-50 disabled:hover:bg-transparent"
                 >
                   Edit topology
                 </button>
+              )}
+              {canEditFork && wiringRefusal && (
+                <span id={editTopologyReasonId} className="sr-only">
+                  {EDIT_TOPOLOGY_REFUSED_TEXT}
+                </span>
               )}
               {canViewAsBuilt && (
                 <button
@@ -304,6 +320,17 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             </div>
           )}
         </div>
+
+        {/* A wiring refusal, on every tab: the Wiring tab says it in full, so
+            the others carry one line and a button that opens it. */}
+        {wiringRefusal && activeTab !== "wiring" && (
+          <div className="mb-3">
+            <WiringRefusalNotice
+              refusal={wiringRefusal}
+              onShowDetails={() => setActiveTab("wiring")}
+            />
+          </div>
+        )}
 
         {/* Details tab */}
         {activeTab === "details" && (

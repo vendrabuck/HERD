@@ -1,6 +1,6 @@
 """Integration coverage for the user-facing reservation fork endpoints (#25 P3a phase 3).
 
-Three end-to-end flows over a running HERD stack:
+End-to-end flows over a running HERD stack:
 
 - The lifecycle flow (reservations -> cabling): reserve and activate a topology,
   read its fork through the new user endpoint, draft-edit the canvas, save-reconcile
@@ -17,7 +17,11 @@ Three end-to-end flows over a running HERD stack:
   left); then save again and assert THAT save both advances the version and
   releases the wire that only the intermediate version had.
 
-All three self-seed via the conftest fixtures and clean up in try/finally. They
+- The port claim at activation (RES-FORK-2, RES-FORK-21): two reservations whose
+  paths share one trunk cable; the second is refused at activation, answers why, and
+  is wired by the sweep once the first ends.
+
+All of them self-seed via the conftest fixtures and clean up in try/finally. They
 require a running HERD stack; without one they error at connect time, which is
 expected. The backfill proof drives cabling's X-Internal-Token endpoints directly,
 reading INTERNAL_API_TOKEN from the repo .env (loaded by conftest), because a genuine
@@ -528,3 +532,82 @@ async def test_save_fork_non_member_device_refused_409(
         assert after_body["connections"] == connections_before
     finally:
         await user_client.delete(f"/reservations/{reservation_id}")
+
+
+async def _cable(client, device_a_id: str, port_a: str, device_b_id: str, port_b: str) -> str:
+    resp = await client.post(
+        "/cabling/connections",
+        json={
+            "device_a_id": device_a_id,
+            "port_a": port_a,
+            "device_b_id": device_b_id,
+            "port_b": port_b,
+            "connection_type": "L1",
+        },
+    )
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
+    admin_client, fresh_devices
+):
+    """RES-FORK-2 and RES-FORK-21 over the stack. Two pairs of devices are cabled through
+    two transit devices joined by one trunk cable (S1 p9 to S2 p9), so both
+    reservations' wiring needs that cable. The first holds it; the second is refused at
+    activation with a port claim, stays ACTIVE, and answers `wiring_refusal`, naming no
+    port (both trunk ends are on transit gear it does not hold) and counting two. Once
+    the first is released, the sweep (5 s on the dev/test stack) asks cabling again,
+    the second's fork is created, and its refusal is cleared.
+    """
+    a_id, b_id, c_id, d_id, s1_id, s2_id = [d["id"] for d in await fresh_devices(6)]
+    connections = [
+        await _cable(admin_client, a_id, "eth1", s1_id, "p1"),
+        await _cable(admin_client, s1_id, "p9", s2_id, "p9"),
+        await _cable(admin_client, s2_id, "p2", b_id, "eth1"),
+        await _cable(admin_client, c_id, "eth1", s1_id, "p3"),
+        await _cable(admin_client, s2_id, "p4", d_id, "eth1"),
+    ]
+    topologies = [
+        await _create_topology_with_canvas(admin_client, _canvas_with_edge(a_id, b_id)),
+        await _create_topology_with_canvas(admin_client, _canvas_with_edge(c_id, d_id)),
+    ]
+    reservations: list[str] = []
+    try:
+        holder = await _create_reservation(admin_client, [a_id, b_id], topologies[0])
+        reservations.append(holder)
+        waiting = await _create_reservation(admin_client, [c_id, d_id], topologies[1])
+        reservations.append(waiting)
+
+        held = (await admin_client.get(f"/reservations/{holder}")).json()
+        assert held["wiring_refusal"] is None
+        refused = (await admin_client.get(f"/reservations/{waiting}")).json()
+        assert refused["status"] == "ACTIVE"
+        refusal = refused["wiring_refusal"]
+        assert refusal is not None, refused
+        assert refusal["reason"] == "port_claimed"
+        assert refusal["retrying"] is True
+        assert refusal["ports"] == []
+        assert refusal["other_ports"] == 2
+
+        released = await admin_client.put(f"/reservations/{holder}/release")
+        assert released.status_code == 200, released.text
+
+        body = refused
+        for _ in range(8):
+            await asyncio.sleep(2)
+            body = (await admin_client.get(f"/reservations/{waiting}")).json()
+            if body["wiring_refusal"] is None:
+                break
+        assert body["wiring_refusal"] is None, body
+
+        fork = await admin_client.get(f"/reservations/{waiting}/fork")
+        assert fork.status_code == 200, fork.text
+        assert fork.json()["status"] == "ACTIVE"
+    finally:
+        for reservation_id in reservations:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        for topology_id in topologies:
+            await delete_topology_checked(admin_client, topology_id)
+        for connection_id in connections:
+            await admin_client.delete(f"/cabling/connections/{connection_id}")

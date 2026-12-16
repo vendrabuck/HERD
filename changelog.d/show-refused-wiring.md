@@ -1,0 +1,3 @@
+- Fixed: A reservation whose wiring cabling refused at activation because a port was held by another booking stayed unwired until the reservations service restarted; the sweep now asks again every tick and wires it once the port is free, and every refusal is stored on the reservation and answered as `wiring_refusal` to its owner and admins (migration 0025).
+- Added: The reservation detail and its Wiring tab say when wiring was not set up, why, and whether HERD tries again; before, the tab only said there was no per-connection wiring. **Edit topology** is disabled until the wiring is set up.
+- Manual: The live editing page, the user guide, and the troubleshooting guide describe the notice and how to recover.

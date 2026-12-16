@@ -16,6 +16,7 @@ from app.database import AsyncSessionLocal
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
 from app.models.reservation import (
+    WIRING_REFUSAL_PORT_CLAIMED,
     Reservation,
     ReservationDynamicRequest,
     ReservationStatus,
@@ -34,12 +35,14 @@ from app.services.reservation_service import (
     _provision_requested_event,
     _prune_marker_actionable,
     _prune_removed_devices_from_fork_best_effort,
+    _record_wiring_refusal,
     _release_exclusive_devices_best_effort,
     _reservation_created_event,
     _reservation_failed_event,
     _revert_flipped_devices_best_effort,
     _stamp_pending_prune_attempt,
     _update_device_statuses,
+    clear_fork_membership_refused,
     is_fork_membership_refused,
     prune_fork_membership_refused,
     release_devices_not_held_by_others,
@@ -837,8 +840,9 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     (ledger-guarded against double-staging a version) follows a success. Best-effort
     per reservation: one failure never blocks the rest, and the next tick retries.
 
-    Give-up (issue #448 item 1): each reservation still missing a fork after a call
-    here increments _fork_backstop_attempts; at _FORK_BACKSTOP_MAX_ATTEMPTS a warning
+    Give-up (issue #448 item 1): each reservation whose create here failed (the
+    helper returned False: retries exhausted, or a 2xx it could not read) increments
+    _fork_backstop_attempts; at _FORK_BACKSTOP_MAX_ATTEMPTS a warning
     is logged once and the reservation is skipped on every later tick (no create call,
     no further logging) until either the process restarts or the fork shows up via
     another path (lazy-create, a racing sweep). A reservation that now has a fork
@@ -854,11 +858,29 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     dict never outlives the reservations it tracks. The same prune covers
     _fork_membership_refused (D3, the 2026-09-04 fork endpoint-membership fix).
 
-    D3: a row already marked ``is_fork_membership_refused`` (cabling's prior 409 was
-    a definitive endpoint-membership refusal, not a transient failure) is skipped
-    with no create call and no give-up counter churn: the membership conflict will
-    not resolve itself on a retry, so this bypasses the bounded-retry give-up
-    machinery entirely rather than spending attempts on it.
+    D3: a row already marked ``is_fork_membership_refused`` (cabling's prior 409 or
+    422 was a final refusal, not a transient failure and not a port claim) is
+    skipped with no create call and no give-up counter churn: the refusal will not
+    resolve itself on a retry, so this bypasses the bounded-retry give-up machinery
+    entirely rather than spending attempts on it. A port claim is never marked
+    (RES-FORK-2): the row is asked again on every tick while it is ACTIVE, and since
+    a refusal returns True it never spends the give-up counter; once the other
+    booking lets the port go, the create succeeds and stages the initial wiring here.
+    While the stored refusal is a port claim, the final mark of an earlier refusal (a
+    lazy create on read can turn one into a port claim) and the give-up counter are
+    both dropped before they are consulted, so the answer's ``retrying`` stays true.
+
+    A row cabling already lists a fork for has its stored wiring refusal cleared
+    (RES-FORK-21), when it holds one: the fork may have been made on another path
+    (a lazy create on read) after the refusal was recorded.
+
+    A row that ends between this select and its create can still get a fork: the
+    end's own archive call may run before the fork exists. Such a fork is ACTIVE
+    for a terminal reservation, so the next tick's archive step
+    (``_run_fork_archive_reconcile``, RES-FORK-12) archives it before this backstop
+    runs again, and any port it held is free for that tick's retries; the initial
+    wiring_changed staged for it is refused by execution, whose consumer acts on
+    the event only for an ACTIVE reservation.
     """
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -877,7 +899,13 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     for row in rows:
         if row.id in known_fork_ids:
             _fork_backstop_attempts.pop(row.id, None)
+            if row.wiring_refusal_record is not None:
+                await _record_wiring_refusal(row.id, None)
             continue
+        if (row.wiring_refusal_record or {}).get("reason") == WIRING_REFUSAL_PORT_CLAIMED:
+            # The user is told this one is retried, so neither bar may stop it.
+            _fork_backstop_attempts.pop(row.id, None)
+            clear_fork_membership_refused(row.id)
         if is_fork_membership_refused(row.id):
             continue
         if _fork_backstop_attempts.get(row.id, 0) >= _FORK_BACKSTOP_MAX_ATTEMPTS:

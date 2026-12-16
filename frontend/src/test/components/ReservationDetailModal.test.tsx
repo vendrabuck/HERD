@@ -67,6 +67,7 @@ import { server } from "../mocks/server";
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
 import { useAuthStore } from "@/stores/authStore";
 import { STATUS_POLL_INTERVAL_MS } from "@/lib/statusPolling";
+import { EDIT_TOPOLOGY_REFUSED_TEXT } from "@/lib/wiringRefusal";
 import type { Reservation } from "@/types/reservation.types";
 
 function setCallerRole(role: string) {
@@ -580,5 +581,270 @@ describe("ReservationDetailModal action order", () => {
 
     expect(await screen.findByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
     expect(actionLabels()).toEqual(["Cancel", "Release"]);
+  });
+});
+
+// RES-FORK-21: an ACTIVE reservation whose wiring cabling refused shows it on
+// every tab: the Wiring tab in full, the others as one line with a button that
+// opens it. While the server retries, the owner's live read polls, so the
+// notice goes and the rows come without a reload.
+describe("ReservationDetailModal wiring refusal", () => {
+  // Inside the window, so only the refusal can keep the read polling.
+  const end_time = "2999-01-01T00:00:00Z";
+
+  function refusal(overrides: Record<string, unknown> = {}) {
+    return {
+      reason: "port_claimed",
+      retrying: true,
+      ports: [{ device_id: "d-1", port: "eth1" }],
+      other_ports: 0,
+      refused_at: new Date().toISOString(),
+      ...overrides,
+    };
+  }
+
+  function wiringAnswer(connections: unknown[] = []) {
+    return {
+      reservation_id: "res-1",
+      last_applied_fork_version: connections.length > 0 ? 1 : null,
+      frozen: false,
+      connections,
+    };
+  }
+
+  const ROW = {
+    id: "c-1",
+    switch_device_id: "sw-1",
+    layer: "l1",
+    port_a: "et1",
+    port_b: "et2",
+    physical_connection_id: null,
+    status: "ACTIVE",
+    intended: "ACTIVE",
+    attempts: 1,
+    last_error: null,
+    retryable: false,
+    created_at: null,
+    released_at: null,
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  it("shows one line on the Details tab whose button opens the Wiring tab", async () => {
+    server.use(
+      http.get("/api/reservations/res-1/wiring-status", () => HttpResponse.json(wiringAnswer())),
+    );
+    renderModal({ end_time, wiring_refusal: refusal() as never });
+    const line = screen.getByTestId("wiring-refusal-notice");
+    expect(line).toHaveAttribute("role", "status");
+    expect(line).toHaveTextContent("Wiring was not set up for this reservation.");
+    expect(line).not.toHaveTextContent("eth1");
+    expect(screen.getByText("Owner")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Wiring tab", hidden: true }));
+    // The Wiring tab says it in full, once, and the one-line form is gone.
+    expect(await screen.findByTestId("wiring-refusal-detail")).toHaveTextContent(
+      "is in use by another active booking. HERD tries again every minute.",
+    );
+    expect(screen.getAllByTestId("wiring-refusal-notice")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Open Wiring tab", hidden: true })).not.toBeInTheDocument();
+    expect(screen.queryByText("Owner")).not.toBeInTheDocument();
+  });
+
+  it("shows the line on the other tabs too", () => {
+    renderModal({ end_time, wiring_refusal: refusal() as never });
+    for (const tab of ["Inventory", "Routes", "Schedule"]) {
+      fireEvent.click(screen.getByRole("button", { name: tab, hidden: true }));
+      expect(screen.getByTestId("wiring-refusal-notice")).toHaveTextContent(
+        "Wiring was not set up for this reservation.",
+      );
+    }
+  });
+
+  it("disables Edit topology with the reason while wiring is refused", () => {
+    renderModal({ end_time, wiring_refusal: refusal() as never });
+    const edit = screen.getByRole("button", { name: "Edit topology", hidden: true });
+    expect(edit).toBeDisabled();
+    expect(edit).toHaveAccessibleDescription(EDIT_TOPOLOGY_REFUSED_TEXT);
+  });
+
+  it("keeps Edit topology enabled, with no reason, without a refusal", () => {
+    renderModal({ end_time, wiring_refusal: null });
+    const edit = screen.getByRole("button", { name: "Edit topology", hidden: true });
+    expect(edit).toBeEnabled();
+    expect(edit).not.toHaveAccessibleDescription(EDIT_TOPOLOGY_REFUSED_TEXT);
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+  });
+
+  it.each(["PENDING", "COMPLETED", "CANCELLED"] as const)("shows nothing of a refusal on a %s reservation", (status) => {
+    renderModal({ status, end_time, wiring_refusal: refusal() as never });
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+  });
+
+  it("re-reads the owner's reservation while the server retries", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ ...RESERVATION, end_time, wiring_refusal: refusal() });
+      }),
+    );
+    renderModal({ end_time, wiring_refusal: refusal() as never });
+    await waitFor(() => expect(asked).toBe(1));
+    await advance(STATUS_POLL_INTERVAL_MS + 100);
+    await waitFor(() => expect(asked).toBe(2));
+  });
+
+  it("does not re-read it when the server does not retry", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ ...RESERVATION, end_time, wiring_refusal: refusal({ retrying: false }) });
+      }),
+    );
+    renderModal({ end_time, wiring_refusal: refusal({ retrying: false }) as never });
+    await waitFor(() => expect(asked).toBe(1));
+    await advance(STATUS_POLL_INTERVAL_MS * 5);
+    expect(asked).toBe(1);
+  });
+
+  it("does not poll on a snapshot for a viewer who does not own the reservation", async () => {
+    let asked = 0;
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({ ...RESERVATION, end_time, wiring_refusal: refusal() });
+      }),
+    );
+    renderModal({ user_id: "someone-else", end_time, wiring_refusal: refusal() as never });
+    await advance(STATUS_POLL_INTERVAL_MS * 3);
+    expect(asked).toBe(0);
+    expect(screen.getByTestId("wiring-refusal-notice")).toBeInTheDocument();
+  });
+
+  it("recovers a refusal the server does not retry once the Wiring tab's fork read succeeds", async () => {
+    // The cause was fixed (the missing device added): the fork read creates
+    // the fork, which clears the refusal on the server.
+    let forkCreated = false;
+    const asked = { reservation: 0, fork: 0 };
+    const notRetried = refusal({ reason: "device_not_in_reservation", retrying: false, ports: [] });
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked.reservation += 1;
+        return HttpResponse.json({ ...RESERVATION, end_time, wiring_refusal: forkCreated ? null : notRetried });
+      }),
+      http.get("/api/reservations/res-1/wiring-status", () =>
+        HttpResponse.json(wiringAnswer(forkCreated ? [ROW] : [])),
+      ),
+      http.get("/api/reservations/res-1/fork", () => {
+        asked.fork += 1;
+        forkCreated = true;
+        return HttpResponse.json({
+          versions: [{ id: "v-1", version_number: 1, created_at: new Date().toISOString() }],
+        });
+      }),
+    );
+    renderModal({ end_time, wiring_refusal: notRetried as never });
+    await waitFor(() => expect(asked.reservation).toBe(1));
+    expect(asked.fork).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    expect(await screen.findByText("et1 to et2")).toBeInTheDocument();
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+    expect(asked.fork).toBe(1);
+    expect(asked.reservation).toBe(2);
+  });
+
+  it("asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds", async () => {
+    const asked = { reservation: 0, fork: 0 };
+    const notRetried = refusal({ reason: "other", retrying: false, ports: [] });
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked.reservation += 1;
+        return HttpResponse.json({ ...RESERVATION, end_time, wiring_refusal: notRetried });
+      }),
+      http.get("/api/reservations/res-1/wiring-status", () => HttpResponse.json(wiringAnswer())),
+      http.get("/api/reservations/res-1/fork", () => {
+        asked.fork += 1;
+        return HttpResponse.json({ detail: "Cabling fork-create answered 409" }, { status: 503 });
+      }),
+    );
+    renderModal({ end_time, wiring_refusal: notRetried as never });
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    await waitFor(() => expect(asked.fork).toBe(1));
+    await advance(STATUS_POLL_INTERVAL_MS * 5);
+    expect(asked.fork).toBe(1);
+    expect(screen.getByTestId("wiring-refusal-detail")).toHaveTextContent("HERD will not try again by itself.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Details", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    await waitFor(() => expect(asked.fork).toBe(2));
+    await advance(STATUS_POLL_INTERVAL_MS * 5);
+    expect(asked.fork).toBe(2);
+    // A failed read changes nothing else: the reservation is not read again.
+    expect(asked.reservation).toBe(1);
+  });
+
+  it("drops the notice, reads the fork, and shows the rows once the refusal clears", async () => {
+    let cleared = false;
+    let asked = 0;
+    const wiring = { n: 0 };
+    const fork = { n: 0 };
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked += 1;
+        return HttpResponse.json({
+          ...RESERVATION,
+          end_time,
+          wiring_refusal: cleared ? null : refusal(),
+        });
+      }),
+      http.get("/api/reservations/res-1/wiring-status", () => {
+        wiring.n += 1;
+        return HttpResponse.json(wiringAnswer(cleared ? [ROW] : []));
+      }),
+      http.get("/api/reservations/res-1/fork", () => {
+        fork.n += 1;
+        return HttpResponse.json({
+          versions: [{ id: "v-1", version_number: 1, created_at: new Date().toISOString() }],
+        });
+      }),
+    );
+    renderModal({ end_time, wiring_refusal: refusal() as never });
+    fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
+    expect(await screen.findByTestId("wiring-refusal-detail")).toBeInTheDocument();
+    await waitFor(() => expect(wiring.n).toBe(1));
+    await waitFor(() => expect(asked).toBe(1));
+
+    // Polling while refused reads neither the fork nor the rows again.
+    await advance(STATUS_POLL_INTERVAL_MS + 100);
+    await waitFor(() => expect(asked).toBe(2));
+    expect(fork.n).toBe(0);
+    expect(wiring.n).toBe(1);
+
+    cleared = true;
+    await advance(STATUS_POLL_INTERVAL_MS + 100);
+    await waitFor(() => expect(asked).toBe(3));
+    expect(await screen.findByText("et1 to et2")).toBeInTheDocument();
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+    expect(fork.n).toBe(1);
+    expect(screen.getByRole("button", { name: "Edit topology", hidden: true })).toBeEnabled();
+
+    // At rest now: nothing more is read.
+    const settled = { asked, wiring: wiring.n, fork: fork.n };
+    await advance(STATUS_POLL_INTERVAL_MS * 5);
+    expect({ asked, wiring: wiring.n, fork: fork.n }).toEqual(settled);
   });
 });

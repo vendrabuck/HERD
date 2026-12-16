@@ -53,6 +53,11 @@ from app.database import AsyncSessionLocal
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
 from app.models.reservation import (
+    WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
+    WIRING_REFUSAL_MAX_PORTS,
+    WIRING_REFUSAL_OTHER,
+    WIRING_REFUSAL_PORT_CLAIMED,
+    WIRING_REFUSAL_PORT_MAX_LENGTH,
     Reservation,
     ReservationDevice,
     ReservationDynamicRequest,
@@ -661,6 +666,13 @@ class ForkMembershipRefused(Exception):
     full shape regardless of which of the two it was. The message is fixed text and
     the status code, never the detail: neither the message nor a log line holds
     text cabling sent.
+
+    ``refusal`` is the record the reservation stores (RES-FORK-21), built from the
+    status and the detail by ``_wiring_refusal_record``: a fixed reason and the
+    validated conflicting ports, never cabling's text. A port claim
+    (``port_claimed``) is not final: cabling would accept the create once the other
+    booking lets the port go, so the expiration sweep asks again every tick
+    (RES-FORK-2). Within one call it is still not retried with backoff.
     """
 
     def __init__(
@@ -669,6 +681,7 @@ class ForkMembershipRefused(Exception):
         detail: dict | str | None = None,
         *,
         status_code: int | None = None,
+        refusal: dict | None = None,
     ):
         super().__init__(
             "Cabling refused the fork create"
@@ -677,23 +690,198 @@ class ForkMembershipRefused(Exception):
         self.device_ids = device_ids
         self.detail = detail
         self.status_code = status_code
+        self.refusal = (
+            refusal if refusal is not None else _wiring_refusal_record(status_code, detail)
+        )
+
+    @property
+    def reason(self) -> str:
+        """The refusal's fixed reason code (RES-FORK-21)."""
+        return self.refusal["reason"]
+
+    @property
+    def final(self) -> bool:
+        """Whether the sweep stops asking cabling: every refusal but a port claim."""
+        return self.reason != WIRING_REFUSAL_PORT_CLAIMED
 
 
-# Per-process, in-memory set of reservations whose fork create was definitively
-# refused for endpoint-membership reasons (D3): a 409 is not a transient failure,
-# so once seen the backstop must stop re-attempting it every tick, unlike the
-# bounded-retry give-up counter (_fork_backstop_attempts in tasks/expiration.py)
-# that exists for genuinely transient failures. Cleared only by a process restart
-# or by the reservation leaving the backstop's ACTIVE-with-topology row set (see
+def _claimed_ports(conflicts: object) -> list[dict] | None:
+    """The ports of cabling's port-claim conflicts list, or None when it is not a
+    non-empty list of well-formed entries: each an object whose `device_id` is a UUID
+    string and whose `port` is a non-empty string of at most
+    WIRING_REFUSAL_PORT_MAX_LENGTH characters. Each pair appears once, its device id
+    in canonical form, sorted, so the same conflicts always give the same list. The
+    entry's `reservation_id`, the other booking, is never read."""
+    if not isinstance(conflicts, list) or not conflicts:
+        return None
+    pairs: set[tuple[str, str]] = set()
+    for entry in conflicts:
+        if not isinstance(entry, dict):
+            return None
+        device_id = entry.get("device_id")
+        port = entry.get("port")
+        if (
+            not _is_uuid_text(device_id)
+            or not isinstance(port, str)
+            or not port
+            or len(port) > WIRING_REFUSAL_PORT_MAX_LENGTH
+        ):
+            return None
+        pairs.add((str(uuid.UUID(device_id)), port))
+    return [{"device_id": device_id, "port": port} for device_id, port in sorted(pairs)]
+
+
+def _wiring_refusal_record(status_code: int | None, detail: object) -> dict:
+    """The record a reservation stores for a fork-create refusal (RES-FORK-21).
+
+    `port_claimed` for a 409 whose detail is an object with a non-empty `conflicts`
+    list of well-formed entries (`_claimed_ports`), keeping at most
+    WIRING_REFUSAL_MAX_PORTS ports and counting the rest in `ports_omitted`;
+    `device_not_in_reservation` for a 409 whose detail is cabling's
+    `fork_device_not_member` object; `other` for every other refusal, a 422, a body
+    that could not be read, and a conflicts list with any malformed entry included.
+    """
+    if status_code == 409 and isinstance(detail, dict):
+        if detail.get("error") == "fork_device_not_member":
+            return {
+                "reason": WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
+                "ports": [],
+                "ports_omitted": 0,
+            }
+        ports = _claimed_ports(detail.get("conflicts"))
+        if ports is not None:
+            kept = ports[:WIRING_REFUSAL_MAX_PORTS]
+            return {
+                "reason": WIRING_REFUSAL_PORT_CLAIMED,
+                "ports": kept,
+                "ports_omitted": len(ports) - len(kept),
+            }
+    return {"reason": WIRING_REFUSAL_OTHER, "ports": [], "ports_omitted": 0}
+
+
+def _fork_create_refused(resp: httpx.Response) -> ForkMembershipRefused:
+    """The refusal of a fork create cabling answered 409 or 422 (RES-FORK-2).
+
+    device_ids is populated only when the detail is the fork_device_not_member
+    shape; anything else still refuses, with an empty list, and the raw detail is
+    carried alongside for a caller that wants it. A body that cannot be read is a
+    refusal all the same, with an empty detail and the reason `other` (issue #1577).
+    """
+    try:
+        detail = read_json_body(resp, expect=dict).get("detail") or {}
+    except UpstreamBodyUnusable:
+        detail = {}
+    device_ids: list[str] = []
+    if isinstance(detail, dict) and detail.get("error") == "fork_device_not_member":
+        named = detail.get("device_ids")
+        device_ids = [d for d in named if _is_uuid_text(d)] if isinstance(named, list) else []
+    return ForkMembershipRefused(device_ids, detail, status_code=resp.status_code)
+
+
+# What _record_wiring_refusal did: wrote the row, found the same value stored, found
+# the row not ACTIVE (or gone), or failed.
+_REFUSAL_WRITTEN = "written"
+_REFUSAL_UNCHANGED = "unchanged"
+_REFUSAL_NOT_ACTIVE = "not_active"
+_REFUSAL_RECORD_FAILED = "failed"
+
+
+async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None) -> str:
+    """Store a fork-create refusal record on the reservation, or clear it with None
+    (RES-FORK-21). Returns one of the `_REFUSAL_*` outcomes.
+
+    Its own session and transaction, so a caller's open session is never touched.
+    The row is written only when it is ACTIVE and the stored value differs, so the
+    sweep asking again every tick and hearing the same answer writes nothing and
+    leaves `updated_at` alone; a real change moves `updated_at` (the model's
+    `onupdate`), since the reservation's answer changed. A record is stamped with
+    `wiring_refused_at`; a clear stores SQL NULL in both. A clear is one conditional
+    UPDATE (a row with nothing stored matches nothing); a record reads the stored
+    value first, and its UPDATE applies only to a row still ACTIVE. Two writers
+    racing (the sweep and a lazy create on read) can each write what cabling told
+    it; the sweep's next tick converges the row on cabling's answer then.
+    Best-effort: any failure is logged at ERROR with `action`
+    `reservation_wiring_refusal_record_failed` and returns `_REFUSAL_RECORD_FAILED`,
+    never raising into activation, the sweep, or the fork read.
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            live = and_(
+                Reservation.id == reservation_id,
+                Reservation.status == ReservationStatus.ACTIVE,
+            )
+            if record is None:
+                result = await db.execute(
+                    update(Reservation)
+                    .where(live, Reservation.wiring_refusal_record.is_not(None))
+                    .values(
+                        {
+                            Reservation.wiring_refusal_record: null(),
+                            Reservation.wiring_refused_at: None,
+                        }
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                return _REFUSAL_WRITTEN if result.rowcount == 1 else _REFUSAL_UNCHANGED
+            stored = (
+                await db.execute(
+                    select(Reservation.status, Reservation.wiring_refusal_record).where(
+                        Reservation.id == reservation_id
+                    )
+                )
+            ).one_or_none()
+            if stored is None or stored.status != ReservationStatus.ACTIVE:
+                return _REFUSAL_NOT_ACTIVE
+            if stored.wiring_refusal_record == record:
+                return _REFUSAL_UNCHANGED
+            result = await db.execute(
+                update(Reservation)
+                .where(live)
+                .values(
+                    {
+                        Reservation.wiring_refusal_record: record,
+                        Reservation.wiring_refused_at: datetime.now(timezone.utc),
+                    }
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return _REFUSAL_WRITTEN if result.rowcount == 1 else _REFUSAL_NOT_ACTIVE
+    except Exception as exc:
+        logger.error(
+            "Recording the wiring refusal failed for reservation %s",
+            reservation_id,
+            extra={
+                "action": "reservation_wiring_refusal_record_failed",
+                "reservation_id": str(reservation_id),
+            },
+            exc_info=exc,
+        )
+        return _REFUSAL_RECORD_FAILED
+
+
+# Per-process, in-memory set of reservations whose fork create cabling refused with
+# a final answer (D3): a refusal other than a port claim (RES-FORK-2) does not
+# resolve itself, so once seen the backstop stops re-attempting it every tick, unlike
+# the bounded-retry give-up counter (_fork_backstop_attempts in tasks/expiration.py)
+# that exists for genuinely transient failures. A port claim is never added: the
+# sweep asks again each tick until the port is free. Cleared by a process restart, by
+# the reservation leaving the backstop's ACTIVE-with-topology row set (see
 # prune_fork_membership_refused, called from the same prune site as the attempts
-# counter).
+# counter), or once its stored refusal is a port claim (clear_fork_membership_refused).
 _fork_membership_refused: set[uuid.UUID] = set()
 
 
 def is_fork_membership_refused(reservation_id: uuid.UUID) -> bool:
-    """Whether this reservation's fork create was already refused for endpoint-
-    membership reasons (409) and should not be retried this process lifetime."""
+    """Whether this reservation's fork create was already refused with a final
+    answer (not a port claim) and should not be retried this process lifetime."""
     return reservation_id in _fork_membership_refused
+
+
+def clear_fork_membership_refused(reservation_id: uuid.UUID) -> None:
+    """Let the sweep ask again for a reservation whose refusal is now a port claim."""
+    _fork_membership_refused.discard(reservation_id)
 
 
 def prune_fork_membership_refused(current_ids: set[uuid.UUID]) -> None:
@@ -740,10 +928,11 @@ async def _create_reservation_fork(
     (retryable only on RuntimeError/httpx.HTTPError) and, on exhaustion, logs and
     continues, leaving fork_id null. A 409 or 422 (ForkMembershipRefused; S2 review
     fix, round 2, scoped this to exactly those two statuses) is different: it is
-    cabling's definitive refusal, whether the canvas names a foreign device, claims
-    a port another ACTIVE fork already holds, or is shaped wrong, not a transient
-    failure, so it is raised as a type retry_with_backoff's retryable tuple
-    deliberately excludes, and propagates on the first attempt with no retry. Every
+    cabling's refusal of the canvas as things stand, whether the canvas names a
+    foreign device, claims a port another ACTIVE fork already holds, or is shaped
+    wrong, not a transient failure, so it is raised as a type retry_with_backoff's
+    retryable tuple deliberately excludes, and propagates on the first attempt with
+    no retry (the sweep alone asks again for a port claim, RES-FORK-2). Every
     OTHER 4xx (403, 404) stays a plain RuntimeError instead, since a rotated token
     or a mid-deploy route gap can resolve itself and must not permanently disable
     fork creation for the process lifetime.
@@ -778,26 +967,17 @@ async def _create_reservation_fork(
         # is now a pure snapshot (ADR 0014 phase 1 removed its L3 gate
         # entirely), so the only refusals it can still raise for a genuinely
         # bad canvas are the endpoint-membership 409, the port-claim 409, or a
-        # request-shape 422; all three are cabling's definitive refusal, not a
-        # transient failure, and none of them resolve themselves on a retry. A
-        # 403 (rotated/misconfigured internal token) or 404 (mid-deploy route
-        # gap) is a caller/environment problem that CAN resolve itself, so it
-        # falls through to the plain RuntimeError branch below instead: retried,
-        # then healed by the sweep backstop, never permanently disabling fork
-        # creation for the process lifetime. device_ids is populated only when
-        # the detail is actually the fork_device_not_member shape; anything
-        # else still raises, just with an empty list, and the raw detail is
-        # carried alongside for a caller that wants it.
-        try:
-            detail = read_json_body(resp, expect=dict).get("detail") or {}
-        except UpstreamBodyUnusable:
-            # Issue #1577: a refusal whose body cannot be read is still final.
-            detail = {}
-        device_ids: list[str] = []
-        if isinstance(detail, dict) and detail.get("error") == "fork_device_not_member":
-            named = detail.get("device_ids")
-            device_ids = [d for d in named if _is_uuid_text(d)] if isinstance(named, list) else []
-        raise ForkMembershipRefused(device_ids, detail, status_code=resp.status_code)
+        # request-shape 422; all three are cabling's answer about this canvas as
+        # things stand, not a transient failure, so none is retried within this
+        # call. The membership 409 and the 422 do not resolve themselves; the port
+        # claim does once the other booking lets the port go, so the sweep alone
+        # asks again for it, once a tick (RES-FORK-2). A 403
+        # (rotated/misconfigured internal token) or 404 (mid-deploy route gap) is
+        # a caller/environment problem that CAN resolve itself, so it falls
+        # through to the plain RuntimeError branch below instead: retried, then
+        # healed by the sweep backstop, never permanently disabling fork creation
+        # for the process lifetime.
+        raise _fork_create_refused(resp)
     if resp.status_code >= 400:
         raise answered("Cabling fork-create", resp.status_code)
     # Issue #1577: a 2xx whose body is not an object with an integer
@@ -807,6 +987,41 @@ async def _create_reservation_fork(
     if not _is_json_integer(version_number):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return version_number
+
+
+def _log_fork_create_refused(
+    reservation_id: uuid.UUID,
+    topology_id: uuid.UUID | None,
+    exc: ForkMembershipRefused,
+    recorded: str,
+) -> None:
+    """Log a refused fork create with `action` `reservation_fork_membership_refused`:
+    the status, the reason, whether the sweep asks again, and the UUID device ids,
+    never cabling's detail. WARNING when the stored record changed or could not be
+    written, INFO when it was already stored (a repeat) or the row is no longer
+    ACTIVE (RES-FORK-21)."""
+    level = (
+        logging.WARNING if recorded in (_REFUSAL_WRITTEN, _REFUSAL_RECORD_FAILED) else logging.INFO
+    )
+    logger.log(
+        level,
+        "Fork creation refused for reservation %s (cabling %s, %s, %s): device_ids=%s",
+        reservation_id,
+        exc.status_code,
+        exc.reason,
+        "final" if exc.final else "asked again each tick",
+        exc.device_ids,
+        extra={
+            "action": "reservation_fork_membership_refused",
+            "reservation_id": str(reservation_id),
+            "topology_id": str(topology_id) if topology_id is not None else None,
+            "device_ids": exc.device_ids,
+            "status_code": exc.status_code,
+            "reason": exc.reason,
+            "final": exc.final,
+            "recorded": recorded,
+        },
+    )
 
 
 async def _create_reservation_fork_best_effort(
@@ -834,19 +1049,25 @@ async def _create_reservation_fork_best_effort(
     best-effort and does not affect this return value.
 
     D3 of the 2026-09-04 fork endpoint-membership fix, generalized to ANY 409 by
-    issue #721: a cabling 409 (ForkMembershipRefused) is caught separately, BEFORE
-    the generic except, and treated as definitive, not retried, regardless of which
-    409 it was, endpoint membership or a cross-reservation port claim (ADR 0006
-    Decision 4's activation-path check) alike. It is logged at WARNING (not ERROR)
-    with whatever detail cabling returned, creates no fork, leaves the reservation
-    ACTIVE unwired exactly like the existing "fork creation failed" posture, and
-    marks the reservation in the process-local ``_fork_membership_refused`` set so
-    the expiration sweep's backstop (``_backstop_missing_forks``) stops
-    re-attempting it every tick: a port claim a retry cannot resolve either, since
-    the port is still claimed on the next tick. Returns True (not the
-    retry-exhausted False) because looping the give-up counter on a refusal that
-    will never succeed on its own serves no purpose; the marker itself is what
-    stops the backstop, not this return value.
+    issue #721: a cabling 409 or 422 (ForkMembershipRefused) is caught separately,
+    BEFORE the generic except, and not retried within this call, whichever refusal
+    it was. It creates no fork and leaves the reservation ACTIVE unwired, exactly
+    like the existing "fork creation failed" posture, and its record is stored on
+    the reservation (``_record_wiring_refusal``, RES-FORK-21) so the owner can see
+    why. It is logged with the status, the reason, and the UUID device ids, never
+    cabling's detail: at WARNING when the stored record changed (the first refusal,
+    or a different one) or could not be written, at INFO when cabling repeated what
+    is already stored, so the sweep asking every tick does not warn every tick. A
+    final refusal (anything but a port claim) marks the reservation in the
+    process-local ``_fork_membership_refused`` set so the expiration sweep's backstop
+    (``_backstop_missing_forks``) stops re-attempting it; a port claim is not
+    marked, so the backstop asks cabling again every tick until the other booking
+    lets the port go (RES-FORK-2). Returns True either way (not the retry-exhausted
+    False): a refusal is cabling's answer, not a failure, so it never spends the
+    give-up counter; the marker is what stops the backstop, not this return value.
+
+    A successful create clears the stored record (an ACTIVE reservation with a fork
+    has no refusal to show).
 
     ADR 0009 phase 7 unifies initial provisioning through the fork: instead of the
     execution service driving legacy device-set resolvers off reservation.created,
@@ -907,22 +1128,10 @@ async def _create_reservation_fork_best_effort(
         )
         return False
     except ForkMembershipRefused as exc:
-        # The status and the UUID device ids only, never cabling's detail.
-        logger.warning(
-            "Fork creation refused for reservation %s (cabling %s, definitive, "
-            "not retried): device_ids=%s",
-            reservation_id,
-            exc.status_code,
-            exc.device_ids,
-            extra={
-                "action": "reservation_fork_membership_refused",
-                "reservation_id": str(reservation_id),
-                "topology_id": str(topology_id),
-                "device_ids": exc.device_ids,
-                "status_code": exc.status_code,
-            },
-        )
-        _fork_membership_refused.add(reservation_id)
+        recorded = await _record_wiring_refusal(reservation_id, exc.refusal)
+        _log_fork_create_refused(reservation_id, topology_id, exc, recorded)
+        if exc.final:
+            _fork_membership_refused.add(reservation_id)
         return True
     except Exception as exc:
         logger.error(
@@ -939,6 +1148,9 @@ async def _create_reservation_fork_best_effort(
 
     if fork_version is None:
         return True
+
+    # The fork exists, so the reservation has no refusal to show (RES-FORK-21).
+    await _record_wiring_refusal(reservation_id, None)
 
     # Stage the initial reservation.wiring_changed (delta-less heal) for the fresh
     # fork so execution provisions the initial wiring off the fork (ADR 0009 phase 7).
@@ -1489,6 +1701,11 @@ async def _lazy_create_reservation_fork(
     mapping stays the existing generic one) so the caller maps it to 503. Not
     best-effort: the user asked to see the fork, so a creation failure must surface,
     not silently yield a 404.
+
+    A 409 or 422 is also stored on the reservation and logged exactly as at
+    activation (RES-FORK-21), before the error is raised; the in-process final set
+    is left alone, as before. A create cabling accepts clears the stored record.
+    Both writes are best-effort and never change what the caller is answered.
     """
     resp = await _cabling_fork_call(
         "POST",
@@ -1501,8 +1718,13 @@ async def _lazy_create_reservation_fork(
             "member_device_ids": [str(d) for d in member_device_ids],
         },
     )
+    if resp.status_code in (409, 422):
+        refused = _fork_create_refused(resp)
+        recorded = await _record_wiring_refusal(reservation_id, refused.refusal)
+        _log_fork_create_refused(reservation_id, topology_id, refused, recorded)
     if resp.status_code >= 400:
         raise answered("Cabling fork-create", resp.status_code)
+    await _record_wiring_refusal(reservation_id, None)
 
 
 async def _archive_reservation_fork(reservation_id: uuid.UUID) -> None:

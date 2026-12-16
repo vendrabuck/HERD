@@ -67,7 +67,8 @@ def test_wiring_tab_renders_panel(admin_browser, base_url, transient_reservation
             (
                 By.XPATH,
                 "//*[contains(normalize-space(.), 'No per-connection wiring')]"
-                " | //*[contains(normalize-space(.), 'Applied fork version')]",
+                " | //*[contains(normalize-space(.), 'Applied fork version')]"
+                " | //*[@data-testid='wiring-refusal-notice']",
             )
         )
     )
