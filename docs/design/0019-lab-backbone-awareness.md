@@ -1,6 +1,7 @@
 # Decision: Lab Backbone Awareness
 
-Status: Proposed 2026-12-15. Deciders: the owner. No code in this document.
+Status: Proposed 2026-12-15. The owner decided D1 to D4 the same day, each as recommended. D5
+and D6 are open. No code in this document.
 
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in
@@ -39,16 +40,16 @@ says which VLANs the trunk carries.
 
 ## Decisions for the owner
 
-The rest of this document is written as if each recommendation were accepted.
+The rest of this document is written as if D5 and D6 were also accepted as recommended.
 
-| # | Question | Recommendation | Main alternative |
-|---|---|---|---|
-| D1 | Is this a new microservice? | No. Cabling owns the facts, execution reads the switches, ai-orchestrator suggests. | A thirteenth service that owns discovery and the map |
-| D2 | May HERD ever change a backbone port? | Never, not even to add a VLAN to an uplink. The network team gives HERD a block of VLAN numbers that already crosses the backbone. | An opt-in, per uplink, that lets HERD add and remove its own VLANs |
-| D3 | What is the AI's part? | It suggests and explains. Switches supply the facts, and an admin confirms them. | The AI writes the network model directly |
-| D4 | Must core switches be in the inventory? | No. The backbone is one named object with attachment points. | Every switch and cable on the way is recorded |
-| D5 | What happens when the backbone no longer matches the record? | Warn, stop using it for new wiring after two contradicting reads, and leave live reservations alone. | Warn only |
-| D6 | How much Layer 3 is in the first version? | Protect and display only. | HERD also builds routes across the backbone |
+| # | Question | Recommendation | Main alternative | Decision |
+|---|---|---|---|---|
+| D1 | Is this a new microservice? | No. Cabling owns the facts, execution reads the switches, ai-orchestrator suggests. | A thirteenth service that owns discovery and the map | Accepted |
+| D2 | May HERD ever change a backbone port? | Never, not even to add a VLAN to an uplink. The network team gives HERD a block of VLAN numbers that already crosses the backbone. | An opt-in, per uplink, that lets HERD add and remove its own VLANs | Accepted: HERD may not change the VLANs of an uplink |
+| D3 | What is the AI's part? | It suggests and explains. Switches supply the facts, and an admin confirms them. | The AI writes the network model directly | Accepted: the AI only ever suggests, and an admin must approve |
+| D4 | Must core switches be in the inventory? | No. The backbone is one named object with attachment points. | Every switch and cable on the way is recorded | Accepted |
+| D5 | What happens when the backbone no longer matches the record? | Warn, stop using it for new wiring after two contradicting reads, and leave live reservations alone. | Warn only | Open |
+| D6 | How much Layer 3 is in the first version? | Protect and display only. | HERD also builds routes across the backbone | Open |
 
 D2 has a cost that depends on the vendor. Where a trunk carries a range of VLANs by
 default or by an allowed list, the network team sets the range once. Where each VLAN names
@@ -281,9 +282,9 @@ cannot discover stays in that state and loses nothing.
   a port in between, the whole transaction is rolled back, which frees its locks, and the save
   starts again from path choice, with the routing check repeated outside any lock. After three
   attempts it is refused with 409. A retry that only lost the version race still resolves
-  nothing again (TOPO-FORK-24).
-  If the save that won the race wired one of the same links on another path, the losing save starts
-  again from path choice instead, so it does not move that link.
+  nothing again (TOPO-FORK-24), with one exception: if the save that won wired one of the same
+  links on another path, the losing save starts again from path choice, so it does not move that
+  link.
 - **BB-PATH-6.** A save also locks the ends of every shared link it adds, though it does not claim
   them, and one key for each domain and switch of every domain hop it adds. An admin change to a
   link's sharing, and the removal of an attachment, take the same keys in the same order before
@@ -568,5 +569,5 @@ The SR Linux lab node proves one real driver.
 - **Recording every core switch and cable.** Exact, but it needs inventory, drivers, and
   credentials for equipment the network team will not hand over.
 - **Letting HERD configure the uplinks.** Simplest for the network team on the platforms where
-  each VLAN names its ports. One wrong command on an uplink can cut off a row of racks, so it is
-  left as an opt-in to decide later (D2).
+  each VLAN names its ports. One wrong command on an uplink can cut off a row of racks. The
+  owner ruled it out (D2).
