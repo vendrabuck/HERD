@@ -15,6 +15,7 @@ Each entry is a few lines and links its issue when one is open.
 
 ## Next
 
+- **Lab backbone awareness.** Wire devices whose switches are joined by the lab's own backbone, share trunks between reservations, learn the switch-to-switch layout by reading the switches, and show it as a lab map, without ever configuring the backbone. Proposed in [ADR 0019](docs/design/0019-lab-backbone-awareness.md), which holds the feature and functional specifications and waits on the owner's decisions.
 - **Audit logging.** A tamper-evident record of who did what in the lab, which answers the README's second founding question (what was done, by whom, on what, for how long). The transactional outbox already emits the lifecycle events a trail would record. It needs an ADR before any build work.
 - **Published images.** Every deployer builds the service images from a clone today. Planned: images published for each release tag, so an install or an upgrade pulls instead of builds. It has no design yet.
 - **Release workflow on the tag.** No workflow runs on a tag today; the release gate (`make everything`) runs by hand on the release commit. Planned: a workflow triggered by a version tag that runs the gate on the tagged commit and then publishes the images and the release.
