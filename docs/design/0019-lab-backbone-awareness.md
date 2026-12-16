@@ -184,8 +184,8 @@ Every other part of the feature works with AI turned off.
 | 5 | AI suggestions and assistant answers | Yes |
 | 6 | Layer 3 protection, and sharing of links between Layer 3 switches | Yes |
 
-Phase 2 does not need issue #1768. A VLAN block limits a fabric that has a domain, and #1768
-limits a single switch. When both exist, both apply.
+Phase 2 does not need issue #1768. A VLAN block limits a switch that is joined to a backbone,
+and #1768 lets an operator limit any switch. When both exist, both apply.
 
 Phases 1 and 2 solve the problem this document opens with. Discovery comes later because
 it fills in a record that must exist first, and because it needs work in every driver.
@@ -282,8 +282,12 @@ cannot discover stays in that state and loses nothing.
   starts again from path choice, with the routing check repeated outside any lock. After three
   attempts it is refused with 409. A retry that only lost the version race still resolves
   nothing again (TOPO-FORK-24).
-- **BB-PATH-6.** An admin change to a link's sharing, or removal of an attachment, takes the same
-  port locks a save takes, so neither can pass the other unseen.
+  If the save that won the race wired one of the same links on another path, the losing save starts
+  again from path choice instead, so it does not move that link.
+- **BB-PATH-6.** A save also locks the ends of every shared link it adds, though it does not claim
+  them, and one key for each domain and switch of every domain hop it adds. An admin change to a
+  link's sharing, and the removal of an attachment, take the same keys in the same order before
+  they count forks.
 - **BB-FAIL-1.** When cabling refuses a fork at activation, the reservation carries a wiring
   status the owner can see, with a fixed reason, and the owner is notified. The sweep tries
   again when the refusal was a port claim, because claims end. The status is stored, so a
@@ -297,7 +301,8 @@ cannot discover stays in that state and loses nothing.
   checked when it is created, so path search needs no call to inventory.
 - **BB-DOM-3.** An attachment is refused with 409 when its port is an end of a recorded cable, or
   when execution still holds a wiring row for the port that is not released. An uplink recorded
-  as a cable to a core switch is converted by deleting that cable first.
+  as a cable to a core switch, Layer 2 or Layer 3, is converted by deleting that cable first. Until
+  that is done, an uplink recorded to a Layer 3 switch is still treated as a device port.
 - **BB-DOM-4.** A domain is not retired while an active fork crosses it. An attachment is not
   removed when it is the last one on its switch and an active fork crosses the domain at that
   switch, or when an active domain would be left with fewer than two switches. The refusal is
@@ -313,39 +318,55 @@ cannot discover stays in that state and loses nothing.
   one fabric, whatever the health of their attachments, so no two live reservations on them are
   given the same VLAN number.
 - **BB-DOM-9.** Activation joins the fabrics first and checks afterwards. In `joining`, new VLAN
-  numbers already come from the joined fabric and its block, but path search does not use the
-  domain. Cabling then asks execution for three things in the joined fabric: a number held by two
-  reservations, a reservation that holds two numbers, and a number outside the block. With none,
-  the domain becomes `active`. Otherwise it stays `joining`, the admin sees the reservations, and
-  the check runs again each minute and on request.
-- **BB-DOM-10.** Execution answers that check while holding its VLAN allocation lock, and every
-  allocation reads the fabric and its block again after it takes the same lock. An allocation
-  therefore either finishes before the check and is seen by it, or reads the joined fabric.
+  numbers are already unique across the joined fabric and come from the block, but path search
+  does not use the domain. Cabling then asks execution for the numbers that two live reservations
+  hold in the joined fabric. With none, the domain becomes `active`. Otherwise it stays
+  `joining`, the admin sees the reservations, and the check runs again. Live numbers outside the
+  block are listed as a warning and do not hold activation back.
+- **BB-DOM-10.** Execution answers that check while holding its VLAN allocation lock. Every
+  allocation, after it takes the same lock, asks cabling once, in one batch read, for the current
+  fabric of its own switches and of every switch that anchors a live allocation. Nothing cached
+  before the lock is used. An allocation therefore either finishes before the check and is seen by
+  it, or reads the joined fabric. Cabling commits `joining` first, holds no lock or transaction
+  while it waits, and sends the switch set with the request, so execution does not call back.
 - **BB-DOM-11.** Adding an attachment to an active domain runs the same check. Until it passes, the
   new attachment counts for the fabric and not for path search.
+- **BB-DOM-12.** A periodic task in cabling repeats the check each minute, and an admin can ask for
+  it. The move from `joining` to `active` is a compare-and-swap, so two replicas or an admin's
+  cancel cannot be overwritten. It is cabling's first background task.
 
 ## 2.6 Rules: VLAN numbers (phase 2)
 
-- **BB-VLAN-1.** The block of a fabric is the intersection of the blocks of every attachment and
-  every shared link in it. Cabling answers it together with the fabric id, so the reconcile and
-  both retry channels get it from the read they already make.
-- **BB-VLAN-2.** Every VLAN number allocated in the fabric comes from that block, also for a
-  reservation that never leaves one switch. A number outside the block could otherwise meet
-  whatever the backbone already carries under it.
-- **BB-VLAN-3.** A fabric with no domain and no block on any shared link has today's limit, 2 to
-  4094. Where each VLAN names its own ports, a shared link needs a block that was created in
-  advance, and the link form says so.
-- **BB-VLAN-4.** A change that would leave a fabric's block empty is refused with 409, naming the
-  domains or links that do not overlap. A block with every number in use parks the reservation's
-  memberships in that fabric `FAILED` with the reason `vlan_block_exhausted`.
+- **BB-VLAN-1.** The block of a switch is the intersection of the blocks of its own attachments and
+  its own shared links. A switch with none of these has today's limit, 2 to 4094. Cabling answers
+  it together with the fabric id, so the reconcile and both retry channels get it from the read
+  they already make.
+- **BB-VLAN-2.** An allocation takes a number that is in the block of every switch it will be
+  defined on and that no other live reservation holds anywhere in the fabric. This applies also to
+  a reservation that never leaves one switch, because a number outside the block could meet
+  whatever the backbone already carries under it. A retry knows only the switches it adds to and
+  uses their blocks.
+- **BB-VLAN-3.** Where each VLAN names its own ports, a shared link needs a block that was created
+  in advance, and the link form says so.
+- **BB-VLAN-4.** A change that would leave one switch with an empty block is refused with 409.
+  Two backbones with separate blocks may meet in one fabric, for example through a server cabled
+  to both. Only a switch attached to both needs blocks that overlap.
+- **BB-VLAN-9.** When no number fits, the memberships park `FAILED` with the reason
+  `vlan_block_exhausted`. The retry tick tries again, since numbers come free as reservations
+  end. When the blocks have no number in common at all, the reason is `no_common_vlan` and it is
+  not retried.
+- **BB-VLAN-10.** When a reservation already holds a number and an edit adds a switch whose block
+  lacks it, the additions on that switch park `FAILED` with the reason `vlan_not_carried`. Links
+  that work are not touched. The owner is told that the link needs a new reservation.
 - **BB-VLAN-5.** If the block cannot be read, nothing is allocated and the event is retried, the
   posture of WIRE-VLAN-6.
 - **BB-VLAN-6.** Narrowing a block, or giving one to a shared link that had none, takes effect at
   once for new allocations. A live reservation keeps its number until it ends. The admin sees
   which reservations hold numbers outside the block, and the network team should not withdraw
   those before the list is empty.
-- **BB-VLAN-7.** `create_vlan` must find an existing VLAN by its number, whatever its name, and use
-  it. The driver guide gains this duty, and `drivers/srl_l2` is changed to meet it.
+- **BB-VLAN-7.** All four VLAN methods of a driver must find an existing VLAN by its number, whatever
+  its name, and use it. The driver guide gains this duty. `drivers/srl_l2` is changed to meet it by
+  finding the instance through the VLAN number on its subinterfaces.
 - **BB-VLAN-8.** HERD defines the VLAN on the switches at the ends of the path and on inventory
   switches crossed by shared links, as today. It defines nothing inside a domain.
 
@@ -464,8 +485,8 @@ Connection create and update gain `sharing` in phase 1 and `vlan_block` in phase
 | Service-to-service route | Served by | Called by | Phase |
 |---|---|---|---|
 | Protected ports of a device | cabling | execution | 1 |
-| `GET /fabric/internal`, which gains the block | cabling | execution | 2 |
-| Join check: live VLAN numbers among a set of switches | execution | cabling | 2 |
+| Fabric read, which gains the switch's block and a batch form | cabling | execution | 2 |
+| Join check: numbers held twice among a set of switches | execution | cabling | 2 |
 | Rows not yet released on a port | execution | cabling | 1 |
 | Store an observation | cabling | execution | 4 |
 
@@ -494,7 +515,7 @@ The existing `POST /execute/internal` accepts only `configure` and stays that wa
 
 | Level | What it proves |
 |---|---|
-| Unit | Block arithmetic, path choice with held ports, document checks, proposal matching, BB-DISC-8 |
+| Unit | Block arithmetic, two backbones with separate blocks in one fabric, path choice with held ports, document checks, proposal matching, BB-DISC-8 |
 | Functional | Each refusal above with its exact status and body, through the service API |
 | Integration | Two switches joined only by a domain: one VLAN, two joins, and no call that names an attachment port. Twenty reservations on one domain hold twenty numbers. |
 | Stress and load | Path choice on a graph of 200 switches and 5,000 cables; 50 activations at once on one domain |
@@ -509,9 +530,10 @@ The SR Linux lab node proves one real driver.
 
 ## 2.17 Rules in today's specifications that change
 
-- Topology: TOPO-CLAIM-1, TOPO-FABRIC-1, TOPO-FORK-15, TOPO-FORK-24, and TOPO-VAL-4, which
-  counts a domain as a path. Path order becomes a rule (BB-PATH-4); today it is database order.
-- Wiring: WIRE-L2-1, WIRE-VLAN-1, WIRE-VLAN-2, and WIRE-VLAN-3.
+- Topology: TOPO-CLAIM-1, TOPO-FABRIC-1, TOPO-FORK-15, TOPO-FORK-24, TOPO-VAL-4, which counts a
+  domain as a path, and TOPO-VAL-5, since a save looks at claims and validation does not. Path
+  order becomes a rule (BB-PATH-4); today it is database order.
+- Wiring: WIRE-L2-1, WIRE-VLAN-1, WIRE-VLAN-2, WIRE-VLAN-3, WIRE-VLAN-6, and WIRE-VLAN-10.
 - Reservations: RES-FORK-2.
 - Inventory: INV-PORT-8, INV-PORT-10, and INV-DEL-4, which also refuse for an attachment.
 
@@ -527,9 +549,11 @@ The SR Linux lab node proves one real driver.
    of its own.
 3. **Session limits.** Some switches allow few login sessions, so a scheduled read could
    compete with wiring. Phase 4 has to measure this, and the schedule ships off if it does.
-4. **The block caps a fabric.** Every reservation that uses a Layer 2 switch in the fabric takes
-   one number, also when it stays on one switch. A block of 100 numbers allows 100 such
-   reservations at a time. Two domains joined by one switch must have blocks that overlap.
+4. **The block is a ceiling.** Every reservation that uses a Layer 2 switch on a backbone takes one
+   number from its block, also when it stays on that switch. A block of 100 numbers allows 100
+   such reservations at a time. A switch attached to two backbones needs blocks that overlap.
+   One reservation holds one number in a fabric, so it cannot use Layer 2 switches on two
+   backbones of the same fabric whose blocks do not overlap.
 5. **A cable added later is not checked.** Recording an ordinary cable can join two fabrics that
    hold the same number. That is a limit by decision today (`vlan_service.py`), and this work
    leaves it. The join check could cover it later.
