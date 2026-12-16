@@ -24,17 +24,18 @@ between.
 
 | Situation | Behavior | Source |
 |---|---|---|
-| S1 to S2 is recorded as a cable | The path is found. The VLAN is created on both switches, the two device-facing ports join it, and the trunk ports are never touched. | WIRE-L2-1, WIRE-VLAN-7 |
+| S1 to S2 is recorded as a cable | The path is found. The VLAN is created on both switches, the two device-facing ports join it, and the trunk ports are left alone. This holds only when both ends of the trunk cable are Layer 2 switches. An uplink recorded through a patch panel, or to a Layer 3 switch, is treated as a device port, and HERD adds the VLAN to it. | WIRE-L2-1, WIRE-VLAN-7 |
 | A second reservation needs the same trunk | Refused with 409: a cable belongs to one active reservation at a time. | TOPO-CLAIM-1; run |
 | Four trunks are recorded, one is in use | The second reservation is still refused, with three trunks free. Path choice does not look at claims and picks the same trunk again. | TOPO-FORK-15; run |
-| That refusal happens at activation | The reservation stays `ACTIVE` with no wiring, and cabling is not asked again. | RES-FORK-2 |
-| S1 to S2 is not recorded | Validation reports `no_path`, and no wiring is built for the link. | TOPO-VAL-5, TOPO-FORK-18; run |
-| Choosing the VLAN number | Any number from 2 to 4094 that no live reservation holds among the switches joined by recorded cables. HERD does not know which numbers the trunk carries. | WIRE-VLAN-5, issue #1768 |
+| That refusal happens at activation | The reservation stays `ACTIVE` with no wiring. Cabling is not asked again unless the reservations service restarts. | RES-FORK-2 |
+| S1 to S2 is not recorded | Validation reports `no_path`, and no wiring is built for the link. | TOPO-VAL-4, TOPO-FORK-18; run |
+| Choosing the VLAN number | Any number from 2 to 4094 that no live reservation holds among the devices joined by recorded cables. HERD does not know which numbers the trunk carries. | WIRE-VLAN-2, issue #1768 |
 | Learning from a switch | Not possible. The driver contracts have no method that reads neighbors, trunks, or VLANs. | `REQUIRED_METHODS` |
 
 So trunks are not absent from HERD. They are modeled as ordinary cables, and that fails in
-three ways: a trunk cannot be shared, a backbone made of equipment HERD does not manage
-cannot be described, and nothing says which VLANs the trunk carries.
+four ways: a trunk cannot be shared, some uplinks are configured as if they were device
+ports, a backbone made of equipment HERD does not manage cannot be described, and nothing
+says which VLANs the trunk carries.
 
 ## Decisions for the owner
 
@@ -55,7 +56,9 @@ its own ports, the team must create every VLAN of the block on the edge switches
 with the uplink as a member. Nokia SR Linux works the second way, and the checked-in
 `drivers/srl_l2` creates a VLAN without binding any uplink to it. HERD already leaves in
 place a VLAN it did not create (issue #1769), so a block created in advance survives every
-reservation.
+reservation. The driver must find such a VLAN by its number. `drivers/srl_l2` looks for the
+name `vlan<id>`, so today a block created under other names would give a second VLAN that
+reaches nothing (BB-VLAN-7).
 
 ---
 
@@ -72,14 +75,15 @@ are far apart. It treats the backbone as something to use and not to manage.
 |---|---|
 | Backbone | The network, run by the lab, that joins switches to each other |
 | Transport domain | HERD's record of one backbone: a name, a kind, and a list of attachments. What is inside it is not recorded. |
-| Attachment | One switch port, or one port-channel, that connects a switch in the inventory to a domain |
+| Attachment | One physical switch port that connects a switch in the inventory to a domain. A port-channel is one attachment for each member port. |
 | Shared link | A recorded cable between two inventory switches that many reservations use at once |
-| Channel | One of several independent Layer 1 paths carried on a single fiber. Each serves one link at a time. |
+| Channel | One of several independent Layer 1 paths carried on a single fiber. Each is recorded as its own cable and serves one link at a time. |
 | VLAN block | The VLAN numbers the network team has set aside for HERD on a domain |
 | Observation | What a switch said about itself when HERD read it |
 | Proposal | A suggested change to HERD's record, waiting for an admin |
 
-"Fabric" keeps its present meaning: the set of switches that can reach each other.
+"Fabric" keeps its present meaning, the set of devices joined by recorded cables, and grows
+to include devices joined by a domain.
 
 ## 1.3 Who uses it
 
@@ -95,13 +99,15 @@ are far apart. It treats the backbone as something to use and not to manage.
 port and B's switch port in one VLAN that the backbone carries. Many reservations share the
 backbone at the same time, each in its own VLAN.
 
-**Know before booking.** If the two switches are not joined, or the backbone carries no VLAN
-number that both ends can use, validation says so and names the reason.
+**Know before booking.** If the two switches are not joined, validation says so, as it does
+today for a missing cable.
 
 ## 1.5 What an admin can do
 
 **Describe a backbone by hand.** The admin creates a domain, gives it a VLAN block, and adds
-each switch's uplink. Two switches and one domain take one form. Drivers, discovery, and AI
+each switch's uplinks. Two switches and one domain take one form. If live reservations
+already use VLAN numbers that would clash, HERD lists them and finishes the join when they
+have ended. Drivers, discovery, and AI
 are not needed for this.
 
 **Let HERD read the switches.** When a switch is added, and after that on a schedule, HERD
@@ -126,7 +132,7 @@ the admins get a notification.
 | Layer | What HERD needs to know | What HERD does with it |
 |---|---|---|
 | Layer 1 | Which matrix-switch ports lead to which far matrix switch, and how many channels are free | Picks a free channel for each link and cross-connects both ends. Channels stay exclusive, because a matrix port holds one cross-connect. |
-| Layer 2 | Which uplinks share a backbone, and which VLANs it carries | Picks a VLAN number from the block and configures only the device-facing ports |
+| Layer 2 | Which uplinks share a backbone, and which VLANs it carries | Picks every VLAN number on those switches from the block, and configures only the device-facing ports |
 | Layer 3 | Which interfaces and addresses belong to the backbone | Refuses a reservation route that would touch them, and shows them on the map |
 
 Discovery helps least at Layer 1. A matrix switch passes light and has no neighbors to
@@ -171,12 +177,15 @@ Every other part of the feature works with AI turned off.
 
 | Phase | Contents | Useful alone |
 |---|---|---|
-| 1 | Shared links, path choice that avoids ports in use, and a visible failure when activation wiring is refused | Yes: recorded trunks work for more than one reservation |
-| 2 | Domains and attachments entered by hand, VLAN blocks (with issue #1768), protected ports | Yes: the ten-racks-away case works |
-| 3 | The lab map | Yes |
+| 1 | Shared Layer 2 links and their protection, path choice that avoids ports in use, and a visible failure when activation wiring is refused | Yes: recorded trunks work for more than one reservation |
+| 2 | Domains and attachments entered by hand, VLAN blocks | Yes: the ten-racks-away case works |
+| 3 | The lab map, with row and rack on devices and a fiber label on cables | Yes |
 | 4 | The `discover` driver method, observations, proposals, drift | Yes |
 | 5 | AI suggestions and assistant answers | Yes |
-| 6 | Layer 3 protection | Yes |
+| 6 | Layer 3 protection, and sharing of links between Layer 3 switches | Yes |
+
+Phase 2 does not need issue #1768. A VLAN block limits a fabric that has a domain, and #1768
+limits a single switch. When both exist, both apply.
 
 Phases 1 and 2 solve the problem this document opens with. Discovery comes later because
 it fills in a record that must exist first, and because it needs work in every driver.
@@ -192,8 +201,8 @@ written.
 
 | Service | New responsibility |
 |---|---|
-| cabling | Domains, attachments, link sharing, observations, proposals, path choice, the map data |
-| execution | Runs `discover`, chooses the VLAN number from the block, refuses to drive a protected port |
+| cabling | Domains, attachments, link sharing, observations, proposals, path choice, the map data. It gains its first client to execution, for the join check. |
+| execution | Runs `discover` and its schedule, chooses the VLAN number from the block, refuses to configure a protected port |
 | ai-orchestrator | Turns observations or pasted text into suggested proposals |
 | inventory | Optional row and rack on a device |
 | reservations | Shows an activation whose wiring was refused |
@@ -213,10 +222,10 @@ everywhere else in HERD.
 
 | Table | Fields |
 |---|---|
-| `connections` (two new columns) | `sharing`: `exclusive` (default) or `shared`; `vlan_block`: ranges or null |
+| `connections` (new columns) | `sharing`: `exclusive` (default) or `shared`; `vlan_block`: ranges or null; `fiber`: a label that groups channels on the map (phase 3) |
 | `transport_domains` | `id`, `name` (unique), `kind`: `switched` or `routed`, `status`, `vlan_block`, `protected_prefixes`, `notes`, audit fields |
-| `domain_attachments` | `id`, `domain_id`, `device_id`, `port`, `vlan_block` (null means the domain's), `health`, `last_agreed_at`, audit fields. One live attachment per `(device_id, port)`. |
-| `fork_transport_hops` | `fork_id`, `edge_key`, `domain_id`, `from_attachment_id`, `to_attachment_id` |
+| `domain_attachments` | `id`, `domain_id`, `device_id`, `port`, `aggregate` (a label for port-channel members), `vlan_block` (null means the domain's), `health`, `last_agreed_at`, audit fields. One live attachment per `(device_id, port)`. |
+| `fork_transport_hops` | `fork_id`, `edge_key`, `domain_id`, `switch_a_id`, `switch_b_id`. Unique on all five, with the two switches in sorted order. |
 | `switch_observations` | `device_id`, `run_id`, `read_at`, `document`, `digest`. The newest ten per switch are kept. |
 | `backbone_proposals` | `id`, `kind`, `payload`, `evidence`, `source`: `discovery`, `ai`, or `import`, `status`, `decided_by`, `decided_at` |
 
@@ -227,7 +236,9 @@ A VLAN block is a sorted list of ranges that do not overlap, each within 2 to 40
 | Object | From | To | Caused by |
 |---|---|---|---|
 | Domain | (none) | `draft` | admin creates it |
-| Domain | `draft` | `active` | admin activates it (BB-DOM-2) |
+| Domain | `draft` | `joining` | admin activates it (BB-DOM-2) |
+| Domain | `joining` | `active` | the join check finds no clash (BB-DOM-9) |
+| Domain | `joining` | `draft` | admin cancels |
 | Domain | `active` | `retired` | admin retires it (BB-DOM-4) |
 | Attachment health | `unverified` | `ok` | a read agrees |
 | Attachment health | `unverified`, `ok` | `drifted` | two successive successful reads contradict it |
@@ -242,81 +253,116 @@ cannot discover stays in that state and loses nothing.
 
 - **BB-SHARE-1.** A port on a `shared` connection is never claimed, so any number of active
   forks may use it.
-- **BB-SHARE-2.** A connection may be `shared` only when both ends are Layer 2 switches or
-  both are Layer 3 switches. Anything else is refused with 422. A Layer 1 channel is always
-  `exclusive`.
+- **BB-SHARE-2.** A connection may be `shared` only when each end is a Layer 2 switch or a
+  device whose template has no driver, such as a patch panel, and at least one end is a Layer 2
+  switch. Anything else is refused with 422. It is refused with 409 while execution holds a
+  wiring row for either port that is not released. A Layer 1 channel is always `exclusive`.
+  Links between Layer 3 switches follow in phase 6, with their protection.
 - **BB-SHARE-3.** Existing connections stay `exclusive` at upgrade. The Connections page lists
   the switch-to-switch links that could be shared and changes them on one confirmation.
 - **BB-SHARE-4.** A shared link cannot become `exclusive` while more than one active fork uses
   it. The refusal is 409 and lists the reservations.
-- **BB-PATH-1.** Path choice skips an exclusive port held by another active fork and returns
-  the shortest path that is left. When no path is left but one exists through held ports, the
-  answer is today's 409 with its conflict list.
+- **BB-PATH-1.** At save and at activation, path choice skips an exclusive port held by another
+  active fork and returns the shortest path that is left. When no path is left but one exists
+  through held ports, the answer is today's 409 with its conflict list. Validation stays blind
+  to claims, because claims exist only while a reservation is active and say nothing about a
+  booking for next week.
 - **BB-PATH-2.** A link that is already wired keeps its present path on every later save while
-  that path is still valid. A save never moves a live link to another trunk or channel.
+  that path is valid. A link is identified by its two devices and its chosen ports, not by its
+  canvas edge id. A path is valid while every cable and attachment on it still exists. Health
+  is not considered. A save never moves a live link to another trunk or channel.
 - **BB-PATH-3.** Within one fork, links between different device pairs never share an exclusive
-  cable. Two links drawn between the same pair with no ports chosen still resolve to one wire
-  (TOPO-FORK-17).
+  cable that has a Layer 1 switch at either end. They may still share an exclusive cable
+  between Layer 2 switches, as today, since one reservation has one VLAN there. Two links drawn
+  between the same pair with no ports chosen still resolve to one wire (TOPO-FORK-17).
 - **BB-PATH-4.** Among equal paths the choice is fixed by port name, so one database state
   always gives one answer.
 - **BB-PATH-5.** The claim lock and check run after path choice as today. If another fork took
-  a port in between, the path is chosen again, at most three times, and then refused with 409.
+  a port in between, the whole transaction is rolled back, which frees its locks, and the save
+  starts again from path choice, with the routing check repeated outside any lock. After three
+  attempts it is refused with 409. A retry that only lost the version race still resolves
+  nothing again (TOPO-FORK-24).
+- **BB-PATH-6.** An admin change to a link's sharing, or removal of an attachment, takes the same
+  port locks a save takes, so neither can pass the other unseen.
 - **BB-FAIL-1.** When cabling refuses a fork at activation, the reservation carries a wiring
   status the owner can see, with a fixed reason, and the owner is notified. The sweep tries
-  again when the refusal was a port claim, because claims end.
+  again when the refusal was a port claim, because claims end. The status is stored, so a
+  restart does not lose it.
 
 ## 2.5 Rules: domains (phase 2)
 
 - **BB-DOM-1.** Only admins create, change, or retire domains and attachments.
 - **BB-DOM-2.** A `switched` domain is activated only with a VLAN block that is not empty and
-  at least two attachments on different switches.
-- **BB-DOM-3.** An attachment is refused with 409 when its port is an end of a recorded cable,
-  or is in use by a live reservation.
-- **BB-DOM-4.** A domain is not retired, and an attachment is not removed, while an active fork
-  crosses it. The refusal lists the reservations.
+  attachments on at least two switches. Each attachment must be on a Layer 2 switch, which is
+  checked when it is created, so path search needs no call to inventory.
+- **BB-DOM-3.** An attachment is refused with 409 when its port is an end of a recorded cable, or
+  when execution still holds a wiring row for the port that is not released. An uplink recorded
+  as a cable to a core switch is converted by deleting that cable first.
+- **BB-DOM-4.** A domain is not retired while an active fork crosses it. An attachment is not
+  removed when it is the last one on its switch and an active fork crosses the domain at that
+  switch, or when an active domain would be left with fewer than two switches. The refusal is
+  409 and lists any reservations.
 - **BB-DOM-5.** A device or port that has an attachment cannot be deleted, and the port cannot
   be renamed, the same way a cabled one cannot today.
 - **BB-DOM-6.** Path search treats an active `switched` domain as one hop between any two of its
-  attachments on different Layer 2 switches. A `routed` domain never carries a Layer 2 link.
-- **BB-DOM-7.** A domain hop is stored in `fork_transport_hops`, never in `fork_connections`. It
-  claims no port and causes no driver call. Execution learns of it only as the VLAN block of
-  the path.
-- **BB-DOM-8.** All switches attached to an active `switched` domain belong to one fabric, so no
-  two live reservations on them hold the same VLAN number.
-- **BB-DOM-9.** Activating a domain, or adding an attachment to one, is refused with 409 when it
-  would join two fabrics in which live reservations already hold the same number. The refusal
-  lists both.
+  switches. A `routed` domain never carries a Layer 2 link.
+- **BB-DOM-7.** A domain hop is stored in `fork_transport_hops`, never in `fork_connections`. It is
+  reconciled in the same step as the fork's wires, including on a version-race retry. It claims
+  no port and causes no driver call.
+- **BB-DOM-8.** All switches attached to a `switched` domain that is `joining` or `active` belong to
+  one fabric, whatever the health of their attachments, so no two live reservations on them are
+  given the same VLAN number.
+- **BB-DOM-9.** Activation joins the fabrics first and checks afterwards. In `joining`, new VLAN
+  numbers already come from the joined fabric and its block, but path search does not use the
+  domain. Cabling then asks execution for three things in the joined fabric: a number held by two
+  reservations, a reservation that holds two numbers, and a number outside the block. With none,
+  the domain becomes `active`. Otherwise it stays `joining`, the admin sees the reservations, and
+  the check runs again each minute and on request.
+- **BB-DOM-10.** Execution answers that check while holding its VLAN allocation lock, and every
+  allocation reads the fabric and its block again after it takes the same lock. An allocation
+  therefore either finishes before the check and is seen by it, or reads the joined fabric.
+- **BB-DOM-11.** Adding an attachment to an active domain runs the same check. Until it passes, the
+  new attachment counts for the fabric and not for path search.
 
 ## 2.6 Rules: VLAN numbers (phase 2)
 
-- **BB-VLAN-1.** A reservation's number in a fabric is taken from the intersection of the blocks
-  of every attachment and shared link its paths use there, and of each switch's own allowed
-  set once issue #1768 provides one.
-- **BB-VLAN-2.** A shared link with no block adds no limit, which is today's behavior. A domain
-  always has a block.
-- **BB-VLAN-3.** An empty intersection is a validation error, `no_common_vlan`, naming the two
-  ends. A block with every number in use parks the link `FAILED` with the reason
-  `vlan_block_exhausted`.
-- **BB-VLAN-4.** If the block cannot be read, nothing is allocated and the event is retried, the
+- **BB-VLAN-1.** The block of a fabric is the intersection of the blocks of every attachment and
+  every shared link in it. Cabling answers it together with the fabric id, so the reconcile and
+  both retry channels get it from the read they already make.
+- **BB-VLAN-2.** Every VLAN number allocated in the fabric comes from that block, also for a
+  reservation that never leaves one switch. A number outside the block could otherwise meet
+  whatever the backbone already carries under it.
+- **BB-VLAN-3.** A fabric with no domain and no block on any shared link has today's limit, 2 to
+  4094. Where each VLAN names its own ports, a shared link needs a block that was created in
+  advance, and the link form says so.
+- **BB-VLAN-4.** A change that would leave a fabric's block empty is refused with 409, naming the
+  domains or links that do not overlap. A block with every number in use parks the reservation's
+  memberships in that fabric `FAILED` with the reason `vlan_block_exhausted`.
+- **BB-VLAN-5.** If the block cannot be read, nothing is allocated and the event is retried, the
   posture of WIRE-VLAN-6.
-- **BB-VLAN-5.** A live reservation keeps its number. If an edit adds a path that does not carry
-  it, the new link parks `FAILED` with the reason `vlan_not_carried`, and the links that work
-  are not touched.
-- **BB-VLAN-6.** An admin cannot remove from a block a number that a live reservation holds. The
-  refusal is 409.
-- **BB-VLAN-7.** HERD defines the VLAN on the switches at the ends of the path and on inventory
+- **BB-VLAN-6.** Narrowing a block, or giving one to a shared link that had none, takes effect at
+  once for new allocations. A live reservation keeps its number until it ends. The admin sees
+  which reservations hold numbers outside the block, and the network team should not withdraw
+  those before the list is empty.
+- **BB-VLAN-7.** `create_vlan` must find an existing VLAN by its number, whatever its name, and use
+  it. The driver guide gains this duty, and `drivers/srl_l2` is changed to meet it.
+- **BB-VLAN-8.** HERD defines the VLAN on the switches at the ends of the path and on inventory
   switches crossed by shared links, as today. It defines nothing inside a domain.
 
-## 2.7 Rules: protected ports (phase 2)
+## 2.7 Rules: protected ports (phases 1 and 2)
 
-- **BB-PROT-1.** A port is protected when it has a live attachment or is an end of a `shared`
-  connection. A Layer 1 channel port is not protected, because HERD must cross-connect it.
-- **BB-PROT-2.** Execution refuses `connect_ports`, `disconnect_ports`, `add_to_vlan`, and
-  `remove_from_vlan` on a protected port before any driver is loaded. This covers wiring, both
-  retry channels, `POST /execute`, and a run retry.
-- **BB-PROT-3.** The check reads cabling and fails closed: with no answer, wiring is deferred
-  and a manual run answers 503.
-- **BB-PROT-4.** A protected port cannot be chosen as the end of a drawn link, and is shown as
+- **BB-PROT-1.** A port is protected when it is an end of a `shared` connection (phase 1) or has an
+  attachment (phase 2). A Layer 1 channel port is not protected, because HERD must cross-connect
+  it.
+- **BB-PROT-2.** A protected port is never a VLAN member of a reservation, whatever device is at the
+  far end of its cable. This changes WIRE-L2-1, which decides by device type.
+- **BB-PROT-3.** Execution refuses `connect_ports` and `add_to_vlan` on a protected port before any
+  driver is loaded. This covers wiring, both retry channels, `POST /execute`, and a run retry.
+- **BB-PROT-4.** `disconnect_ports` and `remove_from_vlan` on a protected port are allowed only to
+  undo a row in HERD's own wiring ledger. `POST /execute` and a run retry are refused.
+- **BB-PROT-5.** The check reads cabling and fails closed: with no answer, wiring is deferred and a
+  manual run answers 503.
+- **BB-PROT-6.** A protected port cannot be chosen as the end of a drawn link, and is shown as
   "backbone" in the port list.
 
 ## 2.8 Rules: discovery (phase 4)
@@ -328,9 +374,12 @@ cannot discover stays in that state and loses nothing.
 - **BB-DISC-3.** HERD cannot prove that a driver only reads. The driver guide therefore requires
   read commands only, HERD's own drivers carry a transcript test that fails on any other
   command, and the admin guide recommends a read-only account on the switch.
-- **BB-DISC-4.** A read runs when a switch is added, on an admin's request, and on a schedule. A
-  schedule of 0 turns the last one off. A switch has at most one read in progress.
-- **BB-DISC-5.** Only the checked document is stored. Raw device output is neither stored nor
+- **BB-DISC-4.** Execution owns the schedule, next to the health poller, and takes its list of
+  switches from inventory the way the poller does. A switch that has never been read is due at
+  once, which is how a new switch gets its first read without an event from inventory. An admin
+  can also ask for a read. A switch has at most one read in progress.
+- **BB-DISC-5.** Execution checks the document and sends it to cabling, which stores it and compares
+  it with the record. Only the checked document is stored. Raw device output is neither stored nor
   returned.
 - **BB-DISC-6.** A failed or partial read changes no health, makes no proposal, and leaves the
   previous observation in place.
@@ -343,8 +392,9 @@ cannot discover stays in that state and loses nothing.
   other. The admin vouches for that.
 - **BB-DISC-10.** A contradiction is a neighbor with a different identity, or a block number the
   port no longer carries. A neighbor that is merely missing counts only when the port is up.
-- **BB-DISC-11.** A `drifted` attachment is not used for a link that is not yet wired. Live
-  links are not touched. Admins are notified once for each change of health.
+- **BB-DISC-11.** A switch whose attachments to a domain are all `drifted` is not used for a link
+  that is not yet wired. Live links are not touched (BB-PATH-2). Admins are notified once for
+  each change of health.
 
 ## 2.9 The discovery document
 
@@ -353,15 +403,16 @@ cannot discover stays in that state and loses nothing.
 | `schema_version` | `1` |
 | `system` | `name`, `chassis_id` |
 | `neighbors` | list of `local_port`, `system_name`, `chassis_id`, `port`, `protocol` |
-| `ports` | list of `name`, `mode` (`access`, `trunk`, `routed`), `carried_vlans`, `aggregate`, `up` |
+| `ports` | list of `name`, `mode` (`access`, `trunk`, `routed`), `carried_vlans` (ranges, such as `2-4094`), `aggregate`, `up` |
 | `vlans` | list of `id`, `name` |
 | `interfaces` | list of `name`, `addresses`, `vrf` |
 | `cross_connects` | Layer 1 only: list of `port_a`, `port_b` |
 | `complete` | `false` when any part could not be read |
 
-Every list has a maximum length and every string is at most 255 characters. An unknown key
-is dropped. A document of the wrong shape counts as a failed read. Names in it come from
-equipment HERD may not own, so they are shown as plain text and never interpreted.
+A list holds at most 4,096 entries, the whole document at most 1 MiB, and a string at most
+255 characters. An unknown key is dropped. A document of the wrong shape counts as a failed
+read. Names in it come from equipment HERD may not own, so they are shown as plain text and
+never interpreted.
 
 ## 2.10 Rules: AI (phase 5)
 
@@ -379,7 +430,8 @@ equipment HERD may not own, so they are shown as plain text and never interprete
 
 - **BB-L3-1.** A reservation route is refused when its destination equals or lies inside a
   protected prefix of a domain its switch is attached to.
-- **BB-L3-2.** A reservation route is refused when its interface is a protected port.
+- **BB-L3-2.** A reservation route is refused when its interface is a protected port. Links between
+  Layer 3 switches may be `shared` once this rule is in place.
 - **BB-L3-3.** Both are reported by validation with their own reason and checked again by
   execution before the driver call.
 
@@ -387,7 +439,7 @@ equipment HERD may not own, so they are shown as plain text and never interprete
 
 - **BB-MAP-1.** The lab map is admin only in this version.
 - **BB-MAP-2.** For a user, a route across a domain shows one hop with the domain's name.
-  Attachments on switches the user cannot see are hidden, as hidden transit devices are today
+  Switches the user cannot see are hidden, as hidden transit devices are today
   (TOPO-PATH-9).
 - **BB-MAP-3.** The map marks each link as confirmed, not verified, or drifted, in words as well
   as color.
@@ -395,28 +447,37 @@ equipment HERD may not own, so they are shown as plain text and never interprete
 
 ## 2.13 API surface
 
-| Method | Path under `/api/cabling` | Who | Phase |
+| Method | Path | Who | Phase |
 |---|---|---|---|
-| GET, POST | `/transport-domains` | admin | 2 |
-| GET, PUT | `/transport-domains/{id}` | admin | 2 |
-| POST | `/transport-domains/{id}/activate`, `/transport-domains/{id}/retire` | admin | 2 |
-| POST, DELETE | `/transport-domains/{id}/attachments` | admin | 2 |
-| GET | `/lab-map` | admin | 3 |
-| POST | `/discovery/{device_id}` | admin | 4 |
-| GET | `/backbone-proposals` | admin | 4 |
-| POST | `/backbone-proposals/{id}/accept`, `/backbone-proposals/{id}/reject` | admin | 4 |
+| GET, POST | `/api/cabling/transport-domains` | admin | 2 |
+| GET, PUT | `/api/cabling/transport-domains/{id}` | admin | 2 |
+| POST | `/api/cabling/transport-domains/{id}/activate`, `.../cancel`, `.../retire` | admin | 2 |
+| POST | `/api/cabling/transport-domains/{id}/attachments` | admin | 2 |
+| DELETE | `/api/cabling/transport-domains/{id}/attachments/{attachment_id}` | admin | 2 |
+| GET | `/api/cabling/lab-map` | admin | 3 |
+| POST | `/api/execution/discovery/{device_id}` | admin | 4 |
+| GET | `/api/cabling/backbone-proposals` | admin | 4 |
+| POST | `/api/cabling/backbone-proposals/{id}/accept`, `.../reject` | admin | 4 |
 
-Connection create and update gain `sharing` and `vlan_block`. Service-to-service additions:
-the fork read gains `transport_hops` with their blocks, cabling answers the protected ports of
-a device, and execution gains a discover route. The existing `POST /execute/internal` accepts
-only `configure` and stays that way.
+Connection create and update gain `sharing` in phase 1 and `vlan_block` in phase 2.
+
+| Service-to-service route | Served by | Called by | Phase |
+|---|---|---|---|
+| Protected ports of a device | cabling | execution | 1 |
+| `GET /fabric/internal`, which gains the block | cabling | execution | 2 |
+| Join check: live VLAN numbers among a set of switches | execution | cabling | 2 |
+| Rows not yet released on a port | execution | cabling | 1 |
+| Store an observation | cabling | execution | 4 |
+
+The existing `POST /execute/internal` accepts only `configure` and stays that way.
 
 ## 2.14 When something fails
 
 | Failure | Result |
 |---|---|
 | Cabling unreachable during allocation or the protected-port check | Fail closed: nothing is driven, and the work is retried |
-| `fork_transport_hops` names a domain that was retired by hand in the database | The link parks `FAILED`; other links are not touched |
+| Execution unreachable during a join check | The domain stays `joining` and the check runs again |
+| Execution unreachable while a port is being shared or attached | The change is refused with 503 |
 | Switch unreachable during discovery | Nothing changes; the failed read is listed on the switch |
 | AI provider unreachable | The suggest action answers 503; nothing else is affected |
 | The backbone drops the VLAN although the record says it is carried | HERD cannot see this. Wiring reports success and traffic does not pass. See risk 1. |
@@ -425,9 +486,9 @@ only `configure` and stays that way.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `DISCOVERY_INTERVAL_SECONDS` | `86400` | Time between scheduled reads of a switch; `0` turns the schedule off |
-| `DISCOVERY_ON_DEVICE_CREATE` | `true` | Read a switch when it is added |
-| `DISCOVERY_MAX_CONCURRENT` | `4` | Switches read at the same time |
+| `DISCOVERY_INTERVAL_SECONDS` (execution) | `86400` | Time between scheduled reads of a switch; `0` turns off the schedule and the first read, and leaves the admin's button |
+| `DISCOVERY_MAX_CONCURRENT` (execution) | `4` | Switches read at the same time |
+| `EXECUTION_SERVICE_URL` (cabling) | the compose address | Where cabling sends the join check and the unreleased-row check (phase 1) |
 
 ## 2.16 Test plan
 
@@ -439,27 +500,40 @@ only `configure` and stays that way.
 | Stress and load | Path choice on a graph of 200 switches and 5,000 cables; 50 activations at once on one domain |
 | Browser | Describe a domain by hand, wire across it, review a proposal, read the map |
 
-Two suites need real PostgreSQL: two forks racing for the last free channel (BB-PATH-5), and
-two domains activated at once (BB-DOM-9). `mock_l1`, `mock_l2`, and `mock_l3` gain a `discover`
-that answers from device fields. The SR Linux lab node proves one real driver.
+These races need real PostgreSQL: two forks and the last free channel (BB-PATH-5), a save
+against a sharing change or an attachment removal (BB-PATH-6), and an allocation against a join
+check (BB-DOM-10).
+
+`mock_l1`, `mock_l2`, and `mock_l3` gain a `discover` that answers from device fields.
+The SR Linux lab node proves one real driver.
 
 ## 2.17 Rules in today's specifications that change
 
-TOPO-CLAIM-1, TOPO-FORK-15, TOPO-FORK-24, WIRE-VLAN-1 to WIRE-VLAN-3, WIRE-VLAN-5, and
-RES-FORK-2.
+- Topology: TOPO-CLAIM-1, TOPO-FABRIC-1, TOPO-FORK-15, TOPO-FORK-24, and TOPO-VAL-4, which
+  counts a domain as a path. Path order becomes a rule (BB-PATH-4); today it is database order.
+- Wiring: WIRE-L2-1, WIRE-VLAN-1, WIRE-VLAN-2, and WIRE-VLAN-3.
+- Reservations: RES-FORK-2.
+- Inventory: INV-PORT-8, INV-PORT-10, and INV-DEL-4, which also refuse for an attachment.
 
 ## 2.18 Risks and open questions
 
 1. **A wrong record looks like success.** If the network team drops a VLAN from the backbone,
-   HERD reports the link as wired. Discovery sees only the edge switches. A later feature could
-   check that a device's address is learned at the far switch.
+   HERD reports the link as wired. The same is true of a shared link. Discovery sees only the
+   edge switches. A later feature could check that a device's address is learned at the far
+   switch.
 2. **Booking does not hold a channel.** Port claims are taken at activation. A booking for next
    week can be accepted and then find no free Layer 1 channel. BB-FAIL-1 makes that visible. It
    does not prevent it. Preventing it needs claims that cover a time window, which is a design
    of its own.
 3. **Session limits.** Some switches allow few login sessions, so a scheduled read could
-   compete with wiring. Phase 4 has to measure this before the schedule is on by default.
-4. **Where existing lab records live.** Labs that keep cabling in NetBox or a spreadsheet will
+   compete with wiring. Phase 4 has to measure this, and the schedule ships off if it does.
+4. **The block caps a fabric.** Every reservation that uses a Layer 2 switch in the fabric takes
+   one number, also when it stays on one switch. A block of 100 numbers allows 100 such
+   reservations at a time. Two domains joined by one switch must have blocks that overlap.
+5. **A cable added later is not checked.** Recording an ordinary cable can join two fabrics that
+   hold the same number. That is a limit by decision today (`vlan_service.py`), and this work
+   leaves it. The join check could cover it later.
+6. **Where existing lab records live.** Labs that keep cabling in NetBox or a spreadsheet will
    want an import. The `import` proposal source is reserved for it, and no format is chosen.
 
 ## Alternatives considered
