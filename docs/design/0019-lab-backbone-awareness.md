@@ -57,7 +57,7 @@ with the uplink as a member. Nokia SR Linux works the second way, and the checke
 place a VLAN it did not create (issue #1769), so a block created in advance survives every
 reservation. The driver must find such a VLAN by its number. `drivers/srl_l2` looks for the
 name `vlan<id>`, so today a block created under other names would give a second VLAN that
-reaches nothing (BB-VLAN-7).
+reaches nothing (BB-VLAN-9).
 
 ---
 
@@ -200,7 +200,7 @@ written.
 
 | Service | New responsibility |
 |---|---|
-| cabling | Domains, attachments, link sharing, observations, proposals, path choice, the map data. It gains its first client to execution, for the join check. |
+| cabling | Domains, attachments, link sharing, observations, proposals, path choice, the map data. It gains its first client to execution: the unreleased-row check (phase 1) and the join check (phase 2). |
 | execution | Runs `discover` and its schedule, chooses the VLAN number from the block, refuses to configure a protected port |
 | ai-orchestrator | Turns observations or pasted text into suggested proposals |
 | inventory | Optional row and rack on a device |
@@ -221,7 +221,7 @@ everywhere else in HERD.
 
 | Table | Fields |
 |---|---|
-| `connections` (new columns) | `sharing`: `exclusive` (default) or `shared`; `vlan_block`: ranges or null; `fiber`: a label that groups channels on the map (phase 3) |
+| `connections` (new columns) | `sharing`: `exclusive` (default) or `shared`; `vlan_block`: ranges or null (phase 2); `fiber`: a label that groups channels on the map (phase 3) |
 | `transport_domains` | `id`, `name` (unique), `kind`: `switched` or `routed`, `status`, `vlan_block`, `protected_prefixes`, `notes`, audit fields |
 | `domain_attachments` | `id`, `domain_id`, `device_id`, `port`, `aggregate` (a label for port-channel members), `vlan_block` (null means the domain's), `health`, `last_agreed_at`, audit fields. One live attachment per `(device_id, port)`. |
 | `fork_transport_hops` | `fork_id`, `edge_key`, `domain_id`, `switch_a_id`, `switch_b_id`. Unique on all five, with the two switches in sorted order. |
@@ -252,11 +252,12 @@ cannot discover stays in that state and loses nothing.
 
 - **BB-SHARE-1.** A port on a `shared` connection is never claimed, so any number of active
   forks may use it.
-- **BB-SHARE-2.** A connection may be `shared` only when each end is a Layer 2 switch or a
-  device whose template has no driver, such as a patch panel, and at least one end is a Layer 2
-  switch. Anything else is refused with 422. It is refused with 409 while execution holds a
-  wiring row for either port that is not released. A Layer 1 channel is always `exclusive`.
-  Links between Layer 3 switches follow in phase 6, with their protection.
+- **BB-SHARE-2.** A connection may be `shared` only when it lies on a chain of recorded cables that
+  joins two Layer 2 switches and whose inner devices all have templates with no driver, such as
+  patch panels. Every cable of the chain is made `shared` together. A cable to any other device,
+  such as a server under test, is refused with 422, and so is a Layer 1 channel. The change is
+  refused with 409 while execution holds a wiring row for a port of the chain that is not
+  released. Links between Layer 3 switches follow in phase 6, with their protection.
 - **BB-SHARE-3.** Existing connections stay `exclusive` at upgrade. The Connections page lists
   the switch-to-switch links that could be shared and changes them on one confirmation.
 - **BB-SHARE-4.** A shared link cannot become `exclusive` while more than one active fork uses
@@ -317,11 +318,11 @@ cannot discover stays in that state and loses nothing.
   one fabric, whatever the health of their attachments, so no two live reservations on them are
   given the same VLAN number.
 - **BB-DOM-9.** Activation joins the fabrics first and checks afterwards. In `joining`, new VLAN
-  numbers are already unique across the joined fabric and come from the block, but path search
-  does not use the domain. Cabling then asks execution for the numbers that two live reservations
-  hold in the joined fabric. With none, the domain becomes `active`. Otherwise it stays
-  `joining`, the admin sees the reservations, and the check runs again. Live numbers outside the
-  block are listed as a warning and do not hold activation back.
+  numbers are already unique across the joined fabric and come from their switches' blocks, but
+  path search does not use the domain. Cabling then asks execution for the numbers that two live
+  reservations hold in the joined fabric. With none, the domain becomes `active`. Otherwise it
+  stays `joining`, the admin sees the reservations, and the check runs again. Live numbers
+  outside the block are listed as a warning and do not hold activation back.
 - **BB-DOM-10.** Execution answers that check while holding its VLAN allocation lock. Every
   allocation, after it takes the same lock, asks cabling once, in one batch read, for the current
   fabric of its own switches and of every switch that anchors a live allocation. Nothing cached
@@ -350,23 +351,26 @@ cannot discover stays in that state and loses nothing.
 - **BB-VLAN-4.** A change that would leave one switch with an empty block is refused with 409.
   Two backbones with separate blocks may meet in one fabric, for example through a server cabled
   to both. Only a switch attached to both needs blocks that overlap.
-- **BB-VLAN-9.** When no number fits, the memberships park `FAILED` with the reason
+- **BB-VLAN-5.** When no number fits, the memberships park `FAILED` with the reason
   `vlan_block_exhausted`. The retry tick tries again, since numbers come free as reservations
-  end. When the blocks have no number in common at all, the reason is `no_common_vlan` and it is
-  not retried.
-- **BB-VLAN-10.** When a reservation already holds a number and an edit adds a switch whose block
-  lacks it, the additions on that switch park `FAILED` with the reason `vlan_not_carried`. Links
-  that work are not touched. The owner is told that the link needs a new reservation.
-- **BB-VLAN-5.** If the block cannot be read, nothing is allocated and the event is retried, the
+  end. When the blocks have no number in common at all, the reason is `no_common_vlan`. It is not
+  retried automatically; after an admin widens a block, the manual retry works.
+- **BB-VLAN-6.** A reservation that already holds a number can gain a switch whose block lacks it,
+  through an edit or when the reconcile widens the definition scope after a retry. The additions on
+  that switch park `FAILED` with the reason `vlan_not_carried`. Where the switch is only crossed and
+  has no additions, HERD does not define the VLAN there, and the reservation's wiring status shows
+  the same reason. Links that work are not touched. The owner is told that the link needs a new
+  reservation.
+- **BB-VLAN-7.** If the block cannot be read, nothing is allocated and the event is retried, the
   posture of WIRE-VLAN-6.
-- **BB-VLAN-6.** Narrowing a block, or giving one to a shared link that had none, takes effect at
+- **BB-VLAN-8.** Narrowing a block, or giving one to a shared link that had none, takes effect at
   once for new allocations. A live reservation keeps its number until it ends. The admin sees
   which reservations hold numbers outside the block, and the network team should not withdraw
   those before the list is empty.
-- **BB-VLAN-7.** All four VLAN methods of a driver must find an existing VLAN by its number, whatever
+- **BB-VLAN-9.** All four VLAN methods of a driver must find an existing VLAN by its number, whatever
   its name, and use it. The driver guide gains this duty. `drivers/srl_l2` is changed to meet it by
   finding the instance through the VLAN number on its subinterfaces.
-- **BB-VLAN-8.** HERD defines the VLAN on the switches at the ends of the path and on inventory
+- **BB-VLAN-10.** HERD defines the VLAN on the switches at the ends of the path and on inventory
   switches crossed by shared links, as today. It defines nothing inside a domain.
 
 ## 2.7 Rules: protected ports (phases 1 and 2)
