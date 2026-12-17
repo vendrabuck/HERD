@@ -920,6 +920,21 @@ async def internal_wiring_status(
 # The most ports one unreleased-ports query names (ADR 0019 phase 1).
 UNRELEASED_PORTS_MAX = 200
 
+# What the unreleased-ports route adds to MAX_REQUEST_BODY_BYTES: its largest body, as
+# compact JSON at the body-limit guard's 6 bytes a character of a free string
+# (tests/unit/test_request_body_limit_wiring.py, SIZED_JSON_ROUTES, which checks this
+# against the schema's own estimate). One entry, {"device_id":"","port":""} (26 bytes)
+# around a 36-character UUID and a port of PORT_MAX_LENGTH (255) characters at 6 bytes
+# each (1530), is 26 + 36 + 1530 = 1592 bytes. UNRELEASED_PORTS_MAX (200) entries, the
+# 199 commas between them, and {"ports":[]} (12 bytes) come to
+# 200 * 1592 + 199 + 12 = 318611 bytes. Added in full, so the largest body passes at any
+# setting the service accepts (OPS-VALID-10), and no more than that.
+UNRELEASED_PORTS_BODY_BYTES = (
+    len('{"ports":[]}')
+    + (UNRELEASED_PORTS_MAX - 1)
+    + UNRELEASED_PORTS_MAX * (len('{"device_id":"","port":""}') + 36 + 6 * PORT_MAX_LENGTH)
+)
+
 
 class WiringPortRef(BaseModel):
     """One switch port, by its device id and its port name."""
@@ -952,8 +967,8 @@ class UnreleasedPortsResponse(BaseModel):
     response_model=UnreleasedPortsResponse,
 )
 # 200 ports of up to 255 characters each can pass the default body limit at the guard's
-# 6 bytes a character (tests/unit/test_request_body_limit_wiring.py).
-@extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
+# 6 bytes a character; the route adds exactly its largest body (see above).
+@extends_body_limit(lambda: UNRELEASED_PORTS_BODY_BYTES)
 async def internal_unreleased_ports(
     body: UnreleasedPortsRequest,
     _: None = Depends(_require_internal_token),

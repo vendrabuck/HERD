@@ -149,3 +149,25 @@ async def test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_i
     assert at.json()["detail"][0]["type"] == "json_invalid"
     assert over.status_code == 413, over.text[:300]
     assert over.json() == {"detail": [body_too_large_error(route_limit)]}
+
+
+# -- The unreleased-ports route takes exactly its largest body (OPS-VALID-10) -------------
+#
+# cabling asks about at most 200 ports of at most 255 characters; at the guard's 6 bytes
+# a character that body is UNRELEASED_PORTS_BODY_BYTES (318611), over the default. The
+# route adds exactly that, so its limit is the setting plus 318611.
+
+
+async def test_the_unreleased_ports_route_takes_its_largest_body_and_no_more():
+    from app.routers.executions import UNRELEASED_PORTS_BODY_BYTES
+
+    assert UNRELEASED_PORTS_BODY_BYTES == 200 * (26 + 36 + 6 * 255) + 199 + 12 == 318_611
+    route_limit = LIMIT + UNRELEASED_PORTS_BODY_BYTES
+    path = "/internal/wiring/unreleased-ports"
+    async with _client() as client:
+        at = await client.post(path, content=b"x" * route_limit, headers=_JSON)
+        over = await client.post(path, content=b"x" * (route_limit + 1), headers=_JSON)
+    assert at.status_code == 422, at.text[:300]
+    assert at.json()["detail"][0]["type"] == "json_invalid"
+    assert over.status_code == 413, over.text[:300]
+    assert over.json() == {"detail": [body_too_large_error(route_limit)]}
