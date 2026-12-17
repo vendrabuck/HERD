@@ -56,6 +56,11 @@ classification signal reads and the transcript-retention lookup; see
    `AI_RECIPE_MAX_ATTEMPTS` (default 3) total attempts. The final draft
    persists either way; a red report is presentable and the admin sees
    exactly what failed.
+   Each model request of a draft or a refine ends within
+   `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), and all of one request's model
+   requests within `AI_STRUCTURED_DEADLINE_S` (600 seconds); a draft that runs out
+   answers 502 `AI recipe drafting failed` and makes no further model request (see
+   [AI_PROVIDERS.md](AI_PROVIDERS.md#time-limits-for-a-slow-local-server)).
 5. The admin reviews in the drivers-page panel: the code, the metadata, the
    validation report, and the per-method dry-run transcripts. Iterate with
    `POST /api/ai/recipes/draft/{id}/refine` `{feedback}`; fetch any draft
