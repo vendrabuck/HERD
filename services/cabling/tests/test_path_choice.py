@@ -34,7 +34,7 @@ from app.services.pathfind_service import (
     find_all_shortest_paths,
 )
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 TOKEN = "test-internal-token"
@@ -712,6 +712,61 @@ async def test_prune_keeps_the_paths_of_the_links_left(client, types):
     )
     await _cable(s1, "t1", s2, "t1")
     _no_change(await _save(client, rid, canvas))
+
+
+class _Statements:
+    """Every SQL statement the test engine runs while the block is open."""
+
+    def __enter__(self):
+        self.seen: list[str] = []
+        event.listen(test_engine.sync_engine, "before_cursor_execute", self._record)
+        return self.seen
+
+    def _record(self, _conn, _cursor, statement, *_args):
+        self.seen.append(statement)
+
+    def __exit__(self, *_exc):
+        event.remove(test_engine.sync_engine, "before_cursor_execute", self._record)
+
+
+async def test_fork_reads_leave_the_stored_link_paths_unloaded(client, types):
+    """Review question 2: the fork read, the version read, a version restore, and a
+    canvas PUT that looks at the latest version answer canvases and summaries, so none
+    of their statements selects
+    `fork_versions.link_paths`; a save, which keeps links by them, does (the control
+    that shows the statements are seen)."""
+    d1, s1, s2, d2, canvas = await _rider_canvas_on_t5()
+    rid = await _new_fork(client)
+    with _Statements() as saving:
+        _ = (await _save(client, rid, canvas)).json()
+    assert any("link_paths" in sql for sql in saving)
+    assert await _latest_link_paths(rid)
+    with _Statements() as reading:
+        fork = await client.get(f"/internal/forks/{rid}", headers=HDR)
+        assert fork.status_code == 200, fork.text
+        version_id = fork.json()["versions"][0]["id"]
+        one = await client.get(f"/internal/forks/{rid}/versions/{version_id}", headers=HDR)
+        assert one.status_code == 200, one.text
+        restored = await client.post(
+            f"/internal/forks/{rid}/versions/{version_id}/restore", headers=HDR
+        )
+        assert restored.status_code == 200, restored.text
+        async with TestSessionLocal() as db:
+            await db.execute(
+                update(ReservationFork)
+                .where(ReservationFork.reservation_id == rid)
+                .values(canvas_data={"nodes": "unreadable"})
+            )
+            await db.commit()
+        # An empty canvas over an unreadable draft reads the latest version first.
+        cleared = await client.put(
+            f"/internal/forks/{rid}/canvas",
+            json={"canvas_data": {"nodes": [], "edges": []}},
+            headers=HDR,
+        )
+        assert cleared.status_code == 200, cleared.text
+    assert any("fork_versions" in sql for sql in reading)
+    assert not [sql for sql in reading if "link_paths" in sql]
 
 
 # --- BB-PATH-2, property: re-saving an unchanged canvas never changes a hop ---
