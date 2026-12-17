@@ -236,8 +236,8 @@ def test_the_wiring_holds_the_story_only_with_all_three_rows(status, missing):
 def test_the_failover_link_joins_the_two_firewall_nodes_once():
     canvas = {
         "nodes": [
-            {"id": "n2", "data": {"device": {"id": "d1"}}},
-            {"id": "n3", "data": {"device": {"id": "d2"}}},
+            {"id": "n2", "position": {"x": 500, "y": 100}, "data": {"device": {"id": "d1"}}},
+            {"id": "n3", "position": {"x": 100, "y": 250}, "data": {"device": {"id": "d2"}}},
         ],
         "edges": [{"id": manual.FAILOVER_EDGE_ID, "source": "x", "target": "y"}, {"id": "e0"}],
     }
@@ -247,7 +247,10 @@ def test_the_failover_link_joins_the_two_firewall_nodes_once():
         "id": manual.FAILOVER_EDGE_ID,
         "source": "n2",
         "target": "n3",
-        "data": {"layer": "L1", "isProposal": False},
+        "sourceHandle": "left",
+        "targetHandle": "right",
+        "type": "layerEdge",
+        "data": {"layer": "L1", "pathValid": None},
     }
     assert len(canvas["edges"]) == 2  # the input is not changed
     with pytest.raises(manual.ManualSeedRefused) as info:
@@ -327,6 +330,7 @@ def test_a_fresh_run_makes_the_sample_gear(storied):
         manual.PATCH_SWITCH_NAME,
         *manual.DUT_NAMES,
         manual.CONFIG_DEVICE_NAME,
+        manual.FIREWALL_NAME,
     )
     assert all(_device(stack, n)["id"] in bravo for n in names)
     by_id = {d["id"]: d["name"] for d in stack.devices.values()}
@@ -342,6 +346,7 @@ def test_a_fresh_run_makes_the_sample_gear(storied):
         (("AAA-RTR - 10.9.0.2", "eth32"), ("Manual sample L3 switch", "eth2")),
         (("Manual sample DUT 1", "eth1"), ("Manual sample patch switch", "0/0/1")),
         (("Manual sample DUT 2", "eth1"), ("Manual sample patch switch", "0/0/2")),
+        (("Manual sample firewall", "eth1"), ("Manual sample patch switch", "0/0/3")),
     ]
     history = stack.config_versions[router["id"]]
     assert [(v["version_number"], v["description"], v["author_name"]) for v in history] == [
@@ -450,13 +455,62 @@ def test_a_fresh_run_sets_the_bell_the_settings_and_the_accounts(storied):
     assert filters == {
         "user2": {"topologies": {"search": "", "owner": "mine"}},
         "admin2": {"topologies": {"search": "Partial Mesh Gap"}},
-        "admin3": {"inventory": {"search": manual.cabled_dut_name()}},
+        "admin3": {"inventory": {"search": "Manual sample firewall"}},
         "admin4": {"inventory": {"search": "Manual sample router"}},
     }
 
 
-def test_the_cabled_dut_is_the_first_aerendir_firewall_of_the_catalog():
-    assert manual.cabled_dut_name() == "AER-FW - 10.0.0.74"
+def test_the_device_admin3_searches_for_is_admin1s_with_one_cable_and_free_ports(storied):
+    """admin-equipment's expanded row: admin3's saved search names exactly one device,
+    created by admin1 (its "Created by" never names the superadmin), with a cabled
+    port and free ones; admin1 also made its ports and its cable."""
+    stack = storied
+    search = stack.profile_filters[stack.users["admin3"]["id"]]["inventory"]["search"]
+    (found,) = [d for d in stack.devices.values() if search in d["name"]]
+    assert found["name"] == manual.FIREWALL_NAME
+    assert stack.device_creators[found["id"]] == "admin1"
+    assert stack.ports[found["id"]] == [f"eth{i}" for i in range(1, 9)]
+    cabled = [c for c in stack.connections if found["id"] in (c["device_a_id"], c["device_b_id"])]
+    assert [(c["port_a"], c["port_b"]) for c in cabled] == [("eth1", "0/0/3")]
+    assert found["id"] in stack.device_groups["Lab Bravo"]["devices"]
+    admin1 = stack.users["admin1"]["email"]
+    firewall_writes = [
+        (method, path)
+        for method, path, email in stack.request_callers
+        if email == admin1 and method == "POST" and "/config-versions" not in path
+    ]
+    assert ("POST", "/inventory/devices") in firewall_writes
+    assert ("POST", f"/inventory/devices/{found['id']}/ports/bulk") in firewall_writes
+    assert ("POST", "/cabling/connections") in firewall_writes
+
+
+def test_a_firewall_of_the_sample_name_made_by_another_account_is_refused(
+    populated, monkeypatch, capsys
+):
+    stack = populated.clone()
+    template = next(t for t in stack.templates.values() if t["name"] == manual.DUT_TEMPLATE_NAME)
+    device_id = stack.new_id()
+    with stack.lock:
+        device = {
+            "id": device_id,
+            "name": manual.FIREWALL_NAME,
+            "template_id": template["id"],
+            "topology_type": "PHYSICAL",
+            "field_data": {"ip": "192.0.2.205"},
+        }
+        stack.devices[device["id"]] = device
+        stack.device_creators[device["id"]] = "admin"
+        stack.ports[device["id"]] = []
+    stack.requests.clear()
+    code, _out, err = _run(stack, monkeypatch, only=("sample-gear",))
+    assert code == 1
+    assert err == (
+        "seed-manual refused: the device 'Manual sample firewall' exists and was not "
+        "created by admin1, as the sample is; seed-manual changes no device, so remove it "
+        "and run again\n"
+    )
+    assert stack.device_creators[device["id"]] == "admin"
+    assert not [r for r in _writes(stack) if f"/inventory/devices/{device['id']}" in r[1]]
 
 
 def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, monkeypatch):
@@ -485,8 +539,9 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
     }
     drill, spine, future, peer = short.values()
     assert _summary_lines(out)[1:] == [
-        "sample-gear: 5 devices (Manual sample L3 switch, Manual sample patch switch refusing "
-        "connect_ports, 2 DUTs, Manual sample router), 4 cables, 0 config version(s) written now",
+        "sample-gear: 6 devices (Manual sample L3 switch, Manual sample patch switch refusing "
+        "connect_ports, 2 DUTs, Manual sample router, Manual sample firewall by admin1), "
+        "5 cables, 0 config version(s) written now",
         "story-topologies: 3 topologies for user2, 0 created, 0 canvases saved",
         f"fork-story: reused reservation {drill['id'][:8]} for user2 on 'HA failover pair': "
         "0 fork step(s) now, wiring 3 rows, the failover link FAILED",
