@@ -71,8 +71,8 @@ to `reservations.md`.
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-20, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-19 |
-| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
-| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-14, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
 | GET | `/quota` | any signed-in user (own usage) | 200 | AI-QUOTA-7 |
 | GET | `/usage` | admin or superadmin | 200 | AI-QUOTA-8 |
@@ -1609,6 +1609,28 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `RecursionError`) and dispatched as such. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `tool_input_too_deep`, `TOOL_INPUT_MAX_DEPTH`, `tool_input_too_deep_refusal`, `withhold_deep_tool_inputs`, `TOOL_INPUT_WITHHELD_NOTE`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`); `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/conversation_repo.py` (`_blocks_to_json`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_the_dispatcher_refuses_exactly_the_calls_kept_withheld`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_keeps_no_call`, `test_the_forced_closing_reply_holding_a_deep_tool_call_keeps_no_call`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_a_config_payload_at_the_bound_reaches_inventory_whole`, `test_a_config_payload_past_the_bound_is_refused_with_no_request`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_at_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
+- **AI-TOOL-15.** No tool result carries a template icon or another inline image to
+  the model (issue #2088). `dispatch` takes them out of every result, of every tool,
+  before it is serialized and cut at the char cap of AI-TOOL-3, so an icon never costs
+  a record the fields after it: every object key `template_icon` (inventory's name
+  for a device's and a port's template icon, `INLINE_IMAGE_KEYS`) is left out at any
+  depth, and every string value that is an inline image, a `data:image/` URL in any
+  case after any leading whitespace, becomes `[inline image omitted]`
+  (`INLINE_IMAGE_PLACEHOLDER`) at any depth and under any key, a field's or a
+  configuration's included; text that only mentions such a URL is kept. No tool
+  answers a template record. A stored result is resent without them too
+  (`_replayed_without_inline_images`, after AI-TOOL-13's masking): JSON goes through
+  the same rule and is written again only when that changed it, and text that is not
+  JSON (a result the cap cut) has each `data:image/` run inside a JSON string replaced
+  by the placeholder, while the `template_icon` key itself stays in such cut text. A documentation tool's stored result is resent as stored, as AI-TOOL-13 says.
+  `propose_config_change` refuses a payload holding the placeholder, before any call,
+  with the tool error `config_payload contains [inline image omitted], a placeholder
+  from a tool result, not the device's real text; leave out every line or key that
+  holds it` (`INLINE_IMAGE_MARKER_REFUSAL`). Before, `get_device` and
+  `get_device_ports` sent the record whole, and an uploaded icon longer than the cap
+  left the device's `field_data` out of the result. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `without_inline_images`, `_is_inline_image`, `_replayed_without_inline_images`, `mask_replayed_tool_result`, `INLINE_IMAGE_KEYS`, `INLINE_IMAGE_PLACEHOLDER`, `INLINE_IMAGE_MARKER_REFUSAL`, `_tool_propose_config_change`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_inline_images.py` (`test_a_device_whose_icon_is_longer_than_the_cap_keeps_every_field`, `test_ports_on_one_template_with_a_large_icon_keep_every_field`, `test_a_short_icon_is_left_out_too`, `test_an_inline_image_under_any_key_and_at_any_depth_becomes_the_placeholder`, `test_text_that_only_mentions_an_image_is_kept`, `test_only_the_icon_key_is_left_out_and_order_is_kept`, `test_every_device_tool_is_covered_by_the_sweep`, `test_no_tool_result_carries_an_icon_or_an_inline_image`, `test_a_stored_result_is_resent_without_its_icon_or_image`, `test_a_stored_result_with_no_image_is_resent_as_stored`, `test_a_stored_result_the_cap_cut_inside_an_image_is_resent_without_it`, `test_a_cut_stored_result_keeps_the_text_after_an_svg_image`, `test_propose_config_change_refuses_a_payload_holding_the_placeholder`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are
@@ -1638,8 +1660,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   so a masked line the model copies from a read tool (AI-TOOL-12) is never stored as the
   device's credential (issue #1464). The match is exact and case-sensitive on
   `[redacted]`: the rule guards against the model copying masked text, not against an
-  adversary, who could write any value through the UI anyway. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_holds_redacted_marker`, `REDACTED_MARKER_REFUSAL`) \
+  adversary, who could write any value through the UI anyway. The placeholder an
+  inline image becomes, `[inline image omitted]`, is refused the same way (AI-TOOL-15). \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_holds_marker`, `REDACTED_MARKER_REFUSAL`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_propose_config_change_refuses_a_payload_holding_the_redacted_marker`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,

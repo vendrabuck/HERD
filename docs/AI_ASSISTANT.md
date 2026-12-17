@@ -39,8 +39,8 @@ Every tool that takes a device id (`get_device`, `get_device_ports`, `get_device
 
 | Tool | Backing endpoint | Returns |
 |---|---|---|
-| `get_device` | `GET /api/inventory/devices/{id}` | Device detail; password-typed `field_data` keys stripped using the template definition |
-| `get_device_ports` | `GET /api/inventory/devices/{id}/ports` | Port list; password-typed per-port fields stripped |
+| `get_device` | `GET /api/inventory/devices/{id}` | Device detail; password-typed `field_data` keys stripped using the template definition, and the template icon left out (every tool's result loses template icons and inline images, AI-TOOL-15) |
+| `get_device_ports` | `GET /api/inventory/devices/{id}/ports` | Port list; password-typed per-port fields stripped, template icon left out |
 | `get_device_current_config` | `GET /api/inventory/devices/{id}/config-versions?limit=1` then the version detail | Latest config payload plus metadata with credentials masked (see Privacy and safety), or `{"has_config": false}` |
 | `get_device_config_schema` | inventory's `GET /api/inventory/drivers/{id}/config-schema` proxy (driver-published schema sourced from execution), with the in-process registry as fallback | The config schema the device's `config_payload` must satisfy: `{connection_type, schema, allowed_keys, source}`. `source` is `driver` when the device's driver publishes its own `config_schema()` (the real accepted shape), `registry` when it falls back to the generic connection-type vocabulary, or `none` when no schema applies. The lookup fails open to the registry, so a broken or unreachable published schema never breaks the tool. |
 | `list_device_config_history` | `GET /api/inventory/devices/{id}/config-versions?limit=N` | `{items, redacted}`: recent version metadata (newest first), no payloads, masked the same way |

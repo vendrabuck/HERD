@@ -21,6 +21,11 @@ arguments (CFG-EXEC-8), and marks the result with `redacted` and a fixed note.
 A result that cannot be masked is withheld, never sent as stored: a tool result
 reaches the model provider and is stored in assistant_messages.content_blocks.
 
+Inline images (issue #2088, AI-TOOL-15): dispatch() takes every template icon
+and every inline image out of a result, of every tool, before it is serialized
+and cut (`without_inline_images`), so an image never fills the char cap and
+costs a record the fields after it.
+
 Tool input depth (issue #1914, AI-TOOL-14): a tool call with an argument nested
 deeper than `JSON_OBJECT_MAX_DEPTH` levels is refused at dispatch, before any
 handler runs, and `withhold_deep_tool_inputs` puts a fixed placeholder in place of
@@ -34,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Collection
@@ -107,8 +113,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_device",
         "description": (
             "Fetch a single device's metadata and template-defined fields. "
-            "Password-typed template fields are stripped server-side. Use the "
-            "device IDs listed in <devices>."
+            "Password-typed template fields are stripped server-side, and the "
+            "template icon is left out. Use the device IDs listed in <devices>."
         ),
         "input_schema": {
             "type": "object",
@@ -123,8 +129,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_device_ports",
         "description": (
             "List ports configured on a device, each with its "
-            "template-defined fields (passwords stripped). Use to inspect "
-            "interface counts, names, and per-port metadata."
+            "template-defined fields (passwords stripped, template icon left "
+            "out). Use to inspect interface counts, names, and per-port metadata."
         ),
         "input_schema": {
             "type": "object",
@@ -607,8 +613,11 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
     structure, other text (a result the char cap cut) line by line. A result of
     a documentation tool (`DOCS_TOOL_NAMES`) is returned as stored: it relays
     operator-approved reference text, never device data, and the line rule
-    would cut every manual line that mentions a password. When masking fails
-    the content is replaced by a fixed note. The stored row is never changed.
+    would cut every manual line that mentions a password. Every other result
+    then loses its template icons and inline images the way a new result does
+    (`_replayed_without_inline_images`, issue #2088), so a result stored before
+    that rule never resends one. When masking fails the content is replaced by a
+    fixed note. The stored row is never changed.
     """
     if tool_name in DOCS_TOOL_NAMES:
         return content
@@ -618,7 +627,7 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
         masked, _ = redact_config(content)
         if not isinstance(masked, str):
             raise _Unmaskable("masked content is not text")
-        return masked
+        return _replayed_without_inline_images(masked)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "ai_replayed_tool_result_withheld",
@@ -694,18 +703,78 @@ def without_unanswered_tool_calls(
     ]
 
 
-def _holds_redacted_marker(node: Any) -> bool:
-    """True when REDACTED_VALUE appears in any string or key of the payload."""
+def _holds_marker(node: Any, marker: str) -> bool:
+    """True when `marker` appears in any string or key of the payload."""
     if isinstance(node, str):
-        return REDACTED_VALUE in node
+        return marker in node
     if isinstance(node, dict):
         return any(
-            _holds_redacted_marker(key) or _holds_redacted_marker(value)
+            _holds_marker(key, marker) or _holds_marker(value, marker)
             for key, value in node.items()
         )
     if isinstance(node, list):
-        return any(_holds_redacted_marker(item) for item in node)
+        return any(_holds_marker(item, marker) for item in node)
     return False
+
+
+# --- Inline images (issue #2088, AI-TOOL-15) ---
+
+# The key inventory gives a device's and a port's template icon. The icon is free
+# text, usually an inline `data:` URL with no length limit of its own; the model
+# cannot read it, and a long one filled the char cap of AI-TOOL-3 by itself, so the
+# cut dropped the fields after it (`field_data` comes after it in a device record).
+INLINE_IMAGE_KEYS = frozenset({"template_icon"})
+# What a string value that is an inline image becomes in a tool result.
+INLINE_IMAGE_PLACEHOLDER = "[inline image omitted]"
+_INLINE_IMAGE_PREFIX = "data:image/"
+# The same image, found in the text of a stored result the char cap cut: inside a
+# JSON string literal it runs to the next unescaped quote, or to the end of the text.
+_INLINE_IMAGE_IN_JSON_TEXT = re.compile(r'data:image/(?:[^"\\]|\\.)*', re.IGNORECASE)
+INLINE_IMAGE_MARKER_REFUSAL = (
+    f"config_payload contains {INLINE_IMAGE_PLACEHOLDER}, a placeholder from a tool "
+    "result, not the device's real text; leave out every line or key that holds it"
+)
+
+
+def _is_inline_image(value: str) -> bool:
+    """Whether a string is an inline image: a `data:image/` URL, in any case, after
+    any leading whitespace."""
+    return value.lstrip()[: len(_INLINE_IMAGE_PREFIX)].lower() == _INLINE_IMAGE_PREFIX
+
+
+def without_inline_images(node: Any) -> Any:
+    """A copy of a tool result with no template icon and no inline image in it
+    (issue #2088, AI-TOOL-15): every object key in INLINE_IMAGE_KEYS is left out,
+    at any depth, and every string value that is an inline image (`_is_inline_image`)
+    is replaced by INLINE_IMAGE_PLACEHOLDER, at any depth and under any key, so an
+    image a field or a configuration holds is caught too. Keys and other values are
+    kept, in order. dispatch() applies it to every result, of every tool, before it
+    is serialized and cut."""
+    if isinstance(node, str):
+        return INLINE_IMAGE_PLACEHOLDER if _is_inline_image(node) else node
+    if isinstance(node, dict):
+        return {
+            key: without_inline_images(value)
+            for key, value in node.items()
+            if key not in INLINE_IMAGE_KEYS
+        }
+    if isinstance(node, list | tuple):
+        return [without_inline_images(item) for item in node]
+    return node
+
+
+def _replayed_without_inline_images(content: str) -> str:
+    """The text of a stored tool result with its inline images taken out, for a
+    result stored before issue #2088: JSON goes through `without_inline_images` and
+    is written again only when that changed it; other text (a result the char cap
+    cut) has each `data:image/` run inside a JSON string replaced by the
+    placeholder."""
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return _INLINE_IMAGE_IN_JSON_TEXT.sub(INLINE_IMAGE_PLACEHOLDER, content)
+    stripped = without_inline_images(parsed)
+    return content if stripped == parsed else json.dumps(stripped, default=str)
 
 
 def _http_error_message(exc: httpx.HTTPError) -> str:
@@ -865,7 +934,9 @@ class ToolDispatcher:
                 )
             )
 
-        body = json.dumps(content, default=str)
+        # Issue #2088 (AI-TOOL-15): before the cut, so an image never costs a
+        # record the fields after it.
+        body = json.dumps(without_inline_images(content), default=str)
         if len(body) > self._char_cap:
             truncated = len(body) - self._char_cap
             body = body[: self._char_cap] + f"\n... [truncated: {truncated} chars omitted]"
@@ -1258,8 +1329,12 @@ class ToolDispatcher:
         description = (args.get("description") or "")[:500]
         # A [redacted] marker is masked text from a read tool (issue #1464), never
         # a value: writing it would store the marker as the device's credential.
-        if _holds_redacted_marker(payload):
+        if _holds_marker(payload, REDACTED_VALUE):
             raise ToolError(REDACTED_MARKER_REFUSAL)
+        # Likewise the placeholder an inline image becomes in a read tool's result
+        # (issue #2088): writing it would replace the stored image with the text.
+        if _holds_marker(payload, INLINE_IMAGE_PLACEHOLDER):
+            raise ToolError(INLINE_IMAGE_MARKER_REFUSAL)
 
         # Password-field rejection BEFORE the write hits inventory. Inverts the
         # iter-2 strip helper: instead of dropping password keys on read, refuse
