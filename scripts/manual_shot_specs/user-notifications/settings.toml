@@ -1,7 +1,7 @@
 # The Settings page as user2 (user-notifications.html, "Tuning what you get"): the
 # Profile card, then Notifications. Needs `make seed-manual`, piece notifications,
 # which turns off user2's device health notifications, so one event box is unticked.
-alt = "The Settings page: the Profile card with the sign-in email, username, Name, Contact email, Phone, and Save profile, then the Notifications card with Show in-app notifications, the three outbound channels, the seven Notify me about checkboxes with Device health changes unticked, and Save."
+alt = "The Settings page: the Profile card with the sign-in email, username, Name, Contact email, Phone, and Save profile, then the Notifications card with Show in-app notifications, the three outbound channels, the eight Notify me about checkboxes with Device health changes unticked, and Save."
 user = "user2"
 route = "/settings"
 clip = 'div:has(> h1:text-is("Settings"))'

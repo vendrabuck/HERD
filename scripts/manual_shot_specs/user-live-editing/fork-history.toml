@@ -1,0 +1,55 @@
+# The fork history panel of user2's live-edited booking (user-live-editing.html, "What
+# a fork is"). Needs `make seed-manual`, piece fork-story: user2's ACTIVE booking of
+# "HA failover pair", purpose "Failover drill on the HA pair", whose fork holds v1 to
+# v3 (v3 restored from v1) and a draft with v2 restored onto it and not committed.
+# Opening live edit sends no write (PR #2099), and the panel reads only. The times
+# under each version change whenever the sample is booked again.
+alt = "The Fork version history panel: its title and close button, the amber notice Draft restored from version 2 (unsaved), and three versions, newest first, v3 with an amber restore chip, then v2 and v1, each with its time and Preview, Diff, and Restore links."
+user = "user2"
+route = "/reservations"
+clip = 'role=complementary[name="Fork version history panel" s]'
+viewport = [1280, 480]
+margin = [0, 0, 0, 40]
+# Chrome only: the editor behind the panel is hidden, so the strip the left pins need
+# shows the page background and no cut-off piece of the canvas.
+css = "header { visibility: hidden; } #root * { visibility: hidden; } #root aside[aria-label='Fork version history panel'], #root aside[aria-label='Fork version history panel'] * { visibility: visible; }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Failover drill on the HA pair$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Edit topology" s]'
+
+[[steps]]
+action = "expect"
+selector = 'text="EDITING LIVE RESERVATION"'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="History" s]'
+
+[[steps]]
+action = "expect"
+selector = 'text=/^Draft restored from version \d+ \(unsaved\)$/'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Preview" s] >> nth=0'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'role=button[name="Diff" s] >> nth=0'
+side = "b"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Restore" s] >> nth=0'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'div:text-matches("^Draft restored from version")'
+side = "l"

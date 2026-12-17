@@ -1,0 +1,44 @@
+# The AI prompt dialog opened from user2's "Spine-leaf" (user-ai.html, "Writing the
+# prompt"). Needs `make seed-manual`, pieces story-topologies and accounts-and-prefs,
+# and AI topology generation on (the Use AI button shows only then). The step types a
+# sample prompt, which sends nothing; Generate is never pressed. Start time and End
+# time default from the time of the capture.
+alt = "The Generate topology with AI dialog: its explanation, the Prompt box with a sample request typed in, the Start time and End time fields, the Reference files picker with the accepted file types, and the Cancel and Generate buttons."
+user = "user2"
+route = "/topology"
+clip = 'role=dialog[name="Generate topology with AI" s]'
+viewport = [1280, 1100]
+margin = [28, 64, 28, 64]
+css = "#root, #root .react-flow * { visibility: hidden !important; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Spine-leaf" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Use AI" s]'
+
+[[steps]]
+action = "fill"
+selector = "#ai-prompt"
+text = "Two firewalls as an HA pair, each cabled to its own switch, with one test server behind the switches."
+
+[[steps]]
+action = "click"
+selector = 'role=heading[name="Generate topology with AI" s]'
+
+[[pins]]
+n = 1
+selector = "#ai-prompt"
+side = "r"
+
+[[pins]]
+n = 2
+selector = "#ai-files"
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Generate" s]'
+side = "r"

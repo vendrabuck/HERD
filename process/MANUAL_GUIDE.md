@@ -199,7 +199,7 @@ Adding or converting a figure, end to end:
    without `HERD_GATEWAY_BIND` it prints `https://localhost:20443`, an address that stack
    never answers.
    Since the story grew to eight pieces, a capture stack also keeps the story's sample
-   gear, user2's three topologies, the live-edited, finished, and future bookings,
+   gear, user2's four topologies, the live-edited, finished, and future bookings,
    user5's booking, three Purpose Review rows, the `newcomer` account, and saved list
    settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding").
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
