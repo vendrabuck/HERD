@@ -1101,6 +1101,12 @@ SPINE_ROUTES = [
         "virtual_router": "default",
     },
 ]
+# The lines of the two story canvases, by node: on Spine-leaf the L3 switch (0) to its
+# two uplink routers (1, 2) at Layer 3, and each of those to one more router (3, 4);
+# on HA failover pair the two load balancers (0, 1) at Layer 1 and Layer 2, with the
+# two DUTs (2, 3) unlinked until the fork story joins them (`with_failover_edge`).
+SPINE_LINKS = [(0, 1, "L3"), (0, 2, "L3"), (1, 3, "L1"), (2, 4, "L2")]
+HA_LINKS = [(0, 1, "L1"), (0, 1, "L2")]
 TOPOLOGY_DESCRIPTIONS = {
     TOPO_SPINE: "A spine switch with two routed leaves (the manual's sample)",
     TOPO_HA: "Two load balancers in an HA pair, two firewalls on the patch switch",
@@ -1224,12 +1230,12 @@ def story_canvases(story: Story) -> dict[str, dict]:
     lookup = {d["id"]: d for d in [*visible_devices(story), *devices.values()]}
     spine = build_canvas(
         [l3["id"], leaves[0]["id"], leaves[1]["id"], more[0]["id"], more[1]["id"]],
-        [(0, 1, "L3"), (0, 2, "L3"), (1, 3, "L1"), (2, 4, "L2")],
+        SPINE_LINKS,
         lookup,
     )
     spine["nodes"][0]["data"]["l3"] = {"routes": SPINE_ROUTES}
     duts = [devices[n]["id"] for n in DUT_NAMES]
-    ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], [(0, 1, "L1"), (0, 1, "L2")], lookup)
+    ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], HA_LINKS, lookup)
     vpc = build_canvas([server[0]["id"]], [], lookup)
     return {
         name: marked_canvas(c) for name, c in ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc))

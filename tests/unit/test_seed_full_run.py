@@ -6,8 +6,9 @@ tests compare what two runs CREATED, not the order they created it in:
 
 - the population is the one the serial seed before issue #1307 created (its
   digest on this fake is pinned, each canvas line compared by its nodes and its
-  layer, since the seed now writes the editor's line shape, which is pinned on its
-  own) and the documented one (1,050 seed accounts
+  layer, since the seed now writes the editor's line shape, and each node without
+  its position, since the seed now places nodes from the links; the shape and the
+  positions are pinned on their own) and the documented one (1,050 seed accounts
   with 50 admins, 1,067 devices plus the three ACL fixtures, the 5,495 L1 and
   1,441 L2 connections the one-request-per-row seed created, 60 topologies, the
   five groups and their memberships);
@@ -51,6 +52,7 @@ import pytest
 
 from seedtools import cabling, cli, pool, users
 from seedtools.pool import SeedRequestError
+from seedtools.topologies import layout_positions
 
 from .seed_fake_stack import FakeStack
 
@@ -118,7 +120,8 @@ def test_the_full_run_creates_the_documented_population(clean_state):
 
 # The sha256 of `json.dumps(state, sort_keys=True)` for one clean run, as the
 # serial, one-request-per-row seed of main 2fefff6a (before issue #1307) produced it
-# on this same fake, with each canvas line reduced to `_line_identity`. To derive it
+# on this same fake, with each canvas line reduced to `_line_identity` and each node
+# without its position. To derive it
 # again after a change to seed_fake_stack.py, run that commit's seedtools
 # (`git archive 2fefff6a seedtools`) against FakeStack and hash its state the same way
 # (`_hashed`); never derive it from the seed under test. That seed set no template
@@ -126,8 +129,12 @@ def test_the_full_run_creates_the_documented_population(clean_state):
 # in tests/unit/test_seed_icons.py. It wrote each line with only its layer (and
 # `isProposal: false`), and the seed now writes the editor's shape, so the digest
 # compares which lines join which nodes on which layer, and
-# `test_every_seeded_line_has_the_editor_shape` pins the shape.
-SERIAL_SEED_STATE_SHA256 = "a8f4d3d7433669dcf78afc8c13021eb9438878ef1c9595b5dce6e08150eec08e"
+# `test_every_seeded_line_has_the_editor_shape` pins the shape. It placed every node
+# on a grid, and the seed now places them from the links
+# (`seedtools.topologies.layout_positions`), so the digest leaves every node's
+# position out; `test_every_seeded_canvas_is_laid_out_by_its_links` pins the
+# positions.
+SERIAL_SEED_STATE_SHA256 = "52e881c86bec8607f6173285a2b736d8166dcf42430754f306be52ef9c7aed6d"
 
 
 def _line_identity(edge: dict) -> dict:
@@ -144,6 +151,9 @@ def _hashed(state: dict) -> dict:
         canvas = row.get("canvas_data")
         if canvas:
             canvas["edges"] = [_line_identity(e) for e in canvas.get("edges") or []]
+            canvas["nodes"] = [
+                {k: v for k, v in n.items() if k != "position"} for n in canvas.get("nodes") or []
+            ]
         return json.dumps(row, sort_keys=True)
 
     hashed = {k: v for k, v in state.items() if k != "template_icons"}
@@ -189,6 +199,21 @@ def test_every_seeded_line_has_the_editor_shape(seeded):
             else:
                 assert edge["sourceHandle"] == ("bottom" if dy >= 0 else "top"), edge
     assert lines > 100
+
+
+def test_every_seeded_canvas_is_laid_out_by_its_links(seeded):
+    """Every node `make seed` stores sits where `layout_positions` puts it for its
+    canvas's node count and lines, and the line between two nodes is drawn from the
+    handles facing each other there (the shape test above)."""
+    canvases = 0
+    for topology in seeded.stack.topologies.values():
+        canvas = topology.get("canvas_data") or {}
+        nodes = canvas.get("nodes") or []
+        index = {n["id"]: i for i, n in enumerate(nodes)}
+        links = [(index[e["source"]], index[e["target"]], "") for e in canvas.get("edges") or []]
+        assert [n["position"] for n in nodes] == layout_positions(len(nodes), links), topology
+        canvases += 1
+    assert canvases == 60
 
 
 def test_the_user_pool_width_does_not_change_the_population(monkeypatch, clean_state):
