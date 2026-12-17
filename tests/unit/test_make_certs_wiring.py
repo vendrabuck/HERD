@@ -16,8 +16,10 @@ where the key existed. The fix:
   store's `defaultCertificate`;
 - no certificate or key is tracked, only the directory's README;
 - every GitHub workflow job that starts the stack with a bare
-  `docker compose up` (ci.yml's integration job, nightly.yml's full-stack
-  job) runs a `make certs` step before it, so CI and nightly are served the
+  `docker compose up` or with `make _ci-stack-up` (scripts/ci_stack_up.sh,
+  which runs `docker compose up -d`, issue #2039; ci.yml's integration job and
+  nightly.yml's full-stack job start it that way) runs a `make certs` step
+  before it, so CI and nightly are served the
   same self-signed certificate a fresh clone gets. Without it Traefik cannot
   build its default TLS store and answers no handshake at all (PR #1284's
   first CI run timed out waiting for the stack's health URL).
@@ -25,8 +27,10 @@ where the key existed. The fix:
 Workflow limits: a step counts as the certificate step only when its whole
 `run` is `make certs`; a compose call naming its own file (`-f`, `--file`) or
 project (`-p`, `--project-name`), such as the NOS lab's, is not the stack; a
-`docker compose up` inside a script or a make target the step calls is not
-seen (`make up`, `dev`, `prod`, and the gate depend on `certs` themselves).
+`make` command counts as a stack start only when one of its words is
+`_ci-stack-up`; any other `docker compose up` inside a script or a make target
+the step calls is not seen (`make up`, `dev`, `prod`, and the gate depend on
+`certs` themselves).
 
 Everything runs through real `make` in scratch copies of the checkout (the
 Makefile and the two scripts it calls), with a stub `docker` on PATH and
@@ -496,7 +500,10 @@ def _commands(run: str) -> list[list[str]]:
 
 
 def _starts_the_stack(words: list[str]) -> bool:
-    """`docker compose ... up ...` against the repository's own compose files."""
+    """`docker compose ... up ...` against the repository's own compose files, or
+    `make ... _ci-stack-up`, which runs exactly that (issue #2039)."""
+    if words[:1] == ["make"] and "_ci-stack-up" in words[1:]:
+        return True
     if words[:2] != ["docker", "compose"] or "up" not in words[2:]:
         return False
     options = words[2 : words.index("up", 2)]
@@ -530,7 +537,7 @@ def _stack_starts_without_certs(workflow: dict) -> tuple[list[str], int]:
 def test_every_workflow_stack_start_follows_a_make_certs_step(name):
     workflow = yaml.safe_load((WORKFLOWS / name).read_text())
     missing, seen = _stack_starts_without_certs(workflow)
-    assert seen >= 1, f"{name}: no `docker compose up` step found; the scan is stale"
+    assert seen >= 1, f"{name}: no stack start step found; the scan is stale"
     assert missing == [], f"{name}: stack started before `make certs`: {missing}"
 
 
@@ -565,6 +572,10 @@ def test_no_other_workflow_starts_the_stack():
             [{"run": "docker compose build\ndocker compose up -d"}],
             ["j: docker compose build\ndocker compose up -d"],
         ),
+        ([{"run": "make certs"}, {"run": "make _ci-stack-up"}], []),
+        ([{"run": "make _ci-stack-up"}, {"run": "make certs"}], ["j: make _ci-stack-up"]),
+        ([{"run": "make -s _ci-stack-up"}], ["j: make -s _ci-stack-up"]),
+        ([{"run": "make ci-stack-up"}], []),
     ],
 )
 def test_the_workflow_scan_reads_step_order_and_the_stack_compose(steps, missing):
