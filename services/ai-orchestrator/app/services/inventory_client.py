@@ -32,12 +32,22 @@ DEVICES_PAGE_SIZE = 1
 # known limit: a template with more devices is counted over its first 500 only.
 WINDOW_SCAN_LIMIT = 500
 
-# The statuses a device may have now to be offered for a window. A window that starts
-# within reservations' start-now grace needs AVAILABLE, as RES-CREATE-11 demands of an
+# The statuses a device may have now to be offered for a window. A window the planner
+# treats as starting now (`plans_as_start_now`: within reservations' start-now grace
+# plus START_NOW_REVIEW_MARGIN_SECONDS) needs AVAILABLE, as RES-CREATE-11 demands of an
 # exclusive device; a later one also takes RESERVED (held now, maybe free by then) and
 # never OFFLINE or MAINTENANCE. A status outside these sets is never offered.
 WINDOW_STATUSES = frozenset({"AVAILABLE", "RESERVED"})
 START_NOW_STATUSES = frozenset({"AVAILABLE"})
+
+# Issue #2018: the review time the planner allows between generating a proposal and
+# committing it. Reservations judges start-now with its clock at the commit, so a
+# window that starts just past the grace when the plan is made can be inside it when
+# the user commits, and then a device RESERVED now is refused. The planner judges
+# start-now as if the commit came this long after the plan: a commit within it is never
+# refused for a device's status now; a later one can still be, and the commit relays
+# reservations' 422 naming the devices.
+START_NOW_REVIEW_MARGIN_SECONDS = 900
 
 # Issue #2016 (AI-GEN-21): the most seconds one summary read, every request of it, may
 # take. Each request has its own 15-second timeout, so many templates read slowly but
@@ -237,11 +247,15 @@ async def fetch_available_devices(
         raise _unavailable("candidates", exc) from exc
 
 
-def starts_within_grace(window: GenerateWindow, now: datetime) -> bool:
-    """Whether a booking of `window` would start now by reservations' rule: its start
-    is no more than RESERVATION_START_GRACE_SECONDS after `now` (the complement of
-    create's `is_future`, RES-CREATE-11)."""
-    return (window.start_time - now).total_seconds() <= settings.reservation_start_grace_seconds
+def plans_as_start_now(window: GenerateWindow, now: datetime) -> bool:
+    """Whether the planner treats `window` as starting now: its start is no more than
+    RESERVATION_START_GRACE_SECONDS plus START_NOW_REVIEW_MARGIN_SECONDS after `now`
+    (issue #2018). Reservations' own line (create's `is_future`, RES-CREATE-11) is the
+    grace alone, judged at the commit; the margin moves the planner's line out by the
+    review time it allows, so a commit made within that time after `now` finds every
+    window the planner did not treat as starting now still more than the grace ahead."""
+    limit = settings.reservation_start_grace_seconds + START_NOW_REVIEW_MARGIN_SECONDS
+    return (window.start_time - now).total_seconds() <= limit
 
 
 def offered_for_window(device: dict[str, Any], start_now: bool) -> bool:
@@ -299,7 +313,7 @@ async def fetch_inventory_summary_for_window(
     AvailabilityUnavailableError when reservations cannot; neither falls back to the
     devices' status now.
     """
-    start_now = starts_within_grace(window, now or datetime.now(timezone.utc))
+    start_now = plans_as_start_now(window, now or datetime.now(timezone.utc))
     headers = {"Authorization": f"Bearer {user_bearer_token}"}
     base = settings.inventory_service_url.rstrip("/")
     template_counts: dict[str, int] = {}
@@ -353,7 +367,7 @@ async def fetch_free_devices(
     """
     if count <= 0:
         return []
-    start_now = starts_within_grace(window, now or datetime.now(timezone.utc))
+    start_now = plans_as_start_now(window, now or datetime.now(timezone.utc))
     headers = {"Authorization": f"Bearer {user_bearer_token}"}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:

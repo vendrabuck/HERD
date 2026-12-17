@@ -417,10 +417,20 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   (`WINDOW_SCAN_LIMIT`: a known limit, a template with more devices is counted over its
   first 500 in inventory order, by the issue's default for open question 2). Of those it
   keeps the devices whose status now is `AVAILABLE` or `RESERVED`, or only `AVAILABLE`
-  when the window starts within `RESERVATION_START_GRACE_SECONDS` of now (a start no
-  more than the grace after now, the line RES-CREATE-11 in `reservations.md` draws for a
-  booking that starts now); a device that is `OFFLINE` or `MAINTENANCE` now, or has any
-  other status, is never offered. The count is how many of those reservations'
+  when the planner treats the window as starting now (`plans_as_start_now`): a start no
+  more than `RESERVATION_START_GRACE_SECONDS` plus `START_NOW_REVIEW_MARGIN_SECONDS`
+  (900, fifteen minutes) after now. The grace alone is the line RES-CREATE-11 in
+  `reservations.md` draws for a booking that starts now, judged by the create with its
+  own clock at the commit; the margin is the review time the planner allows between
+  this read and the commit (issue #2018). A commit made within it after the read never
+  finds a window the planner offered `RESERVED` devices for inside the grace, so it is
+  never refused for a device's status now merely because time passed; a commit made
+  later can be, and the commit then relays the create's 422 naming the devices
+  (AI-COMMIT-11). The margin bounds that race and does not remove it: the planner cannot
+  know when the user will commit. Its cost is the other way: a window starting between
+  the grace and the grace plus the margin is offered only `AVAILABLE` devices, never a
+  `RESERVED` one that a quick commit could have booked. A device that is `OFFLINE` or
+  `MAINTENANCE` now, or has any other status, is never offered. The count is how many of those reservations'
   `POST /availability` (RES-AVAIL-2) answers `free`, asked with the caller's JWT in
   requests of at most 200 ids (`AVAILABILITY_CHUNK`) carrying the window's two UTC
   instants and no `exclude_reservation_id`, so a device is counted only when a create
@@ -429,8 +439,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   lines says `Available means free for the whole requested window, <start> to <end>
   (UTC).` A template of 300 devices costs two availability requests, so fifty such
   templates cost at most 100. The read as a whole has AI-GEN-21's deadline. \
-  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary_for_window`, `_free_devices_of_template`, `offered_for_window`, `starts_within_grace`, `window_sentence`, `to_prompt_block`, `WINDOW_SCAN_LIMIT`, `WINDOW_STATUSES`, `START_NOW_STATUSES`); `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `AVAILABILITY_CHUNK`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`); `services/ai-orchestrator/app/config.py` (`Settings`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_reservations_grace`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`)
+  Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary_for_window`, `_free_devices_of_template`, `offered_for_window`, `plans_as_start_now`, `window_sentence`, `to_prompt_block`, `WINDOW_SCAN_LIMIT`, `WINDOW_STATUSES`, `START_NOW_STATUSES`, `START_NOW_REVIEW_MARGIN_SECONDS`); `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `AVAILABILITY_CHUNK`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`); `services/ai-orchestrator/app/config.py` (`Settings`) \
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_the_grace_plus_the_review_margin`, `test_no_commit_within_the_margin_finds_an_offered_window_inside_the_grace`, `test_the_issues_sequence_no_longer_offers_the_reserved_device`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_offers_a_reserved_device_only_past_the_review_margin`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`)
 - **AI-GEN-19.** Every `POST /availability` of AI-GEN-18 and AI-RESOLVE-16 fails closed:
   a transport error, a timeout, any non-2xx but a 400 or a 422 (a 401, 403, 404, 409, or
   429 included), a body that is not JSON, or a body that does not name every asked
@@ -1013,7 +1023,7 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
 - **AI-RESOLVE-16.** With a window (issue #1948), the candidates for each distinct
   proposed template are drawn the way AI-GEN-18 counts: one `GET /devices` of up to 500
   `dut_only` devices with the caller's JWT, kept by their status now as there (the start
-  judged against the grace again, at resolution), then `POST /availability` in requests
+  judged against the grace plus the review margin again, at resolution), then `POST /availability` in requests
   of at most 200 in inventory order, stopping once max(number of roles,
   `AI_RESOLVER_CANDIDATES_PER_TEMPLATE`) are answered free for the whole window. Those
   are the candidates, in inventory order, and AI-RESOLVE-2 to AI-RESOLVE-15 apply to them
@@ -1021,7 +1031,7 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   AI-RESOLVE-3's 503 and an availability failure AI-GEN-19's. The reads have
   AI-RESOLVE-17's deadline. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_free_devices`, `_free_devices_of_template`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_candidates_stop_asking_once_enough_are_free`, `test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking`, `test_candidates_short_of_the_count_return_what_is_free`, `test_the_start_now_line_is_reservations_grace`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`)
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_candidates_stop_asking_once_enough_are_free`, `test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking`, `test_candidates_short_of_the_count_return_what_is_free`, `test_the_start_now_line_is_the_grace_plus_the_review_margin`, `test_the_issues_sequence_no_longer_offers_the_reserved_device`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_offers_a_reserved_device_only_past_the_review_margin`, `test_generate_with_a_window_echoes_the_request_never_the_models`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`)
 - **AI-RESOLVE-17.** One resolution's candidate reads, with a window (AI-RESOLVE-16) or
   without (AI-RESOLVE-1), share one deadline set before the first,
   `RESOLVER_CANDIDATES_DEADLINE_SECONDS` (30; issue #2016), since each request's own 15
