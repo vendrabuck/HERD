@@ -193,6 +193,7 @@
     "ActiveForkEntry": {
       "properties": {
         "latest_fork_version": "integer",
+        "latest_saved_at": "anyOf",
         "reservation_id": "string"
       },
       "required": [

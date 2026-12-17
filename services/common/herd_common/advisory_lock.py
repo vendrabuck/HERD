@@ -18,7 +18,8 @@ SQLite-test no-op gate before a third service invents a third variant.
   int via SHA256 (reservations._acquire_device_locks, serializing
   concurrent creates on the same device set): xact_lock, keyed through
   advisory_key_from_string. Auto-releases on the session's next commit or
-  rollback.
+  rollback. xact_try_lock is its non-blocking sibling on the same key shape
+  (execution's wiring lag sweep, issue #2107).
 
 is_postgres_dialect is the shared no-op gate (SQLite unit tests run with no
 real DB and no advisory-lock support). Both styles self-gate: xact_lock and
@@ -75,6 +76,24 @@ async def xact_lock(session: AsyncSession, key: int) -> None:
     if not is_postgres_dialect(dialect_name):
         return
     await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
+async def xact_try_lock(session: AsyncSession, key: int) -> bool:
+    """Try a transaction-scoped Postgres advisory lock on key, without waiting.
+
+    Returns True when this session's transaction now holds the lock and False when
+    another transaction holds it. The lock is released by the session's next commit
+    or rollback, and closing the session rolls back, so a caller holds it by keeping
+    the session open with no commit and releases it by closing the session. Keyed
+    like xact_lock (advisory_key_from_string). Self-gated: a non-Postgres dialect, or
+    a session with no bind, returns True without issuing any SQL (nothing to
+    coordinate), the shape session_try_lock has on SQLite (issue #2107, execution's
+    wiring lag sweep, one reservation at a time across replicas)."""
+    dialect_name = session.bind.dialect.name if session.bind is not None else None
+    if not is_postgres_dialect(dialect_name):
+        return True
+    result = await session.execute(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key})
+    return bool(result.scalar_one())
 
 
 async def session_try_lock(conn: AsyncConnection, key: str) -> bool:

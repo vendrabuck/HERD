@@ -39,7 +39,13 @@ import asyncio
 import uuid
 
 import pytest
-from herd_common.advisory_lock import session_lock, session_try_lock, session_unlock, xact_lock
+from herd_common.advisory_lock import (
+    session_lock,
+    session_try_lock,
+    session_unlock,
+    xact_lock,
+    xact_try_lock,
+)
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -201,3 +207,21 @@ async def test_xact_lock_acquires_inside_a_transaction_and_releases_on_commit(pg
         )
         assert result.scalar_one() is True
         await other.rollback()
+
+
+async def test_xact_try_lock_is_refused_while_another_transaction_holds_it_and_free_after(
+    pg_engine,
+):
+    """The non-blocking sibling (issue #2107): a second session gets False at once while
+    the first session's transaction holds the key, and True once the first session is
+    closed with no commit (the close rolls back)."""
+    session_factory = async_sessionmaker(pg_engine, expire_on_commit=False)
+    numeric_key = int(uuid.uuid4().int % (2**62))
+
+    first = session_factory()
+    assert await xact_try_lock(first, numeric_key) is True
+    async with session_factory() as second:
+        assert await xact_try_lock(second, numeric_key) is False
+    await first.close()
+    async with session_factory() as third:
+        assert await xact_try_lock(third, numeric_key) is True

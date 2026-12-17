@@ -695,6 +695,10 @@ async def test_loop_sleeps_base_interval_on_healthy_tick(monkeypatch):
             new=AsyncMock(return_value={}),
         ),
         patch("app.services.wiring_retry_service.asyncio.sleep", new=fake_sleep),
+        patch(
+            "app.services.wiring_retry_service.run_wiring_lag_sweep",
+            new=AsyncMock(return_value={}),
+        ),
     ):
         with pytest.raises(asyncio.CancelledError):
             await run_wiring_retry_loop(_db_session_factory())
@@ -716,6 +720,10 @@ async def test_loop_backs_off_on_tick_failure(monkeypatch):
             new=AsyncMock(side_effect=RuntimeError("db down")),
         ),
         patch("app.services.wiring_retry_service.asyncio.sleep", new=fake_sleep),
+        patch(
+            "app.services.wiring_retry_service.run_wiring_lag_sweep",
+            new=AsyncMock(return_value={}),
+        ),
     ):
         with pytest.raises(asyncio.CancelledError):
             await run_wiring_retry_loop(_db_session_factory())
@@ -1185,6 +1193,10 @@ async def test_loop_propagates_cancellation_raised_from_inside_the_tick():
             new=AsyncMock(side_effect=asyncio.CancelledError),
         ),
         patch("app.services.wiring_retry_service.asyncio.sleep", new=fake_sleep),
+        patch(
+            "app.services.wiring_retry_service.run_wiring_lag_sweep",
+            new=AsyncMock(return_value={}),
+        ),
     ):
         with pytest.raises(asyncio.CancelledError):
             await run_wiring_retry_loop(_db_session_factory())

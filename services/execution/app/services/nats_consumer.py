@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
+import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING, NamedTuple
@@ -5901,14 +5902,52 @@ async def _reconcile_l3_adjacency(
     )
 
 
+# Outcomes handle_wiring_changed returns (issue #2107). The consumer ignores them; the
+# wiring lag sweep logs a recovery only for WIRING_PASS_APPLIED.
+WIRING_PASS_APPLIED = "applied"
+WIRING_PASS_FROZEN = "frozen"
+WIRING_PASS_STALE = "stale"
+WIRING_PASS_IGNORED = "ignored"
+
+# One asyncio.Lock per reservation whose wiring pass runs in this process (issue
+# #2107). handle_wiring_changed holds it for the whole pass, so the consumer and the
+# wiring lag sweep never run two passes of one reservation at once in one process.
+# Weak values: a lock lives only while a pass holds or waits on it.
+_WIRING_PASS_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+def _wiring_pass_lock(reservation_id) -> asyncio.Lock:
+    key = str(reservation_id)
+    lock = _WIRING_PASS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WIRING_PASS_LOCKS[key] = lock
+    return lock
+
+
+def wiring_pass_running(reservation_id) -> bool:
+    """Whether a wiring pass of `reservation_id` holds its lock in this process now."""
+    lock = _WIRING_PASS_LOCKS.get(str(reservation_id))
+    return lock is not None and lock.locked()
+
+
 async def handle_wiring_changed(
     event_data: dict,
     get_db_session,
     dedupe_key: str | None = None,
     *,
     reader: UpstreamReader | None = None,
-) -> None:
+) -> str:
     """Consume reservation.wiring_changed: ordered, connection-driven L1 reconcile.
+
+    Returns WIRING_PASS_APPLIED when the passes ran and the version was stamped,
+    WIRING_PASS_FROZEN or WIRING_PASS_STALE for the two no-ops below, and
+    WIRING_PASS_IGNORED for an event missing its reservation or version. The whole
+    pass, from the frozen and version read to the stamp, runs under the reservation's
+    in-process pass lock (`wiring_pass_running`, issue #2107): inside one process a
+    second pass of the same reservation waits for the first and then reads its stamp.
+    The consumer handles one message at a time, so only the wiring lag sweep's pass
+    can make it wait.
 
     The ordering decision (ADR 0007 Decision 4), against
     reservation_wiring_state.last_applied_fork_version (LA):
@@ -5932,8 +5971,6 @@ async def handle_wiring_changed(
     Every read goes through one UpstreamReader for the event, opened by open_reader
     from `reader` (None opens a new one; a supplied one gives a fresh() copy).
     """
-    from app.services.l1_assignment_service import get_wiring_state, stamp_last_applied
-
     reservation_id = event_data.get("reservation_id")
     fork_version = event_data.get("fork_version")
     released = event_data.get("released")
@@ -5941,7 +5978,24 @@ async def handle_wiring_changed(
 
     if reservation_id is None or fork_version is None:
         logger.warning("wiring_changed event missing reservation_id or fork_version; ignoring")
-        return
+        return WIRING_PASS_IGNORED
+
+    async with _wiring_pass_lock(reservation_id):
+        return await _apply_wiring_changed(
+            reservation_id,
+            fork_version,
+            released,
+            built,
+            get_db_session,
+            reader,
+        )
+
+
+async def _apply_wiring_changed(
+    reservation_id, fork_version, released, built, get_db_session, reader
+) -> str:
+    """handle_wiring_changed's pass, run under the reservation's pass lock."""
+    from app.services.l1_assignment_service import get_wiring_state, stamp_last_applied
 
     # Frozen guard (Decision 7): a wiring_changed for an ended reservation is a no-op
     # before any driver call. Read once, up front.
@@ -5953,7 +6007,7 @@ async def handle_wiring_changed(
                 reservation_id,
                 fork_version,
             )
-            return
+            return WIRING_PASS_FROZEN
         last_applied = state.last_applied_fork_version if state is not None else None
 
     # Stale or duplicate: the version was already applied. No-op.
@@ -5964,7 +6018,7 @@ async def handle_wiring_changed(
             last_applied,
             reservation_id,
         )
-        return
+        return WIRING_PASS_STALE
 
     delta_less = released is None or built is None
     # Full reconcile when: heal (no delta) at any version; a missing state row; a
@@ -6130,6 +6184,44 @@ async def handle_wiring_changed(
         reservation_id,
         "full-reconcile" if full_reconcile else "carried-delta",
     )
+    return WIRING_PASS_APPLIED
+
+
+# The outcome reconcile_lagging_wiring returns when reservations does not corroborate
+# a wiring_changed for the reservation (the consumer's corroboration gate, section 8.2).
+WIRING_PASS_UNVERIFIED = "unverified"
+
+
+async def reconcile_lagging_wiring(
+    reservation_id,
+    fork_version: int,
+    get_db_session,
+    *,
+    client,
+    reader: UpstreamReader | None = None,
+) -> str:
+    """The wiring lag sweep's pass for one reservation (issue #2107).
+
+    Runs the consumer's own path for a delta-less (heal) reservation.wiring_changed
+    at `fork_version`: the corroboration gate first (`_verify_reservation_event`, over
+    `client`), then handle_wiring_changed, whose frozen and version checks, pass lock,
+    full reconcile, and stamp are the consumer's. Returns WIRING_PASS_UNVERIFIED when
+    reservations does not corroborate the event (nothing is read or driven), else the
+    handler's outcome. Raises what the gate or the pass raises: TransientUpstreamError
+    when an upstream gives no answer, PermanentEventError, or anything else the pass
+    raises. The sweep never publishes to, reads, or acks the dead-letter stream.
+    """
+    event_data = {
+        "event": WIRING_CHANGED_EVENT,
+        "reservation_id": str(reservation_id),
+        "fork_version": fork_version,
+        "released": None,
+        "built": None,
+    }
+    verification = await _verify_reservation_event(event_data, client)
+    if verification is not None and not verification.verified:
+        return WIRING_PASS_UNVERIFIED
+    return await handle_wiring_changed(event_data, get_db_session, reader=reader)
 
 
 async def _teardown_from_ledgers(

@@ -2430,6 +2430,51 @@ async def test_list_active_forks_handler_reports_latest_version_per_fork():
     assert fresh_fork_id is not None
 
 
+async def test_list_active_forks_handler_reports_when_each_forks_newest_version_was_stored():
+    """Issue #2107: each entry carries `latest_saved_at`, the latest created_at among
+    its fork's versions (the time execution's wiring lag sweep measures a lag from),
+    and None for a fork with no version row."""
+    from datetime import datetime, timezone
+
+    from app.config import settings
+    from app.models.fork import ForkVersion, ReservationFork
+    from app.routes.forks import list_active_forks_internal
+    from sqlalchemy import delete, select, update
+
+    two_versions, no_versions = uuid.uuid4(), uuid.uuid4()
+    first = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+    second = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
+    async with TestSession() as db:
+        await _direct_create_fork(db, two_versions)
+        await _direct_create_fork(db, no_versions)
+    async with TestSession() as db:
+        forks = {
+            f.reservation_id: f.id for f in (await db.execute(select(ReservationFork))).scalars()
+        }
+        await db.execute(
+            update(ForkVersion)
+            .where(ForkVersion.fork_id == forks[two_versions])
+            .values(created_at=first)
+        )
+        db.add(ForkVersion(fork_id=forks[two_versions], version_number=2, created_at=second))
+        await db.execute(delete(ForkVersion).where(ForkVersion.fork_id == forks[no_versions]))
+        await db.commit()
+
+    async with TestSession() as db:
+        with patch.object(settings, "internal_api_token", "tok"):
+            resp = await list_active_forks_internal(
+                skip=0, limit=200, x_internal_token="tok", db=db
+            )
+
+    entries = {e.reservation_id: e for e in resp.forks}
+    assert entries[two_versions].latest_fork_version == 2
+    assert entries[two_versions].latest_saved_at.replace(tzinfo=timezone.utc) == second
+    assert (entries[no_versions].latest_fork_version, entries[no_versions].latest_saved_at) == (
+        0,
+        None,
+    )
+
+
 @pytest.mark.asyncio
 async def test_get_fork_handler_returns_full_detail():
     """get_fork_internal returns metadata, canvas, connections, and versions
