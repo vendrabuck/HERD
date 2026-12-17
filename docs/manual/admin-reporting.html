@@ -62,59 +62,17 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/reporting</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a><a>Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
-            <div class="hd-body">
-              <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:16px;">
-                <div><div class="hd-h1" style="margin:0;">Utilization Report</div><div class="hd-help" style="margin-top:4px;">Who used what, for how long, across completed reservations in the selected window.</div></div>
-                <span class="hd-seg" data-anno="1" data-anno-pin="l" data-anno-arrow><span>7 days</span><span class="active">30 days</span><span>Custom</span></span>
-              </div>
-              <div class="hd-stats">
-                <div class="hd-stat" data-anno="2" data-anno-pin="br" data-anno-arrow><div class="k">Total reservation-hours</div><div class="v">1284.0</div></div>
-                <div class="hd-stat"><div class="k">Reservations counted</div><div class="v">47</div></div>
-                <div class="hd-stat"><div class="k">Execution runs</div><div class="v">312</div></div>
-              </div>
-              <div class="hd-card" style="margin-bottom:16px;">
-                <div class="head">Daily trend (reservation-hours)</div>
-                <div style="padding:12px 16px;">
-                  <div class="hd-chart" data-anno="3" data-anno-pin="t" data-anno-arrow>
-                    <div class="bar" style="height:40%"></div><div class="bar" style="height:62%"></div><div class="bar" style="height:48%"></div><div class="bar" style="height:80%"></div><div class="bar" style="height:55%"></div><div class="bar" style="height:30%"></div><div class="bar" style="height:18%"></div><div class="bar" style="height:70%"></div><div class="bar" style="height:90%"></div><div class="bar" style="height:60%"></div><div class="bar" style="height:44%"></div><div class="bar" style="height:75%"></div>
-                  </div>
-                </div>
-              </div>
-              <div class="hd-card" style="margin-bottom:16px;">
-                <div class="head"><span data-anno="4" data-anno-pin="l" data-anno-arrow>Fleet Utilization</span><span style="display:inline-flex;align-items:center;gap:10px;font-weight:400;"><label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--gray-600);"><input type="checkbox" disabled /> Idle only</label><span class="hd-btn secondary sm">Download CSV</span></span></div>
-                <div class="hd-help" style="padding:10px 16px 2px;margin:0;">Every inventory device against the full selected window. Counts active and completed reservations by default; device status is as of now (status history is not tracked).</div>
-                <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;padding:10px 16px;border-bottom:1px solid var(--gray-100);">
-                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Fleet utilization</div><div style="font-size:18px;font-weight:600;">31.6%</div></div>
-                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Devices</div><div style="font-size:18px;font-weight:600;">24</div></div>
-                  <div><div class="hd-label" style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin:0;">Idle in window</div><div style="font-size:18px;font-weight:600;">5</div></div>
-                </div>
-                <table class="hd-table">
-                  <thead><tr><th>Device</th><th>Status</th><th>Utilization</th><th>Hours</th><th>Count</th></tr></thead>
-                  <tbody>
-                    <tr><td class="name">core-sw-01</td><td style="font-size:12px;color:var(--gray-500);">RESERVED</td><td>78.4%</td><td>564.5</td><td>12</td></tr>
-                    <tr><td class="name">edge-fw-02</td><td style="font-size:12px;color:var(--gray-500);">MAINTENANCE</td><td>3.1%</td><td>22.3</td><td>1</td></tr>
-                  </tbody>
-                </table>
-              </div>
-              <div class="hd-help" style="margin:0 0 16px;">Device-hours by purpose, the two Purpose Mix tables, and Activity through HERD come here, then the five breakdown tables.</div>
-              <div class="hd-card">
-                <div class="head">By User <span class="hd-btn secondary sm" data-anno="5" data-anno-pin="l" data-anno-arrow>Download CSV</span></div>
-                <table class="hd-table">
-                  <thead><tr><th>User</th><th>Hours</th><th>Count</th></tr></thead>
-                  <tbody>
-                    <tr><td class="name">sara.k</td><td>412.0</td><td>14</td></tr>
-                    <tr><td class="name">dmitri.r</td><td>286.5</td><td>9</td></tr>
-                    <tr><td class="name">li.wei</td><td>203.0</td><td>11</td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
+        <!-- shot:admin-reporting/report:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-reporting/report.png" width="1280" height="954" alt="The top of the Utilization Report: its heading, the 7 days, 30 days, and Custom window buttons, three headline cards, the daily trend chart, and the start of the Fleet Utilization card with its Idle only box, Download CSV button, summary figures, and device table." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:79.33%;top:2.55%;width:16.92%;height:3.56%" data-anno="1" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.75%;top:10.51%;width:92.5%;height:10.69%" data-anno="2" data-anno-pin="t" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:30.22%;width:89.84%;height:16.77%" data-anno="3" data-anno-pin="t" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:52.97%;width:8.08%;height:2.1%" data-anno="4" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:87.16%;top:52.65%;width:7.76%;height:2.73%" data-anno="5" data-anno-pin="b" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-reporting/report.png">Open the full-size image</a>
+        <!-- shot:admin-reporting/report:end -->
       </div>
       <p class="shotcap"><b>The utilization report.</b> Headline cards, the daily trend, and the Fleet Utilization card; the purpose and activity sections come next (not pictured), then the five breakdown tables, of which By User is shown.</p>
     </figure>

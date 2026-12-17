@@ -1,0 +1,21 @@
+# The About page (admin-setup.html, "Step 7, Check versions"). Every service of the
+# capture stack runs one build and answers, so no row shows a "differs" badge or reads
+# unreachable: legend items 2 and 3 describe those and are not pictured.
+#
+# Needs only `make seed`.
+alt = "The About page: its heading and Refresh button, the Frontend card with version, build, and build date, and the Services table with one row per service, each reading reachable."
+user = "admin1"
+route = "/admin/about"
+clip = 'div.px-6:has(> div > h2:text-is("About"))'
+viewport = [1000, 1100]
+margin = 0
+
+[[steps]]
+action = "expect"
+selector = 'role=cell[name="User Profile" s]'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Refresh" s]'
+side = "l"
+pad = 2
