@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import { Modal } from "@/components/ui/Modal";
@@ -12,6 +12,8 @@ import {
   useSetPurposeCategory,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
+import { useDevicesByIds } from "@/api/inventory";
+import { reservationDeviceLabel } from "@/lib/deviceLabels";
 import { useAIStatus } from "@/api/ai";
 import { useAuthStore } from "@/stores/authStore";
 import { errorDetail, purposeClassifyRefusal } from "@/lib/errors";
@@ -159,8 +161,35 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
   const editTopologyReasonId = useId();
+  // Issue #2075: the names map comes from the device listing, which for a
+  // non-admin holds only DUTs, so it leaves out the instance devices a
+  // dynamic request booked although their owner may read them. The ids it
+  // lacks are asked through the batch read, which applies the caller's
+  // visibility with no DUT filter; nothing is asked when the map names every
+  // device.
+  const bookedIds = reservation?.device_ids;
+  const unnamedIds = useMemo(
+    () => (bookedIds ?? []).filter((id) => !deviceNames.has(id)),
+    [bookedIds, deviceNames],
+  );
+  const unnamedQuery = useDevicesByIds(unnamedIds);
+  const batchDevices = unnamedQuery.isSuccess ? unnamedQuery.data : undefined;
+  const shownNames = useMemo(() => {
+    if (!batchDevices || batchDevices.length === 0) return deviceNames;
+    const merged = new Map(deviceNames);
+    for (const d of batchDevices) merged.set(d.id, d.name);
+    return merged;
+  }, [deviceNames, batchDevices]);
+  const answeredWithout = useMemo(() => {
+    if (!batchDevices) return new Set<string>();
+    const returned = new Set(batchDevices.map((d) => d.id));
+    return new Set(unnamedIds.filter((id) => !returned.has(id)));
+  }, [batchDevices, unnamedIds]);
 
   if (!reservation) return null;
+
+  const deviceLabel = (id: string) =>
+    reservationDeviceLabel(id, shownNames, answeredWithout, isAdminRole(user?.role));
 
   const templateNames = new Map((dynamicTemplates ?? []).map((t) => [t.id, t.name]));
 
@@ -417,7 +446,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             <ActivitySection
               reservation={reservation}
               canView={canViewActivity}
-              deviceNames={deviceNames}
+              deviceLabel={deviceLabel}
             />
             <LongRunningSection
               reservation={reservation}
@@ -434,7 +463,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               <ul className="mt-1 space-y-0.5">
                 {reservation.device_ids.map((id) => (
                   <li key={id} className="text-gray-700 font-mono text-xs">
-                    {deviceNames.get(id) || id.slice(0, 8)}
+                    {deviceLabel(id)}
                   </li>
                 ))}
               </ul>

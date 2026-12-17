@@ -1,4 +1,4 @@
-import { http, HttpResponse } from "msw";
+import { http, HttpResponse, type HttpHandler } from "msw";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -73,10 +73,16 @@ function setCaller(id: string, role = "user") {
   } as never);
 }
 
-function renderModal(reservation: Reservation, activity: Partial<ReservationActivity> = {}) {
+function renderModal(
+  reservation: Reservation,
+  activity: Partial<ReservationActivity> = {},
+  extra: HttpHandler[] = [],
+  names: Map<string, string> = new Map([[DEV_A, "edge-1"]]),
+) {
   answer = { ...ANSWER, ...activity };
   server.use(http.all("/api/*", () => HttpResponse.json({ detail: "Not scripted" }, { status: 404 })));
   server.use(
+    ...extra,
     http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
     http.get("/api/reservations/:id/activity", ({ params }) => {
       activityReads.push(String(params.id));
@@ -91,7 +97,7 @@ function renderModal(reservation: Reservation, activity: Partial<ReservationActi
       <MemoryRouter>
         <ReservationDetailModal
           reservation={reservation}
-          deviceNames={new Map([[DEV_A, "edge-1"]])}
+          deviceNames={names}
           onClose={vi.fn()}
         />
       </MemoryRouter>
@@ -237,5 +243,104 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
     expect(screen.getByRole("group", { name: "Activity through HERD" }).textContent).not.toMatch(
       /idle|inactive|unused|wasted/i,
     );
+  });
+});
+
+// Issue #2075: the names map is the device listing, which for a non-admin
+// leaves out instance devices; the dialog asks the batch read for the ids the
+// map lacks and names them in the Devices list and the Activity table alike.
+describe("devices the listing does not name (issue #2075)", () => {
+  let batchBodies: string[][];
+
+  function batch(answerWith: (ids: string[]) => Response) {
+    return http.post("/api/inventory/devices/batch", async ({ request }) => {
+      const { device_ids } = (await request.json()) as { device_ids: string[] };
+      batchBodies.push(device_ids);
+      return answerWith(device_ids);
+    });
+  }
+
+  const named = (ids: string[]) =>
+    HttpResponse.json({
+      items: ids
+        .filter((id) => id === DEV_B)
+        .map((id) => ({ id, name: "client-vm-584e356a-1", template_name: "vm" })),
+    });
+  const none = () => HttpResponse.json({ items: [] });
+
+  function devicesList() {
+    const heading = screen.getByText(`Devices (${BASE.device_ids.length})`);
+    return within(heading.parentElement as HTMLElement)
+      .getAllByRole("listitem")
+      .map((li) => li.textContent);
+  }
+
+  function activityDeviceCells() {
+    const table = group().getByRole("table");
+    return within(table)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => r.querySelector("td")?.textContent);
+  }
+
+  beforeEach(() => {
+    batchBodies = [];
+  });
+
+  it.each(["user", "admin"])(
+    "names a device the batch read returns, for its owner who is a %s, in both places",
+    async (role) => {
+      setCaller(OWNER, role);
+      renderModal(BASE, {}, [batch(named)]);
+      await waitFor(() => expect(devicesList()).toEqual(["edge-1", "client-vm-584e356a-1"]));
+      await waitFor(() =>
+        expect(activityDeviceCells()).toEqual(["edge-1", "client-vm-584e356a-1"]),
+      );
+      expect(batchBodies).toEqual([[DEV_B]]);
+    },
+  );
+
+  it("says Hidden device to a regular user for an id the batch read answered without", async () => {
+    setCaller(OWNER, "user");
+    renderModal(BASE, {}, [batch(none)]);
+    await waitFor(() => expect(devicesList()).toEqual(["edge-1", "Hidden device"]));
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "Hidden device"]));
+    expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
+  });
+
+  it("says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out", async () => {
+    setCaller("someone-else", "user");
+    renderModal(BASE, {}, [batch(none)]);
+    await waitFor(() => expect(devicesList()).toEqual(["edge-1", "Hidden device"]));
+    expect(batchBodies).toEqual([[DEV_B]]);
+    expect(screen.queryByRole("group", { name: "Activity through HERD" })).toBeNull();
+  });
+
+  it("keeps the short id for an admin, whose listing already names every device that exists", async () => {
+    setCaller(OWNER, "admin");
+    renderModal(BASE, {}, [batch(none)]);
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", DEV_B.slice(0, 8)]));
+    expect(devicesList()).toEqual(["edge-1", DEV_B.slice(0, 8)]);
+    expect(screen.queryByText("Hidden device")).toBeNull();
+  });
+
+  it("keeps the short id, not Hidden device, when the batch read fails", async () => {
+    setCaller(OWNER, "user");
+    renderModal(BASE, {}, [
+      batch(() => HttpResponse.json({ detail: "Auth service unavailable" }, { status: 503 })),
+    ]);
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", DEV_B.slice(0, 8)]));
+    expect(devicesList()).toEqual(["edge-1", DEV_B.slice(0, 8)]);
+    expect(screen.queryByText("Hidden device")).toBeNull();
+  });
+
+  it("sends no batch request when the listing names every device", async () => {
+    setCaller(OWNER, "user");
+    renderModal(BASE, {}, [batch(named)], new Map([[DEV_A, "edge-1"], [DEV_B, "vm-b"]]));
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "vm-b"]));
+    expect(devicesList()).toEqual(["edge-1", "vm-b"]);
+    expect(batchBodies).toEqual([]);
   });
 });

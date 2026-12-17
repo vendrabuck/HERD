@@ -1,5 +1,6 @@
 import { Fragment, useMemo } from "react";
 import { useAllDeviceNames } from "@/api/inventory";
+import { HIDDEN_DEVICE_LABEL } from "@/lib/deviceLabels";
 import { usePathfindPairs } from "@/api/connections";
 import type { DevicePair } from "@/api/connections";
 import type { PathHop } from "@/types/connection.types";
@@ -13,7 +14,7 @@ interface Props {
 // still occupies its place in the path, so it renders as an anonymous hop:
 // never the raw id, never a crash on the null.
 function hopLabel(hop: PathHop, deviceNameMap: Map<string, string> | undefined): string {
-  if (!hop.device_id) return "Hidden device";
+  if (!hop.device_id) return HIDDEN_DEVICE_LABEL;
   return deviceNameMap?.get(hop.device_id) ?? hop.device_id.slice(0, 8);
 }
 

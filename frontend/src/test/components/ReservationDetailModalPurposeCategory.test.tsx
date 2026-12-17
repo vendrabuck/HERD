@@ -83,6 +83,11 @@ vi.mock("@/api/ai", () => ({
 vi.mock("@/api/templates", () => ({
   useTemplates: () => ({ data: [] }),
 }));
+// The dialog names devices the listing lacks through the batch read (issue
+// #2075); these tests name every device, so the read never answers.
+vi.mock("@/api/inventory", () => ({
+  useDevicesByIds: () => ({ isSuccess: false, data: undefined }),
+}));
 
 vi.mock("@/components/reservations/ReservationInventoryTab", () => ({
   ReservationInventoryTab: () => <div data-testid="inventory-tab" />,

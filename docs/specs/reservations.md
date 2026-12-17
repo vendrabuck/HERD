@@ -1399,6 +1399,20 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   #1331). \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`) \
   Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a viewer (%s) who does not own the reservation sends no by-id read`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
+- **RES-VIEW-5.** The detail modal names each of the reservation's devices, in its
+  Devices list and in its Activity table, by the device's name. The names come from the
+  page's device listing, which for a non-admin holds only DUTs and so leaves out the
+  instance devices a dynamic request booked, although their owner may read them
+  (`inventory.md`); the ids the listing lacks are asked in one batch read
+  (`POST /inventory/devices/batch`, which applies the caller's visibility with no DUT
+  filter), and nothing is asked when the listing names every device. An id the batch read
+  answered without reads `Hidden device` for a non-admin (a device they may not see, or
+  one that no longer exists); for an admin, whose listing holds every device, and while
+  the batch read is out or after it failed, the first 8 characters of the id show
+  (issue #2075). No read returns more to a non-admin than before: the batch read answers
+  only devices the caller may already read one by one. \
+  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`, `HIDDEN_DEVICE_LABEL`) \
+  Pinned by: `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `keeps the short id for an admin, whose listing already names every device that exists`, `keeps the short id, not Hidden device, when the batch read fails`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
