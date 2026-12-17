@@ -37,8 +37,8 @@ and confirmation (BB-SHARE-3), and the "backbone" port label (BB-PROT-6), whose 
 the protected ports from the connections list every role already gets, so no route was
 added (TOPO-SHARE-14 to TOPO-SHARE-16).
 
-Not built yet: execution's half (BB-PROT-2 to BB-PROT-5 and the unreleased-ports route
-cabling calls), BB-FAIL-1, and phases 2 to 6.
+Execution's half (BB-PROT-2 to BB-PROT-5 and the unreleased-ports route cabling calls) is
+built too; section 2.7 says where its rules live. Not built yet: BB-FAIL-1, and phases 2 to 6.
 
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in

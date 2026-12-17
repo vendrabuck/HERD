@@ -19,7 +19,8 @@ export type Side = "source" | "target";
 // canvas edge, review item 8) both block interaction and render the same
 // WIRED tag; only the tooltip/error text distinguishes them. "backbone" (ADR
 // 0019 BB-PROT-6) is a port at an end of a shared connection between switches:
-// tagged backbone and never the end of a drawn link, for every role.
+// tagged backbone, for every role, and never chosen in this column as the end
+// of a drawn link.
 export type PortStatus = "free" | "session-wired" | "canvas-wired" | "backbone";
 
 export const BACKBONE_PORT_TITLE =

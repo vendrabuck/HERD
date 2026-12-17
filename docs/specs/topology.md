@@ -2969,42 +2969,62 @@ any other (TOPO-SHARE-3).
   column (`Shared` or `Exclusive`) and a row action, `Share` for an exclusive cable and
   `Make exclusive` for a shared one, that opens one confirmation for the cable's whole
   chain (BB-SHARE-3). The confirmation reads the chain (TOPO-SHARE-9) and every cable
-  of it by id, lists each cable by its device names and port names in walking order
-  from the first end device, says what the change means (to share: `Any number of
-  reservations may use this chain at once. HERD stops changing the VLANs of its
-  ports.`; to make exclusive: `Only one reservation at a time may use this chain again.
-  Its ports stop showing as backbone in the wiring dialog.`), and sends the PATCH with
-  the chain's `connection_ids` as it read them. A chain the read calls not shareable is
-  explained in words with no confirm button. The `Shareable chains` toggle reads the
-  chain of each connection on the page, once per chain, and lists each chain that may
-  be shared (`Can be shared`, with `Share`) or already is (`Shared`, with `Make
-  exclusive`), named by its cables, and counts the connections it could not check,
-  with Retry. It does not ask execution, so a listed chain can still be refused when it
-  is shared. \
-  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/SharingDialog.tsx` (`SharingDialog`); `frontend/src/components/admin/connections/ShareableChainsPanel.tsx` (`ShareableChainsPanel`); `frontend/src/api/connections.ts` (`useSharingChain`, `useConnectionsByIds`, `useUpdateConnectionSharing`, `scanSharingChains`); `frontend/src/lib/connectionSharing.ts` (`orderChain`, `SHARE_MEANING`, `EXCLUSIVE_MEANING`) \
-  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`shows each cable's sharing and the action that changes it`, `names the whole chain, says what sharing means, and sends the ids it showed`, `says what exclusive means and sends exclusive with the chain's ids`, `says why in names and offers no confirm (server on the chain)`, `lists each shareable chain once, by its cables, and skips the others`, `says when no connection of the page lies on a shareable chain`, `counts the connections it could not check and offers Retry`); `frontend/src/test/lib/connectionSharing.test.ts` (`walks from the first end device, turning each cable to face the walk`, `puts a branch the walk does not reach after it, and lists every cable once`)
+  of it by id, lists each cable by its device names and port names (a chain of more
+  than one cable in walking order from the first end device, a chain of one cable as
+  the cable's own A to B, as its row shows it), says what the change means (to share:
+  `Any number of reservations may use this chain at once. HERD stops changing the
+  VLANs of its ports.`; to make exclusive: `Only one reservation at a time may use this
+  chain again. Its ports stop showing as backbone in the wiring dialog.`), and sends
+  the PATCH with the chain's `connection_ids` as it read them. It shows the list and
+  enables the confirm only once the chain and every cable of it are read and none is
+  being read again (a refused change reads them again); until then it says `Reading
+  the chain...`. For a Share, a chain the read calls not shareable is explained in
+  words with no confirm button; a Make exclusive on such a chain keeps its confirm.
+  The `Shareable chains` toggle reads the chain of each connection on the page, once
+  per chain, and lists each chain that may be shared (`Can be shared`, with `Share`)
+  or already is (`Shared`, with `Make exclusive`), named by its cables. It counts the
+  connections of the page it could not check (a row whose chain could not be read,
+  and every row of a chain with a cable that could not be read), with Retry. The scan
+  starts again when a row of the page changes its sharing or its change time (the
+  list is read again after every change), and stops at its next read when the page
+  changes or the list is closed. It does not ask execution, so a listed chain can
+  still be refused when it is shared. \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/SharingDialog.tsx` (`SharingDialog`); `frontend/src/components/admin/connections/ShareableChainsPanel.tsx` (`ShareableChainsPanel`); `frontend/src/api/connections.ts` (`useSharingChain`, `useConnectionsByIds`, `useUpdateConnectionSharing`, `scanSharingChains`, `useSharingScan`); `frontend/src/lib/connectionSharing.ts` (`orderChain`, `SHARE_MEANING`, `EXCLUSIVE_MEANING`) \
+  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`shows each cable's sharing and the action that changes it`, `names the whole chain, says what sharing means, and sends the ids it showed`, `says what exclusive means and sends exclusive with the chain's ids`, `says why in names and offers no confirm (server on the chain)`, `lists each shareable chain once, by its cables, and skips the others`, `says when no connection of the page lies on a shareable chain`, `counts the connections it could not check and offers Retry`, `a share from the chain list turns its entry Shared, with Make exclusive`, `shows no list and no Confirm until every cable of the chain is read`, `a cable that cannot be read shows Retry and no Confirm`, `while %s is read again after a refusal, shows no list and no Confirm`, `counts every connection of the page on a chain with a cable it could not read`, `stops reading once its signal is aborted`); `frontend/src/test/lib/connectionSharing.test.ts` (`walks from the first end device, turning each cable to face the walk`, `shows a chain of one cable as the cable's own A to B, whichever end comes first`, `puts a branch the walk does not reach after it, and lists every cable once`)
 - **TOPO-SHARE-15.** Every refusal of a sharing change, and of a delete or a create that
   would leave a chain half shared, is shown in a sentence that names devices by name,
-  ports by name, and reservations by purpose and owner (read through the admin
-  reservation list), never an HTTP status, and an id only as its first 8 characters
-  when no reservation with it could be read: the 422 refusals name the chain's end
-  devices; `sharing_ports_wired` names each held device, port, layer, and reservation;
-  `sharing_ports_claimed` and `shared_link_in_use` list the reservations, at most 5
-  and then a count; `sharing_chain_differs` and `sharing_chain_changed` say the chain
+  ports by name, and reservations by purpose and owner, either one alone when the
+  other is blank (read through the admin reservation list, which is asked only for the
+  reservations the sentence shows), never an HTTP status, and an id only as its first
+  8 characters when no reservation with it could be read or both are blank: the 422
+  refusals name the chain's end devices (`too_long` says the chain's sharing cannot be
+  changed, for either direction); `sharing_ports_wired` names each held device, port,
+  layer, and reservation, at most 5 rows and then a count; `sharing_ports_claimed` and
+  `shared_link_in_use` list the reservations, at most 5 and then a count; `sharing_chain_differs` and `sharing_chain_changed` say the chain
   changed and show it read again; a 503 shows the server's sentence or a fixed one; a
   404 says the connection is gone; a failure that may have taken effect (no answer, a
   500, 502, or 504) says the change may have been made. A delete refused with
   `shared_chain_delete` says to make the chain exclusive first; a create refused with
-  `sharing_chain_joined` says the same of the chain it would join. \
-  Enforced in: `frontend/src/lib/connectionSharing.ts` (`readSharingRefusal`, `sharingRefusalText`, `sharingChangeErrorText`, `deleteConnectionRefusalText`, `createConnectionErrorText`, `reservationLabel`, `listText`); `frontend/src/api/reservations.ts` (`useAdminReservationsByIds`) \
-  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`422 for a chain that may not be shared, by device name`, `409 for unreleased wiring names the device, port, layer, and reservation`, `409 for active reservations that wire it lists them, by a short id when one cannot be read`, `names the reservations when more than one uses the shared chain`, `409 for a chain that changed since it was shown reads it again`, `409 for a chain that changed under the lock reads the same`, `503 shows the server's sentence, or says HERD could not check`, `503 with no sentence says HERD could not check`, `404 says the connection is gone`, `a 500 says the change may have been made`, `no answer at all says the change may have been made`, `a chain read HERD cannot answer shows the sentence and Retry, no confirm`, `names a Layer 1 switch end`, `says a chain past 100 cables is too long`, `a shared cable of a longer chain is refused in words`, `a delete whose cable's sharing changed meanwhile is refused in words`, `names the create refusal for a cable that would join a shared chain`); `frontend/src/test/lib/connectionSharing.test.ts` (`reads each refusal and nothing else`, `joins one, two, and several, and counts past five`)
+  `sharing_chain_joined` says the same of the chain it would join. A refusal of a
+  sharing change that arrives after its confirmation was closed is shown in a toast
+  with the same sentence, and a success then closes no confirmation opened since. \
+  Enforced in: `frontend/src/lib/connectionSharing.ts` (`readSharingRefusal`, `sharingRefusalText`, `sharingChangeErrorText`, `deleteConnectionRefusalText`, `createConnectionErrorText`, `reservationLabel`, `listText`, `refusalReservationIds`); `frontend/src/api/reservations.ts` (`useAdminReservationsByIds`, `readAdminReservationsByIds`); `frontend/src/components/admin/connections/SharingDialog.tsx` (`SharingDialog`) \
+  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`422 for a chain that may not be shared, by device name`, `409 for unreleased wiring names the device, port, layer, and reservation`, `409 for active reservations that wire it lists them, by a short id when one cannot be read`, `names the reservations when more than one uses the shared chain`, `409 for a chain that changed since it was shown reads it again`, `409 for a chain that changed under the lock reads the same`, `503 shows the server's sentence, or says HERD could not check`, `looks up only the reservations it shows, each by its own id`, `a refusal that comes after the dialog was closed is told in a toast`, `is told in a toast and leaves a dialog opened since open`, `503 with no sentence says HERD could not check`, `404 says the connection is gone`, `a 500 says the change may have been made`, `no answer at all says the change may have been made`, `a chain read HERD cannot answer shows the sentence and Retry, no confirm`, `names a Layer 1 switch end`, `says a chain past 100 cables is too long`, `a shared cable of a longer chain is refused in words`, `a delete whose cable's sharing changed meanwhile is refused in words`, `names the create refusal for a cable that would join a shared chain`); `frontend/src/test/lib/connectionSharing.test.ts` (`reads each refusal and nothing else`, `joins one, two, and several, and counts past five`, `names a reservation by purpose and owner, and a missing one by a short id`, `names only the reservations of the rows or ids the sentence shows`)
 - **TOPO-SHARE-16.** In the topology editor's wiring dialog, quick connect, and element
   attach dialog, a port at an end of a `shared` connection is shown as `backbone` and
-  cannot be chosen as an end of a drawn link: its row is disabled, a click says why, a
-  drag or a 1:1 pairing passes it by, and its quick connect option is disabled
-  (BB-PROT-6). The client reads this from the connections list of the device
-  (`GET /connections?device_id=`), which every role gets for a device it can see, with
-  each connection's `sharing`; no other route is asked. \
+  cannot be chosen there as an end of a drawn link (BB-PROT-6): in the wiring dialog
+  and the element attach dialog its row is disabled and says why in its title; in the
+  wiring dialog a click also says why in words and a drag or a 1:1 pairing passes it
+  by; in the element attach dialog a click does nothing; in quick connect its option
+  is disabled and reads `(backbone)`. The client reads this from the
+  connections list of the device (`GET /connections?device_id=`), which every role gets
+  for a device it can see, with each connection's `sharing`; no other route is asked.
+  Only these dialogs refuse such a port: a line drawn before its port was shared stays
+  on the canvas and saves, a port shared while a dialog is open is tagged only once the
+  device's connections are read again, and the fork save does not refuse a line that
+  ends on one (a `shared` end is not a claim). Execution keeps the backbone itself
+  safe: such a port never joins a reservation's VLAN and a cross-connect on it is not
+  driven (WIRE-PROT-3, WIRE-PROT-4 in `provisioning-and-wiring.md`). \
   Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
   Pinned by: `frontend/src/test/components/WiringBackbone.test.tsx` (`names only the ports of this device that end a shared connection, both ends of a loopback`, `the wiring dialog tags a shared port backbone and never pairs it, by click, drag, or 1:1`, `the quick connect lists a shared port as backbone, disabled, and never connects it`, `the element attach dialog tags a shared port backbone and never selects it`)
 - **TOPO-PCHOICE-1.** Fork save and activation choose each link's path among the
