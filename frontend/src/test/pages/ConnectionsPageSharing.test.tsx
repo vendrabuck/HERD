@@ -692,6 +692,31 @@ describe("Connections page sharing: reservation names", () => {
   });
 });
 
+describe("Connections page sharing: a success after the dialog was closed", () => {
+  it("is told in a toast and leaves a dialog opened since open", async () => {
+    const g = gate();
+    server.use(
+      http.patch("/api/cabling/connections/:id", async () => {
+        await g.held;
+        return HttpResponse.json({ ...TRUNK_A, sharing: "shared" });
+      }),
+    );
+    const dialog = await openShare();
+    await within(dialog).findByRole("list", { name: "Cables of the chain" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share chain" }));
+    await within(dialog).findByRole("button", { name: "Saving..." });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const sharedRow = screen.getAllByText("eth7")[0].closest("tr") as HTMLElement;
+    fireEvent.click(within(sharedRow).getByRole("button", { name: "Make exclusive" }));
+    const second = await screen.findByRole("dialog");
+    expect(within(second).getByRole("heading", { name: "Make chain exclusive" })).toBeInTheDocument();
+    g.release();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Chain shared"));
+    expect(screen.getByRole("dialog")).toBe(second);
+  });
+});
+
 describe("Connections page sharing: the scan's count and its end", () => {
   it("counts every connection of the page on a chain with a cable it could not read", async () => {
     rows = [TRUNK_A, TRUNK_B];
