@@ -67,10 +67,14 @@ def test_wiring_tab_renders_panel(admin_browser, base_url, transient_reservation
             (
                 By.XPATH,
                 "//*[contains(normalize-space(.), 'No per-connection wiring')]"
-                " | //*[contains(normalize-space(.), 'Applied fork version')]"
-                " | //*[@data-testid='wiring-refusal-notice']",
+                " | //*[contains(normalize-space(.), 'Applied fork version')]",
             )
         )
+    )
+    # Nothing refused this reservation's wiring, so no refusal notice may show
+    # (RES-FORK-22): a regression that refused every reservation fails here.
+    assert (
+        admin_browser.find_elements(By.CSS_SELECTOR, "[data-testid='wiring-refusal-notice']") == []
     )
     # The error state must NOT be showing.
     assert (

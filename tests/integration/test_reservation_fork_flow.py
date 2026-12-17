@@ -549,17 +549,47 @@ async def _cable(client, device_a_id: str, port_a: str, device_b_id: str, port_b
     return resp.json()["id"]
 
 
+async def _poll_for_wiring_refused_notification(client, reservation_id: str, timeout: float):
+    """The owner's in-app reservation.wiring_refused notification for the reservation,
+    or None once `timeout` seconds pass."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        resp = await client.get("/notifications/notifications", params={"limit": 50})
+        if resp.status_code == 200:
+            for item in resp.json().get("items", []):
+                if item.get("event_type") != "reservation.wiring_refused":
+                    continue
+                if (item.get("data") or {}).get("reservation_id") == reservation_id:
+                    return item
+        await asyncio.sleep(0.5)
+    return None
+
+
+# The suite's global --timeout=30 covers fixture teardown too, and this test can spend
+# up to 20 s waiting on the sweep and 15 s on the notification, so it gets its own.
+@pytest.mark.timeout(90)
 async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
     admin_client, fresh_devices
 ):
-    """RES-FORK-2 and RES-FORK-21 over the stack. Two pairs of devices are cabled through
-    two transit devices joined by one trunk cable (S1 p9 to S2 p9), so both
-    reservations' wiring needs that cable. The first holds it; the second is refused at
-    activation with a port claim, stays ACTIVE, and answers `wiring_refusal`, naming no
-    port (both trunk ends are on transit gear it does not hold) and counting two. Once
-    the first is released, the sweep (5 s on the dev/test stack) asks cabling again,
-    the second's fork is created, and its refusal is cleared.
+    """RES-FORK-2, RES-FORK-21, and RES-FORK-23 over the stack. Two pairs of devices
+    are cabled through two transit devices joined by one trunk cable (S1 p9 to S2 p9),
+    so both reservations' wiring needs that cable. The first holds it; the second is
+    refused at activation with a port claim, stays ACTIVE, and answers
+    `wiring_refusal`, naming no port (both trunk ends are on transit gear it does not
+    hold) and counting two. Its owner gets one in-app notification through the outbox
+    and the notifications consumer. Once the first is released, the sweep (5 s on the
+    dev/test stack) asks cabling again, the second's fork is created, and its refusal
+    is cleared.
     """
+    prefs = await admin_client.get("/notifications/notifications/preferences")
+    assert prefs.status_code == 200, prefs.text
+    if not prefs.json()["channels"]["in_app"] or not prefs.json()["events"].get(
+        "reservation.wiring_refused", True
+    ):
+        pytest.fail(
+            "precondition: the admin account has the in-app channel or the "
+            "reservation.wiring_refused event turned off; restore its notification preferences"
+        )
     a_id, b_id, c_id, d_id, s1_id, s2_id = [d["id"] for d in await fresh_devices(6)]
     connections = [
         await _cable(admin_client, a_id, "eth1", s1_id, "p1"),
@@ -590,12 +620,28 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
         assert refusal["ports"] == []
         assert refusal["other_ports"] == 2
 
+        told = await _poll_for_wiring_refused_notification(admin_client, waiting, 15.0)
+        assert told is not None, "the owner was not notified of the refused wiring"
+        assert told["title"] == "Wiring not set up"
+        assert told["body"] == (
+            f"Reservation {waiting[:8]} is active, but its wiring was not set up: a port it "
+            "needs is in use by another active booking. HERD keeps trying in the background."
+        )
+        assert {k: v for k, v in told["data"].items() if k != "event_id"} == {
+            "event": "reservation.wiring_refused",
+            "reservation_id": waiting,
+            "user_id": refused["user_id"],
+            "reason": "port_claimed",
+            "retrying": True,
+        }
+
         released = await admin_client.put(f"/reservations/{holder}/release")
         assert released.status_code == 200, released.text
 
         body = refused
-        for _ in range(8):
-            await asyncio.sleep(2)
+        deadline = asyncio.get_event_loop().time() + 20.0
+        while asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(1)
             body = (await admin_client.get(f"/reservations/{waiting}")).json()
             if body["wiring_refusal"] is None:
                 break
