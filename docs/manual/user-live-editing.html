@@ -321,7 +321,7 @@
     <p class="sectitle">After the reservation ends</p>
     <p>Once the reservation is <span class="badge" style="background:var(--res-completed-bg);color:var(--res-completed-fg)">COMPLETED</span>, <span class="badge" style="background:var(--res-cancelled-bg);color:var(--res-cancelled-fg)">CANCELLED</span>, or <span class="badge failed">FAILED</span>, the fork freezes into the immutable <strong>as-built record</strong>: the last wiring the reservation was actually reconciled to.</p>
     <ul class="list">
-      <li><b>The owner's Edit topology button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "AS-BUILT RECORD (READ-ONLY)" banner. Nothing can edit it after this point. A reservation that ended before it ever went active never had a fork, so it has no as-built record to open.</li>
+      <li><b>The owner's Edit topology button becomes View as-built.</b> It opens the same fork in the editor, read-only, under a gray "AS-BUILT RECORD (READ-ONLY)" banner. Nothing can edit it after this point. A reservation that ended before it ever went active never had a fork, so it has no as-built record to open: View as-built then says "This reservation has no as-built record" and offers <b>Back to reservations</b>.</li>
       <li><b>The Wiring tab stays readable</b> as part of the record, and a gray <b>Frozen</b> chip beside the applied fork version marks the wiring as frozen. The <b>Retry failed</b> action is gone, since it's offered only while the reservation is active.</li>
     </ul>
 

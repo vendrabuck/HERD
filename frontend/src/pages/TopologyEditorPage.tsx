@@ -19,6 +19,8 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
+import { LoadError } from "@/components/ui/LoadError";
+import { NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
 import toast from "react-hot-toast";
 
 import { useQueryClient } from "@tanstack/react-query";
@@ -304,7 +306,12 @@ function TopologyEditorInner() {
         : "failed";
   const isLiveEdit = !!reservationId;
   const updateReservation = useUpdateReservation();
-  const { data: fork } = useReservationFork(isLiveEdit ? reservationId : null);
+  const {
+    data: fork,
+    error: forkError,
+    refetch: refetchFork,
+    isFetching: forkFetching,
+  } = useReservationFork(isLiveEdit ? reservationId : null);
   const saveFork = useSaveReservationFork();
   const [isCommitting, setIsCommitting] = useState(false);
   const [forkLoaded, setForkLoaded] = useState(false);
@@ -2170,6 +2177,38 @@ function TopologyEditorInner() {
         </button>
       </div>
     );
+  }
+
+  // Issue #2067: a failed fork read in live edit renders no canvas, no live
+  // edit bar, and no editing chip, only the reason and the way back. A
+  // reservation that ended without a fork (cancelled before it started, say)
+  // has no as-built record; any other failure is a load error with Retry.
+  if (isLiveEdit && !fork && forkError) {
+    const failure = forkLoadFailure(forkError, liveReservation, reservationStatus === "loading");
+    if (failure !== "waiting") {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 h-full p-4">
+          {failure === "no-as-built" ? (
+            <p role="alert" className="text-sm text-gray-700">
+              {NO_AS_BUILT_RECORD_TEXT}
+            </p>
+          ) : (
+            <LoadError
+              what="this reservation's topology"
+              error={forkError}
+              onRetry={() => void refetchFork()}
+              retrying={forkFetching}
+            />
+          )}
+          <button
+            onClick={() => navigate("/reservations")}
+            className="text-sm text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50"
+          >
+            Back to reservations
+          </button>
+        </div>
+      );
+    }
   }
 
   // Closes the live edit's fork History panel, from its own close button or

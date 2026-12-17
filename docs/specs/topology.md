@@ -2504,6 +2504,18 @@ reservation's fork opens read-only.
   (RES-FORK-6). \
   Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
+- **TOPO-UIFORK-12.** A failed fork read in live edit, with no fork already read, renders
+  no canvas, no live edit bar, and no `Editing reservation` chip, only the reason and a
+  `Back to reservations` button that opens the Reservations page (issue #2067). A 404 on
+  a reservation the editor has read as not `ACTIVE` (RES-FORK-5: only an `ACTIVE`
+  reservation creates its fork on a read) reads
+  `This reservation has no as-built record: it ended before its topology was set up.`;
+  a 404 while the reservation read is still out waits for that read; any other failure,
+  a 404 on an `ACTIVE` reservation or on one the editor could not read included, is the
+  `LoadError` strip `Could not load this reservation's topology.` with the server's
+  reason and Retry, and a Retry that succeeds loads the fork. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/lib/forkLoad.ts` (`forkLoadFailure`, `NO_AS_BUILT_RECORD_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is

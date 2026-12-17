@@ -2,3 +2,4 @@
 - Fixed: a failed CSV download on the Utilization Report now shows an error toast with the server's reason, or Could not download the CSV. when there is none, where it showed nothing (#2065).
 - Fixed: the Utilization Report's daily trend chart labels its gridlines with their exact values on a scale that fits the largest day, where a largest day of 1 hour read 0, 1, 1 and an odd one showed rounded labels.
 - Fixed: when an AI commit's device configurations fail to apply, the toast now names each failed device by its proposal role with the reason, up to five and then how many more, and stays until dismissed, where it gave only the count (#2066, AI-UI-22).
+- Fixed: View as-built on a reservation that ended without a fork now says the reservation has no as-built record and offers Back to reservations, and any other failed fork read shows the reason with Retry, where the editor sat on Loading canvas under the live edit bar (#2067, TOPO-UIFORK-12).
