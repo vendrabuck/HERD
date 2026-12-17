@@ -453,7 +453,7 @@ describe("ReservationWiringTab wiring refusal", () => {
     const notice = screen.getByRole("status");
     expect(notice).toHaveTextContent("Wiring was not set up.");
     expect(detail()).toBe(
-      "Port eth1 on fw-01 is in use by another active booking. HERD tries again every minute.",
+      "Port eth1 on fw-01 is in use by another active booking. HERD keeps trying in the background.",
     );
     expect(screen.queryByText(/No per-connection wiring/i)).not.toBeInTheDocument();
   });
@@ -468,7 +468,7 @@ describe("ReservationWiringTab wiring refusal", () => {
     [4, "4 ports this wiring needs are in use by other active bookings."],
   ])("counts %i held port(s) it does not name", (other_ports, sentence) => {
     renderRefused(refusal({ ports: [], other_ports }));
-    expect(detail()).toBe(`${sentence} HERD tries again every minute.`);
+    expect(detail()).toBe(`${sentence} HERD keeps trying in the background.`);
   });
 
   it.each([
@@ -477,14 +477,14 @@ describe("ReservationWiringTab wiring refusal", () => {
   ])("counts %i held port(s) it does not name after the ports it names", (other_ports, sentence) => {
     renderRefused(refusal({ other_ports }));
     expect(detail()).toBe(
-      `Port eth1 on fw-01 is in use by another active booking. ${sentence} HERD tries again every minute.`,
+      `Port eth1 on fw-01 is in use by another active booking. ${sentence} HERD keeps trying in the background.`,
     );
   });
 
   it("says the topology uses a device outside the reservation, and the recovery", () => {
     renderRefused(refusal({ reason: "device_not_in_reservation", retrying: false, ports: [] }));
     expect(detail()).toBe(
-      "The topology uses a device that is not in this reservation. HERD will not try again by itself. " +
+      "The topology uses a device that is not in this reservation. HERD does not keep trying by itself. " +
         "To fix it, add the missing device with Edit Resources, then open this reservation's Wiring tab again. " +
         "Or release this reservation and book again with every device the topology uses.",
     );
@@ -493,19 +493,19 @@ describe("ReservationWiringTab wiring refusal", () => {
   it.each(["other", "a_reason_from_a_later_server"])("reads the reason %s as could not be wired as drawn", (reason) => {
     renderRefused(refusal({ reason, retrying: false, ports: [] }));
     expect(detail()).toBe(
-      "The topology could not be wired as drawn. HERD will not try again by itself. " +
+      "The topology could not be wired as drawn. HERD does not keep trying by itself. " +
         "To fix it, correct the topology and save it, then open this reservation's Wiring tab again. " +
         "Or release this reservation and book again.",
     );
   });
 
-  it("says HERD will not try again when a port claim is not retried", () => {
+  it("says HERD does not keep trying when a port claim is not retried", () => {
     renderRefused(refusal({ retrying: false }));
     expect(detail()).toBe(
-      "Port eth1 on fw-01 is in use by another active booking. HERD will not try again by itself. " +
+      "Port eth1 on fw-01 is in use by another active booking. HERD does not keep trying by itself. " +
         "To try again, release this reservation and book again.",
     );
-    expect(detail()).not.toContain("every minute");
+    expect(detail()).not.toContain("keeps trying");
   });
 
   it("still says wiring was refused, without details, for a refusal it cannot read", () => {

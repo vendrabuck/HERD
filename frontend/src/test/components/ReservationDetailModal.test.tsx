@@ -655,7 +655,7 @@ describe("ReservationDetailModal wiring refusal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Wiring tab", hidden: true }));
     // The Wiring tab says it in full, once, and the one-line form is gone.
     expect(await screen.findByTestId("wiring-refusal-detail")).toHaveTextContent(
-      "is in use by another active booking. HERD tries again every minute.",
+      "is in use by another active booking. HERD keeps trying in the background.",
     );
     expect(screen.getAllByTestId("wiring-refusal-notice")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Open Wiring tab", hidden: true })).not.toBeInTheDocument();
@@ -786,7 +786,7 @@ describe("ReservationDetailModal wiring refusal", () => {
     await waitFor(() => expect(asked.fork).toBe(1));
     await advance(STATUS_POLL_INTERVAL_MS * 5);
     expect(asked.fork).toBe(1);
-    expect(screen.getByTestId("wiring-refusal-detail")).toHaveTextContent("HERD will not try again by itself.");
+    expect(screen.getByTestId("wiring-refusal-detail")).toHaveTextContent("HERD does not keep trying by itself.");
 
     fireEvent.click(screen.getByRole("button", { name: "Details", hidden: true }));
     fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));

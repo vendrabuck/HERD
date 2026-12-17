@@ -105,7 +105,7 @@ export function newestInFlightSince(starts: readonly (number | null)[]): number 
  * When a wiring refusal the server is retrying began (its `refused_at`, NaN
  * when that does not parse, so recent), or null when the reservation shows
  * none or the server does not retry it. An ACTIVE reservation whose wiring
- * cabling refused for a held port is retried every minute, and the refusal
+ * cabling refused for a held port is retried by the sweep, and the refusal
  * clears once the fork is created; until then the open reservation is in
  * flight, so its notice goes and its wiring rows come without a reload.
  */

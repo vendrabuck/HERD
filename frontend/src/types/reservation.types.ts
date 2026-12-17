@@ -133,7 +133,7 @@ export interface WiringRefusalPort {
 // The refusal behind an ACTIVE reservation with no wiring. `ports` names only
 // ports on the reservation's own devices; `other_ports` counts held ports on
 // equipment in between, which are never named. While `retrying` is true the
-// server tries again every minute, and the field turns null once it succeeds.
+// server keeps trying, and the field turns null once it succeeds.
 export interface WiringRefusal {
   reason: "port_claimed" | "device_not_in_reservation" | "other";
   retrying: boolean;

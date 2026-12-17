@@ -153,7 +153,7 @@ export function refusalCauseSentences(
  * whose topology uses a device it does not include is refused when it is made.
  */
 export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
-  if (refusal.retrying) return ["HERD tries again every minute."];
+  if (refusal.retrying) return ["HERD keeps trying in the background."];
   const reason = refusal.details?.reason;
   const recovery =
     reason === "device_not_in_reservation"
@@ -167,7 +167,7 @@ export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
             "Or release this reservation and book again.",
           ]
         : ["To try again, release this reservation and book again."];
-  return ["HERD will not try again by itself.", ...recovery];
+  return ["HERD does not keep trying by itself.", ...recovery];
 }
 
 export const WIRING_REFUSED_TEXT = "Wiring was not set up.";

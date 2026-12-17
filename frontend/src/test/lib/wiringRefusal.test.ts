@@ -204,21 +204,21 @@ describe("the refusal's sentences", () => {
   it("says HERD tries again while it retries, and the recovery when it does not", () => {
     const shown = (retrying: boolean, reason: "port_claimed" | "device_not_in_reservation" | "other") =>
       ({ retrying, refusedAt: 0, details: { reason, ports: [], otherPorts: 0 } });
-    expect(refusalNextSentences(shown(true, "port_claimed"))).toEqual(["HERD tries again every minute."]);
+    expect(refusalNextSentences(shown(true, "port_claimed"))).toEqual(["HERD keeps trying in the background."]);
     expect(refusalNextSentences(shown(false, "other"))).toEqual([
-      "HERD will not try again by itself.",
+      "HERD does not keep trying by itself.",
       "To fix it, correct the topology and save it, then open this reservation's Wiring tab again.",
       "Or release this reservation and book again.",
     ]);
     expect(refusalNextSentences(shown(false, "device_not_in_reservation"))).toEqual([
-      "HERD will not try again by itself.",
+      "HERD does not keep trying by itself.",
       "To fix it, add the missing device with Edit Resources, then open this reservation's Wiring tab again.",
       "Or release this reservation and book again with every device the topology uses.",
     ]);
     // A port claim the server does not retry (a reservation with no topology,
     // whose fork the tab never reads) has only the new booking.
     expect(refusalNextSentences(shown(false, "port_claimed"))).toEqual([
-      "HERD will not try again by itself.",
+      "HERD does not keep trying by itself.",
       "To try again, release this reservation and book again.",
     ]);
   });

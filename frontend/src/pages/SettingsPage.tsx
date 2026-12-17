@@ -19,6 +19,7 @@ const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.completed", label: "Reservation completed" },
   { key: "reservation.expiring_soon", label: "Reservation expiring soon" },
   { key: "reservation.failed", label: "Reservation failed" },
+  { key: "reservation.wiring_refused", label: "Wiring not set up" },
   { key: "device.health_transition", label: "Device health changes" },
 ];
 
