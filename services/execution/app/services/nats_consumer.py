@@ -6086,8 +6086,9 @@ async def _teardown_ledger_rows(
         # pass holds is left to that pass, whose own record settles it), through the L2
         # park, which keeps an intended-RELEASED row's direction, attempts, and reason
         # and only writes the hold. Only an admitted row is removed here. Issue #2081:
-        # first, under the same lock, a row whose number another membership holds live
-        # on its port is settled with no driver call and is neither parked nor removed
+        # first, under the same lock, a row whose number a live membership holds on its
+        # port is neither parked nor removed, and is released with no driver call while
+        # it is still FAILED on the allocation read here
         # (settle_teardown_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
             parked = None
