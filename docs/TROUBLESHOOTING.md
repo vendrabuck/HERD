@@ -553,6 +553,14 @@ The commit toast says how many device configs failed; each failed `config_result
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
 
+### `Topology created, but N device configs got no answer in time and may have been configured, so check them`
+
+The commit's configuration push for those devices got no answer from execution: each such `config_results` row carries `status: unknown` and an `error` starting `no answer from execution`. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
+
+### `The AI model did not answer in time; no topology was generated. Retry the request.`
+
+`POST /api/ai/generate` answered 504: a model request took longer than `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), or all of the request's model requests together passed `AI_STRUCTURED_DEADLINE_S` (600 seconds). The model endpoint is stalled or slower than those bounds. Check the endpoint; a slow self-hosted model that honestly needs longer needs both values raised together, the deadline to at least the per-request value times the requests that must fit ([ENV_VARS.md](ENV_VARS.md)). Template identity suggestions, recipe drafting, and purpose classification have the same bounds and answer their usual 502 when they run out.
+
 ### AI button is missing from the topology editor
 
 By design: when `AI_API_KEY` is blank, `GET /api/ai/status` returns `{"enabled": false}` and the frontend hides the **Use AI** button entirely. To re-enable the feature, set the key in `.env` and run `make up` (`make prod` on a production host), which recreates the ai-orchestrator container with the new environment (`make restart` only restarts containers with the environment they were created with, so it does not pick up a `.env` edit), or set it in the config UI and click **Save and Restart**. You can check the current state by hitting `/api/ai/status` directly; it is unauthenticated.

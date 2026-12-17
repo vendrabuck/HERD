@@ -2509,15 +2509,18 @@ reservation's fork opens read-only.
 - **TOPO-UIFORK-12.** A failed fork read in live edit, with no fork already read, renders
   no canvas, no live edit bar, and no `Editing reservation` chip, only the reason and a
   `Back to reservations` button that opens the Reservations page (issue #2067). A 404 on
-  a reservation the editor has read as not `ACTIVE` (RES-FORK-5: only an `ACTIVE`
-  reservation creates its fork on a read) reads
+  a reservation the editor has read as ended, `COMPLETED`, `CANCELLED`, or `FAILED`
+  (RES-FORK-5: only an `ACTIVE` reservation creates its fork on a read), reads
   `This reservation has no as-built record: it ended before its topology was set up.`;
+  a 404 on one it has read as not started, `PENDING` or `PENDING_PROVISION`, whose fork
+  arrives when it activates, is the load error below with Retry and, above it,
+  `This reservation has not started, so its topology is not set up yet. Retry once it is active.`;
   a 404 while the reservation read is still out waits for that read; any other failure,
   a 404 on an `ACTIVE` reservation or on one the editor could not read included, is the
   `LoadError` strip `Could not load this reservation's topology.` with the server's
   reason and Retry, and a Retry that succeeds loads the fork. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/lib/forkLoad.ts` (`forkLoadFailure`, `NO_AS_BUILT_RECORD_TEXT`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/lib/forkLoad.ts` (`forkLoadFailure`, `NO_AS_BUILT_RECORD_TEXT`, `NOT_STARTED_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `says a %s reservation has not started, never that it ended, and offers Retry`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is not-started for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open (`reservationDeviceLabel`: its name; `Hidden device` for a non-admin
@@ -2525,11 +2528,12 @@ reservation's fork opens read-only.
   a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to
   <end>)` with the times in the viewer's locale, and for an admin the reservation's first
   8 characters after `reservation`; for one it did not, `held by reservation <first 8>`
-  for an admin and `held by a reservation you cannot see` for anyone else. The port,
+  for an admin and `held by a reservation you cannot see` for anyone else; a conflict
+  whose `owner_name` is empty or only blank counts as one the server did not name. The port,
   the device, and the owner are each in a `<bdi>` holding `containedText` with
   `BREAK_ANYWHERE_CLASS` (issue #2068). \
   Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`) \
-  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and keeps the short ids where nothing is named`, `keeps the short device id while the batch read is out or after it failed, for a regular user too`, `renders an owner name or a device name holding markup as text`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
+  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and keeps the short ids where nothing is named`, `keeps the short device id while the batch read is out or after it failed, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is

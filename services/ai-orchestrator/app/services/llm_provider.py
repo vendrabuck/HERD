@@ -51,6 +51,18 @@ class AIProviderUnavailableError(AIError):
     """
 
 
+class AICallTimeoutError(AIError):
+    """Raised when a model request ran out of time: a provider call that exceeded
+    the `timeout_s` it was given (AI-PROV-11), or a structured call that reached
+    its route request's deadline (AI-PROV-22, issue #2034).
+
+    A subclass of AIError, so every existing `except AIError` still catches it and
+    a route without its own branch keeps its existing answer; distinct so a route
+    can answer a stalled model with its own fixed text. Not a subclass of
+    AIProviderUnavailableError: the endpoint was reached and then did not answer.
+    """
+
+
 @dataclass(frozen=True)
 class TextBlock:
     text: str

@@ -77,7 +77,16 @@ def _upstream(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": str(RESERVATION_ID), "device_ids": [str(DEVICE_A)]})
     meta = {"id": VERSION_ID, "version_number": 4, "description": f"secret {CANARY}"}
     if path.endswith(f"/devices/{DEVICE_A}/config-versions"):
-        return httpx.Response(200, json={"items": [meta], "total": 1, "skip": 0, "limit": 10})
+        return httpx.Response(
+            200,
+            json={
+                "items": [meta],
+                "total": 1,
+                "skip": 0,
+                "limit": 10,
+                "current_config_version_id": VERSION_ID,
+            },
+        )
     if path.endswith(f"/devices/{DEVICE_A}/config-versions/{VERSION_ID}"):
         return httpx.Response(200, json={**meta, "config": {"commands": COMMANDS}})
     if path.endswith("/runs"):

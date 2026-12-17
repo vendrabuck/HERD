@@ -32,8 +32,9 @@ function shortId(id: string): string {
 /**
  * The holder half of a conflict row (issue #2068): the owner's name and the
  * booked window when the server named them, with the reservation's short id
- * for an admin, who can find it in All reservations; otherwise the short id
- * for an admin and `HIDDEN_HOLDER_TEXT` for anyone else.
+ * for an admin, who can find it in All reservations; otherwise (an owner name
+ * that is empty or only blank counts as not named) the short id for an admin
+ * and `HIDDEN_HOLDER_TEXT` for anyone else.
  */
 function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin: boolean }) {
   const id = isAdmin ? (
@@ -42,7 +43,7 @@ function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin
       <span className="font-mono">{shortId(conflict.reservation_id)}</span>
     </>
   ) : null;
-  if (conflict.owner_name !== undefined && conflict.start_time && conflict.end_time) {
+  if (conflict.owner_name?.trim() && conflict.start_time && conflict.end_time) {
     const start = new Date(conflict.start_time).toLocaleString();
     const end = new Date(conflict.end_time).toLocaleString();
     return (

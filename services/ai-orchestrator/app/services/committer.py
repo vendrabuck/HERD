@@ -49,6 +49,53 @@ HTTP_TIMEOUT = 15.0
 # 15-second timeout. At t seconds a read it holds 20 / t reads.
 PORT_READS_DEADLINE_SECONDS = 20.0
 
+# Issue #2042 (AI-COMMIT-16): how much longer than execution's own bound on a
+# configure's driver call (EXECUTION_TIMEOUT_SECONDS, read here from the same variable)
+# a configuration push waits for execution's answer. Execution answers `POST /execute`
+# only once the driver call ends, and before the call it makes its own reads (the
+# caller's ACL grant and reservation, 5 seconds each; the device and its template, 10
+# seconds each) and loads the driver, so the answer of a configure that used its whole
+# bound comes a little after it. With the default 30 the push waits 60 seconds.
+CONFIGURE_PUSH_MARGIN_SECONDS = 30.0
+
+# Issue #2042: the texts of the results a push whose outcome is not known gets
+# (`unknown`), and of a device the commit's deadline left unattempted (`skipped`).
+# Fixed text, with only an exception class name or a configured number in it.
+PUSH_NO_ANSWER_TEXT = (
+    "no answer from execution ({error_class}); the configure may still be running "
+    "or may have finished"
+)
+PUSH_DEADLINE_IN_FLIGHT_TEXT = (
+    "no answer from execution before the commit's {deadline}s configuration limit; "
+    "the configure may still be running or may have finished"
+)
+PUSH_DEADLINE_NOT_REACHED_TEXT = (
+    "not attempted: the commit's {deadline}s configuration limit passed first"
+)
+
+# The httpx errors that mean the push request never reached execution, so no
+# configure can have started: the connection was refused or not made in time, no
+# pooled connection came free, or the URL could not be used. Any other failure of a
+# push (a read timeout, a dropped connection) may come after execution received the
+# request, so its outcome is `unknown`, never `failed`.
+PUSH_NOT_SENT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.UnsupportedProtocol,
+)
+
+
+def configure_push_timeout() -> httpx.Timeout:
+    """The client timeout of one configuration push (AI-COMMIT-16): the commit's
+    HTTP_TIMEOUT to connect, write, and take a pooled connection, and execution's
+    configure bound plus CONFIGURE_PUSH_MARGIN_SECONDS to read the answer."""
+    return httpx.Timeout(
+        HTTP_TIMEOUT,
+        read=settings.execution_timeout_seconds + CONFIGURE_PUSH_MARGIN_SECONDS,
+    )
+
+
 # The canvas a commit builds is larger than the commit request that describes it (a
 # node carries generated ids and fixed keys for each proposed device, an edge for each
 # proposed link), so it is measured before anything is written (issue #1466): cabling
@@ -530,20 +577,43 @@ async def _apply_configs(
     user_id: str,
     reservation_id: str,
 ) -> list[DeviceConfigResult]:
-    """Call /execution/execute per device with config; never raises.
+    """Call /execution/execute per device with config, one after another; never raises.
 
     Per-device failures are captured as result entries. The /execute endpoint
     admits an admin, or a non-admin holding an ACL manage grant on the device
     for the configure action; any other non-admin gets a 403 entry rather than
     a blocked commit. Config is optional, so devices without a config are marked
     'skipped'.
+
+    Issue #2042: each push waits for execution's answer up to
+    `configure_push_timeout()`, and all pushes together end by
+    AI_COMMIT_CONFIG_DEADLINE_S after this function starts. A push whose request may have
+    reached execution and got no answer, cut off by its own timeout, a dropped
+    connection, or the deadline, is `unknown`, never `failed`: execution may still be
+    configuring the device. A device the deadline left unattempted is `skipped` with
+    PUSH_DEADLINE_NOT_REACHED_TEXT.
     """
     url = f"{settings.execution_service_url.rstrip('/')}/execute"
+    deadline_s = settings.ai_commit_config_deadline_s
+    deadline_at = asyncio.get_running_loop().time() + deadline_s
+    push_timeout = configure_push_timeout()
     results: list[DeviceConfigResult] = []
+    not_attempted: list[str] = []
     for device in req.devices:
         if not device.config:
             results.append(
                 DeviceConfigResult(role=device.role, device_id=device.device_id, status="skipped")
+            )
+            continue
+        if asyncio.get_running_loop().time() >= deadline_at:
+            not_attempted.append(device.device_id)
+            results.append(
+                DeviceConfigResult(
+                    role=device.role,
+                    device_id=device.device_id,
+                    status="skipped",
+                    error=PUSH_DEADLINE_NOT_REACHED_TEXT.format(deadline=f"{deadline_s:g}"),
+                )
             )
             continue
         body = {
@@ -554,8 +624,23 @@ async def _apply_configs(
             "method_kwargs": device.config,
         }
         try:
-            resp = await client.post(url, json=body, headers=headers)
-        except Exception as exc:
+            async with asyncio.timeout_at(deadline_at):
+                resp = await client.post(url, json=body, headers=headers, timeout=push_timeout)
+        except TimeoutError:
+            logger.warning(
+                "ai_commit_config_push_deadline_passed",
+                extra={"device_id": device.device_id, "deadline_s": deadline_s},
+            )
+            results.append(
+                DeviceConfigResult(
+                    role=device.role,
+                    device_id=device.device_id,
+                    status="unknown",
+                    error=PUSH_DEADLINE_IN_FLIGHT_TEXT.format(deadline=f"{deadline_s:g}"),
+                )
+            )
+            continue
+        except PUSH_NOT_SENT_ERRORS as exc:
             results.append(
                 DeviceConfigResult(
                     role=device.role,
@@ -563,6 +648,20 @@ async def _apply_configs(
                     status="failed",
                     # Issue #1036: the class only, never the URL-bearing text.
                     error=f"request failed ({type(exc).__name__})",
+                )
+            )
+            continue
+        except Exception as exc:
+            logger.warning(
+                "ai_commit_config_push_no_answer",
+                extra={"device_id": device.device_id, "error_class": type(exc).__name__},
+            )
+            results.append(
+                DeviceConfigResult(
+                    role=device.role,
+                    device_id=device.device_id,
+                    status="unknown",
+                    error=PUSH_NO_ANSWER_TEXT.format(error_class=type(exc).__name__),
                 )
             )
             continue
@@ -606,6 +705,18 @@ async def _apply_configs(
                 error=payload.get("error"),
                 run_id=payload.get("id"),
             )
+        )
+    if not_attempted:
+        # Ids and a count only (AI-LOG-6): which devices the deadline left
+        # unconfigured, since the toast gives counts and the results are not kept.
+        logger.warning(
+            "ai_commit_config_not_attempted",
+            extra={
+                "reservation_id": reservation_id,
+                "not_attempted_count": len(not_attempted),
+                "device_ids": not_attempted,
+                "deadline_s": deadline_s,
+            },
         )
     return results
 
@@ -680,6 +791,7 @@ async def commit_proposal(
             "device_count": len(req.devices),
             "apply_configs": req.apply_configs,
             "config_failures": sum(1 for r in config_results if r.status == "failed"),
+            "config_unknown": sum(1 for r in config_results if r.status == "unknown"),
         },
     )
     return CommitResponse(

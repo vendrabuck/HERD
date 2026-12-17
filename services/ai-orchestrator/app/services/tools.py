@@ -21,6 +21,12 @@ arguments (CFG-EXEC-8), and marks the result with `redacted` and a fixed note.
 A result that cannot be masked is withheld, never sent as stored: a tool result
 reaches the model provider and is stored in assistant_messages.content_blocks.
 
+Inline images (issue #2088, AI-TOOL-15): dispatch() takes every template icon
+and every string value that begins with `data:image/` out of a result, of every
+tool, before it is serialized and cut (`without_inline_images`), so such an image
+never fills the char cap and costs a record the fields after it. An image embedded
+inside a longer string is kept.
+
 Tool input depth (issue #1914, AI-TOOL-14): a tool call with an argument nested
 deeper than `JSON_OBJECT_MAX_DEPTH` levels is refused at dispatch, before any
 handler runs, and `withhold_deep_tool_inputs` puts a fixed placeholder in place of
@@ -34,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Collection
@@ -85,6 +92,21 @@ REDACTED_MARKER_REFUSAL = (
 )
 
 
+# get_device_current_config (issue #2070, AI-TOOL-5). Fixed text: nothing from a
+# stored record reaches it.
+NOT_APPLIED_NOTE = (
+    "No configuration version has been applied to this device for real, so HERD does "
+    "not know what configuration it runs. Any saved versions (saved_versions counts "
+    "them) are drafts, not the device's configuration."
+)
+CURRENT_VERSION_UNKNOWN_ERROR = (
+    "inventory did not say which configuration version was last applied to the device"
+)
+CURRENT_VERSION_GONE_ERROR = (
+    "the configuration version {version_id} last applied to the device could not be found"
+)
+
+
 class ToolError(Exception):
     """Recoverable downstream failure. The loop wraps this into a tool_result
     block with is_error=True so the model can apologise or retry instead of
@@ -107,8 +129,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_device",
         "description": (
             "Fetch a single device's metadata and template-defined fields. "
-            "Password-typed template fields are stripped server-side. Use the "
-            "device IDs listed in <devices>."
+            "Password-typed template fields are stripped server-side, and the "
+            "template icon is left out. Use the device IDs listed in <devices>."
         ),
         "input_schema": {
             "type": "object",
@@ -123,8 +145,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_device_ports",
         "description": (
             "List ports configured on a device, each with its "
-            "template-defined fields (passwords stripped). Use to inspect "
-            "interface counts, names, and per-port metadata."
+            "template-defined fields (passwords stripped, template icon left "
+            "out). Use to inspect interface counts, names, and per-port metadata."
         ),
         "input_schema": {
             "type": "object",
@@ -138,9 +160,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "get_device_current_config",
         "description": (
-            "Fetch the device's latest applied configuration (version metadata "
-            "plus the config payload). Returns {'has_config': false} if no "
-            "config version has ever been recorded for this device. Credential "
+            "Fetch the configuration version the last successful real apply pushed "
+            "to the device (version metadata plus the config payload), which is "
+            "not always the newest saved version; a failed apply, or a change made "
+            "on the device outside HERD, can leave it running something else. "
+            "Returns has_config false, with saved_versions and a note, when no "
+            "version has ever been applied to the device for real; never treat a "
+            "saved version as the one last applied then. Credential "
             "values are replaced with [redacted] before you see them, and "
             "`redacted` says whether anything was; [redacted] is never the real "
             "text, so never copy it into a config_payload. When the payload "
@@ -160,10 +186,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "list_device_config_history",
         "description": (
             "List recent config versions for a device, newest first. Returns "
-            "{items, redacted}: version metadata only (id, version_number, "
-            "description, author, created_at, last_apply_run_id), masked like "
-            "get_device_current_config. Useful for reasoning about config drift "
-            "over time."
+            "{items, current_config_version_id, redacted}: version metadata only "
+            "(id, version_number, description, author, created_at, "
+            "last_apply_run_id), masked like get_device_current_config, and the id "
+            "of the version the last successful real apply pushed (null when none "
+            "was ever applied). "
+            "Useful for reasoning about config drift over time."
         ),
         "input_schema": {
             "type": "object",
@@ -607,8 +635,11 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
     structure, other text (a result the char cap cut) line by line. A result of
     a documentation tool (`DOCS_TOOL_NAMES`) is returned as stored: it relays
     operator-approved reference text, never device data, and the line rule
-    would cut every manual line that mentions a password. When masking fails
-    the content is replaced by a fixed note. The stored row is never changed.
+    would cut every manual line that mentions a password. Every other result
+    then loses its template icons and inline images the way a new result does
+    (`_replayed_without_inline_images`, issue #2088), so a result stored before
+    that rule never resends one. When masking fails the content is replaced by a
+    fixed note. The stored row is never changed.
     """
     if tool_name in DOCS_TOOL_NAMES:
         return content
@@ -618,7 +649,7 @@ def mask_replayed_tool_result(tool_name: str | None, content: Any) -> Any:
         masked, _ = redact_config(content)
         if not isinstance(masked, str):
             raise _Unmaskable("masked content is not text")
-        return masked
+        return _replayed_without_inline_images(masked)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "ai_replayed_tool_result_withheld",
@@ -694,18 +725,79 @@ def without_unanswered_tool_calls(
     ]
 
 
-def _holds_redacted_marker(node: Any) -> bool:
-    """True when REDACTED_VALUE appears in any string or key of the payload."""
+def _holds_marker(node: Any, marker: str) -> bool:
+    """True when `marker` appears in any string or key of the payload."""
     if isinstance(node, str):
-        return REDACTED_VALUE in node
+        return marker in node
     if isinstance(node, dict):
         return any(
-            _holds_redacted_marker(key) or _holds_redacted_marker(value)
+            _holds_marker(key, marker) or _holds_marker(value, marker)
             for key, value in node.items()
         )
     if isinstance(node, list):
-        return any(_holds_redacted_marker(item) for item in node)
+        return any(_holds_marker(item, marker) for item in node)
     return False
+
+
+# --- Inline images (issue #2088, AI-TOOL-15) ---
+
+# The key inventory gives a device's and a port's template icon. The icon is free
+# text, usually an inline `data:` URL with no length limit of its own; the model
+# cannot read it, and a long one filled the char cap of AI-TOOL-3 by itself, so the
+# cut dropped the fields after it (`field_data` comes after it in a device record).
+INLINE_IMAGE_KEYS = frozenset({"template_icon"})
+# What a string value that is an inline image becomes in a tool result.
+INLINE_IMAGE_PLACEHOLDER = "[inline image omitted]"
+_INLINE_IMAGE_PREFIX = "data:image/"
+# The same image, found in the text of a stored result the char cap cut: inside a
+# JSON string literal it runs to the next unescaped quote, or to the end of the text.
+_INLINE_IMAGE_IN_JSON_TEXT = re.compile(r'data:image/(?:[^"\\]|\\.)*', re.IGNORECASE)
+INLINE_IMAGE_MARKER_REFUSAL = (
+    f"config_payload contains {INLINE_IMAGE_PLACEHOLDER}, a placeholder from a tool "
+    "result, not the device's real text; leave out every line or key that holds it, "
+    "and tell the user the image will be missing from the new version"
+)
+
+
+def _is_inline_image(value: str) -> bool:
+    """Whether a string is an inline image: a `data:image/` URL, in any case, after
+    any leading whitespace."""
+    return value.lstrip()[: len(_INLINE_IMAGE_PREFIX)].lower() == _INLINE_IMAGE_PREFIX
+
+
+def without_inline_images(node: Any) -> Any:
+    """A copy of a tool result with no template icon and no inline image in it
+    (issue #2088, AI-TOOL-15): every object key in INLINE_IMAGE_KEYS is left out,
+    at any depth, and every string value that is an inline image (`_is_inline_image`)
+    is replaced by INLINE_IMAGE_PLACEHOLDER, at any depth and under any key, so an
+    image a field or a configuration holds is caught too. Keys and other values are
+    kept, in order. dispatch() applies it to every result, of every tool, before it
+    is serialized and cut."""
+    if isinstance(node, str):
+        return INLINE_IMAGE_PLACEHOLDER if _is_inline_image(node) else node
+    if isinstance(node, dict):
+        return {
+            key: without_inline_images(value)
+            for key, value in node.items()
+            if key not in INLINE_IMAGE_KEYS
+        }
+    if isinstance(node, list | tuple):
+        return [without_inline_images(item) for item in node]
+    return node
+
+
+def _replayed_without_inline_images(content: str) -> str:
+    """The text of a stored tool result with its inline images taken out, for a
+    result stored before issue #2088: JSON goes through `without_inline_images` and
+    is written again only when that changed it; other text (a result the char cap
+    cut) has each `data:image/` run inside a JSON string replaced by the
+    placeholder."""
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return _INLINE_IMAGE_IN_JSON_TEXT.sub(INLINE_IMAGE_PLACEHOLDER, content)
+    stripped = without_inline_images(parsed)
+    return content if stripped == parsed else json.dumps(stripped, default=str)
 
 
 def _http_error_message(exc: httpx.HTTPError) -> str:
@@ -865,7 +957,9 @@ class ToolDispatcher:
                 )
             )
 
-        body = json.dumps(content, default=str)
+        # Issue #2088 (AI-TOOL-15): before the cut, so an image never costs a
+        # record the fields after it.
+        body = json.dumps(without_inline_images(content), default=str)
         if len(body) > self._char_cap:
             truncated = len(body) - self._char_cap
             body = body[: self._char_cap] + f"\n... [truncated: {truncated} chars omitted]"
@@ -945,36 +1039,50 @@ class ToolDispatcher:
         return stripped
 
     async def _tool_get_device_current_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The version the device runs (issue #2070, AI-TOOL-5): the one inventory's
+        current-config pointer names, which only a successful real apply moves; never
+        the newest saved version as such. Inventory answers the pointer on the
+        config-version listing; a listing without it is refused, never read as
+        "the newest one is applied"."""
         device_id = _require_uuid(args, "device_id")
-        # Step 1: list versions (limit=1) for latest metadata.
-        list_url = (
-            f"{settings.inventory_service_url.rstrip('/')}"
-            f"/devices/{device_id}/config-versions?limit=1"
+        base = settings.inventory_service_url.rstrip("/")
+        # Step 1: the listing's first page carries the pointer and the saved count.
+        resp = await self._http.get(
+            f"{base}/devices/{device_id}/config-versions?limit=1", headers=self._auth_headers
         )
-        resp = await self._http.get(list_url, headers=self._auth_headers)
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
         listing = resp.json()
-        items = listing.get("items", []) if isinstance(listing, dict) else []
-        if not items:
-            return {"has_config": False}
-        latest = items[0]
-        version_id = latest.get("id")
-        if not version_id:
-            raise ToolError(f"device {device_id} latest config-version is missing an id")
-        # Step 2: fetch the full version detail (includes the config payload).
-        detail_url = (
-            f"{settings.inventory_service_url.rstrip('/')}"
-            f"/devices/{device_id}/config-versions/{version_id}"
+        if not isinstance(listing, dict) or "current_config_version_id" not in listing:
+            raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+        pointer = listing["current_config_version_id"]
+        if pointer is None:
+            saved = listing.get("total")
+            if type(saved) is not int or saved < 0:
+                raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+            return {"has_config": False, "saved_versions": saved, "note": NOT_APPLIED_NOTE}
+        if not _is_uuid_text(pointer):
+            raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+        version_id = uuid.UUID(pointer)
+        # Step 2: that version's detail, which carries the config payload.
+        detail_resp = await self._http.get(
+            f"{base}/devices/{device_id}/config-versions/{version_id}",
+            headers=self._auth_headers,
         )
-        detail_resp = await self._http.get(detail_url, headers=self._auth_headers)
+        if detail_resp.status_code == 404:
+            raise ToolError(CURRENT_VERSION_GONE_ERROR.format(version_id=version_id))
         detail_resp.raise_for_status()
         try:
             detail = detail_resp.json()
         except ValueError:
             detail = None
-        return _config_version_result(detail, latest, version_id)
+        # The listing item stands in for the metadata of a detail that is not an
+        # object only when it is the same version (AI-TOOL-12's withheld result).
+        items = listing.get("items")
+        first = items[0] if isinstance(items, list) and items else None
+        same = isinstance(first, dict) and str(first.get("id")) == str(version_id)
+        return _config_version_result(detail, first if same else {}, version_id)
 
     async def _tool_list_device_config_history(self, args: dict[str, Any]) -> dict[str, Any]:
         device_id = _require_uuid(args, "device_id")
@@ -996,7 +1104,18 @@ class ToolDispatcher:
         masked, masked_any, withheld = _mask_items(
             "list_device_config_history", items, _mask_record
         )
-        return _mark_masked({"items": masked}, masked_any, withheld)
+        result: dict[str, Any] = {"items": masked}
+        # Issue #2070: which of them the device runs, when inventory says so. The
+        # pointer is an id inventory writes, never stored text: it is relayed when it
+        # is null or a UUID and left out otherwise, never turned into a null that
+        # would read as "never applied".
+        if isinstance(listing, dict) and "current_config_version_id" in listing:
+            pointer = listing["current_config_version_id"]
+            if pointer is None:
+                result["current_config_version_id"] = None
+            elif _is_uuid_text(pointer):
+                result["current_config_version_id"] = str(uuid.UUID(pointer))
+        return _mark_masked(result, masked_any, withheld)
 
     async def _tool_get_device_config_schema(self, args: dict[str, Any]) -> dict[str, Any]:
         # Imported lazily so unit tests that do not exercise the schema-discovery
@@ -1258,8 +1377,12 @@ class ToolDispatcher:
         description = (args.get("description") or "")[:500]
         # A [redacted] marker is masked text from a read tool (issue #1464), never
         # a value: writing it would store the marker as the device's credential.
-        if _holds_redacted_marker(payload):
+        if _holds_marker(payload, REDACTED_VALUE):
             raise ToolError(REDACTED_MARKER_REFUSAL)
+        # Likewise the placeholder an inline image becomes in a read tool's result
+        # (issue #2088): writing it would replace the stored image with the text.
+        if _holds_marker(payload, INLINE_IMAGE_PLACEHOLDER):
+            raise ToolError(INLINE_IMAGE_MARKER_REFUSAL)
 
         # Password-field rejection BEFORE the write hits inventory. Inverts the
         # iter-2 strip helper: instead of dropping password keys on read, refuse
@@ -1458,6 +1581,17 @@ class ToolDispatcher:
 
 
 # --- Module-level helpers ---
+
+
+def _is_uuid_text(value: Any) -> bool:
+    """Whether a value from upstream is a UUID written as text."""
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _require_uuid(args: dict[str, Any], key: str) -> uuid.UUID:

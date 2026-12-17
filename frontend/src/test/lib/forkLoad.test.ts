@@ -12,12 +12,20 @@ function httpError(status: number): AxiosError {
   });
 }
 
-// Issue #2067: only a 404 on a reservation read as not ACTIVE means "no as-built record".
+// Issue #2067: only a 404 on a reservation read as ended means "no as-built record";
+// one that has not started will get its fork, so it is not-started, never "ended".
 describe("forkLoadFailure", () => {
-  it.each(["CANCELLED", "FAILED", "COMPLETED", "PENDING", "PENDING_PROVISION"] as const)(
+  it.each(["CANCELLED", "FAILED", "COMPLETED"] as const)(
     "is no-as-built for a 404 on a %s reservation",
     (status) => {
       expect(forkLoadFailure(httpError(404), { status }, false)).toBe("no-as-built");
+    },
+  );
+
+  it.each(["PENDING", "PENDING_PROVISION"] as const)(
+    "is not-started for a 404 on a %s reservation",
+    (status) => {
+      expect(forkLoadFailure(httpError(404), { status }, false)).toBe("not-started");
     },
   );
 

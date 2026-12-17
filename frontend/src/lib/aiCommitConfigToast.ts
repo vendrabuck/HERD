@@ -8,10 +8,15 @@ import type { DeviceConfigResult } from "@/types/ai.types";
  * which devices to look at and why.
  *
  * A kind of outcome is one entry of `CONFIG_PROBLEM_KINDS`: which results it
- * takes and the clause that counts them. A new kind (a push with no answer,
- * say) is one more entry; the first line joins the clauses of the kinds
+ * takes and the clause that counts them. A new kind is one more
+ * entry; the first line joins the clauses of the kinds
  * present with `; ` in the table's order, and the device lines follow in the
  * same order.
+ *
+ * Only `failed` is called failed. A push with no answer (`unknown`) may still be
+ * running or may have finished, so its clause says it may have been configured and
+ * to check it; a device the commit's time limit left unattempted (`skipped` with an
+ * error, AI-COMMIT-20) was not configured, and its clause says so (issue #2042).
  */
 
 export interface ConfigProblemKind {
@@ -30,6 +35,16 @@ export const CONFIG_PROBLEM_KINDS: readonly ConfigProblemKind[] = [
   {
     matches: (r) => r.status === "failed",
     clause: (n) => `${deviceConfigs(n)} failed to apply`,
+  },
+  {
+    matches: (r) => r.status === "unknown",
+    clause: (n) =>
+      `${deviceConfigs(n)} got no answer in time and may have been configured, so check ${n === 1 ? "it" : "them"}`,
+  },
+  {
+    matches: (r) => r.status === "skipped" && Boolean(r.error),
+    clause: (n) =>
+      `${deviceConfigs(n)} ${n === 1 ? "was" : "were"} not attempted before the time limit`,
   },
 ];
 

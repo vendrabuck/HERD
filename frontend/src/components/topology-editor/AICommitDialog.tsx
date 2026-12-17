@@ -29,6 +29,23 @@ interface AICommitDialogProps {
 export const WINDOW_CHANGED_NOTE =
   "Devices were chosen for the earlier window; the new window is checked when you commit.";
 
+// The most characters a topology name may hold: cabling's `NAME_MAX_LENGTH`
+// (services/cabling/app/schemas/_types.py), which the commit route holds the name to.
+export const TOPOLOGY_NAME_MAX_LENGTH = 100;
+
+// `AI: <purpose> (<time>)`, within TOPOLOGY_NAME_MAX_LENGTH UTF-16 units: the input's
+// `maxLength` counts those, and the code points the server counts are never more. A
+// long purpose is cut from its end, never inside a surrogate pair; the prefix and the
+// time are kept whole.
+function defaultTopologyName(purpose: string, now: Date): string {
+  const prefix = "AI: ";
+  const suffix = ` (${toLocalInputValue(now).replace("T", " ")})`;
+  const room = Math.max(0, TOPOLOGY_NAME_MAX_LENGTH - prefix.length - suffix.length);
+  let cut = purpose.slice(0, room);
+  if (cut.length < purpose.length && /[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return prefix + cut + suffix;
+}
+
 // Issue #1948: each proposal object gets a number the first time the dialog sees it,
 // so the form below is keyed by the proposal it shows. A new proposal (a second
 // generation while the first is pending) mounts a new form, whose window starts from
@@ -67,10 +84,7 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
       : null,
   );
   const [initialWindow] = useState(() => plannedWindow ?? defaultWindowInputs(now));
-  const defaultName = `AI: ${proposal.purpose || "proposal"} (${toLocalInputValue(now).replace(
-    "T",
-    " "
-  )})`.slice(0, 200);
+  const defaultName = defaultTopologyName(proposal.purpose || "proposal", now);
 
   const [name, setName] = useState(defaultName);
   const [startTime, setStartTime] = useState(initialWindow.start);
@@ -196,6 +210,7 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
           required
           value={name}
           onChange={(e) => setName(e.target.value)}
+          maxLength={TOPOLOGY_NAME_MAX_LENGTH}
           className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
       </div>

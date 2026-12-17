@@ -77,7 +77,7 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
-import { NO_AS_BUILT_RECORD_TEXT } from "@/lib/forkLoad";
+import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT } from "@/lib/forkLoad";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
 const realSetTimeout = globalThis.setTimeout;
@@ -232,6 +232,41 @@ describe("TopologyEditorPage live edit when the fork read fails (issue #2067)", 
       expectNoEditor();
       fireEvent.click(screen.getByRole("button", { name: "Back to reservations" }));
       expect(await screen.findByText("reservations page")).toBeInTheDocument();
+    },
+  );
+
+  it.each(["PENDING", "PENDING_PROVISION"])(
+    "says a %s reservation has not started, never that it ended, and offers Retry",
+    async (status) => {
+      let activated = false;
+      const forkReads = serveForkFailure(
+        () =>
+          activated
+            ? HttpResponse.json(makeFork())
+            : HttpResponse.json({ detail: "Fork not found" }, { status: 404 }),
+        { ...RESERVATION, status },
+      );
+      renderPage();
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Could not load this reservation's topology. Fork not found",
+      );
+      expect(screen.getByText(NOT_STARTED_TEXT)).toBeInTheDocument();
+      expect(NOT_STARTED_TEXT).toBe(
+        "This reservation has not started, so its topology is not set up yet. Retry once it is active.",
+      );
+      expect(screen.queryByText(NO_AS_BUILT_RECORD_TEXT)).not.toBeInTheDocument();
+      expect(screen.queryByText(/ended/)).not.toBeInTheDocument();
+      expectNoEditor();
+
+      activated = true;
+      const reads = forkReads();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Retry loading this reservation's topology" }),
+      );
+      await waitForCanvasReady();
+      expect(forkReads()).toBe(reads + 1);
+      expect(screen.queryByText(NOT_STARTED_TEXT)).not.toBeInTheDocument();
     },
   );
 

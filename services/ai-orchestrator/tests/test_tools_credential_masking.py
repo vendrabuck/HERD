@@ -148,7 +148,14 @@ def _config_dispatcher(detail_response: httpx.Response) -> ToolDispatcher:
         path = request.url.path
         if path.endswith(f"/devices/{DEVICE_A}/config-versions"):
             return httpx.Response(
-                200, json={"items": [_metadata()], "total": 1, "skip": 0, "limit": 1}
+                200,
+                json={
+                    "items": [_metadata()],
+                    "total": 1,
+                    "skip": 0,
+                    "limit": 1,
+                    "current_config_version_id": VERSION_ID,
+                },
             )
         if path.endswith(f"/devices/{DEVICE_A}/config-versions/{VERSION_ID}"):
             return detail_response
@@ -278,6 +285,55 @@ async def test_current_config_withholds_a_detail_that_is_not_an_object(response)
     # The metadata comes from the listing item instead.
     assert body["id"] == VERSION_ID
     assert body["version_number"] == 7
+
+
+NEWEST_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+
+@pytest.mark.parametrize(
+    "detail_response",
+    [
+        httpx.Response(200, json=[{"config": {"password": CANARY}}]),
+        httpx.Response(200, text=f"password {CANARY}"),
+    ],
+    ids=["array-body", "not-json"],
+)
+async def test_withheld_detail_never_takes_the_metadata_of_another_listed_version(
+    detail_response,
+):
+    # Issue #2070 (AI-TOOL-5, AI-TOOL-12): the device runs v7, the listing's newest
+    # item is v9. A detail that is not an object must not borrow the newest item's
+    # id or version number, which would report v9 as the version the device runs.
+    newest = _metadata(id=NEWEST_ID, version_number=9, description="newest draft")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE_A}/config-versions"):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [newest],
+                    "total": 9,
+                    "skip": 0,
+                    "limit": 1,
+                    "current_config_version_id": VERSION_ID,
+                },
+            )
+        if path.endswith(f"/devices/{DEVICE_A}/config-versions/{VERSION_ID}"):
+            return detail_response
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with ToolDispatcher(token=TOKEN, reservation_id=RESERVATION_ID, http_client=client) as d:
+        result = await d.dispatch("get_device_current_config", {"device_id": str(DEVICE_A)})
+    assert result["is_error"] is False, result
+    body = json.loads(result["content"])
+    assert CANARY not in result["content"]
+    assert body["config_withheld"] is True
+    assert body["id"] == VERSION_ID
+    assert "version_number" not in body
+    assert "newest draft" not in result["content"]
+    assert NEWEST_ID not in result["content"]
 
 
 async def test_current_config_withholds_when_masking_the_payload_fails(monkeypatch):

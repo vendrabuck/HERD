@@ -16,6 +16,11 @@ describe("trendAxis", () => {
     [0.3, ["0", "0.2", "0.4"]],
     [0.05, ["0", "0.025", "0.05"]],
     [1234, ["0", "1000", "2000"]],
+    // The step floating point puts a hair under half the largest bar (10 ** -5
+    // times 5 is a hair under 5e-5) still counts, so the axis is not doubled.
+    [0.0001, ["0", "0.00005", "0.0001"]],
+    [0.0002, ["0", "0.0001", "0.0002"]],
+    [0.0004, ["0", "0.0002", "0.0004"]],
     [0, ["0", "0.5", "1"]],
     [Number.NaN, ["0", "0.5", "1"]],
     [-3, ["0", "0.5", "1"]],

@@ -81,4 +81,62 @@ describe("commitConfigProblemText", () => {
     expect(text.split("\n")).toHaveLength(2);
     expect(line).toContain("<i>x</i>");
   });
+
+  // Issue #2042: a push with no answer may still be running, and a device the
+  // commit's time limit left unattempted was not configured; neither is "failed".
+  it("never calls a push with no answer failed, and says to check it", () => {
+    expect(
+      commitConfigProblemText([result("fw1", "unknown", "no answer from execution")]),
+    ).toBe(
+      "Topology created, but 1 device config got no answer in time and may have been configured, so check it:\n" +
+        `${I("fw1")}: ${I("no answer from execution")}`,
+    );
+    expect(
+      commitConfigProblemText([result("fw1", "unknown", "a"), result("fw2", "unknown", "b")])!.split(
+        "\n",
+      )[0],
+    ).toBe(
+      "Topology created, but 2 device configs got no answer in time and may have been configured, so check them:",
+    );
+  });
+
+  it("names the devices the time limit left unattempted, but not one with no config", () => {
+    expect(
+      commitConfigProblemText([
+        result("fw2", "skipped", "not attempted: the limit passed first"),
+        result("fw3", "skipped"),
+        result("fw4", "skipped", null),
+      ]),
+    ).toBe(
+      "Topology created, but 1 device config was not attempted before the time limit:\n" +
+        `${I("fw2")}: ${I("not attempted: the limit passed first")}`,
+    );
+    const two = commitConfigProblemText([
+      result("fw2", "skipped", "x"),
+      result("fw3", "skipped", "y"),
+    ])!;
+    expect(two.split("\n")[0]).toBe(
+      "Topology created, but 2 device configs were not attempted before the time limit:",
+    );
+  });
+
+  it("joins every kind present in a fixed order, with the device lines in the same order", () => {
+    expect(
+      commitConfigProblemText([
+        result("s1", "skipped", "late"),
+        result("u1", "unknown", "silent"),
+        result("f1", "failed", "refused"),
+        result("ok", "success"),
+      ]),
+    ).toBe(
+      [
+        "Topology created, but 1 device config failed to apply; " +
+          "1 device config got no answer in time and may have been configured, so check it; " +
+          "1 device config was not attempted before the time limit:",
+        `${I("f1")}: ${I("refused")}`,
+        `${I("u1")}: ${I("silent")}`,
+        `${I("s1")}: ${I("late")}`,
+      ].join("\n"),
+    );
+  });
 });

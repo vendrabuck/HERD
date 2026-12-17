@@ -4,10 +4,12 @@ Cabling answers a cross-reservation port claim with `conflicts`, each naming the
 holding reservation by id. Reservations adds the holder's `owner_name`, `start_time`,
 and `end_time` under the calendar's rule (RES-CAL-1, RES-CAL-3): every holder for an
 admin; for a non-admin, a holder they own or one all of whose devices are visible to
-them, and none of another user's when visibility cannot be read. Nothing cabling sent
-is removed or changed. The cabling call and the visibility lookup are stubbed.
+them, and none of another user's when visibility cannot be read or is empty. Nothing
+cabling sent is removed or changed, and a failure while naming leaves cabling's 409 as it
+was. The cabling call and the visibility lookup are stubbed.
 """
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -167,6 +169,49 @@ async def test_a_user_sees_their_own_holding_reservation_without_a_visibility_lo
         }
     ]
     lookup.assert_not_awaited()
+
+
+async def test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device(scene):
+    """The calendar hides every other user's reservation from a caller whose visible
+    set is empty, a reservation with no devices included (RES-CAL-3)."""
+    empty = await _insert(HOLDER_OWNER_ID, "Pat Lee", [], scene["start"], scene["end"])
+    entry = {"reservation_id": str(empty), "device_id": str(scene["shared"]), "port": "eth2"}
+    named = {
+        **entry,
+        "owner_name": "Pat Lee",
+        "start_time": _iso(scene["start"]),
+        "end_time": _iso(scene["end"]),
+    }
+    with patch(VISIBLE, new=AsyncMock(return_value=set())):
+        resp = await _save(CALLER_ID, "user", _conflict_409(entry), scene["mine"])
+    assert resp.json()["detail"]["conflicts"] == [entry]
+    with patch(VISIBLE, new=AsyncMock(side_effect=VisibleDevicesUnavailable("status 503"))):
+        resp = await _save(CALLER_ID, "user", _conflict_409(entry), scene["mine"])
+    assert resp.json()["detail"]["conflicts"] == [entry]
+    with patch(VISIBLE, new=AsyncMock(return_value={str(scene["shared"])})):
+        resp = await _save(CALLER_ID, "user", _conflict_409(entry), scene["mine"])
+    assert resp.json()["detail"]["conflicts"] == [named]
+
+
+@pytest.mark.parametrize("role", ["user", "admin"])
+async def test_a_failure_while_naming_leaves_cablings_409_as_it_was(scene, role, caplog):
+    """A database error naming the holders must not turn the refusal into a 500, and
+    its text reaches neither the answer nor the log; only its class name is logged."""
+    cabling_detail = {"message": MESSAGE, "conflicts": [_entry(scene)]}
+    with (
+        patch(VISIBLE, new=AsyncMock(return_value={str(scene["shared"]), str(scene["other"])})),
+        patch(
+            "app.routers.reservations.reservations_by_ids",
+            new=AsyncMock(side_effect=RuntimeError("secret-db-text")),
+        ),
+        caplog.at_level(logging.WARNING),
+    ):
+        resp = await _save(CALLER_ID, role, _conflict_409(_entry(scene)), scene["mine"])
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": cabling_detail}
+    assert "secret-db-text" not in resp.text
+    assert "secret-db-text" not in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 @pytest.mark.parametrize(

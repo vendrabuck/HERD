@@ -1491,7 +1491,7 @@ async def _name_port_claim_holders(
     one all of whose devices are visible to them, read through
     `_fetch_visible_device_ids_strict` and asked only when a holder is another
     user's. When that lookup cannot be answered a non-admin sees no other user's
-    holder. A conflict whose
+    holder, and none at all when the caller's visible set is empty. A conflict whose
     `reservation_id` is not a UUID, or names no reservation, is relayed as cabling
     sent it; nothing cabling sent is removed or changed.
     """
@@ -1514,7 +1514,9 @@ async def _name_port_claim_holders(
         holders = {
             rid: h
             for rid, h in holders.items()
-            if h.user_id == user_id or all(d in visible for d in h.device_ids)
+            # An empty visible set sees no other user's holder, even one with no
+            # devices (the calendar's `false()` branch, RES-CAL-3).
+            if h.user_id == user_id or (bool(visible) and all(d in visible for d in h.device_ids))
         }
     named: list[dict] = []
     for conflict in conflicts:
@@ -1559,7 +1561,8 @@ async def save_reservation_fork(
     409 (cross-reservation port conflict, an ARCHIVED fork, or fork_device_not_member
     naming the offending device ids) relays to the user, the port conflict with
     each holder's owner name and window added where the caller may see that booking
-    (`_name_port_claim_holders`, issue #2068).
+    (`_name_port_claim_holders`, issue #2068); a failure while naming leaves cabling's
+    409 as it was, with no holder named.
     """
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
@@ -1590,12 +1593,25 @@ async def save_reservation_fork(
     if resp.status_code == 409:
         detail = _cabling_detail(resp, fallback=None)
         if _is_port_claim_detail(detail):
-            raise HTTPException(
-                status_code=409,
-                detail=await _name_port_claim_holders(
+            try:
+                detail = await _name_port_claim_holders(
                     db, detail, user_id, role, credentials.credentials
-                ),
-            )
+                )
+            except Exception as exc:
+                # Naming is a courtesy on a refusal that already happened: a failure
+                # in it leaves cabling's 409 as it was, with no holder named. Only
+                # the class name is logged.
+                logger.warning(
+                    "port claim holders not named for reservation %s: %s",
+                    reservation_id,
+                    type(exc).__name__,
+                    extra={
+                        "action": "port_claim_holders_unnamed",
+                        "reservation_id": str(reservation_id),
+                        "error_class": type(exc).__name__,
+                    },
+                )
+            raise HTTPException(status_code=409, detail=detail)
 
     # Relay first: this raises the mapped user-facing error on a cabling 4xx/5xx (the
     # ARCHIVED 409, a port-conflict 409, or a 503), so nothing is staged when the save

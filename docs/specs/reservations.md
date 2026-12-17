@@ -1964,13 +1964,16 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   reservation the caller may see under the calendar's rule (RES-CAL-1, RES-CAL-3),
   widened to the caller's own reservations: every one for an admin, and for a non-admin
   one they own or one all of whose devices are in their visible set, read through `_fetch_visible_device_ids_strict`, asked only when a
-  holder is another user's. When that lookup cannot be answered a non-admin gets no other
-  user's holder named; the save is refused all the same. A conflict whose
+  holder is another user's; an empty visible set names no other user's holder, a holder
+  with no devices included. When that lookup cannot be answered a non-admin gets no other
+  user's holder named; the save is refused all the same. Any other failure while naming
+  (a database error, say) leaves cabling's 409 as it was, with no holder named, and logs
+  only the error's class name. A conflict whose
   `reservation_id` is not a UUID or names no reservation, and every other 409, are relayed
   as cabling sent them (issue #2068). What this adds to a non-admin is what the calendar
   already shows them of the same booking. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`) \
-  Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
+  Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
 
 **Out of scope.** Fork contents, save reconcile, port claims, version history, restore
 semantics, and the wiring ledgers are cabling's and execution's (`topology.md`,

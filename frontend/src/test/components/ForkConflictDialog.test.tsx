@@ -219,6 +219,22 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
     expect(container.ownerDocument.querySelector("b")).toBeNull();
   });
 
+  it.each([[""], ["   "]])(
+    "treats an owner name of %j as not named",
+    async (blank) => {
+      const unnamed: ForkConflictDetail = {
+        conflicts: [{ ...NAMED.conflicts[0], owner_name: blank }],
+      };
+      setRole("user");
+      const user = renderDialog(<ForkConflictDialog open detail={unnamed} onClose={vi.fn()} />);
+      expect(screen.getByTestId("conflict-holder").textContent).toBe(HIDDEN_HOLDER_TEXT);
+      user.unmount();
+      setRole("admin");
+      renderDialog(<ForkConflictDialog open detail={unnamed} onClose={vi.fn()} />);
+      expect(screen.getByTestId("conflict-holder").textContent).toBe("held by reservation 7b20d4aa");
+    },
+  );
+
   it("asks nothing while the dialog is closed", async () => {
     renderDialog(<ForkConflictDialog open={false} detail={NAMED} onClose={vi.fn()} />);
     await new Promise((r) => setTimeout(r, 50));

@@ -20,7 +20,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
 import { LoadError } from "@/components/ui/LoadError";
-import { NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
+import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
 import toast from "react-hot-toast";
 
 import { useQueryClient } from "@tanstack/react-query";
@@ -2182,7 +2182,8 @@ function TopologyEditorInner() {
   // Issue #2067: a failed fork read in live edit renders no canvas, no live
   // edit bar, and no editing chip, only the reason and the way back. A
   // reservation that ended without a fork (cancelled before it started, say)
-  // has no as-built record; any other failure is a load error with Retry.
+  // has no as-built record; one that has not started yet, and any other
+  // failure, is a load error with Retry.
   if (isLiveEdit && !fork && forkError) {
     const failure = forkLoadFailure(forkError, liveReservation, reservationStatus === "loading");
     if (failure !== "waiting") {
@@ -2193,12 +2194,17 @@ function TopologyEditorInner() {
               {NO_AS_BUILT_RECORD_TEXT}
             </p>
           ) : (
-            <LoadError
-              what="this reservation's topology"
-              error={forkError}
-              onRetry={() => void refetchFork()}
-              retrying={forkFetching}
-            />
+            <>
+              {failure === "not-started" && (
+                <p className="text-sm text-gray-700">{NOT_STARTED_TEXT}</p>
+              )}
+              <LoadError
+                what="this reservation's topology"
+                error={forkError}
+                onRetry={() => void refetchFork()}
+                retrying={forkFetching}
+              />
+            </>
           )}
           <button
             onClick={() => navigate("/reservations")}
