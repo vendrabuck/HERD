@@ -53,10 +53,13 @@ from app.models.topology import Topology, TopologyVersion
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import require_readable_canvas
 from app.services.fork_save_service import (
+    PATH_CHOICE_ATTEMPTS,
+    RestartPathChoice,
     WireSpec,
     assert_endpoints_are_members,
-    assert_no_port_claims,
+    check_claims_after_choice,
     l3_row_from_spec,
+    load_fork_path_inputs,
     lock_port_claims,
     resolve_canvas_wiring,
 )
@@ -213,10 +216,24 @@ async def create_fork(
     # ADR 0014 phase 1 (issue #34), R4: tolerant parse, no gate, no inventory call.
     intended_routes = parse_l3_intent_tolerant(forked_canvas)
 
-    specs = (await resolve_canvas_wiring(db, forked_canvas)).specs
     fork_id = uuid.uuid4()
-    await lock_port_claims(db, specs)
-    await assert_no_port_claims(db, fork_id, specs)
+    # BB-PATH-1 and BB-PATH-5: path choice goes around the ports other active forks
+    # hold; when the claim check then refuses a port path choice did not see held
+    # (another fork took it in between), the transaction is rolled back, which frees
+    # the locks, and path choice runs again, at most PATH_CHOICE_ATTEMPTS times.
+    for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
+        graph, path_context = await load_fork_path_inputs(db, fork_id, forked_canvas)
+        specs = (
+            await resolve_canvas_wiring(db, forked_canvas, graph=graph, context=path_context)
+        ).specs
+        await lock_port_claims(db, specs)
+        try:
+            await check_claims_after_choice(db, fork_id, specs, path_context)
+            break
+        except RestartPathChoice as restart:
+            await db.rollback()
+            if attempt == PATH_CHOICE_ATTEMPTS:
+                raise restart.refusal from None
 
     fork = ReservationFork(
         id=fork_id,

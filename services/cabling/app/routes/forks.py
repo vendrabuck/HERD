@@ -64,10 +64,13 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_save_service import (
+    PATH_CHOICE_ATTEMPTS,
+    RestartPathChoice,
     WireSpec,
     assert_endpoints_are_members,
     gate_l3_intent,
     l3_intent_changed,
+    load_fork_path_inputs,
     prune_fork_devices,
     resolve_canvas_wiring,
     save_fork,
@@ -836,37 +839,57 @@ async def save_fork_internal(
         )
     intended_routes = merge_candidates_by_device(candidates)
 
-    wiring_resolution = await resolve_canvas_wiring(db, stripped_canvas)
-
-    validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
-    if intended_routes:
-        existing_l3_rows = (
-            (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork.id)))
-            .scalars()
-            .all()
+    # BB-PATH-5: path choice, the routing check, and the locked reconcile run again,
+    # from path choice, when the reconcile finds that what path choice read changed
+    # before the claim check (``RestartPathChoice``), at most PATH_CHOICE_ATTEMPTS
+    # times; the routing check always runs before the fork row lock.
+    for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
+        graph, path_context = await load_fork_path_inputs(db, fork.id, stripped_canvas)
+        wiring_resolution = await resolve_canvas_wiring(
+            db, stripped_canvas, graph=graph, context=path_context
         )
-        if l3_intent_changed(existing_l3_rows, intended_routes):
-            touched_devices = touched_devices_from_specs(wiring_resolution.specs)
-            validated_config_version_ids = await gate_l3_intent(
-                candidates,
-                touched_devices,
-                wired_ports_from_specs(wiring_resolution.specs),
+
+        validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
+        if intended_routes:
+            existing_l3_rows = (
+                (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork.id)))
+                .scalars()
+                .all()
             )
+            if l3_intent_changed(existing_l3_rows, intended_routes):
+                touched_devices = touched_devices_from_specs(wiring_resolution.specs)
+                validated_config_version_ids = await gate_l3_intent(
+                    candidates,
+                    touched_devices,
+                    wired_ports_from_specs(wiring_resolution.specs),
+                )
 
-    fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+        fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
+        if fork.status == ForkStatus_ARCHIVED:
+            raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
 
-    result = await save_fork(
-        db,
-        fork,
-        canvas_data=stripped_canvas,
-        member_device_ids=member_device_ids,
-        wiring_resolution=wiring_resolution,
-        intended_routes=intended_routes,
-        validated_config_version_ids=validated_config_version_ids,
-        created_by=body.created_by or "system",
-    )
+        try:
+            result = await save_fork(
+                db,
+                fork,
+                canvas_data=stripped_canvas,
+                member_device_ids=member_device_ids,
+                wiring_resolution=wiring_resolution,
+                intended_routes=intended_routes,
+                validated_config_version_ids=validated_config_version_ids,
+                created_by=body.created_by or "system",
+                context=path_context,
+            )
+            break
+        except RestartPathChoice as restart:
+            await db.rollback()
+            if attempt == PATH_CHOICE_ATTEMPTS:
+                raise restart.refusal from None
+            fork = await _load_fork(db, reservation_id, refresh=True)
+            if fork.status == ForkStatus_ARCHIVED:
+                raise HTTPException(
+                    status_code=409, detail="Fork is archived and cannot be edited"
+                ) from None
 
     return ForkSaveResponse(
         fork_id=result.fork_id,

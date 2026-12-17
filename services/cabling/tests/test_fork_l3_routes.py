@@ -957,9 +957,9 @@ async def test_save_route_resolves_canvas_wiring_exactly_once(client):
     call_count = {"n": 0}
     real_resolve = resolve_canvas_wiring
 
-    async def _counting_resolve(db, canvas_data):
+    async def _counting_resolve(db, canvas_data, **kwargs):
         call_count["n"] += 1
-        return await real_resolve(db, canvas_data)
+        return await real_resolve(db, canvas_data, **kwargs)
 
     with (
         patch("app.routes.forks.resolve_canvas_wiring", new=_counting_resolve),

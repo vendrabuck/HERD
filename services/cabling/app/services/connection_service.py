@@ -7,9 +7,10 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.connection import Connection
+from app.models.connection import SHARING_SHARED, Connection
 from app.schemas.connection import ConnectionBulkReport, ConnectionBulkRowResult, ConnectionCreate
 from app.services.device_group_guard import DeviceNotFoundError, fetch_device_group_ids
+from app.services.link_sharing import apply_sharing
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ _DEVICE_NOT_FOUND = _NotFoundMarker()
 # batch of many rows sharing a small set of devices pay for each device's
 # inventory lookup once instead of once per row. See create_connections_bulk.
 GroupCache = dict[uuid.UUID, set[str] | None | _NotFoundMarker]
+
+BULK_SHARED_REFUSAL = "A shared connection cannot be created in bulk; create it on its own"
 
 
 async def _cached_fetch_group_ids(
@@ -191,6 +194,7 @@ def _build_connection(body: ConnectionCreate, created_by: str) -> Connection:
         port_b=body.port_b,
         connection_type=body.connection_type,
         notes=body.notes,
+        sharing=body.sharing,
         created_by=created_by,
     )
 
@@ -201,9 +205,19 @@ async def create_connection(
     created_by: str,
     bearer_token: str | None = None,
 ) -> Connection:
+    """Create one connection. A `shared` create (BB-SHARE-2) is flushed, then its
+    chain is checked and made shared in the same transaction by
+    ``link_sharing.apply_sharing``; a refusal rolls the new row back with it."""
     await _validate_connection_row(body, bearer_token)
     conn = _build_connection(body, created_by)
     db.add(conn)
+    if body.sharing == SHARING_SHARED:
+        await db.flush()
+        try:
+            await apply_sharing(db, conn, SHARING_SHARED, created_by, creating=True)
+        except BaseException:
+            await db.rollback()
+            raise
     await db.commit()
     await db.refresh(conn)
     return conn
@@ -252,6 +266,11 @@ async def create_connections_bulk(
     outcomes: list[tuple[int, str, Connection | None, str | None]] = []
     pending: list[Connection] = []
     for index, item in enumerate(items):
+        if item.sharing == SHARING_SHARED:
+            # BB-SHARE-2 acts on a whole chain and calls execution; it is one
+            # connection at a time, through POST /connections.
+            outcomes.append((index, "rejected", None, BULK_SHARED_REFUSAL))
+            continue
         try:
             await _validate_connection_row(item, bearer_token, group_cache)
         except HTTPException as exc:

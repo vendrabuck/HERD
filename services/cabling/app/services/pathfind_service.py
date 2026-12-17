@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from collections import deque
+from collections.abc import Callable
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -294,3 +295,79 @@ def _enumerate_paths(
             stack.append((prev_id, new_trail))
 
     return paths
+
+
+# The test a resolver passes to ``choose_path``: True excludes the cable that leaves
+# the first device on the first port and enters the second on the second.
+CableFilter = Callable[[uuid.UUID, str, uuid.UUID, str], bool]
+
+
+def choose_path(
+    graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]],
+    source_id: uuid.UUID,
+    target_id: uuid.UUID,
+    *,
+    source_port: str | None = None,
+    target_port: str | None = None,
+    excluded: CableFilter | None = None,
+) -> list[PathHop] | None:
+    """The one shortest path a fork wires for a link, or None when there is none
+    (BB-PATH-4).
+
+    The path set is the one ``find_all_shortest_paths`` searches: it leaves
+    ``source_id`` on ``source_port`` and enters ``target_id`` on ``target_port``
+    when they are given, never passes through either end, and uses no cable
+    ``excluded`` rejects. Among the shortest such paths the choice is fixed: at each
+    step, from the source on, the cable taken is the one with the smallest
+    ``(port it leaves on, port it enters on, text of the next device id)`` that still
+    lies on a shortest path, so one database state always gives one answer whatever
+    order the rows were read in. One breadth-first search back from the target and
+    one walk forward: O(devices + cables).
+    """
+    if source_id == target_id:
+        return [PathHop(device_id=source_id)]
+    if source_id not in graph:
+        return None
+
+    def usable(u: uuid.UUID, lp: str, v: uuid.UUID, rp: str) -> bool:
+        if u == target_id or v == source_id:
+            return False
+        if u == source_id and source_port is not None and lp != source_port:
+            return False
+        if v == target_id and target_port is not None and rp != target_port:
+            return False
+        return not (excluded is not None and excluded(u, lp, v, rp))
+
+    to_target: dict[uuid.UUID, int] = {target_id: 0}
+    queue: deque[uuid.UUID] = deque([target_id])
+    while queue:
+        current = queue.popleft()
+        if current == source_id:
+            continue
+        for neighbor, local_port, remote_port in graph.get(current, []):
+            # The cable leaves `neighbor` on remote_port and enters `current` on local_port.
+            if neighbor in to_target or not usable(neighbor, remote_port, current, local_port):
+                continue
+            to_target[neighbor] = to_target[current] + 1
+            queue.append(neighbor)
+    if source_id not in to_target:
+        return None
+
+    hops: list[PathHop] = []
+    current, port_in = source_id, None
+    while current != target_id:
+        step = to_target[current] - 1
+        best: tuple[str, str, str, uuid.UUID] | None = None
+        for neighbor, local_port, remote_port in graph.get(current, []):
+            if to_target.get(neighbor) != step:
+                continue
+            if not usable(current, local_port, neighbor, remote_port):
+                continue
+            candidate = (local_port, remote_port, str(neighbor), neighbor)
+            if best is None or candidate[:3] < best[:3]:
+                best = candidate
+        assert best is not None  # a node at distance d > 0 has a usable step to d - 1
+        hops.append(PathHop(device_id=current, port_in=port_in, port_out=best[0]))
+        current, port_in = best[3], best[1]
+    hops.append(PathHop(device_id=target_id, port_in=port_in, port_out=None))
+    return hops
