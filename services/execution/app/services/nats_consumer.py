@@ -4325,8 +4325,10 @@ async def _reconcile_l2_memberships(
     # remove_from_vlan against, and a nil allocation proves the build never reached
     # the driver, so such rows flip RELEASED directly with no driver call. Issue #2092:
     # at that step, under the row's lock and before the park, a row whose number a live
-    # membership holds on its port is neither parked nor removed
-    # (park_stale_l2_build_unless_number_held, the teardown's own-number check).
+    # membership holds on its port is never removed: under no live claim it is released
+    # with no driver call, and under a retry's live build claim it is parked with that
+    # claim cleared (park_stale_l2_build_unless_number_held, the teardown's own-number
+    # check).
     stale_by_id: dict[uuid.UUID, tuple] = {}
 
     async def _park_unless_number_held(db, row_id, reason, *, hold=None):

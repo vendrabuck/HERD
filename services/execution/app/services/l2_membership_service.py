@@ -1484,14 +1484,15 @@ async def park_stale_l2_build_unless_number_held(
       and when it holds the row goes to `park_stale_l2_build` (in the same transaction,
       which still holds the lock) and None is answered whatever the park answers. A row
       still intended ACTIVE (a build retry's claim) is then parked FAILED intended
-      RELEASED under WIRING_STALE_BUILD_REASON, attempts 0, its claim cleared and no
-      hold written, exactly as when no membership holds the number, but no removal is
-      driven. The release-direction retry later settles the parked row by
-      WIRE-LEDGER-16 (another reservation's ACTIVE row on the port: released with no
-      driver call). The build in flight finds its failure write refused (the claim it
-      wrote is gone), and its success flip either loses to the reservation-wide release
-      of its allocation, so its add is undone, its live-holder check first, or, when the
-      allocation it used has other members, lands (the #1481 limit). A row already
+      RELEASED under `reason`, attempts 0, its claim cleared and no hold written,
+      exactly as when no membership holds the number, but no removal is driven. The
+      release-direction retry later settles the parked row by WIRE-LEDGER-16 (another
+      reservation's ACTIVE row on the port: released with no driver call). The build
+      in flight finds its failure write refused (the claim it wrote is gone). Its
+      success flip loses to the reconcile's reservation-wide release of the allocation
+      it used, and its add is undone, its live-holder check first; when that allocation
+      is kept (an ACTIVE member on it, or another pending join of the reservation), the
+      flip lands instead and records the row ACTIVE (the #1481 limit). A row already
       intended RELEASED (a release retry's claim) is left as it is, nothing written.
 
     Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`
