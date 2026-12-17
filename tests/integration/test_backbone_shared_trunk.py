@@ -298,7 +298,7 @@ async def _make_exclusive(client, connection_id: str, *, timeout: float = 20.0) 
 
 @pytest.mark.parametrize("shape", ["direct", "patch-panel"])
 async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
-    request, admin_client, fresh_devices, backbone_switch_template, shape
+    admin_client, fresh_devices, backbone_switch_template, patch_panel_template, shape
 ):
     nats_err = await probe_nats()
     if nats_err:
@@ -308,8 +308,7 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
     s2 = await _create_switch(admin_client, backbone_switch_template["id"])
     panel = None
     if shape == "patch-panel":
-        panel_template = request.getfixturevalue("patch_panel_template")
-        panel = await _create_switch(admin_client, panel_template["id"])
+        panel = await _create_switch(admin_client, patch_panel_template["id"])
     switches = {s1["id"], s2["id"]}
     connections: list[dict] = []
     trunk_ids: list[str] = []
