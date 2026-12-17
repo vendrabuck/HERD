@@ -92,6 +92,11 @@ def test_no_warning_when_anthropic_key_blank(monkeypatch, caplog):
         ("reservation_start_grace_seconds", -1),
         ("reservation_max_duration_seconds", -1),
         ("reservation_max_start_ahead_seconds", -1),
+        # Issues #2034 and #2042: a bound of 0 would refuse every request outright.
+        ("ai_structured_call_timeout_s", 0),
+        ("ai_structured_deadline_s", 0),
+        ("ai_commit_config_deadline_s", 0),
+        ("ai_structured_call_timeout_s", -1),
     ],
 )
 def test_generation_and_resolver_knobs_out_of_range_are_refused(field, bad_value):
@@ -111,6 +116,9 @@ def test_generation_and_resolver_knobs_out_of_range_are_refused(field, bad_value
         ("reservation_start_grace_seconds", 0),
         ("reservation_max_duration_seconds", 0),
         ("reservation_max_start_ahead_seconds", 0),
+        ("ai_structured_call_timeout_s", 0.001),
+        ("ai_structured_deadline_s", 0.001),
+        ("ai_commit_config_deadline_s", 0.001),
     ],
 )
 def test_generation_and_resolver_knobs_accept_their_bounds(field, edge_value):
