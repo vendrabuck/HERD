@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import toast from "react-hot-toast";
 import {
   downloadUtilizationCsv,
   useUtilizationReport,
@@ -23,6 +24,10 @@ import { isUnclassifiedCategory, purposeCategoryLabel } from "@/lib/purposeCateg
 import { csvSafeCell } from "@/lib/csvSafety";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { errorDetail } from "@/lib/errors";
+
+/** The toast of a failed CSV download whose answer names no reason (issue #2065). */
+export const CSV_DOWNLOAD_FAILED_TEXT = "Could not download the CSV.";
 
 function triggerCsvDownload(filename: string, body: string): void {
   const blob = new Blob([body], { type: "text/csv;charset=utf-8" });
@@ -150,12 +155,21 @@ export function ReportingPage() {
 
   const canDownload = Boolean(report.data) && windowValid && !report.isLoading;
 
+  // A failed download says so (issue #2065): the server's detail when its
+  // answer carries one (a 503 when a lookup it needs failed, a 422 for a bad
+  // window), else a fixed sentence, and no file is saved.
   const handleServerCsv = async (section: UtilizationCsvSection) => {
-    const { filename, body } = await downloadUtilizationCsv(
-      { start: toIso(window.start), end: toIso(window.end) },
-      section,
-    );
-    triggerCsvDownload(filename, body);
+    let download: { filename: string; body: string };
+    try {
+      download = await downloadUtilizationCsv(
+        { start: toIso(window.start), end: toIso(window.end) },
+        section,
+      );
+    } catch (err) {
+      toast.error(errorDetail(err, CSV_DOWNLOAD_FAILED_TEXT));
+      return;
+    }
+    triggerCsvDownload(download.filename, download.body);
   };
 
   const handleTemplateCsv = () => {

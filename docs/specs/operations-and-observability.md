@@ -2795,6 +2795,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   section writes the header alone. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`, `test_a_report_without_the_section_writes_the_header_alone`, `test_the_csv_route_serves_the_activity_section`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
+- **OPS-REPORT-23.** A server CSV download that fails saves no file and shows an error
+  toast (issue #2065): the server's `detail` through `errorDetail` when the error answer is a
+  JSON object that carries one, else `Could not download the CSV.`, the same sentence for
+  an answer that is not JSON and for a request that got no answer. The download reads a
+  success as text whatever it holds and parses an error status's body as JSON only when it
+  is a JSON object. \
+  Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `CSV_DOWNLOAD_FAILED_TEXT`); `frontend/src/api/reporting.ts` (`downloadUtilizationCsv`, `csvResponseBody`) \
+  Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`toasts the server's string detail of a 503`, `toasts a 422 list as field and message`, `toasts the fixed sentence when the error answer is not JSON`, `toasts the fixed sentence when no answer arrives`, `keeps a successful CSV answer as text, even one that reads as JSON, and parses only an error answer (issue #2065)`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 

@@ -32,8 +32,10 @@ vi.mock("@/stores/authStore", () => {
   return { useAuthStore };
 });
 
+import toast from "react-hot-toast";
 import { server } from "../mocks/server";
-import { ReportingPage } from "@/pages/ReportingPage";
+import { CSV_DOWNLOAD_FAILED_TEXT, ReportingPage } from "@/pages/ReportingPage";
+import { csvResponseBody } from "@/api/reporting";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -438,6 +440,70 @@ describe("ReportingPage", () => {
     const fleetCard = fleetHeading.closest("div")?.parentElement as HTMLElement;
     fireEvent.click(within(fleetCard).getByRole("button", { name: "Download CSV" }));
     await waitFor(() => expect(requestedSections).toEqual(["user", "device", "fleet"]));
+  });
+
+  // Issue #2065: a failed download says so, with the server's detail when its
+  // answer carries one, and saves no file.
+  describe("a failed server CSV download (issue #2065)", () => {
+    async function clickFleetCsv(csvAnswer: () => Response) {
+      server.use(
+        http.get("/api/reservations/reports/utilization", () => HttpResponse.json(REPORT)),
+        http.get("/api/reservations/reports/utilization.csv", csvAnswer),
+      );
+      const toastError = vi.spyOn(toast, "error").mockImplementation(() => "t");
+      const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-url");
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      renderWithProviders(<ReportingPage />);
+      const fleetCard = (await screen.findByText("Fleet Utilization")).closest("div")
+        ?.parentElement as HTMLElement;
+      const button = within(fleetCard).getByRole("button", { name: "Download CSV" });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(clickSpy).not.toHaveBeenCalled();
+      return toastError.mock.calls[0][0];
+    }
+
+    it("toasts the server's string detail of a 503", async () => {
+      const text = await clickFleetCsv(() =>
+        HttpResponse.json({ detail: "Fleet lookup is unavailable" }, { status: 503 }),
+      );
+      expect(text).toBe("Fleet lookup is unavailable");
+    });
+
+    it("toasts a 422 list as field and message", async () => {
+      const text = await clickFleetCsv(() =>
+        HttpResponse.json(
+          { detail: [{ loc: ["query", "end"], msg: "end must be after start", type: "value_error" }] },
+          { status: 422 },
+        ),
+      );
+      expect(text).toBe("end: end must be after start");
+    });
+
+    it("toasts the fixed sentence when the error answer is not JSON", async () => {
+      const text = await clickFleetCsv(
+        () => new HttpResponse("Bad Gateway", { status: 502, headers: { "content-type": "text/plain" } }),
+      );
+      expect(text).toBe(CSV_DOWNLOAD_FAILED_TEXT);
+      expect(CSV_DOWNLOAD_FAILED_TEXT).toBe("Could not download the CSV.");
+    });
+
+    it("toasts the fixed sentence when no answer arrives", async () => {
+      const text = await clickFleetCsv(() => HttpResponse.error());
+      expect(text).toBe("Could not download the CSV.");
+    });
+  });
+
+  it("keeps a successful CSV answer as text, even one that reads as JSON, and parses only an error answer (issue #2065)", () => {
+    expect(csvResponseBody('{"detail":"x"}', {}, 200)).toBe('{"detail":"x"}');
+    expect(csvResponseBody("a,b\n", {}, 200)).toBe("a,b\n");
+    expect(csvResponseBody('{"detail":"x"}', {}, 503)).toEqual({ detail: "x" });
+    expect(csvResponseBody("[1,2]", {}, 500)).toBe("[1,2]");
+    expect(csvResponseBody("null", {}, 500)).toBe("null");
+    expect(csvResponseBody("not json", {}, 500)).toBe("not json");
+    expect(csvResponseBody('{"detail":"x"}', {}, undefined)).toBe('{"detail":"x"}');
   });
 
   it("downloads a client-built by-template CSV with escaped cells, sorted by hours desc", async () => {

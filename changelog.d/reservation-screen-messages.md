@@ -1,1 +1,2 @@
 - Fixed: the reservation dialog offers the AI Assistant tab only on a reservation the viewer owns, since the assistant answers no one else; before, an admin or a calendar viewer on someone else's reservation got Reservation not found on every question (#2064).
+- Fixed: a failed CSV download on the Utilization Report now shows an error toast with the server's reason, or Could not download the CSV. when there is none, where it showed nothing (#2065).
