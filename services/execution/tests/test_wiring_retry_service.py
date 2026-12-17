@@ -771,6 +771,7 @@ async def test_loop_ends_on_a_cancellation_raised_inside_the_lag_sweep():
 
     async def fake_sleep(d):
         sleeps.append(d)
+        raise AssertionError("the loop slept instead of ending on the cancellation")
 
     with (
         patch(

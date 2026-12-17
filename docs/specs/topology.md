@@ -1205,10 +1205,12 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
   (forks created at the same instant by fork id ascending, issue #1589), with each
-  fork's latest version number (0 when none), `limit` 1 to 1000 (default 200), and the
-  total. \
-  Enforced in: `services/cabling/app/routes/forks.py` (`list_active_forks_internal`) \
-  Pinned by: `services/cabling/tests/test_forks.py` (`test_list_active_forks_excludes_archived`, `test_list_active_forks_pagination`, `test_list_active_forks_reports_latest_fork_version`, `test_list_active_forks_empty`); `services/cabling/tests/test_list_order_tiebreak.py` (`test_active_fork_listing_breaks_created_at_ties_by_id`)
+  fork's latest version number (0 when none) and `latest_saved_at`, the latest
+  `created_at` among its versions (null when it has none; issue #2107, read by
+  execution's wiring lag sweep, `provisioning-and-wiring.md` WIRE-LAG-1), `limit` 1 to
+  1000 (default 200), and the total. \
+  Enforced in: `services/cabling/app/routes/forks.py` (`list_active_forks_internal`); `services/cabling/app/schemas/fork.py` (`ActiveForkEntry`) \
+  Pinned by: `services/cabling/tests/test_forks.py` (`test_list_active_forks_excludes_archived`, `test_list_active_forks_pagination`, `test_list_active_forks_reports_latest_fork_version`, `test_list_active_forks_empty`); `services/cabling/tests/test_list_order_tiebreak.py` (`test_active_fork_listing_breaks_created_at_ties_by_id`); `services/cabling/tests/test_route_handlers_direct.py` (`test_list_active_forks_handler_reports_when_each_forks_newest_version_was_stored`)
 - **TOPO-BYDEV-1.** The by-device lookup answers the reservation ids, distinct and
   sorted, of every non-archived fork with a wire naming the device at either end and any
   layer, transit hops included; an unknown device answers empty, not 404. \

@@ -41,7 +41,11 @@ from app.services.nats_consumer import (
     handle_wiring_changed,
     process_reservation_message,
 )
-from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
+from app.services.wiring.upstream import (
+    PermanentEventError,
+    ProtectedPortsUnavailable,
+    TransientUpstreamError,
+)
 from app.services.wiring_lag_sweep import (
     LAG_RECONCILES_PER_TICK,
     AppliedState,
@@ -539,13 +543,26 @@ class _FailsThenAnswers:
         return self.wires
 
 
-def _reader(fork_intents):
+def _reader(fork_intents, protected_ports=None):
     return StubUpstreamReader(
         devices=lambda d: DEVICES.get(str(d)),
         templates=always(TEMPLATE),
         fork_intents=fork_intents,
-        protected_ports=always(()),
+        protected_ports=protected_ports or always(()),
     )
+
+
+class _ProtectedPortsDown:
+    """The protected-port read (WIRE-PROT-2's trigger): fails while `down`, then
+    answers nothing protected. The stub asks this table once per device of a read."""
+
+    def __init__(self):
+        self.down = True
+
+    def __call__(self, _device_id):
+        if self.down:
+            return ProtectedPortsUnavailable("list protected ports: upstream 404")
+        return ()
 
 
 def _driver_stack(calls):
@@ -578,7 +595,10 @@ async def _l1_rows():
     return sorted((str(r.switch_device_id), r.status) for r in rows)
 
 
-async def test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answers(caplog):
+@pytest.mark.parametrize("failing_read", ["fork", "protected_ports"])
+async def test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answers(
+    caplog, failing_read
+):
     sessions = _Sessions()
     calls: list[tuple[str, str]] = []
     with _driver_stack(calls):
@@ -589,10 +609,16 @@ async def test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answ
         )
     assert await _l1_rows() == sorted([(SW, "ACTIVE"), (SW_B, "ACTIVE")])
 
-    # The save that removes e2: cabling stored version 2, and every read of the fork
-    # fails five times. The consumer nacks deliveries 1 to 4 and dead-letters the 5th.
-    fork = _FailsThenAnswers(5, KEPT)
-    reader = _reader(fork)
+    # The save that removes e2: cabling stored version 2, and the failing read (the
+    # fork, or the protected ports right after it) fails five times. The consumer
+    # nacks deliveries 1 to 4 and dead-letters the 5th.
+    if failing_read == "fork":
+        fork = _FailsThenAnswers(5, KEPT)
+        reader = _reader(fork)
+    else:
+        fork = _FailsThenAnswers(0, KEPT)
+        protected = _ProtectedPortsDown()
+        reader = _reader(fork, protected)
     event = {
         "event": "reservation.wiring_changed",
         "reservation_id": RES_ID,
@@ -620,6 +646,9 @@ async def test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answ
     js.publish.assert_awaited_once()
     assert calls == []
     assert await _l1_rows() == sorted([(SW, "ACTIVE"), (SW_B, "ACTIVE")]), "the link stays"
+    if failing_read == "protected_ports":
+        assert len(reader.reads_of("protected_ports")) == 5, "five failed reads"
+        protected.down = False
 
     upstream = _Upstream([_entry(RES_ID, 2, OLD)])
     memory = LagSweepMemory()
@@ -642,7 +671,7 @@ async def test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answ
     assert [r.action for r in caplog.records if r.name == wiring_lag_sweep.__name__] == [
         "wiring_lag_reconciled"
     ]
-    assert fork.reads == 6, "five failed reads, then the sweep's one answered read"
+    assert fork.reads == 6, "five reads by the consumer, then the sweep's one"
 
     # The next tick finds nothing owed and drives nothing.
     calls.clear()
