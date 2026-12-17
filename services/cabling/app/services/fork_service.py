@@ -5,10 +5,10 @@ See docs/design/0001-editable-reservation-topologies.md (Decision 2 contract #1,
 Decision 3 pin, and open risk #1 on snapshot scope).
 
 The connection-snapshot scope follows the design's recommended rule (open risk #1):
-seed fork_connections from the parent canvas EDGES resolved to physical paths via
-find_all_shortest_paths, NOT the whole global connection graph. For each committed
-(non-proposal) canvas edge between two resolvable devices, we pick the first
-shortest path and record each physical hop as an L1 fork_connection carrying its
+seed fork_connections from the parent canvas EDGES resolved to physical paths, NOT
+the whole global connection graph. For each committed (non-proposal) canvas edge
+between two resolvable devices, path choice (``resolve_canvas_wiring`` with the new
+fork's ``ForkPathContext``, ADR 0019 phase 1) picks one shortest path and records each physical hop as an L1 fork_connection carrying its
 backing physical connection id. Edges with no path are skipped (the booking is
 already gated on connectivity by validate/internal at create time); they leave no
 wire, exactly as an unreachable physical route would.

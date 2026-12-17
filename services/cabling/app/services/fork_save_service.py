@@ -67,7 +67,7 @@ import asyncio
 import heapq
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
@@ -282,14 +282,9 @@ class ForkPathContext:
     held: frozenset[tuple[uuid.UUID, str]]
     old_identities: frozenset[tuple]
     old_rows: tuple[tuple[uuid.UUID, str, uuid.UUID, str, str | None], ...] = ()
-    previous_links: dict[tuple, frozenset[str]] = None  # type: ignore[assignment]
-    device_types: dict[uuid.UUID, str | None] = None  # type: ignore[assignment]
-    layer1_cables: set[tuple] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        self.previous_links = self.previous_links or {}
-        self.device_types = self.device_types or {}
-        self.layer1_cables = self.layer1_cables or set()
+    previous_links: dict[tuple, frozenset[str]] = field(default_factory=dict)
+    device_types: dict[uuid.UUID, str | None] = field(default_factory=dict)
+    layer1_cables: set[tuple] = field(default_factory=set)
 
     def kept_path(self, info: tuple, phys_index: dict) -> list[PathHop] | None:
         """The path the fork wires for this edge's link today, when the link was in the
@@ -526,7 +521,8 @@ async def resolve_canvas_wiring(
 
     The shared resolver behind both fork-on-activation snapshotting and save-reconcile
     (issue #25 P3a). For each committed (non-proposal) canvas edge between two
-    resolvable devices it picks a shortest physical path and records every hop as an L1
+    resolvable devices it picks one shortest physical path (``choose_path``, a fixed
+    order among equal paths, BB-PATH-4) and records every hop as an L1
     WireSpec carrying its backing physical connection id. Multi-hop paths (an
     off-canvas patch panel between the endpoints) yield one WireSpec per cable, and two
     edges sharing a hop de-duplicate on the path-orientation key so the same cable is
@@ -548,6 +544,14 @@ async def resolve_canvas_wiring(
     name it; an unconstrained edge with no path is not listed there (validation
     reports it as ``no_path``). Layer is deliberately not read from the canvas here;
     see the module docstring.
+
+    ``context`` (ADR 0019 phase 1) is the fork's ``ForkPathContext`` when a fork is
+    saved or activated: links the fork already wires keep their path (BB-PATH-2), new
+    links go around the exclusive ports other active forks hold (BB-PATH-1) and, within
+    the fork, around a Layer 1 cable another device pair uses (BB-PATH-3). Without it
+    (validation) only the fixed order applies, so validation stays blind to claims;
+    all its choices are made in one worker-thread hop. A BB-PATH-3 type read that
+    inventory cannot answer is 503 ``DEVICE_TYPES_UNAVAILABLE_DETAIL``.
 
     Network element edges (ADR 0012 phase 1, issue #22): every edge is classified via
     the shared ``classify_element_edge`` helper BEFORE the generic unresolvable-endpoint
