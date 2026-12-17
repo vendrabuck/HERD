@@ -1,0 +1,21 @@
+# The right end of the header as user2 sees it (user-notifications.html, "The bell"):
+# the help icon, the bell with its unread count, Settings, the account's name, and
+# Logout. Needs `make seed-manual`, whose bookings for user2 leave unread
+# notifications; the count changes between captures and the caption quotes none.
+alt = "The right end of the HERD header: the help icon, the notifications bell with a red unread count, the Settings link, the account's name, and Logout."
+user = "user2"
+route = "/reservations"
+clip = 'div:has(> a[href="/settings"])'
+viewport = [1280, 600]
+margin = [0, 16, 52, 24]
+css = "main { visibility: hidden; }"
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Notifications" s]'
+side = "b"
+
+[[pins]]
+n = 2
+selector = 'role=link[name="Settings" s]'
+side = "b"
