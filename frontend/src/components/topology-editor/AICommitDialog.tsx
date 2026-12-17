@@ -10,6 +10,8 @@ import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { commitConfigProblemText } from "@/lib/aiCommitConfigToast";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { defaultWindowInputs, toLocalInputValue } from "@/lib/localDateTimeInput";
 import type {
   AICommitRequest,
@@ -147,13 +149,12 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
 
     try {
       const result = await commit.mutateAsync(req);
-      const failed = result.config_results.filter((r) => r.status === "failed");
-      if (failed.length > 0) {
-        toast.error(
-          `Topology created, but ${failed.length} device config${
-            failed.length === 1 ? "" : "s"
-          } failed to apply`,
-        );
+      // Issue #2066: name each device whose config did not apply, by its
+      // proposal role, with the reason the commit's answer gives. The dialog
+      // closes and the editor moves on, so the toast stays until dismissed.
+      const problemText = commitConfigProblemText(result.config_results);
+      if (problemText !== null) {
+        toastErrorUntilDismissed(problemText, { className: BREAK_ANYWHERE_CLASS });
       } else {
         toast.success("Topology and reservation created");
       }
