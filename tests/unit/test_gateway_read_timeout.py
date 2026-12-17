@@ -1,29 +1,34 @@
-"""Static pin: the gateway's HTTPS entry point has a finite, generous read timeout
+"""Static pin: the gateway's HTTPS entry point reads a request for a finite, bounded time
 (issue #2040, OPS-GUARD-20).
 
 Traefik v3 reads a whole request, body included, under `readTimeout`, whose default is
-60 seconds. A request whose body takes longer than that to arrive is cut with a 504 while
-the client is still sending. Measured on 2026-12-17 on a throwaway gateway
-(`traefik:v3.8.0`): a slow ANSWER is not cut (GET and POST, HTTP/1.1 and HTTP/2, up to
-320 seconds), and a 75 second upload is cut at 60 seconds by the default and passes with a
-larger value.
+60 seconds, and cuts a request whose body takes longer to arrive. The Traefik command in
+`docker-compose.yml` therefore carries exactly one
+`--entryPoints.websecure.transport.respondingTimeouts.readTimeout` flag, written as
+a whole number and one of `s`, `m`, `h`, whose value lies between MINIMUM_SECONDS and
+MAXIMUM_SECONDS. Both limits come from body size and from how long a slow client may hold
+a request read open, not from how long any route takes to answer (the timeout does not
+bound an answer):
 
-The Traefik command in `docker-compose.yml` therefore carries exactly one
-`--entryPoints.websecure.transport.respondingTimeouts.readTimeout` flag, whose value is
-a positive duration of at least MINIMUM_SECONDS. Zero is refused as well: it disables the
-bound, and a slow client could then hold a connection for ever.
+- Floor, 120 seconds: the largest body a route takes at its defaults is AI generate's,
+  5 files of 5 MiB plus 256 KiB, 26,476,544 bytes. In 120 seconds that needs
+  26,476,544 x 8 / 120 = 1.77 Mbit/s; a lower value would cut an upload from any link
+  slower than that.
+- Ceiling, 600 seconds: the value is how long a slow client may hold one request read
+  open. At 600 seconds the largest body needs 353 kbit/s (26,476,544 x 8 / 600); a longer
+  value only lengthens the time a slow client can hold the read. Zero disables the bound
+  and is refused with every value above the ceiling.
 
-No stack, no Docker: the four root compose files are read as YAML and merged the way
-`test_gateway_security_headers.py` merges them (a later `command` replaces the earlier
-one). The flag must be set by the base file and by no later file, so `make prod`, which
-reads the base file alone, carries it too, and no override can replace the list without
-it.
+The value shipped is 300 seconds (706 kbit/s for the largest body).
 
-Limits: the value must be written with units (`900s`, `15m`, `1h30m`, `1.5h`); a bare
-number is refused even though Traefik reads one as seconds, so the unit is always in
-view and a `0` cannot pass for a duration. An `env_file`, a run-time `docker run`, and a
-`-f` file other than the four are not seen. That Traefik applies the value is Traefik's
-behavior, shown by the measurement above, not by this guard.
+No stack, no Docker: `docker-compose.yml` is read as YAML. Limits: that the flag is set by
+the base file alone is `test_gateway_security_headers.py`'s check and that the list is
+exact is `test_gateway_ports_guard.py`'s; a static `traefik.yml` mounted, or `--configFile`
+given, by a LATER compose file would silence every flag and no guard here sees it; an
+`env_file` and a run-time `docker run` are not seen either. A bare number is refused even
+though Traefik reads one as seconds, so the unit is always in view and `0` cannot pass.
+That Traefik applies the value is Traefik's behavior, shown by measurement, not by this
+guard.
 """
 
 from __future__ import annotations
@@ -32,141 +37,61 @@ import re
 
 import pytest
 
-from tests.unit.test_gateway_security_headers import (
-    COMPOSE_FILES,
-    _load_compose,
-    merge_services,
-)
+from tests.unit.test_gateway_security_headers import COMPOSE_FILES, _load_compose
 
 FLAG = "--entryPoints.websecure.transport.respondingTimeouts.readTimeout"
-# The longest bound on a HERD route: AI generation (PR #2101, 600 seconds). Config Save
-# and Restart waits 720 seconds for the restarter, but its body is small and arrives at
-# once; the timeout bounds how long a request takes to arrive, not how long it is
-# answered.
-MINIMUM_SECONDS = 600
-
-_UNITS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
-_PART = re.compile(r"(\d+(?:\.\d+)?|\.\d+)(ns|us|µs|ms|s|m|h)")
+MINIMUM_SECONDS = 120
+MAXIMUM_SECONDS = 600
+_UNITS = {"s": 1, "m": 60, "h": 3600}
 
 
-def parse_duration(text: str) -> float | None:
-    """A Go duration string (`900s`, `1h30m`) in seconds, or None when it is not one."""
-    if not re.fullmatch(r"(?:(?:\d+(?:\.\d+)?|\.\d+)(?:ns|us|µs|ms|s|m|h))+", text):
-        return None
-    return sum(float(n) * _UNITS[u] for n, u in _PART.findall(text))
-
-
-def read_timeout_problems(services: dict[str, dict]) -> list[str]:
-    traefik = services.get("traefik")
-    if traefik is None or traefik["command"] is None:
-        return ["the traefik service has no command"]
-    problems: list[str] = []
-    if traefik["command_from"] != [COMPOSE_FILES[0]]:
-        problems.append(
-            f"the traefik command is set by {traefik['command_from']}, not by "
-            f"{COMPOSE_FILES[0]} alone"
-        )
-    command = traefik["command"]
-    if isinstance(command, str):
-        command = command.split()
-    values = []
-    for arg in command:
-        name, _, value = str(arg).partition("=")
-        if name.lower().endswith(".respondingtimeouts.readtimeout"):
-            values.append((name, value))
-    if len(values) != 1:
-        return problems + [
-            f"the traefik command has {len(values)} readTimeout flags ({values!r}), "
-            f"not exactly one {FLAG}=<duration>"
-        ]
-    name, value = values[0]
+def read_timeout_problems(command: list[str]) -> list[str]:
+    flags = [str(a).partition("=") for a in command]
+    flags = [(n, v) for n, _, v in flags if n.lower().endswith(".respondingtimeouts.readtimeout")]
+    if len(flags) != 1:
+        return [f"the traefik command has {len(flags)} readTimeout flags, not exactly one"]
+    name, value = flags[0]
     if name != FLAG:
-        problems.append(f"the readTimeout flag is {name!r}, not {FLAG!r}")
-    seconds = parse_duration(value)
-    if seconds is None:
-        problems.append(f"the readTimeout value {value!r} is not a duration such as 900s")
-    elif seconds <= 0:
-        problems.append(
-            f"the readTimeout value {value!r} is not above zero: zero disables the bound and "
-            f"a slow client could hold a connection for ever"
-        )
-    elif seconds < MINIMUM_SECONDS:
-        problems.append(
-            f"the readTimeout value {value!r} is {seconds:g} seconds, under the "
-            f"{MINIMUM_SECONDS} seconds the longest HERD route needs"
-        )
-    return problems
-
-
-def _services(files: tuple[str, ...]) -> dict[str, dict]:
-    return merge_services([(name, _load_compose(name)) for name in files])
-
-
-def _with_command(command: list[str]) -> dict[str, dict]:
-    return {"traefik": {"labels": {}, "command": command, "command_from": [COMPOSE_FILES[0]]}}
-
-
-def test_the_compose_files_carry_a_finite_generous_read_timeout():
-    assert read_timeout_problems(_services(COMPOSE_FILES)) == []
-
-
-def test_the_base_file_alone_carries_it():
-    assert read_timeout_problems(_services(COMPOSE_FILES[:1])) == []
-
-
-def test_the_value_is_the_one_the_docs_state():
-    command = _services(COMPOSE_FILES[:1])["traefik"]["command"]
-    assert f"{FLAG}=900s" in command
+        return [f"the readTimeout flag is {name!r}, not {FLAG!r}"]
+    match = re.fullmatch(r"(\d+)([smh])", value)
+    if match is None:
+        return [f"the readTimeout value {value!r} is not a whole number with s, m, or h"]
+    seconds = int(match.group(1)) * _UNITS[match.group(2)]
+    if seconds == 0:
+        return [f"the readTimeout value {value!r} is zero, which disables the bound"]
+    if not MINIMUM_SECONDS <= seconds <= MAXIMUM_SECONDS:
+        return [
+            f"the readTimeout value {value!r} is {seconds} seconds, outside "
+            f"{MINIMUM_SECONDS} to {MAXIMUM_SECONDS}"
+        ]
+    return []
 
 
 BASE = ["--api.dashboard=true", "--entryPoints.websecure.address=:443"]
+
+
+def test_the_base_compose_file_carries_a_value_in_range():
+    command = _load_compose(COMPOSE_FILES[0])["services"]["traefik"]["command"]
+    assert read_timeout_problems(command) == []
 
 
 @pytest.mark.parametrize(
     ("command", "fragment"),
     [
         (BASE, "has 0 readTimeout flags"),
-        (BASE + [f"{FLAG}=0s"], "is not above zero"),
-        (BASE + [f"{FLAG}=0"], "is not a duration"),
-        (BASE + [f"{FLAG}=60s"], "under the 600 seconds"),
-        (BASE + [f"{FLAG}=599s"], "under the 600 seconds"),
-        (BASE + [f"{FLAG}=-900s"], "is not a duration"),
-        (BASE + [f"{FLAG}=900"], "is not a duration"),
-        (BASE + [f"{FLAG}="], "is not a duration"),
-        (BASE + [f"{FLAG}=900s", f"{FLAG}=60s"], "has 2 readTimeout flags"),
-        (
-            BASE + ["--entryPoints.web.transport.respondingTimeouts.readTimeout=900s"],
-            "the readTimeout flag is",
-        ),
+        (BASE + [f"{FLAG}=0s"], "is zero"),
+        (BASE + [f"{FLAG}=60s"], "outside 120 to 600"),
+        (BASE + [f"{FLAG}=601s"], "outside 120 to 600"),
+        (BASE + [f"{FLAG}=100000h"], "outside 120 to 600"),
+        (BASE + [f"{FLAG}=300"], "not a whole number with s, m, or h"),
+        (BASE + [f"{FLAG}=300s", f"{FLAG}=60s"], "has 2 readTimeout flags"),
     ],
 )
-def test_a_missing_zero_short_or_malformed_value_fails(command, fragment):
-    problems = read_timeout_problems(_with_command(command))
-    assert any(fragment in p for p in problems), problems
+def test_a_missing_zero_out_of_range_or_malformed_value_fails(command, fragment):
+    problems = read_timeout_problems(command)
+    assert len(problems) == 1 and fragment in problems[0], problems
 
 
-@pytest.mark.parametrize("value", ["600s", "900s", "10m", "15m", "1h", "1h30m", "0.5h", "86400s"])
+@pytest.mark.parametrize("value", ["120s", "300s", "600s"])
 def test_an_honest_value_passes(value):
-    assert read_timeout_problems(_with_command(BASE + [f"{FLAG}={value}"])) == []
-
-
-def test_a_later_file_replacing_the_command_fails():
-    services = _with_command(BASE + [f"{FLAG}=900s"])
-    services["traefik"]["command_from"] = list(COMPOSE_FILES[:2])
-    problems = read_timeout_problems(services)
-    assert any("not by docker-compose.yml alone" in p for p in problems), problems
-
-
-def test_a_string_command_is_read_too():
-    services = _with_command(BASE)
-    services["traefik"]["command"] = f"--api.dashboard=true {FLAG}=60s"
-    assert any("under the 600 seconds" in p for p in read_timeout_problems(services))
-
-
-def test_the_parser_reads_go_durations():
-    assert parse_duration("900s") == 900
-    assert parse_duration("1h30m") == 5400
-    assert parse_duration("1m0.5s") == 60.5
-    assert parse_duration("900") is None
-    assert parse_duration("-1s") is None
-    assert parse_duration("") is None
+    assert read_timeout_problems(BASE + [f"{FLAG}={value}"]) == []
