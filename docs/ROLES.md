@@ -2148,10 +2148,14 @@ device-hours through HERD to the owner or any admin, the fork routes' rule; anyo
 gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
 the calendar carries the figures.
 A reservation's `wiring_refusal` (why an `ACTIVE` reservation has no wiring, RES-FORK-21)
-is answered to its owner and to any admin: on the detail, the lists, and the calendar.
-The calendar answers it as null on every reservation the caller does not own unless the
-caller is an admin or superadmin, and it names only ports on the reservation's own
-devices.
+is answered with the reservation to whoever that route answers. Its owner reads it on
+the detail (`GET /{reservation_id}` answers no one else, not even an admin) and on
+their own list. An admin also reads another user's on `GET /?all=true`,
+`PATCH /{reservation_id}/purpose-category`, and the purpose review's accept and dismiss
+routes. The calendar answers it as null on every reservation the caller does not own
+unless the caller is an admin or superadmin. It names only ports on the reservation's
+own devices. Only the owner is notified of a refusal (RES-FORK-23), through their own
+notifications.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

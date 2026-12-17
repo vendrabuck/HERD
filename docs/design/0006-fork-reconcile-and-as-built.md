@@ -649,10 +649,20 @@ refusal also lived only in process memory and a WARNING line.
 still does not retry any 409 or 422 within its call, but it adds only the final
 refusals (the endpoint-membership 409, a 422, any other 409, and a refusal whose body
 cannot be read) to `_fork_membership_refused`. The expiration sweep's missing-fork
-backstop asks cabling again for a port-claimed reservation on every tick while it is
+backstop asks cabling again for a port-claimed reservation at its turn while it is
 `ACTIVE`; a refusal is cabling's answer, not a failure, so it never spends the backstop's
 give-up counter, and once the port is free the create succeeds and stages the initial
-wiring through the existing path. A port claim is recognised only by its shape: a 409
+wiring through the existing path.
+
+**The cost of asking again.** The backstop used to give every forkless reservation the
+activation create (three tries, 10 seconds each, with backoff) on every tick, bounded only
+by the give-up counter. A port-claimed reservation never gives up, so a cabling that hung
+or failed would have held the expiration loop (activation, auto-complete, the
+provisioning backstops) for about 31.5 seconds per such reservation per tick, without
+end. The backstop now asks at most 5 reservations a tick, each with one try and no
+backoff, cancelled after 10 seconds, taking the reservations never asked first and then
+the least recently asked, so a tick waits on cabling for at most 5 x 10 = 50 seconds and
+a reservation cabling keeps refusing cannot keep the others waiting. A port claim is recognised only by its shape: a 409
 whose detail is an object with a non-empty `conflicts` list of well-formed entries
 (`_claimed_ports`); anything else is the reason `other` and stays final as before.
 
@@ -662,8 +672,11 @@ whose detail is an object with a non-empty `conflicts` list of well-formed entri
 `{device_id, port}` pairs, at most 50, the rest counted, never cabling's message and
 never the id of the booking that holds the port; `wiring_refused_at` is when the value
 last changed. The row is written only while `ACTIVE` and only when the value changes,
-so a minute-by-minute retry neither moves `updated_at` nor warns every minute (a
-repeated refusal logs at INFO). The record is cleared when a fork is created
+so a retry every tick neither moves `updated_at` nor warns every tick (a repeated
+refusal logs at INFO). A record that changes the stored reason stages
+`reservation.wiring_refused` in the same transaction, and notifications tells the owner
+once per refusal; the record is read under a row lock so that two writers take turns
+and the owner is not told twice. The record is cleared when a fork is created
 (activation, the sweep, a lazy create on read) and when the sweep's active-fork listing
 names the reservation. Writing it is best-effort, in its own session, so a database
 failure never breaks activation, the sweep, or the fork read. The reservation answers
@@ -681,4 +694,5 @@ not acted on, because execution acts on that event only for an `ACTIVE` reservat
 No new code was needed for it; `test_wiring_refusal.py` pins the sequence.
 
 **Rules.** `docs/specs/reservations.md` RES-FORK-2, RES-FORK-14, and the new RES-FORK-21
-(the record and the answer) and RES-FORK-22 (the user interface).
+(the record and the answer), RES-FORK-22 (the user interface), and RES-FORK-23 (the
+owner's notification); `docs/specs/integration.md` INTEG-ROUTE-8 (its text).

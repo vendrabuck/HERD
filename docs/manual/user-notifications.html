@@ -70,7 +70,7 @@
     </figure>
 
     <ol class="legend">
-      <li><b>The bell.</b> Ticks up when a reservation you own goes live, changes devices or end time, completes, is cancelled, fails, or is about to expire, and when a device you're using (or, for admins, any device) goes unhealthy or recovers. Booking a future reservation, and its start before it goes live, send nothing. Click it to open the panel.</li>
+      <li><b>The bell.</b> Ticks up when a reservation you own goes live, changes devices or end time, completes, is cancelled, fails, or is about to expire, or HERD could not set up its wiring, and when a device you're using (or, for admins, any device) goes unhealthy or recovers. Booking a future reservation, and its start before it goes live, send nothing. Click it to open the panel.</li>
       <li><b>Settings.</b> Where you turn the noise up or down. Also reachable from inside the bell panel.</li>
     </ol>
 
@@ -105,7 +105,7 @@
     <p class="sectitle">What sets it off</p>
     <p>Three families of event reach the bell:</p>
     <div class="cardgrid c3" style="margin-top:16px;">
-      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed (when it goes live), updated (devices or end time changed), completed, cancelled, failed, for reservations you own.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed (when it goes live), updated (devices or end time changed), completed, cancelled, failed, and wiring not set up (once per refusal, while it is active), for reservations you own.</p></div>
       <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><h3>Expiring soon</h3><p>A single reminder before an ACTIVE reservation's end time, an hour before by default (your admin can change the window), so a deadline doesn't sneak up.</p></div>
       <div class="gcard" style="cursor:default;"><span class="ix shared"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span><h3>Device health</h3><p>When a device crosses into unhealthy (or recovers). Goes to admins and to anyone with an active reservation on it. See <a href="admin-health-config.html#alerts">health monitoring</a>.</p></div>
     </div>
@@ -188,7 +188,7 @@
 
     <ol class="legend">
       <li><b>Channels.</b> Four independent checkboxes: <b>Show in-app notifications</b> on its own, then <b>Email</b>, <b>Chat</b>, and <b>Webhook</b> under <b>Outbound channels</b>, each with a one-line hint. There's no separate master switch; turning off "Show in-app notifications" silences just the bell (without deleting history), the same way turning off email only stops email. In-app and email are on here; chat and webhook are off, and outbound channels start off until you enable them.</li>
-      <li><b>Notify me about.</b> Seven individual checkboxes: the six reservation lifecycle events (confirmed, updated, cancelled, completed, expiring soon, failed) plus <b>Device health changes</b>. Here, device-health is unchecked. Anything unchecked stops arriving; missing entries default to on.</li>
+      <li><b>Notify me about.</b> Eight individual checkboxes: the six reservation lifecycle events (confirmed, updated, cancelled, completed, expiring soon, failed), <b>Wiring not set up</b>, and <b>Device health changes</b>. The figure predates <b>Wiring not set up</b>, so it shows seven. Here, device-health is unchecked. Anything unchecked stops arriving; missing entries default to on.</li>
       <li><b>Save.</b> Applies to new events immediately &mdash; no restart, no reload.</li>
       <li><b>Profile.</b> Your <b>Sign-in email</b> and <b>Username</b> are shown read-only; they are your login identity and no screen changes them. Under them are three fields: <b>Name</b> (required, 1 to 200 characters, need not be unique; "Name is required." appears under it when blank), <b>Contact email</b> (optional; hint "Where email notifications go. Leave blank to use the sign-in email."), and <b>Phone</b> (optional; hint "Stored and shown only. HERD does not call or text this number."; digits, spaces, <code>+</code>, <code>-</code>, <code>(</code>, and <code>)</code>, at least one digit, up to 32 characters). Clearing an optional field and saving removes the value. <b>Save profile</b> stays disabled until a field changed; a save shows the toast "Profile saved", or the server's reason. Email notifications go to the contact email when one is set, else to the sign-in email, and a change takes effect within about 30 seconds. LDAP accounts edit the same three fields; nothing is read from the directory for them. The header shows your name, with your username on hover.</li>
     </ol>
