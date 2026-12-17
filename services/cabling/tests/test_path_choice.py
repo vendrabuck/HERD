@@ -317,16 +317,20 @@ async def test_save_with_every_path_held_is_todays_409(client, types):
 
 
 async def test_activation_goes_around_a_held_trunk(types):
+    """Activation places the link around the trunk another fork holds, and the version
+    it writes stores the link's path (review m4), so the first save after it keeps the
+    link by its stored path rather than by the fallback."""
     d1, s1, s2, d2 = await _two_trunks()
     await _other_fork_holding((s1, "t1", s2, "t1"))
     canvas = _canvas([d1, d2], [(0, 1)])
+    rid = uuid.uuid4()
     async with TestSessionLocal() as db:
         topology = Topology(name="t", canvas_data=canvas, created_by=uuid.uuid4())
         db.add(topology)
         await db.commit()
         fork = await create_fork(
             db,
-            reservation_id=uuid.uuid4(),
+            reservation_id=rid,
             parent_topology_id=topology.id,
             parent_version_id=None,
             member_device_ids={d1, d2},
@@ -340,6 +344,10 @@ async def test_activation_goes_around_a_held_trunk(types):
         frozenset({(str(r.device_a_id), r.port_a), (str(r.device_b_id), r.port_b)}) for r in rows
     }
     assert _hop(s1, "t2", s2, "t2") in ends
+    stored = await _latest_link_paths(rid)
+    assert stored is not None, "the activation version stores no link paths"
+    assert [entry["link"] for entry in stored] == [sorted([[str(d1), ""], [str(d2), ""]])]
+    assert {_hop(*hop) for hop in stored[0]["hops"]} == ends
 
 
 async def test_validation_stays_blind_to_claims():
@@ -647,6 +655,33 @@ async def test_first_save_after_the_upgrade_keeps_a_line_beside_a_redrawn_one(
     _no_change(await _save(client, rid, canvas))
     assert await _wiring(rid) == wired
     _no_change(await _save(client, rid, canvas))
+
+
+@pytest.mark.parametrize("chosen_end", ["first", "second"])
+async def test_first_save_after_the_upgrade_keeps_a_link_on_its_chosen_port(
+    client, types, chosen_end
+):
+    """Review m11: two lines between d1 and d2 through s1, which reaches d2 on two
+    cables (s1:p2 to d2:e0 and s1:p3 to d2:e1). Line A chose d2's port e1, line B chose
+    none, and the fork was saved before link paths were stored with wires under ids the
+    canvas no longer names, so both of A's routes cost the same and p2 sorts first. The
+    first save after the upgrade keeps A entering d2 on its chosen e1, with d2 as either
+    end of the link (the fallback's source or its target)."""
+    low, high = uuid.UUID(int=1), uuid.UUID(int=2)
+    d1, d2 = (high, low) if chosen_end == "first" else (low, high)
+    s1 = uuid.uuid4()
+    await _cable(d1, "e0", s1, "p1")
+    await _cable(s1, "p2", d2, "e0")
+    await _cable(s1, "p3", d2, "e1")
+    canvas = _canvas([d1, d2], [(0, 1, {"target_port_name": "e1"}), (0, 1)], ["A", "B"])
+    rows = [
+        (d1, "e0", s1, "p1", "A-old"),
+        (s1, "p3", d2, "e1", "A-old"),
+        (s1, "p2", d2, "e0", "B-old"),
+    ]
+    rid = await _fork_as_the_old_code_left_it(canvas, rows)
+    _no_change(await _save(client, rid, canvas))
+    assert _hop(s1, "p3", d2, "e1") in await _wiring(rid)
 
 
 async def test_a_link_on_a_detour_keeps_it_when_another_link_takes_the_free_trunk(client, types):
@@ -1177,15 +1212,16 @@ async def _topology(canvas) -> uuid.UUID:
 
 
 async def test_validation_reports_a_link_layer1_leaves_without_a_path(client, types):
-    """In canvas edge order beside the other reasons, in the same form; the first link
+    """In canvas edge order beside the other reasons, in the same form (an edge-pass
+    failure on each side of it, so the merge is a sort, review m10); the first link
     over the channel is valid, the second is `layer1_path_taken`."""
     known, _calls = types
     d1, d2, d3, d4, _x = await _one_channel_to_d2(known)
     lone = uuid.uuid4()
     canvas = _canvas(
         [d1, d2, d3, d4, lone],
-        [(0, 1, {"layer": "L1"}), (4, 1), (2, 1, {"layer": "L1"}), (0, 3)],
-        ["first", "nowhere", "second", "other"],
+        [(0, 1, {"layer": "L1"}), (4, 1), (2, 1, {"layer": "L1"}), (0, 3), (4, 3)],
+        ["first", "nowhere", "second", "other", "after"],
     )
     resp = await client.post(
         f"/topologies/{await _topology(canvas)}/validate/internal", headers=HDR
@@ -1207,6 +1243,13 @@ async def test_validation_reports_a_link_layer1_leaves_without_a_path(client, ty
             "target_device_id": str(d2),
             "layer": "L1",
             "reason": "layer1_path_taken",
+        },
+        {
+            "edge_id": "after",
+            "source_device_id": str(lone),
+            "target_device_id": str(d4),
+            "layer": None,
+            "reason": "no_path",
         },
     ]
 

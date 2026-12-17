@@ -746,6 +746,26 @@ async def test_delete_of_a_lone_shared_trunk_and_of_an_exclusive_cable(client, u
     assert await _sharing_of() == {}
 
 
+async def test_a_device_inventory_does_not_know_ends_the_chain_and_its_cable_deletes(
+    client, upstreams
+):
+    """Review m7: a device inventory no longer answers (its template or driver changed
+    under a shared chain) is not driverless. The walk ends at it, so the chain of
+    s1-gone is that cable alone, and the cable's delete is allowed, which is how an
+    admin gets out of such a chain; the other cable at the device is untouched."""
+    s1, s2 = upstreams.device(L2), upstreams.device(L2)
+    gone = uuid.uuid4()  # inventory leaves it out of every answer
+    first = await _cable(s1, "up", gone, "f1", sharing="shared")
+    other = await _cable(gone, "r1", s2, "up", sharing="shared")
+    chain = await client.get(f"/connections/{first}/sharing-chain")
+    assert chain.status_code == 200, chain.text
+    assert chain.json()["connection_ids"] == [str(first)]
+    assert sorted(chain.json()["end_device_ids"]) == sorted([str(s1), str(gone)])
+    resp = await client.delete(f"/connections/{first}")
+    assert resp.status_code == 204, resp.text
+    assert await _sharing_of() == {other: "shared"}
+
+
 async def test_delete_of_a_shared_cable_with_inventory_down_is_503(client, upstreams):
     s1, s2 = upstreams.device(L2), upstreams.device(L2)
     trunk = await _cable(s1, "t1", s2, "t1", sharing="shared")
