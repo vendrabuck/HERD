@@ -24,7 +24,11 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
-import { AICommitDialog, WINDOW_CHANGED_NOTE } from "@/components/topology-editor/AICommitDialog";
+import {
+  AICommitDialog,
+  TOPOLOGY_NAME_MAX_LENGTH,
+  WINDOW_CHANGED_NOTE,
+} from "@/components/topology-editor/AICommitDialog";
 import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 import { toLocalInputValue } from "@/lib/localDateTimeInput";
 import type { AIGenerateResponse } from "@/types/ai.types";
@@ -304,6 +308,41 @@ describe("AICommitDialog defaults (#1040)", () => {
     expect((screen.getByLabelText("End time") as HTMLInputElement).value).toBe(
       "2026-03-10T15:00",
     );
+  });
+
+  // Cabling holds a topology name to 100 characters, so a longer default made the
+  // commit fail with a 422.
+  describe("the default topology name", () => {
+    const TIME = " (2026-03-10 10:00)";
+    const nameWith = (purpose: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 2, 10, 10, 0));
+      renderDialog({ ...PROPOSAL, purpose });
+      return (screen.getByLabelText("Topology name") as HTMLInputElement).value;
+    };
+
+    it("keeps a short purpose whole", () => {
+      expect(nameWith("ha pair")).toBe("AI: ha pair" + TIME);
+    });
+
+    it("cuts a long purpose so the name fits in 100, keeping the prefix and the time", () => {
+      const name = nameWith("p".repeat(300));
+      expect(name.length).toBe(100);
+      expect(name).toBe("AI: " + "p".repeat(100 - 4 - TIME.length) + TIME);
+    });
+
+    it("never splits a surrogate pair at the cut", () => {
+      const room = 100 - 4 - TIME.length;
+      const name = nameWith("a".repeat(room - 1) + "\u{1F600}tail");
+      expect(name).toBe("AI: " + "a".repeat(room - 1) + TIME);
+      expect(name).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    });
+
+    it("limits the name input to 100 characters", () => {
+      renderDialog();
+      expect(TOPOLOGY_NAME_MAX_LENGTH).toBe(100);
+      expect((screen.getByLabelText("Topology name") as HTMLInputElement).maxLength).toBe(100);
+    });
   });
 
   it("offers Apply device configs only when a resolved device has a non-empty config", () => {
