@@ -51,10 +51,11 @@ What it pins:
   `run:` (read as below, each line cut into commands at every word made only of `&`,
   `|`, `;`, and parentheses, leading `NAME=value` words dropped) runs `docker compose ... up`
   with no `-f`/`--file` naming a file under `infra/` (the lab stacks), `make` with
-  one of the targets `test-integration`, `test-e2e`, `test-e2e-seeded`, or
-  `test-smoke`, or `pytest` with an argument under `tests/integration` or
-  `tests/e2e`. No existing job runs a stack without the mock, so the exemption list
-  STACK_JOBS_WITHOUT_THE_MOCK is empty.
+  one of the targets `test-integration`, `test-e2e`, `test-e2e-seeded`,
+  `test-smoke`, or `_ci-stack-up` (the CI stack start, issue #2039), or `pytest`
+  with an argument under `tests/integration` or `tests/e2e`. No existing job runs a
+  stack without the mock, so the exemption list STACK_JOBS_WITHOUT_THE_MOCK is
+  empty.
 - Every workflow step that runs pytest over `tests/integration/` passes exactly one
   `-m`, `not ai_model` (a `run:` is read line by line after its backslash
   continuations are joined, each line split as a shell would, or on whitespace when
@@ -135,7 +136,13 @@ JOBS_WITH_THE_MOCK = {("ci.yml", "integration"), ("nightly.yml", "full-stack")}
 # today: ci.yml's nos-dialect job starts only the NOS lab (`make nos-up`, compose
 # files under infra/), and backend, frontend, and codeql start no stack.
 STACK_JOBS_WITHOUT_THE_MOCK: dict[tuple[str, str], str] = {}
-STACK_MAKE_TARGETS = {"test-integration", "test-e2e", "test-e2e-seeded", "test-smoke"}
+STACK_MAKE_TARGETS = {
+    "test-integration",
+    "test-e2e",
+    "test-e2e-seeded",
+    "test-smoke",
+    "_ci-stack-up",
+}
 STACK_TEST_DIRS = ("tests/integration", "tests/e2e")
 # A shell word made only of these characters ends one command and starts the next
 # (`&&`, `||`, `;`, `|`, `&`, parentheses, and their runs such as `;;` or `&&(`).
@@ -848,6 +855,7 @@ def test_workflow_scan_refuses_compose_file_for_the_whole_workflow():
         "make test-e2e",
         "make test-e2e-seeded COMPOSE_PROJECT_NAME=x",
         "make test-smoke",
+        "make _ci-stack-up",
         "HERD_BASE_URL=https://localhost make test-e2e",
         "cd frontend && make test-smoke",
         "(cd frontend&&(make test-smoke))",
@@ -864,6 +872,7 @@ def test_workflow_scan_refuses_compose_file_for_the_whole_workflow():
         "make-test-e2e",
         "make-test-e2e-seeded",
         "make-test-smoke",
+        "make-ci-stack-up",
         "after-an-assignment",
         "after-another-command",
         "in-a-subshell",
