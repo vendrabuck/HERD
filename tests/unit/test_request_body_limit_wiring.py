@@ -229,6 +229,7 @@ LARGE_JSON_ROUTES = {
     ("cabling", "POST", "/internal/forks/{reservation_id}/save"): LARGE_JSON_BODY_BYTES,
     ("execution", "POST", "/execute"): LARGE_JSON_BODY_BYTES,
     ("execution", "POST", "/execute/internal"): LARGE_JSON_BODY_BYTES,
+    ("execution", "POST", "/internal/wiring/unreleased-ports"): LARGE_JSON_BODY_BYTES,
     ("inventory", "POST", "/devices/{device_id}/config-versions"): LARGE_JSON_BODY_BYTES,
     ("reservations", "PUT", "/{reservation_id}/fork/canvas"): LARGE_JSON_BODY_BYTES,
     ("reservations", "POST", "/{reservation_id}/fork/save"): LARGE_JSON_BODY_BYTES,

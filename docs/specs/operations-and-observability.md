@@ -3542,6 +3542,7 @@ fixed set (OPS-VALID-7).
   | `POST /devices/{device_id}/config-versions` | inventory | `LARGE_JSON_BODY_BYTES`: a device configuration (no bound in its schema), which may be a whole running configuration | 4456448 |
   | `PUT /internal/forks/{reservation_id}/canvas`, `POST /internal/forks/{reservation_id}/save` | cabling | `LARGE_JSON_BODY_BYTES` plus `FORWARD_ENVELOPE_BYTES`: the fork canvas reservations admitted | 4718592 |
   | `POST /execute`, `POST /execute/internal` | execution | `LARGE_JSON_BODY_BYTES` plus `FORWARD_ENVELOPE_BYTES`: a configuration inventory's config-versions route or ai-orchestrator's commit admitted | 4718592 |
+  | `POST /internal/wiring/unreleased-ports` | execution | `LARGE_JSON_BODY_BYTES`: 200 ports of up to 255 characters each, 318611 bytes at the guard's 6 bytes a character, past the default | 4456448 |
   | `POST /` | reservations | `FORWARD_ENVELOPE_BYTES` | 524288 |
   | `PATCH /preferences` | user-profile | `FORWARD_ENVELOPE_BYTES` | 524288 |
 

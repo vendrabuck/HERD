@@ -951,6 +951,9 @@ class UnreleasedPortsResponse(BaseModel):
     "/internal/wiring/unreleased-ports",
     response_model=UnreleasedPortsResponse,
 )
+# 200 ports of up to 255 characters each can pass the default body limit at the guard's
+# 6 bytes a character (tests/unit/test_request_body_limit_wiring.py).
+@extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
 async def internal_unreleased_ports(
     body: UnreleasedPortsRequest,
     _: None = Depends(_require_internal_token),
