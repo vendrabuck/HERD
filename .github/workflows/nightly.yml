@@ -84,20 +84,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: DIAG port 443 (temporary, issue 2039)
-        run: |
-          sysctl net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports net.ipv4.ip_unprivileged_port_start || true
-          cat /proc/sys/net/ipv4/ip_local_port_range
-          sudo ss -ltnp || true
-          sudo ss -tanp '( sport = :80 or sport = :443 )' || true
-          cat /etc/docker/daemon.json || true
-          docker version --format '{{.Server.Version}}' || true
-          docker info --format '{{json .}}' | head -c 3000 || true
-          echo
-          sudo iptables -t nat -S 2>/dev/null | head -30 || true
-          systemctl list-units --type=service --state=running --no-pager || true
-          exit 1
-
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
