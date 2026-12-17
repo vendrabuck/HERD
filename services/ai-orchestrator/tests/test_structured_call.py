@@ -174,13 +174,14 @@ def _usage(response_tokens: list[int]) -> tuple[int, int]:
 
 @pytest.mark.parametrize("name", sorted(METHODS))
 async def test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request(name):
-    """The request every deployment that works today gets, byte for byte: one
-    request, the forced choice, the user text alone."""
+    """The request every deployment that works today gets: one request, the forced
+    choice, the user text alone, under the structured call's per-request timeout
+    (issue #2034, AI-PROV-22; before it, no timeout of HERD's own)."""
     provider = _Provider([_call(name)])
     result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
     [call] = provider.calls
     _assert_forced(call, name)
-    assert call["timeout_s"] is None and call["max_tokens"] == 64
+    assert call["timeout_s"] == 300.0 and call["max_tokens"] == 64
     assert result == METHODS[name][3]
     assert (usage.input_tokens, usage.output_tokens) == _usage([7])
 
