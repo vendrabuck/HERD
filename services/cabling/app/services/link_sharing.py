@@ -21,11 +21,26 @@ chain, and with 503 when execution or inventory cannot answer. Making a chain
 `exclusive` is refused with 409 while more than one active fork uses one of its cables
 (BB-SHARE-4).
 
+Making a chain `shared` is also refused with 409 while an active fork has a wire with
+an end on a port of a cable the change makes shared (a hop or a claim of a live
+reservation), and a change asked through PATCH names the chain it expects (the ids
+`GET .../sharing-chain` answered) and is refused with 409 when the chain is another one.
+
 Lock order (BB-PATH-6): both directions take the `forkport:<device>:<port>` advisory
 keys of every end of every chain cable, distinct and sorted, the same keys a fork save
-takes for the wires it builds (`fork_save_service.lock_port_keys`), and only then read
-the chain again and count forks. The inventory and execution calls run before any lock
-is taken.
+takes for the wires it builds (`fork_save_service.lock_port_keys`), then the one
+`SHARING_WRITES_KEY`, and only then read the chain again, count forks, and look for
+claims. The inventory and execution calls run before any lock is taken.
+
+No write leaves a chain half shared (BB-SHARE-2). A new `exclusive` cable with an end on
+a device with no driver that already has a `shared` cable would join that shared chain,
+and is refused (409 on its own, a rejected row in bulk). A `shared` cable with an end on
+a device with no driver belongs to a chain of more than one cable, and its delete is
+refused with 409 until the chain is made `exclusive`. Creates and deletes take
+`SHARING_WRITES_KEY` before they read again what they decided on and write, so they and
+a sharing change cannot interleave. Inventory decides what has no driver and is asked
+only for the ends of the cables in question that carry a `shared` cable (a create) or
+for the two ends of a `shared` cable (a delete).
 """
 
 from __future__ import annotations
@@ -36,6 +51,7 @@ from dataclasses import dataclass
 
 import httpx
 from fastapi import HTTPException
+from herd_common import advisory_lock
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy import or_, select
@@ -87,6 +103,25 @@ LINK_IN_USE_MESSAGE = (
     "exclusive when at most one uses it"
 )
 CHAIN_CHANGED_MESSAGE = "The chain's cabling changed while it was being checked; retry the request"
+CHAIN_DIFFERS_MESSAGE = (
+    "The chain of this connection is not the one named; read the chain again and confirm it"
+)
+PORTS_CLAIMED_MESSAGE = (
+    "A port of the chain is wired by an active reservation; it can be shared once that "
+    "reservation ends"
+)
+JOINS_SHARED_CHAIN_MESSAGE = (
+    "The cable would join a shared chain through a device with no driver; create it as "
+    "shared, or make the chain exclusive first"
+)
+SHARED_CHAIN_DELETE_MESSAGE = (
+    "The cable is part of a shared chain of more than one cable; make the chain exclusive "
+    "before deleting it"
+)
+
+# The one advisory key every connection create, delete, and sharing change takes, so a
+# write that reads a chain and the write that changes it cannot interleave.
+SHARING_WRITES_KEY = "cabling:connection-sharing-writes"
 
 
 class UnreleasedPortsUnavailable(Exception):
@@ -371,6 +406,138 @@ def _ends_identity(da: uuid.UUID, pa: str, db_dev: uuid.UUID, pb: str) -> tuple:
     return tuple(sorted(((str(da), pa), (str(db_dev), pb))))
 
 
+async def reservations_claiming(db: AsyncSession, ports: set[tuple[uuid.UUID, str]]) -> list[str]:
+    """Reservation ids, distinct and sorted, of the ACTIVE forks with a wire that has an
+    end on one of these ports."""
+    if not ports:
+        return []
+    devices = {device for device, _ in ports}
+    rows = (
+        await db.execute(
+            select(
+                ForkConnection.device_a_id,
+                ForkConnection.port_a,
+                ForkConnection.device_b_id,
+                ForkConnection.port_b,
+                ReservationFork.reservation_id,
+            )
+            .join(ReservationFork, ForkConnection.fork_id == ReservationFork.id)
+            .where(
+                ReservationFork.status == ForkStatus_ACTIVE,
+                or_(
+                    ForkConnection.device_a_id.in_(devices),
+                    ForkConnection.device_b_id.in_(devices),
+                ),
+            )
+        )
+    ).all()
+    return sorted(
+        {
+            str(reservation_id)
+            for da, pa, db_dev, pb, reservation_id in rows
+            if (da, pa) in ports or (db_dev, pb) in ports
+        }
+    )
+
+
+async def lock_sharing_writes(db: AsyncSession) -> None:
+    """Take ``SHARING_WRITES_KEY`` (transaction-scoped; a no-op on SQLite)."""
+    await advisory_lock.xact_lock(db, advisory_lock.advisory_key_from_string(SHARING_WRITES_KEY))
+
+
+async def shared_cables_at(
+    db: AsyncSession, device_ids: set[uuid.UUID]
+) -> dict[uuid.UUID, frozenset[uuid.UUID]]:
+    """The ids of the `shared` cables at each of these devices, read fresh (a device
+    with none is left out)."""
+    if not device_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(Connection.id, Connection.device_a_id, Connection.device_b_id).where(
+                Connection.sharing == SHARING_SHARED,
+                or_(
+                    Connection.device_a_id.in_(device_ids),
+                    Connection.device_b_id.in_(device_ids),
+                ),
+            )
+        )
+    ).all()
+    found: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for cable_id, da, db_dev in rows:
+        for device in (da, db_dev):
+            if device in device_ids:
+                found.setdefault(device, set()).add(cable_id)
+    return {device: frozenset(ids) for device, ids in found.items()}
+
+
+async def _driverless(device_ids: set[uuid.UUID]) -> set[uuid.UUID]:
+    """The devices inventory reports with no driver; 503 when it cannot answer."""
+    if not device_ids:
+        return set()
+    try:
+        answer = await fetch_device_types(sorted(device_ids, key=str))
+    except DeviceTypesUnavailable as exc:
+        logger.warning("sharing_device_types_unavailable", extra={"reason": str(exc)})
+        raise HTTPException(status_code=503, detail=INVENTORY_UNAVAILABLE_DETAIL) from None
+    return {device for device in device_ids if device in answer and answer[device] is None}
+
+
+async def check_new_exclusive_cables(
+    db: AsyncSession, cables: list[Connection]
+) -> list[str | None]:
+    """For each new `exclusive` cable, None when it may be written, else the reason it
+    may not: ``JOINS_SHARED_CHAIN_MESSAGE`` when an end is a device with no driver that
+    has a `shared` cable, ``CHAIN_CHANGED_MESSAGE`` when the `shared` cables at its ends
+    changed between the first read and the read under ``SHARING_WRITES_KEY``.
+
+    Takes ``SHARING_WRITES_KEY`` (after the inventory call) and leaves it held for the
+    caller's commit. Raises 503 when inventory cannot say which ends have no driver.
+    """
+    ends = {device for cable in cables for device in (cable.device_a_id, cable.device_b_id)}
+    seen = await shared_cables_at(db, ends)
+    driverless = await _driverless(set(seen))
+    await lock_sharing_writes(db)
+    again = await shared_cables_at(db, ends)
+    verdicts: list[str | None] = []
+    for cable in cables:
+        cable_ends = (cable.device_a_id, cable.device_b_id)
+        if any(again.get(d, frozenset()) != seen.get(d, frozenset()) for d in cable_ends):
+            verdicts.append(CHAIN_CHANGED_MESSAGE)
+        elif any(d in driverless for d in cable_ends):
+            verdicts.append(JOINS_SHARED_CHAIN_MESSAGE)
+        else:
+            verdicts.append(None)
+    return verdicts
+
+
+async def check_delete(db: AsyncSession, connection: Connection) -> None:
+    """Refuse the delete of a `shared` cable that has an end on a device with no driver
+    (409 ``shared_chain_delete``: its chain holds more than one cable), then take
+    ``SHARING_WRITES_KEY`` and refuse with 409 ``sharing_chain_changed`` when the cable's
+    sharing changed meanwhile, or 404 when it is gone. 503 when inventory cannot say
+    which ends have no driver."""
+    sharing = connection.sharing
+    if sharing == SHARING_SHARED:
+        ends = {connection.device_a_id, connection.device_b_id}
+        if await _driverless(ends):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "shared_chain_delete", "message": SHARED_CHAIN_DELETE_MESSAGE},
+            )
+    await lock_sharing_writes(db)
+    now = (
+        await db.execute(select(Connection.sharing).where(Connection.id == connection.id))
+    ).scalar_one_or_none()
+    if now is None:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if now != sharing:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "sharing_chain_changed", "message": CHAIN_CHANGED_MESSAGE},
+        )
+
+
 async def apply_sharing(
     db: AsyncSession,
     connection: Connection,
@@ -378,6 +545,7 @@ async def apply_sharing(
     actor: str,
     *,
     creating: bool = False,
+    expected: list[uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
     """Make the chain of ``connection`` `shared` or `exclusive` and commit.
 
@@ -386,9 +554,12 @@ async def apply_sharing(
     Raises HTTPException with the statuses the module docstring lists; nothing is
     written on a refusal.
 
-    ``creating`` is the create path: ``connection`` is a new row, already flushed
-    with the requested value, that counts as changing (so its ports are checked) and
-    gets no `modified_by`.
+    ``creating`` is the create path: ``connection`` is a new cable, not yet in the
+    session, with the requested value; it counts as changing (so its ports are
+    checked), is added only after every check passed under the keys, and gets no
+    `modified_by`. ``expected`` is the chain the caller confirmed (the PATCH's
+    `connection_ids`): a chain with other cables is refused with 409
+    ``sharing_chain_differs``, naming the chain's ids.
     """
     try:
         chain = await walk_chain(db, connection)
@@ -396,15 +567,24 @@ async def apply_sharing(
         logger.warning("sharing_device_types_unavailable", extra={"reason": str(exc)})
         raise HTTPException(status_code=503, detail=INVENTORY_UNAVAILABLE_DETAIL) from None
 
-    if sharing == SHARING_SHARED:
-        refusal = shareability_refusal(chain)
-        if refusal is not None:
-            raise HTTPException(status_code=422, detail=refusal)
-    elif chain.too_long:
+    if chain.too_long:
         raise HTTPException(
             status_code=422,
             detail={"error": "sharing_chain_too_long", "message": CHAIN_TOO_LONG_MESSAGE},
         )
+    if expected is not None and set(expected) != set(chain.cable_ids):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "sharing_chain_differs",
+                "message": CHAIN_DIFFERS_MESSAGE,
+                "connection_ids": [str(cable_id) for cable_id in chain.cable_ids],
+            },
+        )
+    if sharing == SHARING_SHARED:
+        refusal = shareability_refusal(chain)
+        if refusal is not None:
+            raise HTTPException(status_code=422, detail=refusal)
 
     to_change = [
         cable
@@ -430,14 +610,38 @@ async def apply_sharing(
                 },
             )
 
-    # BB-PATH-6: the fork saves' keys, then the chain read again under them.
+    # BB-PATH-6: the fork saves' keys and the writes key, then the chain read again
+    # under them.
     await lock_port_keys(db, chain.ports())
+    await lock_sharing_writes(db)
     again = await walk_chain_cached(db, connection, chain.device_types, chain.unknown_devices)
     if again is None or [c.id for c in again.cables] != chain.cable_ids:
         raise HTTPException(
             status_code=409,
             detail={"error": "sharing_chain_changed", "message": CHAIN_CHANGED_MESSAGE},
         )
+    if sharing == SHARING_SHARED:
+        # Review 2097 finding 5: a live reservation's hop or claim on a port the change
+        # shares would have execution undo VLAN changes on a protected port later.
+        changing = [
+            cable
+            for cable in again.cables
+            if cable.sharing != sharing or (creating and cable.id == connection.id)
+        ]
+        claimed = await reservations_claiming(
+            db,
+            {(c.device_a_id, c.port_a) for c in changing}
+            | {(c.device_b_id, c.port_b) for c in changing},
+        )
+        if claimed:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "sharing_ports_claimed",
+                    "message": PORTS_CLAIMED_MESSAGE,
+                    "reservation_ids": claimed,
+                },
+            )
     if sharing == SHARING_EXCLUSIVE:
         users = await reservations_using(db, again.cables)
         if len(users) > 1:
@@ -450,6 +654,8 @@ async def apply_sharing(
                 },
             )
     changed: list[uuid.UUID] = []
+    if creating:
+        db.add(connection)
     for cable in again.cables:
         if creating and cable.id == connection.id:
             changed.append(cable.id)

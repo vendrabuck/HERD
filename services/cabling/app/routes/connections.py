@@ -272,14 +272,15 @@ async def update_connection_endpoint(
 ):
     """Change a connection's sharing, admin only (BB-SHARE-2, BB-SHARE-4).
 
-    The whole chain of the connection changes together (``link_sharing``); the
-    answer is the connection asked for, as it now is. An unknown id is 404.
+    The whole chain of the connection changes together (``link_sharing``), and only
+    when it is the chain the body names; the answer is the connection asked for, as
+    it now is. An unknown id is 404.
     """
     conn = await get_connection(db, connection_id)
     if conn is None:
         raise HTTPException(status_code=404, detail="Connection not found")
     actor = payload.get("username", "unknown")
-    changed = await apply_sharing(db, conn, body.sharing, actor)
+    changed = await apply_sharing(db, conn, body.sharing, actor, expected=body.connection_ids)
     if changed:
         logger.info(
             "Connection sharing changed",

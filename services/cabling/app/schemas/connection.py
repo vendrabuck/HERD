@@ -24,11 +24,14 @@ class ConnectionCreate(BaseModel):
 
 class ConnectionUpdate(BaseModel):
     """PATCH /connections/{id}. `sharing` changes the whole chain of the connection
-    together (BB-SHARE-2, BB-SHARE-4)."""
+    together (BB-SHARE-2, BB-SHARE-4). `connection_ids` names that chain as the caller
+    confirmed it (the ids `GET /connections/{id}/sharing-chain` answers, in any order);
+    a chain with other cables is refused with 409."""
 
     model_config = ConfigDict(extra="forbid")
 
     sharing: Sharing
+    connection_ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
 
 
 class ConnectionResponse(BaseModel):

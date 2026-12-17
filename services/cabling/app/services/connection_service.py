@@ -10,7 +10,12 @@ from app.config import settings
 from app.models.connection import SHARING_SHARED, Connection
 from app.schemas.connection import ConnectionBulkReport, ConnectionBulkRowResult, ConnectionCreate
 from app.services.device_group_guard import DeviceNotFoundError, fetch_device_group_ids
-from app.services.link_sharing import apply_sharing
+from app.services.link_sharing import (
+    CHAIN_CHANGED_MESSAGE,
+    apply_sharing,
+    check_delete,
+    check_new_exclusive_cables,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +192,10 @@ async def _validate_connection_row(
 
 
 def _build_connection(body: ConnectionCreate, created_by: str) -> Connection:
+    # The id is set here, not at insert, so the sharing checks can name the cable
+    # before it is in the session.
     return Connection(
+        id=uuid.uuid4(),
         device_a_id=body.device_a_id,
         port_a=body.port_a,
         device_b_id=body.device_b_id,
@@ -205,20 +213,34 @@ async def create_connection(
     created_by: str,
     bearer_token: str | None = None,
 ) -> Connection:
-    """Create one connection. A `shared` create (BB-SHARE-2) is flushed, then its
-    chain is checked and made shared in the same transaction by
-    ``link_sharing.apply_sharing``; a refusal rolls the new row back with it."""
+    """Create one connection. A `shared` create (BB-SHARE-2) has its chain checked and
+    made shared by ``link_sharing.apply_sharing``, which adds the new cable only once
+    every check passed and commits; a refusal writes nothing. An `exclusive` create
+    that would join a shared chain is refused with 409 (``check_new_exclusive_cables``),
+    and writes nothing."""
     await _validate_connection_row(body, bearer_token)
     conn = _build_connection(body, created_by)
-    db.add(conn)
     if body.sharing == SHARING_SHARED:
-        await db.flush()
         try:
             await apply_sharing(db, conn, SHARING_SHARED, created_by, creating=True)
         except BaseException:
             await db.rollback()
             raise
-    await db.commit()
+    else:
+        (verdict,) = await check_new_exclusive_cables(db, [conn])
+        if verdict is not None:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "sharing_chain_changed"
+                    if verdict == CHAIN_CHANGED_MESSAGE
+                    else "sharing_chain_joined",
+                    "message": verdict,
+                },
+            )
+        db.add(conn)
+        await db.commit()
     await db.refresh(conn)
     return conn
 
@@ -277,9 +299,27 @@ async def create_connections_bulk(
             outcomes.append((index, "rejected", None, str(exc.detail)))
             continue
         conn = _build_connection(item, created_by)
-        db.add(conn)
         pending.append(conn)
         outcomes.append((index, "created", conn, None))
+
+    # BB-SHARE-2: no row may join a shared chain; checked for the valid rows together,
+    # one inventory read, and the writes key held to the commit.
+    if pending:
+        verdicts = dict(
+            zip(
+                (conn.id for conn in pending),
+                await check_new_exclusive_cables(db, pending),
+                strict=True,
+            )
+        )
+        outcomes = [
+            (index, "rejected", None, verdicts[conn.id])
+            if conn is not None and verdicts[conn.id] is not None
+            else (index, row_status, conn, error)
+            for index, row_status, conn, error in outcomes
+        ]
+        pending = [conn for conn in pending if verdicts[conn.id] is None]
+        db.add_all(pending)
 
     if pending:
         await db.commit()
@@ -367,9 +407,17 @@ async def get_connection(db: AsyncSession, connection_id: uuid.UUID) -> Connecti
 
 
 async def delete_connection(db: AsyncSession, connection_id: uuid.UUID) -> bool:
+    """Delete one connection; False when there is none. A `shared` cable whose chain
+    holds more than one cable is refused with 409, and so is a cable whose sharing
+    changed while the delete was checked (``link_sharing.check_delete``)."""
     conn = await db.get(Connection, connection_id)
     if conn is None:
         return False
+    try:
+        await check_delete(db, conn)
+    except BaseException:
+        await db.rollback()
+        raise
     await db.delete(conn)
     await db.commit()
     return True

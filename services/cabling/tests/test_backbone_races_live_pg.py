@@ -12,11 +12,15 @@ advisory keys serialize the writers these rules name:
   another active fork already uses the trunk. Both take the trunk's `forkport` keys
   before they count, so they cannot both pass: the trunk never ends exclusive under two
   active forks.
+- BB-SHARE-2, a sharing change against a delete or a create in its chain: both take the
+  one sharing-writes key before they read again what they decided on, so they cannot
+  both pass, and no chain ends half shared.
 
-An ``asyncio.Barrier`` holds each writer right after its check (the claim check, or
-the count of forks) until the other writer has passed its own check too, or half a
-second has passed. With the keys, the second writer is still waiting for them, so the
-first commits alone; without them, both checks read the state before either commit.
+An ``asyncio.Barrier`` holds each writer right after its check (the claim check, the
+count of forks, the chain read again, or a create's or delete's check) until the other
+writer has passed its own check too, or half a second has passed. With the keys, the
+second writer is still waiting for them, so the first commits alone; without them, both
+checks read the state before either commit.
 
 Environment: `HERD_TEST_PG_DSN` names the database (unset or empty, the suite is
 skipped and connects to nothing; a named database that does not answer skips it too),
@@ -35,8 +39,9 @@ from app.config import settings
 from app.models.connection import Connection
 from app.models.fork import ForkConnection, ForkStatus_ACTIVE, ForkVersion, ReservationFork
 from app.routes.forks import save_fork_internal
+from app.schemas.connection import ConnectionCreate
 from app.schemas.fork import ForkSaveRequest
-from app.services import fork_save_service, link_sharing
+from app.services import connection_service, fork_save_service, link_sharing
 from fastapi import HTTPException
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
@@ -270,5 +275,130 @@ async def test_a_save_and_a_change_to_exclusive_cannot_both_pass(session_factory
         else:
             assert len(b_on_trunk) == 1
             assert change_result.detail["error"] == "shared_link_in_use"
+    finally:
+        await rows.drop()
+
+
+def _panel_lab(rows: Cleanup, types: dict, monkeypatch):
+    """Inventory and execution stood in for: s1 and s2 are Layer 2 switches, the panel
+    has no driver, the server is a server, and no port has a wiring row."""
+
+    async def _types(device_ids):
+        return {d: types[d] for d in device_ids if d in types}
+
+    async def _no_rows(ports):
+        return []
+
+    monkeypatch.setattr(link_sharing, "fetch_device_types", _types)
+    monkeypatch.setattr(link_sharing, "fetch_unreleased_ports", _no_rows)
+
+
+async def _sharing_of(session_factory, ids) -> dict:
+    async with session_factory() as db:
+        query = select(Connection.id, Connection.sharing).where(Connection.id.in_(ids))
+        rows = (await db.execute(query)).all()
+    return dict(rows)
+
+
+async def test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass(
+    session_factory, monkeypatch
+):
+    """Review O3: s1 - panel - s2 is made shared while the panel-s2 cable is deleted.
+    Both take the sharing-writes key before they read again what they decided on, so
+    exactly one passes, and no chain ends with one cable shared and the other gone."""
+    rows = Cleanup(session_factory)
+    s1, panel, s2 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    try:
+        first = await rows.cable(s1, "up", panel, "f1")
+        second = await rows.cable(panel, "r1", s2, "up")
+        _panel_lab(rows, {s1: "Layer 2 Switch", s2: "Layer 2 Switch", panel: None}, monkeypatch)
+        barrier = asyncio.Barrier(2)
+        _barrier_after(link_sharing, "walk_chain_cached", barrier, monkeypatch)
+        _barrier_after(connection_service, "check_delete", barrier, monkeypatch)
+
+        async def _share():
+            async with session_factory() as db:
+                conn = await db.get(Connection, first)
+                return await link_sharing.apply_sharing(
+                    db, conn, "shared", "admin", expected=[first, second]
+                )
+
+        async def _delete():
+            async with session_factory() as db:
+                return await connection_service.delete_connection(db, second)
+
+        results = await asyncio.gather(_share(), _delete(), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                assert isinstance(result, HTTPException) and result.status_code == 409, results
+                assert result.detail["error"] == "sharing_chain_changed", results
+        assert sum(not isinstance(r, BaseException) for r in results) == 1, results
+        state = await _sharing_of(session_factory, [first, second])
+        assert state in (
+            {first: "shared", second: "shared"},
+            {first: "exclusive"},
+        ), state
+    finally:
+        await rows.drop()
+
+
+async def test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass(
+    session_factory, monkeypatch
+):
+    """s1 - panel - s2 is made shared while a server is cabled to the panel. Exactly
+    one passes: the chain never ends shared with an exclusive server cable in it."""
+    rows = Cleanup(session_factory)
+    s1, panel, s2, server = (uuid.uuid4() for _ in range(4))
+    try:
+        first = await rows.cable(s1, "up", panel, "f1")
+        second = await rows.cable(panel, "r1", s2, "up")
+        _panel_lab(
+            rows,
+            {s1: "Layer 2 Switch", s2: "Layer 2 Switch", panel: None, server: "Server"},
+            monkeypatch,
+        )
+        barrier = asyncio.Barrier(2)
+        _barrier_after(link_sharing, "walk_chain_cached", barrier, monkeypatch)
+        _barrier_after(connection_service, "check_new_exclusive_cables", barrier, monkeypatch)
+        monkeypatch.setattr(settings, "enforce_device_group_boundaries", False)
+
+        async def _share():
+            async with session_factory() as db:
+                conn = await db.get(Connection, first)
+                return await link_sharing.apply_sharing(
+                    db, conn, "shared", "admin", expected=[first, second]
+                )
+
+        async def _create():
+            async with session_factory() as db:
+                conn = await connection_service.create_connection(
+                    db,
+                    ConnectionCreate(
+                        device_a_id=panel, port_a="f2", device_b_id=server, port_b="eth0"
+                    ),
+                    "admin",
+                )
+                rows.connections.append(conn.id)
+                return conn
+
+        results = await asyncio.gather(_share(), _create(), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                assert isinstance(result, HTTPException) and result.status_code == 409, results
+                assert result.detail["error"] == "sharing_chain_changed", results
+        assert sum(not isinstance(r, BaseException) for r in results) == 1, results
+        async with session_factory() as db:
+            at_panel = (
+                (
+                    await db.execute(
+                        select(Connection.sharing).where(
+                            (Connection.device_a_id == panel) | (Connection.device_b_id == panel)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert sorted(at_panel) in (["shared", "shared"], ["exclusive"] * 3), at_panel
     finally:
         await rows.drop()
