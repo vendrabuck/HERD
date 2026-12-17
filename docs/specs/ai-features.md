@@ -2269,9 +2269,13 @@ plain sentences.
   Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
-  reports `enabled`. \
+  reports `enabled` and the caller owns the reservation, whatever the caller's role: the
+  assistant's first turn reads the reservation with the caller's token and that read is
+  owner-only (AI-CONV-1), so on anyone else's reservation every question would answer
+  `Reservation not found` (issue #2064). The dialog stays mounted across reservations, so a
+  tab left on the assistant shows Details on a reservation the caller does not own. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`hides the AI assistant tab when the AI status is disabled`, `shows the AI assistant tab and renders it when AI is enabled`)
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`hides the AI assistant tab when the AI status is disabled`, `shows the AI assistant tab and renders it when AI is enabled`, `offers no AI assistant tab to a %s who does not own the reservation (issue #2064)`, `offers the AI assistant tab to its owner who is a %s (issue #2064)`, `shows Details, not an empty pane, when the assistant tab was open on the caller's own reservation and another user's opens (issue #2064)`)
 - **AI-UI-9.** The AI Assistant tab is the multi-turn chat, the only assistant UI in the
   browser (issue #1338 deleted the single-shot form and its build flag); every turn goes
   through the streaming route, and the buffered route has no browser caller. Send stays
@@ -2418,14 +2422,21 @@ plain sentences.
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`fills the times with the commit dialog's defaults (issue #1948)`, `sends both times with the prompt as instants (issue #1948)`, `refuses %s in the dialog and sends nothing (issue #1948)`, `refuses an empty time in the dialog and sends nothing (issue #1948)`, `refreshes untouched default times on each opening and keeps typed ones (issue #1948)`, `starts fresh default times after a successful generate, even from typed ones (issue #1948)`, `refuses %s with the service's sentence and sends nothing`, `sends %s`, `leaves the ahead bound and the cap to a status that disables them`, `names an ahead bound that is not whole days in seconds`, `shows the service's 409 sentence as text instead of a generic failure (issue #1948)`, `renders no time fields while closed, so the page holds one Start time (issue #1948)`); `frontend/src/test/lib/generationWindow.test.ts` (`the past grace passes at the bound and refuses one millisecond older`, `the ahead bound passes at the bound and refuses one millisecond later`, `the cap passes at the cap and refuses one millisecond longer`, `checks in the service's order: past, then ahead, then the cap`, `0 disables the ahead bound and the cap, never the grace`); `frontend/src/test/api/ai.test.tsx` (`sends no time for %s`, `sends both times when both are given`); `frontend/src/test/components/AICommitDialog.test.tsx` (`starts the times from the window the devices were chosen for`, `says the devices were chosen for the earlier window while either time differs`, `commits the changed window as instants`, `a proposal with no window starts from the defaults and never shows the note`, `commits the proposal's own instants while the times are untouched`, `a second proposal arriving while the first is pending shows its own window, untouched`, `a second proposal arriving while the dialog is open replaces the window and drops the note`, `a window changed and then cancelled is the proposal's window again on the next opening`, `a proposal with no window counts its defaults from each opening, not the first`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`a discarded second proposal also clears the first one's bar and commit proposal (issue #1948)`)
 - **AI-UI-22.** After a commit, the dialog's toast is `Topology and reservation created`
   only when every device's config result is `success`, or `skipped` without an error.
-  Otherwise it is `Topology created, but ` followed by one clause per kind present, in
-  this order and joined by `; `: `<n> device config(s) failed to apply` for `failed`,
-  `<n> device config(s) got no answer in time and may still be applying` for `unknown`,
-  and `<n> device config(s) was (were) not attempted before the time limit` for a
-  `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-20; issue #2042). It does not
-  name the devices. \
-  Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`); `frontend/src/lib/aiCommitResult.ts` (`commitConfigProblemText`); `frontend/src/types/ai.types.ts` (`DeviceConfigResult`) \
-  Pinned by: `frontend/src/test/lib/aiCommitResult.test.ts` (`keeps the failed-only sentence the toast always had`, `never counts a push with no answer as failed`, `names the devices the time limit left unattempted`, `joins every kind present in a fixed order`); `frontend/src/test/components/AICommitDialogConfigResults.test.tsx` (`does not call a push with no answer failed`, `names a device the time limit left unattempted, but not one without a config`, `keeps the success toast when every device applied or had no config`, `keeps the failed sentence for a push execution refused`)
+  Otherwise it is an error toast that stays until dismissed: a first line
+  `Topology created, but ` followed by one clause per kind present, in this order and
+  joined by `; `, then a colon: `<n> device config(s) failed to apply` for `failed`,
+  `<n> device config(s) got no answer in time and may have been configured, so check it
+  (them)` for `unknown`, and `<n> device config(s) was (were) not attempted before the
+  time limit` for a `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-20; issues
+  #2042, #2066). Only a `failed` result is called failed: a push with no answer may have
+  been applied, and a device left unattempted was not. Then one line per result of those
+  kinds, in the same order, `<role>: <reason>`, the proposal role and the result's
+  `error`, or `no reason given` when the error is missing or blank, each through
+  `isolated`, at most five lines and then `and <n> more`; the toast takes
+  `BREAK_ANYWHERE_CLASS`. Each kind of outcome the toast counts is one entry of
+  `CONFIG_PROBLEM_KINDS`. \
+  Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`); `frontend/src/lib/aiCommitConfigToast.ts` (`commitConfigProblemText`, `CONFIG_PROBLEM_KINDS`, `CONFIG_NO_REASON_TEXT`, `CONFIG_PROBLEM_MAX_LINES`); `frontend/src/lib/toastUntilDismissed.ts` (`toastErrorUntilDismissed`); `frontend/src/types/ai.types.ts` (`DeviceConfigResult`) \
+  Pinned by: `frontend/src/test/lib/aiCommitConfigToast.test.ts` (`is null when every device applied or had no config`, `names each failed device by role with its reason, after the count, and leaves out the others`, `says one device config in the singular`, `gives a fixed reason when the error is %j`, `lists at most five devices, then how many more`, `holds a role or a reason with a newline, a direction control, or markup inside its isolate`, `never calls a push with no answer failed, and says to check it`, `names the devices the time limit left unattempted, but not one with no config`, `joins every kind present in a fixed order, with the device lines in the same order`); `frontend/src/test/components/AICommitDialog.test.tsx` (`names each failed device config's role and reason in a toast that stays until dismissed`, `calls onCommitted with the successful response`); `frontend/src/test/components/AICommitDialogConfigResults.test.tsx` (`does not call a push with no answer failed`, `names a device the time limit left unattempted, but not one without a config`, `keeps the success toast when every device applied or had no config`, `keeps the failed sentence for a push execution refused`)
 
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).

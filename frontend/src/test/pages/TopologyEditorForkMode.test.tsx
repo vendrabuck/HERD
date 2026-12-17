@@ -77,6 +77,7 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
+import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT } from "@/lib/forkLoad";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
@@ -178,6 +179,150 @@ afterEach(() => {
   hydration.real = false;
   rfProps.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+// Issue #2067: View as-built on a reservation that ended without a fork read a
+// 404 the editor had no path for, and it stayed on "Loading canvas..." under
+// the live edit bar. A failed fork read now shows the reason and the way back.
+describe("TopologyEditorPage live edit when the fork read fails (issue #2067)", () => {
+  function serveForkFailure(
+    answer: () => Response,
+    reservation: Record<string, unknown> | null,
+  ) {
+    let forkReads = 0;
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork`, () => {
+        forkReads += 1;
+        return answer();
+      }),
+      ...(reservation === null
+        ? [
+            http.get(`/api/reservations/${RES_ID}`, () =>
+              HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+            ),
+          ]
+        : []),
+      ...baseHandlers(makeFork(), reservation ?? RESERVATION),
+    );
+    return () => forkReads;
+  }
+
+  function expectNoEditor() {
+    expect(screen.queryByText("Loading canvas...")).not.toBeInTheDocument();
+    expect(screen.queryByText("EDITING LIVE RESERVATION")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Editing reservation/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Loading fork..." })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("react-flow")).not.toBeInTheDocument();
+  }
+
+  it.each(["CANCELLED", "FAILED", "COMPLETED"])(
+    "says a %s reservation with no fork has no as-built record, and offers the way back",
+    async (status) => {
+      serveForkFailure(
+        () => HttpResponse.json({ detail: "Fork not found" }, { status: 404 }),
+        { ...RESERVATION, status },
+      );
+      renderPage();
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        /^This reservation has no as-built record: it ended before its topology was set up\.$/,
+      );
+      expect(NO_AS_BUILT_RECORD_TEXT).toBe(
+        "This reservation has no as-built record: it ended before its topology was set up.",
+      );
+      expectNoEditor();
+      fireEvent.click(screen.getByRole("button", { name: "Back to reservations" }));
+      expect(await screen.findByText("reservations page")).toBeInTheDocument();
+    },
+  );
+
+  it.each(["PENDING", "PENDING_PROVISION"])(
+    "says a %s reservation has not started, never that it ended, and offers Retry",
+    async (status) => {
+      let activated = false;
+      const forkReads = serveForkFailure(
+        () =>
+          activated
+            ? HttpResponse.json(makeFork())
+            : HttpResponse.json({ detail: "Fork not found" }, { status: 404 }),
+        { ...RESERVATION, status },
+      );
+      renderPage();
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Could not load this reservation's topology. Fork not found",
+      );
+      expect(screen.getByText(NOT_STARTED_TEXT)).toBeInTheDocument();
+      expect(NOT_STARTED_TEXT).toBe(
+        "This reservation has not started, so its topology is not set up yet. Retry once it is active.",
+      );
+      expect(screen.queryByText(NO_AS_BUILT_RECORD_TEXT)).not.toBeInTheDocument();
+      expect(screen.queryByText(/ended/)).not.toBeInTheDocument();
+      expectNoEditor();
+
+      activated = true;
+      const reads = forkReads();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Retry loading this reservation's topology" }),
+      );
+      await waitForCanvasReady();
+      expect(forkReads()).toBe(reads + 1);
+      expect(screen.queryByText(NOT_STARTED_TEXT)).not.toBeInTheDocument();
+    },
+  );
+
+  it("shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds", async () => {
+    let fail = true;
+    const forkReads = serveForkFailure(
+      () =>
+        fail
+          ? HttpResponse.json({ detail: "Cabling service is unavailable" }, { status: 503 })
+          : HttpResponse.json(makeFork()),
+      RESERVATION,
+    );
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not load this reservation's topology. Cabling service is unavailable",
+    );
+    expect(screen.queryByText(NO_AS_BUILT_RECORD_TEXT)).not.toBeInTheDocument();
+    expectNoEditor();
+    expect(screen.getByRole("button", { name: "Back to reservations" })).toBeInTheDocument();
+
+    fail = false;
+    const reads = forkReads();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading this reservation's topology" }));
+    await waitForCanvasReady();
+    expect(forkReads()).toBe(reads + 1);
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["fork-node"]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("calls a 404 on an ACTIVE reservation a load error, not a missing as-built record", async () => {
+    serveForkFailure(
+      () => HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+      RESERVATION,
+    );
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not load this reservation's topology. Reservation not found",
+    );
+    expect(screen.queryByText(NO_AS_BUILT_RECORD_TEXT)).not.toBeInTheDocument();
+    expectNoEditor();
+  });
+
+  it("calls a 404 a load error when the reservation itself cannot be read", async () => {
+    serveForkFailure(
+      () => HttpResponse.json({ detail: "Fork not found" }, { status: 404 }),
+      null,
+    );
+    renderPage();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load this reservation's topology. Fork not found");
+    expect(screen.queryByText(NO_AS_BUILT_RECORD_TEXT)).not.toBeInTheDocument();
+    expectNoEditor();
+  });
 });
 
 describe("TopologyEditorPage live-edit fork mode", () => {
@@ -1173,7 +1318,9 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
     const conflictHeading = await screen.findByText("Ports already claimed by another reservation");
-    expect(screen.getByText(/port eth1/)).toBeInTheDocument();
+    expect(
+      screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === "port eth1"),
+    ).toBeInTheDocument();
     // The canvas is untouched: the fork node is still there for the user to rework.
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node");
 

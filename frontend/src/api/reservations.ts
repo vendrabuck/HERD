@@ -961,7 +961,9 @@ export function useRetryReservationWiring() {
 // `conflicts` array directly instead. Issue #1406: the conflict dialog renders
 // `message` and each conflict's three ids, so a body passes only when
 // `message` is a string or absent and every conflict is an object whose
-// `reservation_id`, `device_id`, and `port` are strings; any other body (an
+// `reservation_id`, `device_id`, and `port` are strings, and whose holder
+// fields (issue #2068) are all absent, or `owner_name` a string with
+// `start_time` and `end_time` instants; any other body (an
 // object or list `message`, a null or numeric id, a null entry) answers null
 // and the caller shows its fixed fallback instead of throwing mid-render and
 // losing the drawing. Every narrower below checks the fields it hands to a
@@ -972,8 +974,20 @@ export function forkConflictDetail(err: unknown): ForkConflictDetail | null {
     409,
     (d) =>
       isOptionalString(d.message) &&
-      isListOf(d.conflicts, (conflict) =>
-        hasFields(conflict, { reservation_id: isString, device_id: isString, port: isString }),
+      isListOf(
+        d.conflicts,
+        (conflict) =>
+          hasFields(conflict, { reservation_id: isString, device_id: isString, port: isString }) &&
+          (hasFields(conflict, {
+            owner_name: (v) => v === undefined,
+            start_time: (v) => v === undefined,
+            end_time: (v) => v === undefined,
+          }) ||
+            hasFields(conflict, {
+              owner_name: isString,
+              start_time: isInstantString,
+              end_time: isInstantString,
+            })),
       ),
   );
 }

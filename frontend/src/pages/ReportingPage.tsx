@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import toast from "react-hot-toast";
 import {
   downloadUtilizationCsv,
   useUtilizationReport,
@@ -23,6 +24,11 @@ import { isUnclassifiedCategory, purposeCategoryLabel } from "@/lib/purposeCateg
 import { csvSafeCell } from "@/lib/csvSafety";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { errorDetail } from "@/lib/errors";
+import { trendAxis } from "@/lib/trendAxis";
+
+/** The toast of a failed CSV download whose answer names no reason (issue #2065). */
+export const CSV_DOWNLOAD_FAILED_TEXT = "Could not download the CSV.";
 
 function triggerCsvDownload(filename: string, body: string): void {
   const blob = new Blob([body], { type: "text/csv;charset=utf-8" });
@@ -150,12 +156,21 @@ export function ReportingPage() {
 
   const canDownload = Boolean(report.data) && windowValid && !report.isLoading;
 
+  // A failed download says so (issue #2065): the server's detail when its
+  // answer carries one (a 503 when a lookup it needs failed, a 422 for a bad
+  // window), else a fixed sentence, and no file is saved.
   const handleServerCsv = async (section: UtilizationCsvSection) => {
-    const { filename, body } = await downloadUtilizationCsv(
-      { start: toIso(window.start), end: toIso(window.end) },
-      section,
-    );
-    triggerCsvDownload(filename, body);
+    let download: { filename: string; body: string };
+    try {
+      download = await downloadUtilizationCsv(
+        { start: toIso(window.start), end: toIso(window.end) },
+        section,
+      );
+    } catch (err) {
+      toast.error(errorDetail(err, CSV_DOWNLOAD_FAILED_TEXT));
+      return;
+    }
+    triggerCsvDownload(download.filename, download.body);
   };
 
   const handleTemplateCsv = () => {
@@ -818,7 +833,9 @@ function DailyTrendChart({ data, loading }: { data: DayBucket[]; loading: boolea
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
 
-  const maxHours = Math.max(1, ...data.map((d) => d.hours));
+  // Gridlines sit at exact values on a scale that fits the largest bar, so a
+  // label is never a rounded copy of another (lib/trendAxis.ts).
+  const axis = trendAxis(Math.max(0, ...data.map((d) => d.hours)));
   const barGap = 3;
   const barW = data.length > 0 ? Math.max(2, chartW / data.length - barGap) : 0;
 
@@ -836,11 +853,11 @@ function DailyTrendChart({ data, loading }: { data: DayBucket[]; loading: boolea
           </div>
         ) : (
           <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-40" role="img" aria-label="Daily reservation-hours trend">
-            {[0, 0.5, 1].map((frac) => {
-              const y = padTop + chartH - frac * chartH;
-              const isBaseline = frac === 0;
+            {axis.lines.map((line) => {
+              const y = padTop + chartH - (line.value / axis.top) * chartH;
+              const isBaseline = line.value === 0;
               return (
-                <g key={frac}>
+                <g key={line.label}>
                   <line
                     x1={padLeft}
                     y1={y}
@@ -855,13 +872,13 @@ function DailyTrendChart({ data, loading }: { data: DayBucket[]; loading: boolea
                     fontSize="10"
                     fill="#6b7280"
                   >
-                    {(maxHours * frac).toFixed(0)}
+                    {line.label}
                   </text>
                 </g>
               );
             })}
             {data.map((d, i) => {
-              const h = (d.hours / maxHours) * chartH;
+              const h = (d.hours / axis.top) * chartH;
               const x = padLeft + i * (barW + barGap);
               const y = padTop + (chartH - h);
               return (

@@ -561,7 +561,7 @@ The commit toast says how many device configs failed; each failed `config_result
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
 
-### `Topology created, but N device configs got no answer in time and may still be applying`
+### `Topology created, but N device configs got no answer in time and may have been configured, so check them`
 
 The commit's configuration push for those devices got no answer from execution: each such `config_results` row carries `status: unknown` and an `error` starting `no answer from execution`. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
 
