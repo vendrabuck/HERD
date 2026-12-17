@@ -1,0 +1,51 @@
+# The header as an admin sees it (quickstart.html, "What each tab does"), so the
+# Reporting tab and the Administration menu show. Signed in as the seeded admin1. The
+# page under the header is hidden: the figure is about the bar alone. The version and
+# the bell's unread count change between captures; the caption quotes neither.
+alt = "The HERD header for an admin: the HERD wordmark with the version, the Inventory, Templates, Topology, Reservations, and Reporting tabs and the Administration menu, then on the right the help icon, the notifications bell, Settings, the account's name, and Logout."
+user = "admin1"
+route = "/inventory"
+clip = "header"
+viewport = [1280, 600]
+margin = [0, 0, 52, 0]
+css = "main { visibility: hidden; }"
+
+[[pins]]
+n = 1
+selector = 'span:has(> [data-testid="app-version-header"])'
+side = "b"
+
+[[pins]]
+n = 2
+selector = 'role=navigation[name="Main"] >> role=link[name="Inventory" s]'
+side = "b"
+
+[[pins]]
+n = 3
+selector = 'role=navigation[name="Main"] >> role=link[name="Topology" s]'
+side = "b"
+
+[[pins]]
+n = 4
+selector = 'role=navigation[name="Main"] >> role=link[name="Reservations" s]'
+side = "b"
+
+[[pins]]
+n = 5
+selector = 'role=navigation[name="Main"] >> role=link[name="Reporting" s]'
+side = "b"
+
+[[pins]]
+n = 6
+selector = 'role=button[name="Notifications" s]'
+side = "b"
+
+[[pins]]
+n = 7
+selector = 'role=link[name="Help" s]'
+side = "b"
+
+[[pins]]
+n = 8
+selector = 'span[title="admin1"]'
+side = "b"

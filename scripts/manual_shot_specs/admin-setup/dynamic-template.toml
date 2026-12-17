@@ -1,0 +1,52 @@
+# A dynamic template in the template editor (admin-setup.html, "Step 6, Hypervisors and
+# dynamic templates"): the sample template client-vm opened and switched to its edit
+# form. Edit only shows the form; the figure never clicks Save.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
+# reservation-detail): the template client-vm on the recipe driver Manual Sample
+# Hypervisor Driver and the hypervisor Manual sample hypervisor.
+alt = "The top of the template editor for the dynamic template client-vm: Name, Type locked on Dynamic (Hypervisor), Icon, the Exclusive box, Recipe Driver, Hypervisor, and Description."
+user = "admin1"
+route = "/templates"
+clip = 'div.rounded-lg.border:has(#tmpl-type)'
+viewport = [1280, 1000]
+margin = 24
+
+# The list shows the newest 50 templates first; its type filter is local state, so
+# narrowing it to dynamic templates keeps client-vm on the first page on a stack where
+# later runs added templates.
+[[steps]]
+action = "select"
+selector = 'select:has(> option[value="dynamic"])'
+option = "dynamic"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="client-vm" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Edit" s]'
+
+[[steps]]
+action = "expect"
+selector = '#tmpl-hypervisor'
+
+[[pins]]
+n = 1
+selector = '#tmpl-type'
+mark = "pin"
+side = "b"
+pad = 2
+
+[[pins]]
+n = 2
+selector = '#tmpl-driver'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = '#tmpl-hypervisor'
+side = "r"
+pad = 4

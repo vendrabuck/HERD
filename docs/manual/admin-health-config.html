@@ -76,42 +76,23 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/inventory/3f2a9c4e-1b7d-4e0a-9a51-6c2d8e0f4b13</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a class="active">Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a>Reporting</a><a>Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
-            <div class="hd-body" style="display:flex;gap:20px;align-items:flex-start;">
-              <div class="hd-card" style="width:220px;flex:none;padding:14px;font-size:13px;">
-                <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Hardware</div>
-                <div style="margin-bottom:12px;"><span style="font-size:11px;font-weight:500;padding:2px 8px;border-radius:4px;background:var(--gray-100);color:var(--gray-700);">Arista, 7050X</span></div>
-                <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Health</div>
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:40px;"><span class="hd-badge healthy" data-anno="1" data-anno-pin="b" data-anno-pad="3" data-anno-arrow>Healthy</span><span style="font-size:11px;color:var(--gray-500);" data-anno="2" data-anno-pin="r" data-anno-pad="3" data-anno-arrow>polled every 60s</span></div>
-                <div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:4px;">Dates</div>
-                <div style="color:var(--gray-500);">Created: <span style="color:var(--gray-900);">Nov 3, 2026</span></div>
-              </div>
-              <div style="flex:1;min-width:0;">
-                <div class="hd-h1" style="justify-content:space-between;">Device Details <span style="display:flex;gap:8px;"><span class="hd-btn secondary sm">Back</span><span class="hd-btn primary sm">Edit</span></span></div>
-                <div class="hd-card" style="padding:16px 18px;">
-                  <div style="font-size:15px;font-weight:600;color:var(--gray-900);">spine-sw-01</div>
-                  <div style="font-size:13px;color:var(--gray-500);margin-bottom:12px;">Arista 7050X</div>
-                  <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;font-size:13px;">
-                    <div><div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Topology</div><span class="hd-badge physical">PHYSICAL</span></div>
-                    <div><div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Status</div><span class="hd-badge available">AVAILABLE</span></div>
-                    <div><div style="font-size:11px;font-weight:500;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">ID</div><span class="mono" style="font-size:12px;color:var(--gray-600);">3f2a9c4e-...</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+        <!-- shot:admin-health-config/health-badge:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-health-config/health-badge.png" width="272" height="57" alt="The Health block of a device page: the health badge and, beside it, the polling cadence." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:16.18%;top:49.64%;width:19.37%;height:35.09%" data-anno="1" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:38.49%;top:53.15%;width:32.13%;height:28.07%" data-anno="2" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-health-config/health-badge.png">Open the full-size image</a>
+        <!-- shot:admin-health-config/health-badge:end -->
       </div>
-      <p class="shotcap"><b>The health badge on a device page.</b> The state, and the polling cadence beside it.</p>
+      <p class="shotcap"><b>The health badge on a device page.</b> The Health block of the side panel: the state, and the polling cadence beside it.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The health badge.</b> One of four states (below). Every device shows one; a device that has never been polled shows Unknown, and one whose polling stopped after a poll keeps its last result. Hover it for the time of the last poll ("Last polled: ..." in your local time, or "Never polled").</li>
+      <li><b>The health badge.</b> One of four states (below); a device that has never been polled shows Unknown. Hover it for the time of the last poll.</li>
       <li><b>The cadence.</b> "polled every 60s" shows only when the device or its template has an interval.</li>
     </ol>
+    <p>Every device shows a badge, and one whose polling stopped after a poll keeps its last result. The hover text reads "Last polled: ..." in your local time, or "Never polled".</p>
 
     <div class="hd-card" style="margin:18px 0;">
       <table class="hd-table">
@@ -145,37 +126,29 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-body" style="padding:18px;">
-              <div class="hd-card" style="max-width:680px;padding:14px 16px;">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-                  <div><div style="font-size:14px;font-weight:600;color:var(--gray-900);">Configuration history</div><div style="font-size:12px;color:var(--gray-500);">3 versions</div></div>
-                  <div style="display:flex;gap:8px;"><span class="hd-btn secondary sm" style="background:#fff;border-color:var(--gray-300);" data-anno="1" data-anno-pin="t" data-anno-arrow>Compare</span><span class="hd-btn primary sm" data-anno="4" data-anno-pin="t" data-anno-arrow>New version</span></div>
-                </div>
-                <table class="hd-table compact">
-                  <thead><tr><th style="width:28px;"></th><th>Ver</th><th>Author</th><th>When</th><th>Description</th><th style="text-align:right;">Actions</th></tr></thead>
-                  <tbody>
-                    <tr><td><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;display:inline-block;vertical-align:middle;"></span></td><td style="font-weight:500;">v8</td><td style="color:var(--gray-600);">jordan</td><td style="color:var(--gray-500);">12/10/2026, 4:18 PM</td><td>Restored from v6</td><td style="text-align:right;white-space:nowrap;"><span class="hd-btn ghost sm" style="color:var(--gray-700);" data-anno="5" data-anno-pin="t" data-anno-arrow>View</span><span class="hd-btn ghost sm" style="color:var(--gray-700);">Restore</span><span class="hd-btn ghost sm" style="color:var(--blue-700);">Apply</span></td></tr>
-                    <tr><td><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;display:inline-block;vertical-align:middle;background:var(--blue-600);border-color:var(--blue-600);"></span></td><td style="font-weight:500;">v7</td><td style="color:var(--gray-600);">sara.k</td><td style="color:var(--gray-500);">12/9/2026, 9:40 AM</td><td>Uplink to lab segment b</td><td style="text-align:right;white-space:nowrap;"><span class="hd-btn ghost sm" style="color:var(--gray-700);">View</span><span class="hd-btn ghost sm" style="color:var(--gray-700);">Restore</span><span class="hd-btn ghost sm" style="color:var(--blue-700);" data-anno="2" data-anno-pin="r" data-anno-arrow>Apply</span></td></tr>
-                    <tr><td><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;display:inline-block;vertical-align:middle;background:var(--blue-600);border-color:var(--blue-600);"></span></td><td style="font-weight:500;">v6</td><td style="color:var(--gray-600);">jordan</td><td style="color:var(--gray-500);">12/2/2026, 2:02 PM</td><td>Baseline</td><td style="text-align:right;white-space:nowrap;"><span class="hd-btn ghost sm" style="color:var(--gray-700);">View</span><span class="hd-btn ghost sm" style="color:var(--gray-700);" data-anno="3" data-anno-pin="b" data-anno-arrow>Restore</span><span class="hd-btn ghost sm" style="color:var(--blue-700);">Apply</span></td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
+        <!-- shot:admin-health-config/config-history:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-health-config/config-history.png" width="912" height="287" alt="The Configuration history section of a device page: the version count, the Compare and New version buttons, and the three versions newest first, each with a tick box, its number, author, time, description, and the View, Restore, and Apply buttons; v3 and v2 are ticked." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:73.86%;top:15.43%;width:8.26%;height:10.45%" data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:87.83%;top:45.4%;width:5.05%;height:8.36%" data-anno="2" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:81.02%;top:73.97%;width:6.36%;height:8.36%" data-anno="3" data-anno-pin="b" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:83%;top:15.43%;width:9.87%;height:10.45%" data-anno="4" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:76%;top:73.97%;width:4.58%;height:8.36%" data-anno="5" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-health-config/config-history.png">Open the full-size image</a>
+        <!-- shot:admin-health-config/config-history:end -->
       </div>
-      <p class="shotcap"><b>Configuration history</b> on a device page. Every row offers View, Restore, and Apply; no row is marked as the live one.</p>
+      <p class="shotcap"><b>Configuration history</b> on a device page, with two versions ticked for Compare. Every row offers View, Restore, and Apply; no row is marked as the live one.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Compare.</b> Tick exactly two versions, then press Compare: a dialog titled <b>Config diff</b> shows the first one you ticked against the second (see <a href="#diff">Diff &amp; restore</a>). Ticking a third drops the earlier of the two.</li>
-      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b> and pushes the version at once; with a time, it reads <b>Schedule</b> (see <a href="#schedule">Scheduled apply &amp; dry run</a>).</li>
-      <li><b>Restore.</b> Asks "Restore this version?", then creates a new config version copied from the older one, described "Restored from v6" unless a description is given through the API. The new version is a draft: nothing is applied to the device until you apply it. Guarded like topology restore (issue #337): if the device is held by an active reservation (ACTIVE, PENDING_PROVISION, or PENDING) that belongs to someone else, the restore is blocked with a 409. A reservation you own does not block your own restore, and if the reservations service cannot be reached the restore fails closed with a 503 rather than proceeding.</li>
-      <li><b>New version.</b> Opens <b>New config version</b>: <b>Config (JSON)</b> and <b>Description (optional)</b>, then <b>Save</b>. The JSON is checked against the schema of the device's connection type; a Management config holds <code>vlan</code>, <code>ip</code>, <code>hostname</code>, and <code>description</code>.</li>
+      <li><b>Compare.</b> Tick exactly two versions, then press Compare: a dialog titled <b>Config diff</b> shows the first one you ticked against the second (see <a href="#diff">Diff &amp; restore</a>).</li>
+      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b>; with a time, it reads <b>Schedule</b>.</li>
+      <li><b>Restore.</b> Asks "Restore this version?", then creates a new version copied from this one, described "Restored from v1" here. The new version is a draft: nothing reaches the device until you apply it.</li>
+      <li><b>New version.</b> Opens <b>New config version</b>: <b>Config (JSON)</b> and <b>Description (optional)</b>, then <b>Save</b>.</li>
       <li><b>View.</b> Shows that version's config as JSON.</li>
     </ol>
+    <p>Ticking a third version drops the earlier of the two. <b>Apply now</b> pushes the version at once, and <b>Schedule</b> queues it for the time you give (see <a href="#schedule">Scheduled apply &amp; dry run</a>). A restored version is described "Restored from v&lt;N&gt;" unless a description is given through the API. Restore is guarded like topology restore (issue #337): if the device is held by an active reservation (ACTIVE, PENDING_PROVISION, or PENDING) that belongs to someone else, the restore is blocked with a 409. A reservation you own does not block your own restore, and if the reservations service cannot be reached the restore fails closed with a 503 rather than proceeding. A new version's JSON is checked against the schema of the device's connection type; a Management config holds <code>vlan</code>, <code>ip</code>, <code>hostname</code>, and <code>description</code>.</p>
 
     <h2 class="sec" id="diff">What changed</h2>
     <p class="sectitle">Diff &amp; restore</p>
@@ -183,26 +156,20 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div style="padding:20px;background:var(--gray-100);">
-            <div class="hd-diff" style="max-width:560px;margin:0 auto;background:var(--gray-50);">
-              <div class="dl ctx">--- v6</div>
-              <div class="dl ctx">+++ v7</div>
-              <div class="dl ctx">@@ -1,6 +1,6 @@</div>
-              <div class="dl ctx"> {</div>
-              <div class="dl ctx">-  &quot;description&quot;: &quot;legacy uplink&quot;,</div>
-              <div class="dl ctx">+  &quot;description&quot;: &quot;lab segment b&quot;,</div>
-              <div class="dl ctx">   &quot;hostname&quot;: &quot;spine-sw-01&quot;,</div>
-              <div class="dl ctx">   &quot;ip&quot;: &quot;10.0.0.1&quot;,</div>
-              <div class="dl ctx">-  &quot;vlan&quot;: 100</div>
-              <div class="dl ctx">+  &quot;vlan&quot;: 250</div>
-              <div class="dl ctx"> }</div>
-            </div>
-          </div></div>
+        <!-- shot:admin-health-config/config-diff:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-health-config/config-diff.png" width="640" height="406" alt="The Config diff dialog: unified diff text from v1 to v2, where the description and the VLAN lines change, and a Close button." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:13.91%;top:28.2%;width:72.19%;height:45.81%" data-anno="1" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-health-config/config-diff.png">Open the full-size image</a>
+        <!-- shot:admin-health-config/config-diff:end -->
       </div>
-      <p class="shotcap"><b>The Config diff dialog's text</b> for v6 ticked first and v7 second.</p>
+      <p class="shotcap"><b>The Config diff dialog</b> for v1 ticked first and v2 second.</p>
     </figure>
+
+    <ol class="legend">
+      <li><b>The diff.</b> Unified-diff text of the two versions' JSON, headed by their version numbers; here the description and the VLAN changed.</li>
+    </ol>
 
     <h2 class="sec" id="schedule">Pushing config on a schedule</h2>
     <p class="sectitle">Scheduled apply &amp; dry run</p>
