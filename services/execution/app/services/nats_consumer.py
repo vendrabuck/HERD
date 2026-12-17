@@ -5861,7 +5861,11 @@ async def _teardown_from_ledgers(
     On L1 and L2, rows with a pinned reason, rows another retry pass holds a live claim
     on, and rows whose key also has an ACTIVE row are left as they are; an L2 row with
     a nil or dangling allocation, or an L3 pin with no routes, is released with no
-    driver call (WIRE-TEARDOWN-6).
+    driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
+    owes a lost join's removal, is neither parked nor removed when an ACTIVE membership
+    of any reservation on an ACTIVE allocation holds the number of the row's allocation
+    on its port (`settle_teardown_removal_if_number_held`); it is released with no
+    driver call while it is still FAILED on the allocation the teardown read.
 
     This pass drives those removals with no claim, and a parked row is FAILED intended
     RELEASED with attempts 0, the shape the retry tick selects on a frozen reservation.
@@ -5933,6 +5937,7 @@ async def _teardown_ledger_rows(
         failed_memberships_for_reservation,
         park_stale_l2_build,
         release_l2_membership,
+        settle_teardown_removal_if_number_held,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6080,14 +6085,19 @@ async def _teardown_ledger_rows(
         # parked row is: inside write_guard with an empty claim ledger (a row a retry
         # pass holds is left to that pass, whose own record settles it), through the L2
         # park, which keeps an intended-RELEASED row's direction, attempts, and reason
-        # and only writes the hold. Only an admitted row is removed here.
+        # and only writes the hold. Only an admitted row is removed here. Issue #2081:
+        # first, under the same lock, a row whose number another membership holds live
+        # on its port is settled with no driver call and is neither parked nor removed
+        # (settle_teardown_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
             parked = None
             async with (
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now:
+                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                    db, row, vlan_by_alloc.get(row.vlan_assignment_id)
+                ):
                     parked = await park_stale_l2_build(
                         db,
                         row.id,
@@ -6120,7 +6130,9 @@ async def _teardown_ledger_rows(
         # FAILED row, of the reservation on the same allocation still does, and the VLAN
         # is then deleted as before #1501). Issue #1814: the park leaves the row held, as
         # on L1, and so does a park that finds the row already moved into the release
-        # direction (it is removed below all the same).
+        # direction (it is removed below all the same). Issue #2081: before the park,
+        # under the same lock, the own-number check of the owed rows above (a lost join
+        # whose undo a live holder skipped is such a row, on its released allocation).
         for row in l2_failed:
             port_key = (str(row.switch_device_id), row.port)
             va_id = row.vlan_assignment_id
@@ -6152,7 +6164,9 @@ async def _teardown_ledger_rows(
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now:
+                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                    db, row, vlan_by_alloc[va_id]
+                ):
                     parked = await park_stale_l2_build(
                         db,
                         row.id,

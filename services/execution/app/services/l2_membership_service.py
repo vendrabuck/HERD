@@ -1389,6 +1389,67 @@ async def supersede_l2_release_if_reclaimed(
     return released is not None
 
 
+async def settle_teardown_removal_if_number_held(
+    db: AsyncSession,
+    row: L2PortAssignment,
+    vlan_id: int | None,
+) -> bool:
+    """The terminal teardown's own-number rule (issue #2081): True when the teardown
+    must not drive the removal of `vlan_id` from this row's port, False when it may.
+
+    `_teardown_ledger_rows` calls this inside the `write_guard` that locks the row,
+    before the row's park, for each row it would park and remove: a row that owes a
+    lost join's removal (JOIN_UNDO_PENDING_REMOVAL) and a FAILED intended-ACTIVE row
+    with a resolvable allocation. `row` is the copy the teardown read, and `vlan_id` is
+    the number its removal would name, that of the allocation the teardown read the row
+    on (None when the allocation does not resolve).
+
+    True when the row, read under the lock, is still FAILED and an ACTIVE membership on
+    its (switch, port), of any reservation, sits on an ACTIVE allocation holding
+    `vlan_id` (port_holds_number_live, the check the lost join's undo and the retry's
+    supersession of a landed add's removal make). The row is then settled RELEASED with
+    no driver call if it is still FAILED on the allocation the teardown read
+    (release_l2_membership with that allocation and no driver call, which also clears
+    its claim); a row moved onto another allocation since is left as it stands, unparked
+    and not removed. False, with nothing written, when `vlan_id` is None (a row with no
+    resolvable number is never settled here), when the row is no longer FAILED (the
+    park then answers it as it is, and the teardown drives nothing for it), and when no
+    such membership exists. A membership on the port in another number does not count:
+    the ordinary rule of WIRE-LEDGER-16 is not applied to the teardown's rows. The
+    check and the removal the teardown drives after it are two steps, as in the undo.
+    """
+    if vlan_id is None:
+        return False
+    status = (
+        await db.execute(
+            select(L2PortAssignment.status).where(L2PortAssignment.id == row.id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if status != "FAILED":
+        return False
+    if not await port_holds_number_live(db, row.switch_device_id, row.port, vlan_id):
+        return False
+    released = await release_l2_membership(
+        db,
+        row.reservation_id,
+        row.switch_device_id,
+        row.port,
+        expected_vlan_assignment_id=row.vlan_assignment_id,
+        removal_driven=False,
+    )
+    logger.info(
+        "Teardown left VLAN %s on switch %s port %s: a live membership holds that number "
+        "there; reservation %s's row %s with no driver call",
+        vlan_id,
+        row.switch_device_id,
+        row.port,
+        row.reservation_id,
+        "released" if released is not None else "left as it stands",
+        extra={"action": "l2_teardown_removal_skipped_for_live_holder"},
+    )
+    return True
+
+
 async def active_memberships_for_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
