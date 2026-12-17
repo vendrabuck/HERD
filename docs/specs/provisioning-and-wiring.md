@@ -2738,8 +2738,9 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   id> is protected`, unless its key already has a live row that still owes an undo, which
   is left exactly as it was: an `ACTIVE` row, a row intended `RELEASED`, or a FAILED
   intended-`ACTIVE` row with a retryable reason (a connect that may have landed). Such a
-  row stays the teardown's (WIRE-TEARDOWN-6) or the release channels' to undo; the
-  refusal writes over only a FAILED intended-`ACTIVE` row with a pinned reason, a build
+  row stays the teardown's (WIRE-TEARDOWN-6) or the release channels' to undo, and a
+  retry tick that selects a FAILED one refuses it again at each run, with no driver call
+  and no attempt counted; the refusal writes over only a FAILED intended-`ACTIVE` row with a pinned reason, a build
   that never reached a driver. The other builds go ahead, and a switch left with nothing
   to do loads no driver. The reason starts with `WIRING_UNRESOLVABLE_REASON`, so no
   retry channel drives the row (WIRE-RETRY-4), and neither the teardown nor a later save's
