@@ -111,7 +111,8 @@ async def test_a_stalled_provider_that_ignores_its_timeout_ends_at_the_deadline(
     )
     started = time.monotonic()
     with pytest.raises(AICallTimeoutError) as raised:
-        await METHODS[name][0](client)
+        # Bounded here too, so a broken bound fails the test instead of hanging it.
+        await asyncio.wait_for(METHODS[name][0](client), SLACK_S + 1)
     elapsed = time.monotonic() - started
     assert str(raised.value) == "AI structured-call deadline of 0.05s reached"
     assert raised.value.usage is None
@@ -131,7 +132,8 @@ async def test_a_stalled_provider_ends_at_the_per_request_timeout(name):
     )
     started = time.monotonic()
     with pytest.raises(AICallTimeoutError) as raised:
-        await METHODS[name][0](client)
+        # Bounded here too, so a broken bound fails the test instead of hanging it.
+        await asyncio.wait_for(METHODS[name][0](client), SLACK_S + 1)
     elapsed = time.monotonic() - started
     assert str(raised.value) == "AI call exceeded 0.05s"
     assert isinstance(raised.value, AIError)

@@ -95,6 +95,7 @@ def configure_push_timeout() -> httpx.Timeout:
         read=settings.execution_timeout_seconds + CONFIGURE_PUSH_MARGIN_SECONDS,
     )
 
+
 # The canvas a commit builds is larger than the commit request that describes it (a
 # node carries generated ids and fixed keys for each proposed device, an edge for each
 # proposed link), so it is measured before anything is written (issue #1466): cabling

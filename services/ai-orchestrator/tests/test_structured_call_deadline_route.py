@@ -82,7 +82,8 @@ async def test_a_stalled_model_ends_at_the_per_request_timeout(wire_name, route,
     wire = _wire(wire_name, route, delay_s=None)
 
     started = time.monotonic()
-    status, body = await _post(request())
+    # Bounded here too, so a broken bound fails the test instead of hanging it.
+    status, body = await asyncio.wait_for(_post(request()), SLACK_S + 1)
     elapsed = time.monotonic() - started
 
     assert (status, body["detail"]) == TIMED_OUT[route]
@@ -99,7 +100,8 @@ async def test_a_stalled_model_ends_at_the_deadline(wire_name, route, monkeypatc
     wire = _wire(wire_name, route, delay_s=None)
 
     started = time.monotonic()
-    status, body = await _post(request())
+    # Bounded here too, so a broken bound fails the test instead of hanging it.
+    status, body = await asyncio.wait_for(_post(request()), SLACK_S + 1)
     elapsed = time.monotonic() - started
 
     assert (status, body["detail"]) == TIMED_OUT[route]
