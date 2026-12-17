@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 import { Modal } from "@/components/ui/Modal";
 import {
@@ -6,7 +7,7 @@ import {
   useSharingChain,
   useUpdateConnectionSharing,
 } from "@/api/connections";
-import { useAdminReservationsByIds } from "@/api/reservations";
+import { readAdminReservationsByIds, useAdminReservationsByIds } from "@/api/reservations";
 import {
   EXCLUSIVE_MEANING,
   SHARE_MEANING,
@@ -39,14 +40,26 @@ export interface SharingDialogProps {
  * two sentences what the change means, and sends exactly the cable ids it
  * showed (TOPO-SHARE-7), so a chain that changed in between is refused rather
  * than changed unseen. A chain that cannot be shared says why and offers no
- * confirm. A refused change stays in the dialog in words (connectionSharing).
+ * confirm. A refused change stays in the dialog in words (connectionSharing);
+ * one that arrives after the dialog was closed is told in a toast instead.
  */
 export function SharingDialog({ connectionId, target, nameOf, onClose }: SharingDialogProps) {
   const chainQuery = useSharingChain(connectionId);
   const chain = chainQuery.data;
   const cableQueries = useConnectionsByIds(chain?.connection_ids ?? []);
   const update = useUpdateConnectionSharing();
+  const queryClient = useQueryClient();
   const [changeError, setChangeError] = useState<unknown>(null);
+  // True once the dialog is gone (closed by its close button or Escape while
+  // the change is in flight, or the page left), so the answer is told in a
+  // toast and does not close a dialog opened since.
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
+    };
+  }, []);
 
   const refusal = changeError ? readSharingRefusal(changeError) : null;
   const reservationIds = refusalReservationIds(refusal);
@@ -60,7 +73,12 @@ export function SharingDialog({ connectionId, target, nameOf, onClose }: Sharing
 
   const cables = cableQueries.map((q) => q.data).filter((c): c is Connection => !!c);
   const cablesFailed = cableQueries.some((q) => q.isError);
-  const cablesReady = !!chain && cables.length === chain.connection_ids.length;
+  // Every cable of the chain is read and nothing is being read again (a
+  // refusal reads the chain and its cables anew): only then is the list shown
+  // and Confirm offered, so the admin confirms exactly the chain that is sent.
+  const rereading = chainQuery.isFetching || cableQueries.some((q) => q.isFetching);
+  const cablesReady =
+    !!chain && cables.length === chain.connection_ids.length && !rereading;
   const steps = chain && cablesReady ? orderChain(cables, chain.end_device_ids) : [];
 
   const cannotShare = target === "shared" && !!chain && !chain.shareable;
@@ -71,7 +89,7 @@ export function SharingDialog({ connectionId, target, nameOf, onClose }: Sharing
       ? sharingRefusalText(why, nameOf, reservationOf)
       : "This chain cannot be shared.";
   }
-  const ready = cablesReady && !cannotShare && !chainQuery.isFetching;
+  const ready = cablesReady && !cannotShare;
 
   const title = target === "shared" ? "Share chain" : "Make chain exclusive";
   const confirmLabel = target === "shared" ? "Share chain" : "Make exclusive";
@@ -85,12 +103,26 @@ export function SharingDialog({ connectionId, target, nameOf, onClose }: Sharing
         body: { sharing: target, connection_ids: chain.connection_ids },
       });
       toast.success(target === "shared" ? "Chain shared" : "Chain made exclusive");
-      onClose();
+      if (!closed.current) onClose();
     } catch (err: unknown) {
+      if (closed.current) {
+        void toastLateRefusal(err);
+        return;
+      }
       // The hook reads the connections again on any failure, the chain
       // included, so a chain that changed is shown anew.
       setChangeError(err);
     }
+  };
+
+  const toastLateRefusal = async (err: unknown) => {
+    const found = await readAdminReservationsByIds(
+      queryClient,
+      refusalReservationIds(readSharingRefusal(err)),
+    );
+    toast.error(
+      sharingChangeErrorText(err, nameOf, (id) => reservationLabel(found.get(id), id)),
+    );
   };
 
   let body;

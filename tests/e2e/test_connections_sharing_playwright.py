@@ -6,8 +6,12 @@ driver, two switches from it, and one cable between them (a chain of one cable).
 Then, through the admin Connections page, it opens the `Shareable chains` list,
 finds the cable's chain there, shares it on the confirmation, which must name both
 switches and ports, and checks the row reads `Shared` and the cabling API says
-`shared`. Teardown follows the contract: the cable first (a lone shared trunk
-deletes, TOPO-SHARE-13), then the devices, then the template.
+`shared`, and that the chain list then reads `Shared` with `Make exclusive`. A
+chain of one cable reads as the cable's own A to B, whichever end id sorts first.
+Teardown follows the contract in docs/specs/TESTING.md: the cable first (a lone
+shared trunk deletes, TOPO-SHARE-13; 204 or 404 required), then the devices through
+`delete_devices_checked`, then the template (204 or 404 required). Every refusal is
+collected and raised as one AssertionError, so nothing is left on the stack silently.
 
 Sharing asks execution for the chain's unreleased wiring (TOPO-SHARE-4), so this
 test needs a stack whose execution service serves that route.
@@ -18,7 +22,10 @@ import uuid
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, pw_api, pw_login
+from tests.integration._device_teardown import delete_devices_checked
+
+from .conftest import HOST_BASE_URL, pw_api, pw_login, pw_token
+from .editor_lab import StackApi
 
 
 def _layer2_driver_id(page) -> str:
@@ -99,6 +106,7 @@ def test_share_a_switch_to_switch_cable_and_see_it_in_the_list(pw_page):
         entry = chains.get_by_role("listitem").filter(has_text=names[0])
         expect(entry).to_contain_text(f"{names[0]} uplink1 to {names[1]} uplink2")
         expect(entry).to_contain_text("Can be shared")
+        expect(entry.get_by_role("button", name="Share", exact=True)).to_be_visible()
         entry.get_by_role("button", name="Share", exact=True).click()
 
         dialog = pw_page.locator("dialog[open]")
@@ -112,13 +120,26 @@ def test_share_a_switch_to_switch_cable_and_see_it_in_the_list(pw_page):
         # The row and the list both show it shared, and so does the API.
         expect(row).to_contain_text("Shared")
         expect(row.get_by_role("button", name="Make exclusive")).to_be_visible()
+        expect(entry).not_to_contain_text("Can be shared")
         expect(entry).to_contain_text("Shared")
+        expect(entry.get_by_role("button", name="Make exclusive")).to_be_visible()
         stored = pw_api(pw_page, "GET", f"/cabling/connections/{connection_id}").json()
         assert stored["sharing"] == "shared"
     finally:
+        api = StackApi(pw_token(pw_page))
+        refusals: list[str] = []
         if connection_id:
-            pw_api(pw_page, "DELETE", f"/cabling/connections/{connection_id}", allow_errors=True)
-        for device_id in devices:
-            pw_api(pw_page, "DELETE", f"/inventory/devices/{device_id}", allow_errors=True)
+            refusal = api.delete(f"/cabling/connections/{connection_id}")
+            if refusal:
+                refusals.append(refusal)
+        if devices:
+            try:
+                api.run_checked(delete_devices_checked, devices)
+            except Exception as exc:
+                refusals.append(f"devices: {exc}")
         if template_id:
-            pw_api(pw_page, "DELETE", f"/inventory/templates/{template_id}", allow_errors=True)
+            refusal = api.delete(f"/inventory/templates/{template_id}")
+            if refusal:
+                refusals.append(refusal)
+        if refusals:
+            raise AssertionError("teardown left objects behind: " + "; ".join(refusals))

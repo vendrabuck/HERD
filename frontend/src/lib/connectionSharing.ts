@@ -167,7 +167,7 @@ export function sharingRefusalText(
 ): string {
   switch (refusal.kind) {
     case "too_long":
-      return `This chain cannot be shared: it holds more than ${SHARING_CHAIN_MAX_CABLES} cables.`;
+      return `This chain holds more than ${SHARING_CHAIN_MAX_CABLES} cables, so its sharing cannot be changed.`;
     case "layer1":
       return (
         "This chain cannot be shared: it ends at the Layer 1 switch " +
@@ -187,7 +187,7 @@ export function sharingRefusalText(
       }
       const rows = refusal.held.map(
         (h) =>
-          `${isolated(nameOf(h.device_id))} ${isolated(h.port)} (${h.layer}, ${reservationOf(h.reservation_id)})`,
+          `${isolated(nameOf(h.device_id))} ${isolated(h.port)} (${h.layer}) for ${reservationOf(h.reservation_id)}`,
       );
       return (
         "Wiring on this chain is not released yet: " +
@@ -212,12 +212,18 @@ export function sharingRefusalText(
   }
 }
 
-/** The reservation ids a refusal names, for the lookup that names them. */
+/**
+ * The reservation ids a refusal shows by name, for the lookup that names them:
+ * only those of the first SHARING_LIST_LIMIT reservations or wiring rows, the
+ * ones `listText` shows; the rest are only counted, so they are never read.
+ */
 export function refusalReservationIds(refusal: SharingRefusal | null): string[] {
   if (!refusal) return [];
-  if (refusal.kind === "ports_claimed" || refusal.kind === "in_use") return refusal.reservationIds;
+  if (refusal.kind === "ports_claimed" || refusal.kind === "in_use") {
+    return refusal.reservationIds.slice(0, SHARING_LIST_LIMIT);
+  }
   if (refusal.kind === "ports_wired") {
-    return [...new Set(refusal.held.map((h) => h.reservation_id))];
+    return [...new Set(refusal.held.slice(0, SHARING_LIST_LIMIT).map((h) => h.reservation_id))];
   }
   return [];
 }
@@ -272,15 +278,23 @@ export function createConnectionErrorText(err: unknown): string {
   return errorDetail(err, "Failed to create connection");
 }
 
-/** A reservation as an admin knows it: its purpose and its owner. */
+/**
+ * A reservation as an admin knows it: its purpose and its owner, either one
+ * alone when the other is blank, and its short id when both are blank or it
+ * could not be read.
+ */
 export function reservationLabel(
   reservation: { purpose: string | null; owner_name: string } | undefined,
   id: string,
 ): string {
-  if (!reservation) return "reservation " + id.slice(0, 8);
-  const owner = isolated(reservation.owner_name);
+  const shortId = "reservation " + id.slice(0, 8);
+  if (!reservation) return shortId;
+  const owner = reservation.owner_name?.trim();
   const purpose = reservation.purpose?.trim();
-  return purpose ? `${isolated(purpose)} (${owner})` : `a reservation of ${owner}`;
+  if (purpose && owner) return `${isolated(purpose)} (${isolated(owner)})`;
+  if (purpose) return isolated(purpose);
+  if (owner) return `a reservation of ${isolated(owner)}`;
+  return shortId;
 }
 
 /** One cable of a chain, oriented along the walk: from one device and port to the next. */
@@ -296,9 +310,22 @@ export interface ChainStep {
  * The chain's cables in walking order, for the confirmation: from the first
  * end device, each next cable is the one with the smallest id that touches
  * the device reached, and a cable a walk does not reach (a branch at a panel)
- * follows in id order. Each cable appears once.
+ * follows in id order. Each cable appears once. A chain of one cable is shown
+ * as the cable's own A to B, the way its row on the page shows it.
  */
 export function orderChain(cables: Connection[], endDeviceIds: string[]): ChainStep[] {
+  if (cables.length === 1) {
+    const [cable] = cables;
+    return [
+      {
+        id: cable.id,
+        fromDevice: cable.device_a_id,
+        fromPort: cable.port_a,
+        toDevice: cable.device_b_id,
+        toPort: cable.port_b,
+      },
+    ];
+  }
   const left = [...cables].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const steps: ChainStep[] = [];
   let at: string | undefined = endDeviceIds[0] ?? left[0]?.device_a_id;

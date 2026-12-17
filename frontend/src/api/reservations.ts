@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { useMutation, useQueries, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  keepPreviousData,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { CanceledError } from "axios";
 import toast from "react-hot-toast";
 import type {
@@ -189,15 +196,38 @@ async function fetchAnyReservation(id: string): Promise<Reservation | null> {
   return resp.data.items.find((r) => r.id === id) ?? null;
 }
 
+const adminLookup = (id: string) => ({
+  queryKey: ["reservations", "admin-lookup", id],
+  queryFn: () => fetchAnyReservation(id),
+  staleTime: 60 * 1000,
+});
+
 /** The reservations behind a refusal's ids, for an admin to read them by name. */
 export function useAdminReservationsByIds(ids: string[]) {
-  return useQueries({
-    queries: ids.map((id) => ({
-      queryKey: ["reservations", "admin-lookup", id],
-      queryFn: () => fetchAnyReservation(id),
-      staleTime: 60 * 1000,
-    })),
-  });
+  return useQueries({ queries: ids.map(adminLookup) });
+}
+
+/**
+ * The same lookup outside a component (a refusal that arrives after its
+ * dialog closed): each reservation that could be read, by id; one that could
+ * not is left out, so it is named by its short id.
+ */
+export async function readAdminReservationsByIds(
+  queryClient: QueryClient,
+  ids: string[],
+): Promise<Map<string, Reservation>> {
+  const found = new Map<string, Reservation>();
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const reservation = await queryClient.fetchQuery(adminLookup(id));
+        if (reservation) found.set(id, reservation);
+      } catch {
+        // Left out: named by its short id.
+      }
+    }),
+  );
+  return found;
 }
 
 export function useReservation(

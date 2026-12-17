@@ -48,13 +48,15 @@ async function deleteConnection(id: string): Promise<void> {
   await apiClient.delete(`/cabling/connections/${id}`);
 }
 
-async function fetchConnection(id: string): Promise<Connection> {
-  const resp = await apiClient.get<Connection>(`/cabling/connections/${id}`);
+async function fetchConnection(id: string, signal?: AbortSignal): Promise<Connection> {
+  const resp = await apiClient.get<Connection>(`/cabling/connections/${id}`, { signal });
   return resp.data;
 }
 
-async function fetchSharingChain(id: string): Promise<SharingChain> {
-  const resp = await apiClient.get<SharingChain>(`/cabling/connections/${id}/sharing-chain`);
+async function fetchSharingChain(id: string, signal?: AbortSignal): Promise<SharingChain> {
+  const resp = await apiClient.get<SharingChain>(`/cabling/connections/${id}/sharing-chain`, {
+    signal,
+  });
   return resp.data;
 }
 
@@ -168,47 +170,72 @@ export interface SharingScan {
   failed: number;
 }
 
+/** Ends a scan whose page changed: the reason React Query gave the abort. */
+function stopIfAborted(signal: AbortSignal | undefined) {
+  if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+}
+
 /**
  * Which connections of one page lie on a chain that may be shared: the chain
  * of each row is read in turn, skipping a row an earlier chain already holds,
  * so a page asks at most once per chain. A shareable chain's cables that are
- * not on the page are read by id, so the chain can be named in full.
+ * not on the page are read by id, so the chain can be named in full. A chain
+ * that cannot be read counts its row as not checked; a shareable chain with a
+ * cable that cannot be read counts every row of the page on that chain. The
+ * scan stops at the next read once `signal` is aborted (the page changed or
+ * the list was closed), and the abort cancels the read in flight.
  */
-async function scanSharingChains(connections: Connection[]): Promise<SharingScan> {
+export async function scanSharingChains(
+  connections: Connection[],
+  signal?: AbortSignal,
+): Promise<SharingScan> {
   const known = new Map(connections.map((c) => [c.id, c]));
   const covered = new Set<string>();
   const chains: ScannedChain[] = [];
   let failed = 0;
   for (const row of connections) {
+    stopIfAborted(signal);
     if (covered.has(row.id)) continue;
     let chain: SharingChain;
     try {
-      chain = await fetchSharingChain(row.id);
+      chain = await fetchSharingChain(row.id, signal);
     } catch {
+      stopIfAborted(signal);
       failed += 1;
       continue;
     }
-    chain.connection_ids.forEach((id) => covered.add(id));
+    const onPage = new Set([row.id, ...chain.connection_ids.filter((id) => known.has(id))]);
     covered.add(row.id);
+    chain.connection_ids.forEach((id) => covered.add(id));
     if (!chain.shareable) continue;
     try {
       const cables: Connection[] = [];
       for (const id of chain.connection_ids) {
-        cables.push(known.get(id) ?? (await fetchConnection(id)));
+        cables.push(known.get(id) ?? (await fetchConnection(id, signal)));
       }
       chains.push({ chain, cables });
     } catch {
-      failed += 1;
+      stopIfAborted(signal);
+      failed += onPage.size;
     }
   }
   return { chains, failed };
 }
 
-/** The scan of one page's connections; runs only while `enabled`. */
+/**
+ * The scan of one page's connections; runs only while `enabled`. The key
+ * holds each row's sharing and change time as well as its id, so a page
+ * list read again after a change starts a new scan from the new rows
+ * rather than keeping one made from the rows before it.
+ */
 export function useSharingScan(connections: Connection[], enabled: boolean) {
   return useQuery({
-    queryKey: ["connections", "sharing-scan", connections.map((c) => c.id)],
-    queryFn: () => scanSharingChains(connections),
+    queryKey: [
+      "connections",
+      "sharing-scan",
+      connections.map((c) => `${c.id}:${c.sharing}:${c.updated_at ?? ""}`),
+    ],
+    queryFn: ({ signal }) => scanSharingChains(connections, signal),
     enabled: enabled && connections.length > 0,
   });
 }

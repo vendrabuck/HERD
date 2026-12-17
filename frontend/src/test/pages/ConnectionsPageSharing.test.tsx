@@ -35,6 +35,8 @@ vi.mock("@/stores/authStore", () => {
 
 import { server } from "../mocks/server";
 import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
+import { scanSharingChains } from "@/api/connections";
+import type { Connection } from "@/types/connection.types";
 import {
   CHAIN_CHANGED_TEXT,
   CHANGE_ANSWER_LOST_TEXT,
@@ -138,6 +140,15 @@ function serve(chains: Record<string, unknown> = { "c-a": CHAIN_AB, "c-b": CHAIN
       return HttpResponse.json({ items: found ? [found] : [], total: found ? 1 : 0, skip: 0, limit: 5 });
     }),
   );
+}
+
+/** A promise a handler awaits, released by the test. */
+function gate() {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { held, release: () => release() };
 }
 
 function answerPatch(status: number, detail?: unknown) {
@@ -295,7 +306,7 @@ describe("Connections page sharing: a chain that cannot be shared", () => {
     const dialog = await openShare();
     await waitFor(() =>
       expect(within(dialog).getByRole("alert").textContent).toBe(
-        "This chain cannot be shared: it holds more than 100 cables.",
+        "This chain holds more than 100 cables, so its sharing cannot be changed.",
       ),
     );
   });
@@ -332,7 +343,7 @@ describe("Connections page sharing: refusals of the change", () => {
     });
     await waitFor(() =>
       expect(error.textContent).toBe(
-        `Wiring on this chain is not released yet: ${I("sw-1")} ${I("eth1")} (L2, ${I("BGP soak")} (${I("alice")})) and ${I("sw-2")} ${I("eth9")} (L1, a reservation of ${I("bob")}). Share the chain once that wiring is released.`,
+        `Wiring on this chain is not released yet: ${I("sw-1")} ${I("eth1")} (L2) for ${I("BGP soak")} (${I("alice")}) and ${I("sw-2")} ${I("eth9")} (L1) for a reservation of ${I("bob")}. Share the chain once that wiring is released.`,
       ),
     );
   });
@@ -503,5 +514,206 @@ describe("Connections page sharing: the shareable chains of the page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Shareable chains" }));
     expect(await screen.findByText("2 connections could not be checked.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+});
+
+describe("Connections page sharing: the list after a change", () => {
+  it("a share from the chain list turns its entry Shared, with Make exclusive", async () => {
+    // The server's cables, changed by the PATCH: the page row c-a and the
+    // off-page c-b. The list must be built from the rows read after the
+    // change, not from the rows the page held before it.
+    const store: Record<string, ReturnType<typeof cable>> = { "c-a": TRUNK_A, "c-b": TRUNK_B };
+    rows = [TRUNK_A];
+    server.use(
+      http.get("/api/cabling/connections/:id", ({ params }) => {
+        const found = store[String(params.id)];
+        return found
+          ? HttpResponse.json(found)
+          : HttpResponse.json({ detail: "Connection not found" }, { status: 404 });
+      }),
+      http.patch("/api/cabling/connections/:id", async ({ request }) => {
+        const body = (await request.json()) as { sharing: string; connection_ids: string[] };
+        for (const id of body.connection_ids) store[id] = { ...store[id], sharing: body.sharing };
+        rows = rows.map((r) => (body.connection_ids.includes(r.id) ? { ...r, sharing: body.sharing } : r));
+        return HttpResponse.json(store["c-a"]);
+      }),
+    );
+    renderPage();
+    await screen.findByText("eth1");
+    fireEvent.click(screen.getByRole("button", { name: "Shareable chains" }));
+    const list = await screen.findByRole("list", { name: "Chains that can be shared" });
+    const [entry] = within(list).getAllByRole("listitem");
+    expect(entry.textContent).toBe("sw-1 eth1 to panel-1 p1, then panel-1 p2 to sw-2 eth9Can be sharedShare");
+    fireEvent.click(within(entry).getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByRole("list", { name: "Cables of the chain" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share chain" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Chain shared"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => {
+      const after = screen.getByRole("list", { name: "Chains that can be shared" });
+      expect(within(after).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        "sw-1 eth1 to panel-1 p1, then panel-1 p2 to sw-2 eth9SharedMake exclusive",
+      ]);
+    });
+  });
+});
+
+describe("Connections page sharing: the confirmation waits for the whole chain", () => {
+  function serveCables(hold: (id: string, call: number) => Promise<void> | undefined) {
+    const calls: Record<string, number> = {};
+    server.use(
+      http.get("/api/cabling/connections/:id", async ({ params }) => {
+        const id = String(params.id);
+        calls[id] = (calls[id] ?? 0) + 1;
+        await hold(id, calls[id]);
+        const found = [TRUNK_A, TRUNK_B].find((c) => c.id === id);
+        return found
+          ? HttpResponse.json(found)
+          : HttpResponse.json({ detail: "Connection not found" }, { status: 404 });
+      }),
+    );
+    return calls;
+  }
+
+  it("shows no list and no Confirm until every cable of the chain is read", async () => {
+    const g = gate();
+    const calls = serveCables((id) => (id === "c-b" ? g.held : undefined));
+    const dialog = await openShare();
+    await waitFor(() => expect(calls["c-a"]).toBe(1));
+    await waitFor(() => expect(calls["c-b"]).toBe(1));
+    expect(within(dialog).getByText("Reading the chain...")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("list", { name: "Cables of the chain" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Share chain" })).toBeDisabled();
+    g.release();
+    await within(dialog).findByRole("list", { name: "Cables of the chain" });
+    expect(within(dialog).getByRole("button", { name: "Share chain" })).toBeEnabled();
+  });
+
+  it("a cable that cannot be read shows Retry and no Confirm", async () => {
+    server.use(
+      http.get("/api/cabling/connections/:id", ({ params }) =>
+        params.id === "c-b"
+          ? HttpResponse.json({ detail: "boom" }, { status: 500 })
+          : HttpResponse.json(TRUNK_A),
+      ),
+    );
+    const dialog = await openShare();
+    expect(
+      await within(dialog).findByText("HERD could not read every cable of the chain. Try again."),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("list", { name: "Cables of the chain" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Share chain" })).toBeDisabled();
+  });
+
+  it.each(["the chain", "a cable"])(
+    "while %s is read again after a refusal, shows no list and no Confirm",
+    async (what) => {
+      const g = gate();
+      let chainCalls = 0;
+      server.use(
+        http.get("/api/cabling/connections/:id/sharing-chain", async () => {
+          chainCalls += 1;
+          if (what === "the chain" && chainCalls > 1) await g.held;
+          return HttpResponse.json(CHAIN_AB);
+        }),
+      );
+      const calls = serveCables((id, call) => (what === "a cable" && id === "c-b" && call > 1 ? g.held : undefined));
+      answerPatch(409, { error: "sharing_chain_differs", message: "x", connection_ids: ["c-a", "c-b"] });
+      const dialog = await openShare();
+      await within(dialog).findByRole("list", { name: "Cables of the chain" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Share chain" }));
+      expect((await within(dialog).findByTestId("sharing-change-error")).textContent).toBe(CHAIN_CHANGED_TEXT);
+      await waitFor(() =>
+        expect(what === "the chain" ? chainCalls : calls["c-b"]).toBe(2),
+      );
+      expect(within(dialog).getByText("Reading the chain...")).toBeInTheDocument();
+      expect(within(dialog).queryByRole("list", { name: "Cables of the chain" })).not.toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Share chain" })).toBeDisabled();
+      g.release();
+      await within(dialog).findByRole("list", { name: "Cables of the chain" });
+      await waitFor(() => expect(within(dialog).getByRole("button", { name: "Share chain" })).toBeEnabled());
+    },
+  );
+});
+
+describe("Connections page sharing: reservation names", () => {
+  it("looks up only the reservations it shows, each by its own id", async () => {
+    const ids = Array.from({ length: 7 }, (_, i) => `dddddddd-0000-0000-0000-00000000000${i}`);
+    const searches: string[] = [];
+    server.use(
+      http.get("/api/reservations/", ({ request }) => {
+        const search = new URL(request.url).searchParams.get("search") ?? "";
+        searches.push(search);
+        // A text search can answer another reservation first, one whose
+        // purpose quotes the id; the lookup must take the one with the id.
+        const decoy = { id: "eeeeeeee-0000-0000-0000-000000000000", purpose: `about ${search}`, owner_name: "mallory" };
+        const real = { id: search, purpose: `run ${search.slice(-1)}`, owner_name: "carol" };
+        return HttpResponse.json({ items: [decoy, real], total: 2, skip: 0, limit: 5 });
+      }),
+    );
+    answerPatch(409, { error: "sharing_ports_claimed", message: "x", reservation_ids: ids });
+    const dialog = await openShare();
+    await within(dialog).findByRole("list", { name: "Cables of the chain" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share chain" }));
+    const named = [0, 1, 2, 3, 4].map((i) => `${I(`run ${i}`)} (${I("carol")})`).join(", ");
+    await waitFor(() =>
+      expect(screen.getByTestId("sharing-change-error").textContent).toBe(
+        `Active reservations wire a port of this chain: ${named}, and 2 more. Share the chain once they end.`,
+      ),
+    );
+    expect([...new Set(searches)].sort()).toEqual(ids.slice(0, 5));
+  });
+
+  it("a refusal that comes after the dialog was closed is told in a toast", async () => {
+    const g = gate();
+    server.use(
+      http.patch("/api/cabling/connections/:id", async () => {
+        await g.held;
+        return HttpResponse.json(
+          { detail: { error: "sharing_ports_claimed", message: "x", reservation_ids: [RES1, RES2] } },
+          { status: 409 },
+        );
+      }),
+    );
+    const dialog = await openShare();
+    await within(dialog).findByRole("list", { name: "Cables of the chain" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share chain" }));
+    await within(dialog).findByRole("button", { name: "Saving..." });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    g.release();
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Active reservations wire a port of this chain: ${I("BGP soak")} (${I("alice")}) and a reservation of ${I("bob")}. Share the chain once they end.`,
+      ),
+    );
+  });
+});
+
+describe("Connections page sharing: the scan's count and its end", () => {
+  it("counts every connection of the page on a chain with a cable it could not read", async () => {
+    rows = [TRUNK_A, TRUNK_B];
+    serve({ "c-a": { ...CHAIN_AB, connection_ids: ["c-a", "c-b", "c-z"] } });
+    renderPage();
+    await screen.findByText("eth1");
+    fireEvent.click(screen.getByRole("button", { name: "Shareable chains" }));
+    expect(await screen.findByText("2 connections could not be checked.")).toBeInTheDocument();
+    expect(chainReads).toEqual(["c-a"]);
+  });
+
+  it("stops reading once its signal is aborted", async () => {
+    const controller = new AbortController();
+    server.use(
+      http.get("/api/cabling/connections/:id/sharing-chain", ({ params }) => {
+        chainReads.push(String(params.id));
+        controller.abort();
+        return HttpResponse.json(CHAIN_S);
+      }),
+    );
+    const page = [SERVER_CABLE, TRUNK_A, SHARED_TRUNK] as unknown as Connection[];
+    await expect(scanSharingChains(page, controller.signal)).rejects.toBeDefined();
+    expect(chainReads).toEqual(["c-s"]);
   });
 });

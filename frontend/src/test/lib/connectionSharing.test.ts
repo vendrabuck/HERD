@@ -4,6 +4,7 @@ import {
   listText,
   orderChain,
   readSharingRefusal,
+  refusalReservationIds,
   reservationLabel,
   sharingActionLabel,
 } from "@/lib/connectionSharing";
@@ -21,6 +22,16 @@ describe("orderChain", () => {
     expect(steps.map((s) => [s.fromDevice, s.fromPort, s.toDevice, s.toPort])).toEqual([
       ["sw1", "e1", "panel", "p1"],
       ["panel", "p2", "sw2", "e9"],
+    ]);
+  });
+
+  it("shows a chain of one cable as the cable's own A to B, whichever end comes first", () => {
+    // Cabling sorts the end ids by text, so sw1 comes first here; the row
+    // reads sw2 to sw1, and so does the confirmation.
+    const cables = [connectionFixture("a", "sw2", "e2", "sw1", "e1")];
+    const steps = orderChain(cables, ["sw1", "sw2"]);
+    expect(steps.map((s) => [s.fromDevice, s.fromPort, s.toDevice, s.toPort])).toEqual([
+      ["sw2", "e2", "sw1", "e1"],
     ]);
   });
 
@@ -70,7 +81,30 @@ describe("reservationLabel and sharingActionLabel", () => {
     );
     expect(reservationLabel({ purpose: "  ", owner_name: "al" }, "x")).toBe("a reservation of \u2068al\u2069");
     expect(reservationLabel(undefined, "abcdef0123456789")).toBe("reservation abcdef01");
+    // A blank owner leaves the purpose alone; both blank is the short id.
+    expect(reservationLabel({ purpose: "soak", owner_name: "" }, "x")).toBe("\u2068soak\u2069");
+    expect(reservationLabel({ purpose: null, owner_name: " " }, "abcdef0123456789")).toBe(
+      "reservation abcdef01",
+    );
     expect(sharingActionLabel("shared")).toBe("Make exclusive");
     expect(sharingActionLabel("exclusive")).toBe("Share");
+  });
+});
+
+describe("refusalReservationIds", () => {
+  it("names only the reservations of the rows or ids the sentence shows", () => {
+    const ids = ["r1", "r2", "r3", "r4", "r5", "r6", "r7"];
+    expect(refusalReservationIds({ kind: "ports_claimed", reservationIds: ids })).toEqual(ids.slice(0, 5));
+    expect(refusalReservationIds({ kind: "in_use", reservationIds: ids })).toEqual(ids.slice(0, 5));
+    // Seven wiring rows: the first five are shown; two of them share r1.
+    const held = ["r1", "r1", "r2", "r3", "r4", "r6", "r7"].map((r, i) => ({
+      device_id: "d",
+      port: `p${i}`,
+      layer: "L2",
+      reservation_id: r,
+    }));
+    expect(refusalReservationIds({ kind: "ports_wired", held })).toEqual(["r1", "r2", "r3", "r4"]);
+    expect(refusalReservationIds({ kind: "chain_changed" })).toEqual([]);
+    expect(refusalReservationIds(null)).toEqual([]);
   });
 });

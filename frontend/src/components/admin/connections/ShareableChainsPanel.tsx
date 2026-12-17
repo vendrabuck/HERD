@@ -78,7 +78,7 @@ export function ShareableChainsPanel({ connections, nameOf, onOpen }: ShareableC
       className="mb-4 bg-white rounded-lg border border-gray-200 px-4 py-3"
       aria-label="Shareable chains"
     >
-      <h3 className="text-sm font-semibold text-gray-900">Switch-to-switch chains on this page</h3>
+      <h3 className="text-sm font-semibold text-gray-900">Shareable chains on this page</h3>
       <p className="text-xs text-gray-500 mb-2">
         A chain joins two Layer 2 switches, directly or through devices with no driver such as patch
         panels. Shared, any number of reservations use it at once.
