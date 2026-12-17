@@ -87,3 +87,30 @@ def test_commit_request_with_devices_and_no_elements_still_validates():
         }
     )
     assert req.elements == []
+
+
+def _commit_request(topology_name: str) -> CommitRequest:
+    from datetime import datetime, timedelta, timezone
+
+    start = datetime.now(timezone.utc)
+    return CommitRequest(
+        topology_name=topology_name,
+        start_time=start,
+        end_time=start + timedelta(hours=1),
+        devices=[CommitDevice(role="a", device_id="00000000-0000-0000-0000-000000000001")],
+    )
+
+
+def test_commit_request_topology_name_is_held_to_cablings_bound():
+    """The name becomes a cabling topology's, which holds at most 100 characters
+    (cabling's NAME_MAX_LENGTH); a longer one used to pass here and fail there."""
+    assert _commit_request("x" * 100).topology_name == "x" * 100
+    # Counted in code points, as cabling counts them: 100 characters outside the BMP.
+    assert _commit_request("\U0001f600" * 100).topology_name == "\U0001f600" * 100
+
+    with pytest.raises(ValidationError) as exc:
+        _commit_request("x" * 101)
+    [error] = exc.value.errors(include_input=False, include_url=False)
+    assert error["loc"] == ("topology_name",)
+    assert error["type"] == "string_too_long"
+    assert error["msg"] == "String should have at most 100 characters"
