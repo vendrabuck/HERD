@@ -860,9 +860,9 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     by id, and only the first _FORK_BACKSTOP_BATCH are asked this tick, each with ONE
     try and no backoff, cancelled after _FORK_BACKSTOP_CREATE_DEADLINE_SECONDS. Every
     row asked is stamped with the tick before its create, so it rejoins behind every
-    due row not asked: with K rows due, each is asked at least once every ceil(K /
-    _FORK_BACKSTOP_BATCH) ticks, and a row cabling keeps refusing or failing holds one
-    slot per round, never the batch. The cabling waits of one tick are at most
+    due row not asked: while the same K rows stay due, each is asked at least once
+    every ceil(K / _FORK_BACKSTOP_BATCH) ticks, and a row cabling keeps refusing or
+    failing holds one slot per round, never the batch. The cabling waits of one tick are at most
     _FORK_BACKSTOP_BATCH * _FORK_BACKSTOP_CREATE_DEADLINE_SECONDS seconds.
 
     Give-up (issue #448 item 1): each reservation whose create here failed (the

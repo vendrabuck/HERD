@@ -1,0 +1,57 @@
+# The Configuration history section of a device page (admin-health-config.html,
+# "Device configuration versions"), with v2 and v3 ticked so Compare is active.
+# Ticking is local state; the figure clicks no action.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, pieces sample-gear and
+# accounts-and-prefs): Manual sample router, polled every 60 s, with three config
+# versions written as admin1 (v1 "Baseline", v2 "Move to the test VLAN", v3 restored
+# from v1), and admin4's saved inventory search naming it, so the first step finds
+# its row.
+alt = "The Configuration history section of a device page: the version count, the Compare and New version buttons, and the three versions newest first, each with a tick box, its number, author, time, description, and the View, Restore, and Apply buttons; v3 and v2 are ticked."
+user = "admin4"
+route = "/inventory"
+clip = 'div.rounded-lg:has(> div > div > h3:text-is("Configuration history"))'
+viewport = [1280, 1400]
+margin = [24, 48, 24, 24]
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Manual sample router" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Compare v3" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Compare v2" s]'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Compare" s]'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'tr:has(input[aria-label="Compare v3"]) >> role=button[name="Apply" s]'
+side = "r"
+pad = 2
+
+[[pins]]
+n = 3
+selector = 'tr:has(input[aria-label="Compare v1"]) >> role=button[name="Restore" s]'
+side = "b"
+pad = 2
+
+[[pins]]
+n = 4
+selector = 'role=button[name="New version" s]'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 5
+selector = 'tr:has(input[aria-label="Compare v1"]) >> role=button[name="View" s]'
+side = "l"
+pad = 2

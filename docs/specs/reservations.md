@@ -1766,8 +1766,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   and no backoff, cancelled after 10 seconds (`_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS`;
   a cancelled try is a failed create). The reservations still due are taken never asked
   first, then least recently asked, then by id, and each one asked is stamped with the
-  tick, so with K due each is asked at least once every ceil(K / 5) ticks, and a
-  reservation cabling keeps refusing or failing holds one place per round, never the
+  tick, so while the same K rows stay due each is asked at least once every
+  ceil(K / 5) ticks, and a reservation cabling keeps refusing or failing holds one place per round, never the
   batch. So the backstop's cabling waits in one tick are at most
   `_FORK_BACKSTOP_BATCH` x `_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS` = 5 x 10 = 50
   seconds, however many reservations wait and however cabling fails, plus its database
