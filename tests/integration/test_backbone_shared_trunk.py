@@ -11,7 +11,11 @@ device on the second; reservation two does the same with two other devices on tw
 ports. Both fork saves are accepted (a shared cable is not claimed), each reservation's
 two access ports join its VLAN, the two VLAN numbers differ, and no execution run of
 either reservation, at activation, save, or teardown, names a trunk port, because both
-trunk ends are protected ports that never join a VLAN.
+trunk ends are protected ports that never join a VLAN. Once both reservations have
+ended, the chain is made `exclusive` again through `PATCH /cabling/connections/{id}` with
+the `connection_ids` `GET .../sharing-chain` answered (TOPO-SHARE-7), as the cleanup must
+before it deletes the cables: the delete of a `shared` cable in a chain of more than one
+cable is refused 409 `shared_chain_delete` (TOPO-SHARE-13).
 
 The direct shape passes with or without execution's half: a hop between two Layer 2
 switches was never a member (WIRE-L2-1). The patch-panel shape is the one that proves
@@ -19,7 +23,8 @@ BB-PROT-2: there each switch's trunk port faces the panel, which is not a Layer 
 switch, so without the protected-port check both trunk ports would join each VLAN.
 
 Needs a running stack with NATS reachable from the host, and the cabling half of ADR
-0019 phase 1 (the `sharing` field on a connection and `GET /internal/protected-ports`):
+0019 phase 1 (the `sharing` field on a connection, the sharing-chain read and change,
+and `GET /internal/protected-ports`):
 without it the second save is refused 409 and execution defers wiring, so the test
 fails until that half is on main.
 """
@@ -269,6 +274,28 @@ async def _sharing(client, connection_id: str) -> str | None:
     return resp.json().get("sharing")
 
 
+async def _make_exclusive(client, connection_id: str, *, timeout: float = 20.0) -> int:
+    """Make a connection's whole chain `exclusive` and answer the last status.
+
+    The change names the chain the caller confirmed, the `connection_ids` of
+    `GET .../sharing-chain` (TOPO-SHARE-7). It is retried while the change is refused 409
+    `shared_link_in_use` (TOPO-SHARE-5): a cancelled reservation's fork may not be
+    archived yet when the cleanup runs."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while True:
+        chain = await client.get(f"/cabling/connections/{connection_id}/sharing-chain")
+        if chain.status_code != 200:
+            return chain.status_code
+        resp = await client.patch(
+            f"/cabling/connections/{connection_id}",
+            json={"sharing": "exclusive", "connection_ids": chain.json()["connection_ids"]},
+        )
+        in_use = resp.status_code == 409 and resp.json().get("error") == "shared_link_in_use"
+        if not in_use or asyncio.get_event_loop().time() >= deadline:
+            return resp.status_code
+        await asyncio.sleep(0.5)
+
+
 @pytest.mark.parametrize("shape", ["direct", "patch-panel"])
 async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
     request, admin_client, fresh_devices, backbone_switch_template, shape
@@ -285,6 +312,7 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
         panel = await _create_switch(admin_client, panel_template["id"])
     switches = {s1["id"], s2["id"]}
     connections: list[dict] = []
+    trunk_ids: list[str] = []
     reservations: list[str] = []
     topologies: list[str] = []
     reservations_ended = False
@@ -300,6 +328,7 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
             connections.append(
                 await _connect(admin_client, s1["id"], TRUNK, panel["id"], "p1", sharing="shared")
             )
+        trunk_ids.extend(conn["id"] for conn in connections)
         for conn in connections:
             assert await _sharing(admin_client, conn["id"]) == "shared", conn
         connections.append(await _connect(admin_client, dut_a["id"], "eth0", s1["id"], "1"))
@@ -344,12 +373,21 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
             named = [r for r in await _runs(admin_client, rid) if _names_trunk(r, switches)]
             assert named == [], f"teardown named a trunk port: {named}"
         reservations_ended = True
+
+        # With no live reservation left on it, the whole chain is made exclusive again.
+        assert await _make_exclusive(admin_client, trunk_ids[0]) == 200
+        for conn_id in trunk_ids:
+            assert await _sharing(admin_client, conn_id) == "exclusive", conn_id
     finally:
         if not reservations_ended:
             for rid in reservations:
                 await admin_client.delete(f"/reservations/{rid}")
         for topology_id in topologies:
             await delete_topology_checked(admin_client, topology_id)
+        # A shared cable of a chain cannot be deleted (TOPO-SHARE-13): the chain is made
+        # exclusive first. A chain already exclusive is answered 200 with no write.
+        if trunk_ids:
+            await _make_exclusive(admin_client, trunk_ids[0])
         for conn in connections:
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
         for device in (s1, s2, *([panel] if panel is not None else [])):
