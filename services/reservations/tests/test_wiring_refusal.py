@@ -54,6 +54,7 @@ ROUTER = "app.routers.reservations"
 SVC_LOGGER = "app.services.reservation_service"
 REFUSED = "reservation_fork_membership_refused"
 RECORD_FAILED = "reservation_wiring_refusal_record_failed"
+WIRING_REFUSED = "reservation.wiring_refused"
 
 OWNER = uuid.uuid4()
 OTHER_USER = uuid.uuid4()
@@ -538,6 +539,120 @@ async def test_no_refusal_and_a_cleared_refusal_are_sql_null_never_json_null():
     assert await _record_wiring_refusal(rid, None) == "unchanged"
 
 
+# --- The owner is told once per refusal (RES-FORK-23) --------------------------------
+
+
+async def _told(rid: uuid.UUID) -> list[dict]:
+    """The reservation.wiring_refused payloads staged for `rid`, oldest first."""
+    async with TestSessionLocal() as db:
+        rows = (await db.execute(select(OutboxEvent))).scalars().all()
+    return [
+        row.payload
+        for row in rows
+        if row.payload["event"] == WIRING_REFUSED and row.payload["reservation_id"] == str(rid)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "reason", "retrying"),
+    [
+        (lambda: _claim_refusal((DEV_A, "eth1"), (TRANSIT, "p9")), "port_claimed", True),
+        (lambda: _refused(409, {"detail": _membership()}), "device_not_in_reservation", False),
+        (lambda: _refused(422, {"detail": "SECRET-MESSAGE"}), "other", False),
+    ],
+    ids=["port-claimed", "device-not-in-reservation", "other"],
+)
+async def test_a_new_refusal_tells_the_owner_once_with_the_fixed_reason_only(
+    refusal, reason, retrying
+):
+    rid = await _insert()
+    with patch.object(
+        reservation_service, "_create_reservation_fork", AsyncMock(side_effect=refusal())
+    ):
+        await _create_reservation_fork_best_effort(rid, uuid.uuid4())
+
+    [event] = await _told(rid)
+    event_id = event.pop("event_id")
+    assert uuid.UUID(event_id)
+    assert event == {
+        "event": WIRING_REFUSED,
+        "reservation_id": str(rid),
+        "user_id": str(OWNER),
+        "reason": reason,
+        "retrying": retrying,
+    }
+    async with TestSessionLocal() as db:
+        [row] = (
+            await db.execute(select(OutboxEvent).where(OutboxEvent.id == uuid.UUID(event_id)))
+        ).scalars()
+    assert row.subject == "herd.reservations.wiring_refused"
+    # The event carries what the owner's answer says, and nothing it does not.
+    answer = await _answer(rid)
+    assert (answer["reason"], answer["retrying"]) == (reason, retrying)
+    text = json.dumps(event)
+    for hidden in ("SECRET-MESSAGE", str(HOLDER), str(TRANSIT), str(DEV_A), "eth1", "p9"):
+        assert hidden not in text
+
+
+async def test_the_sweep_asking_again_tells_the_owner_nothing_more():
+    rid = await _insert()
+    create = AsyncMock(side_effect=_claim_refusal((DEV_A, "eth1")))
+    with patch.object(reservation_service, "_create_reservation_fork", create):
+        await _create_reservation_fork_best_effort(rid, uuid.uuid4())
+        for _ in range(3):
+            await _backstop_missing_forks(known_fork_ids=set())
+    assert create.await_count == 4
+    assert len(await _told(rid)) == 1
+
+
+async def test_new_held_ports_under_the_same_reason_are_stored_without_telling_again():
+    rid = await _insert()
+    assert await _record_wiring_refusal(rid, _claimed_record((DEV_A, "eth1"))) == "written"
+    assert await _record_wiring_refusal(rid, _claimed_record((DEV_A, "eth2"))) == "written"
+    assert (await _stored(rid)).wiring_refusal_record == _claimed_record((DEV_A, "eth2"))
+    assert len(await _told(rid)) == 1
+
+
+async def test_a_different_reason_or_a_refusal_after_a_clear_tells_the_owner_again():
+    rid = await _insert()
+    other = {"reason": "other", "ports": [], "ports_omitted": 0}
+    assert await _record_wiring_refusal(rid, _claimed_record((DEV_A, "eth1"))) == "written"
+    assert await _record_wiring_refusal(rid, other) == "written"
+    assert await _record_wiring_refusal(rid, None) == "written"
+    assert await _record_wiring_refusal(rid, other) == "written"
+    assert [(e["reason"], e["retrying"]) for e in await _told(rid)] == [
+        ("port_claimed", True),
+        ("other", False),
+        ("other", False),
+    ]
+
+
+async def test_a_port_claim_on_a_reservation_with_no_topology_is_told_as_not_retried():
+    rid = await _insert(topology=False)
+    assert await _record_wiring_refusal(rid, _claimed_record((DEV_A, "eth1"))) == "written"
+    assert [(e["reason"], e["retrying"]) for e in await _told(rid)] == [("port_claimed", False)]
+    assert (await _answer(rid))["retrying"] is False
+
+
+async def test_a_row_not_active_or_a_failed_write_tells_nobody(caplog):
+    ended = await _insert(status=ReservationStatus.COMPLETED)
+    assert await _record_wiring_refusal(ended, _claimed_record((DEV_A, "eth1"))) == "not_active"
+    assert await _told(ended) == []
+
+    rid = await _insert()
+    with (
+        patch.object(reservation_service, "enqueue_event", AsyncMock(side_effect=RuntimeError)),
+        caplog.at_level(logging.ERROR, logger=SVC_LOGGER),
+    ):
+        assert await _record_wiring_refusal(rid, _claimed_record((DEV_A, "eth1"))) == "failed"
+    # The write and its event are one transaction: neither is kept.
+    assert (await _stored(rid)).record_is_null
+    assert await _told(rid) == []
+    assert [r.levelno for r in caplog.records if getattr(r, "action", None) == RECORD_FAILED] == [
+        logging.ERROR
+    ]
+
+
 # --- A database failure never breaks the caller --------------------------------------
 
 
@@ -877,9 +992,11 @@ async def test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_e
     assert await _ledger(second) == 1
     async with TestSessionLocal() as db:
         staged = (await db.execute(select(OutboxEvent))).scalars().all()
-    assert [e.payload["reservation_id"] for e in staged if e.payload["fork_version"] == 1].count(
-        str(second)
-    ) == 1
+    wiring = [e.payload for e in staged if e.payload["event"] == "reservation.wiring_changed"]
+    assert [p["reservation_id"] for p in wiring if p["fork_version"] == 1].count(str(second)) == 1
+    # The owner of the second booking was told once, though the sweep asked again.
+    refused_events = [p for p in (e.payload for e in staged) if p["event"] == WIRING_REFUSED]
+    assert [p["reservation_id"] for p in refused_events] == [str(second)]
 
 
 async def test_a_fork_made_for_a_booking_that_ended_meanwhile_is_archived_on_the_next_tick(

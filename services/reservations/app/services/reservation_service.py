@@ -63,6 +63,7 @@ from app.models.reservation import (
     ReservationDynamicRequest,
     ReservationStatus,
     TopologyType,
+    wiring_refusal_retrying,
 )
 from app.schemas.reservation import (
     ReservationCreate,
@@ -785,6 +786,27 @@ _REFUSAL_UNCHANGED = "unchanged"
 _REFUSAL_NOT_ACTIVE = "not_active"
 _REFUSAL_RECORD_FAILED = "failed"
 
+# The event that tells a reservation's owner its wiring was refused (RES-FORK-23).
+# Consumed by notifications only; integration's webhooks cannot subscribe to it.
+WIRING_REFUSED_EVENT = "reservation.wiring_refused"
+WIRING_REFUSED_SUBJECT = "herd.reservations.wiring_refused"
+
+
+def _wiring_refused_event(
+    reservation_id: uuid.UUID, user_id: uuid.UUID, reason: str, retrying: bool
+) -> dict:
+    """The reservation.wiring_refused payload (RES-FORK-23): the reservation, its
+    owner, the fixed reason, and whether the sweep asks again, the same `retrying`
+    the owner's `wiring_refusal` answer carries. Nothing else: no port, no device, no
+    other booking, never cabling's text. enqueue_event stamps event_id."""
+    return {
+        "event": WIRING_REFUSED_EVENT,
+        "reservation_id": str(reservation_id),
+        "user_id": str(user_id),
+        "reason": reason,
+        "retrying": retrying,
+    }
+
 
 async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None) -> str:
     """Store a fork-create refusal record on the reservation, or clear it with None
@@ -796,13 +818,22 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
     leaves `updated_at` alone; a real change moves `updated_at` (the model's
     `onupdate`), since the reservation's answer changed. A record is stamped with
     `wiring_refused_at`; a clear stores SQL NULL in both. A clear is one conditional
-    UPDATE (a row with nothing stored matches nothing); a record reads the stored
-    value first, and its UPDATE applies only to a row still ACTIVE. Two writers
-    racing (the sweep and a lazy create on read) can each write what cabling told
-    it; the sweep's next tick converges the row on cabling's answer then.
+    UPDATE (a row with nothing stored matches nothing). A record reads the stored
+    value under a row lock (`SELECT ... FOR UPDATE` on PostgreSQL), so two writers
+    (the sweep and a lazy create on read) and a status compare-and-swap take turns:
+    the second reads what the first committed. Its UPDATE also applies only to a row
+    still ACTIVE.
+
+    A record whose reason differs from the stored one (nothing stored, a clear since,
+    or another reason) stages one `reservation.wiring_refused` event in the same
+    transaction as the write (RES-FORK-23), so the owner is told once per refusal: a
+    repeat of the stored refusal writes nothing and stages nothing, and a new list of
+    held ports under the same reason is written without an event.
+
     Best-effort: any failure is logged at ERROR with `action`
     `reservation_wiring_refusal_record_failed` and returns `_REFUSAL_RECORD_FAILED`,
-    never raising into activation, the sweep, or the fork read.
+    never raising into activation, the sweep, or the fork read; the write and its
+    event then both roll back.
     """
     try:
         async with AsyncSessionLocal() as db:
@@ -826,15 +857,25 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
                 return _REFUSAL_WRITTEN if result.rowcount == 1 else _REFUSAL_UNCHANGED
             stored = (
                 await db.execute(
-                    select(Reservation.status, Reservation.wiring_refusal_record).where(
-                        Reservation.id == reservation_id
+                    select(
+                        Reservation.status,
+                        Reservation.user_id,
+                        Reservation.topology_id,
+                        Reservation.wiring_refusal_record,
                     )
+                    .where(Reservation.id == reservation_id)
+                    .with_for_update()
                 )
             ).one_or_none()
             if stored is None or stored.status != ReservationStatus.ACTIVE:
                 return _REFUSAL_NOT_ACTIVE
             if stored.wiring_refusal_record == record:
                 return _REFUSAL_UNCHANGED
+            stored_reason = (
+                stored.wiring_refusal_record.get("reason")
+                if isinstance(stored.wiring_refusal_record, dict)
+                else None
+            )
             result = await db.execute(
                 update(Reservation)
                 .where(live)
@@ -846,8 +887,24 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
                 )
                 .execution_options(synchronize_session=False)
             )
+            if result.rowcount != 1:
+                await db.rollback()
+                return _REFUSAL_NOT_ACTIVE
+            reason = record["reason"]
+            if reason != stored_reason:
+                await enqueue_event(
+                    db,
+                    OutboxEvent,
+                    WIRING_REFUSED_SUBJECT,
+                    _wiring_refused_event(
+                        reservation_id,
+                        stored.user_id,
+                        reason,
+                        wiring_refusal_retrying(reason, stored.topology_id),
+                    ),
+                )
             await db.commit()
-            return _REFUSAL_WRITTEN if result.rowcount == 1 else _REFUSAL_NOT_ACTIVE
+            return _REFUSAL_WRITTEN
     except Exception as exc:
         logger.error(
             "Recording the wiring refusal failed for reservation %s",
@@ -1029,8 +1086,17 @@ async def _create_reservation_fork_best_effort(
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
     member_device_ids: list[uuid.UUID] | None = None,
+    *,
+    attempts: int = 3,
+    deadline_seconds: float | None = None,
 ) -> bool:
     """Create the fork with bounded retry, then stage the initial wiring reconcile.
+
+    `attempts` is how many times the create is tried (3 at activation, with 0.5 s
+    and then 1 s between tries); `deadline_seconds`, when set, bounds each try's
+    whole cabling call, and a try past it is cancelled and is a failed try like a
+    transport error (`Failed to contact cabling service: TimeoutError`). The sweep's
+    missing-fork backstop passes one attempt and a deadline (RES-FORK-14).
 
     Fork creation is best-effort at activation (issue #25): it must never raise
     out of create_reservation and strand a provisioned reservation. Exhausted
@@ -1100,12 +1166,23 @@ async def _create_reservation_fork_best_effort(
     """
     if topology_id is None:
         return True
+
+    async def _one_try() -> int | None:
+        create = _create_reservation_fork(
+            reservation_id, topology_id, created_by, member_device_ids
+        )
+        if deadline_seconds is None:
+            return await create
+        try:
+            async with asyncio.timeout(deadline_seconds):
+                return await create
+        except TimeoutError as exc:
+            raise unreachable("cabling", exc) from exc
+
     try:
         fork_version = await retry_with_backoff(
-            lambda: _create_reservation_fork(
-                reservation_id, topology_id, created_by, member_device_ids
-            ),
-            attempts=3,
+            _one_try,
+            attempts=attempts,
             initial_delay=0.5,
             factor=2.0,
             max_delay=5.0,

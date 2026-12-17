@@ -266,6 +266,16 @@ WIRING_REFUSAL_REASONS = (
     WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
     WIRING_REFUSAL_OTHER,
 )
+
+
+def wiring_refusal_retrying(reason: object, topology_id: uuid.UUID | None) -> bool:
+    """Whether the sweep asks cabling again for a reservation refused for `reason`
+    (RES-FORK-2): a port claim on a reservation with a topology, the rows the sweep's
+    missing-fork backstop reads. The answer's `retrying` and the
+    reservation.wiring_refused event's `retrying` both come from here."""
+    return reason == WIRING_REFUSAL_PORT_CLAIMED and topology_id is not None
+
+
 # The most conflicting ports one record stores; the rest are only counted.
 WIRING_REFUSAL_MAX_PORTS = 50
 # The longest port name a record stores: cabling's own column width for a port
@@ -313,7 +323,7 @@ def wiring_refusal_answer(
         omitted = 0
     return {
         "reason": reason,
-        "retrying": reason == WIRING_REFUSAL_PORT_CLAIMED and topology_id is not None,
+        "retrying": wiring_refusal_retrying(reason, topology_id),
         "ports": ports,
         "other_ports": len(stored) - len(ports) + omitted,
         "refused_at": refused_at,
