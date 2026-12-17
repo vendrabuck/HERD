@@ -5,7 +5,7 @@ import uuid
 
 import httpx
 import pytest
-from app.services.tools import TOOL_DEFINITIONS, ToolDispatcher
+from app.services.tools import NOT_APPLIED_NOTE, TOOL_DEFINITIONS, ToolDispatcher
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE_A = uuid.UUID("33333333-3333-3333-3333-333333333333")
@@ -282,51 +282,64 @@ async def test_get_device_ports_strips_passwords_using_port_template_cache():
 # --- get_device_current_config (two-hop) ---
 
 
-@pytest.mark.asyncio
-async def test_get_device_current_config_two_hop_returns_payload():
-    listing_payload = {
-        "items": [
-            {
-                "id": VERSION_ID,
-                "device_id": str(DEVICE_A),
-                "version_number": 3,
-                "connection_type": "ssh",
-                "description": "live",
-                "created_by": "u1",
-                "author_name": "Jordan",
-                "created_at": "2026-05-19T10:00:00Z",
-            }
-        ],
-        "total": 1,
-        "skip": 0,
-        "limit": 1,
-    }
-    detail_payload = {
-        "id": VERSION_ID,
+OLDER_VERSION_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+
+def _version_meta(version_id: str, number: int) -> dict:
+    return {
+        "id": version_id,
         "device_id": str(DEVICE_A),
-        "version_number": 3,
+        "version_number": number,
         "connection_type": "ssh",
-        "description": "live",
+        "description": f"v{number}",
         "created_by": "u1",
         "author_name": "Jordan",
         "created_at": "2026-05-19T10:00:00Z",
-        "config": {"hostname": "fw-a", "vlans": [10, 20]},
     }
-    routes = [
-        (
-            lambda r: (
-                r.url.path.endswith(f"/devices/{DEVICE_A}/config-versions")
-                and r.url.params.get("limit") == "1"
-            ),
-            httpx.Response(200, json=listing_payload),
-        ),
-        (
-            lambda r: r.url.path.endswith(f"/devices/{DEVICE_A}/config-versions/{VERSION_ID}"),
-            httpx.Response(200, json=detail_payload),
-        ),
-    ]
-    async with _dispatcher_with(routes) as d:
-        result = await d.dispatch("get_device_current_config", {"device_id": str(DEVICE_A)})
+
+
+def _current_config_routes(listing: dict, details: dict[str, httpx.Response], seen: list):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        path = request.url.path
+        if path.endswith(f"/devices/{DEVICE_A}/config-versions"):
+            assert request.url.params.get("limit") == "1"
+            return httpx.Response(200, json=listing)
+        for version_id, response in details.items():
+            if path.endswith(f"/devices/{DEVICE_A}/config-versions/{version_id}"):
+                return response
+        return httpx.Response(404, json={"detail": "unmocked"})
+
+    return handler
+
+
+async def _current_config(handler) -> dict:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with ToolDispatcher(token=TOKEN, reservation_id=RESERVATION_ID, http_client=client) as d:
+        return await d.dispatch("get_device_current_config", {"device_id": str(DEVICE_A)})
+
+
+def _listing(pointer, *items, total=None) -> dict:
+    return {
+        "items": list(items),
+        "total": len(items) if total is None else total,
+        "skip": 0,
+        "limit": 1,
+        "current_config_version_id": pointer,
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_device_current_config_two_hop_returns_payload():
+    seen: list = []
+    detail = {**_version_meta(VERSION_ID, 3), "config": {"hostname": "fw-a", "vlans": [10, 20]}}
+    result = await _current_config(
+        _current_config_routes(
+            _listing(VERSION_ID, _version_meta(VERSION_ID, 3)),
+            {VERSION_ID: httpx.Response(200, json=detail)},
+            seen,
+        )
+    )
     body = json.loads(result["content"])
     assert body["has_config"] is True
     assert body["config"]["hostname"] == "fw-a"
@@ -334,43 +347,152 @@ async def test_get_device_current_config_two_hop_returns_payload():
 
 
 @pytest.mark.asyncio
-async def test_get_device_current_config_no_versions_returns_has_config_false():
-    routes = [
-        (
-            lambda r: r.url.path.endswith(f"/devices/{DEVICE_A}/config-versions"),
-            httpx.Response(200, json={"items": [], "total": 0, "skip": 0, "limit": 1}),
-        ),
-    ]
-    async with _dispatcher_with(routes) as d:
-        result = await d.dispatch("get_device_current_config", {"device_id": str(DEVICE_A)})
+async def test_get_device_current_config_answers_the_applied_version_not_the_newest():
+    # Issue #2070: v3 is the newest saved version, v2 is what the device runs.
+    seen: list = []
+    older = {**_version_meta(OLDER_VERSION_ID, 2), "config": {"hostname": "applied"}}
+    newer = {**_version_meta(VERSION_ID, 3), "config": {"hostname": "draft"}}
+    result = await _current_config(
+        _current_config_routes(
+            _listing(OLDER_VERSION_ID, _version_meta(VERSION_ID, 3), total=3),
+            {
+                OLDER_VERSION_ID: httpx.Response(200, json=older),
+                VERSION_ID: httpx.Response(200, json=newer),
+            },
+            seen,
+        )
+    )
     body = json.loads(result["content"])
-    assert body == {"has_config": False}
+    assert result["is_error"] is False
+    assert (body["has_config"], body["version_number"], body["config"]) == (
+        True,
+        2,
+        {"hostname": "applied"},
+    )
+    assert not any(path.endswith(VERSION_ID) for path in seen)
 
 
 @pytest.mark.asyncio
-async def test_get_device_current_config_missing_version_id_returns_tool_error():
-    listing_payload = {
-        "items": [
-            {
-                "device_id": str(DEVICE_A),
-                "version_number": 3,
-                "connection_type": "ssh",
-            }
-        ],
-        "total": 1,
-        "skip": 0,
-        "limit": 1,
+async def test_get_device_current_config_no_versions_returns_has_config_false():
+    seen: list = []
+    result = await _current_config(_current_config_routes(_listing(None), {}, seen))
+    body = json.loads(result["content"])
+    assert body == {"has_config": False, "saved_versions": 0, "note": NOT_APPLIED_NOTE}
+
+
+@pytest.mark.asyncio
+async def test_get_device_current_config_never_offers_a_saved_version_as_applied():
+    seen: list = []
+    detail = {**_version_meta(VERSION_ID, 2), "config": {"hostname": "draft"}}
+    result = await _current_config(
+        _current_config_routes(
+            _listing(None, _version_meta(VERSION_ID, 2), total=2),
+            {VERSION_ID: httpx.Response(200, json=detail)},
+            seen,
+        )
+    )
+    assert result["is_error"] is False
+    assert json.loads(result["content"]) == {
+        "has_config": False,
+        "saved_versions": 2,
+        "note": NOT_APPLIED_NOTE,
     }
-    routes = [
-        (
-            lambda r: r.url.path.endswith(f"/devices/{DEVICE_A}/config-versions"),
-            httpx.Response(200, json=listing_payload),
-        ),
-    ]
-    async with _dispatcher_with(routes) as d:
-        result = await d.dispatch("get_device_current_config", {"device_id": str(DEVICE_A)})
+    assert NOT_APPLIED_NOTE == (
+        "No configuration version has been applied to this device for real, so HERD does "
+        "not know what configuration it runs. Any saved versions (saved_versions counts "
+        "them) are drafts, not the device's configuration."
+    )
+    # Only the listing was read: no version detail.
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listing",
+    [
+        # An inventory that does not answer the pointer (one older than issue #2070).
+        {"items": [_version_meta(VERSION_ID, 3)], "total": 1, "skip": 0, "limit": 1},
+        _listing("not-a-uuid", _version_meta(VERSION_ID, 3)),
+        _listing(7, _version_meta(VERSION_ID, 3)),
+        _listing(None, total="2"),
+        _listing(None, total=-1),
+        _listing(None, total=True),
+        [_version_meta(VERSION_ID, 3)],
+    ],
+    ids=[
+        "no-pointer",
+        "pointer-text",
+        "pointer-number",
+        "total-text",
+        "total-negative",
+        "total-bool",
+        "a-list",
+    ],
+)
+async def test_get_device_current_config_refuses_a_listing_that_does_not_say(listing):
+    seen: list = []
+    detail = {**_version_meta(VERSION_ID, 3), "config": {"hostname": "draft"}}
+    result = await _current_config(
+        _current_config_routes(listing, {VERSION_ID: httpx.Response(200, json=detail)}, seen)
+    )
     assert result["is_error"] is True
-    assert "missing an id" in json.loads(result["content"])["message"]
+    assert json.loads(result["content"])["message"] == (
+        "inventory did not say which configuration version the device runs"
+    )
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_device_current_config_pointer_to_a_version_that_is_gone():
+    seen: list = []
+    result = await _current_config(
+        _current_config_routes(_listing(OLDER_VERSION_ID, _version_meta(VERSION_ID, 3)), {}, seen)
+    )
+    assert result["is_error"] is True
+    assert json.loads(result["content"])["message"] == (
+        f"the configuration version {OLDER_VERSION_ID} the device runs could not be found"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_device_current_config_device_the_user_cannot_see():
+    # Inventory answers 404 for a device outside the caller's visibility (CFG-AUTH-5).
+    seen: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(404, json={"detail": "Device not found"})
+
+    result = await _current_config(handler)
+    assert result["is_error"] is True
+    assert json.loads(result["content"])["message"] == f"device {DEVICE_A} not found"
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on", ["listing", "detail"])
+async def test_get_device_current_config_inventory_unreachable(on):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if on == "listing" or request.url.path.endswith(VERSION_ID):
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json=_listing(VERSION_ID, _version_meta(VERSION_ID, 3)))
+
+    result = await _current_config(handler)
+    assert result["is_error"] is True
+    assert json.loads(result["content"])["message"] == "upstream service unreachable (ConnectError)"
+
+
+def test_get_device_current_config_description_matches_the_behavior():
+    (definition,) = [t for t in TOOL_DEFINITIONS if t["name"] == "get_device_current_config"]
+    text = definition["description"]
+    assert "latest applied" not in text
+    assert text.startswith(
+        "Fetch the configuration the device runs: the version the last successful "
+        "real apply pushed to it (version metadata plus the config payload), which is "
+        "not always the newest saved version. Returns has_config false, with "
+        "saved_versions and a note, when no version has ever been applied to the "
+        "device for real; never treat a saved version as the one it runs then."
+    )
 
 
 # --- list_device_config_history ---
@@ -396,6 +518,34 @@ async def test_list_device_config_history_passes_limit():
             {"device_id": str(DEVICE_A), "limit": 5},
         )
     assert captured["limit"] == "5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answered", "relayed"),
+    [
+        (
+            {"current_config_version_id": VERSION_ID.upper()},
+            {"current_config_version_id": VERSION_ID},
+        ),
+        ({"current_config_version_id": None}, {"current_config_version_id": None}),
+        ({}, {}),
+        ({"current_config_version_id": "v2 is live"}, {}),
+        ({"current_config_version_id": 12}, {}),
+    ],
+    ids=["an-id", "null", "absent", "text", "number"],
+)
+async def test_list_device_config_history_relays_only_a_pointer_it_can_read(answered, relayed):
+    listing = {"items": [{"id": VERSION_ID}], "total": 1, "skip": 0, "limit": 10, **answered}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=listing)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with ToolDispatcher(token=TOKEN, reservation_id=RESERVATION_ID, http_client=client) as d:
+        result = await d.dispatch("list_device_config_history", {"device_id": str(DEVICE_A)})
+    body = json.loads(result["content"])
+    assert body == {"redacted": False, "items": [{"id": VERSION_ID}], **relayed}
 
 
 @pytest.mark.asyncio
@@ -749,7 +899,7 @@ async def test_tool_result_truncation():
             ),
             httpx.Response(
                 200,
-                json={"items": [{"id": VERSION_ID}], "total": 1, "skip": 0, "limit": 1},
+                json=_listing(VERSION_ID, {"id": VERSION_ID}),
             ),
         ),
         (

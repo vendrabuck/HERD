@@ -1490,21 +1490,40 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   template cannot be read, `field_data` is emptied entirely. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`)
-- **AI-TOOL-5.** `get_device_current_config` answers `{has_config: false}` when the
-  device has no config version. Otherwise it reads the newest version's id from
-  inventory's listing (`limit=1`), refuses a listing item without an id as a tool error,
-  reads that version's detail, and answers it with `has_config: true`, masked as
-  AI-TOOL-12 says: the configuration payload and every other field of the version
-  (its `description` included), never the payload as inventory stores it (issue #1464). \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_get_device_current_config`, `_config_version_result`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_missing_version_id_returns_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`)
+- **AI-TOOL-5.** `get_device_current_config` answers the configuration the device runs:
+  the version inventory's current-config pointer names, which only a successful real
+  apply moves (`device-configuration.md`, CFG-VER-17), never the newest saved version as
+  such (issue #2070; before, it read the newest version and its description called that
+  the latest applied one). It reads inventory's listing (`limit=1`, a 404 there is the
+  tool error `device <id> not found`) for `current_config_version_id` and `total`. A
+  null pointer answers `{has_config: false, saved_versions: <total>, note}` with the
+  fixed `NOT_APPLIED_NOTE` (`No configuration version has been applied to this device
+  for real, so HERD does not know what configuration it runs. Any saved versions
+  (saved_versions counts them) are drafts, not the device's configuration.`), and reads
+  no version. A listing that is not an object, that has no pointer, whose pointer is
+  neither null nor a UUID, or whose `total` is not a whole number of 0 or more beside a
+  null pointer is the tool error `inventory did not say which configuration version the
+  device runs`, never read as the newest version. Otherwise it reads the version the
+  pointer names; a 404 there is the tool error `the configuration version <id> the
+  device runs could not be found`, and any other failure, inventory unreachable
+  included, is AI-TOOL-2's `is_error` result. The detail is answered with
+  `has_config: true`, masked as AI-TOOL-12 says: the configuration payload and every
+  other field of the version (its `description` included), never the payload as
+  inventory stores it (issue #1464); a withheld detail takes its metadata from the
+  listing's first item only when that item is the same version. The tool's description
+  says it answers the version the last successful real apply pushed, which is not
+  always the newest saved one. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_get_device_current_config`, `_config_version_result`, `_is_uuid_text`, `NOT_APPLIED_NOTE`, `CURRENT_VERSION_UNKNOWN_ERROR`, `CURRENT_VERSION_GONE_ERROR`, `TOOL_DEFINITIONS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_answers_the_applied_version_not_the_newest`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_never_offers_a_saved_version_as_applied`, `test_get_device_current_config_refuses_a_listing_that_does_not_say`, `test_get_device_current_config_pointer_to_a_version_that_is_gone`, `test_get_device_current_config_device_the_user_cannot_see`, `test_get_device_current_config_inventory_unreachable`, `test_get_device_current_config_description_matches_the_behavior`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`)
 - **AI-TOOL-6.** `list_device_config_history` takes `limit` 1 to 50, default 10, and
-  answers `{items, redacted}`: inventory's listing items, newest first, each masked as
-  AI-TOOL-12 says. Inventory's listing carries version metadata only (no payload, no
-  diff); an item that ever carries more is masked whole the same way. A listing whose
-  items are not a list is a tool error. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_device_config_history`, `_mask_items`, `_mark_masked`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_device_config_history_passes_limit`, `test_list_device_config_history_rejects_bad_limit`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_history_masks_every_item`, `test_history_without_credentials_is_returned_whole_and_marked_false`, `test_history_refuses_a_listing_of_an_unexpected_shape`)
+  answers `{items, current_config_version_id, redacted}`: inventory's listing items,
+  newest first, each masked as AI-TOOL-12 says, and the id of the version the device
+  runs (CFG-VER-17, issue #2070), relayed when inventory answers it as null or a UUID
+  and left out otherwise, never turned into a null. Inventory's listing carries version
+  metadata only (no payload, no diff); an item that ever carries more is masked whole
+  the same way. A listing whose items are not a list is a tool error. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_device_config_history`, `_is_uuid_text`, `_mask_items`, `_mark_masked`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_device_config_history_passes_limit`, `test_list_device_config_history_rejects_bad_limit`, `test_list_device_config_history_relays_only_a_pointer_it_can_read`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_history_masks_every_item`, `test_history_without_credentials_is_returned_whole_and_marked_false`, `test_history_refuses_a_listing_of_an_unexpected_shape`)
 - **AI-TOOL-7.** `get_device_config_schema` answers the driver's published schema
   (`source: driver`) through inventory's config-schema proxy when there is one, else the
   connection type's registry schema (`registry`), else `schema: null` (`none`); any proxy
@@ -1548,7 +1567,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   writes its own, every time, FIRST in the result, so the char cap of AI-TOOL-3 never
   cuts them off (`_with_markers`). Masking fails closed, the way AI-TOOL-4 empties `field_data`: a version detail
   whose `config` is not an object, that is not JSON, or whose masking raises is answered
-  with its masked metadata (the listing item's when the detail is not an object), no
+  with its masked metadata (the listing's item for the same version when the detail is
+  not an object), no
   `config`, `config_withheld: true`, and `CONFIG_WITHHELD_NOTE`, or with the version id
   alone when the metadata cannot be masked either; a history item or run row that is not
   an object or whose masking raises is left out and counted in `withheld`, with

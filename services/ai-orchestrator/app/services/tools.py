@@ -91,6 +91,19 @@ REDACTED_MARKER_REFUSAL = (
 )
 
 
+# get_device_current_config (issue #2070, AI-TOOL-5). Fixed text: nothing from a
+# stored record reaches it.
+NOT_APPLIED_NOTE = (
+    "No configuration version has been applied to this device for real, so HERD does "
+    "not know what configuration it runs. Any saved versions (saved_versions counts "
+    "them) are drafts, not the device's configuration."
+)
+CURRENT_VERSION_UNKNOWN_ERROR = "inventory did not say which configuration version the device runs"
+CURRENT_VERSION_GONE_ERROR = (
+    "the configuration version {version_id} the device runs could not be found"
+)
+
+
 class ToolError(Exception):
     """Recoverable downstream failure. The loop wraps this into a tool_result
     block with is_error=True so the model can apologise or retry instead of
@@ -144,9 +157,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "get_device_current_config",
         "description": (
-            "Fetch the device's latest applied configuration (version metadata "
-            "plus the config payload). Returns {'has_config': false} if no "
-            "config version has ever been recorded for this device. Credential "
+            "Fetch the configuration the device runs: the version the last "
+            "successful real apply pushed to it (version metadata plus the config "
+            "payload), which is not always the newest saved version. Returns "
+            "has_config false, with saved_versions and a note, when no version "
+            "has ever been applied to the device for real; never treat a saved "
+            "version as the one it runs then. Credential "
             "values are replaced with [redacted] before you see them, and "
             "`redacted` says whether anything was; [redacted] is never the real "
             "text, so never copy it into a config_payload. When the payload "
@@ -166,10 +182,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "list_device_config_history",
         "description": (
             "List recent config versions for a device, newest first. Returns "
-            "{items, redacted}: version metadata only (id, version_number, "
-            "description, author, created_at, last_apply_run_id), masked like "
-            "get_device_current_config. Useful for reasoning about config drift "
-            "over time."
+            "{items, current_config_version_id, redacted}: version metadata only "
+            "(id, version_number, description, author, created_at, "
+            "last_apply_run_id), masked like get_device_current_config, and the id "
+            "of the version the device runs (null when none was ever applied). "
+            "Useful for reasoning about config drift over time."
         ),
         "input_schema": {
             "type": "object",
@@ -1016,36 +1033,50 @@ class ToolDispatcher:
         return stripped
 
     async def _tool_get_device_current_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The version the device runs (issue #2070, AI-TOOL-5): the one inventory's
+        current-config pointer names, which only a successful real apply moves; never
+        the newest saved version as such. Inventory answers the pointer on the
+        config-version listing; a listing without it is refused, never read as
+        "the newest one is applied"."""
         device_id = _require_uuid(args, "device_id")
-        # Step 1: list versions (limit=1) for latest metadata.
-        list_url = (
-            f"{settings.inventory_service_url.rstrip('/')}"
-            f"/devices/{device_id}/config-versions?limit=1"
+        base = settings.inventory_service_url.rstrip("/")
+        # Step 1: the listing's first page carries the pointer and the saved count.
+        resp = await self._http.get(
+            f"{base}/devices/{device_id}/config-versions?limit=1", headers=self._auth_headers
         )
-        resp = await self._http.get(list_url, headers=self._auth_headers)
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
         listing = resp.json()
-        items = listing.get("items", []) if isinstance(listing, dict) else []
-        if not items:
-            return {"has_config": False}
-        latest = items[0]
-        version_id = latest.get("id")
-        if not version_id:
-            raise ToolError(f"device {device_id} latest config-version is missing an id")
-        # Step 2: fetch the full version detail (includes the config payload).
-        detail_url = (
-            f"{settings.inventory_service_url.rstrip('/')}"
-            f"/devices/{device_id}/config-versions/{version_id}"
+        if not isinstance(listing, dict) or "current_config_version_id" not in listing:
+            raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+        pointer = listing["current_config_version_id"]
+        if pointer is None:
+            saved = listing.get("total")
+            if type(saved) is not int or saved < 0:
+                raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+            return {"has_config": False, "saved_versions": saved, "note": NOT_APPLIED_NOTE}
+        if not _is_uuid_text(pointer):
+            raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
+        version_id = uuid.UUID(pointer)
+        # Step 2: that version's detail, which carries the config payload.
+        detail_resp = await self._http.get(
+            f"{base}/devices/{device_id}/config-versions/{version_id}",
+            headers=self._auth_headers,
         )
-        detail_resp = await self._http.get(detail_url, headers=self._auth_headers)
+        if detail_resp.status_code == 404:
+            raise ToolError(CURRENT_VERSION_GONE_ERROR.format(version_id=version_id))
         detail_resp.raise_for_status()
         try:
             detail = detail_resp.json()
         except ValueError:
             detail = None
-        return _config_version_result(detail, latest, version_id)
+        # The listing item stands in for the metadata of a detail that is not an
+        # object only when it is the same version (AI-TOOL-12's withheld result).
+        items = listing.get("items")
+        first = items[0] if isinstance(items, list) and items else None
+        same = isinstance(first, dict) and str(first.get("id")) == str(version_id)
+        return _config_version_result(detail, first if same else {}, version_id)
 
     async def _tool_list_device_config_history(self, args: dict[str, Any]) -> dict[str, Any]:
         device_id = _require_uuid(args, "device_id")
@@ -1067,7 +1098,18 @@ class ToolDispatcher:
         masked, masked_any, withheld = _mask_items(
             "list_device_config_history", items, _mask_record
         )
-        return _mark_masked({"items": masked}, masked_any, withheld)
+        result: dict[str, Any] = {"items": masked}
+        # Issue #2070: which of them the device runs, when inventory says so. The
+        # pointer is an id inventory writes, never stored text: it is relayed when it
+        # is null or a UUID and left out otherwise, never turned into a null that
+        # would read as "never applied".
+        if isinstance(listing, dict) and "current_config_version_id" in listing:
+            pointer = listing["current_config_version_id"]
+            if pointer is None:
+                result["current_config_version_id"] = None
+            elif _is_uuid_text(pointer):
+                result["current_config_version_id"] = str(uuid.UUID(pointer))
+        return _mark_masked(result, masked_any, withheld)
 
     async def _tool_get_device_config_schema(self, args: dict[str, Any]) -> dict[str, Any]:
         # Imported lazily so unit tests that do not exercise the schema-discovery
@@ -1533,6 +1575,17 @@ class ToolDispatcher:
 
 
 # --- Module-level helpers ---
+
+
+def _is_uuid_text(value: Any) -> bool:
+    """Whether a value from upstream is a UUID written as text."""
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _require_uuid(args: dict[str, Any], key: str) -> uuid.UUID:

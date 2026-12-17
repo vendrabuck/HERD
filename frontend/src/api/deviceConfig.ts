@@ -17,6 +17,20 @@ export interface DeviceConfigVersion {
   last_apply_run_id: string | null;
 }
 
+/** One page of a device's config versions. `current_config_version_id` is the
+ * version the device runs, the one the last successful real apply pushed, or null
+ * when none was ever applied (issue #2070, CFG-VER-17); inventory sends it on every
+ * page. */
+export interface DeviceConfigVersionPage extends PaginatedResponse<DeviceConfigVersion> {
+  current_config_version_id?: string | null;
+}
+
+/** Every config version of a device and the id of the one it runs, or null. */
+export interface DeviceConfigHistory {
+  versions: DeviceConfigVersion[];
+  currentVersionId: string | null;
+}
+
 export interface DeviceConfigVersionDetail extends DeviceConfigVersion {
   config: Record<string, unknown>;
 }
@@ -38,8 +52,8 @@ async function fetchVersions(
   deviceId: string,
   skip = 0,
   limit = 50,
-): Promise<PaginatedResponse<DeviceConfigVersion>> {
-  const resp = await apiClient.get<PaginatedResponse<DeviceConfigVersion>>(
+): Promise<DeviceConfigVersionPage> {
+  const resp = await apiClient.get<DeviceConfigVersionPage>(
     `/inventory/devices/${deviceId}/config-versions`,
     { params: { skip, limit } },
   );
@@ -115,16 +129,31 @@ export function useDeviceConfigVersions(
 }
 
 // Every config version of the device, newest first, across all pages (issue
-// #1590), for the configuration history, which lists them all. The key sits
-// under the "list" prefix that create and restore invalidate. The route orders
-// by version_number, unique per device (migration 0023), so the order is
-// total; a version saved between two page reads repeats the boundary row on
-// the next page, and uniqueById drops the repeat.
+// #1590), for the configuration history, which lists them all, and the id of the
+// version the device runs (issue #2070). The key sits under the "list" prefix
+// that create, restore, and apply invalidate. The route orders by
+// version_number, unique per device (migration 0023), so the order is total; a
+// version saved between two page reads repeats the boundary row on the next
+// page, and uniqueById drops the repeat. The current id is the first page's, read
+// with the newest rows; a value that is not text (an inventory that does not send
+// it) is null, so no row is marked.
 export function useAllDeviceConfigVersions(deviceId: string | undefined) {
   return useQuery({
     queryKey: ["devices", deviceId, "config-versions", "list", "all"],
-    queryFn: async () =>
-      uniqueById(await fetchAllPages((skip, limit) => fetchVersions(deviceId!, skip, limit))),
+    queryFn: async (): Promise<DeviceConfigHistory> => {
+      let currentVersionId: string | null | undefined;
+      const versions = uniqueById(
+        await fetchAllPages(async (skip, limit) => {
+          const page = await fetchVersions(deviceId!, skip, limit);
+          if (currentVersionId === undefined) {
+            const current = page?.current_config_version_id;
+            currentVersionId = typeof current === "string" ? current : null;
+          }
+          return page;
+        }),
+      );
+      return { versions, currentVersionId: currentVersionId ?? null };
+    },
     enabled: !!deviceId,
   });
 }
@@ -194,7 +223,16 @@ export function useRestoreDeviceConfigVersion(deviceId: string | undefined) {
 }
 
 export function useApplyDeviceConfigVersion(deviceId: string | undefined) {
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (versionId: string) => applyVersion(deviceId!, versionId),
+    // A real apply that succeeded moves the device's current version (issue
+    // #2070), and a failure with no usable answer may follow one that did, so
+    // the list is read again whatever the outcome, without making it wait.
+    onSettled: () => {
+      readAgainWithoutWaiting(queryClient, {
+        queryKey: ["devices", deviceId, "config-versions", "list"],
+      });
+    },
   });
 }

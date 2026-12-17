@@ -2276,3 +2276,146 @@ async def test_the_published_schema_fallback_is_decided_per_config(
     fallbacks = _fallback_texts(caplog.records, name)
     assert len(fallbacks) == 1, fallbacks
     assert _COULD_NOT_JUDGE_A_CLASS.fullmatch(fallbacks[0]), fallbacks[0]
+
+
+# ---- the listing answers the current pointer (issue #2070, CFG-VER-17) ----
+
+
+class _ExecutionAnswering:
+    """An httpx.AsyncClient stand-in whose every POST answers `status` as the run's."""
+
+    def __init__(self, status: str = "SUCCESS"):
+        self._status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        return Response(201, json={"id": str(uuid.uuid4()), "status": self._status})
+
+
+async def _apply_now(client, device_id: str, version_id: str, status: str = "SUCCESS"):
+    with patch(
+        "app.routers.device_configs.httpx.AsyncClient",
+        lambda **kw: _ExecutionAnswering(status),
+    ):
+        resp = await client.post(
+            f"/devices/{device_id}/config-versions/{version_id}/apply",
+            headers={"Authorization": "Bearer t"},
+        )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def _listed_pointer(client, device_id: str, **params) -> object:
+    resp = await client.get(f"/devices/{device_id}/config-versions", params=params)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "current_config_version_id" in body
+    return body["current_config_version_id"]
+
+
+@pytest.mark.asyncio
+async def test_the_listing_answers_null_while_no_version_was_ever_applied(client):
+    device_id, _, _ = await _seed_device_with_two_versions(client)
+    assert await _listed_pointer(client, device_id) is None
+
+
+@pytest.mark.asyncio
+async def test_the_listing_answers_null_for_a_device_with_no_versions(client):
+    device_id = await _create_device(client)
+    resp = await client.get(f"/devices/{device_id}/config-versions")
+    assert resp.json() == {
+        "items": [],
+        "total": 0,
+        "skip": 0,
+        "limit": 50,
+        "current_config_version_id": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_listing_names_the_applied_version_not_the_newest(client):
+    device_id, v1, v2 = await _seed_device_with_two_versions(client)
+    assert (await _apply_now(client, device_id, v1))["status"] == "success"
+    # v2 is newer and was never applied: the pointer stays on v1, on every page.
+    assert await _listed_pointer(client, device_id) == v1
+    assert await _listed_pointer(client, device_id, limit=1) == v1
+    assert await _listed_pointer(client, device_id, skip=5, limit=1) == v1
+    v3 = await client.post(f"/devices/{device_id}/config-versions", json={"config": {"vlan": 3}})
+    assert await _listed_pointer(client, device_id) == v1
+    assert (await _apply_now(client, device_id, v3.json()["id"]))["status"] == "success"
+    assert await _listed_pointer(client, device_id) == v3.json()["id"]
+    assert v2 != v1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_apply_leaves_the_listed_pointer_where_it_was(client):
+    device_id, v1, v2 = await _seed_device_with_two_versions(client)
+    await _apply_now(client, device_id, v1)
+    assert (await _apply_now(client, device_id, v2, status="FAILED"))["status"] == "failed"
+    assert await _listed_pointer(client, device_id) == v1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("dry_run", "moves"), [(True, False), (False, True)])
+async def test_a_scheduled_dry_run_never_moves_the_listed_pointer(
+    client, monkeypatch, dry_run, moves
+):
+    from app.models.device_config_apply_job import DeviceConfigApplyJob  # noqa: PLC0415
+    from app.models.driver_package import DriverPackage  # noqa: PLC0415
+    from app.services import apply_scheduler  # noqa: PLC0415
+    from sqlalchemy import update  # noqa: PLC0415
+
+    device_id, v1, _ = await _seed_device_with_two_versions(client)
+    # A dry run is scheduled only for a driver that says it supports one.
+    async with TestSessionLocal() as db:
+        await db.execute(update(DriverPackage).values(supports_dry_run=True))
+        await db.commit()
+    sched = await client.post(
+        f"/devices/{device_id}/config-versions/{v1}/schedule",
+        json={"scheduled_for": _future(120), "dry_run": dry_run},
+    )
+    assert sched.status_code == 201, sched.text
+
+    async def _authorized(job):
+        return True
+
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", _authorized)
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, uuid.UUID(sched.json()["id"]))
+        await apply_scheduler.fire_job(db, job, _ExecutionAnswering("SUCCESS"))
+        await db.refresh(job)
+        assert job.status == "success"
+    assert await _listed_pointer(client, device_id) == (v1 if moves else None)
+
+
+@pytest.mark.asyncio
+async def test_a_user_who_cannot_see_the_device_gets_no_pointer():
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        app.dependency_overrides[get_current_user_payload] = override_admin
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            device_id, v1, _ = await _seed_device_with_two_versions(ac)
+            await _apply_now(ac, device_id, v1)
+
+        app.dependency_overrides[get_current_user_payload] = override_user
+        for visible, status in ((set(), 404), ({uuid.UUID(device_id)}, 200)):
+            with patch(
+                "app.services.device_visibility._resolve_visible_device_ids",
+                new=AsyncMock(return_value=visible),
+            ):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as ac:
+                    resp = await ac.get(f"/devices/{device_id}/config-versions")
+            assert resp.status_code == status
+            if status == 404:
+                assert resp.json() == {"detail": "Device not found"}
+            else:
+                assert resp.json()["current_config_version_id"] == v1
+    finally:
+        app.dependency_overrides.clear()

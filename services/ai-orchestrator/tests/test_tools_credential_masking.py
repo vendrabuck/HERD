@@ -148,7 +148,14 @@ def _config_dispatcher(detail_response: httpx.Response) -> ToolDispatcher:
         path = request.url.path
         if path.endswith(f"/devices/{DEVICE_A}/config-versions"):
             return httpx.Response(
-                200, json={"items": [_metadata()], "total": 1, "skip": 0, "limit": 1}
+                200,
+                json={
+                    "items": [_metadata()],
+                    "total": 1,
+                    "skip": 0,
+                    "limit": 1,
+                    "current_config_version_id": VERSION_ID,
+                },
             )
         if path.endswith(f"/devices/{DEVICE_A}/config-versions/{VERSION_ID}"):
             return detail_response
