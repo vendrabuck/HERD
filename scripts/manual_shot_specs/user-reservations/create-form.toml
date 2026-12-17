@@ -1,0 +1,89 @@
+# The new-reservation form opened from the topology editor (user-reservations.html,
+# "Create a reservation"). Needs `make seed-manual`, piece story-topologies: user2's
+# "Spine-leaf" topology, whose devices are booked only by the released sample, so the
+# window below finds none of them busy. The topology list opens on user2's saved Mine
+# filter (piece accounts-and-prefs), so the link names user2's topology alone.
+# The form opens with empty times; the steps type a fixed window and a purpose, which
+# saves nothing: the form then asks POST /api/reservations/availability, a read the
+# tool allows. The window is a fixed date that was in the future when this was
+# written; once it has passed, recapture with a later one. AI purpose classification
+# is off on the capture stack, so the form shows no suggestion line and sends no
+# suggestion request.
+alt = "The Create Reservation dialog: the count of devices selected, the Dynamic instances block with its Add dynamic instance link, the Start time and End time fields filled in, the line saying none of the devices is booked in this window, the Purpose field, the Purpose category drop-down at Unclassified, and the Cancel and Create buttons."
+user = "user2"
+route = "/topology"
+clip = 'role=dialog[name="Create Reservation" s]'
+viewport = [1280, 1100]
+margin = [28, 64, 28, 64]
+# Chrome only, as on the detail-modal figure: the editor behind the dialog is hidden (the
+# canvas sets its nodes visible itself, so they are hidden by name) and the backdrop is
+# the manual's flat slate tint.
+css = "#root, #root .react-flow * { visibility: hidden !important; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Spine-leaf" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name=/^Reserve Topology \(\d+ devices?\)$/]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Create Reservation" s]'
+
+[[steps]]
+action = "fill"
+selector = "#res-start"
+text = "2027-02-01T09:00"
+
+[[steps]]
+action = "fill"
+selector = "#res-end"
+text = "2027-02-05T18:00"
+
+[[steps]]
+action = "fill"
+selector = "#res-purpose"
+text = "Spine-leaf soak test"
+
+# A click on the dialog's title moves focus off the Purpose field, so no focus ring shows.
+[[steps]]
+action = "click"
+selector = 'role=heading[name="Create Reservation" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Create Reservation" s] >> text=/^None of the \d+ devices is booked in this window/'
+
+[[pins]]
+n = 1
+selector = 'p:text-matches("^\\d+ devices? selected$")'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 2
+selector = 'text="Book hypervisor-backed instances from a dynamic template."'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = "#res-start"
+side = "r"
+
+[[pins]]
+n = 4
+selector = "#res-purpose"
+side = "r"
+
+[[pins]]
+n = 5
+selector = "#res-purpose-category"
+side = "r"
+
+[[pins]]
+n = 6
+selector = 'role=button[name="Create" s]'
+side = "t"

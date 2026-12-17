@@ -1,0 +1,49 @@
+# The reservation calendar as user2 sees it (user-reservations.html, "The reservation
+# calendar"), on the current week: the page opens on today and has no address for
+# another week. Needs `make seed-manual`: user2's sample bookings and user5's booking
+# (piece reservation-variety, purpose "Throughput baseline of the storage pair, run 3")
+# run through the week, so blocks by two owners show. The spec unticks COMPLETED and
+# CANCELLED, a local filter that saves nothing, so the leftovers of earlier runs drop
+# out. The week, its dates, and where blocks sit change between captures.
+alt = "The reservation calendar on its Week view: the My Reservations and Calendar tabs, Prev, Today, and Next with the week's dates, the Day, Week, and Month buttons, the six status checkboxes with COMPLETED and CANCELLED unticked, and a timeline with one row per booked device and coloured blocks labelled with the owner's name."
+user = "user2"
+route = "/reservations/calendar"
+clip = 'div:has(> div > a[href="/reservations"])'
+viewport = [1440, 1400]
+margin = [16, 0, 0, 0]
+# Chrome only: the header strip above the page is hidden, so the top margin shows
+# the page background.
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'label:text-is("COMPLETED") >> role=checkbox'
+
+[[steps]]
+action = "click"
+selector = 'label:text-is("CANCELLED") >> role=checkbox'
+
+[[steps]]
+action = "expect"
+selector = 'button[title="user5: Throughput baseline of the storage pair, run 3"] >> nth=0'
+
+# Pins 1 and 2 sit above their controls, where the tab row leaves the page empty; pin 3
+# is a plain pin left of user5's block, in the week's empty first days, since a bracket
+# along the block's top would cross the row above.
+[[pins]]
+n = 1
+selector = 'div:has(> button:text-is("week"))'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'div:has(> label > input[type="checkbox"])'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 3
+selector = 'button[title="user5: Throughput baseline of the storage pair, run 3"] >> nth=0'
+mark = "pin"
+side = "l"

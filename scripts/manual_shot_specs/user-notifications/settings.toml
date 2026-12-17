@@ -1,0 +1,36 @@
+# The Settings page as user2 (user-notifications.html, "Tuning what you get"): the
+# Profile card, then Notifications. Needs `make seed-manual`, piece notifications,
+# which turns off user2's device health notifications, so one event box is unticked.
+alt = "The Settings page: the Profile card with the sign-in email, username, Name, Contact email, Phone, and Save profile, then the Notifications card with Show in-app notifications, the three outbound channels, the seven Notify me about checkboxes with Device health changes unticked, and Save."
+user = "user2"
+route = "/settings"
+clip = 'div:has(> h1:text-is("Settings"))'
+viewport = [1280, 1400]
+margin = [16, 56, 16, 0]
+# Chrome only: the header strip above the page is hidden, so the top margin shows
+# the page background.
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "expect"
+selector = 'role=checkbox[name="Device health changes" s]'
+
+[[pins]]
+n = 1
+selector = 'div:has(> div:text-is("Outbound channels"))'
+side = "r"
+
+[[pins]]
+n = 2
+selector = 'div:has(> div:text-is("Notify me about"))'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Save" s]'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'section[aria-labelledby="settings-profile-heading"]'
+side = "r"
