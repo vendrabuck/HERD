@@ -75,7 +75,7 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/admin/ldap-sync</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin1</span></span></div>
             <div class="hd-body">
               <div class="hd-h1">LDAP Directory Sync</div>
               <p style="font-size:13px;color:var(--gray-500);margin:0 0 14px;" data-anno="1" data-anno-pin="r" data-anno-arrow>Automatic sync runs every 1 hour.</p>
@@ -108,15 +108,16 @@
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The LDAP Sync page</b> (Administration &rarr; LDAP Sync): mappings on top, run history below.</p>
+      <p class="shotcap"><b>The LDAP Sync page</b> (Administration, then LDAP Sync): mappings on top, run history below. Drawn, not captured: the page fills only on a deployment that signs in through a directory, and the deployment the manual's pictures come from does not.</p>
     </figure>
 
     <ol class="legend">
       <li><b>The status line.</b> Confirms the mode and the interval; on a manual-only deployment it reads "Automatic sync is disabled; runs are manual-only."</li>
-      <li><b>A mapping row.</b> The directory DN, its cached display name, and the HERD group it drives. Deleting a mapping stops the syncing; the HERD group keeps its current members.</li>
+      <li><b>A mapping row.</b> The directory DN, its cached display name, and the HERD group it drives.</li>
       <li><b>Sync now.</b> Starts one run in the background; the history below polls while it runs.</li>
-      <li><b>A run row.</b> Counts for everything the run did (accounts provisioned, memberships added, removed, and skipped, users deactivated and reactivated), the run's <b>Error</b> or a dash, and a <b>Details</b> expander for per-item skips and their reasons.</li>
+      <li><b>A run row.</b> Counts for everything the run did, the run's <b>Error</b> or a dash, and a <b>Details</b> expander for per-item skips and their reasons.</li>
     </ol>
+    <p>Deleting a mapping stops the syncing; the HERD group keeps its current members. A run row's counts are the accounts provisioned, the memberships added, removed, and skipped, and the users deactivated and reactivated.</p>
 
     <h2 class="sec" id="run">Step two</h2>
     <p class="sectitle">Running a sync</p>

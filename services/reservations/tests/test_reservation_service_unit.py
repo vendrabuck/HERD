@@ -2249,14 +2249,21 @@ async def test_fork_best_effort_membership_refused_is_not_retried(caplog):
     refused_ids = [str(uuid.uuid4())]
     mock_create = AsyncMock(side_effect=ForkMembershipRefused(refused_ids))
     reservation_id = uuid.uuid4()
+    # The first refusal is written to the row (RES-FORK-21), which is what makes it
+    # a WARNING; tests/test_wiring_refusal.py pins the write itself.
+    record = AsyncMock(return_value="written")
     with (
         patch("app.services.reservation_service._create_reservation_fork", new=mock_create),
+        patch("app.services.reservation_service._record_wiring_refusal", new=record),
         caplog.at_level("WARNING", logger="app.services.reservation_service"),
     ):
         result = await _create_reservation_fork_best_effort(reservation_id, uuid.uuid4())
 
     assert result is True
     mock_create.assert_awaited_once()
+    record.assert_awaited_once_with(
+        reservation_id, {"reason": "other", "ports": [], "ports_omitted": 0}
+    )
     warning_records = [
         r
         for r in caplog.records
@@ -2269,30 +2276,42 @@ async def test_fork_best_effort_membership_refused_is_not_retried(caplog):
 
 
 @pytest.mark.asyncio
-async def test_fork_best_effort_port_claim_409_is_not_retried(caplog):
-    """Issue #721: a cross-reservation port-claim 409 (no device_ids, just a
-    conflicts list) gets EXACTLY the same definitive treatment as the
-    fork_device_not_member shape above: no retry, a WARNING logged, no fork
-    created, the reservation marked so the backstop will not retry it either, and
-    True returned (a settled outcome, not the retry-exhausted failure). This is
-    the generalization the class docstring and issue #721 describe: any 409 from
-    fork-create is definitive, not just the membership one."""
+async def test_fork_best_effort_port_claim_409_is_not_retried_and_left_for_the_sweep(caplog):
+    """Issue #721 made a cross-reservation port-claim 409 (no device_ids, just a
+    conflicts list) as final as the fork_device_not_member shape above. The
+    2026-12-16 change keeps half of that: within this call it is still not retried
+    (one create, a WARNING logged, no fork, True returned, a settled outcome and
+    not the retry-exhausted failure), but it is no longer final: the reservation
+    is NOT marked, so the sweep's backstop asks cabling again every tick until the
+    other booking lets the port go (RES-FORK-2), and the refusal is recorded on the
+    reservation with its port (RES-FORK-21)."""
+    device_id = str(uuid.uuid4())
     conflict_detail = {
         "message": "One or more ports are already claimed by another active reservation",
         "conflicts": [
-            {"reservation_id": str(uuid.uuid4()), "device_id": str(uuid.uuid4()), "port": "eth5"}
+            {"reservation_id": str(uuid.uuid4()), "device_id": device_id, "port": "eth5"}
         ],
     }
     mock_create = AsyncMock(side_effect=ForkMembershipRefused([], conflict_detail, status_code=409))
     reservation_id = uuid.uuid4()
+    record = AsyncMock(return_value="written")
     with (
         patch("app.services.reservation_service._create_reservation_fork", new=mock_create),
+        patch("app.services.reservation_service._record_wiring_refusal", new=record),
         caplog.at_level("WARNING", logger="app.services.reservation_service"),
     ):
         result = await _create_reservation_fork_best_effort(reservation_id, uuid.uuid4())
 
     assert result is True
     mock_create.assert_awaited_once()
+    record.assert_awaited_once_with(
+        reservation_id,
+        {
+            "reason": "port_claimed",
+            "ports": [{"device_id": device_id, "port": "eth5"}],
+            "ports_omitted": 0,
+        },
+    )
     warning_records = [
         r
         for r in caplog.records
@@ -2305,8 +2324,9 @@ async def test_fork_best_effort_port_claim_409_is_not_retried(caplog):
     assert not hasattr(warning_records[0], "detail")
     assert "already claimed" not in caplog.text
     assert "eth5" not in caplog.text
-    assert is_fork_membership_refused(reservation_id) is True
-    _fork_membership_refused.discard(reservation_id)
+    assert warning_records[0].reason == "port_claimed"
+    assert warning_records[0].final is False
+    assert is_fork_membership_refused(reservation_id) is False
 
 
 @pytest.mark.asyncio

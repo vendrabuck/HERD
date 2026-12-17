@@ -1,0 +1,4 @@
+name,template_name,topology_type,status,field_data,poll_interval_seconds
+fw-edge-01,Aerendir FW-2200,PHYSICAL,AVAILABLE,"{""ip"": ""10.0.4.11"", ""login"": ""admin"", ""password"": ""change-me""}",
+santa-clara-01,Ubuntu Client,,,,
+switch-03,Nope,PHYSICAL,AVAILABLE,,

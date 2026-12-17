@@ -704,7 +704,8 @@
         "topology_id": "anyOf",
         "topology_type": "#/components/schemas/TopologyType",
         "updated_at": "string",
-        "user_id": "string"
+        "user_id": "string",
+        "wiring_refusal": "anyOf"
       },
       "required": [
         "created_at",
@@ -825,6 +826,34 @@
         "build",
         "service",
         "version"
+      ],
+      "type": "object"
+    },
+    "WiringRefusal": {
+      "properties": {
+        "other_ports": "integer",
+        "ports": "array",
+        "reason": "string",
+        "refused_at": "string",
+        "retrying": "boolean"
+      },
+      "required": [
+        "other_ports",
+        "ports",
+        "reason",
+        "refused_at",
+        "retrying"
+      ],
+      "type": "object"
+    },
+    "WiringRefusalPort": {
+      "properties": {
+        "device_id": "string",
+        "port": "string"
+      },
+      "required": [
+        "device_id",
+        "port"
       ],
       "type": "object"
     }

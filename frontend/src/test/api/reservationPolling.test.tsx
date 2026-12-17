@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { server } from "../mocks/server";
 import {
   usePaginatedReservations,
   useReservation,
+  useReservationFork,
   useReservationWiringStatus,
 } from "@/api/reservations";
 import {
@@ -280,6 +281,63 @@ describe("useReservation polling (issue #1331)", () => {
     await waitFor(() => expect(calls).toBe(2));
   });
 
+  // RES-FORK-21: a wiring refusal the server retries keeps the read going
+  // until the answer no longer carries it.
+  it("refetches an ACTIVE reservation while its wiring refusal is retried, and stops once it clears", async () => {
+    let calls = 0;
+    let refusal: unknown = {
+      reason: "port_claimed",
+      retrying: true,
+      ports: [],
+      other_ports: 1,
+      refused_at: new Date().toISOString(),
+    };
+    server.use(
+      http.get(`/api/reservations/${RES_ID}`, () => {
+        calls += 1;
+        return HttpResponse.json({ ...reservation("ACTIVE"), wiring_refusal: refusal });
+      }),
+    );
+    const { result } = renderHook(() => useReservation(RES_ID, { pollWhileInFlight: true }), {
+      wrapper: makeWrapper(),
+    });
+    await firstAnswer(result);
+    await onePoll();
+    await waitFor(() => expect(calls).toBe(2));
+
+    refusal = null;
+    await onePoll();
+    await waitFor(() => expect(result.current.data?.wiring_refusal).toBeNull());
+    const settled = calls;
+    await manyPolls();
+    expect(calls).toBe(settled);
+  });
+
+  it("does not refetch an ACTIVE reservation whose wiring refusal is not retried", async () => {
+    let calls = 0;
+    server.use(
+      http.get(`/api/reservations/${RES_ID}`, () => {
+        calls += 1;
+        return HttpResponse.json({
+          ...reservation("ACTIVE"),
+          wiring_refusal: {
+            reason: "device_not_in_reservation",
+            retrying: false,
+            ports: [],
+            other_ports: 0,
+            refused_at: new Date().toISOString(),
+          },
+        });
+      }),
+    );
+    const { result } = renderHook(() => useReservation(RES_ID, { pollWhileInFlight: true }), {
+      wrapper: makeWrapper(),
+    });
+    await firstAnswer(result);
+    await manyPolls();
+    expect(calls).toBe(1);
+  });
+
   it("never polls for a caller that does not ask (the topology editor)", async () => {
     let calls = 0;
     server.use(
@@ -504,5 +562,104 @@ describe("the slow rate for work in flight a long time (issue #1331)", () => {
     await waitFor(() => expect(calls[OTHER_ID]).toBe(1));
     await onePoll();
     await waitFor(() => expect(calls[OTHER_ID]).toBe(2));
+  });
+});
+
+// RES-FORK-21: the Wiring tab of a reservation whose wiring refusal the
+// server does not retry reads the fork once per opening; that read asks
+// cabling to create it, and a read that succeeds clears the refusal.
+describe("useReservationFork while a wiring refusal shows", () => {
+  // Retries on, as the app's own client has, so a read that is not told
+  // otherwise would be sent twice on a failure.
+  function retryingWrapper() {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
+    return ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+  }
+
+  function serveRefusedFork() {
+    const calls = { n: 0 };
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork`, () => {
+        calls.n += 1;
+        return HttpResponse.json({ detail: "Cabling fork-create answered 409" }, { status: 503 });
+      }),
+    );
+    return calls;
+  }
+
+  it("asks once, with no retry and no refetch on focus, while the refusal holds", async () => {
+    const fork = serveRefusedFork();
+    const { result } = renderHook(() => useReservationFork(RES_ID, { whileRefused: true }), {
+      wrapper: retryingWrapper(),
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await manyPolls();
+    expect(fork.n).toBe(1);
+    focusManager.setFocused(undefined);
+  });
+
+  it("retries a failed read that is not refused (the twin of the case above)", async () => {
+    const fork = serveRefusedFork();
+    const { result } = renderHook(() => useReservationFork(RES_ID), { wrapper: retryingWrapper() });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(fork.n).toBe(2);
+  });
+
+  it("reads the reservation and its wiring rows again once the read succeeds, and not the fork", async () => {
+    const asked = { reservation: 0, wiring: 0, fork: 0 };
+    server.use(
+      http.get(`/api/reservations/${RES_ID}`, () => {
+        asked.reservation += 1;
+        return HttpResponse.json(reservation("ACTIVE"));
+      }),
+      http.get(`/api/reservations/${RES_ID}/wiring-status`, () => {
+        asked.wiring += 1;
+        return HttpResponse.json(wiringAnswer([]));
+      }),
+      http.get(`/api/reservations/${RES_ID}/fork`, () => {
+        asked.fork += 1;
+        return HttpResponse.json({ versions: [] });
+      }),
+    );
+    const { result } = renderHook(
+      () => ({
+        reservation: useReservation(RES_ID),
+        wiring: useReservationWiringStatus(RES_ID),
+        fork: useReservationFork(RES_ID, { whileRefused: true }),
+      }),
+      { wrapper: makeWrapper() },
+    );
+    await waitFor(() => expect(result.current.fork.isSuccess).toBe(true));
+    await waitFor(() => expect(asked).toEqual({ reservation: 2, wiring: 2, fork: 1 }));
+    await manyPolls();
+    expect(asked).toEqual({ reservation: 2, wiring: 2, fork: 1 });
+  });
+
+  it("reads nothing else once the read succeeds without a refusal", async () => {
+    const asked = { reservation: 0, fork: 0 };
+    server.use(
+      http.get(`/api/reservations/${RES_ID}`, () => {
+        asked.reservation += 1;
+        return HttpResponse.json(reservation("ACTIVE"));
+      }),
+      http.get(`/api/reservations/${RES_ID}/fork`, () => {
+        asked.fork += 1;
+        return HttpResponse.json({ versions: [] });
+      }),
+    );
+    const { result } = renderHook(
+      () => ({ reservation: useReservation(RES_ID), fork: useReservationFork(RES_ID) }),
+      { wrapper: makeWrapper() },
+    );
+    await waitFor(() => expect(result.current.fork.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.reservation.isSuccess).toBe(true));
+    await manyPolls();
+    expect(asked).toEqual({ reservation: 1, fork: 1 });
   });
 });

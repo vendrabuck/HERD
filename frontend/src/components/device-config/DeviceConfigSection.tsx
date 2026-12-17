@@ -13,7 +13,7 @@ import {
 import { useScheduleApplyJob } from "@/api/deviceConfigJobs";
 import { configApplyErrorText, configRestoreErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
-import type { DeviceConfigVersion } from "@/api/deviceConfig";
+import type { DeviceConfigHistory, DeviceConfigVersion } from "@/api/deviceConfig";
 import { ApplyJobsPanel } from "./ApplyJobsPanel";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noEntries } from "@/lib/loadState";
@@ -29,9 +29,11 @@ export function DeviceConfigSection({ deviceId }: Props) {
   // Every version, across all pages (issue #1590): the history is one list,
   // and a failed read (any page of it) is LoadError, never "No config versions yet.".
   const versionsQuery = useAllDeviceConfigVersions(deviceId);
-  const versionsState = loadState(versionsQuery, noEntries);
-  const versions =
-    versionsState === "loaded" || versionsState === "empty" ? (versionsQuery.data ?? []) : [];
+  const versionsState = loadState(versionsQuery, noVersions);
+  const loaded = versionsState === "loaded" || versionsState === "empty";
+  const versions = loaded ? (versionsQuery.data?.versions ?? []) : [];
+  // The version the device runs (issue #2070): marked Current; none when null.
+  const currentVersionId = loaded ? (versionsQuery.data?.currentVersionId ?? null) : null;
   const total = versions.length;
 
   const createVersion = useCreateDeviceConfigVersion(deviceId);
@@ -115,7 +117,7 @@ export function DeviceConfigSection({ deviceId }: Props) {
       <LoadErrorNotice
         what="config versions"
         query={versionsQuery}
-        isEmpty={noEntries}
+        isEmpty={noVersions}
         className="mb-3"
       />
       {versionsState === "loading" && <p className="text-xs text-gray-400">Loading versions...</p>}
@@ -147,6 +149,7 @@ export function DeviceConfigSection({ deviceId }: Props) {
               <VersionRow
                 key={v.id}
                 v={v}
+                current={v.id === currentVersionId}
                 checked={compareSelection.includes(v.id)}
                 onToggle={() => toggleCompare(v.id)}
                 onView={() => setViewVersionId(v.id)}
@@ -333,8 +336,16 @@ export function DeviceConfigSection({ deviceId }: Props) {
   );
 }
 
+/** `isEmpty` for the history: no versions. Throws on a shape without a list. */
+function noVersions(history: DeviceConfigHistory): boolean {
+  return noEntries(history?.versions);
+}
+
+export const CURRENT_VERSION_TITLE = "The version the last successful apply pushed to the device";
+
 function VersionRow({
   v,
+  current,
   checked,
   onToggle,
   onView,
@@ -342,6 +353,7 @@ function VersionRow({
   onApply,
 }: {
   v: DeviceConfigVersion;
+  current: boolean;
   checked: boolean;
   onToggle: () => void;
   onView: () => void;
@@ -359,7 +371,17 @@ function VersionRow({
           aria-label={`Compare v${v.version_number}`}
         />
       </td>
-      <td className="py-2 text-xs font-medium">v{v.version_number}</td>
+      <td className="py-2 text-xs font-medium whitespace-nowrap">
+        v{v.version_number}
+        {current && (
+          <span
+            title={CURRENT_VERSION_TITLE}
+            className="ml-1 px-1.5 py-0.5 rounded bg-green-100 text-green-800 text-[10px] font-semibold uppercase"
+          >
+            Current
+          </span>
+        )}
+      </td>
       <td className="py-2 text-xs text-gray-600">{v.author_name || v.created_by.slice(0, 8)}</td>
       <td className="py-2 text-xs text-gray-500">{created}</td>
       <td className="py-2 text-xs text-gray-700">{v.description ?? ""}</td>
