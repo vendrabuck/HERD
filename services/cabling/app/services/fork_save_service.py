@@ -450,7 +450,13 @@ class ForkPathContext:
         under another edge, so the link's own wires are followed wherever they reach,
         and a link that rides wires recorded under another edge still keeps them. Ties
         are broken as ``choose_path`` breaks them. The adjacency is built once, and each
-        search stops when it reaches the source. Runs in a worker thread."""
+        search stops when it reaches the source. Runs in a worker thread.
+
+        A limit: when a link's wires carry no edge id (written before migration 0008)
+        or an id its last saved canvas no longer names, and the fork's wires hold two
+        paths of equal cost for it, this takes the one with the smaller port names,
+        which can move it. The version the save writes stores the paths, so this
+        runs at most once per fork."""
         adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]] = {}
         for da, pa, db_dev, pb, edge_key in self.old_rows:
             if (da, pa, db_dev, pb) not in phys_index:

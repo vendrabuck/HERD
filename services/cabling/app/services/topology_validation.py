@@ -7,7 +7,11 @@ composable passes plus one orchestrator:
   no_port_path/element classification against the physical Connection graph). Returns
   ``invalid_edges`` and ``device_ids``. Never makes an inventory call.
 - ``validate_canvas_l3`` (``l3_validation.py``): the L3 routing-intent pass.
-- ``run_full_topology_validation``: composes both for the two ``/validate`` routes.
+- ``run_full_topology_validation``: composes both for the two ``/validate`` routes and
+  import, and (unless ``check_routes`` is off) places the canvas's edges as an
+  activation with nothing held would, reporting each edge ADR 0019's BB-PATH-3 leaves
+  with no path as ``layer1_path_taken``; that placement reads device types from
+  inventory only when edges of two device pairs meet on one cable.
   The loose canvas PUT and fork restore (``routes/forks.py``) call
   ``validate_canvas_edges`` alone, since their contract is "the draft stores
   regardless": they must never make an inventory call or 503 on an unsaved draft.
@@ -241,11 +245,14 @@ async def run_full_topology_validation(
     """Compose the edge pass and (when applicable) the L3 pass into one response.
 
     ``check_routes=False`` (R11 review fix, issue #701's device-set PATCH path)
-    skips the L3 pass entirely: no ``resolve_canvas_wiring`` call, no inventory
-    call, ``invalid_routes`` empty. A device-set PATCH judges only physical
-    connectivity for the reservation's revised membership; the topology's own
-    routing intent was already judged valid at create time and is unrelated to
-    which devices the booking currently includes.
+    skips the L3 pass and the BB-PATH-3 placement entirely: no
+    ``resolve_canvas_wiring`` call, no inventory call, ``invalid_routes`` empty.
+    With it on, the canvas is resolved once with ``ForkPathContext.blind()``; an
+    edge left unwireable is merged into ``invalid_edges`` in canvas edge order as
+    ``layer1_path_taken``, and the same resolution feeds the L3 pass. A device-set
+    PATCH judges only physical connectivity for the reservation's revised
+    membership; the topology's own routing intent was already judged valid at
+    create time and is unrelated to which devices the booking currently includes.
 
     S10 review fix, round 2: the canvas's L3 nodes are parsed exactly once, via
     ``l3_intent.walk_l3_nodes``, and handed to ``validate_canvas_l3`` as already

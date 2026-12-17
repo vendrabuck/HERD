@@ -11,7 +11,10 @@ the connection, and at every device whose template has no driver (inventory answ
 that device and goes on. A device that has a driver ends the walk there. Pathfinding
 treats a driverless device as joining every cable that reaches it, so the walk takes
 in every cable a path could continue on, and a server cabled to the same patch panel
-as a trunk is part of that trunk's chain (and makes it unshareable).
+as a trunk is part of that trunk's chain (and makes it unshareable), while two trunks
+through one panel that carries only trunks are one chain and change together. HERD
+records no pairing between a panel's ports; this phase keeps the wider walk because it
+refuses rather than shares wrongly.
 
 Making a chain `shared` is refused with 422 when an end of the walk is a Layer 1
 switch (a channel, which HERD must cross-connect), or any device that is not a Layer 2

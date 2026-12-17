@@ -135,6 +135,11 @@ class InvalidEdge(BaseModel):
       and the other a known device, but the device-side port name
       (``source_port_name``/``target_port_name``, whichever names the device) is
       missing or empty.
+    - ``layer1_path_taken`` (ADR 0019 BB-PATH-3, only from
+      ``run_full_topology_validation``): the edge has a cable path, but every path it
+      has needs a cable with a Layer 1 switch end that an edge between another device
+      pair, placed before it in canvas order, already uses. A fork save with such an
+      edge is refused with 409 ``fork_links_unwireable``, listing these entries.
 
     A device-to-element edge with a non-empty device-side port name is VALID and never
     appears here.

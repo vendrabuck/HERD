@@ -833,13 +833,28 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12).
   Enforced in: `services/cabling/app/routes/topologies.py` (`validate_topology_internal`) \
   Pinned by: `services/cabling/tests/test_topologies.py` (`test_validate_topology_internal_endpoint_with_token`, `test_validate_topology_internal_endpoint_rejects_wrong_token`); `services/cabling/tests/test_route_handlers_direct.py` (`test_topology_validate_internal_not_found`)
 - **TOPO-VAL-13.** The routing pass runs only when some node carries a `data.l3` key; a
-  canvas with none makes no inventory call. \
+  canvas with none makes no inventory call for it (the placement of TOPO-VAL-15 reads
+  device types on its own terms). \
   Enforced in: `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`); `services/cabling/app/services/l3_intent.py` (`canvas_has_l3`) \
   Pinned by: `services/cabling/tests/test_l3_validation.py` (`test_no_l3_data_makes_no_inventory_call`, `test_empty_routes_list_is_no_intent_makes_no_inventory_call`)
-- **TOPO-VAL-14.** On the internal validate, `l3=0` skips the routing pass entirely: no
-  wiring resolution, no inventory call, and `invalid_routes` empty. \
+- **TOPO-VAL-14.** On the internal validate, `l3=0` skips the routing pass and the
+  placement of TOPO-VAL-15 entirely: no wiring resolution, no inventory call, and
+  `invalid_routes` empty. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`) \
   Pinned by: none
+- **TOPO-VAL-15.** Every judgment through `run_full_topology_validation` (both validate
+  routes, the internal one unless `l3=0`, and import) also places the canvas's edges as
+  an activation with nothing held would (TOPO-PCHOICE-1, TOPO-PCHOICE-4: in canvas
+  order, a new edge never taking a cable with a Layer 1 switch end that an edge between
+  another device pair placed before it uses). An edge that has a cable path but is left
+  with none is `layer1_path_taken`, merged into `invalid_edges` in canvas edge order in
+  the same form as the edge pass's reasons. Claims of other reservations are not read,
+  so validation stays blind to them (BB-PATH-1). Device types are read from inventory
+  only when edges of two device pairs meet on one cable; inventory unable to answer is
+  503 `Could not read device types from inventory to check the wiring paths. Retry the
+  request.` The edge pass alone (fork canvas PUT and restore) does not place edges. \
+  Enforced in: `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`, `VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL`); `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `resolve_canvas_wiring`, `unwireable_as_invalid_edges`) \
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_validation_reports_a_link_layer1_leaves_without_a_path`, `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0`, `test_validation_with_inventory_down_when_pairs_meet_is_503`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing
@@ -1095,7 +1110,10 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   port-constrained edge it built nothing for in `constrained_edges_skipped`, in canvas
   edge order, each with `edge_id`, both device ids, and both chosen port names (null for
   an unconstrained side); an unconstrained edge with no path is not listed there
-  (issue #1007). \
+  (issue #1007). An edge that has a path but is left with none by TOPO-PCHOICE-4 is not
+  one of these: validation reports it as `layer1_path_taken` (TOPO-VAL-15), a save with
+  it is refused with 409 before anything is built, and an activation builds the other
+  edges and logs one warning (TOPO-PCHOICE-4). \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`resolve_canvas_wiring`, `SkippedConstrainedEdge`, `save_fork`); `services/cabling/app/schemas/fork.py` (`SkippedConstrainedEdgeResponse`, `ForkSaveResponse`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_save_fork_unresolvable_port_pair_does_not_fall_back`, `test_save_fork_constrained_edges_skipped_scope`, `test_resolve_canvas_wiring_lists_skipped_constrained_edges_in_edge_order`, `test_create_fork_skips_unreachable_edge`)
 - **TOPO-FORK-19.** A wire's identity is its two `(device, port)` endpoints in canonical
@@ -1126,7 +1144,8 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
 - **TOPO-FORK-24.** Save resolves the canvas once; a version-race retry recomputes only
   the set arithmetic and claims against committed rows, with no second resolve or
   inventory call, except that it starts again from path choice when the fork's wires
-  it reads differ from those path choice read (TOPO-PCHOICE-5). \
+  it reads differ from those path choice read, or when its claim check refuses a port
+  path choice did not see held (TOPO-PCHOICE-5). \
   Enforced in: `services/cabling/app/routes/forks.py` (`save_fork_internal`); `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
   Pinned by: `services/cabling/tests/test_fork_l3_routes.py` (`test_save_route_resolves_canvas_wiring_exactly_once`, `test_save_fork_l3_reconcile_reapplies_on_version_race_retry`); `services/cabling/tests/test_forks.py` (`test_save_fork_retries_on_version_conflict`)
 - **TOPO-FORK-25.** The user-facing fork read is redacted to the caller's device
@@ -2765,14 +2784,17 @@ sections 8.4 to 8.14.
 any number of live reservations wire across it at once; HERD then never claims its ends
 and execution reads them as backbone ports it must not configure. When a fork is saved or
 activated, path choice goes around the ports other live reservations hold, keeps a link
-that is already wired on its present path, keeps two device pairs off one Layer 1
-cable, and picks among equal paths by port name. ADR 0019 phase 1
+that is already wired on the path it was wired on, keeps two device pairs off one Layer 1
+cable (and says so when that leaves a link with no path), and picks among equal paths by
+port name. ADR 0019 phase 1
 (`docs/design/0019-lab-backbone-awareness.md`) records the design; its rule names
 (BB-SHARE, BB-PATH, BB-PROT) are given beside each rule.
 
 **Surfaces.** Routes `PATCH /connections/{id}`, `GET /connections/{id}/sharing-chain`,
-the `sharing` field of `POST /connections`, `GET /internal/protected-ports`; the fork save
-and create (section 8.12). No user interface yet.
+the `sharing` field of `POST /connections`, the checks of `POST /connections`,
+`POST /connections/bulk`, and `DELETE /connections/{id}` that keep a chain whole,
+`GET /internal/protected-ports`; the fork save and create (section 8.12); validation
+(TOPO-VAL-15). No user interface yet.
 
 **Rules.**
 
@@ -2786,7 +2808,12 @@ and create (section 8.12). No user interface yet.
   `connection_type`) it takes in every other cable at that device and goes on; a device
   with a driver, or one inventory does not know, ends the walk. A change of sharing acts
   on every cable of the chain together. A walk past 100 cables is refused with 422
-  `{"error": "sharing_chain_too_long", "message"}`. \
+  `{"error": "sharing_chain_too_long", "message"}`, in both directions. HERD records no
+  pairing between the ports of a patch panel, so the walk takes in every cable at a
+  panel, and this phase keeps it so (it refuses rather than shares wrongly): a server
+  cabled anywhere on a panel makes every trunk through that panel unshareable
+  (TOPO-SHARE-3), and two trunks through one panel that carries only trunks are one
+  chain, shared and made exclusive together. \
   Enforced in: `services/cabling/app/services/link_sharing.py` (`walk_chain`, `SHARING_CHAIN_MAX_CABLES`) \
   Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_chain_through_a_patch_panel_is_shared_together`, `test_chain_over_the_cable_cap_refuses_422`, `test_chain_at_the_cable_cap_is_accepted`)
 - **TOPO-SHARE-3.** A chain may become `shared` only when every end of the walk is a
@@ -2807,7 +2834,9 @@ and create (section 8.12). No user interface yet.
   `L2`, `L3`, an id that is not a UUID) is 503 `Could not check the wiring of the
   chain's ports; nothing was changed. Retry the request.` (fail closed). Inventory unable
   to answer the walk is 503 `Could not read the chain's devices from inventory; nothing
-  was changed. Retry the request.` \
+  was changed. Retry the request.` The read runs before the keys and is not atomic with
+  the change: a wiring row execution writes after its answer is not seen (the live
+  reservations that could cause one are checked under the keys, TOPO-SHARE-11). \
   Enforced in: `services/cabling/app/services/link_sharing.py` (`fetch_unreleased_ports`, `_unreleased_ports_chunk`, `apply_sharing`); `services/cabling/app/services/device_types.py` (`fetch_device_types`) \
   Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_unreleased_wiring_row_refuses_409_with_the_rows`, `test_execution_without_a_usable_answer_is_503`, `test_inventory_unavailable_is_503_and_writes_nothing`)
 - **TOPO-SHARE-5.** A chain becomes `exclusive` only while at most one active fork has a
@@ -2818,25 +2847,33 @@ and create (section 8.12). No user interface yet.
   Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_exclusive_refused_409_while_two_active_forks_use_it`, `test_exclusive_allowed_with_one_active_fork_and_changes_the_chain`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_save_and_a_change_to_exclusive_cannot_both_pass`)
 - **TOPO-SHARE-6.** A change of sharing takes the `forkport` key of every end of every
   chain cable, distinct and sorted, the keys a fork save takes for the wires it builds,
-  after its inventory and execution calls and before it reads the chain again and counts
-  forks (BB-PATH-6). A chain that reads differently under the keys is refused with 409
-  `{"error": "sharing_chain_changed", "message"}`. \
-  Enforced in: `services/cabling/app/services/link_sharing.py` (`apply_sharing`, `walk_chain_cached`); `services/cabling/app/services/fork_save_service.py` (`lock_port_keys`) \
-  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_chain_that_changes_under_the_lock_refuses_409`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_save_and_a_change_to_exclusive_cannot_both_pass`)
-- **TOPO-SHARE-7.** `PATCH /connections/{id}` takes exactly `{"sharing"}` (anything else
-  is 422), is admin only, answers 200 with the connection as it now is, and an unknown id
-  is 404 `Connection not found`. A changed cable gets the caller's username in
-  `modified_by` and a new `updated_at`; a chain already at the value is answered with no
-  write and no call to execution. \
-  Enforced in: `services/cabling/app/routes/connections.py` (`update_connection_endpoint`); `services/cabling/app/schemas/connection.py` (`ConnectionUpdate`) \
-  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_switch_to_switch_cable_is_shared`, `test_patch_unknown_connection_is_404`, `test_patch_bad_body_is_422`, `test_patch_is_admin_only`, `test_already_shared_chain_is_a_no_op_with_no_execution_call`)
-- **TOPO-SHARE-8.** A single create with `sharing` `shared` flushes the new cable and runs
-  the change on its chain in the same transaction; a refusal writes no row. The new cable
-  keeps a null `modified_by`. A bulk row with `shared` is rejected in its report with
-  `A shared connection cannot be created in bulk; create it on its own`, and the other
-  rows are created. \
-  Enforced in: `services/cabling/app/services/connection_service.py` (`create_connection`, `create_connections_bulk`, `BULK_SHARED_REFUSAL`) \
-  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_create_shared_checks_and_shares_the_chain`, `test_create_shared_refused_writes_no_row`, `test_create_shared_with_wired_port_refused_409_writes_no_row`, `test_bulk_rejects_a_shared_row_and_creates_the_others`)
+  then the one sharing-writes key every connection create and delete takes
+  (`SHARING_WRITES_KEY`), after its inventory and execution calls and before it reads the
+  chain again, counts forks, and looks for claims (BB-PATH-6). A chain that reads
+  differently under the keys is refused with 409 `{"error": "sharing_chain_changed",
+  "message"}`. \
+  Enforced in: `services/cabling/app/services/link_sharing.py` (`apply_sharing`, `walk_chain_cached`, `lock_sharing_writes`, `SHARING_WRITES_KEY`); `services/cabling/app/services/fork_save_service.py` (`lock_port_keys`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_chain_that_changes_under_the_lock_refuses_409`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_save_and_a_change_to_exclusive_cannot_both_pass`, `test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`, `test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass`)
+- **TOPO-SHARE-7.** `PATCH /connections/{id}` takes exactly `{"sharing",
+  "connection_ids"}` (anything else, or 0 or more than 100 ids, is 422), is admin only,
+  answers 200 with the connection as it now is, and an unknown id is 404 `Connection not
+  found`. `connection_ids` names the chain the caller confirmed (the ids
+  `GET .../sharing-chain` answers, in any order); when the walk finds other cables the
+  change is refused with 409 `{"error": "sharing_chain_differs", "message",
+  "connection_ids"}`, the chain's ids sorted, after the 422 for a chain too long and
+  before any other check. A changed cable gets the caller's username in `modified_by` and
+  a new `updated_at`; a chain already at the value is answered with no write and no call
+  to execution. \
+  Enforced in: `services/cabling/app/routes/connections.py` (`update_connection_endpoint`); `services/cabling/app/schemas/connection.py` (`ConnectionUpdate`); `services/cabling/app/services/link_sharing.py` (`apply_sharing`, `CHAIN_DIFFERS_MESSAGE`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_switch_to_switch_cable_is_shared`, `test_patch_unknown_connection_is_404`, `test_patch_bad_body_is_422`, `test_patch_is_admin_only`, `test_already_shared_chain_is_a_no_op_with_no_execution_call`, `test_patch_naming_another_chain_refuses_409_and_writes_nothing`)
+- **TOPO-SHARE-8.** A single create with `sharing` `shared` runs the change on the new
+  cable's chain, and the cable joins the session only after every check passed under the
+  keys, so no row of it exists while inventory and execution answer; a refusal writes no
+  row. The new cable keeps a null `modified_by`. A bulk row with `shared` is rejected in
+  its report with `A shared connection cannot be created in bulk; create it on its own`,
+  and the other rows are created. \
+  Enforced in: `services/cabling/app/services/connection_service.py` (`create_connection`, `create_connections_bulk`, `BULK_SHARED_REFUSAL`); `services/cabling/app/services/link_sharing.py` (`apply_sharing`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_create_shared_checks_and_shares_the_chain`, `test_create_shared_refused_writes_no_row`, `test_create_shared_with_wired_port_refused_409_writes_no_row`, `test_bulk_rejects_a_shared_row_and_creates_the_others`, `test_shared_create_is_not_written_while_execution_is_asked`)
 - **TOPO-SHARE-9.** `GET /connections/{id}/sharing-chain` is admin only and answers the
   chain's cable ids and end device ids, each sorted, with `shareable` and the 422 body a
   change to `shared` would get as `refusal` (null when shareable). It does not call
@@ -2851,6 +2888,39 @@ and create (section 8.12). No user interface yet.
   missing token 422. \
   Enforced in: `services/cabling/app/routes/protected_ports.py` (`get_protected_ports_internal`) \
   Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_protected_ports_one_entry_per_id_in_asked_order_ports_sorted`, `test_protected_ports_loopback_names_both_ports`, `test_protected_ports_takes_1_to_100_ids`, `test_protected_ports_token`)
+- **TOPO-SHARE-11.** Under the keys of TOPO-SHARE-6, a change to `shared` is refused with
+  409 `{"error": "sharing_ports_claimed", "message", "reservation_ids"}`, the ids sorted,
+  while an ACTIVE fork has a wire with an end on a port of a cable the change makes
+  shared (a hop or a claim of a live reservation; archived forks do not count). A fork
+  save takes the same `forkport` keys for every wire it builds, so no live reservation
+  can start to wire such a port between this check and the commit; the window left is
+  the one TOPO-SHARE-4 names. \
+  Enforced in: `services/cabling/app/services/link_sharing.py` (`apply_sharing`, `reservations_claiming`, `PORTS_CLAIMED_MESSAGE`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_share_refused_409_while_an_active_fork_wires_a_port_of_the_chain`)
+- **TOPO-SHARE-12.** No create leaves a chain half shared. A new `exclusive` cable with an
+  end on a device inventory reports with no driver that already has a `shared` cable
+  would join that chain, and is refused: a single create with 409 `{"error":
+  "sharing_chain_joined", "message"}`, a bulk row rejected in its report with that
+  message while the other rows are created. Inventory is asked only for the ends that
+  carry a `shared` cable, once for a whole bulk, and a create with no `shared` cable at
+  either end asks nothing; inventory unable to answer is 503 `Could not read the chain's
+  devices from inventory; nothing was changed. Retry the request.`, for a bulk with
+  nothing created. The create then takes the sharing-writes key and reads the `shared`
+  cables at its ends again; when they changed, it is refused with 409
+  `sharing_chain_changed` (a bulk row with that message). \
+  Enforced in: `services/cabling/app/services/link_sharing.py` (`check_new_exclusive_cables`, `shared_cables_at`, `JOINS_SHARED_CHAIN_MESSAGE`); `services/cabling/app/services/connection_service.py` (`create_connection`, `create_connections_bulk`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_an_exclusive_cable_at_a_shared_panel_is_refused_409`, `test_bulk_rejects_a_row_that_joins_a_shared_chain`, `test_bulk_with_inventory_down_at_a_shared_end_is_503_and_creates_nothing`, `test_a_create_whose_chain_changes_under_the_key_is_refused_409`, `test_create_without_sharing_is_exclusive_and_calls_nothing`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass`)
+- **TOPO-SHARE-13.** No delete leaves a chain half shared. The delete of a `shared` cable
+  with an end on a device inventory reports with no driver (its chain holds more than one
+  cable) is refused with 409 `{"error": "shared_chain_delete", "message"}`; the chain is
+  made `exclusive` first. An `exclusive` cable deletes with no inventory call; a shared
+  cable deletes once inventory reports neither end with no driver (a lone trunk between
+  two switches), and inventory unable to answer is 503 with the wording of
+  TOPO-SHARE-12. The delete then takes the sharing-writes key and reads the cable again:
+  gone is 404 `Connection not found`, and a sharing that changed meanwhile is 409
+  `sharing_chain_changed`. \
+  Enforced in: `services/cabling/app/services/link_sharing.py` (`check_delete`, `SHARED_CHAIN_DELETE_MESSAGE`); `services/cabling/app/services/connection_service.py` (`delete_connection`) \
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_delete_of_a_shared_cable_in_a_longer_chain_is_refused_409`, `test_delete_of_a_lone_shared_trunk_and_of_an_exclusive_cable`, `test_delete_of_a_shared_cable_with_inventory_down_is_503`, `test_a_delete_whose_cable_changes_under_the_key_is_refused`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`)
 - **TOPO-PCHOICE-1.** Fork save and activation choose each link's path among the
   shortest paths the cabling graph allows (the port constraints of TOPO-FORK-17 applied,
   never through either end) with a fixed order: at each step from the source the cable
@@ -2864,25 +2934,44 @@ and create (section 8.12). No user interface yet.
   path left; when none is left it takes the path it would have taken with nothing held,
   and the claim check refuses it with today's 409 (BB-PATH-1). \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`load_fork_path_context`, `choose`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_save_goes_around_a_trunk_another_fork_holds`, `test_archived_fork_and_shared_trunk_are_not_avoided`, `test_save_with_every_path_held_is_todays_409`, `test_activation_goes_around_a_held_trunk`)
-- **TOPO-PCHOICE-3.** A link is its two devices and its chosen ports, not its edge id.
-  A link of the last saved canvas keeps the path its present wires give it while every
-  cable on that path still exists: the cheapest path over the fork's own wires, where a
-  wire from one of the link's own edges costs 1 and any other far more, that uses at
-  least one of its own wires (BB-PATH-2). Kept links are placed before any new link is
-  chosen. \
-  Enforced in: `services/cabling/app/services/fork_save_service.py` (`kept_path`, `link_identity`, `resolve_canvas_wiring`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_resave_keeps_the_present_trunk_when_a_better_named_one_appears`, `test_a_link_whose_cable_is_gone_is_chosen_again`, `test_a_link_with_other_ports_is_a_new_link`, `test_a_new_link_goes_around_a_kept_layer1_cable`)
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_save_goes_around_a_trunk_another_fork_holds`, `test_an_archived_forks_wires_are_not_avoided`, `test_a_shared_trunk_an_active_fork_uses_is_not_avoided`, `test_a_new_link_reuses_its_own_forks_trunk`, `test_save_with_every_path_held_is_todays_409`, `test_activation_goes_around_a_held_trunk`)
+- **TOPO-PCHOICE-3.** A link is its two devices and its chosen ports, either way round,
+  never its edge id (BB-PATH-2). Each save, activation, and device prune stores on the
+  version it writes (`fork_versions.link_paths`, migration 0017) the path of each link of
+  its canvas, the cables from the link's first end to its second; a prune keeps the
+  links with both ends and every wire left. A later save keeps a link on its stored path
+  while every cable on it still exists and is still one of the fork's wires, so a
+  redrawn edge, an edge with no id, a link that rides wires recorded under another
+  edge, and links whose wires leave two paths between them all keep their path; a link
+  whose path is gone, or with other chosen ports, is chosen again. A fork whose latest
+  version stores no paths (written before 0017) has its links kept on its first save by
+  its wires: the cheapest path over the fork's wires whose cable still exists, where a
+  wire recorded under one of the link's edges of the last saved canvas, or under none,
+  costs 1 and any other 1,000,000; that save stores the paths. Kept links are placed
+  before any new link is chosen. A stored path is read in time linear in its cables; the
+  fallback builds one adjacency and stops each search at the link's source, in a worker
+  thread. \
+  Enforced in: `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `recorded_path`, `legacy_kept_paths`, `link_identity`, `link_paths_to_json`, `link_paths_from_json`, `_link_paths_after_prune`, `resolve_canvas_wiring`, `save_fork`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/migrations/versions/0017_fork_version_link_paths.py` (`upgrade`) \
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_resave_keeps_the_present_trunk_when_a_better_named_one_appears`, `test_a_link_whose_cable_is_gone_is_chosen_again`, `test_a_link_with_other_ports_is_a_new_link`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_a_redrawn_edge_keeps_its_trunk_on_every_later_save`, `test_an_edge_with_no_id_keeps_its_trunk`, `test_a_link_riding_another_links_hops_keeps_them`, `test_first_save_after_the_upgrade_keeps_every_link`, `test_a_link_on_a_detour_keeps_it_when_another_link_takes_the_free_trunk`, `test_prune_keeps_the_paths_of_the_links_left`, `test_resaving_an_unchanged_canvas_never_changes_a_hop`, `test_resaving_a_fork_wired_before_the_upgrade_never_changes_a_hop`, `test_a_1000_link_fork_keeps_its_links_in_linear_time`)
 - **TOPO-PCHOICE-4.** Within one fork a new link does not take a cable that a link
   between another device pair already uses when either end of that cable is a `Layer 1
-  Switch`; with no other path it builds nothing (BB-PATH-3). Device types are read from
-  inventory only for the ends of a cable the chosen path shares with another pair, so a
-  canvas where no two pairs meet makes no inventory call; inventory unable to answer is
-  503 `Could not read device types from inventory to choose the wiring paths; nothing
-  was changed. Retry the request.` Two links between Layer 2 switches still share a
-  trunk, and two edges of one pair with no ports chosen are still one wire. \
-  Enforced in: `services/cabling/app/services/fork_save_service.py` (`choose`, `resolve_canvas_wiring`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_two_pairs_never_share_a_layer1_cable`, `test_two_pairs_may_share_a_trunk_between_layer2_switches`, `test_same_pair_without_ports_is_still_one_wire_and_asks_nothing`, `test_inventory_unavailable_when_pairs_meet_is_503`); `services/cabling/tests/test_forks.py` (`test_save_fork_dedups_shared_hop`)
+  Switch` (BB-PATH-3); links are placed in canvas order, kept links first, so the first
+  link over a channel keeps it. Device types are read from inventory only for the ends
+  of a cable the chosen path shares with another pair, so a canvas where no two pairs
+  meet makes no inventory call; inventory unable to answer is 503 `Could not read device
+  types from inventory to choose the wiring paths; nothing was changed. Retry the
+  request.` Two links between Layer 2 switches still share a trunk, and two edges of one
+  pair with no ports chosen are still one wire. A link left with no path that has one
+  when this rule is set aside is unwireable, and is never listed in
+  `constrained_edges_skipped`: a save with one is refused with 409 `{"error":
+  "fork_links_unwireable", "message", "invalid_edges"}` before any lock is taken or
+  anything is built, each entry in validation's form with reason `layer1_path_taken`
+  (TOPO-VAL-15); an activation, which RES-FORK-2 makes final, builds the other links and
+  logs one warning `fork_links_unwireable` with the fork id, the reservation id, and the
+  edge ids. Links already wired before this rule existed that share such a cable keep
+  their paths (TOPO-PCHOICE-3), so such a reservation keeps working and saves. \
+  Enforced in: `services/cabling/app/services/fork_save_service.py` (`choose`, `resolve_canvas_wiring`, `UnwireableEdge`, `LINKS_UNWIREABLE_MESSAGE`); `services/cabling/app/routes/forks.py` (`save_fork_internal`); `services/cabling/app/services/fork_service.py` (`create_fork`) \
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_two_pairs_never_share_a_layer1_cable`, `test_two_pairs_may_share_a_trunk_between_layer2_switches`, `test_same_pair_without_ports_is_still_one_wire_and_asks_nothing`, `test_inventory_unavailable_when_pairs_meet_is_503`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_an_unwireable_edge_with_chosen_ports_is_not_called_unconstrained_skip`, `test_activation_builds_the_other_links_and_logs_one_warning`, `test_a_live_fork_whose_links_already_share_a_channel_keeps_working`); `services/cabling/tests/test_forks.py` (`test_save_fork_dedups_shared_hop`)
 - **TOPO-PCHOICE-5.** The claim lock and check run after path choice. When the claim
   check refuses a port path choice did not see held, or the fork's own wires differ from
   those path choice read, the transaction is rolled back and the save or activation
@@ -2891,12 +2980,14 @@ and create (section 8.12). No user interface yet.
   `{"error": "fork_wiring_changed", "message"}`. A refusal on a port that was already
   held at path choice is answered at once (BB-PATH-5). \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`check_claims_after_choice`, `save_fork`, `RestartPathChoice`, `PATH_CHOICE_ATTEMPTS`); `services/cabling/app/routes/forks.py` (`save_fork_internal`); `services/cabling/app/services/fork_service.py` (`create_fork`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_port_taken_after_path_choice_restarts_and_goes_around`, `test_three_lost_races_refuse_409_with_the_conflicts`, `test_own_wiring_changed_after_path_choice_restarts`, `test_own_wiring_changing_three_times_refuses_409`, `test_a_port_held_at_choice_time_is_refused_at_once`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_two_forks_and_the_last_free_channel`)
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_port_taken_after_path_choice_restarts_and_goes_around`, `test_activation_restarts_when_a_port_is_taken_after_path_choice`, `test_three_lost_races_refuse_409_with_the_conflicts`, `test_own_wiring_changed_after_path_choice_restarts`, `test_own_wiring_changing_three_times_refuses_409`, `test_a_port_held_at_choice_time_is_refused_at_once`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_two_forks_and_the_last_free_channel`)
 
 **Out of scope.** What execution does with a protected port (BB-PROT-2 to BB-PROT-5) is
 the execution service's, and the Connections page and the "backbone" port label
 (BB-PROT-6, BB-SHARE-3's page) are a later change. Domains, VLAN blocks, and attachments
-are ADR 0019 phase 2.
+are ADR 0019 phase 2. A device's template, and whether it has a driver, belong to
+inventory, which does not tell cabling when they change; section 13 says what that
+leaves.
 
 ## 9. Errors
 
@@ -2931,7 +3022,12 @@ other error carries `detail` as a string or the object shown.
 | 409 | `{"error": "fork_wiring_changed", "message"}` | a fork save whose own wiring changed under it on three attempts | TOPO-PCHOICE-5 |
 | 409 | `{"error": "sharing_ports_wired", "message", "held": [...]}` | a change to `shared` while execution holds a wiring row on a port of the chain | TOPO-SHARE-4 |
 | 409 | `{"error": "shared_link_in_use", "message", "reservation_ids": [...]}` | a change to `exclusive` while two or more active forks use the chain | TOPO-SHARE-5 |
-| 409 | `{"error": "sharing_chain_changed", "message"}` | a sharing change whose chain read differently under the keys | TOPO-SHARE-6 |
+| 409 | `{"error": "sharing_chain_changed", "message"}` | a sharing change whose chain read differently under the keys; a create or delete whose cable's chain changed before the sharing-writes key | TOPO-SHARE-6, TOPO-SHARE-12, TOPO-SHARE-13 |
+| 409 | `{"error": "sharing_chain_differs", "message", "connection_ids": [...]}` | a sharing PATCH naming a chain other than the connection's | TOPO-SHARE-7 |
+| 409 | `{"error": "sharing_ports_claimed", "message", "reservation_ids": [...]}` | a change to `shared` while an active fork wires a port it shares | TOPO-SHARE-11 |
+| 409 | `{"error": "sharing_chain_joined", "message"}` | an `exclusive` create at a driverless device that has a `shared` cable | TOPO-SHARE-12 |
+| 409 | `{"error": "shared_chain_delete", "message"}` | the delete of a `shared` cable whose chain holds more than one cable | TOPO-SHARE-13 |
+| 409 | `{"error": "fork_links_unwireable", "message", "invalid_edges": [...]}` | a fork save with an edge every path of which needs a Layer 1 cable a link between another device pair uses | TOPO-PCHOICE-4 |
 | 409 | `Stored canvas cannot be read; save a new canvas to replace it, or delete it` (the topology GET and PUT add `current_revision` beside `detail`) | a route that reads a stored canvas without the shape | TOPO-SHAPE-6, TOPO-SHAPE-8 |
 | 409 | `The stored draft cannot be read and this fork holds wiring; restore a saved version, or rebuild the canvas, before saving a canvas with no nodes` | a fork save or canvas PUT of a canvas with no nodes over such a draft | TOPO-SHAPE-8 |
 | 422 | `Cannot connect a port to itself` | a connection from a port to itself; per row in bulk | TOPO-CONN-3 |
@@ -2953,8 +3049,9 @@ other error carries `detail` as a string or the object shown.
 | 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11 |
 | 503 | `Could not verify device-group membership for one or more devices in this batch; no connections were created. Retry the request.` | bulk create with an unverifiable device | TOPO-BOUND-4 |
 | 503 | `Could not verify topology is not in use` | delete guard could not read reservations | TOPO-DEL-3 |
-| 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer | TOPO-SHARE-4, TOPO-SHARE-9 |
+| 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer; a create with a `shared` cable at an end, or the delete of a `shared` cable, with inventory unable to answer | TOPO-SHARE-4, TOPO-SHARE-9, TOPO-SHARE-12, TOPO-SHARE-13 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
+| 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |
 | 503 | `{"error": "l3_config_unavailable"}` | the routing pass could not read inventory in time | TOPO-L3-11, TOPO-BULK-13 |
 | 503 | `Could not resolve device names; the import was not processed. Retry the request.` | import name resolution failed | TOPO-BULK-9 |
 
@@ -3072,6 +3169,29 @@ None at present.
 - A reservation created between the delete guard's check and the delete's commit can
   still reference a deleted topology. Recorded as a known limit in `reservation_guard.py`
   and [ROLES.md](../ROLES.md).
+- The sharing chain is everything a walk reaches through driverless devices (TOPO-SHARE-2),
+  because HERD records no pairing between a patch panel's ports: on a panel that also
+  carries a server, no trunk is shareable, and trunks that share a panel change
+  together. Recorded in ADR 0019 (risks) and the module docstring of `link_sharing.py`.
+- Inventory owns templates and drivers and does not tell cabling when a device's driver
+  changes, so the stored `sharing` of a cable is never judged again. A panel that gains
+  a Layer 2 driver splits its chain into cables that are each still a switch-to-switch
+  link. A switch that loses its driver widens its chain to every cable at it, which then
+  can only be made exclusive. The worst case is a panel that gains a Layer 1 driver: its
+  cables stay `shared`, so their ends are never claimed and are listed as protected, and
+  two reservations may plan through the same channel; once execution refuses to
+  cross-connect a protected port (BB-PROT-3), links through it fail to wire rather than
+  cross. Making the chain exclusive, which needs no shareable chain, restores it.
+  Recorded in ADR 0019 (risks).
+- BB-PATH-3 places links one at a time in canvas order, so a link can be left with no
+  path when another order would have given every link one (TOPO-PCHOICE-4,
+  TOPO-VAL-15). Recorded in ADR 0019 (risks).
+- The first save of a fork whose versions store no link paths keeps each link by its
+  wires (TOPO-PCHOICE-3). When a link's wires were recorded under no edge id (rows from
+  before migration 0008) or under an edge id the last saved canvas no longer names, and
+  the fork's wires hold two paths of equal cost for it, that save takes the one with
+  the smaller port names, which can move it; from then on its path is stored. Recorded in
+  the docstring of `legacy_kept_paths`.
 - Topology version restore is blocked for every caller, owner and admin included, while
   any live reservation references the topology, unlike the PUT lock (TOPO-VER-5).
   Recorded in [USER_GUIDE.md](../USER_GUIDE.md) and [TOPOLOGY_EDITOR.md](../TOPOLOGY_EDITOR.md).
@@ -3151,5 +3271,7 @@ None at present.
 
 - TOPO-CONN-11: deleting a connection that a live fork's wiring uses.
 - TOPO-VAL-14: `l3=0` on the internal validate skipping the routing pass (reservations
-  pins that it sends `l3=0`; nothing in cabling pins the skip).
+  pins that it sends `l3=0`; nothing in cabling pins the skip of the routing pass, while
+  `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0` pins the
+  skip of the edge placement).
 - TOPO-TMPL-9: instantiate not checking assigned device ids.
