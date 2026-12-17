@@ -6,6 +6,7 @@ import { createAvailabilityRequest } from "@/lib/availability";
 import { WindowAvailability } from "@/components/reservations/WindowAvailability";
 import { useAICommit } from "@/api/ai";
 import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
+import { commitConfigProblemText } from "@/lib/aiCommitResult";
 // Plain-words rendering of cabling's InvalidEdge.reason vocabulary, shared
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
@@ -162,12 +163,14 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
     try {
       const result = await commit.mutateAsync(req);
       const failed = result.config_results.filter((r) => r.status === "failed");
-      if (failed.length > 0) {
-        toast.error(
-          `Topology created, but ${failed.length} device config${
-            failed.length === 1 ? "" : "s"
-          } failed to apply`,
-        );
+      // Issue #2042: a push with no answer may still be running, and a device the
+      // commit's time limit left unattempted was not configured; neither is "failed".
+      const unknown = result.config_results.filter((r) => r.status === "unknown");
+      const notAttempted = result.config_results.filter(
+        (r) => r.status === "skipped" && r.error,
+      );
+      if (failed.length + unknown.length + notAttempted.length > 0) {
+        toast.error(commitConfigProblemText(failed.length, unknown.length, notAttempted.length));
       } else {
         toast.success("Topology and reservation created");
       }

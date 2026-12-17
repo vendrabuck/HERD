@@ -147,7 +147,7 @@ Click **Commit**. The orchestrator:
 5. Creates a reservation.
 6. If **Apply device configs** is checked, calls the execution service's `POST /execute` per configured device.
 
-On success, you're navigated to the new topology's page. The toast summarizes anything that went wrong (e.g., "Topology created, but 2 device configs failed to apply").
+On success, you're navigated to the new topology's page. The toast summarizes anything that went wrong (e.g., "Topology created, but 2 device configs failed to apply"). A config push that got no answer from execution in time is counted as "got no answer in time and may still be applying", not as failed, and a device the commit's configuration time limit (`AI_COMMIT_CONFIG_DEADLINE_S`, 300 seconds) left unattempted as "not attempted before the time limit".
 
 ### Commit-time wireability check
 
@@ -156,6 +156,7 @@ Before creating the reservation, the orchestrator calls cabling's own `POST /top
 ### What "Apply device configs" actually does
 
 - The execute endpoint requires either admin or a device `manage` grant. If you are not an admin and lack a `manage` grant on a device, that device comes back with `status: failed` and an error of `Admin access or device manage grant required` (or `Admin access required` for a non-`configure` action). The topology and reservation are still created; only the config step fails.
+- The pushes run one device after another. Each waits for execution's answer up to `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, since execution answers only when the configure has ended; a push with no answer by then records `status: unknown`, because execution may still be configuring the device, and only a push that never reached execution records `status: failed` for a transport error. All pushes together end by `AI_COMMIT_CONFIG_DEADLINE_S`; a device not reached by then records `status: skipped` with an `error` saying it was not attempted.
 - Per-device failures are recorded in the response as `config_results` but are not persisted in the UI after you navigate away. If you need to see them later, check execution-runs in the execution service's `/runs` endpoint.
 - L1/L2 fabric wiring and L3 static routes are provisioned by the NATS flow automatically on reservation lifecycle events (L3 routes come from the fork's Layer 3 routing intent when the topology carries it, otherwise from the switch's latest config version; see [DRIVERS.md](DRIVERS.md)); `configure` on Management devices is the only thing the `apply_configs` commit step triggers directly.
 

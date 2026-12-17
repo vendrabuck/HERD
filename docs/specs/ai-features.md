@@ -69,8 +69,8 @@ to `reservations.md`.
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
-| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-GEN-1 to AI-GEN-20, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
-| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-19 |
+| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
+| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-20 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
@@ -169,8 +169,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   API error from a live endpoint (auth, 4xx, 5xx) stays an ordinary error. \
   Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`call`, `call_stream`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`call`) \
   Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_call_maps_connection_error_to_unavailable`, `test_call_maps_raw_httpx2_transport_error_to_unavailable`, `test_call_stream_maps_connection_error_to_unavailable`, `test_call_propagates_sdk_exceptions`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_call_maps_connection_error_to_unavailable`, `test_call_maps_raw_httpx_transport_error_to_unavailable`, `test_call_propagates_sdk_exceptions`)
-- **AI-PROV-11.** A provider call given a timeout that it exceeds raises `AIError` with the
-  text `AI call exceeded <N>s`. \
+- **AI-PROV-11.** A provider call given a timeout that it exceeds raises
+  `AICallTimeoutError`, an `AIError`, with the text `AI call exceeded <N>s`. \
   Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`call`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`call`) \
   Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_call_raises_aierror_on_timeout`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_call_raises_aierror_on_timeout`)
 - **AI-PROV-12.** TLS to the provider: with `AI_CA_CERT` set, verification uses that bundle
@@ -247,6 +247,36 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   (tool), never with provider text. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `classify_purpose`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop`, `test_a_retry_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
+
+- **AI-PROV-22.** Every model request of the four structured calls has two bounds of
+  HERD's own (issue #2034); before it they passed no timeout, so the SDK's client timeout
+  (1800 seconds on the anthropic provider) was the only one. The first is
+  `AI_STRUCTURED_CALL_TIMEOUT_S` (300) per request, passed to the provider as `timeout_s`
+  (AI-PROV-11). The second is one deadline over every structured request of one
+  `AIClient`, which lives one route request: `AI_STRUCTURED_DEADLINE_S` (600) from the
+  moment the client's first structured request is about to be sent, so a route's own work
+  before it (a generate's inventory summary) is not counted. Each request is given the
+  smaller of the per-request timeout and the time left, and also runs under
+  `asyncio.timeout_at` of the deadline, so it ends by the deadline even with a provider
+  that does not honor `timeout_s`; a request that would start at or after the deadline is
+  not sent. Running out of either raises `AICallTimeoutError` (from the provider
+  `AI call exceeded <N>s`, at the deadline `AI structured-call deadline of <N>s reached`),
+  which is not a refusal of AI-PROV-21, so no further request follows it, and which the
+  four callers raise as they raise any provider failure: `POST /generate` answers
+  AI-GEN-22's 504, suggest-identity 502 `AI suggestion failed` (AI-IDENT-3), recipe draft
+  and refine 502 `AI recipe drafting failed` (AI-RECIPE-13), and both purpose routes 502
+  `AI classification failed` (AI-PURPOSE-12). A request that ran out reports no tokens;
+  what the route's earlier answered requests spent is metered as for any failure
+  (AI-QUOTA-5). The assistant's calls are not structured calls and keep their own
+  bounds (AI-TURN-4). The defaults assume a model server that writes about 30 output
+  tokens a second, a speed not measured on any particular server; a slower server needs
+  both values raised together, since each request gets the smaller of the per-request
+  timeout and the time left (`docs/ENV_VARS.md` has the arithmetic). At process start
+  ai-orchestrator logs one warning when `AI_STRUCTURED_DEADLINE_S` is below
+  `AI_STRUCTURED_CALL_TIMEOUT_S` (the deadline is then the real per-request bound); the
+  values are used as set. \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`AIClient`, `_structured_request`, `_structured_call`, `STRUCTURED_DEADLINE_TEXT`); `services/ai-orchestrator/app/services/llm_provider.py` (`AICallTimeoutError`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`); `services/ai-orchestrator/app/main.py` (`warn_if_deadlines_below_their_request_bounds`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline.py` (`test_the_defaults_are_three_hundred_and_six_hundred_seconds`, `test_every_structured_request_is_given_the_per_request_timeout`, `test_the_client_reads_both_bounds_from_the_settings`, `test_a_request_is_given_no_more_than_the_time_left_of_the_deadline`, `test_a_stalled_provider_that_ignores_its_timeout_ends_at_the_deadline`, `test_a_stalled_provider_ends_at_the_per_request_timeout`, `test_no_request_is_sent_once_the_deadline_has_passed`, `test_the_deadline_starts_at_the_first_request_not_at_construction`, `test_a_provider_that_answers_within_both_bounds_is_unchanged`); `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`, `test_a_refusing_model_whose_retry_stalls_still_meters_the_first_auto_reply`); `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_call_stream_past_its_budget_between_events_raises_the_timeout_class`, `test_call_stream_whose_final_message_times_out_raises_the_timeout_class`); `services/ai-orchestrator/tests/test_config.py` (`test_the_defaults_warn_of_nothing`, `test_a_deadline_equal_to_its_request_bound_is_not_warned_of`, `test_a_structured_deadline_below_the_request_timeout_is_warned_of_once`, `test_both_warnings_fire_when_both_deadlines_are_low`, `test_the_startup_calls_the_deadline_check_at_module_level`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -490,6 +520,16 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   the templates read so far is used. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`SUMMARY_DEADLINE_SECONDS`, `fetch_inventory_summary`, `fetch_inventory_summary_for_window`) \
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_the_summary_deadline_is_one_hundred_twenty_seconds`, `test_a_summary_read_past_its_deadline_is_inventory_unavailable`, `test_a_summary_read_under_its_deadline_is_unchanged`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_summary_past_its_deadline_is_503_before_any_model_call`)
+- **AI-GEN-22.** A model request of the generation that ran out of time (AI-PROV-22: past
+  `AI_STRUCTURED_CALL_TIMEOUT_S`, or cut off or not sent at `AI_STRUCTURED_DEADLINE_S`)
+  answers 504 `The AI model did not answer in time; no topology was generated. Retry the
+  request.` at once, with no further attempt, and the tokens the earlier attempts reported
+  are metered (AI-GEN-14). So every model request of one generate ends by
+  `AI_STRUCTURED_DEADLINE_S` after the first was sent, whatever `AI_GENERATE_MAX_REPAIRS`
+  allows; the reads before and between them keep their own deadlines (AI-GEN-21,
+  AI-RESOLVE-7, AI-RESOLVE-17). \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_propose_until_valid`, `AI_TIMED_OUT_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -1156,16 +1196,27 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_skips_execution_when_apply_configs_false`)
 - **AI-COMMIT-15.** With `apply_configs` true, each device without a config is `skipped`,
   and each with one gets execution `POST /execute` with `action: configure`, the
-  reservation id, and the config as `method_kwargs`; no `dry_run` flag is sent, so this is
-  a real apply. Who may run it is execution's rule (`device-configuration.md`). \
+  reservation id, and the config as `method_kwargs`, one device after another; no
+  `dry_run` flag is sent, so this is a real apply. Who may run it is execution's rule (`device-configuration.md`). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_calls_execution_per_device`)
-- **AI-COMMIT-16.** A config push never fails or rolls back the commit: a transport error
-  records `failed` with `request failed (<ExceptionClass>)`; a 4xx or 5xx records `failed` with the
-  detail, except that a 409 `driver_cannot_configure` or `device_has_no_driver` records its
-  structured `message`. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `_structured_detail`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_records_failure_without_rollback`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_apply_configs_non_success_status_marks_failed`, `test_apply_configs_driver_cannot_configure_reports_plain_message`, `test_apply_configs_device_has_no_driver_reports_plain_message`, `test_apply_configs_other_409_falls_back_to_generic_detail`); `tests/integration/test_execution_configure_gate.py` (`test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate`)
+- **AI-COMMIT-16.** A config push never fails or rolls back the commit. Execution answers
+  `POST /execute` only once the configure's driver call has ended, so a push reads its
+  answer for up to `EXECUTION_TIMEOUT_SECONDS`, read from the same variable execution's
+  driver call is bounded by (default 30), plus `CONFIGURE_PUSH_MARGIN_SECONDS` (30), and
+  takes the commit's 15 seconds to connect, write, and get a connection
+  (`configure_push_timeout`; issue #2042, before which every push gave up reading after
+  15 seconds and a configure of 15 to 30 seconds was reported failed while it ran). A push
+  whose request never reached execution (`ConnectError`, `ConnectTimeout`,
+  `PoolTimeout`, `UnsupportedProtocol`) records `failed` with
+  `request failed (<ExceptionClass>)`. Any other exception, a read timeout or a dropped
+  connection included, records `unknown` with `no answer from execution
+  (<ExceptionClass>); the configure may still be running or may have finished` and no
+  run id, since execution may have received the request and its run record holds the
+  outcome. A 4xx or 5xx records `failed` with the detail, except that a 409
+  `driver_cannot_configure` or `device_has_no_driver` records its structured `message`. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `configure_push_timeout`, `CONFIGURE_PUSH_MARGIN_SECONDS`, `PUSH_NOT_SENT_ERRORS`, `PUSH_NO_ANSWER_TEXT`, `_structured_detail`); `services/ai-orchestrator/app/config.py` (`Settings`); `docker-compose.yml` (`EXECUTION_TIMEOUT_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_records_failure_without_rollback`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_apply_configs_non_success_status_marks_failed`, `test_apply_configs_driver_cannot_configure_reports_plain_message`, `test_apply_configs_device_has_no_driver_reports_plain_message`, `test_apply_configs_other_409_falls_back_to_generic_detail`); `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_margin_is_thirty_seconds_and_the_deadline_three_hundred`, `test_the_push_waits_executions_configure_bound_plus_the_margin`, `test_each_push_is_sent_with_the_configure_timeout`, `test_a_configure_answered_after_fifteen_seconds_scaled_is_its_real_outcome`, `test_a_configure_past_the_push_timeout_is_unknown_never_failed`, `test_a_push_that_may_have_reached_execution_is_unknown`, `test_a_push_that_never_reached_execution_is_failed`); `tests/unit/test_execution_timeout_parity.py` (`test_both_services_default_the_configure_bound_alike`, `test_both_services_read_the_same_variable_with_the_same_compose_default`); `tests/integration/test_execution_configure_gate.py` (`test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate`)
 - **AI-COMMIT-17.** A 2xx push counts as `success` only when its body's `status` is
   `SUCCESS`; a body without a status, or not JSON, counts as `failed`. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`) \
@@ -1177,6 +1228,23 @@ route `POST /commit` (body `CommitRequest`); the flow in
 - **AI-COMMIT-19.** A successful commit answers `{topology_id, reservation_id, config_results}`. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_happy_path_creates_topology_and_reservation`)
+- **AI-COMMIT-20.** All of one commit's pushes end by `AI_COMMIT_CONFIG_DEADLINE_S` (300)
+  after they begin (issue #2042). A push still waiting then is cut off and records
+  `unknown` with `no answer from execution before the commit's <N>s configuration limit;
+  the configure may still be running or may have finished`; each later device with a
+  config records `skipped` with `not attempted: the commit's <N>s configuration limit
+  passed first` and is not pushed; a device without a config is `skipped` with no error,
+  as before. `<N>` is the setting in its shortest form (`300`). The commit still answers
+  200 with every device's result, so the longest it waits on its pushes is that deadline,
+  and on one push `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds (AI-COMMIT-16). After the
+  pushes, when the deadline left any device unattempted, one warning
+  `ai_commit_config_not_attempted` logs the reservation id, the count, the device ids,
+  and the deadline, with no configuration and no result text (AI-LOG-6). At process
+  start one warning is logged when `AI_COMMIT_CONFIG_DEADLINE_S` is below
+  `EXECUTION_TIMEOUT_SECONDS` plus 30 (one configure that uses its whole bound is then
+  cut off at the deadline); the value is used as set. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_pushes_end_together_at_the_deadline`, `test_the_deadline_texts_name_the_default_in_whole_seconds`, `test_pushes_inside_the_deadline_are_unchanged`, `test_commit_answers_each_devices_known_outcome_within_the_deadline`, `test_the_devices_the_deadline_left_unattempted_are_logged_by_id_and_count`, `test_nothing_is_logged_as_unattempted_when_every_push_was_tried`); `services/ai-orchestrator/tests/test_config.py` (`test_a_commit_deadline_below_one_push_is_warned_of_once`, `test_the_commit_floor_follows_the_execution_timeout`)
 
 **Out of scope.** The reservation's own create rules, including the second topology
 validation reservations runs (`reservations.md`, RES-TOPO-3). The configure gate's rule
@@ -1875,7 +1943,10 @@ a driver.
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`DraftResponse`, `_to_response`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_happy_path_shape_and_provenance`)
 - **AI-RECIPE-13.** A model failure answers 502 `AI recipe drafting failed` and an
-  unreachable provider 503; provider text never reaches the client. \
+  unreachable provider 503; provider text never reaches the client. A run's draft
+  requests share one deadline (AI-PROV-22, issue #2034): an attempt that would start
+  after it is not made and the run answers this 502, so a run ends at most one
+  validation (its 120 second client) after `AI_STRUCTURED_DEADLINE_S`. \
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`, `RECIPE_DRAFT_AI_FAILED_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`)
 - **AI-RECIPE-14.** Every attempt's tokens are recorded together after the draft is stored;
@@ -2127,7 +2198,8 @@ log extras is `operations-and-observability.md`.
 - **AI-LOG-6.** No error detail or tool result carries upstream exception text: the
   inventory summary and seed-read 503s are fixed text (AI-GEN-2, AI-CONV-3), the commit's
   port-lookup and validate 503s and its 502 name a status or an exception class, a config
-  push records `request failed (<ExceptionClass>)`, an upload's PDF or archive parse error
+  push records `request failed (<ExceptionClass>)` or `no answer from execution
+  (<ExceptionClass>); ...`, an upload's PDF or archive parse error
   names the class, and a failed tool call's result (which reaches the model and
   `tool_calls[].error`) is `upstream service answered HTTP <status>`,
   `upstream service unreachable (<ExceptionClass>)`, or `tool failed (<ExceptionClass>)`,
@@ -2155,11 +2227,13 @@ plain sentences.
   Pinned by: `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`)
 - **AI-UI-2.** The generate dialog disables Generate for an empty prompt, names each
   unwireable connection on a `topology_unconnectable` 422, shows the server detail on a
-  503 (or a provider-neutral sentence), and prefixes 502s with `AI proposal rejected:`.
+  503 (or a provider-neutral sentence) and on a 504 (or `The AI model did not answer in
+  time. Retry the request.`, for a 504 without one, as a gateway's is; issue #2034), and
+  prefixes 502s with `AI proposal rejected:`.
   Each unwireable connection reads `<role> to <role>`, each role through `isolated`
   (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`formatUnconnectableDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `keeps the plain-string fallback for a 422 that is not structured`, `toasts the 502 upstream detail`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `keeps the plain-string fallback for a 422 that is not structured`, `toasts the 502 upstream detail`, `toasts the service's 504 sentence when the model did not answer in time (issue #2034)`, `names the timeout when a 504 carries no detail, as a gateway's does (issue #2034)`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-3.** `topologyUnconnectableDetail` narrows only a 422 whose detail has
   `error: topology_unconnectable`, a string `message`, and a `pairs` array whose every
   entry is an object with string `source_role`, `target_role`, `source_template`, and
@@ -2342,6 +2416,16 @@ plain sentences.
   leaves no stale proposal bar or commit proposal behind. \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/generationWindow.ts` (`generationWindowRefusal`, `startAheadText`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`AICommitDialog`, `CommitForm`, `proposalNumber`, `WINDOW_CHANGED_NOTE`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleAIProposal`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`, `toLocalInputValue`); `frontend/src/api/ai.ts` (`generateTopology`) \
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`fills the times with the commit dialog's defaults (issue #1948)`, `sends both times with the prompt as instants (issue #1948)`, `refuses %s in the dialog and sends nothing (issue #1948)`, `refuses an empty time in the dialog and sends nothing (issue #1948)`, `refreshes untouched default times on each opening and keeps typed ones (issue #1948)`, `starts fresh default times after a successful generate, even from typed ones (issue #1948)`, `refuses %s with the service's sentence and sends nothing`, `sends %s`, `leaves the ahead bound and the cap to a status that disables them`, `names an ahead bound that is not whole days in seconds`, `shows the service's 409 sentence as text instead of a generic failure (issue #1948)`, `renders no time fields while closed, so the page holds one Start time (issue #1948)`); `frontend/src/test/lib/generationWindow.test.ts` (`the past grace passes at the bound and refuses one millisecond older`, `the ahead bound passes at the bound and refuses one millisecond later`, `the cap passes at the cap and refuses one millisecond longer`, `checks in the service's order: past, then ahead, then the cap`, `0 disables the ahead bound and the cap, never the grace`); `frontend/src/test/api/ai.test.tsx` (`sends no time for %s`, `sends both times when both are given`); `frontend/src/test/components/AICommitDialog.test.tsx` (`starts the times from the window the devices were chosen for`, `says the devices were chosen for the earlier window while either time differs`, `commits the changed window as instants`, `a proposal with no window starts from the defaults and never shows the note`, `commits the proposal's own instants while the times are untouched`, `a second proposal arriving while the first is pending shows its own window, untouched`, `a second proposal arriving while the dialog is open replaces the window and drops the note`, `a window changed and then cancelled is the proposal's window again on the next opening`, `a proposal with no window counts its defaults from each opening, not the first`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`a discarded second proposal also clears the first one's bar and commit proposal (issue #1948)`)
+- **AI-UI-22.** After a commit, the dialog's toast is `Topology and reservation created`
+  only when every device's config result is `success`, or `skipped` without an error.
+  Otherwise it is `Topology created, but ` followed by one clause per kind present, in
+  this order and joined by `; `: `<n> device config(s) failed to apply` for `failed`,
+  `<n> device config(s) got no answer in time and may still be applying` for `unknown`,
+  and `<n> device config(s) was (were) not attempted before the time limit` for a
+  `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-20; issue #2042). It does not
+  name the devices. \
+  Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`); `frontend/src/lib/aiCommitResult.ts` (`commitConfigProblemText`); `frontend/src/types/ai.types.ts` (`DeviceConfigResult`) \
+  Pinned by: `frontend/src/test/lib/aiCommitResult.test.ts` (`keeps the failed-only sentence the toast always had`, `never counts a push with no answer as failed`, `names the devices the time limit left unattempted`, `joins every kind present in a fixed order`); `frontend/src/test/components/AICommitDialogConfigResults.test.tsx` (`does not call a push with no answer failed`, `names a device the time limit left unattempted, but not one without a config`, `keeps the success toast when every device applied or had no config`, `keeps the failed sentence for a push execution refused`)
 
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).
@@ -2389,7 +2473,9 @@ reaches the container.
   `AI_RESOLVER_CANDIDATES_PER_TEMPLATE` outside 1 to 50, and
   `AI_RESOLVER_MAX_SEARCH_STEPS` below 1, and `RESERVATION_START_GRACE_SECONDS`,
   `RESERVATION_MAX_DURATION_SECONDS`, or `RESERVATION_MAX_START_AHEAD_SECONDS` below 0
-  (read here for AI-GEN-1 and AI-GEN-18) are refused at startup. \
+  (read here for AI-GEN-1 and AI-GEN-18), and `AI_STRUCTURED_CALL_TIMEOUT_S`,
+  `AI_STRUCTURED_DEADLINE_S`, or `AI_COMMIT_CONFIG_DEADLINE_S` at or below 0 are refused at
+  startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`Settings`) \
   Pinned by: `services/ai-orchestrator/tests/test_config.py` (`test_generation_and_resolver_knobs_out_of_range_are_refused`, `test_generation_and_resolver_knobs_accept_their_bounds`)
 
@@ -2462,13 +2548,16 @@ stream opens are `error` frames, listed at the end.
 | 503 | `Failed to fetch ports for device <id>` (transport or the port reads' deadline) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx, transport, or deadline at commit | AI-COMMIT-6 |
 | 503 | `Failed to validate topology wireability: ...` | validate unreachable, 5xx, or unreadable | AI-COMMIT-9 |
 | 503 | `Recipe validator is unreachable` | execution validate-package failed | AI-RECIPE-8 |
+| 504 | `The AI model did not answer in time; no topology was generated. Retry the request.` | a generation model request past its timeout or the deadline | AI-GEN-22 |
 | 504 | `Assistant did not respond within <N>s` | buffered assistant deadline with no side effect | AI-TURN-5 |
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
 | SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect | AI-STREAM-4 |
 
 Successes that report a failure inside: an assistant turn whose later step failed after a
 write landed answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
-failed answers 200 with `failed` entries in `config_results` (AI-COMMIT-16); a tool refusal
+failed answers 200 with `failed` entries in `config_results`, and one whose push got no
+answer or was not reached by the deadline with `unknown` or `skipped` entries carrying an
+`error` (AI-COMMIT-16, AI-COMMIT-20); a tool refusal
 is an `is_error` tool result, not an HTTP error (AI-TOOL-2).
 
 ## 10. Interactions with other services
