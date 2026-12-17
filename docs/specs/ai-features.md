@@ -1065,7 +1065,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   time paired with an aware one is judged, never a 500, and both are forwarded to
   reservations as written. \
   Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `TOPOLOGY_NAME_MAX_LENGTH`, `end_after_start`, `_aware`, `devices_not_empty`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate_schemas.py` (`test_commit_request_topology_name_is_held_to_cablings_bound`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate_schemas.py` (`test_commit_request_topology_name_is_held_to_cablings_bound`); `tests/unit/test_topology_name_bound_parity.py` (`test_ai_commit_route_holds_a_topology_name_to_cablings_bound`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
 - **AI-COMMIT-3.** Before any write, every device's `config` is validated against the
   `connection_type` the request supplies; a missing config passes, and a config with no or
   an unregistered connection type, an unknown key, or a bad value answers 422 with nothing
@@ -2121,7 +2121,7 @@ plain sentences.
   is cut from its end, never inside a surrogate pair, and the prefix and the time are
   kept whole. \
   Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`, `defaultTopologyName`, `TOPOLOGY_NAME_MAX_LENGTH`) \
-  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`renders the commit form with a default topology name and device summary`, `keeps a short purpose whole`, `cuts a long purpose so the name fits in 100, keeping the prefix and the time`, `never splits a surrogate pair at the cut`, `limits the name input to 100 characters`, `toasts an error when end time is not after start time`, `forwards elements and their attachment edges in the commit body`)
+  Pinned by: `tests/unit/test_topology_name_bound_parity.py` (`test_ai_commit_dialog_holds_a_topology_name_to_cablings_bound`); `frontend/src/test/components/AICommitDialog.test.tsx` (`renders the commit form with a default topology name and device summary`, `keeps a short purpose whole`, `cuts a long purpose so the name fits in 100, keeping the prefix and the time`, `never splits a surrogate pair at the cut`, `limits the name input to 100 characters`, `toasts an error when end time is not after start time`, `forwards elements and their attachment edges in the commit body`)
 - **AI-UI-7.** `aiCommitTopologyUnwireableDetail` narrows only a 422 with
   `error: topology_unwireable`, a string `message`, and an `invalid_edges` array whose
   every entry is an object with string `edge_id`, `source_role`, `target_role`, and
