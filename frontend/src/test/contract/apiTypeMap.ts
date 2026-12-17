@@ -262,6 +262,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
 
   notApiShapes: {
     DeviceConfigHistory: "the walked version list and the first page's current id, built in the hook",
+    ScannedChain: "one chain of the Connections page's sharing scan, built in the hook from chain reads",
+    SharingScan: "the Connections page's sharing scan, built in the hook from chain reads",
     // Query-string parameter bags: the snapshot keeps no query parameters.
     DeviceFilters: "query-string parameters, not a body",
     UtilizationQuery: "query-string parameters, not a body",

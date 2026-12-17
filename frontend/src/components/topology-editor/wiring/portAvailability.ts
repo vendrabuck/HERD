@@ -29,6 +29,24 @@ export const EMPTY_ID_SET: ReadonlySet<string> = new Set<string>();
  * cabling state; the only thing this dialog blocks is a port already used by
  * another line in the current session (tracked separately, see WiringDialog).
  */
+/**
+ * Port names on this device that are an end of a `shared` connection: the
+ * backbone ports of ADR 0019 (BB-PROT-1, phase 1), which no drawn link may
+ * end on (BB-PROT-6). Read from the same connections answer as
+ * `computeCabledNames`, which every role gets for a device it can see and
+ * which carries each connection's `sharing` (TOPO-SHARE-1), so no other read
+ * is needed. A loopback shared cable names both of its ports.
+ */
+export function computeBackboneNames(connections: Connection[], deviceId: string): Set<string> {
+  const backbone = new Set<string>();
+  for (const conn of connections) {
+    if (conn.sharing !== "shared") continue;
+    if (conn.device_a_id === deviceId) backbone.add(conn.port_a);
+    if (conn.device_b_id === deviceId) backbone.add(conn.port_b);
+  }
+  return backbone;
+}
+
 export function computeCabledNames(connections: Connection[], deviceId: string): Set<string> {
   const cabled = new Set<string>();
   for (const conn of connections) {

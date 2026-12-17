@@ -12,10 +12,16 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { MultiConnectDialog } from "@/components/admin/connections/MultiConnectDialog";
+import { SharingDialog } from "@/components/admin/connections/SharingDialog";
+import { ShareableChainsPanel } from "@/components/admin/connections/ShareableChainsPanel";
 import { DeviceSearchResults } from "@/components/devices/DeviceSearchResults";
 import { cn } from "@/lib/cn";
-import type { ConnectionCreate } from "@/types/connection.types";
-import { errorDetail } from "@/lib/errors";
+import type { ConnectionCreate, ConnectionSharing } from "@/types/connection.types";
+import {
+  createConnectionErrorText,
+  deleteConnectionRefusalText,
+  sharingActionLabel,
+} from "@/lib/connectionSharing";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries, noItems } from "@/lib/loadState";
@@ -62,6 +68,10 @@ export function ConnectionsPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [showMulti, setShowMulti] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  // ADR 0019 BB-SHARE-3: the chain whose sharing the admin is changing, and
+  // whether the page lists its switch-to-switch chains.
+  const [sharingChange, setSharingChange] = useState<{ id: string; target: ConnectionSharing } | null>(null);
+  const [showChains, setShowChains] = useState(false);
 
   // Create form state
   const [deviceASearch, setDeviceASearch] = useState("");
@@ -115,8 +125,7 @@ export function ConnectionsPage() {
       toast.success("Connection created");
       closeCreateModal();
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to create connection");
-      toast.error(msg);
+      toast.error(createConnectionErrorText(err));
     }
   };
 
@@ -140,7 +149,7 @@ export function ConnectionsPage() {
       listRead.succeeded();
       toast.success("Connection deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete connection");
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deleteConnectionRefusalText);
     }
     setDeleteId(null);
   };
@@ -250,6 +259,18 @@ export function ConnectionsPage() {
                 Clear
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowChains((v) => !v)}
+              aria-pressed={showChains}
+              title="Check which connections on this page lie on a chain between two Layer 2 switches that can be shared"
+              className={cn(
+                "ml-auto px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap",
+                showChains ? "bg-gray-900 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200",
+              )}
+            >
+              Shareable chains
+            </button>
           </div>
           {filterSearchActive && !filterDeviceId && (
             <DeviceSearchResults
@@ -260,6 +281,14 @@ export function ConnectionsPage() {
             />
           )}
         </div>
+
+        {showChains && state === "loaded" && (
+          <ShareableChainsPanel
+            connections={connections}
+            nameOf={deviceName}
+            onOpen={(id, target) => setSharingChange({ id, target })}
+          />
+        )}
 
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
           <LoadErrorNotice what="connections" query={connectionsQuery} isEmpty={noItems} className="m-4" />
@@ -277,12 +306,13 @@ export function ConnectionsPage() {
             <p className="text-sm text-gray-500 px-4 py-4">No connections found</p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[700px] text-sm text-left">
+              <table className="w-full min-w-[800px] text-sm text-left">
                 <thead className="bg-gray-50 text-gray-600 uppercase text-xs">
                   <tr>
                     <th className="px-4 py-3">Side A</th>
                     <th className="px-4 py-3">Side B</th>
                     <th className="px-4 py-3">Type</th>
+                    <th className="px-4 py-3">Sharing</th>
                     <th className="px-4 py-3">Notes</th>
                     <th className="px-4 py-3">Created By</th>
                     <th className="px-4 py-3">Date</th>
@@ -301,6 +331,15 @@ export function ConnectionsPage() {
                         <div className="text-gray-600 font-mono text-xs">{conn.port_b}</div>
                       </td>
                       <td className="px-4 py-3 text-gray-600">{conn.connection_type}</td>
+                      <td className="px-4 py-3">
+                        {conn.sharing === "shared" ? (
+                          <span className="inline-flex px-2 py-0.5 text-xs font-medium rounded bg-gray-100 text-gray-700">
+                            Shared
+                          </span>
+                        ) : (
+                          <span className="text-gray-500">Exclusive</span>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-gray-500 truncate max-w-[200px]">
                         {conn.notes || "-"}
                       </td>
@@ -308,7 +347,18 @@ export function ConnectionsPage() {
                       <td className="px-4 py-3 text-gray-500">
                         {new Date(conn.created_at).toLocaleDateString()}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <button
+                          {...listRead.hold(() =>
+                            setSharingChange({
+                              id: conn.id,
+                              target: conn.sharing === "shared" ? "exclusive" : "shared",
+                            }),
+                          )}
+                          className={`text-xs text-blue-600 hover:text-blue-800 mr-3 ${HELD_CONTROL_CLASS}`}
+                        >
+                          {sharingActionLabel(conn.sharing)}
+                        </button>
                         <button
                           {...listRead.hold(() => setDeleteId(conn.id))}
                           className={`text-xs text-red-600 hover:text-red-800 ${HELD_CONTROL_CLASS}`}
@@ -519,6 +569,15 @@ export function ConnectionsPage() {
           onSubmit={(items) => createConnectionsBulk.mutateAsync(items)}
           onSuccess={handleBulkSuccess}
           onCancel={() => setShowMulti(false)}
+        />
+      )}
+
+      {sharingChange && (
+        <SharingDialog
+          connectionId={sharingChange.id}
+          target={sharingChange.target}
+          nameOf={deviceName}
+          onClose={() => setSharingChange(null)}
         />
       )}
 
