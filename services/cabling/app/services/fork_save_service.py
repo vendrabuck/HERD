@@ -419,12 +419,17 @@ class ForkPathContext:
                 answer = await fetch_device_types(unknown)
                 for device_id in unknown:
                     self.device_types[device_id] = answer.get(device_id, "")
-            found = False
+            # Each round adds at least one cable to layer1_cables or returns, so the
+            # loop ends after at most one round per cable of the graph.
+            learned = False
             for da, pa, db_dev, pb in crossing:
+                key = _cable_key(da, pa, db_dev, pb)
+                if key in self.layer1_cables:
+                    continue
                 if LAYER_1_SWITCH in (self.device_types[da], self.device_types[db_dev]):
-                    self.layer1_cables.add(_cable_key(da, pa, db_dev, pb))
-                    found = True
-            if not found:
+                    self.layer1_cables.add(key)
+                    learned = True
+            if not learned:
                 return path
 
 

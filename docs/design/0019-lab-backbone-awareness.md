@@ -3,6 +3,20 @@
 Status: Accepted 2026-12-15. The owner decided D1 to D6 that day: all as recommended except D5,
 where the choice is to warn only. No code in this document.
 
+Built so far: the cabling half of phase 1. `sharing` on connections with its chain and its
+checks (BB-SHARE-1, BB-SHARE-2, BB-SHARE-4, and the data side of BB-SHARE-3), the
+protected-ports read (BB-PROT-1 for shared connections), and path choice (BB-PATH-1 to
+BB-PATH-5, and BB-PATH-6 for shared links). Their rules now live in
+`docs/specs/topology.md`, section 8.23 (TOPO-SHARE, TOPO-PCHOICE). Three choices the
+rules below left open were made there: the chain of a connection is everything a walk
+reaches through devices with no driver, so a server cabled to the same patch panel as a
+trunk makes it unshareable (TOPO-SHARE-2, TOPO-SHARE-3); a save starts again from path
+choice whenever its own wiring changed under it, not only when the winner wired one of
+the same links on another path (TOPO-PCHOICE-5); and a new link that BB-PATH-3 leaves
+with no path builds nothing (TOPO-PCHOICE-4). Not built yet: execution's half (BB-PROT-2
+to BB-PROT-5 and the unreleased-ports route cabling calls), the Connections page and
+BB-PROT-6, BB-FAIL-1, and phases 2 to 6.
+
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in
 `docs/specs/` because a document there describes only what the code does today. Each rule
