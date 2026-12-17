@@ -244,9 +244,9 @@
     <ol class="legend">
       <li><b>Endpoint.</b> The hypervisor's API URL. HERD's recipe driver talks to this, not to individual VMs.</li>
       <li><b>Hypervisor Type.</b> Free text matched by the recipe driver: <code>proxmox</code>, <code>vsphere</code>, <code>libvirt</code>, and so on.</li>
-      <li><b>Secret.</b> Credentials from the secrets store, listed by name and type. Create the secret first (Administration, then Secrets; see <a href="#secrets">Secrets</a>).</li>
+      <li><b>Secret.</b> Credentials from the secrets store, listed by name and type. Create the secret first (Administration, then Secrets; see <a href="#secrets">Secrets</a>), or the list offers nothing to pick.</li>
       <li><b>Register.</b> Saves the hypervisor. Deleting it later has limits, described below.</li>
-      <li><b>Bookable by device group.</b> <b>Admins only</b> (the default) or one of your device groups, whose users may then see and book the dynamic templates on this hypervisor.</li>
+      <li><b>Bookable by device group.</b> <b>Admins only</b> (the default) or one of your device groups; users with a permission on that group may then see and book the dynamic templates on this hypervisor.</li>
       <li><b>Enabled.</b> While unticked, a booking of a template on this hypervisor is refused, and execution creates no instance on it for a booking taken earlier.</li>
     </ol>
     <p>With a device group chosen under <b>Bookable by device group</b>, users whose user groups hold a permission on that group can see and book the dynamic templates that use this hypervisor; admins can always book them. To everyone else a template on the hypervisor is hidden and answers exactly like an unknown one. Every hypervisor that existed before 0.7.0 starts as Admins only until you assign a group. A booking refused because the hypervisor is disabled gets a 422 naming the hypervisor; instances that already exist on a disabled hypervisor are still torn down.</p>

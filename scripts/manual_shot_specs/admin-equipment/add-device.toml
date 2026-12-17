@@ -9,7 +9,7 @@ user = "admin1"
 route = "/admin/add-device"
 clip = 'form:has(#dev-template)'
 viewport = [1280, 1200]
-margin = [24, 64, 24, 64]
+margin = [32, 64, 32, 64]
 
 [[steps]]
 action = "click"
@@ -33,7 +33,7 @@ text = "10.0.4.11"
 [[steps]]
 action = "fill"
 selector = 'role=textbox[name=/^Login/]'
-text = "admin"
+text = "netops"
 
 # Move the focus off the last field filled, so no focus ring shows.
 [[steps]]
