@@ -487,3 +487,41 @@ async def test_a_retry_never_adds_a_protected_port_to_a_vlan(channel):
     assert [(r.status, r.intended, r.last_error) for r in await _rows(L2PortAssignment)] == [
         ("FAILED", "RELEASED", "build intent gone; pending release")
     ]
+
+
+@pytest.mark.parametrize("channel", ["manual", "tick"])
+async def test_an_l2_retry_with_cabling_down_drives_no_join_and_still_drives_a_leave(channel):
+    va = await _seed_allocation()
+    async with TestSessionLocal() as s:
+        build = L2PortAssignment(
+            reservation_id=uuid.UUID(RES_ID),
+            vlan_assignment_id=va,
+            switch_device_id=uuid.UUID(SW_L2),
+            port="0/0/1",
+            status="FAILED",
+            intended="ACTIVE",
+            attempts=1,
+            last_error="driver timed out",
+        )
+        leave = L2PortAssignment(
+            reservation_id=uuid.UUID(RES_ID),
+            vlan_assignment_id=va,
+            switch_device_id=uuid.UUID(SW_L2),
+            port="0/0/2",
+            status="FAILED",
+            intended="RELEASED",
+            attempts=1,
+            last_error="driver timed out",
+        )
+        s.add_all([build, leave])
+        await s.commit()
+        build_id, leave_id = build.id, leave.id
+    sandbox = _Sandbox()
+    wires = [_wire(DUT1, "eth0", SW_L2, "0/0/1")]
+    await _retry(channel, _reader(wires, always(ProtectedPortsUnavailable("down"))), sandbox)
+    assert [(a, k["port"]) for _d, a, k in sandbox.port_calls()] == [("remove_from_vlan", "0/0/2")]
+    async with TestSessionLocal() as s:
+        kept = await s.get(L2PortAssignment, build_id)
+        left = await s.get(L2PortAssignment, leave_id)
+    assert (kept.status, kept.intended, kept.last_error) == ("FAILED", "ACTIVE", "driver timed out")
+    assert left.status == "RELEASED"

@@ -2734,12 +2734,13 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   (WIRE-RETRY-6) and no `add_to_vlan` is driven. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_wiring_port_decision`, `wiring_protected_port_reason`) \
   Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_refuses_a_cross_connect_on_a_protected_port_and_wires_the_rest`, `test_the_l2_apply_parks_an_add_on_a_protected_port_with_no_driver_call`, `test_the_l2_apply_joins_an_ordinary_port_beside_a_protected_one`, `test_a_retry_refuses_a_cross_connect_on_a_protected_port`, `test_a_retry_drives_a_cross_connect_on_an_ordinary_port`, `test_a_retry_never_adds_a_protected_port_to_a_vlan`)
-- **WIRE-PROT-5.** A retry pass reads the protected ports of a reservation's build rows
-  inside the reservation's build-intent check (WIRE-RETRY-7): when the read fails, no
-  build row of that reservation is driven and each keeps its state, and its release rows
-  are still driven. \
+- **WIRE-PROT-5.** A retry pass reads protected ports inside each reservation's
+  build-intent check (WIRE-RETRY-7), for the switches of its L1 build rows and, on L2,
+  through the membership walk (WIRE-PROT-3): when the read fails, no build row of that
+  reservation is driven and each keeps its state, and its release rows are still
+  driven. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`) \
-  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_retry_with_cabling_down_drives_no_build_and_still_drives_a_release`)
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_retry_with_cabling_down_drives_no_build_and_still_drives_a_release`, `test_an_l2_retry_with_cabling_down_drives_no_join_and_still_drives_a_leave`)
 - **WIRE-PROT-6.** A `disconnect_ports` or `remove_from_vlan` in wiring (the reconcile,
   the terminal teardown, both retry channels, the undo of a lost join) is driven only
   after the gate that finds the wiring-ledger row it undoes (`pair_needs_release`,
