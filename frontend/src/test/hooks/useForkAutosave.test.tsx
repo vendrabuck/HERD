@@ -146,6 +146,27 @@ describe("useForkAutosave", () => {
       expect(putForkCanvasMock).not.toHaveBeenCalled();
     });
 
+    // The stored line is what the draft was last saved with, not a line the editor
+    // just drew: the seed stores an unresolved `pathValid: null` and no hop count,
+    // and an editor-saved fork stores the answer of an earlier load. In both the
+    // answer of this load differs, and still opening live edit writes nothing.
+    it.each([
+      ["the seed's unresolved answer", { ...LINE, pathValid: null }, { pathValid: true, pathHopCount: 3 }],
+      [
+        "a stale stored answer",
+        { ...LINE, pathValid: true, pathHopCount: 2 },
+        { pathValid: false, pathHopCount: 0 },
+      ],
+      ["a stored answer with no hop count", { ...LINE, pathValid: true }, { pathValid: true, pathHopCount: 3 }],
+    ])("a stored line with %s answered on load: no PUT, no flush on unmount", async (_what, stored, answer) => {
+      const { rerender, unmount } = renderWith(withLine(stored));
+      rerender({ canvas: withLine({ ...LINE, ...answer }) });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+      unmount();
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+    });
+
     it("an edit after it sends one PUT carrying the answer", async () => {
       const { rerender } = renderWith(withLine(LINE));
       const answered = withLine({ ...LINE, pathValid: true, pathHopCount: 3 });

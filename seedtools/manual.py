@@ -60,7 +60,7 @@ change because another piece took a device):
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
   "HA failover pair" (the first two AVAILABLE load balancers by name, with an L1 and
-  an L2 edge, and the two sample firewalls, unlinked), and "VPC peering" (the first
+  an L2 edge, and the two sample DUTs, unlinked), and "VPC peering" (the first
   AVAILABLE server). Every pick is among the devices user2 can see (Lab Bravo's on the
   standard seed); the switches, which a non-admin's device listing leaves out
   (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
@@ -81,7 +81,7 @@ change because another piece took a device):
   that shape keeps its plain grey lines, since a marked one is never saved again.
 - `fork-story` (user2, the week rule below): user2 books "HA failover pair", purpose
   FORK_PURPOSE, and live-edits the booking's fork: v1 is the activation snapshot; v2
-  adds an L1 link between the two sample firewalls, whose only path runs through the
+  adds an L1 link between the two sample DUTs, whose only path runs through the
   refusing patch switch, so a real reconcile records that hop FAILED; v3 restores v1
   and adds the link again (v3 carries the restore mark and the FAILED row stays); then
   v2 is restored onto the draft and left unsaved. `fork_steps` reads how far a fork
@@ -707,7 +707,8 @@ PATCH_PORTS = ("0/0/", 8)
 ROUTER_PATTERN = re.compile(r"^[A-Z]+-RTR - ")
 UPLINK_ROUTER_PORT = "eth32"
 L3_UPLINKS = ("eth1", "eth2")
-# The patch switch: each DUT's eth1 lands on one of its ports, and nothing else does.
+# The patch switch: each DUT's eth1 lands on one of its ports, and the sample
+# firewall's eth1 on 0/0/3 (FIREWALL_CABLE); nothing else does.
 PATCH_CABLES = ((DUT_NAMES[0], "eth1", "0/0/1"), (DUT_NAMES[1], "eth1", "0/0/2"))
 # The firewall's one cable, also to the patch switch: a leaf, so it opens no new path
 # between any two other devices, the DUTs included.
@@ -1413,7 +1414,7 @@ def is_fork_marked(row: dict, owner_id: str, topology_id: str) -> bool:
 
 
 def with_failover_edge(canvas: dict, dut_ids: list[str]) -> dict:
-    """`canvas` plus the drill's L1 link between the two sample firewalls' nodes, in
+    """`canvas` plus the drill's L1 link between the two sample DUTs' nodes, in
     the editor's shape (`layer_edge`); refused when either node is missing. An
     existing edge of that id is replaced."""
     nodes = {

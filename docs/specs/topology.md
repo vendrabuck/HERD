@@ -2413,7 +2413,7 @@ reservation's fork opens read-only.
   autosaves. Opening live edit writes nothing: the path answer the editor stores on each
   line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
   edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
-  other field of a line still counts. A PUT sent for an edit carries the whole canvas,
+  other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
   the path answers included. \
   Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
   Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)

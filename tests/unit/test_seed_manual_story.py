@@ -484,8 +484,9 @@ def test_the_device_admin3_searches_for_is_admin1s_with_one_cable_and_free_ports
     assert ("POST", "/cabling/connections") in firewall_writes
 
 
-def test_a_firewall_of_the_sample_name_made_by_another_account_is_refused(
-    populated, monkeypatch, capsys
+@pytest.mark.parametrize("creator", ["admin", None], ids=["another account", "no creator"])
+def test_a_firewall_of_the_sample_name_not_made_by_admin1_is_refused(
+    populated, monkeypatch, capsys, creator
 ):
     stack = populated.clone()
     template = next(t for t in stack.templates.values() if t["name"] == manual.DUT_TEMPLATE_NAME)
@@ -499,7 +500,8 @@ def test_a_firewall_of_the_sample_name_made_by_another_account_is_refused(
             "field_data": {"ip": "192.0.2.205"},
         }
         stack.devices[device["id"]] = device
-        stack.device_creators[device["id"]] = "admin"
+        if creator is not None:
+            stack.device_creators[device["id"]] = creator
         stack.ports[device["id"]] = []
     stack.requests.clear()
     code, _out, err = _run(stack, monkeypatch, only=("sample-gear",))
@@ -509,7 +511,7 @@ def test_a_firewall_of_the_sample_name_made_by_another_account_is_refused(
         "created by admin1, as the sample is; seed-manual changes no device, so remove it "
         "and run again\n"
     )
-    assert stack.device_creators[device["id"]] == "admin"
+    assert stack.device_creators.get(device["id"]) == creator
     assert not [r for r in _writes(stack) if f"/inventory/devices/{device['id']}" in r[1]]
 
 
