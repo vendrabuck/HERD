@@ -85,13 +85,14 @@
         <a class="shot-full" href="assets/shots/admin-health-config/health-badge.png">Open the full-size image</a>
         <!-- shot:admin-health-config/health-badge:end -->
       </div>
-      <p class="shotcap"><b>The health badge on a device page.</b> The state, and the polling cadence beside it.</p>
+      <p class="shotcap"><b>The health badge on a device page.</b> The Health block of the side panel: the state, and the polling cadence beside it.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The health badge.</b> One of four states (below). Every device shows one; a device that has never been polled shows Unknown, and one whose polling stopped after a poll keeps its last result. Hover it for the time of the last poll ("Last polled: ..." in your local time, or "Never polled").</li>
+      <li><b>The health badge.</b> One of four states (below); a device that has never been polled shows Unknown. Hover it for the time of the last poll.</li>
       <li><b>The cadence.</b> "polled every 60s" shows only when the device or its template has an interval.</li>
     </ol>
+    <p>Every device shows a badge, and one whose polling stopped after a poll keeps its last result. The hover text reads "Last polled: ..." in your local time, or "Never polled".</p>
 
     <div class="hd-card" style="margin:18px 0;">
       <table class="hd-table">
@@ -137,16 +138,17 @@
         <a class="shot-full" href="assets/shots/admin-health-config/config-history.png">Open the full-size image</a>
         <!-- shot:admin-health-config/config-history:end -->
       </div>
-      <p class="shotcap"><b>Configuration history</b> on a device page. Every row offers View, Restore, and Apply; no row is marked as the live one.</p>
+      <p class="shotcap"><b>Configuration history</b> on a device page, with two versions ticked for Compare. Every row offers View, Restore, and Apply; no row is marked as the live one.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Compare.</b> Tick exactly two versions, then press Compare: a dialog titled <b>Config diff</b> shows the first one you ticked against the second (see <a href="#diff">Diff &amp; restore</a>). Ticking a third drops the earlier of the two.</li>
-      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b> and pushes the version at once; with a time, it reads <b>Schedule</b> (see <a href="#schedule">Scheduled apply &amp; dry run</a>).</li>
-      <li><b>Restore.</b> Asks "Restore this version?", then creates a new config version copied from the older one, described "Restored from v6" unless a description is given through the API. The new version is a draft: nothing is applied to the device until you apply it. Guarded like topology restore (issue #337): if the device is held by an active reservation (ACTIVE, PENDING_PROVISION, or PENDING) that belongs to someone else, the restore is blocked with a 409. A reservation you own does not block your own restore, and if the reservations service cannot be reached the restore fails closed with a 503 rather than proceeding.</li>
-      <li><b>New version.</b> Opens <b>New config version</b>: <b>Config (JSON)</b> and <b>Description (optional)</b>, then <b>Save</b>. The JSON is checked against the schema of the device's connection type; a Management config holds <code>vlan</code>, <code>ip</code>, <code>hostname</code>, and <code>description</code>.</li>
+      <li><b>Compare.</b> Tick exactly two versions, then press Compare: a dialog titled <b>Config diff</b> shows the first one you ticked against the second (see <a href="#diff">Diff &amp; restore</a>).</li>
+      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b>; with a time, it reads <b>Schedule</b>.</li>
+      <li><b>Restore.</b> Asks "Restore this version?", then creates a new version copied from this one, described "Restored from v1" here. The new version is a draft: nothing reaches the device until you apply it.</li>
+      <li><b>New version.</b> Opens <b>New config version</b>: <b>Config (JSON)</b> and <b>Description (optional)</b>, then <b>Save</b>.</li>
       <li><b>View.</b> Shows that version's config as JSON.</li>
     </ol>
+    <p>Ticking a third version drops the earlier of the two. <b>Apply now</b> pushes the version at once, and <b>Schedule</b> queues it for the time you give (see <a href="#schedule">Scheduled apply &amp; dry run</a>). A restored version is described "Restored from v&lt;N&gt;" unless a description is given through the API. Restore is guarded like topology restore (issue #337): if the device is held by an active reservation (ACTIVE, PENDING_PROVISION, or PENDING) that belongs to someone else, the restore is blocked with a 409. A reservation you own does not block your own restore, and if the reservations service cannot be reached the restore fails closed with a 503 rather than proceeding. A new version's JSON is checked against the schema of the device's connection type; a Management config holds <code>vlan</code>, <code>ip</code>, <code>hostname</code>, and <code>description</code>.</p>
 
     <h2 class="sec" id="diff">What changed</h2>
     <p class="sectitle">Diff &amp; restore</p>
@@ -162,8 +164,12 @@
         <a class="shot-full" href="assets/shots/admin-health-config/config-diff.png">Open the full-size image</a>
         <!-- shot:admin-health-config/config-diff:end -->
       </div>
-      <p class="shotcap"><b>The Config diff dialog's text</b> for v6 ticked first and v7 second.</p>
+      <p class="shotcap"><b>The Config diff dialog</b> for v1 ticked first and v2 second.</p>
     </figure>
+
+    <ol class="legend">
+      <li><b>The diff.</b> Unified-diff text of the two versions' JSON, headed by their version numbers; here the description and the VLAN changed.</li>
+    </ol>
 
     <h2 class="sec" id="schedule">Pushing config on a schedule</h2>
     <p class="sectitle">Scheduled apply &amp; dry run</p>

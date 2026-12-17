@@ -93,9 +93,10 @@
 
     <ol class="legend">
       <li><b>Classify history.</b> The backfill action; see below.</li>
-      <li><b>A category group.</b> Every reservation on this page whose top suggestion is this category, with a count; the page holds 20 rows, so the next page may hold more of the same category.</li>
-      <li><b>A queue row.</b> Purpose text, then owner, dates, and device count, the status and any confirmed category already set (here an owner's own pick that disagrees with the AI), the top-three suggested categories as percentage chips (the model's rationale shows as a tooltip), and the row actions.</li>
+      <li><b>A category group.</b> Every reservation on this page whose top suggestion is this category, with a count.</li>
+      <li><b>A queue row.</b> The purpose, then owner, dates, device count, status, and any confirmed category already set, here an owner's own pick that disagrees with the suggestion. Below them, the top three suggested categories as percentage chips, and the row actions.</li>
     </ol>
+    <p>The page holds 20 rows, so the next page may hold more of the same category. The model's rationale for a suggestion shows as a tooltip on its chips.</p>
 
     <p>A row shows up here only if it has an undismissed suggestion AND either has no confirmed category yet, or has a confirmed category that <em>disagrees</em> with the suggestion's top pick, so an admin can also catch a bad self-classification. A confirmed row that agrees with the AI has nothing left to review and drops out on its own; a dismissed suggestion never resurfaces. The category filter above the list narrows to one suggested category at a time; results page the same way as the other admin tables.</p>
 

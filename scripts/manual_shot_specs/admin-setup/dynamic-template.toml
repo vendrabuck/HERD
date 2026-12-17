@@ -12,6 +12,14 @@ clip = 'div.rounded-lg.border:has(#tmpl-type)'
 viewport = [1280, 1000]
 margin = 24
 
+# The list shows the newest 50 templates first; its type filter is local state, so
+# narrowing it to dynamic templates keeps client-vm on the first page on a stack where
+# later runs added templates.
+[[steps]]
+action = "select"
+selector = 'select:has(> option[value="dynamic"])'
+option = "dynamic"
+
 [[steps]]
 action = "click"
 selector = 'role=link[name="client-vm" s]'
