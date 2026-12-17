@@ -550,7 +550,7 @@ The commit's configuration push for those devices got no answer from execution: 
 
 ### `The AI model did not answer in time; no topology was generated. Retry the request.`
 
-`POST /api/ai/generate` answered 504: a model request took longer than `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), or all of the request's model requests together passed `AI_STRUCTURED_DEADLINE_S` (600 seconds). The model endpoint is stalled or slower than those bounds. Check the endpoint; a slow self-hosted model that honestly needs longer needs both values raised ([ENV_VARS.md](ENV_VARS.md)). Template identity suggestions, recipe drafting, and purpose classification have the same bounds and answer their usual 502 when they run out.
+`POST /api/ai/generate` answered 504: a model request took longer than `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), or all of the request's model requests together passed `AI_STRUCTURED_DEADLINE_S` (600 seconds). The model endpoint is stalled or slower than those bounds. Check the endpoint; a slow self-hosted model that honestly needs longer needs both values raised together, the deadline to at least the per-request value times the requests that must fit ([ENV_VARS.md](ENV_VARS.md)). Template identity suggestions, recipe drafting, and purpose classification have the same bounds and answer their usual 502 when they run out.
 
 ### AI button is missing from the topology editor
 

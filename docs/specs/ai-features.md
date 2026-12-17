@@ -268,10 +268,15 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   `AI classification failed` (AI-PURPOSE-12). A request that ran out reports no tokens;
   what the route's earlier answered requests spent is metered as for any failure
   (AI-QUOTA-5). The assistant's calls are not structured calls and keep their own
-  bounds (AI-TURN-4). The defaults are sized for a slow self-hosted model of about 27B
-  parameters, not for a cloud model (`docs/ENV_VARS.md`). \
-  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`AIClient`, `_structured_request`, `_structured_call`, `STRUCTURED_DEADLINE_TEXT`); `services/ai-orchestrator/app/services/llm_provider.py` (`AICallTimeoutError`); `services/ai-orchestrator/app/config.py` (`Settings`) \
-  Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline.py` (`test_the_defaults_are_three_hundred_and_six_hundred_seconds`, `test_every_structured_request_is_given_the_per_request_timeout`, `test_the_client_reads_both_bounds_from_the_settings`, `test_a_request_is_given_no_more_than_the_time_left_of_the_deadline`, `test_a_stalled_provider_that_ignores_its_timeout_ends_at_the_deadline`, `test_a_stalled_provider_ends_at_the_per_request_timeout`, `test_no_request_is_sent_once_the_deadline_has_passed`, `test_the_deadline_starts_at_the_first_request_not_at_construction`, `test_a_provider_that_answers_within_both_bounds_is_unchanged`); `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`)
+  bounds (AI-TURN-4). The defaults assume a model server that writes about 30 output
+  tokens a second, a speed not measured on any particular server; a slower server needs
+  both values raised together, since each request gets the smaller of the per-request
+  timeout and the time left (`docs/ENV_VARS.md` has the arithmetic). At process start
+  ai-orchestrator logs one warning when `AI_STRUCTURED_DEADLINE_S` is below
+  `AI_STRUCTURED_CALL_TIMEOUT_S` (the deadline is then the real per-request bound); the
+  values are used as set. \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`AIClient`, `_structured_request`, `_structured_call`, `STRUCTURED_DEADLINE_TEXT`); `services/ai-orchestrator/app/services/llm_provider.py` (`AICallTimeoutError`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`); `services/ai-orchestrator/app/main.py` \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline.py` (`test_the_defaults_are_three_hundred_and_six_hundred_seconds`, `test_every_structured_request_is_given_the_per_request_timeout`, `test_the_client_reads_both_bounds_from_the_settings`, `test_a_request_is_given_no_more_than_the_time_left_of_the_deadline`, `test_a_stalled_provider_that_ignores_its_timeout_ends_at_the_deadline`, `test_a_stalled_provider_ends_at_the_per_request_timeout`, `test_no_request_is_sent_once_the_deadline_has_passed`, `test_the_deadline_starts_at_the_first_request_not_at_construction`, `test_a_provider_that_answers_within_both_bounds_is_unchanged`); `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`, `test_a_refusing_model_whose_retry_stalls_still_meters_the_first_auto_reply`); `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_call_stream_past_its_budget_between_events_raises_the_timeout_class`, `test_call_stream_whose_final_message_times_out_raises_the_timeout_class`); `services/ai-orchestrator/tests/test_config.py` (`test_the_defaults_warn_of_nothing`, `test_a_deadline_equal_to_its_request_bound_is_not_warned_of`, `test_a_structured_deadline_below_the_request_timeout_is_warned_of_once`, `test_both_warnings_fire_when_both_deadlines_are_low`, `test_the_startup_calls_the_deadline_check_at_module_level`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -1218,9 +1223,15 @@ route `POST /commit` (body `CommitRequest`); the flow in
   passed first` and is not pushed; a device without a config is `skipped` with no error,
   as before. `<N>` is the setting in its shortest form (`300`). The commit still answers
   200 with every device's result, so the longest it waits on its pushes is that deadline,
-  and on one push `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds (AI-COMMIT-16). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_pushes_end_together_at_the_deadline`, `test_the_deadline_texts_name_the_default_in_whole_seconds`, `test_pushes_inside_the_deadline_are_unchanged`, `test_commit_answers_each_devices_known_outcome_within_the_deadline`)
+  and on one push `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds (AI-COMMIT-16). After the
+  pushes, when the deadline left any device unattempted, one warning
+  `ai_commit_config_not_attempted` logs the reservation id, the count, the device ids,
+  and the deadline, with no configuration and no result text (AI-LOG-6). At process
+  start one warning is logged when `AI_COMMIT_CONFIG_DEADLINE_S` is below
+  `EXECUTION_TIMEOUT_SECONDS` plus 30 (one configure that uses its whole bound is then
+  cut off at the deadline); the value is used as set. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_pushes_end_together_at_the_deadline`, `test_the_deadline_texts_name_the_default_in_whole_seconds`, `test_pushes_inside_the_deadline_are_unchanged`, `test_commit_answers_each_devices_known_outcome_within_the_deadline`, `test_the_devices_the_deadline_left_unattempted_are_logged_by_id_and_count`, `test_nothing_is_logged_as_unattempted_when_every_push_was_tried`); `services/ai-orchestrator/tests/test_config.py` (`test_a_commit_deadline_below_one_push_is_warned_of_once`, `test_the_commit_floor_follows_the_execution_timeout`)
 
 **Out of scope.** The reservation's own create rules, including the second topology
 validation reservations runs (`reservations.md`, RES-TOPO-3). The configure gate's rule

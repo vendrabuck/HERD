@@ -156,3 +156,59 @@ async def test_generate_stops_its_repair_rounds_at_the_deadline(wire_name, monke
     async with AsyncSessionLocal() as db:
         # The first attempt's answer reported 5 input and 5 output tokens.
         assert await usage_repo.get_today_total(db, user_id) == 10
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+async def test_a_refusing_model_whose_retry_stalls_still_meters_the_first_auto_reply(
+    wire_name, monkeypatch
+):
+    """The model refuses the forced tool choice (no tokens reported), answers the first
+    request under auto in prose (5 input and 5 output tokens, no tool call), and the
+    retry stalls and is cut at the per-request timeout. The route answers its 504 and
+    meters the 10 tokens the prose reply spent (AI-GEN-22, AI-QUOTA-5): they reach it
+    only through the tokens the structured call attaches to the error."""
+    settings = config_module.settings
+    monkeypatch.setattr(settings, "ai_structured_call_timeout_s", 0.05)
+    monkeypatch.setattr(settings, "ai_structured_deadline_s", 600.0)
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1000)
+    _tool, route_input, *_ = ROUTES["generate"]
+    wire = WIRES[wire_name](refuses=True, replies=[False], tool_input=route_input)
+    answer = wire._create
+    sent = []
+
+    async def create(**kwargs):
+        sent.append(kwargs)
+        if len(sent) == 3:
+            await asyncio.Event().wait()
+        return await answer(**kwargs)
+
+    wire._create = create
+    provider = wire.provider()
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
+    user_id = uuid.uuid4()
+    token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "role": "user",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        },
+        settings.secret_key,
+        algorithm=settings.algorithm,
+    )
+
+    status, body = await asyncio.wait_for(
+        _post(
+            {
+                "url": "/generate",
+                "data": {"prompt": "a lab"},
+                "headers": {"Authorization": f"Bearer {token}"},
+            }
+        ),
+        SLACK_S + 1,
+    )
+
+    assert (status, body["detail"]) == (504, AI_TIMED_OUT_DETAIL)
+    # The refused forced request, the prose answer under auto, and the stalled retry.
+    assert len(sent) == 3
+    async with AsyncSessionLocal() as db:
+        assert await usage_repo.get_today_total(db, user_id) == 10

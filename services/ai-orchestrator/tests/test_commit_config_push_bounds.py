@@ -274,6 +274,45 @@ async def test_the_pushes_end_together_at_the_deadline(monkeypatch):
     assert elapsed < 0.8 + SLACK_S
 
 
+async def test_the_devices_the_deadline_left_unattempted_are_logged_by_id_and_count(
+    monkeypatch, caplog
+):
+    """A deadline that passes before the third and fourth pushes logs one warning with
+    the count and the two device ids, and nothing of the configuration or of any
+    result text; a device without a config is not counted as left unattempted."""
+    monkeypatch.setattr(config_module.settings, "ai_commit_config_deadline_s", 0.3)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.5)
+        return _success(request)
+
+    async with httpx.AsyncClient() as client:
+        with respx.mock as mock, caplog.at_level("WARNING"):
+            mock.post(f"{EXECUTION_URL}/execute").mock(side_effect=slow)
+            await _apply(
+                client,
+                _req([DEVICE_A, DEVICE_B, DEVICE_C, DEVICE_D], {DEVICE_A, DEVICE_C, DEVICE_D}),
+            )
+
+    [record] = [r for r in caplog.records if r.getMessage() == "ai_commit_config_not_attempted"]
+    assert record.not_attempted_count == 2
+    assert record.device_ids == [DEVICE_C, DEVICE_D]
+    assert record.reservation_id == RESERVATION_ID
+    assert record.deadline_s == 0.3
+    assert "vlan" not in caplog.text
+    assert "configuration limit" not in caplog.text
+
+
+async def test_nothing_is_logged_as_unattempted_when_every_push_was_tried(monkeypatch, caplog):
+    monkeypatch.setattr(config_module.settings, "ai_commit_config_deadline_s", 5.0)
+    async with httpx.AsyncClient() as client:
+        with respx.mock as mock, caplog.at_level("WARNING"):
+            mock.post(f"{EXECUTION_URL}/execute").mock(side_effect=_success)
+            await _apply(client, _req([DEVICE_A, DEVICE_B]))
+
+    assert [r for r in caplog.records if r.getMessage() == "ai_commit_config_not_attempted"] == []
+
+
 def test_the_deadline_texts_name_the_default_in_whole_seconds():
     assert PUSH_DEADLINE_IN_FLIGHT_TEXT.format(deadline=f"{300.0:g}").startswith(
         "no answer from execution before the commit's 300s configuration limit"

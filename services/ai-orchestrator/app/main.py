@@ -28,7 +28,11 @@ from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
 from herd_common.version import add_version_route, service_version
 
-from app.config import settings, warn_if_anthropic_api_key_unused
+from app.config import (
+    settings,
+    warn_if_anthropic_api_key_unused,
+    warn_if_deadlines_below_their_request_bounds,
+)
 from app.database import Base, engine
 from app.routes.commit import router as commit_router
 from app.routes.generate import router as generate_router
@@ -49,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 # Fires once at process startup, not per-request; see app/config.py.
 warn_if_anthropic_api_key_unused()
+warn_if_deadlines_below_their_request_bounds()
 
 
 @asynccontextmanager

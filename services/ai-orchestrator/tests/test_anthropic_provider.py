@@ -5,11 +5,13 @@ parsing in both directions. AIClient orchestration tests live in
 test_ai_client.py.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from app.services.llm_provider import (
+    AICallTimeoutError,
     AIError,
     Message,
     TextBlock,
@@ -399,8 +401,6 @@ async def test_call_raises_aierror_on_timeout():
         )
     assert "exceeded" in str(exc.value).lower()
     # Issue #2034: the class a route can answer a stalled model by (AI-PROV-11).
-    from app.services.llm_provider import AICallTimeoutError
-
     assert type(exc.value) is AICallTimeoutError
     assert str(exc.value) == "AI call exceeded 0.05s"
 
@@ -715,3 +715,57 @@ async def test_call_stream_done_carries_tool_use_for_loop():
     assert done.type == "stream_done"
     assert done.response.stop_reason == "tool_use"
     assert any(isinstance(b, ToolUseBlock) for b in done.response.content)
+
+
+# --- A streamed turn that runs out of time (issue #2034, AI-PROV-11) ---
+
+
+class _SlowStream(_FakeStream):
+    """A stream whose events each arrive after `delay_s`, so the per-event deadline of
+    call_stream sees the clock pass its budget between two events."""
+
+    def __init__(self, events, final_message, delay_s, final_error=None):
+        super().__init__(events, final_message)
+        self._delay_s = delay_s
+        self._final_error = final_error
+
+    async def __aiter__(self):
+        for ev in self._events:
+            await asyncio.sleep(self._delay_s)
+            yield ev
+
+    async def get_final_message(self):
+        if self._final_error is not None:
+            raise self._final_error
+        return self._final
+
+
+def _provider_with_slow_stream(*, delay_s, final_error=None):
+    provider = AnthropicProvider(api_key="sk-ant-fake", model="claude-opus-4-7")
+    stream = _SlowStream(
+        [_stream_text_event("a"), _stream_text_event("b")], None, delay_s, final_error
+    )
+    provider._client = SimpleNamespace(messages=SimpleNamespace(stream=lambda **kwargs: stream))
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_call_stream_past_its_budget_between_events_raises_the_timeout_class():
+    """The per-event wall-clock check: an event that arrives after the budget raises
+    AICallTimeoutError with the fixed text, the same class and text call() raises."""
+    provider = _provider_with_slow_stream(delay_s=0.05)
+    with pytest.raises(AICallTimeoutError) as exc:
+        await _drain(provider, timeout_s=0.01)
+    assert type(exc.value) is AICallTimeoutError
+    assert str(exc.value) == "AI call exceeded 0.01s"
+
+
+@pytest.mark.asyncio
+async def test_call_stream_whose_final_message_times_out_raises_the_timeout_class():
+    """An asyncio.TimeoutError out of the stream (the SDK's own wait) becomes the same
+    AICallTimeoutError, with the budget in its text."""
+    provider = _provider_with_slow_stream(delay_s=0, final_error=asyncio.TimeoutError())
+    with pytest.raises(AICallTimeoutError) as exc:
+        await _drain(provider, timeout_s=5.0)
+    assert type(exc.value) is AICallTimeoutError
+    assert str(exc.value) == "AI call exceeded 5.0s"

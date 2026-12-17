@@ -598,6 +598,7 @@ async def _apply_configs(
     deadline_at = asyncio.get_running_loop().time() + deadline_s
     push_timeout = configure_push_timeout()
     results: list[DeviceConfigResult] = []
+    not_attempted: list[str] = []
     for device in req.devices:
         if not device.config:
             results.append(
@@ -605,6 +606,7 @@ async def _apply_configs(
             )
             continue
         if asyncio.get_running_loop().time() >= deadline_at:
+            not_attempted.append(device.device_id)
             results.append(
                 DeviceConfigResult(
                     role=device.role,
@@ -703,6 +705,18 @@ async def _apply_configs(
                 error=payload.get("error"),
                 run_id=payload.get("id"),
             )
+        )
+    if not_attempted:
+        # Ids and a count only (AI-LOG-6): which devices the deadline left
+        # unconfigured, since the toast gives counts and the results are not kept.
+        logger.warning(
+            "ai_commit_config_not_attempted",
+            extra={
+                "reservation_id": reservation_id,
+                "not_attempted_count": len(not_attempted),
+                "device_ids": not_attempted,
+                "deadline_s": deadline_s,
+            },
         )
     return results
 
