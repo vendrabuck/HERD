@@ -368,7 +368,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   onto another allocation, or recorded `ACTIVE` by another pass's join) nothing is
   written and the retry goes on to its planned removal. Each rule leaves a window on
   the other model (Open defects). The terminal teardown applies the own-number rule
-  alone, to every L2 row it would remove from a number it reads from the row's
+  alone, to every `FAILED` L2 row it would park and remove by the number of the row's
   allocation, both a row that owes a lost join's removal and a FAILED intended-`ACTIVE`
   row it would park (#2081, WIRE-TEARDOWN-6); it never applies the ordinary rule to
   those rows. \
