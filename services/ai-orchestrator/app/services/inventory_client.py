@@ -45,8 +45,9 @@ START_NOW_STATUSES = frozenset({"AVAILABLE"})
 # window that starts just past the grace when the plan is made can be inside it when
 # the user commits, and then a device RESERVED now is refused. The planner judges
 # start-now as if the commit came this long after the plan: a commit within it is never
-# refused for a device's status now; a later one can still be, and the commit relays
-# reservations' 422 naming the devices.
+# refused for the status of a device that was offered while RESERVED; a later one can
+# still be, and a device offered AVAILABLE can still be refused when another booking
+# starts meanwhile. The commit relays reservations' 422 naming the devices.
 START_NOW_REVIEW_MARGIN_SECONDS = 900
 
 # Issue #2016 (AI-GEN-21): the most seconds one summary read, every request of it, may

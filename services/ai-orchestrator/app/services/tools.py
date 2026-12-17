@@ -22,9 +22,10 @@ A result that cannot be masked is withheld, never sent as stored: a tool result
 reaches the model provider and is stored in assistant_messages.content_blocks.
 
 Inline images (issue #2088, AI-TOOL-15): dispatch() takes every template icon
-and every inline image out of a result, of every tool, before it is serialized
-and cut (`without_inline_images`), so an image never fills the char cap and
-costs a record the fields after it.
+and every string value that begins with `data:image/` out of a result, of every
+tool, before it is serialized and cut (`without_inline_images`), so such an image
+never fills the char cap and costs a record the fields after it. An image embedded
+inside a longer string is kept.
 
 Tool input depth (issue #1914, AI-TOOL-14): a tool call with an argument nested
 deeper than `JSON_OBJECT_MAX_DEPTH` levels is refused at dispatch, before any
@@ -98,9 +99,11 @@ NOT_APPLIED_NOTE = (
     "not know what configuration it runs. Any saved versions (saved_versions counts "
     "them) are drafts, not the device's configuration."
 )
-CURRENT_VERSION_UNKNOWN_ERROR = "inventory did not say which configuration version the device runs"
+CURRENT_VERSION_UNKNOWN_ERROR = (
+    "inventory did not say which configuration version was last applied to the device"
+)
 CURRENT_VERSION_GONE_ERROR = (
-    "the configuration version {version_id} the device runs could not be found"
+    "the configuration version {version_id} last applied to the device could not be found"
 )
 
 
@@ -157,12 +160,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "get_device_current_config",
         "description": (
-            "Fetch the configuration the device runs: the version the last "
-            "successful real apply pushed to it (version metadata plus the config "
-            "payload), which is not always the newest saved version. Returns "
-            "has_config false, with saved_versions and a note, when no version "
-            "has ever been applied to the device for real; never treat a saved "
-            "version as the one it runs then. Credential "
+            "Fetch the configuration version the last successful real apply pushed "
+            "to the device (version metadata plus the config payload), which is "
+            "not always the newest saved version; a failed apply, or a change made "
+            "on the device outside HERD, can leave it running something else. "
+            "Returns has_config false, with saved_versions and a note, when no "
+            "version has ever been applied to the device for real; never treat a "
+            "saved version as the one last applied then. Credential "
             "values are replaced with [redacted] before you see them, and "
             "`redacted` says whether anything was; [redacted] is never the real "
             "text, so never copy it into a config_payload. When the payload "
@@ -185,7 +189,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "{items, current_config_version_id, redacted}: version metadata only "
             "(id, version_number, description, author, created_at, "
             "last_apply_run_id), masked like get_device_current_config, and the id "
-            "of the version the device runs (null when none was ever applied). "
+            "of the version the last successful real apply pushed (null when none "
+            "was ever applied). "
             "Useful for reasoning about config drift over time."
         ),
         "input_schema": {
@@ -749,7 +754,8 @@ _INLINE_IMAGE_PREFIX = "data:image/"
 _INLINE_IMAGE_IN_JSON_TEXT = re.compile(r'data:image/(?:[^"\\]|\\.)*', re.IGNORECASE)
 INLINE_IMAGE_MARKER_REFUSAL = (
     f"config_payload contains {INLINE_IMAGE_PLACEHOLDER}, a placeholder from a tool "
-    "result, not the device's real text; leave out every line or key that holds it"
+    "result, not the device's real text; leave out every line or key that holds it, "
+    "and tell the user the image will be missing from the new version"
 )
 
 

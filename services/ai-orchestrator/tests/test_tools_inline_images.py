@@ -342,6 +342,7 @@ async def test_propose_config_change_refuses_a_payload_holding_the_placeholder(m
     assert json.loads(result["content"])["message"] == INLINE_IMAGE_MARKER_REFUSAL
     assert INLINE_IMAGE_MARKER_REFUSAL == (
         "config_payload contains [inline image omitted], a placeholder from a tool "
-        "result, not the device's real text; leave out every line or key that holds it"
+        "result, not the device's real text; leave out every line or key that holds it, "
+        "and tell the user the image will be missing from the new version"
     )
     assert seen == []

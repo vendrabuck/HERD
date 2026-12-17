@@ -165,9 +165,9 @@
         <tbody>
           <tr><td class="name">Device detail</td><td>Fields and metadata for one device. Password fields are stripped before the model ever sees them.</td></tr>
           <tr><td class="name">Device ports</td><td>The device's ports and their template fields (password fields stripped). Not what each is cabled to; that is Find path.</td></tr>
-          <tr><td class="name">Current config</td><td>The config version the device runs, the one the last successful apply pushed to it, and its contents, with who wrote it and when. When no version has been applied yet, the assistant is told so and how many versions are saved, never shown a draft as the running config.</td></tr>
+          <tr><td class="name">Current config</td><td>The config version the last successful apply pushed to the device, and its contents, with who wrote it and when. When no version has been applied yet, the assistant is told so and how many versions are saved, never shown a draft as the running config.</td></tr>
           <tr><td class="name">Config schema</td><td>Which config keys are valid for that device's type.</td></tr>
-          <tr><td class="name">Config history</td><td>Recent config versions (metadata only, newest first) and which of them the device runs.</td></tr>
+          <tr><td class="name">Config history</td><td>Recent config versions (metadata only, newest first) and which of them the last successful apply pushed.</td></tr>
           <tr><td class="name">Find path</td><td>Whether two devices in this reservation can reach each other, and over how many hops.</td></tr>
           <tr><td class="name">Recent executions</td><td>The last driver runs for <em>this</em> reservation; the reservation is pinned server-side, so it can't be redirected at another one.</td></tr>
           <tr><td class="name">Search docs</td><td>Ranked hits from the HERD user manual (and any documentation your admin has added), by keyword.</td></tr>

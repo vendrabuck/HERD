@@ -437,7 +437,7 @@ async def test_get_device_current_config_refuses_a_listing_that_does_not_say(lis
     )
     assert result["is_error"] is True
     assert json.loads(result["content"])["message"] == (
-        "inventory did not say which configuration version the device runs"
+        "inventory did not say which configuration version was last applied to the device"
     )
     assert len(seen) == 1
 
@@ -450,7 +450,8 @@ async def test_get_device_current_config_pointer_to_a_version_that_is_gone():
     )
     assert result["is_error"] is True
     assert json.loads(result["content"])["message"] == (
-        f"the configuration version {OLDER_VERSION_ID} the device runs could not be found"
+        f"the configuration version {OLDER_VERSION_ID} last applied to the device "
+        "could not be found"
     )
 
 
@@ -487,11 +488,13 @@ def test_get_device_current_config_description_matches_the_behavior():
     text = definition["description"]
     assert "latest applied" not in text
     assert text.startswith(
-        "Fetch the configuration the device runs: the version the last successful "
-        "real apply pushed to it (version metadata plus the config payload), which is "
-        "not always the newest saved version. Returns has_config false, with "
-        "saved_versions and a note, when no version has ever been applied to the "
-        "device for real; never treat a saved version as the one it runs then."
+        "Fetch the configuration version the last successful real apply pushed to "
+        "the device (version metadata plus the config payload), which is not always "
+        "the newest saved version; a failed apply, or a change made on the device "
+        "outside HERD, can leave it running something else. Returns has_config "
+        "false, with saved_versions and a note, when no version has ever been "
+        "applied to the device for real; never treat a saved version as the one "
+        "last applied then."
     )
 
 

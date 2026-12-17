@@ -424,10 +424,12 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   own clock at the commit; the margin is the review time the planner allows between
   this read and the commit (issue #2018). A commit made within it after the read never
   finds a window the planner offered `RESERVED` devices for inside the grace, so it is
-  never refused for a device's status now merely because time passed; a commit made
-  later can be, and the commit then relays the create's 422 naming the devices
-  (AI-COMMIT-11). The margin bounds that race and does not remove it: the planner cannot
-  know when the user will commit. Its cost is the other way: a window starting between
+  never refused for the status of a device that was offered while `RESERVED`; a commit
+  made later can be, and the commit then relays the create's 422 naming the devices
+  (AI-COMMIT-11). A device that was `AVAILABLE` when offered can still be refused at any
+  commit inside the grace, because another booking that starts meanwhile sets it
+  `RESERVED`. The margin bounds the race for `RESERVED` devices and does not remove it:
+  the planner cannot know when the user will commit. Its cost is the other way: a window starting between
   the grace and the grace plus the margin is offered only `AVAILABLE` devices, never a
   `RESERVED` one that a quick commit could have booked. A device that is `OFFLINE` or
   `MAINTENANCE` now, or has any other status, is never offered. The count is how many of those reservations'
@@ -1500,11 +1502,14 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   template cannot be read, `field_data` is emptied entirely. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`)
-- **AI-TOOL-5.** `get_device_current_config` answers the configuration the device runs:
-  the version inventory's current-config pointer names, which only a successful real
-  apply moves (`device-configuration.md`, CFG-VER-17), never the newest saved version as
-  such (issue #2070; before, it read the newest version and its description called that
-  the latest applied one). It reads inventory's listing (`limit=1`, a 404 there is the
+- **AI-TOOL-5.** `get_device_current_config` answers the configuration version last
+  applied to the device: the version inventory's current-config pointer names, which
+  only a successful real apply moves (`device-configuration.md`, CFG-VER-17), never the
+  newest saved version as such (issue #2070; before, it read the newest version and its
+  description called that the latest applied one). It is what HERD last pushed
+  successfully, not a guarantee of what the device runs now: a failed apply can leave
+  part of another version on it, and HERD does not see a change made on the device
+  outside HERD. It reads inventory's listing (`limit=1`, a 404 there is the
   tool error `device <id> not found`) for `current_config_version_id` and `total`. A
   null pointer answers `{has_config: false, saved_versions: <total>, note}` with the
   fixed `NOT_APPLIED_NOTE` (`No configuration version has been applied to this device
@@ -1512,19 +1517,20 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (saved_versions counts them) are drafts, not the device's configuration.`), and reads
   no version. A listing that is not an object, that has no pointer, whose pointer is
   neither null nor a UUID, or whose `total` is not a whole number of 0 or more beside a
-  null pointer is the tool error `inventory did not say which configuration version the
-  device runs`, never read as the newest version. Otherwise it reads the version the
-  pointer names; a 404 there is the tool error `the configuration version <id> the
-  device runs could not be found`, and any other failure, inventory unreachable
+  null pointer is the tool error `inventory did not say which configuration version was
+  last applied to the device`, never read as the newest version. Otherwise it reads the version the
+  pointer names; a 404 there is the tool error `the configuration version <id> last
+  applied to the device could not be found`, and any other failure, inventory unreachable
   included, is AI-TOOL-2's `is_error` result. The detail is answered with
   `has_config: true`, masked as AI-TOOL-12 says: the configuration payload and every
   other field of the version (its `description` included), never the payload as
   inventory stores it (issue #1464); a withheld detail takes its metadata from the
   listing's first item only when that item is the same version. The tool's description
   says it answers the version the last successful real apply pushed, which is not
-  always the newest saved one. \
+  always the newest saved one, and that a failed apply or a change made outside HERD
+  can leave the device running something else. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_get_device_current_config`, `_config_version_result`, `_is_uuid_text`, `NOT_APPLIED_NOTE`, `CURRENT_VERSION_UNKNOWN_ERROR`, `CURRENT_VERSION_GONE_ERROR`, `TOOL_DEFINITIONS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_answers_the_applied_version_not_the_newest`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_never_offers_a_saved_version_as_applied`, `test_get_device_current_config_refuses_a_listing_that_does_not_say`, `test_get_device_current_config_pointer_to_a_version_that_is_gone`, `test_get_device_current_config_device_the_user_cannot_see`, `test_get_device_current_config_inventory_unreachable`, `test_get_device_current_config_description_matches_the_behavior`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_answers_the_applied_version_not_the_newest`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_never_offers_a_saved_version_as_applied`, `test_get_device_current_config_refuses_a_listing_that_does_not_say`, `test_get_device_current_config_pointer_to_a_version_that_is_gone`, `test_get_device_current_config_device_the_user_cannot_see`, `test_get_device_current_config_inventory_unreachable`, `test_get_device_current_config_description_matches_the_behavior`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`)
 - **AI-TOOL-6.** `list_device_config_history` takes `limit` 1 to 50, default 10, and
   answers `{items, current_config_version_id, redacted}`: inventory's listing items,
   newest first, each masked as AI-TOOL-12 says, and the id of the version the device
@@ -1585,7 +1591,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `ITEMS_WITHHELD_NOTE`. Nothing is ever passed through unmasked. The other tools relay
   no stored configuration; section 13 lists what each sends and the mask's limits. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_mask_record`, `_mask_items`, `_mark_masked`, `_with_markers`, `_MARKER_KEYS`, `_config_version_result`, `_withheld_version_result`, `REDACTED_NOTE`, `CONFIG_WITHHELD_NOTE`, `ITEMS_WITHHELD_NOTE`); `services/common/herd_common/config_redaction.py` (`redact_config`, `redact_command_text`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_the_shapes_the_review_found_leaking`, `test_run_output_holding_escaped_text_is_masked`, `test_current_config_marker_cannot_be_overwritten_by_the_stored_record`, `test_current_config_markers_are_always_the_tools_own`, `test_run_list_envelope_cannot_set_a_marker`, `test_withheld_version_markers_replace_the_stored_ones`, `test_current_config_withholds_a_payload_that_is_not_an_object`, `test_current_config_withholds_a_detail_that_is_not_an_object`, `test_current_config_withholds_when_masking_the_payload_fails`, `test_current_config_keeps_only_the_id_when_nothing_can_be_masked`, `test_history_leaves_out_an_item_it_cannot_mask`, `test_history_leaves_out_an_item_whose_masking_fails`, `test_run_list_leaves_out_a_row_it_cannot_mask`, `test_run_list_leaves_out_a_row_whose_masking_fails`); `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_no_stored_credential_reaches_the_provider_or_the_stored_conversation`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_the_shapes_the_review_found_leaking`, `test_run_output_holding_escaped_text_is_masked`, `test_current_config_marker_cannot_be_overwritten_by_the_stored_record`, `test_current_config_markers_are_always_the_tools_own`, `test_run_list_envelope_cannot_set_a_marker`, `test_withheld_version_markers_replace_the_stored_ones`, `test_current_config_withholds_a_payload_that_is_not_an_object`, `test_current_config_withholds_a_detail_that_is_not_an_object`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`, `test_current_config_withholds_when_masking_the_payload_fails`, `test_current_config_keeps_only_the_id_when_nothing_can_be_masked`, `test_history_leaves_out_an_item_it_cannot_mask`, `test_history_leaves_out_an_item_whose_masking_fails`, `test_run_list_leaves_out_a_row_it_cannot_mask`, `test_run_list_leaves_out_a_row_whose_masking_fails`); `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_no_stored_credential_reaches_the_provider_or_the_stored_conversation`)
 - **AI-TOOL-13.** A conversation's stored tool results are masked again each time the
   conversation is loaded for a provider call, so a conversation stored before
   AI-TOOL-12 never resends an unmasked configuration or run output (issue #1464). Each
@@ -1639,15 +1645,18 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `RecursionError`) and dispatched as such. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `tool_input_too_deep`, `TOOL_INPUT_MAX_DEPTH`, `tool_input_too_deep_refusal`, `withhold_deep_tool_inputs`, `TOOL_INPUT_WITHHELD_NOTE`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`); `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`); `services/ai-orchestrator/app/services/conversation_repo.py` (`_blocks_to_json`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/ai-orchestrator/tests/test_tool_input_depth.py` (`test_an_input_at_the_bound_reaches_the_handler`, `test_an_input_past_the_bound_is_refused_before_the_scope_check_and_handler`, `test_the_dispatcher_refuses_exactly_the_calls_kept_withheld`, `test_a_deep_input_to_an_unknown_tool_keeps_the_unknown_tool_refusal`, `test_a_deep_input_to_a_disabled_write_tool_is_summarized_as_nothing`, `test_an_input_at_the_bound_is_kept_as_sent`, `test_an_input_past_the_bound_is_kept_as_the_placeholder`, `test_persistence_stores_a_deep_input_as_the_placeholder_and_says_so`, `test_persistence_stores_an_input_at_the_bound_as_sent_without_a_warning`, `test_a_final_reply_holding_a_deep_tool_call_keeps_no_call`, `test_the_forced_closing_reply_holding_a_deep_tool_call_keeps_no_call`); `services/ai-orchestrator/tests/test_assistant_deep_tool_input_route.py` (`test_buffered_route_refuses_a_deep_call_and_stores_the_turn`, `test_buffered_route_runs_a_call_at_the_bound`, `test_streaming_route_refuses_a_deep_call_and_ends_in_done`, `test_a_config_payload_at_the_bound_reaches_inventory_whole`, `test_a_config_payload_past_the_bound_is_refused_with_no_request`, `test_the_stored_turn_replays_to_each_provider`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_arguments_past_the_parsers_depth_limit_are_empty`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_deep_script_is_refused_at_dispatch`); `tests/integration/test_ai_assistant_tools.py` (`test_assistant_refuses_a_tool_call_nested_too_deep_on_the_mock`)
-- **AI-TOOL-15.** No tool result carries a template icon or another inline image to
-  the model (issue #2088). `dispatch` takes them out of every result, of every tool,
+- **AI-TOOL-15.** No tool result carries a template icon, or a string value that is
+  itself an inline image (one that begins with `data:image/`), to the model (issue
+  #2088). `dispatch` takes them out of every result, of every tool,
   before it is serialized and cut at the char cap of AI-TOOL-3, so an icon never costs
   a record the fields after it: every object key `template_icon` (inventory's name
   for a device's and a port's template icon, `INLINE_IMAGE_KEYS`) is left out at any
   depth, and every string value that is an inline image, a `data:image/` URL in any
   case after any leading whitespace, becomes `[inline image omitted]`
   (`INLINE_IMAGE_PLACEHOLDER`) at any depth and under any key, a field's or a
-  configuration's included; text that only mentions such a URL is kept. No tool
+  configuration's included; a string that holds such a URL after other text (a markdown
+  note, an HTML or CSS snippet, prose that mentions it) is kept whole, so the rule does
+  not remove an image embedded in a longer string. No tool
   answers a template record. A stored result is resent without them too
   (`_replayed_without_inline_images`, after AI-TOOL-13's masking): JSON goes through
   the same rule and is written again only when that changed it, and text that is not
@@ -1656,7 +1665,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `propose_config_change` refuses a payload holding the placeholder, before any call,
   with the tool error `config_payload contains [inline image omitted], a placeholder
   from a tool result, not the device's real text; leave out every line or key that
-  holds it` (`INLINE_IMAGE_MARKER_REFUSAL`). Before, `get_device` and
+  holds it, and tell the user the image will be missing from the new version`
+  (`INLINE_IMAGE_MARKER_REFUSAL`). Before, `get_device` and
   `get_device_ports` sent the record whole, and an uploaded icon longer than the cap
   left the device's `field_data` out of the result. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `without_inline_images`, `_is_inline_image`, `_replayed_without_inline_images`, `mask_replayed_tool_result`, `INLINE_IMAGE_KEYS`, `INLINE_IMAGE_PLACEHOLDER`, `INLINE_IMAGE_MARKER_REFUSAL`, `_tool_propose_config_change`) \
