@@ -374,12 +374,21 @@ def park_hold_stamp(
     SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here.
     """
     now = now or datetime.now(timezone.utc)
-    if current is not None:
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        if current > now:
-            return None
+    if claim_is_live(current, now):
+        return None
     return now + budget
+
+
+def claim_is_live(current: datetime | None, now: datetime | None = None) -> bool:
+    """True when `current`, a row's `claimed_until`, is after `now`: another pass holds a
+    live claim on the row. False for a row never claimed (null) and for one whose claim
+    has expired, the rows the `unclaimed` predicate admits. SQLite drops the time zone a
+    Postgres `timestamptz` keeps; both are UTC here."""
+    if current is None:
+        return False
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current > (now or datetime.now(timezone.utc))
 
 
 class ParkHolds:
