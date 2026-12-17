@@ -1,3 +1,8 @@
+// ADR 0019 phase 1: a recorded trunk between two Layer 2 switches may be shared by
+// any number of live reservations; every other cable is exclusive. No page shows or
+// changes it yet.
+export type ConnectionSharing = "exclusive" | "shared";
+
 export interface Connection {
   id: string;
   device_a_id: string;
@@ -6,6 +11,7 @@ export interface Connection {
   port_b: string;
   connection_type: string;
   notes: string | null;
+  sharing: ConnectionSharing;
   created_by: string;
   created_at: string;
   modified_by: string | null;
@@ -50,6 +56,26 @@ export interface ConnectionCreate {
   port_b: string;
   connection_type?: string;
   notes?: string;
+  sharing?: ConnectionSharing;
+}
+
+/**
+ * PATCH /cabling/connections/{id}: change the sharing of the connection's whole
+ * chain. `connection_ids` names the chain as the admin confirmed it (the ids
+ * GET .../sharing-chain answered); another chain is refused with 409.
+ */
+export interface ConnectionUpdate {
+  sharing: ConnectionSharing;
+  connection_ids: string[];
+}
+
+/** GET /cabling/connections/{id}/sharing-chain, admin only. */
+export interface SharingChain {
+  connection_ids: string[];
+  end_device_ids: string[];
+  shareable: boolean;
+  // The 422 body a change to shared would get, or null when the chain is shareable.
+  refusal: Record<string, unknown> | null;
 }
 
 export type BulkConnectionRowStatus = "created" | "rejected";

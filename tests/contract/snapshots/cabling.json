@@ -333,9 +333,11 @@
     },
     "ConnectionUpdate": {
       "properties": {
+        "connection_ids": "array",
         "sharing": "string"
       },
       "required": [
+        "connection_ids",
         "sharing"
       ],
       "type": "object"
