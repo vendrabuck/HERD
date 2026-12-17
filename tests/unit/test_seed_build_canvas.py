@@ -7,7 +7,9 @@ and carried only a thin {"device": {"id": ...}} reference (so the custom
 DeviceNode had no name/topology_type to render).
 """
 
-from seedtools.topologies import build_canvas
+import pytest
+
+from seedtools.topologies import build_canvas, facing_handles, layer_edge
 
 
 def _device(did: str, **overrides) -> dict:
@@ -101,6 +103,55 @@ def test_edges_unchanged_by_node_payload():
             "id": "e0",
             "source": "n0",
             "target": "n1",
-            "data": {"layer": "L3", "isProposal": False},
+            "sourceHandle": "right",
+            "targetHandle": "left",
+            "type": "layerEdge",
+            "data": {"layer": "L3", "pathValid": None},
         }
     ]
+
+
+def _at(x, y, node_id="n"):
+    return {"id": node_id, "position": {"x": x, "y": y}}
+
+
+@pytest.mark.parametrize(
+    ("target", "handles"),
+    [
+        ((300, 120), ("right", "left")),
+        ((-300, 120), ("left", "right")),
+        ((10, 200), ("bottom", "top")),
+        ((10, -200), ("top", "bottom")),
+        ((150, 150), ("bottom", "top")),
+        ((-150, -150), ("top", "bottom")),
+        ((0, 0), ("bottom", "top")),
+    ],
+    ids=["right", "left", "below", "above", "diagonal down", "diagonal up", "same place"],
+)
+def test_a_line_leaves_each_node_on_the_side_facing_the_other(target, handles):
+    # The editor's facingHandles (frontend/src/lib/canvasConnect.ts): a larger
+    # horizontal distance picks right and left, otherwise (a tie included) bottom and top.
+    assert facing_handles(_at(0, 0), _at(*target)) == handles
+
+
+@pytest.mark.parametrize(
+    "position",
+    [None, "1,2", {"x": 1}, {"x": "1", "y": 2}, {"x": True, "y": 2}, {"x": float("nan"), "y": 2}],
+    ids=["none", "text", "no y", "text x", "boolean x", "not finite"],
+)
+def test_a_position_the_editor_cannot_draw_reads_as_the_origin(position):
+    assert facing_handles({"position": position}, _at(-50, 0)) == ("left", "right")
+    assert facing_handles({"position": position}, _at(0, 50)) == ("bottom", "top")
+
+
+def test_a_line_is_what_the_editor_writes_for_a_drawn_line():
+    edge = layer_edge("e9", _at(0, 300, "n2"), _at(0, 0, "n7"), "L1")
+    assert edge == {
+        "id": "e9",
+        "source": "n2",
+        "target": "n7",
+        "sourceHandle": "top",
+        "targetHandle": "bottom",
+        "type": "layerEdge",
+        "data": {"layer": "L1", "pathValid": None},
+    }

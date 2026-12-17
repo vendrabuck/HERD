@@ -26,10 +26,27 @@ export interface ForkAutosaveController {
   flush: () => void;
 }
 
+// What the editor writes onto a line by itself after every load, never from a
+// user's edit: the page's pathfind effect stores each line's fresh path answer
+// (`updateEdgePathStatuses` in the topology store). A line's other data is set
+// when the line is drawn or edited.
+const EDGE_COMPUTED_FIELDS = ["pathValid", "pathHopCount"] as const;
+
+function edgeContentData(data: unknown): unknown {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return data;
+  if (!EDGE_COMPUTED_FIELDS.some((key) => key in data)) return data;
+  const { pathValid: _pathValid, pathHopCount: _pathHopCount, ...rest } = data as Record<string, unknown>;
+  return rest;
+}
+
 // A content-only signature of the canvas: the fields that define the wiring,
 // stripped of React Flow's transient per-render churn (selection, drag flags,
-// measured dimensions). Two canvases with the same signature are the same draft,
-// so pure selection/hover activity never triggers a spurious draft PUT.
+// measured dimensions) and of the path answer the editor stores on each line
+// after loading (EDGE_COMPUTED_FIELDS). Two canvases with the same signature are
+// the same draft, so selection, hover, and the pathfind answer that lands after
+// live edit opens never trigger a draft PUT: opening live edit writes nothing.
+// A PUT sent for a real edit still carries the canvas whole, path answers
+// included.
 function canvasSignature(canvas: CanvasData): string {
   const nodes = (canvas.nodes ?? []).map((n) => ({
     id: n.id,
@@ -44,7 +61,7 @@ function canvasSignature(canvas: CanvasData): string {
     sourceHandle: e.sourceHandle ?? null,
     targetHandle: e.targetHandle ?? null,
     type: e.type,
-    data: e.data,
+    data: edgeContentData(e.data),
   }));
   return JSON.stringify({ nodes, edges, selectedEdgeLayer: canvas.selectedEdgeLayer });
 }
