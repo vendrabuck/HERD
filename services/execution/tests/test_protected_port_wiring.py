@@ -261,6 +261,28 @@ async def test_the_pass_reads_protected_ports_once_before_any_driver_call():
     assert set(reads[0]) == {DUT1, DUT2, SW_L2}
 
 
+async def test_a_carried_delta_pass_reads_its_built_wires_in_the_same_one_read():
+    """WIRE-PROT-1: a carried-delta pass prefetches the devices of the intended set AND
+    of the delta's built wires in one read, so the L1 apply finds the built switch in
+    the reader's cache. Here the built hop's switch is not in the intended set."""
+    async with TestSessionLocal() as s:
+        s.add(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), last_applied_fork_version=1))
+        await s.commit()
+    intended = [_wire(DUT3, "eth0", SW_L2, "0/0/1")]
+    sandbox = _Sandbox()
+    reader = _reader(intended)
+    with _stack(sandbox):
+        await handle_wiring_changed(
+            {"reservation_id": RES_ID, "fork_version": 2, "released": [], "built": L1_WIRES},
+            _sessions(),
+            reader=reader,
+        )
+    reads = reader.reads_of("protected_ports")
+    assert len(reads) == 1, reads
+    assert set(reads[0]) == {DUT3, SW_L2, DUT1, SW_L1, DUT2}
+    assert (SW_L1, "connect_ports", {"port_a": "1/1", "port_b": "1/2"}) in sandbox.port_calls()
+
+
 @pytest.mark.parametrize(
     "answer",
     [ProtectedPortsUnavailable("down"), TransientUpstreamError("timeout")],
