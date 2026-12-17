@@ -35,9 +35,9 @@ and the upload settings set to values no default has. For each built app:
   route that legitimately takes a large JSON body adds `LARGE_JSON_BODY_BYTES`, a sized
   route exactly the `schema_body_estimate` of its own schema (checked against the
   estimate), a forward route `FORWARD_ENVELOPE_BYTES`, and a forward route whose sender
-  admitted the body through a large-JSON route both. No JSON table names a form route. Every route that
-  takes a form body (any `File(...)` or `Form(...)` parameter, as FastAPI decides it:
-  `body_field.field_info` is a `params.Form`) is marked, unless it is named in
+  admitted the body through a large-JSON route both. No JSON table names a form route.
+  Every route that takes a form body (any `File(...)` or `Form(...)` parameter, as
+  FastAPI decides it: `body_field.field_info` is a `params.Form`) is marked, unless it is named in
   `FORM_EXEMPT` with a reason (none today: no HERD route takes a small form); a
   marked upload route that takes no form is one of `JSON_UPLOAD_ROUTES` (a JSON body
   that carries a file as base64). The upload bytes follow the settings the routes

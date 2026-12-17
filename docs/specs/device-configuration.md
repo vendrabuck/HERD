@@ -1590,29 +1590,37 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   a disconnect or a VLAN removal with the same key and the message `A port this action
   names is protected: it is an end of a shared connection, and HERD removes it from a
   cross-connect or a VLAN only to undo its own wiring, never from a manual run or a run
-  retry.` The ports judged are every `port`, `port_a`, and `port_b` the driver would
-  receive, the body's `port_a` and `port_b` merged under `method_kwargs`. The answers are
-  fixed text, never a port name or an action the caller sent. A port action naming no
-  protected port runs as before, and an action that is not a port action reads nothing
-  from cabling. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_assert_ports_unprotected`, `PROTECTED_PORT_BUILD_DETAIL`, `PROTECTED_PORT_UNDO_DETAIL`); `services/execution/app/services/protected_ports.py` (`clear_port_operation`, `named_ports`) \
-  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_a_build_on_a_protected_port_is_refused_409`, `test_a_removal_on_a_protected_port_is_refused_409`, `test_an_ordinary_port_runs_as_before`, `test_an_action_that_is_not_a_port_action_reads_nothing`, `test_a_run_retry_on_a_protected_port_is_refused_409`, `test_a_run_retry_on_an_ordinary_port_runs`); `services/execution/tests/test_protected_port_call_sites.py` (`test_the_manual_choke_writes_no_run_and_loads_no_driver_for_a_protected_port`, `test_run_driver_action_asks_for_the_decision_before_the_run_row`, `test_drive_run_is_reached_only_from_run_driver_action`)
+  retry.` The device's protected ports are read first (CFG-EXEC-21), then the ports
+  judged: every `port`, `port_a`, and `port_b` the driver would receive, the body's
+  `port_a` and `port_b` merged under `method_kwargs`. A name matches a protected port
+  when the two are equal once surrounding spaces are dropped and case is folded, so
+  `ETH1` and ` eth1` match `eth1`; a vendor alias (`Et1` for `eth1`), a range
+  (`eth1-2`), or a list inside one string is not recognized, and such a call runs. A dry
+  run is judged the same way. The answers are fixed text, never a port name or an
+  action the caller sent. A port action naming no protected port runs as before, and an
+  action that is not a port action reads nothing from cabling. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_assert_ports_unprotected`, `PROTECTED_PORT_BUILD_DETAIL`, `PROTECTED_PORT_UNDO_DETAIL`); `services/execution/app/services/protected_ports.py` (`clear_port_operation`, `named_ports`, `port_name_key`) \
+  Pinned by: `services/execution/tests/test_protected_ports.py` (`test_a_protected_port_is_matched_without_regard_to_case_or_spaces`, `test_the_protected_set_is_matched_without_regard_to_case_too`, `test_an_alias_a_range_or_a_list_is_not_recognized`); `services/execution/tests/test_protected_port_manual.py` (`test_a_build_on_a_protected_port_is_refused_409`, `test_a_removal_on_a_protected_port_is_refused_409`, `test_a_protected_port_is_matched_without_regard_to_case_or_spaces`, `test_a_vendor_alias_of_a_protected_port_is_not_recognized`, `test_a_dry_run_on_a_protected_port_is_refused_409`, `test_an_ordinary_port_runs_as_before`, `test_an_action_that_is_not_a_port_action_reads_nothing`, `test_a_run_retry_on_a_protected_port_is_refused_409`, `test_a_run_retry_on_an_ordinary_port_runs`); `services/execution/tests/test_protected_port_call_sites.py` (`test_the_manual_choke_writes_no_run_and_loads_no_driver_for_a_protected_port`, `test_run_driver_action_asks_for_the_decision_before_the_run_row`, `test_drive_run_is_reached_only_from_run_driver_action`)
 - **CFG-EXEC-20.** A port action whose arguments name a port other than as a string under
   `port`, `port_a`, or `port_b`, or hold a key other than those three, `vlan_id`, and
-  `tag`, is refused 422 `A port action names its ports only as port, port_a, or port_b,
-  each a string, beside vlan_id and tag; these arguments cannot be checked for protected
-  ports, so nothing was run` before cabling is read, a run row is written, or a driver is
-  loaded. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL`); `services/execution/app/services/protected_ports.py` (`named_ports`, `OTHER_PORT_ACTION_KEYS`) \
-  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_arguments_the_check_cannot_read_are_422`); `services/execution/tests/test_protected_ports.py` (`test_named_ports_cannot_judge_a_port_outside_the_contract`)
+  `tag`, cannot be checked: on a device with at least one protected port it is refused
+  422 `This device has a protected port, so a port action on it must name its ports only
+  as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments
+  cannot be checked for protected ports, so nothing was run` after the read and before a
+  run row is written or a driver is loaded. On a device with no protected port it runs
+  with its arguments as they are, as it did before the check existed, since no naming
+  can reach a protected port the device does not have. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL`); `services/execution/app/services/protected_ports.py` (`named_ports`, `OTHER_PORT_ACTION_KEYS`, `clear_port_operation`, `PortClearance`) \
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_arguments_the_check_cannot_read_are_422_on_a_device_with_a_protected_port`, `test_any_arguments_pass_on_a_device_with_no_protected_port`, `test_arguments_the_check_cannot_read_are_503_when_cabling_gives_no_answer`); `services/execution/tests/test_protected_ports.py` (`test_named_ports_cannot_judge_a_port_outside_the_contract`, `test_ports_that_cannot_be_judged_are_refused_on_a_device_with_a_protected_port`, `test_ports_that_cannot_be_judged_are_cleared_on_a_device_with_none`, `test_ports_that_cannot_be_judged_need_the_read`)
 - **CFG-EXEC-21.** The protected-port read of CFG-EXEC-19 is one
   `GET /internal/protected-ports` to cabling for the device and fails closed: a
   transport error, any status but 200 (a 404 included), or a body that does not hold
   exactly one entry for the device answers 503 `Could not read the device's protected
-  ports from cabling; nothing was run. Retry the request.`, a removal too, with no run
-  row and no driver load (ADR 0019, BB-PROT-5). \
+  ports from cabling; nothing was run. Retry the request.`, a removal and a call whose
+  arguments cannot be checked too, with no run row and no driver load (ADR 0019,
+  BB-PROT-5). \
   Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PROTECTED_PORTS_UNAVAILABLE_DETAIL`); `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `ProtectedPortsUnavailable`) \
-  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_no_answer_from_cabling_is_503_with_nothing_run`, `test_a_removal_is_503_too_when_cabling_gives_no_answer`, `test_a_run_retry_is_503_when_cabling_gives_no_answer`)
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_no_answer_from_cabling_is_503_with_nothing_run`, `test_a_removal_is_503_too_when_cabling_gives_no_answer`, `test_arguments_the_check_cannot_read_are_503_when_cabling_gives_no_answer`, `test_a_run_retry_is_503_when_cabling_gives_no_answer`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -2810,7 +2818,7 @@ status.
 | 422 | `reservation_id must reference a reservation you own that includes this device`, `reservation_id must reference a reservation that includes this device` (an admin) | a `POST /execute` naming a reservation that fails CFG-EXEC-3 | CFG-EXEC-3 |
 | 422 | `this driver does not advertise dry-run support; refuse to fire a dry-run that would hit the wire` | a dry-run schedule for a driver without dry-run support | CFG-JOB-6 |
 | 422 | `internal execute is restricted to action='configure'` | `POST /execute/internal` of another action | CFG-EXEC-6 |
-| 422 | `A port action names its ports only as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments cannot be checked for protected ports, so nothing was run` | a port action whose arguments the protected-port check cannot read | CFG-EXEC-20 |
+| 422 | `This device has a protected port, so a port action on it must name its ports only as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments cannot be checked for protected ports, so nothing was run` | a port action whose arguments the protected-port check cannot read, on a device with at least one protected port | CFG-EXEC-20 |
 | 422 | validation list, one item of type `string_too_long` | a `POST /execute` or `POST /execute/internal` whose `action` is past 50 characters or whose `port_a` or `port_b` is past 255 | CFG-EXEC-16 |
 | 422 | validation list, one item of type `json_too_deep` | a `POST /execute` or `POST /execute/internal` whose `method_kwargs` nests deeper than 63 levels | CFG-EXEC-18 |
 | 422 | `Only the Hypervisor connection type is supported for package validation`; `package_b64 is not valid base64`; `package exceeds the <N> byte validation limit`; `package is empty` | a validation request the route refuses | CFG-VAL-1, CFG-VAL-2 |

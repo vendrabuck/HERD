@@ -19,8 +19,8 @@ alias made with `getattr` or an import under another name is not seen; it judges
 call's action only when the action is a string literal at the call; it sees a clearance
 built only by a call named `PortClearance`, so a copy made with `dataclasses.replace` or
 `copy` is not seen (the table half catches such a copy made inside
-`_run_driver_with_retry`, but neither half catches one made in a caller); and it orders the manual choke's calls by
-source position, not by control flow.
+`_run_driver_with_retry`, but neither half catches one made in a caller); and it orders
+the manual choke's calls by source position, not by control flow.
 """
 
 import ast

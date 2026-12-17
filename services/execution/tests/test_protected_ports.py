@@ -173,7 +173,10 @@ def test_the_protected_set_is_matched_without_regard_to_case_too():
 def test_an_alias_a_range_or_a_list_is_not_recognized(spelling):
     # The stated limit (CFG-EXEC-19): only case and surrounding spaces are ignored.
     decision = clear_port_operation(
-        "add_to_vlan", SW, (spelling,), protected=ProtectedPorts({SW: ("trunk1", "eth1")}),
+        "add_to_vlan",
+        SW,
+        (spelling,),
+        protected=ProtectedPorts({SW: ("trunk1", "eth1")}),
         ledger_undo=False,
     )
     assert isinstance(decision, PortClearance)

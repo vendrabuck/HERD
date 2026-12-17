@@ -2708,14 +2708,22 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   layers below find them in the reader's memo, so a pass sends one request per 100
   devices. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_wire_device_ids`); `services/execution/app/services/wiring/upstream.py` (`get_protected_ports`, `PROTECTED_PORTS_BATCH`) \
-  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_reads_protected_ports_once_before_any_driver_call`, `test_the_membership_walk_reads_protected_ports_once_for_its_switches`); `services/execution/tests/test_protected_ports.py` (`test_a_large_set_is_read_in_batches_of_one_hundred`, `test_the_reader_reads_each_device_once_and_covers_exactly_the_asked_set`)
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_reads_protected_ports_once_before_any_driver_call`, `test_a_carried_delta_pass_reads_its_built_wires_in_the_same_one_read`, `test_the_membership_walk_reads_protected_ports_once_for_its_switches`); `services/execution/tests/test_protected_ports.py` (`test_a_large_set_is_read_in_batches_of_one_hundred`, `test_the_reader_reads_each_device_once_and_covers_exactly_the_asked_set`)
 - **WIRE-PROT-2.** The read fails closed: a transport error, any status but 200 (a 404
   included, so a cabling without the route defers wiring), or a body that does not hold
   exactly one entry, with a list of string port names, for each device asked raises
   `ProtectedPortsUnavailable`, a `TransientUpstreamError`. The wiring_changed event is
   nacked with nothing driven, written, or stamped, and no live row is released: an
-  unanswered read is never taken as "nothing protected" nor as "protected". A failed
-  read is not remembered. \
+  unanswered read is never taken as "nothing protected" nor as "protected". The pass's
+  removals wait with its builds: they come from the fork's intended set, which cabling
+  answers too, not from the ledger alone, so a pass whose fork read cabling answers but
+  whose protected-port read it does not (a cabling older than the route, or the route
+  failing) removes nothing either. The event is delivered again after 1, 5, 15, and 60
+  seconds and dead-lettered at the fifth delivery (WIRE-CONSUME-10, WIRE-CONSUME-11);
+  after that the next pass of the reservation (a save, or a version gap that forces a
+  full reconcile) or a replay of the dead letter applies it. The terminal teardown never
+  reads, so an ending reservation's removals never wait (WIRE-PROT-6). A failed read is
+  not remembered. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `_protected_ports_body`, `ProtectedPortsUnavailable`, `get_protected_ports`) \
   Pinned by: `services/execution/tests/test_protected_ports.py` (`test_any_status_but_200_fails_closed`, `test_a_transport_error_fails_closed`, `test_a_body_that_does_not_match_the_contract_fails_closed`, `test_one_failed_batch_fails_the_whole_read`, `test_the_reader_fails_closed_on_an_answer_missing_a_device`, `test_the_reader_remembers_nothing_from_a_failed_read`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_cabling_outage_defers_the_pass_before_any_driver_call`, `test_a_cabling_outage_releases_nothing_that_is_live`, `test_the_membership_walk_fails_closed_when_cabling_gives_no_answer`)
 - **WIRE-PROT-3.** A protected port is never a VLAN member of a reservation, whatever
@@ -2723,17 +2731,31 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   no join is planned for it, while an ordinary port beside it joins as before. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_derive_l2_memberships`, `_wiring_port_decision`) \
   Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_protected_port_is_never_a_member_whatever_is_at_the_far_end`, `test_the_pass_never_adds_a_protected_port_to_the_vlan`)
-- **WIRE-PROT-4.** In the L1 and L2 applies (the reconcile and both retry channels), a
-  build, `connect_ports` or `add_to_vlan`, that names a protected port is recorded FAILED
-  intended `ACTIVE`, attempts 0, with the reason `recorded hop unresolvable: port <port>
-  of <switch, or L2 switch> <switch id> is protected`, before any switch is read or
-  driver loaded, and is not driven; a switch left with nothing to do loads no driver.
-  The other builds go ahead. The reason starts with `WIRING_UNRESOLVABLE_REASON`, so no
-  retry channel drives the row (WIRE-RETRY-4). In the L2 retry channel a FAILED join on a
-  protected port is no longer an intended member (WIRE-PROT-3), so it is parked stale
-  (WIRE-RETRY-6) and no `add_to_vlan` is driven. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_wiring_port_decision`, `wiring_protected_port_reason`) \
-  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_refuses_a_cross_connect_on_a_protected_port_and_wires_the_rest`, `test_the_l2_apply_parks_an_add_on_a_protected_port_with_no_driver_call`, `test_the_l2_apply_joins_an_ordinary_port_beside_a_protected_one`, `test_a_retry_refuses_a_cross_connect_on_a_protected_port`, `test_a_retry_drives_a_cross_connect_on_an_ordinary_port`, `test_a_retry_never_adds_a_protected_port_to_a_vlan`)
+- **WIRE-PROT-4.** In the L1 apply (the reconcile and both retry channels), a
+  `connect_ports` that names a protected port is not driven: before any
+  switch is read or driver loaded it is dropped, and recorded FAILED intended `ACTIVE`,
+  attempts 0, with the reason `recorded hop unresolvable: port <port> of switch <switch
+  id> is protected`, unless its key already has a live row that still owes an undo, which
+  is left exactly as it was: an `ACTIVE` row, a row intended `RELEASED`, or a FAILED
+  intended-`ACTIVE` row with a retryable reason (a connect that may have landed). Such a
+  row stays the teardown's (WIRE-TEARDOWN-6) or the release channels' to undo; the
+  refusal writes over only a FAILED intended-`ACTIVE` row with a pinned reason, a build
+  that never reached a driver. The other builds go ahead, and a switch left with nothing
+  to do loads no driver. The reason starts with `WIRING_UNRESOLVABLE_REASON`, so no
+  retry channel drives the row (WIRE-RETRY-4), and neither the teardown nor a later save's
+  stale settlement takes a pinned row (WIRE-STALE-1), so it stays FAILED and the
+  unreleased-ports read reports its port held (WIRE-PROT-8). In phase 1 this cannot happen:
+  cabling refuses to share a Layer 1 channel, so no Layer 1 switch port is protected.
+  On L2 no caller plans a join on a protected port (WIRE-PROT-3); the L2 apply refuses
+  one if it is handed one, under the same rule and with the reason `... of L2 switch
+  <switch id> is protected`, as a second line of defence. In the L2 retry channel a
+  FAILED join on a protected port is no longer an intended member, so it is parked stale
+  (`build intent gone; pending release`, WIRE-RETRY-6), and a later release-direction
+  pass drives its `remove_from_vlan` as a ledger undo (WIRE-PROT-6). A protected port
+  therefore has no L2 row of its own, and the Wiring tab shows no membership for it and
+  no reason why, as it shows none for a trunk between two Layer 2 switches. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_wiring_port_decision`, `wiring_protected_port_reason`, `_refusal_leaves_row`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_refuses_a_cross_connect_on_a_protected_port_and_wires_the_rest`, `test_the_l2_apply_parks_an_add_on_a_protected_port_with_no_driver_call`, `test_the_l2_apply_joins_an_ordinary_port_beside_a_protected_one`, `test_a_retry_refuses_a_cross_connect_on_a_protected_port_and_the_teardown_undoes_it`, `test_an_l1_refusal_leaves_a_row_that_still_owes_an_undo`, `test_an_l2_refusal_leaves_a_row_that_still_owes_an_undo`, `test_a_retry_drives_a_cross_connect_on_an_ordinary_port`, `test_a_retry_never_adds_a_protected_port_to_a_vlan`)
 - **WIRE-PROT-5.** A retry pass reads protected ports inside each reservation's
   build-intent check (WIRE-RETRY-7), for the switches of its L1 build rows and, on L2,
   through the membership walk (WIRE-PROT-3): when the read fails, no build row of that
@@ -2742,11 +2764,14 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`) \
   Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_retry_with_cabling_down_drives_no_build_and_still_drives_a_release`, `test_an_l2_retry_with_cabling_down_drives_no_join_and_still_drives_a_leave`)
 - **WIRE-PROT-6.** A `disconnect_ports` or `remove_from_vlan` in wiring (the reconcile,
-  the terminal teardown, both retry channels, the undo of a lost join) is driven only
-  after the gate that finds the wiring-ledger row it undoes (`pair_needs_release`,
-  `membership_needs_remove`, or the lost join's own row), with a ledger-undo clearance;
-  it needs no protected-port read, so it is driven on a protected port and during a
-  cabling outage (BB-PROT-4). \
+  the terminal teardown, both retry channels, the admin re-drive, the undo of a lost
+  join) is driven only after the gate that finds the wiring-ledger row it undoes
+  (`pair_needs_release`, `membership_needs_remove`, or the lost join's own row), with a
+  ledger-undo clearance, and needs no protected-port read of its own, so it is driven on
+  a protected port (BB-PROT-4). The terminal teardown, both retry channels, the admin
+  re-drive, and the lost-join undo also drive it during a cabling outage; a
+  wiring_changed pass does not, since its up-front read fails first and its removals
+  wait with the rest of the pass (WIRE-PROT-2). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_undo_lost_join`, `_wiring_undo_clearance`) \
   Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_disconnect_undoing_a_ledger_row_is_driven_on_a_protected_port`, `test_a_vlan_removal_undoing_a_ledger_row_is_driven_on_a_protected_port`); `services/execution/tests/test_protected_port_call_sites.py` (`test_only_the_wiring_applies_ask_for_a_ledger_undo_clearance`)
 - **WIRE-PROT-7.** `_run_driver_with_retry` starts no driver child, and installs no
@@ -2781,6 +2806,18 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
 Protection covers the four port actions only: a `configure` that changes a protected
 port's settings, and Layer 3 routes on a protected interface (ADR 0019 phase 6), are not
 checked.
+
+**Known window.** A pass reads protected ports once, and a retry tick once a
+reservation, and drives from that answer for as long as the pass runs; a ledger row is
+written only after the driver confirms. Cabling asks for unreleased rows before it
+makes a chain shared, and does not look at the forks that route through the chain. So a
+chain an admin makes shared while a pass that read it as not shared is still running
+can be passed: that pass may still join a port of the chain to a VLAN, and since the
+join is then HERD's own row, the teardown's ledger undo later removes that VLAN from the
+port, which on a trunk drops it from the backbone. The reverse change is harmless: a
+port that stops being shared mid-pass joins nothing until the next pass. Closing the
+window is cabling's: refuse to make a chain shared while an active fork's wire names
+one of its ports, under the same keys a fork save takes (BB-PATH-6).
 
 ## 9. Errors
 

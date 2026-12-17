@@ -167,6 +167,14 @@ async def test_a_removal_on_a_protected_port_is_refused_409(client, cabling, dri
     driver.load.assert_not_called()
 
 
+async def test_a_dry_run_on_a_protected_port_is_refused_409(client, cabling, driver):
+    resp = await _execute(client, "connect_ports", port_a=TRUNK, port_b="eth1", dry_run=True)
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": PROTECTED_PORT_BUILD_DETAIL}
+    assert await _runs() == []
+    assert driver.sandbox == []
+
+
 @pytest.mark.parametrize("action, body", [*BUILDS, *UNDOS])
 async def test_an_ordinary_port_runs_as_before(client, cabling, driver, action, body):
     cabling.answer = ("eth99",)
