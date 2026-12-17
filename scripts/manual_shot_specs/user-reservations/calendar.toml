@@ -9,7 +9,10 @@ alt = "The reservation calendar on its Week view: the My Reservations and Calend
 user = "user2"
 route = "/reservations/calendar"
 clip = 'div:has(> div > a[href="/reservations"])'
-viewport = [1440, 1400]
+# Tall on purpose: the clip is the page body, which grows by about 40 CSS px per device
+# row, and a stack the nightly's tests left busy (FAILED rows in the current week) has
+# more rows than the capture stack; the image is the clip's size, not the viewport's.
+viewport = [1440, 2600]
 margin = [16, 0, 0, 0]
 # Chrome only: the header strip above the page is hidden, so the top margin shows
 # the page background.

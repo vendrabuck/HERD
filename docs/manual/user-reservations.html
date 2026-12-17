@@ -95,7 +95,7 @@
       <li><b>Calendar.</b> Everyone's bookings on a timeline; use it to <a href="#calendar">find a free window</a> before you book.</li>
       <li><b>Status badge.</b> The colour tells you where the reservation is in its life; the full key is <a href="#status">just below</a>.</li>
       <li><b>The checkbox column.</b> Tick rows to act on several at once. The header checkbox selects every row on the current page.</li>
-      <li><b>The selection bar.</b> Appears once a row is ticked, with <b>Cancel selected</b>, <b>Release selected</b>, and <b>Clear selection</b>. A button that no ticked row qualifies for is disabled, with a note beside it that says why.</li>
+      <li><b>The selection bar.</b> Appears once a row is ticked, with the count of ticked rows ("2 selected"), <b>Cancel selected</b>, <b>Release selected</b>, and <b>Clear selection</b>. A button that no ticked row qualifies for is disabled, with a note beside it that says why.</li>
       <li data-not-pictured="admin only"><span class="badge not-pictured">not pictured</span> <b>All reservations</b> <span class="badge admin-only">admin only</span>. A checkbox at the bottom of the filter panel that switches the list from your own bookings to everyone's.</li>
       <li><b>Sortable headings.</b> <b>Owner</b>, <b>Status</b>, <b>Period</b>, and <b>Purpose</b> sort the list. The first click sorts ascending, the second descending, and the third returns to the default order, newest created first.</li>
       <li><b>The filter panel.</b> <b>Search reservations</b>, then the <b>Status</b>, <b>Category</b>, and <b>Period</b> filters. They combine with each other and with the sort.</li>
@@ -127,7 +127,7 @@
           <span class="shot-pin" style="left:13.91%;top:39.33%;width:72.19%;height:5.56%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
           <span class="shot-pin" style="left:13.91%;top:66.81%;width:72.19%;height:5.56%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
           <span class="shot-pin" style="left:13.91%;top:78.22%;width:72.19%;height:5.26%" data-anno="5" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:74.53%;top:86.99%;width:11.57%;height:5.26%" data-anno="6" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:74.53%;top:86.99%;width:11.57%;height:5.26%" data-anno="6" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/user-reservations/create-form.png">Open the full-size image</a>
         <!-- shot:user-reservations/create-form:end -->
@@ -271,12 +271,12 @@
         <a class="shot-full" href="assets/shots/user-reservations/calendar.png">Open the full-size image</a>
         <!-- shot:user-reservations/calendar:end -->
       </div>
-      <p class="shotcap"><b>The calendar.</b> Coloured blocks are bookings, labelled by owner; hover a block for "owner: purpose". Only devices with a booking in the range get a row, and a dynamic instance's row is named by the first eight characters of its id. The week runs Sunday to Saturday. Here COMPLETED and CANCELLED are unticked, so completed and cancelled bookings drop out.</p>
+      <p class="shotcap"><b>The calendar.</b> Coloured blocks are bookings, labelled by owner; hover a block for "owner: purpose". Only devices with a booking in the range get a row, and a device missing from your device list, such as a dynamic instance, is named by the first eight characters of its id. The week runs Sunday to Saturday. Here COMPLETED and CANCELLED are unticked, so completed and cancelled bookings drop out.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Day / Week / Month.</b> Zoom the timeline. <b>Prev</b>, <b>Today</b>, and <b>Next</b> at the left move by one day, week, or month, and the label beside them names the range shown.</li>
-      <li><b>Status checkboxes.</b> One per status, all ticked at first; untick a status to hide its bookings.</li>
+      <li><b>Status checkboxes.</b> One per status, ACTIVE, PENDING, PENDING_PROVISION, COMPLETED, CANCELLED, and FAILED, all ticked at first; untick a status to hide its bookings.</li>
       <li><b>Click any block</b> to open that reservation's detail modal, even other people's, so you know who to ask if you need their slot.</li>
     </ol>
 
