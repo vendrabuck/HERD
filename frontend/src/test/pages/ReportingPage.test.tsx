@@ -442,6 +442,28 @@ describe("ReportingPage", () => {
     await waitFor(() => expect(requestedSections).toEqual(["user", "device", "fleet"]));
   });
 
+  it("labels the daily trend's gridlines with distinct exact values when the largest day is 1 hour", async () => {
+    server.use(
+      http.get("/api/reservations/reports/utilization", () =>
+        HttpResponse.json({
+          ...REPORT,
+          by_day: [
+            { day: "2026-05-14", reservation_count: 1, hours: 0.5 },
+            { day: "2026-05-15", reservation_count: 1, hours: 1 },
+          ],
+        }),
+      ),
+    );
+    mockDevices();
+    renderWithProviders(<ReportingPage />);
+    const chart = await screen.findByRole("img", { name: "Daily reservation-hours trend" });
+    const labels = Array.from(chart.querySelectorAll("text")).map((t) => t.textContent);
+    expect(labels.slice(0, 3)).toEqual(["0", "0.5", "1"]);
+    // The 1-hour day reaches the top line: its bar is the full chart height.
+    const bars = Array.from(chart.querySelectorAll("rect")).map((r) => Number(r.getAttribute("height")));
+    expect(bars[1]).toBeCloseTo(2 * bars[0], 6);
+  });
+
   // Issue #2065: a failed download says so, with the server's detail when its
   // answer carries one, and saves no file.
   describe("a failed server CSV download (issue #2065)", () => {

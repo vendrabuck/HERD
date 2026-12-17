@@ -2803,6 +2803,13 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   is a JSON object. \
   Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `CSV_DOWNLOAD_FAILED_TEXT`); `frontend/src/api/reporting.ts` (`downloadUtilizationCsv`, `csvResponseBody`) \
   Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`toasts the server's string detail of a 503`, `toasts a 422 list as field and message`, `toasts the fixed sentence when the error answer is not JSON`, `toasts the fixed sentence when no answer arrives`, `keeps a successful CSV answer as text, even one that reads as JSON, and parses only an error answer (issue #2065)`)
+- **OPS-REPORT-24.** The daily trend chart draws three gridlines, at 0, a step, and two
+  steps, and labels each with its exact value: the step is the smallest of 1, 2, 2.5, or
+  5 times a power of ten that is at least half the largest day's hours, so the top line is
+  at or above every bar and no two labels read alike (a largest day of 1 hour reads 0, 0.5,
+  1); a window whose largest day is 0 hours draws the axis for 1 hour. \
+  Enforced in: `frontend/src/lib/trendAxis.ts` (`trendAxis`, `trendAxisLabel`); `frontend/src/pages/ReportingPage.tsx` (`DailyTrendChart`) \
+  Pinned by: `frontend/src/test/lib/trendAxis.test.ts` (`labels a largest bar of %s as %j`, `puts each line at its own exact value, the midline at half the top, every bar under the top, and no two labels alike`, `writes a label with no trailing zeros or floating point noise`); `frontend/src/test/pages/ReportingPage.test.tsx` (`labels the daily trend's gridlines with distinct exact values when the largest day is 1 hour`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 
