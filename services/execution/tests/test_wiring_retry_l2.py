@@ -1217,17 +1217,23 @@ TEARDOWN_HOLDERS = [
 ]
 
 
+# A plain retryable build failure (the sandbox's timeout result), for the FAILED
+# intended-ACTIVE rows that are not lost joins (review of #2094, finding 2).
+TIMED_OUT = "Execution timed out after 30s"
+
+
 async def _teardown_row(kind: str, va: uuid.UUID) -> uuid.UUID:
-    """The row the teardown would remove from `va`'s number on (SW_L2, 0/0/1): one that
-    owes a lost join's removal, or a lost join left FAILED intended ACTIVE on its
-    released allocation (the row an undo skipped for a live holder leaves)."""
+    """The row the teardown (or, for the last two kinds, the reconcile) would remove
+    from `va`'s number on (SW_L2, 0/0/1): one that owes a lost join's removal ("owed"),
+    a lost join left FAILED intended ACTIVE on its released allocation (the row an undo
+    skipped for a live holder leaves, "lost_join"), or an ordinary failed build, here a
+    timed-out one, FAILED intended ACTIVE on that allocation ("ordinary")."""
     from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
 
     if kind == "owed":
         return await _owed_row(va)
-    return await _seed_l2_failed(
-        "0/0/1", "ACTIVE", va, attempts=1, err=JOIN_LOST_ALLOCATION_RELEASED
-    )
+    err = JOIN_LOST_ALLOCATION_RELEASED if kind == "lost_join" else TIMED_OUT
+    return await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=1, err=err)
 
 
 async def _seed_teardown_holder(holder: str, number: int) -> uuid.UUID | None:
@@ -1280,17 +1286,18 @@ def _row_values(row: L2PortAssignment) -> tuple:
     )
 
 
-@pytest.mark.parametrize("kind", ["owed", "lost_join"])
+@pytest.mark.parametrize("kind", ["owed", "lost_join", "ordinary"])
 @pytest.mark.parametrize("holder", TEARDOWN_HOLDERS)
 async def test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port(
     kind, holder
 ):
     """Issue #2081, through `_teardown_from_ledgers`. A row the teardown would remove
-    from its released allocation's number N on port P (a lost join's owed removal, or a
-    lost join left FAILED intended ACTIVE) is released with no driver call, unparked and
-    unheld, only when another reservation's ACTIVE membership on P sits on an ACTIVE
-    allocation holding N. A holder in another number, on a released allocation, not
-    ACTIVE itself, or on another port leaves the removal of N from P driven. The
+    from its released allocation's number N on port P (a lost join's owed removal, a
+    lost join left FAILED intended ACTIVE, or an ordinary timed-out build) is released
+    with no driver call, unparked and unheld, only when another reservation's ACTIVE
+    membership on P sits on an ACTIVE allocation holding N. A holder in another number,
+    on a released allocation, not ACTIVE itself, or on another port leaves the removal
+    of N from P driven. The
     reservation's own ACTIVE row on P in N is torn down with the rest, so N is removed
     from P all the same, by that row's removal, once. Every foreign row is untouched."""
     from app.services.nats_consumer import _teardown_from_ledgers
@@ -1409,10 +1416,10 @@ async def test_a_teardown_removal_that_fails_stays_due_and_a_held_one_is_never_d
         )
 
 
-def _after_the_teardown_read(step):
-    """Patch the teardown's read of the reservation's FAILED rows to run `step` (an
-    async callable) once that read returned, before any row is locked: a writer that
-    commits between the teardown's read and its check."""
+def _after_the_failed_rows_read(step):
+    """Patch the read of the reservation's FAILED rows (the teardown's, or the
+    reconcile's) to run `step` (an async callable) once that read returned, before any
+    row is locked: a writer that commits between the pass's read and its check."""
     from app.services import l2_membership_service
 
     real = l2_membership_service.failed_memberships_for_reservation
@@ -1443,7 +1450,7 @@ async def test_a_holder_committed_after_the_teardown_read_still_keeps_the_port(k
         seeded.append(await _seed_teardown_holder("same_port_same_number", released_vlan))
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn) as up, _after_the_teardown_read(_holder_joins):
+    with _patches(execute_fn) as up, _after_the_failed_rows_read(_holder_joins):
         await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
 
     assert len(seeded) == 1
@@ -1473,7 +1480,7 @@ async def test_an_owed_row_moved_after_the_teardown_read_is_left_as_it_stands():
             await s.commit()
 
     execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn) as up, _after_the_teardown_read(_moved):
+    with _patches(execute_fn) as up, _after_the_failed_rows_read(_moved):
         await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
 
     assert _membership_ops(calls) == []
@@ -1524,6 +1531,289 @@ async def test_a_terminal_event_keeps_a_number_another_reservation_holds_on_the_
         assert (row.status, row.claimed_until) == ("RELEASED", None)
     if held:
         assert _row_values(await _l2_row(holder_id)) == before
+
+
+def _stamp(minutes: int):
+    """A `claimed_until` `minutes` from now (negative: an expired claim)."""
+    from datetime import datetime, timedelta, timezone
+
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+async def _set_stamp(row_id, stamp):
+    async with TestSessionLocal() as s:
+        row = await s.get(L2PortAssignment, row_id)
+        row.claimed_until = stamp
+        await s.commit()
+
+
+def _same_stamp(stored, stamp) -> bool:
+    """SQLite drops the time zone; both are UTC here."""
+    return stored is not None and stored.replace(tzinfo=None) == stamp.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize("kind", ["owed", "lost_join"])
+async def test_the_teardown_leaves_a_row_a_retry_pass_holds_even_when_its_number_is_held(kind):
+    """Review of #2094, finding 1. A row another pass holds a live claim on is that
+    pass's: the teardown neither checks nor settles it, also when another reservation
+    holds the row's number live on the port. No driver call, and every value of the row
+    is unchanged, the claim included. Fails when the own-number check runs ahead of the
+    claim check (the release would clear the other pass's claim)."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    held = _stamp(3)
+    await _set_stamp(rid, held)
+    holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
+    before = _row_values(await _l2_row(rid))
+    holder_before = _row_values(await _l2_row(holder_id))
+    await _seed_state(frozen=True)
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn) as up:
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    assert _membership_ops(calls) == []
+    after = await _l2_row(rid)
+    assert _row_values(after)[:-1] == before[:-1]
+    assert _same_stamp(after.claimed_until, held)
+    assert _row_values(await _l2_row(holder_id)) == holder_before
+
+
+@pytest.mark.parametrize(
+    "site,kind",
+    [
+        ("teardown", "owed"),
+        ("teardown", "lost_join"),
+        ("teardown", "ordinary"),
+        ("reconcile", "lost_join"),
+        ("reconcile", "ordinary"),
+    ],
+)
+async def test_a_row_settled_for_a_live_holder_has_its_expired_claim_cleared(site, kind):
+    """Review of #2094, finding 3. A row whose claim has expired is admitted by both
+    passes; when another reservation holds its number live on the port, the settlement
+    releases it through `release_l2_membership`, and that write clears the expired
+    stamp: no driver call, and the row ends RELEASED with `claimed_until` null."""
+    from app.services.nats_consumer import _reconcile_l2_memberships, _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    await _set_stamp(rid, _stamp(-5))
+    holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
+    holder_before = _row_values(await _l2_row(holder_id))
+    await _seed_state(frozen=site == "teardown")
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn, fork_wires=[]) as up:
+        if site == "teardown":
+            await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+        else:
+            await _reconcile_l2_memberships(RES_ID, [], up.reader.fresh(), _db_session_factory())
+
+    assert _membership_ops(calls) == []
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.claimed_until) == ("RELEASED", "RELEASED", None)
+    assert _row_values(await _l2_row(holder_id)) == holder_before
+
+
+async def test_the_settlement_releases_the_row_it_checked_not_the_keys_first():
+    """Review of #2094, finding 6 (the #2029 state). One key holds two FAILED rows on
+    the same allocation: the older one under another pass's live claim, the newer one
+    the row the pass checked. With the number held live on the port, the settlement
+    releases the newer row by its id; the older row, first in the key's order, keeps
+    every value, its claim included. Fails when the release picks by key alone."""
+    from app.services.l2_membership_service import settle_removal_if_number_held
+
+    released, released_vlan = await _seed_released_alloc()
+    older = await _teardown_row("lost_join", released)
+    claim = _stamp(3)
+    await _set_stamp(older, claim)
+    async with TestSessionLocal() as s:
+        # First in the key's order (KEY_ROW_ORDER) by its age, not by a tie on the clock.
+        (await s.get(L2PortAssignment, older)).created_at = _stamp(-60)
+        await s.commit()
+    newer = await _teardown_row("ordinary", released)
+    await _seed_teardown_holder("same_port_same_number", released_vlan)
+    older_before = _row_values(await _l2_row(older))
+    checked = await _l2_row(newer)
+
+    async with TestSessionLocal() as s:
+        assert await settle_removal_if_number_held(s, checked, released_vlan) is True
+
+    assert (await _l2_row(newer)).status == "RELEASED"
+    after = await _l2_row(older)
+    assert _row_values(after)[:-1] == older_before[:-1]
+    assert _same_stamp(after.claimed_until, claim)
+
+
+# --- the wiring_changed reconcile keeps a number a live membership holds on the port (#2092) ---
+
+
+# The reservation's own ACTIVE row on the port shares the stale row's key, which the
+# reconcile leaves out of its stale set before any check (WIRE-STALE-2: a key that is
+# ACTIVE is not stale), so the own-reservation holder of the teardown's matrix has no
+# stale row to judge here.
+RECONCILE_HOLDERS = [h for h in TEARDOWN_HOLDERS if not h.startswith("own_reservation")]
+
+
+async def _reconcile_stale(execute_fn, *extra):
+    """One wiring_changed L2 reconcile of RES_ID with nothing intended, so every FAILED
+    intended-ACTIVE row of the reservation is a stale join it settles."""
+    from contextlib import ExitStack
+
+    from app.services.nats_consumer import _reconcile_l2_memberships
+
+    with ExitStack() as stack:
+        up = stack.enter_context(_patches(execute_fn, fork_wires=[]))
+        stack.enter_context(
+            patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC))
+        )
+        for p in extra:
+            stack.enter_context(p)
+        await _reconcile_l2_memberships(RES_ID, [], up.reader.fresh(), _db_session_factory())
+
+
+@pytest.mark.parametrize("kind", ["lost_join", "ordinary"])
+@pytest.mark.parametrize("holder", RECONCILE_HOLDERS)
+async def test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port(
+    kind, holder
+):
+    """Issue #2092, through `_reconcile_l2_memberships`. A stale join on its released
+    allocation's number N on port P (a lost join, or an ordinary timed-out build) is
+    released with no driver call, unparked and unheld, only when another reservation's
+    ACTIVE membership on P sits on an ACTIVE allocation holding N. A holder in another
+    number, on a released allocation, not ACTIVE itself, or on another port leaves the
+    removal of N from P driven, and the row ends RELEASED through it. Every foreign row
+    is untouched."""
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    holder_id = await _seed_teardown_holder(holder, released_vlan)
+    if holder_id is not None:
+        before = _row_values(await _l2_row(holder_id))
+
+    execute_fn, calls = _vlan_recorder()
+    await _reconcile_stale(execute_fn)
+
+    if holder == "same_port_same_number":
+        assert _membership_ops(calls) == []
+    else:
+        assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.last_error, row.claimed_until) == (
+        "RELEASED",
+        "RELEASED",
+        None,
+        None,
+    )
+    assert row.vlan_assignment_id == released
+    if holder_id is not None:
+        assert _row_values(await _l2_row(holder_id)) == before
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_the_reconcile_leaves_a_row_under_a_live_build_claim_when_its_number_is_held(held):
+    """The decision for a stale join another pass holds a live build claim on (issue
+    #2092). With its number held live on the port, the reconcile writes nothing to it,
+    the claim included, and drives nothing: the claim holder settles it. With no such
+    holder it is parked with that claim cleared and removed, as before #2092."""
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row("lost_join", released)
+    claim = _stamp(3)
+    await _set_stamp(rid, claim)
+    holder_id = None
+    if held:
+        holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
+        holder_before = _row_values(await _l2_row(holder_id))
+    before = _row_values(await _l2_row(rid))
+
+    execute_fn, calls = _vlan_recorder()
+    await _reconcile_stale(execute_fn)
+
+    row = await _l2_row(rid)
+    if held:
+        assert _membership_ops(calls) == []
+        assert _row_values(row)[:-1] == before[:-1]
+        assert _same_stamp(row.claimed_until, claim)
+        assert _row_values(await _l2_row(holder_id)) == holder_before
+        return
+    assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
+    assert (row.status, row.claimed_until) == ("RELEASED", None)
+
+
+@pytest.mark.parametrize("kind", ["lost_join", "ordinary"])
+async def test_a_holder_committed_after_the_reconcile_read_still_keeps_the_port(kind):
+    """The check reads the ledger under the row's lock at its step, not the reconcile's
+    earlier read: another reservation's ACTIVE membership of the number on the port,
+    committed after that read, keeps the removal from being driven."""
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    seeded = []
+
+    async def _holder_joins():
+        seeded.append(await _seed_teardown_holder("same_port_same_number", released_vlan))
+
+    execute_fn, calls = _vlan_recorder()
+    await _reconcile_stale(execute_fn, _after_the_failed_rows_read(_holder_joins))
+
+    assert len(seeded) == 1
+    assert _membership_ops(calls) == []
+    assert (await _l2_row(rid)).status == "RELEASED"
+    assert (await _l2_row(seeded[0])).status == "ACTIVE"
+
+
+async def test_a_holder_committed_at_the_rows_own_step_still_keeps_the_port():
+    """The check runs at the row's own step in the apply, after the plan: a holder that
+    joins once the reconcile has planned the row and logged in to its switch, right
+    before the row's park, still keeps the removal from being driven. A check made when
+    the row is planned would miss it."""
+    from app.services import wiring_claim
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row("lost_join", released)
+    seeded = []
+    real = wiring_claim.park_planned
+
+    async def _holder_then_park(parks, db, key, **kwargs):
+        if parks is not None and parks.planned(key) and not seeded:
+            seeded.append(await _seed_teardown_holder("same_port_same_number", released_vlan))
+        return await real(parks, db, key, **kwargs)
+
+    execute_fn, calls = _vlan_recorder()
+    await _reconcile_stale(
+        execute_fn, patch.object(wiring_claim, "park_planned", new=_holder_then_park)
+    )
+
+    assert len(seeded) == 1
+    assert [c[0] for c in calls] == ["login", "logout"]
+    assert (await _l2_row(rid)).status == "RELEASED"
+    assert (await _l2_row(seeded[0])).status == "ACTIVE"
+
+
+async def test_a_stale_row_moved_after_the_reconcile_read_is_left_as_it_stands():
+    """A stale join another writer moved onto another allocation after the reconcile
+    read it is not released by the check (only the row on the allocation the reconcile
+    read is), and the number the reconcile read, held live on the port, is not removed:
+    the row keeps every value on its new allocation for the retry channels."""
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row("lost_join", released)
+    await _seed_teardown_holder("same_port_same_number", released_vlan)
+    other = await _seed_alloc(vlan_id=OTHER_VLAN)
+
+    async def _moved():
+        async with TestSessionLocal() as s:
+            row = await s.get(L2PortAssignment, rid)
+            row.vlan_assignment_id = other
+            await s.commit()
+
+    execute_fn, calls = _vlan_recorder()
+    await _reconcile_stale(execute_fn, _after_the_failed_rows_read(_moved))
+
+    assert _membership_ops(calls) == []
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.vlan_assignment_id) == ("FAILED", "ACTIVE", other)
+    assert row.claimed_until is None
 
 
 # --- a landed add's pending removal is superseded only on its own number (issue #1413) ---

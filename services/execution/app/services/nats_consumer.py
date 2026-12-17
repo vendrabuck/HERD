@@ -4188,7 +4188,7 @@ async def _reconcile_l2_memberships(
     from app.services.l2_membership_service import (
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
-        park_stale_l2_build,
+        park_stale_l2_build_unless_number_held,
         release_l2_membership,
     )
     from app.services.vlan_service import FabricResolver
@@ -4323,8 +4323,19 @@ async def _reconcile_l2_memberships(
     # failure re-parks it FAILED intended RELEASED for the retry channels, clearing
     # the hold). A nil-placeholder or dangling allocation has NO VLAN number to drive
     # remove_from_vlan against, and a nil allocation proves the build never reached
-    # the driver, so such rows flip RELEASED directly with no driver call.
-    l2_parks = RemovalParks(park_stale_l2_build, WIRING_STALE_BUILD_REASON, holds)
+    # the driver, so such rows flip RELEASED directly with no driver call. Issue #2092:
+    # at that step, under the row's lock and before the park, a row whose number a live
+    # membership holds on its port is neither parked nor removed
+    # (park_stale_l2_build_unless_number_held, the teardown's own-number check).
+    stale_by_id: dict[uuid.UUID, tuple] = {}
+
+    async def _park_unless_number_held(db, row_id, reason, *, hold=None):
+        read_row, vlan_id = stale_by_id[row_id]
+        return await park_stale_l2_build_unless_number_held(
+            db, row_id, reason, read_row=read_row, vlan_id=vlan_id, hold=hold
+        )
+
+    l2_parks = RemovalParks(_park_unless_number_held, WIRING_STALE_BUILD_REASON, holds)
     for row in stale_rows:
         va_id = row.vlan_assignment_id
         if va_id is None or va_id == _nil or va_id not in vlan_by_alloc:
@@ -4348,6 +4359,7 @@ async def _reconcile_l2_memberships(
                 va_id,
             )
             continue
+        stale_by_id[row.id] = (row, vlan_by_alloc[va_id])
         l2_parks.plan((str(row.switch_device_id), row.port, str(va_id)), row.id)
         removes.append(
             {
@@ -5864,7 +5876,7 @@ async def _teardown_from_ledgers(
     driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
     owes a lost join's removal, is neither parked nor removed when an ACTIVE membership
     of any reservation on an ACTIVE allocation holds the number of the row's allocation
-    on its port (`settle_teardown_removal_if_number_held`); it is released with no
+    on its port (`settle_removal_if_number_held`); it is released with no
     driver call while it is still FAILED on the allocation the teardown read.
 
     This pass drives those removals with no claim, and a parked row is FAILED intended
@@ -5937,7 +5949,7 @@ async def _teardown_ledger_rows(
         failed_memberships_for_reservation,
         park_stale_l2_build,
         release_l2_membership,
-        settle_teardown_removal_if_number_held,
+        settle_removal_if_number_held,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6089,14 +6101,14 @@ async def _teardown_ledger_rows(
         # first, under the same lock, a row whose number a live membership holds on its
         # port is neither parked nor removed, and is released with no driver call while
         # it is still FAILED on the allocation read here
-        # (settle_teardown_removal_if_number_held, the own-number check of the undo).
+        # (settle_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
             parked = None
             async with (
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                if unclaimed_now and not await settle_removal_if_number_held(
                     db, row, vlan_by_alloc.get(row.vlan_assignment_id)
                 ):
                     parked = await park_stale_l2_build(
@@ -6165,7 +6177,7 @@ async def _teardown_ledger_rows(
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                if unclaimed_now and not await settle_removal_if_number_held(
                     db, row, vlan_by_alloc[va_id]
                 ):
                     parked = await park_stale_l2_build(
