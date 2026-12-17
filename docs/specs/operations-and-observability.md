@@ -2897,8 +2897,9 @@ job, the gates' "Building frontend" step, and the frontend image build).
   start depend on it after their ports guard, and `infra/traefik/dynamic.yml` names the
   same two files under `tls.certificates` and as the default store's
   `defaultCertificate`. Every GitHub workflow job that starts the stack with a bare
-  `docker compose up` (ci.yml's integration job, nightly.yml's full-stack job) runs a
-  `make certs` step before it. \
+  `docker compose up` or with `make _ci-stack-up` (ci.yml's integration job and
+  nightly.yml's full-stack job use the latter, OPS-GUARD-19) runs a `make certs` step
+  before it. \
   Enforced in: `Makefile` (`certs`, `_master-stack-up`); `scripts/make_certs.sh` (`CERT_SANS`, `CERT_FORCE`, `HERD_CERT_BIND`); `infra/traefik/dynamic.yml` (`defaultCertificate`); `.github/workflows/ci.yml` (`make certs`); `.github/workflows/nightly.yml` (`make certs`) \
   Pinned by: `tests/unit/test_make_certs_wiring.py` (`test_stack_start_targets_depend_on_certs_after_their_ports_guard`, `test_start_targets_reach_make_certs_through_real_make`, `test_present_key_and_certificate_run_no_openssl_and_change_nothing`, `test_missing_certificate_is_issued_for_the_existing_key`, `test_fresh_checkout_gets_a_ten_year_certificate_naming_the_bind_address`, `test_every_interface_bind_names_only_localhost`, `test_cert_sans_entries_are_added_once_each`, `test_malformed_cert_sans_entry_is_refused_and_writes_nothing`, `test_cert_force_regenerates_both_and_says_so`, `test_dynamic_config_serves_the_pair_to_sni_and_no_sni_clients`, `test_no_certificate_or_key_is_tracked`, `test_every_workflow_stack_start_follows_a_make_certs_step`, `test_no_other_workflow_starts_the_stack`)
 
@@ -3227,6 +3228,36 @@ job, the gates' "Building frontend" step, and the frontend image build).
   inside an HTML comment or a fenced code block are read like any other. \
   Enforced in: `docs/ENV_VARS.md` (`Default`) \
   Pinned by: `tests/unit/test_env_vars_default_column.py` (`test_every_default_cell_states_the_settings_default`, `test_no_stale_default_cell_exemptions`, `test_no_stale_no_default_cell_entries`, `test_only_env_vars_md_is_read`, `test_read_default_cell`, `test_a_value_that_states_the_default_matches`, `test_a_value_that_does_not_state_the_default_fails`, `test_table_reader_finds_rows_and_their_default_cells`, `test_a_table_indented_four_spaces_is_not_read_and_the_message_says_to_unindent`, `test_split_cells_keeps_an_escaped_pipe_in_its_cell`, `test_a_variable_cell_that_is_not_exactly_the_name_in_backticks_is_not_a_row`, `test_a_header_near_miss_fails_naming_the_line`, `test_an_exact_header_or_a_table_without_a_variable_column_passes`, `test_an_honest_document_passes`, `test_a_drifted_default_fails_naming_the_line_and_both_values`, `test_text_after_the_leading_code_span_is_ignored_even_when_it_contradicts`, `test_a_field_with_no_row_fails`, `test_an_unreadable_cell_fails`, `test_every_default_row_of_a_variable_is_compared`, `test_a_row_in_a_table_without_a_default_column_is_a_row_but_not_compared`, `test_a_variable_with_rows_only_in_tables_without_a_default_column_fails`, `test_a_no_default_cell_variable_still_needs_a_row`, `test_a_no_default_cell_variable_with_a_default_cell_is_compared`, `test_a_stale_no_default_cell_entry_fails`, `test_a_no_default_cell_entry_still_needed_is_not_stale`, `test_a_default_with_no_written_form_fails_saying_to_exempt_it`, `test_rows_in_an_html_comment_or_a_fenced_block_are_read`, `test_services_that_disagree_fail_unless_exempt`, `test_required_and_several_variable_fields_are_not_compared`, `test_a_renamed_field_is_compared_under_its_operator_variable`, `test_an_exempt_variable_is_skipped`, `test_an_exempt_variable_still_needs_a_row`, `test_an_exemption_for_a_field_that_no_longer_exists_is_stale`, `test_an_exemption_that_is_no_longer_needed_is_stale`, `test_an_exemption_still_needed_is_not_stale`)
+
+- **OPS-GUARD-19.** A port held on a CI runner by something the job did not start
+  does not keep the CI stack from starting, and a held gateway port is named in the
+  log (issue #2039). ci.yml's `integration` job and nightly.yml's `full-stack` job set
+  `HERD_GATEWAY_HTTP_PORT` to `10080` and `HERD_GATEWAY_HTTPS_PORT` to `10443` in their
+  job `env`, and no step and no other job of any workflow sets either; the OIDC lab
+  registers `https://localhost:10443/api/auth/oidc/callback`. Each of the two jobs has
+  exactly one step whose whole `run` is `make _ci-stack-up`, no step that runs
+  `docker compose ... up` on the stack's own compose files, no step that names
+  `https://localhost`, and every step that runs pytest over `tests/integration` or
+  `tests/e2e` without make takes the address from `$(make -s gateway-url)`.
+  `_ci-stack-up` runs `scripts/ci_stack_up.sh` with the gateway ports the Makefile
+  derives (environment, then `.env`, then 80 and 443). The script prints every TCP
+  listener on the two ports, or `(none)`, through `sudo -n ss` when `CI` is `true` and
+  plain `ss` otherwise, then runs `docker compose up -d` with its output passed
+  through. When compose fails and its output holds `failed to bind host port
+  <address>:<port>/tcp: address already in use` for one of the two gateway ports, it
+  prints `Docker could not bind gateway host port <port>: something this job did not
+  start holds it. Listeners on it now:` and the listeners on that port, and runs
+  `docker compose up -d` again after `HERD_CI_STACK_UP_DELAY` seconds (default 10),
+  up to `HERD_CI_STACK_UP_ATTEMPTS` attempts in all (default 3); after the last it
+  prints `Gave up after <n> attempt(s): gateway host port <port> stayed in use.` and
+  exits with compose's status. Any other compose failure prints `docker compose up -d
+  failed (exit <status>), not on a held gateway port: not retried.` and exits with
+  compose's status at once. A port, attempt count, or delay out of range exits 2
+  before compose runs. Not covered: a stack started from another script or make
+  target a step calls, and a Docker that words a held port differently (no retry; it
+  fails as before). \
+  Enforced in: `scripts/ci_stack_up.sh` (`list_listeners`, `HERD_CI_STACK_UP_ATTEMPTS`, `HERD_CI_STACK_UP_DELAY`); `Makefile` (`_ci-stack-up`); `.github/workflows/ci.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`); `.github/workflows/nightly.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`, `gateway-url`) \
+  Pinned by: `tests/unit/test_ci_stack_up.py` (`test_free_ports_start_the_stack_once_and_list_the_listeners_first`, `test_a_port_held_then_released_is_named_and_the_start_runs_again`, `test_a_port_held_forever_fails_after_the_last_attempt_with_composes_status`, `test_the_attempt_count_is_a_setting`, `test_any_other_failure_is_not_retried_and_keeps_composes_status`, `test_the_default_ports_are_80_and_443`, `test_on_ci_the_listeners_are_listed_through_sudo`, `test_off_ci_sudo_is_never_called`, `test_a_listing_that_fails_is_reported_and_the_start_goes_on`, `test_a_setting_out_of_range_stops_before_compose`, `test_the_make_target_passes_the_derived_ports`, `test_the_make_target_fails_with_the_scripts_failure`, `test_both_stack_jobs_publish_the_gateway_on_the_ci_ports_and_start_it_one_way`, `test_no_other_job_sets_the_gateway_ports`, `test_the_oidc_lab_registers_the_ci_callback`, `test_the_workflow_scan_refuses_a_broken_workflow`, `test_the_workflow_scan_ignores_a_lab_compose_up`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3880,6 +3911,12 @@ line shape checked against real `docker compose config`, no daemon); the review 
 does.
 OPS-GUARD-18 was added for issue #1737 with its unit tests run; it is a static
 repository guard, so functional, integration, load, and browser tests do not apply.
+OPS-GUARD-19 was added for issue #2039 with its unit tests run against stub `docker`,
+`ss`, and `sudo`. The holder was observed once, on a dispatched nightly run that failed
+at "Start stack": `outbound-proxy` listening on 127.0.0.2:443 (`sudo ss -tanup` and
+`lsof` on the runner). The new ports are exercised by the CI `integration` job and
+the nightly themselves, whose suites (integration, contract, smoke, e2e, OIDC, load)
+all run against them; no separate load or browser test applies.
 
 OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
 and a production `vite build` read for the policy's sources. The stack-free browser tests
