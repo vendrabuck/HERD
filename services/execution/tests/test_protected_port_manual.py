@@ -3,8 +3,10 @@
 `POST /execute` and `POST /runs/{id}/retry` reach a driver through `run_driver_action`,
 which judges every port action against one read of the device's protected ports before
 it writes a run row or loads a driver. A build or a removal naming a protected port is
-409, arguments the check cannot read are 422, and a cabling read with no usable answer
-is 503; an ordinary port, and an action that is not a port action, run as before.
+409 (port names compared without regard to case or surrounding spaces), arguments the
+check cannot read are 422 on a device with a protected port and pass on a device with
+none, and a cabling read with no usable answer is 503; an ordinary port, and an action
+that is not a port action, run as before.
 """
 
 import uuid
@@ -203,16 +205,68 @@ async def test_a_removal_is_503_too_when_cabling_gives_no_answer(client, cabling
     assert await _runs() == []
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"port": ["eth1"], "vlan_id": 3}, {"port": "eth1", "interface": "eth2"}, {"ports": ["e"]}],
-)
-async def test_arguments_the_check_cannot_read_are_422(client, cabling, driver, kwargs):
+UNJUDGEABLE = [
+    {"port": ["eth1"], "vlan_id": 3},
+    {"port": "eth1", "interface": "eth2"},
+    {"ports": ["e"]},
+    {"port": "eth1", "vlan_id": 3, "speed": "10g"},
+]
+
+
+@pytest.mark.parametrize("kwargs", UNJUDGEABLE)
+async def test_arguments_the_check_cannot_read_are_422_on_a_device_with_a_protected_port(
+    client, cabling, driver, kwargs
+):
     resp = await _execute(client, "add_to_vlan", method_kwargs=kwargs)
     assert resp.status_code == 422
     assert resp.json() == {"detail": PORT_ARGUMENTS_UNJUDGEABLE_DETAIL}
-    assert cabling.asked == []
+    assert PORT_ARGUMENTS_UNJUDGEABLE_DETAIL == (
+        "This device has a protected port, so a port action on it must name its ports "
+        "only as port, port_a, or port_b, each a string, beside vlan_id and tag; these "
+        "arguments cannot be checked for protected ports, so nothing was run"
+    )
+    assert cabling.asked == [[DEVICE_ID]]
     assert await _runs() == []
+    driver.load.assert_not_called()
+    assert driver.sandbox == []
+
+
+@pytest.mark.parametrize("kwargs", UNJUDGEABLE)
+async def test_any_arguments_pass_on_a_device_with_no_protected_port(
+    client, cabling, driver, kwargs
+):
+    cabling.answer = ()
+    resp = await _execute(client, "add_to_vlan", method_kwargs=kwargs)
+    assert resp.status_code == 201, resp.text
+    assert cabling.asked == [[DEVICE_ID]]
+    (call,) = driver.sandbox
+    assert call["action"] == "add_to_vlan" and call["method_kwargs"] == kwargs
+
+
+async def test_arguments_the_check_cannot_read_are_503_when_cabling_gives_no_answer(
+    client, cabling, driver
+):
+    cabling.answer = ProtectedPortsUnavailable("down")
+    resp = await _execute(client, "connect_ports", method_kwargs={"port_a": "e1", "speed": 1})
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": PROTECTED_PORTS_UNAVAILABLE_DETAIL}
+    assert await _runs() == []
+
+
+@pytest.mark.parametrize("spelling", [TRUNK.upper(), f" {TRUNK}", f"{TRUNK} ", "Eth48"])
+async def test_a_protected_port_is_matched_without_regard_to_case_or_spaces(
+    client, cabling, driver, spelling
+):
+    resp = await _execute(client, "connect_ports", port_a=spelling, port_b="eth1")
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": PROTECTED_PORT_BUILD_DETAIL}
+    assert driver.sandbox == []
+
+
+async def test_a_vendor_alias_of_a_protected_port_is_not_recognized(client, cabling, driver):
+    # The stated limit (CFG-EXEC-19): `Et48` is not read as `eth48`.
+    resp = await _execute(client, "connect_ports", port_a="Et48", port_b="eth1")
+    assert resp.status_code == 201, resp.text
 
 
 @pytest.mark.parametrize("action", ["status", "configure", "login", "create_vlan"])

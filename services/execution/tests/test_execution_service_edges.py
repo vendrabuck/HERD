@@ -891,8 +891,7 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
     ports, the arguments, dry_run False, the cached metadata, and the password keys,
     with no timeout of its own and the sandbox's own dependency install left on. A
     sandbox call that raises ends the run FAILED with `execution failed:
-    SandboxCallRaised` and no duration, and no row holds the exception's message. The
-    arguments use only the port action's contract keys (CFG-EXEC-20)."""
+    SandboxCallRaised` and no duration, and no row holds the exception's message."""
     recorder = SandboxRecorder(**recorder_kwargs)
     _drive_with(monkeypatch, recorder)
 
@@ -905,7 +904,7 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
         reservation_id=RES_ID,
         port_a="1/1",
         port_b="1/2",
-        method_kwargs={"tag": "10g"},
+        method_kwargs={"speed": "10g"},
         initiator="user",
     )
 
@@ -926,7 +925,7 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
         "1/1",
         "1/2",
     )
-    assert run.input_params == run_input_params(MANUAL_CONTEXT, {"tag": "10g"})
+    assert run.input_params == run_input_params(MANUAL_CONTEXT, {"speed": "10g"})
     (call,) = recorder.calls
     assert_sandbox_call(
         call,
@@ -935,7 +934,7 @@ async def test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact(
         context=MANUAL_CONTEXT,
         port_a="1/1",
         port_b="1/2",
-        method_kwargs={"tag": "10g"},
+        method_kwargs={"speed": "10g"},
         timeout=None,
         dry_run=False,
         driver_metadata=DRIVER_METADATA,

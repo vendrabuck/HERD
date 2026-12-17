@@ -118,9 +118,65 @@ def test_a_device_not_read_is_unknown_never_unprotected(protected):
     assert decision == PortRefusal("connect_ports", SW, REFUSED_UNREAD)
 
 
-def test_ports_that_cannot_be_judged_are_refused_before_any_read():
-    decision = clear_port_operation("add_to_vlan", SW, None, protected=None, ledger_undo=False)
-    assert decision == PortRefusal("add_to_vlan", SW, REFUSED_UNJUDGEABLE)
+@pytest.mark.parametrize("ledger_undo", [False, True])
+def test_ports_that_cannot_be_judged_need_the_read(ledger_undo):
+    decision = clear_port_operation(
+        "remove_from_vlan", SW, None, protected=None, ledger_undo=ledger_undo
+    )
+    assert decision == PortRefusal("remove_from_vlan", SW, REFUSED_UNREAD)
+
+
+@pytest.mark.parametrize(
+    "action", ["connect_ports", "add_to_vlan", "disconnect_ports", "remove_from_vlan"]
+)
+def test_ports_that_cannot_be_judged_are_refused_on_a_device_with_a_protected_port(action):
+    decision = clear_port_operation(action, SW, None, protected=PROTECTED, ledger_undo=False)
+    assert decision == PortRefusal(action, SW, REFUSED_UNJUDGEABLE)
+
+
+@pytest.mark.parametrize(
+    "action", ["connect_ports", "add_to_vlan", "disconnect_ports", "remove_from_vlan"]
+)
+def test_ports_that_cannot_be_judged_are_cleared_on_a_device_with_none(action):
+    decision = clear_port_operation(
+        action, SW, None, protected=ProtectedPorts({SW: ()}), ledger_undo=False
+    )
+    assert decision == PortClearance(action, SW, None)
+    assert decision.admits(action, SW, None)
+    assert not decision.admits(action, SW, ())
+    assert not decision.admits(action, SW, ["eth1"])
+    assert not decision.admits(action, SW2, None)
+    # A clearance for named ports never admits a call whose ports cannot be named.
+    named = clear_port_operation(
+        action, SW, ("eth1",), protected=ProtectedPorts({SW: ()}), ledger_undo=False
+    )
+    assert not named.admits(action, SW, None)
+
+
+@pytest.mark.parametrize("spelling", ["TRUNK1", " trunk1", "trunk1 ", "Trunk1"])
+def test_a_protected_port_is_matched_without_regard_to_case_or_spaces(spelling):
+    decision = clear_port_operation(
+        "add_to_vlan", SW, (spelling,), protected=PROTECTED, ledger_undo=False
+    )
+    assert decision == PortRefusal("add_to_vlan", SW, REFUSED_PROTECTED, (spelling,))
+
+
+def test_the_protected_set_is_matched_without_regard_to_case_too():
+    protected = ProtectedPorts({SW: ("Ethernet1",)})
+    decision = clear_port_operation(
+        "connect_ports", SW, ("ethernet1", "e2"), protected=protected, ledger_undo=False
+    )
+    assert decision == PortRefusal("connect_ports", SW, REFUSED_PROTECTED, ("ethernet1",))
+
+
+@pytest.mark.parametrize("spelling", ["Et1", "trunk1-2", "trunk1,trunk2", "trunk"])
+def test_an_alias_a_range_or_a_list_is_not_recognized(spelling):
+    # The stated limit (CFG-EXEC-19): only case and surrounding spaces are ignored.
+    decision = clear_port_operation(
+        "add_to_vlan", SW, (spelling,), protected=ProtectedPorts({SW: ("trunk1", "eth1")}),
+        ledger_undo=False,
+    )
+    assert isinstance(decision, PortClearance)
 
 
 def test_a_device_id_that_is_not_a_uuid_is_refused():

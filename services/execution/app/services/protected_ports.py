@@ -86,7 +86,8 @@ def named_ports(
     kwargs winning (`driver_sandbox.execute_driver_method`), so both are read. A port is
     named under `port`, `port_a`, or `port_b`. None when a named port is not a string, or
     when the kwargs hold a key outside the contract's arguments (`vlan_id`, `tag`, and the
-    three port keys), since a driver may read a port from it that this check cannot see.
+    three port keys), since a driver may read a port from it that this check cannot see;
+    `clear_port_operation` then refuses the call only on a device with a protected port.
     """
     kwargs = method_kwargs or {}
     if not isinstance(kwargs, dict):
@@ -109,33 +110,48 @@ def named_ports(
 
 @dataclass(frozen=True)
 class PortClearance:
-    """Permission for one driver call: `action` on `device_id` naming exactly `ports`."""
+    """Permission for one driver call: `action` on `device_id` naming exactly `ports`.
+
+    `ports` is None only for a call whose ports could not be named (`named_ports` None)
+    on a device the read found with no protected port: such a clearance admits a call
+    whose ports cannot be named, and no other.
+    """
 
     action: str
     device_id: str
-    ports: frozenset[str]
+    ports: frozenset[str] | None
 
     def admits(self, action: str, device_id, ports: Iterable[str] | None) -> bool:
         """True when this clearance was given for this action, device, and set of ports."""
-        if ports is None:
-            return False
         try:
             device = canonical_device_id(device_id)
         except ValueError:
             return False
-        return self.action == action and self.device_id == device and self.ports == frozenset(ports)
+        if self.action != action or self.device_id != device:
+            return False
+        if ports is None or self.ports is None:
+            return ports is None and self.ports is None
+        return self.ports == frozenset(ports)
 
 
 @dataclass(frozen=True)
 class PortRefusal:
     """A port action refused: `cause` is `protected` (`ports` holds the protected ports it
-    names), `unread` (the device's protected ports were not read), or `unjudgeable` (the
-    call names its ports in a way the check cannot read)."""
+    names, as the call spelled them), `unread` (the device's protected ports were not
+    read), or `unjudgeable` (the call names its ports in a way the check cannot read, on
+    a device with at least one protected port)."""
 
     action: str
     device_id: str
     cause: str
     ports: tuple[str, ...] = ()
+
+
+def port_name_key(port: str) -> str:
+    """The form two port names are compared in: surrounding spaces dropped, case folded,
+    so `ETH1` and ` eth1` name the port `eth1` does. A vendor alias (`Et1` for `eth1`),
+    a range (`eth1-2`), or a list inside one string is not recognized."""
+    return port.strip().casefold()
 
 
 def clear_port_operation(
@@ -149,13 +165,16 @@ def clear_port_operation(
     """Decide whether a driver call may run `action` on `device_id` naming `ports`.
 
     - An action outside the four port actions is cleared; it names no port.
-    - Ports that cannot be judged (None, see `named_ports`) are refused `unjudgeable`.
-    - `disconnect_ports` and `remove_from_vlan` with `ledger_undo` True are cleared
-      without a read: the caller has just found the wiring-ledger row the call undoes
-      (BB-PROT-4). Only the wiring applies pass True.
+    - `disconnect_ports` and `remove_from_vlan` with `ledger_undo` True and ports that
+      can be judged are cleared without a read: the caller has just found the
+      wiring-ledger row the call undoes (BB-PROT-4). Only the wiring applies pass True.
     - Every other port action needs `protected` to cover the device, or it is refused
-      `unread` (BB-PROT-5); it is refused `protected` when it names a protected port
-      (BB-PROT-3, BB-PROT-4), and cleared otherwise.
+      `unread` (BB-PROT-5).
+    - Ports that cannot be judged (None, see `named_ports`) are refused `unjudgeable`
+      when the device has at least one protected port, and cleared when it has none:
+      no naming can reach a protected port the device does not have.
+    - It is refused `protected` when it names a protected port (BB-PROT-3, BB-PROT-4),
+      comparing names by `port_name_key`, and cleared otherwise.
     """
     port_tuple = None if ports is None else tuple(ports)
     try:
@@ -164,14 +183,17 @@ def clear_port_operation(
         return PortRefusal(action, str(device_id), REFUSED_UNREAD)
     if action not in PORT_ACTIONS:
         return PortClearance(action, device, frozenset(port_tuple or ()))
-    if port_tuple is None:
-        return PortRefusal(action, device, REFUSED_UNJUDGEABLE)
-    if action in PORT_UNDO_ACTIONS and ledger_undo:
+    if port_tuple is not None and action in PORT_UNDO_ACTIONS and ledger_undo:
         return PortClearance(action, device, frozenset(port_tuple))
     held = protected.of(device) if protected is not None else None
     if held is None:
         return PortRefusal(action, device, REFUSED_UNREAD)
-    hit = tuple(sorted(set(port_tuple) & held))
+    if port_tuple is None:
+        if held:
+            return PortRefusal(action, device, REFUSED_UNJUDGEABLE)
+        return PortClearance(action, device, None)
+    held_keys = {port_name_key(port) for port in held}
+    hit = tuple(sorted({port for port in port_tuple if port_name_key(port) in held_keys}))
     if hit:
         return PortRefusal(action, device, REFUSED_PROTECTED, hit)
     return PortClearance(action, device, frozenset(port_tuple))

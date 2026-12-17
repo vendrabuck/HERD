@@ -738,9 +738,9 @@ PROTECTED_PORT_UNDO_DETAIL = {
     ),
 }
 PORT_ARGUMENTS_UNJUDGEABLE_DETAIL = (
-    "A port action names its ports only as port, port_a, or port_b, each a string, "
-    "beside vlan_id and tag; these arguments cannot be checked for protected ports, "
-    "so nothing was run"
+    "This device has a protected port, so a port action on it must name its ports only "
+    "as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments "
+    "cannot be checked for protected ports, so nothing was run"
 )
 PROTECTED_PORTS_UNAVAILABLE_DETAIL = (
     "Could not read the device's protected ports from cabling; nothing was run. Retry the request."
@@ -759,31 +759,31 @@ async def _assert_ports_unprotected(
 
     `POST /execute` and a run retry reach a driver only through `run_driver_action`,
     which calls this first. For `connect_ports`, `disconnect_ports`, `add_to_vlan`, and
-    `remove_from_vlan`, the ports the call names (`protected_ports.named_ports`) are
-    judged by `clear_port_operation` against one read of the device's protected ports
-    from cabling, never as a ledger undo, so a removal is refused here too: 409
+    `remove_from_vlan`, the device's protected ports are read from cabling first, once,
+    and the ports the call names (`protected_ports.named_ports`) are judged by
+    `clear_port_operation` against that read, never as a ledger undo, so a removal is
+    refused here too: 503 `PROTECTED_PORTS_UNAVAILABLE_DETAIL` when cabling gives no
+    usable answer (`ProtectedPortsUnavailable`, logged by class name); 409
     `PROTECTED_PORT_BUILD_DETAIL` or `PROTECTED_PORT_UNDO_DETAIL` when it names a
-    protected port, 422 `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL` when its arguments cannot be
-    judged (nothing is read), and 503 `PROTECTED_PORTS_UNAVAILABLE_DETAIL` when cabling
-    gives no usable answer (`ProtectedPortsUnavailable`, logged by class name). Returns
-    the clearance otherwise.
+    protected port; 422 `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL` when its arguments cannot be
+    judged and the device has at least one protected port. On a device with none, any
+    arguments pass, as they did before the check existed. Returns the clearance
+    otherwise.
     """
     if action not in PORT_ACTIONS:
         return None
     ports = named_ports(port_a, port_b, method_kwargs)
-    protected = None
-    if ports is not None:
-        try:
-            protected = ProtectedPorts(await upstream.fetch_protected_ports([device_id]))
-        except upstream.TransientUpstreamError as exc:
-            logger.warning(
-                "Protected-port read for a manual %s on device %s failed (%s)",
-                action,
-                device_id,
-                type(exc).__name__,
-                extra={"device_id": str(device_id), "error_class": type(exc).__name__},
-            )
-            raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
+    try:
+        protected = ProtectedPorts(await upstream.fetch_protected_ports([device_id]))
+    except upstream.TransientUpstreamError as exc:
+        logger.warning(
+            "Protected-port read for a manual %s on device %s failed (%s)",
+            action,
+            device_id,
+            type(exc).__name__,
+            extra={"device_id": str(device_id), "error_class": type(exc).__name__},
+        )
+        raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
     decision = clear_port_operation(
         action, device_id, ports, protected=protected, ledger_undo=False
     )
