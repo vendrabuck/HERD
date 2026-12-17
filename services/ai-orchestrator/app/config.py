@@ -52,6 +52,15 @@ class Settings(HerdBaseSettings):
     # immediately instead of spending a second provider call. Replaces the
     # old hardcoded MAX_REPAIR_ATTEMPTS constant in app/services/generator.py.
     ai_generate_max_repairs: int = Field(default=2, ge=0, le=5)
+    # Issue #2034 (AI-PROV-22): the bounds on the model requests of the four
+    # structured calls (topology proposal, template identity, recipe draft, purpose
+    # classification). Each request may take at most ai_structured_call_timeout_s,
+    # and every request of one route request ends by ai_structured_deadline_s after
+    # the first one was sent. The defaults assume a server that writes about 30 output
+    # tokens a second (not measured); a slower one needs both raised together
+    # (docs/ENV_VARS.md has the arithmetic).
+    ai_structured_call_timeout_s: float = Field(default=300.0, gt=0)
+    ai_structured_deadline_s: float = Field(default=600.0, gt=0)
     # Per-user daily token budget (input + output) across all AI features:
     # topology generation, the reservation assistant, and template-identity
     # suggestions. 0 (default) disables enforcement entirely and writes no
@@ -169,6 +178,17 @@ class Settings(HerdBaseSettings):
     # disables either, as in reservations.
     reservation_max_duration_seconds: int = Field(default=30 * 24 * 3600, ge=0)
     reservation_max_start_ahead_seconds: int = Field(default=365 * 24 * 3600, ge=0)
+    # Execution's bound on a configure's driver call (EXECUTION_TIMEOUT_SECONDS, the
+    # same variable execution reads, issue #2042): a commit's configuration push
+    # waits that long plus CONFIGURE_PUSH_MARGIN_SECONDS for execution's answer
+    # (AI-COMMIT-16), so a configure still inside execution's bound is not cut
+    # off by the push's own read timeout (AI_COMMIT_CONFIG_DEADLINE_S can still end it).
+    # tests/unit/test_execution_timeout_parity.py pins the two defaults.
+    execution_timeout_seconds: int = 30
+    # The most seconds all of one commit's configuration pushes may take together
+    # (AI-COMMIT-20, issue #2042); a device not reached by then is answered
+    # `skipped` and one in flight `unknown`.
+    ai_commit_config_deadline_s: float = Field(default=300.0, gt=0)
 
     inventory_service_url: str = "http://inventory:8000"
     cabling_service_url: str = "http://cabling:8000"
@@ -208,3 +228,47 @@ def warn_if_anthropic_api_key_unused() -> None:
     """
     if settings.anthropic_api_key and not settings.ai_api_key:
         logger.warning(LEGACY_ANTHROPIC_ENV_WARNING)
+
+
+DEADLINE_BELOW_REQUEST_WARNING = (
+    "AI_STRUCTURED_DEADLINE_S ({deadline:g}) is below AI_STRUCTURED_CALL_TIMEOUT_S "
+    "({timeout:g}); each model request ends at the deadline, so the deadline is the "
+    "real per-request bound. Raise it to at least the per-request value."
+)
+COMMIT_DEADLINE_BELOW_PUSH_WARNING = (
+    "AI_COMMIT_CONFIG_DEADLINE_S ({deadline:g}) is below EXECUTION_TIMEOUT_SECONDS plus "
+    "{margin:g} ({push:g}); a configure that uses its whole bound is cut off at the "
+    "deadline and reported unknown. Raise it to at least {push:g}."
+)
+
+
+def warn_if_deadlines_below_their_request_bounds() -> None:
+    """Log once per deadline that is set below the bound of one request under it.
+
+    A deadline smaller than the per-request bound makes the deadline the real
+    bound of every request and leaves the per-request value unreachable:
+    AI_STRUCTURED_DEADLINE_S under AI_STRUCTURED_CALL_TIMEOUT_S (AI-PROV-22), and
+    AI_COMMIT_CONFIG_DEADLINE_S under the wait of one configuration push, execution's
+    configure bound plus CONFIGURE_PUSH_MARGIN_SECONDS (AI-COMMIT-16, AI-COMMIT-20).
+    The values are used as set; this only says so. Numbers only in the text. Call
+    once from app.main at process startup; never call this per-request.
+    """
+    # Imported here: the committer reads `settings` from this module.
+    from app.services.committer import CONFIGURE_PUSH_MARGIN_SECONDS
+
+    if settings.ai_structured_deadline_s < settings.ai_structured_call_timeout_s:
+        logger.warning(
+            DEADLINE_BELOW_REQUEST_WARNING.format(
+                deadline=settings.ai_structured_deadline_s,
+                timeout=settings.ai_structured_call_timeout_s,
+            )
+        )
+    push_s = settings.execution_timeout_seconds + CONFIGURE_PUSH_MARGIN_SECONDS
+    if settings.ai_commit_config_deadline_s < push_s:
+        logger.warning(
+            COMMIT_DEADLINE_BELOW_PUSH_WARNING.format(
+                deadline=settings.ai_commit_config_deadline_s,
+                margin=CONFIGURE_PUSH_MARGIN_SECONDS,
+                push=push_s,
+            )
+        )

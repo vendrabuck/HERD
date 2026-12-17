@@ -26,6 +26,7 @@ vi.mock("react-hot-toast", () => ({
 
 import {
   CONFIG_RESTORE_ANSWER_LOST_TEXT,
+  CURRENT_VERSION_TITLE,
   DeviceConfigSection,
 } from "@/components/device-config/DeviceConfigSection";
 import { toastText } from "../toastText";
@@ -620,6 +621,133 @@ describe("DeviceConfigSection", () => {
       );
       await confirmRestore();
       await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored as a new version"));
+    });
+  });
+
+  describe("the Current mark (issue #2070)", () => {
+    const V1 = makeVersion({ id: "ver-1", version_number: 1 });
+    const V2 = makeVersion({ id: "ver-2", version_number: 2, description: "draft" });
+
+    function listing(current: unknown, items = [V2, V1]) {
+      const page: Record<string, unknown> = { items, total: items.length, skip: 0, limit: 500 };
+      if (current !== "absent") page.current_config_version_id = current;
+      server.use(http.get(VERSIONS_URL, () => HttpResponse.json(page)));
+    }
+
+    function rowOf(label: string): HTMLElement {
+      return screen.getByText(label).closest("tr") as HTMLElement;
+    }
+
+    it("marks the version the device runs, not the newest one", async () => {
+      listing("ver-1");
+      renderWithProviders(<DeviceConfigSection deviceId={DEVICE_ID} />);
+      await screen.findByText("v2");
+      const marks = screen.getAllByText("Current");
+      expect(marks).toHaveLength(1);
+      expect(rowOf("v1")).toContainElement(marks[0]);
+      expect(within(rowOf("v2")).queryByText("Current")).not.toBeInTheDocument();
+      expect(marks[0]).toHaveAttribute("title", CURRENT_VERSION_TITLE);
+      expect(CURRENT_VERSION_TITLE).toBe(
+        "The version the last successful apply pushed to the device",
+      );
+    });
+
+    it.each([
+      ["null, no version was ever applied", null],
+      ["an id no listed version has", "ver-gone"],
+      ["absent, an inventory that does not send it", "absent"],
+      ["not text", 7],
+    ])("marks no version when the current id is %s", async (_label, current) => {
+      listing(current);
+      renderWithProviders(<DeviceConfigSection deviceId={DEVICE_ID} />);
+      await screen.findByText("v2");
+      expect(screen.getByText("v1")).toBeInTheDocument();
+      expect(screen.queryByText("Current")).not.toBeInTheDocument();
+    });
+
+    it("takes the current id from the first page of the walk", async () => {
+      const all = Array.from({ length: 501 }, (_, i) =>
+        makeVersion({ id: `ver-${501 - i}`, version_number: 501 - i }),
+      );
+      server.use(
+        http.get(VERSIONS_URL, ({ request }) => {
+          const url = new URL(request.url);
+          const skip = Number(url.searchParams.get("skip"));
+          const limit = Number(url.searchParams.get("limit"));
+          return HttpResponse.json({
+            items: all.slice(skip, skip + limit),
+            total: all.length,
+            skip,
+            limit,
+            current_config_version_id: skip === 0 ? "ver-7" : "ver-1",
+          });
+        }),
+      );
+      renderWithProviders(<DeviceConfigSection deviceId={DEVICE_ID} />);
+      await screen.findByText("v1");
+      expect(screen.getAllByText("Current")).toHaveLength(1);
+      expect(rowOf("v7")).toContainElement(screen.getByText("Current"));
+    });
+
+    it("moves the mark after Apply now succeeds, by reading the list again", async () => {
+      let current: string | null = null;
+      let listReads = 0;
+      server.use(
+        http.get(VERSIONS_URL, () => {
+          listReads += 1;
+          return HttpResponse.json({
+            items: [V2, V1],
+            total: 2,
+            skip: 0,
+            limit: 500,
+            current_config_version_id: current,
+          });
+        }),
+        http.post(`${VERSIONS_URL}/ver-2/apply`, () => {
+          current = "ver-2";
+          return HttpResponse.json({
+            version_id: "ver-2",
+            run_id: "run-12345678",
+            status: "success",
+            error: null,
+          });
+        }),
+      );
+      const user = userEvent.setup();
+      renderWithProviders(<DeviceConfigSection deviceId={DEVICE_ID} />);
+      await screen.findByText("v2");
+      expect(screen.queryByText("Current")).not.toBeInTheDocument();
+      await user.click(within(rowOf("v2")).getByRole("button", { name: "Apply" }));
+      const dialog = await screen.findByRole("dialog", { name: "Apply config to device" });
+      await user.click(within(dialog).getByRole("button", { name: "Apply now" }));
+      await waitFor(() => expect(within(rowOf("v2")).getByText("Current")).toBeInTheDocument());
+      expect(listReads).toBe(2);
+      expect(within(rowOf("v1")).queryByText("Current")).not.toBeInTheDocument();
+    });
+
+    it("reads the list again after an apply that failed with no usable answer", async () => {
+      let listReads = 0;
+      server.use(
+        http.get(VERSIONS_URL, () => {
+          listReads += 1;
+          return HttpResponse.json({
+            items: [V1],
+            total: 1,
+            skip: 0,
+            limit: 500,
+            current_config_version_id: listReads > 1 ? "ver-1" : null,
+          });
+        }),
+        http.post(`${VERSIONS_URL}/ver-1/apply`, () => new HttpResponse(null, { status: 502 })),
+      );
+      const user = userEvent.setup();
+      renderWithProviders(<DeviceConfigSection deviceId={DEVICE_ID} />);
+      await screen.findByText("v1");
+      await user.click(within(rowOf("v1")).getByRole("button", { name: "Apply" }));
+      const dialog = await screen.findByRole("dialog", { name: "Apply config to device" });
+      await user.click(within(dialog).getByRole("button", { name: "Apply now" }));
+      await waitFor(() => expect(within(rowOf("v1")).getByText("Current")).toBeInTheDocument());
+      expect(toastError).toHaveBeenCalled();
     });
   });
 });

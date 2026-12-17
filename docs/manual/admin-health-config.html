@@ -122,7 +122,7 @@
 
     <h2 class="sec" id="config">Every change, kept</h2>
     <p class="sectitle">Device configuration versions</p>
-    <p>Every device config is a numbered <strong>version</strong>, written first and applied later. You write one with <b>New version</b> on the device page, and a <b>Restore</b> or the <a href="user-assistant.html#write">AI assistant</a> writes one too; nothing reaches the device until someone applies a version, and only a successful apply makes it the device's current config. The device page's <b>Configuration history</b> lists the versions newest first with who wrote each one, when, and its description. The version list, the diff, and a version's detail all follow device visibility: a device outside your groups answers "Device not found", exactly like the device page. Admins see every device.</p>
+    <p>Every device config is a numbered <strong>version</strong>, written first and applied later. You write one with <b>New version</b> on the device page, and a <b>Restore</b> or the <a href="user-assistant.html#write">AI assistant</a> writes one too; nothing reaches the device until someone applies a version, and only a successful apply makes it the device's current config. The device page's <b>Configuration history</b> lists the versions newest first with who wrote each one, when, and its description, and marks <b>Current</b> on the version the last successful apply pushed to the device; no row carries the mark until a version has been applied for real, and a dry run never moves it. The version list, the diff, and a version's detail all follow device visibility: a device outside your groups answers "Device not found", exactly like the device page. Admins see every device.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -138,12 +138,12 @@
         <a class="shot-full" href="assets/shots/admin-health-config/config-history.png">Open the full-size image</a>
         <!-- shot:admin-health-config/config-history:end -->
       </div>
-      <p class="shotcap"><b>Configuration history</b> on a device page, with two versions ticked for Compare. Every row offers View, Restore, and Apply; no row is marked as the live one.</p>
+      <p class="shotcap"><b>Configuration history</b> on a device page, with two versions ticked for Compare. Every row offers View, Restore, and Apply. No row carries the <b>Current</b> mark in this picture; HERD puts that mark on the version the last successful apply pushed to the device.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Compare.</b> Tick exactly two versions, then press Compare: a dialog titled <b>Config diff</b> shows the first one you ticked against the second (see <a href="#diff">Diff &amp; restore</a>).</li>
-      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b>; with a time, it reads <b>Schedule</b>.</li>
+      <li><b>Apply.</b> Opens <b>Apply config to device</b> with one field, <b>Schedule for (optional)</b>. Left blank, the button reads <b>Apply now</b>; with a time, it reads <b>Schedule</b>. A successful real apply marks that version <b>Current</b>; a failed apply or a dry run does not.</li>
       <li><b>Restore.</b> Asks "Restore this version?", then creates a new version copied from this one, described "Restored from v1" here. The new version is a draft: nothing reaches the device until you apply it.</li>
       <li><b>New version.</b> Opens <b>New config version</b>: <b>Config (JSON)</b> and <b>Description (optional)</b>, then <b>Save</b>.</li>
       <li><b>View.</b> Shows that version's config as JSON.</li>

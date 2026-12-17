@@ -234,6 +234,14 @@ services:
       - "--entryPoints.web.http.redirections.entryPoint.to=websecure"
       - "--entryPoints.web.http.redirections.entryPoint.scheme=https"
       - "--entryPoints.websecure.address=:443"
+      # Time allowed to read a whole request, body included (issue #2040). Traefik
+      # v3's default is 60 seconds, which cuts a slow upload. The largest body a
+      # route takes at its defaults is AI generate's, 26,476,544 bytes (5 files of
+      # 5 MiB plus 256 KiB); in 300 seconds that needs a link of 706 kbit/s or
+      # faster. The value is finite so a slow client cannot hold a request read open
+      # for ever. It bounds how long a request takes to ARRIVE, not how long an
+      # answer takes. OPS-GUARD-20 pins it.
+      - "--entryPoints.websecure.transport.respondingTimeouts.readTimeout=300s"
       # Browser security headers on every router of the HTTPS entry point (issue
       # #1332): the middleware is defined in infra/traefik/dynamic.yml, which also
       # says why the frontend router alone adds the Content-Security-Policy.
@@ -1009,6 +1017,8 @@ services:
       AI_API_KEY: ${AI_API_KEY:-}
       AI_MODEL: ${AI_MODEL:-claude-sonnet-4-6}
       AI_GENERATE_MAX_REPAIRS: ${AI_GENERATE_MAX_REPAIRS:-2}
+      AI_STRUCTURED_CALL_TIMEOUT_S: ${AI_STRUCTURED_CALL_TIMEOUT_S:-300}
+      AI_STRUCTURED_DEADLINE_S: ${AI_STRUCTURED_DEADLINE_S:-600}
       AI_RESOLVER_CANDIDATES_PER_TEMPLATE: ${AI_RESOLVER_CANDIDATES_PER_TEMPLATE:-8}
       AI_RESOLVER_MAX_SEARCH_STEPS: ${AI_RESOLVER_MAX_SEARCH_STEPS:-5000}
       # Reservations' window bounds, read here too (issue #1948): a generation window
@@ -1018,6 +1028,10 @@ services:
       RESERVATION_START_GRACE_SECONDS: ${RESERVATION_START_GRACE_SECONDS:-300}
       RESERVATION_MAX_DURATION_SECONDS: ${RESERVATION_MAX_DURATION_SECONDS:-2592000}
       RESERVATION_MAX_START_AHEAD_SECONDS: ${RESERVATION_MAX_START_AHEAD_SECONDS:-31536000}
+      # Execution's bound on a configure's driver call, read here too (issue #2042): a
+      # commit's configuration push waits that long plus a margin for execution's answer.
+      EXECUTION_TIMEOUT_SECONDS: ${EXECUTION_TIMEOUT_SECONDS:-30}
+      AI_COMMIT_CONFIG_DEADLINE_S: ${AI_COMMIT_CONFIG_DEADLINE_S:-300}
       AI_TLS_VERIFY: ${AI_TLS_VERIFY:-true}
       AI_CA_CERT: ${AI_CA_CERT:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

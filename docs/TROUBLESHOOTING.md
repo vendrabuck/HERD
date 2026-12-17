@@ -228,6 +228,14 @@ The Traefik command attaches the `security-headers@file` middleware to the HTTPS
 
 Remedy: fix the file, check it with `uv run --frozen pytest tests/unit/test_gateway_security_headers.py`, which reads it as YAML and pins every value in it, then recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`): the file is a single-file bind mount, so a fix that replaces it (a git checkout, or an editor that saves by renaming) does not reach the running container. `curl -s http://127.0.0.1:8080/api/http/routers` (the loopback-only dashboard port) lists each router with its status.
 
+### A large or slow upload fails after 60 seconds
+
+Symptom: a request that sends a large body (an upload over a slow link, a script that streams its body) ends after about 60 seconds, while the client is still sending, in a `504 Gateway Timeout` or a `499` from the gateway, and the service behind it receives a body that stops short. Traefik v3 reads a whole request, body included, under a `readTimeout` of 60 seconds by default, and the gateway before issue #2040 did not set it. A slow ANSWER is not cut: a request that arrives in full and then waits minutes for its response is not affected (answers of 130 and 320 seconds were measured, over HTTP/1.1 and HTTP/2).
+
+Since issue #2040 the Traefik command in `docker-compose.yml` sets `--entryPoints.websecure.transport.respondingTimeouts.readTimeout=300s` (OPS-GUARD-20), so a body has 300 seconds to arrive: the largest body a route takes at its defaults, 26,476,544 bytes, needs a link of 706 kbit/s or faster. A body still arriving after 300 seconds is cut the same way; the value is finite on purpose, so a slow client cannot hold a request read open for ever.
+
+Remedy: a Traefik container created before the flag keeps the old value, because Traefik reads its command line only at start and a restart reuses the container's old command. Recreate it, never restart it: `docker compose up -d --no-deps --force-recreate traefik`. To check, `docker inspect <traefik container> --format '{{json .Config.Cmd}}'` lists the flag when the container has it.
+
 ### Login succeeds but every API call returns 401
 
 Either:
@@ -552,6 +560,14 @@ See [AI_GENERATE.md](AI_GENERATE.md#device-configs-the-allowlist).
 The commit toast says how many device configs failed; each failed `config_results` row carries `status: failed`, and a missing grant reads `error: Admin access or device manage grant required`. The `/execute` endpoint requires admin for most actions, but allows a non-admin to run the `configure` action when they hold an ACL `manage` grant on the device. A non-admin commit with `apply_configs=true` that lacks `manage` on a device will see a failed config row for it. This is by design: the topology and reservation are still created successfully; only the config step failed.
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
+
+### `Topology created, but N device configs got no answer in time and may still be applying`
+
+The commit's configuration push for those devices got no answer from execution: each such `config_results` row carries `status: unknown` and an `error` starting `no answer from execution`. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
+
+### `The AI model did not answer in time; no topology was generated. Retry the request.`
+
+`POST /api/ai/generate` answered 504: a model request took longer than `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), or all of the request's model requests together passed `AI_STRUCTURED_DEADLINE_S` (600 seconds). The model endpoint is stalled or slower than those bounds. Check the endpoint; a slow self-hosted model that honestly needs longer needs both values raised together, the deadline to at least the per-request value times the requests that must fit ([ENV_VARS.md](ENV_VARS.md)). Template identity suggestions, recipe drafting, and purpose classification have the same bounds and answer their usual 502 when they run out.
 
 ### AI button is missing from the topology editor
 

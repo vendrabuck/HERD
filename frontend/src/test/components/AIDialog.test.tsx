@@ -321,6 +321,38 @@ describe("AIDialog", () => {
     expect(toastError.mock.calls[0][0]).toMatch(/model timeout/);
   });
 
+  it("toasts the service's 504 sentence when the model did not answer in time (issue #2034)", async () => {
+    const sentence =
+      "The AI model did not answer in time; no topology was generated. Retry the request.";
+    server.use(
+      http.post("/api/ai/generate", () =>
+        HttpResponse.json({ detail: sentence }, { status: 504 }),
+      ),
+    );
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), {
+      target: { value: "go" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe(sentence);
+  });
+
+  it("names the timeout when a 504 carries no detail, as a gateway's does (issue #2034)", async () => {
+    server.use(
+      http.post("/api/ai/generate", () => new HttpResponse("Gateway Timeout", { status: 504 })),
+    );
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), {
+      target: { value: "go" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe(
+      "The AI model did not answer in time. Retry the request.",
+    );
+  });
+
   it("fills the times with the commit dialog's defaults (issue #1948)", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {

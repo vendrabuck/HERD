@@ -24,6 +24,7 @@ from anthropic import (
 )
 
 from app.services.llm_provider import (
+    AICallTimeoutError,
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
@@ -95,9 +96,11 @@ class AnthropicProvider:
         # it computes that max_tokens could exceed its default-timeout ceiling
         # (raising "Streaming is required for operations that may take longer than 10
         # minutes"), which trips for large max_tokens with a reasoning model. The real
-        # per-call bound is enforced upstream by asyncio.wait_for(timeout_s) in call(),
-        # so a generous SDK timeout here just clears that pre-flight guard without
-        # changing the effective deadline.
+        # per-call bound is the `timeout_s` each caller passes, enforced by
+        # asyncio.wait_for in call() and call_stream(): the assistant passes
+        # ASSISTANT_PER_CALL_TIMEOUT_S and the four structured calls pass
+        # AI_STRUCTURED_CALL_TIMEOUT_S, cut to what remains of their deadline (issue
+        # #2034). This SDK timeout is reached only by a call given no `timeout_s`.
         http_client = _build_anthropic_http_client(verify_tls=verify_tls, ca_cert=ca_cert)
         self._client = AsyncAnthropic(
             api_key=api_key or "EMPTY",
@@ -153,7 +156,7 @@ class AnthropicProvider:
         try:
             sdk_msg = await (asyncio.wait_for(coro, timeout_s) if timeout_s is not None else coro)
         except asyncio.TimeoutError as exc:
-            raise AIError(f"AI call exceeded {timeout_s}s") from exc
+            raise AICallTimeoutError(f"AI call exceeded {timeout_s}s") from exc
         except (APIConnectionError, httpx.TransportError) as exc:
             # APIConnectionError (base of APITimeoutError) covers connection
             # refused, DNS failure, and TLS/CA verification failure; the bare
@@ -202,7 +205,7 @@ class AnthropicProvider:
             async with self._client.messages.stream(**kwargs) as stream:
                 async for event in stream:
                     if deadline is not None and asyncio.get_event_loop().time() > deadline:
-                        raise AIError(f"AI call exceeded {timeout_s}s")
+                        raise AICallTimeoutError(f"AI call exceeded {timeout_s}s")
                     # The SDK surfaces text-only deltas via this typed event; it
                     # excludes thinking/tool_use input deltas, which is exactly
                     # the filter we want (forward real answer text only).
@@ -212,7 +215,7 @@ class AnthropicProvider:
                             yield TextDelta(text=text)
                 final = await stream.get_final_message()
         except asyncio.TimeoutError as exc:
-            raise AIError(f"AI call exceeded {timeout_s}s") from exc
+            raise AICallTimeoutError(f"AI call exceeded {timeout_s}s") from exc
         except (APIConnectionError, httpx.TransportError) as exc:
             raise AIProviderUnavailableError(
                 f"AI provider endpoint unreachable: {type(exc).__name__}: {exc}"
