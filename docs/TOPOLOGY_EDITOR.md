@@ -91,6 +91,10 @@ connection.
    you reuse it. A port with a registered physical cable is tagged `CABLED`
    (informational only, still selectable); an uncabled port is tagged `no cable`
    (informational too, mirroring the old `(no cable)` warning).
+   A port at an end of a connection an admin shared between two switches is tagged
+   `backbone` and cannot be chosen as the end of a line: its row is grayed out, a click
+   says why, and a drag or Connect 1:1 passes it by. Quick connect lists it as
+   `(backbone)`, disabled, and the element attach dialog tags it the same way.
 3. **Connect 1:1 in order** pairs every remaining free port on both sides top to bottom in
    one click, for the common case of wiring two same-size switches straight across.
 4. **Review (N)** expands a summary strip listing every line before you commit.
