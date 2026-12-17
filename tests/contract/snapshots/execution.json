@@ -46,6 +46,10 @@
     ],
     [
       "POST",
+      "/internal/wiring/unreleased-ports"
+    ],
+    [
+      "POST",
       "/reservations/{reservation_id}/wiring/redrive-pinned-releases"
     ],
     [
@@ -282,6 +286,39 @@
       ],
       "type": "object"
     },
+    "UnreleasedPortHold": {
+      "properties": {
+        "device_id": "string",
+        "layer": "string",
+        "port": "string",
+        "reservation_id": "string"
+      },
+      "required": [
+        "device_id",
+        "layer",
+        "port",
+        "reservation_id"
+      ],
+      "type": "object"
+    },
+    "UnreleasedPortsRequest": {
+      "properties": {
+        "ports": "array"
+      },
+      "required": [
+        "ports"
+      ],
+      "type": "object"
+    },
+    "UnreleasedPortsResponse": {
+      "properties": {
+        "held": "array"
+      },
+      "required": [
+        "held"
+      ],
+      "type": "object"
+    },
     "ValidatePackageRequest": {
       "properties": {
         "connection_type": "string",
@@ -351,6 +388,17 @@
         "retryable",
         "status",
         "switch_device_id"
+      ],
+      "type": "object"
+    },
+    "WiringPortRef": {
+      "properties": {
+        "device_id": "string",
+        "port": "string"
+      },
+      "required": [
+        "device_id",
+        "port"
       ],
       "type": "object"
     },
