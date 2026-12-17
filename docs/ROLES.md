@@ -41,6 +41,7 @@ is issued with the lower role.
 | Remove devices from inventory | | yes | yes |
 | Create, update, delete ports | | yes | yes |
 | Create backend connections (cabling) | | yes | yes |
+| Share a chain of switch-to-switch connections, or make it exclusive | | yes | yes |
 | Delete backend connections | | yes | yes |
 | Create topologies | yes | yes | yes |
 | Update, delete topologies (creator or admin) | creator | yes | yes |
@@ -89,7 +90,7 @@ A user can:
 
 A user cannot:
 - Add, modify, or remove devices from the inventory
-- Create or remove backend cabling connections
+- Create, remove, or change the sharing of backend cabling connections
 - Create, update, or delete user groups
 - Add or remove group members
 - Create, view, or delete ACL grants
@@ -105,6 +106,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Bulk export and import devices and templates (`GET /api/inventory/devices/export`, `POST /api/inventory/devices/import`, `GET /api/inventory/templates/export`, `POST /api/inventory/templates/import`)
 - Create backend connections between device ports (`POST /api/cabling/connections`)
 - Remove backend connections (`DELETE /api/cabling/connections/{id}`)
+- Share a chain of switch-to-switch connections, or make it exclusive again (`PATCH /api/cabling/connections/{id}`), and read the chain a change would act on (`GET /api/cabling/connections/{id}/sharing-chain`)
 - Create, update, and delete user groups (`POST/PUT/DELETE /api/auth/groups`)
 - Add and remove group members (`POST/DELETE /api/auth/groups/{id}/members`)
 - Bulk add and remove group members (`POST /api/auth/groups/{id}/members/bulk`, `POST /api/auth/groups/{id}/members/bulk-remove`)
@@ -1306,8 +1308,12 @@ nothing is returned.
 Loosely edit the fork canvas (stored as a draft with no reconcile) and commit a
 reconcile that appends a fork version. Both mutations require the reservation to
 be `ACTIVE`; a fork is editable only while its reservation is live, and either
-returns `409` otherwise. A save whose wiring would claim a port already held by
-another active reservation returns `409` naming the blocking reservation. Since
+returns `409` otherwise. A save chooses each link's path around the ports other active
+reservations hold, and a save for which every path is held returns `409` with the
+conflicting ports and the blocking reservation. Each conflict also carries the holder's
+`owner_name`, `start_time`, and `end_time` when the caller may see that reservation
+under the calendar's rule (an admin sees every holder; a non-admin sees their own, or a
+holder all of whose devices are visible to them), and no name or window otherwise. Since
 the 2026-09-04 fork endpoint-membership fix, a save (or the activation snapshot)
 naming a canvas endpoint device outside the reservation's own device set also
 returns `409` (`fork_device_not_member`, naming the offending device ids);
@@ -1563,6 +1569,8 @@ Admins may execute any action. A non-admin may call this endpoint only when the 
 A `reservation_id`, when given, must name a reservation that holds the device and, for a non-admin, one the caller owns (admins are exempt from ownership, not from the device check); otherwise the call is refused with 422 before any run row or driver call, and with 503 when the reservations service cannot answer. The run row's reservation is therefore always one that held the device.
 
 The body also takes `method_kwargs`, `dry_run` (default false), and an optional `config_version_id`: the config version the arguments came from. Inventory's two apply paths send it, the run records it, and a retry of a run whose stored arguments were masked reads the configuration back from it (see Retry below). It is recorded, not checked, at execute time.
+
+A port action (`connect_ports`, `disconnect_ports`, `add_to_vlan`, `remove_from_vlan`) that names a protected port, an end of a connection cabling marks shared (ADR 0019), is refused with 409 `port_protected` before any run row is written or driver loaded, for admins too; names are compared without regard to case or surrounding spaces. On a device with a protected port, arguments that name a port other than as a string under `port`, `port_a`, or `port_b`, or that carry another key beside `vlan_id` and `tag`, are refused with 422. When cabling cannot answer which ports are protected, the call is refused with 503. A retry of a failed run is judged the same way.
 
 ### Retry a failed run
 
@@ -1907,12 +1915,41 @@ Content-Type: application/json
 }
 ```
 
+The body may also carry `sharing`, `exclusive` (the default) or `shared`; every
+connection answer carries the field. A new exclusive cable at a device that has no driver
+(a patch panel, for example) and already carries a shared cable is refused with 409.
+
 ### Remove a connection
 
 ```
 DELETE /api/cabling/connections/{connection_id}
 Authorization: Bearer <admin-token>
 ```
+
+The delete of a shared cable whose chain holds more than one cable is refused with 409
+`shared_chain_delete`; make the chain exclusive first.
+
+### Share a chain of connections, or make it exclusive
+
+```
+GET   /api/cabling/connections/{connection_id}/sharing-chain
+PATCH /api/cabling/connections/{connection_id}
+Authorization: Bearer <admin-token>
+Content-Type: application/json
+
+{"sharing": "shared", "connection_ids": ["uuid-of-each-cable-of-the-chain"]}
+```
+
+Admin and superadmin only. A chain is the connection and every cable reached through
+devices that have no driver, such as patch panels; a change acts on all of them
+together, and `connection_ids` must name the chain the caller was shown (409
+`sharing_chain_differs` otherwise). `GET .../sharing-chain` answers the chain and
+whether it may be shared. A chain may be shared only when both ends are Layer 2
+switches (422 otherwise), only while execution holds no unreleased wiring on its ports
+(409 `sharing_ports_wired`; 503 when execution cannot answer) and no active reservation
+wires one (409 `sharing_ports_claimed`); it may be made exclusive only while at most one
+active reservation uses it (409 `shared_link_in_use`). The ends of a shared connection are
+protected ports for execution (see Manually execute a driver action).
 
 ---
 
@@ -2046,6 +2083,8 @@ Authorization: Bearer <admin-token>
 | `/api/cabling/connections/{id}` | GET | yes | yes | yes |
 | `/api/cabling/connections` | POST | | yes | yes |
 | `/api/cabling/connections/{id}` | DELETE | | yes | yes |
+| `/api/cabling/connections/{id}` | PATCH | | yes | yes |
+| `/api/cabling/connections/{id}/sharing-chain` | GET | | yes | yes |
 | `/api/cabling/pathfind` | POST | yes, filtered to visible devices | yes | yes |
 | `/api/cabling/pathfind/batch` | POST | yes, filtered to visible devices | yes | yes |
 | `/api/cabling/topologies` | GET | yes | yes | yes |
@@ -2058,6 +2097,7 @@ Authorization: Bearer <admin-token>
 | `/api/cabling/topologies/import` | POST | create yes; update creator, per row; filtered to visible devices | yes | yes |
 | `/api/cabling/internal/forks` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/by-device/{device_id}` | GET | internal | internal | internal |
+| `/api/cabling/internal/protected-ports` | GET | internal | internal | internal |
 | `/api/acl/grants` | GET | | yes | yes |
 | `/api/acl/grants/{id}` | GET | | yes | yes |
 | `/api/acl/grants` | POST | | yes | yes |
@@ -2071,6 +2111,7 @@ Authorization: Bearer <admin-token>
 | `/api/execution/execute` | POST | yes (`configure` only, with device `manage` grant) | yes | yes |
 | `/api/execution/runs/{id}/retry` | POST | | yes | yes |
 | `/api/execution/device-check` | POST | internal | internal | internal |
+| `/api/execution/internal/wiring/unreleased-ports` | POST | internal | internal | internal |
 | `/api/execution/device-health/{device_id}` | GET | yes (device visible; any other device answers as unpolled) | yes | yes |
 | `/api/execution/device-health` | GET | | yes | yes |
 | `/api/v1/reservations` | POST | yes (as the caller) | yes | yes |
