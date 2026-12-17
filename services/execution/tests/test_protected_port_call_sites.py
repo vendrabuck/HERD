@@ -15,8 +15,12 @@ one for another action, device, or port set, no driver child starts; with the cl
 the decision gave, it does.
 
 The scan's limits: it matches a reference by its bare name (`name` or `x.name`), so an
-alias made with `getattr` or an import under another name is not seen, and it judges a
-call's action only when the action is a string literal at the call.
+alias made with `getattr` or an import under another name is not seen; it judges a
+call's action only when the action is a string literal at the call; it sees a clearance
+built only by a call named `PortClearance`, so a copy made with `dataclasses.replace` or
+`copy` is not seen (the table half catches such a copy made inside
+`_run_driver_with_retry`, but neither half catches one made in a caller); and it orders the manual choke's calls by
+source position, not by control flow.
 """
 
 import ast
@@ -126,23 +130,87 @@ def test_drive_run_is_reached_only_from_run_driver_action():
     }
 
 
-def test_run_driver_action_asks_for_the_decision_before_the_run_row():
-    """The manual choke calls `_assert_ports_unprotected` before `create_execution_run`
-    and before `_drive_run`, in its own body."""
-    tree = _modules()["services/execution_service.py"]
-    fn = next(
+def _call_positions(fn: ast.AST, name: str) -> list[tuple[int, int]]:
+    """The source position (line, column) of every call of the bare name `name` in `fn`,
+    at any depth, in source order."""
+    return sorted(
+        (node.lineno, node.col_offset)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+    )
+
+
+def _run_driver_action(tree: ast.Module) -> ast.AsyncFunctionDef:
+    return next(
         n
         for n in ast.walk(tree)
         if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_driver_action"
     )
-    order = [
-        node.func.id
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    ]
-    first_check = order.index("_assert_ports_unprotected")
-    assert first_check < order.index("create_execution_run")
-    assert first_check < order.index("_drive_run")
+
+
+def _check_precedes_the_run(fn: ast.AST) -> bool:
+    """True when the first `_assert_ports_unprotected` call in `fn` comes, in source
+    order, before every `create_execution_run` and every `_drive_run` call in it."""
+    checks = _call_positions(fn, "_assert_ports_unprotected")
+    later = _call_positions(fn, "create_execution_run") + _call_positions(fn, "_drive_run")
+    return bool(checks) and bool(later) and all(checks[0] < position for position in later)
+
+
+def test_run_driver_action_asks_for_the_decision_before_the_run_row():
+    """The manual choke calls `_assert_ports_unprotected` before every
+    `create_execution_run` and every `_drive_run` call in its own body, by source
+    position (line, then column) at any nesting depth. It compares positions, not
+    control flow: a check inside a branch the run does not take is not seen; the table
+    half's manual test catches that."""
+    tree = _modules()["services/execution_service.py"]
+    assert _check_precedes_the_run(_run_driver_action(tree))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The reviewer's broken copy: the run row is written inside a branch, above the
+        # check. A breadth-first walk lists the nested call after the check.
+        """
+async def run_driver_action(db, device_data, action, port_a, port_b, method_kwargs):
+    if action:
+        await create_execution_run(db)
+    await _assert_ports_unprotected(1, action, port_a, port_b, method_kwargs)
+    await _drive_run(db)
+""",
+        # The driver is reached inside a branch above the check.
+        """
+async def run_driver_action(db, device_data, action, port_a, port_b, method_kwargs):
+    await create_execution_run(db)
+    if action:
+        await _drive_run(db)
+    await _assert_ports_unprotected(1, action, port_a, port_b, method_kwargs)
+""",
+        # No check at all.
+        """
+async def run_driver_action(db, device_data, action, port_a, port_b, method_kwargs):
+    await create_execution_run(db)
+    await _drive_run(db)
+""",
+    ],
+    ids=["run-row-nested-above", "drive-nested-above", "no-check"],
+)
+def test_the_order_check_refuses_a_run_reached_before_the_decision(body):
+    assert not _check_precedes_the_run(_run_driver_action(ast.parse(body)))
+
+
+def test_the_order_check_admits_a_nested_run_after_the_decision():
+    body = """
+async def run_driver_action(db, device_data, action, port_a, port_b, method_kwargs):
+    await _assert_ports_unprotected(1, action, port_a, port_b, method_kwargs)
+    if action:
+        run = await create_execution_run(db)
+        try:
+            await _drive_run(db, run)
+        finally:
+            pass
+"""
+    assert _check_precedes_the_run(_run_driver_action(ast.parse(body)))
 
 
 def test_the_paths_that_bypass_both_chokes_run_only_fixed_non_port_actions():
