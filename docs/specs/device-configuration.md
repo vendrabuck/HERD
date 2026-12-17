@@ -58,7 +58,7 @@ reservation ownership) are numbered rules in section 8.
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
 | Config version | One numbered snapshot of a device's configuration: the config object, the connection type it was validated against, a free-text description, the author, an optional `restored_from_id`, and the id of the last run that applied it | inventory | `device_config_versions` (`DeviceConfigVersion` in `services/inventory/app/models/device_config_version.py`); `last_apply_run_id` is a bare execution id, no foreign key |
-| Current config pointer | `devices.current_config_version_id`, the version a successful apply last pushed for real, immediate or scheduled (a dry run never moves it); no route returns it | inventory | `devices` |
+| Current config pointer | `devices.current_config_version_id`, the version a successful apply last pushed for real, immediate or scheduled (a dry run never moves it); the config-version list answers it (CFG-VER-17) | inventory | `devices` |
 | Config schema registry | HERD's own JSON Schema for the `configure` input of three connection types | common | `CONFIG_SCHEMAS` in `services/common/herd_common/device_config.py` |
 | Published config schema | A schema a driver returns from its `config_schema()` classmethod, preferred over the registry | execution (captured), inventory (proxied) | `driver_cache.config_schema_json` (`DriverCache` in `services/execution/app/models/driver_cache.py`) |
 | Apply job | A scheduled push of one version to its device, optionally a dry run and optionally tied to a reservation | inventory | `device_config_apply_jobs` (`DeviceConfigApplyJob` in `services/inventory/app/models/device_config_apply_job.py`); `reservation_id` and `run_id` are bare ids of other services |
@@ -256,7 +256,7 @@ Inventory routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| GET | `/devices/{id}/config-versions` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-6 |
+| GET | `/devices/{id}/config-versions` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-6, CFG-VER-17 |
 | GET | `/devices/{id}/config-versions/diff?from&to` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-3, CFG-VER-8 |
 | GET | `/devices/{id}/config-versions/{vid}` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-7 |
 | POST | `/devices/{id}/config-versions` | admin, or a user with `manage` or an active reservation of the device | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-1 to CFG-VER-5, CFG-VER-16, CFG-GATE-3 |
@@ -473,7 +473,8 @@ internal route of section 7.
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`, `_next_version_number`, `_read_back_version`, `VERSION_ALLOCATION_CONFLICT_DETAIL`); `services/inventory/app/services/db_refusal.py` (`read_committed`); `services/inventory/app/services/template_service.py` (`_integrity_kind`); `services/inventory/app/models/device_config_version.py` (`DeviceConfigVersion`); `services/inventory/migrations/versions/0023_config_version_unique_index.py` (`upgrade`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_model_declares_unique_device_version_index`, `test_create_all_schema_refuses_duplicate_version_number`, `test_create_retries_after_version_number_collision`, `test_restore_retries_after_version_number_collision`, `test_create_answers_409_when_version_allocation_keeps_colliding`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_get_distinct_numbers`); `services/inventory/tests/test_config_diff.py` (`test_a_refusal_that_is_not_a_unique_violation_propagates_without_a_retry`, `test_a_foreign_key_refusal_answers_the_unknown_device_404_without_a_retry`, `test_a_unique_violation_is_retried`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_config_write_refused_for_another_reason_propagates`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_a_config_write_commits_answers_its_not_found`, `test_a_device_deleted_between_a_config_write_commit_and_its_read_back_answers_404`)
 - **CFG-VER-6.** The list answers the device's versions newest number first, without
-  their `config`, as `{items, total, skip, limit}`. \
+  their `config`, as `{items, total, skip, limit, current_config_version_id}`
+  (CFG-VER-17). \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_versions_list_paginated`, `test_versions_are_numbered_listed_and_read_per_device`); `services/inventory/tests/test_list_bounds.py` (`test_a_skip_and_limit_walk_returns_every_row_once_in_order`, `test_a_call_without_skip_or_limit_answers_the_first_fifty_rows`)
 - **CFG-VER-7.** The detail answers one version with its `config`; a version id that is
@@ -544,6 +545,17 @@ internal route of section 7.
   commit and the read-back (CFG-VER-5's 404) has committed, and its row stays. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`_commit_new_version`); `services/inventory/app/services/activity_events.py` (`stage_config_version_activity`, `CONFIG_VERSION_ACTIVITY_SUBJECT`); `services/inventory/app/models/outbox.py` (`OutboxEvent`); `services/common/herd_common/activity.py` (`build_activity_event`) \
   Pinned by: `services/inventory/tests/test_config_version_activity.py` (`test_a_create_commits_with_exactly_one_event_at_the_versions_instant`, `test_a_restore_commits_with_exactly_one_event_of_its_own`, `test_a_retried_allocation_commits_one_event_not_one_per_attempt`, `test_a_collision_is_retried_when_the_staging_runs_a_statement`, `test_a_refused_write_stages_no_event`, `test_every_committed_version_has_one_event_after_any_mix_of_writes`, `test_the_payload_holds_no_configuration_text_description_or_author`, `test_the_helper_stages_in_the_callers_transaction_and_commits_nothing`, `test_the_helper_refuses_a_time_without_an_offset`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_concurrent_creates_each_commit_with_exactly_one_activity_event`)
+- **CFG-VER-17.** The list answers, on every page whatever `skip` and `limit`, the
+  device's `current_config_version_id`: the version the last successful real apply
+  pushed (CFG-APPLY-6), or null when no version was ever applied, a device with no
+  versions included; never the newest version as such (issue #2070). It is read from
+  the device row the list loads, and answered only past the visibility check of
+  CFG-AUTH-5, so a non-admin who may not see the device gets the list's 404 and no
+  pointer. The assistant's `get_device_current_config` and `list_device_config_history`
+  (`ai-features.md`, AI-TOOL-5 and AI-TOOL-6) and the device page's Current mark
+  (CFG-UI-8) read it here. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`list_config_versions`); `services/inventory/app/schemas/device_config.py` (`PaginatedDeviceConfigVersions`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_the_listing_answers_null_while_no_version_was_ever_applied`, `test_the_listing_answers_null_for_a_device_with_no_versions`, `test_the_listing_names_the_applied_version_not_the_newest`, `test_a_failed_apply_leaves_the_listed_pointer_where_it_was`, `test_a_scheduled_dry_run_never_moves_the_listed_pointer`, `test_a_user_who_cannot_see_the_device_gets_no_pointer`)
 
 **Out of scope.** What a Layer 3 switch's latest version means for routing (ADR 0014;
 `provisioning-and-wiring.md` WIRE-L3-4, `topology.md` TOPO-L3-7). The device delete
@@ -1045,8 +1057,9 @@ versions to the device immediately and sees whether the push worked.
   Pinned by: `services/inventory/tests/test_apply_jobs_reservation_owner.py` (`test_reservation_owner_without_grant_is_refused_immediate_apply`, `test_explicit_manage_check_without_token_is_false_and_asks_nobody`, `test_explicit_manage_check_relays_the_acl_answer`); `services/inventory/tests/test_device_configs_rbac.py` (`test_non_admin_apply_denied_without_acl_grant`); `services/execution/tests/test_router_endpoints.py` (`test_execute_non_admin_configure_without_grant_forbidden`)
 - **CFG-APPLY-6.** The device's current config pointer is written through one helper by
   both paths: an immediate apply that succeeded and a scheduled job that succeeded and
-  was not a dry run (CFG-SCHED-10). No route returns it; the latest-version internal
-  read deliberately uses the highest number instead (CFG-VER-7). \
+  was not a dry run (CFG-SCHED-10). The config-version list answers it (CFG-VER-17);
+  the latest-version internal read deliberately uses the highest number instead
+  (CFG-VER-7). \
   Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`)
 
@@ -2026,6 +2039,17 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   while a Retry's read is on its way the button reads `Retrying...` (issue #1590). \
   Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`ViewVersionModal`, `DiffModal`) \
   Pinned by: `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`, `Retry after a failure loads the rows and clears the alert`, `a 200 JSON list shows the load error, never an empty dialog`, `the Retry button reads Retrying... until the read answers`)
+- **CFG-UI-8.** The version table marks `Current`, with the title `The version the last
+  successful apply pushed to the device`, on the one version whose id the list's
+  `current_config_version_id` names (CFG-VER-17), read from the first page of the walk
+  of CFG-UI-1, and marks none when it is null, names no listed version, or is not text
+  (an inventory that does not send it). Apply now reads the list again when it settles,
+  a success or a failure, without making the outcome wait, so the mark moves after a
+  real apply that succeeded and after a failure that may have followed one (issue
+  #2070). A scheduled apply moves the pointer when it fires, and the table shows that
+  at its next read. \
+  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `VersionRow`, `CURRENT_VERSION_TITLE`); `frontend/src/api/deviceConfig.ts` (`useAllDeviceConfigVersions`, `useApplyDeviceConfigVersion`) \
+  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`marks the version the device runs, not the newest one`, `marks no version when the current id is %s`, `takes the current id from the first page of the walk`, `moves the mark after Apply now succeeds, by reading the list again`, `reads the list again after an apply that failed with no usable answer`)
 
 **Out of scope.** When the assistant opens the review (`ai-features.md`); the rest of
 the device page (`inventory.md`).

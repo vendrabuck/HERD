@@ -429,6 +429,7 @@ _EXEMPTIONS: dict[str, dict[str, str]] = {
         "db_schema": _DB_SCHEMA_REASON,
         "reservations_service_url": _SERVICE_URL_REASON,
         "inventory_service_url": _SERVICE_URL_REASON,
+        "execution_service_url": _SERVICE_URL_REASON,
     },
     "acl": {
         "db_schema": _DB_SCHEMA_REASON,

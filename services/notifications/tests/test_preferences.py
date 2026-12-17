@@ -82,3 +82,24 @@ class TestReservationFailedDefault:
         stored = {"events": dict(_PRE_1077_STORED["events"])}
         NotificationPreferences.with_defaults(stored)
         assert "reservation.failed" not in stored["events"]
+
+
+class TestWiringRefusedDefault:
+    """RES-FORK-23: reservation.wiring_refused is a default-on event key."""
+
+    def test_wiring_refused_is_a_default_event_type(self):
+        assert "reservation.wiring_refused" in DEFAULT_EVENT_TYPES
+
+    def test_stored_preferences_predating_the_wiring_key_receive_it_on(self):
+        stored = {"events": {**_PRE_1077_STORED["events"], "reservation.failed": False}}
+        prefs = NotificationPreferences.with_defaults(stored)
+        assert prefs.events["reservation.wiring_refused"] is True
+        assert prefs.event_enabled("reservation.wiring_refused") is True
+        for key, value in stored["events"].items():
+            assert prefs.events[key] is value
+
+    def test_explicit_opt_out_of_wiring_refused_is_kept(self):
+        prefs = NotificationPreferences.with_defaults(
+            {"events": {"reservation.wiring_refused": False}}
+        )
+        assert prefs.event_enabled("reservation.wiring_refused") is False

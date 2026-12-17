@@ -21,6 +21,9 @@ DEFAULT_EVENT_TYPES = (
     # user whose stored preferences predate this key gets it on through
     # with_defaults (an absent key is filled in as True).
     "reservation.failed",
+    # RES-FORK-23: the owner hears when an ACTIVE reservation's wiring was refused.
+    # Default on, filled in by with_defaults for preferences stored before the key.
+    "reservation.wiring_refused",
 )
 
 

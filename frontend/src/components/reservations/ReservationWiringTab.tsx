@@ -8,6 +8,7 @@ import { LoadErrorNotice } from "@/components/ui/LoadError";
 import { isAdminRole } from "@/lib/roles";
 import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
+import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import { useAuthStore } from "@/stores/authStore";
 import type {
   ForkVersionSummary,
@@ -15,6 +16,7 @@ import type {
   WiringConnectionStatus,
   WiringLayer,
 } from "@/types/reservation.types";
+import { WiringRefusalNotice } from "./WiringRefusalNotice";
 
 // Layered per-connection wiring status (ADR 0007, issue #345 P3b; layered by
 // ADR 0009 phase 8, issue #416). After a fork save reconciles the intended
@@ -34,7 +36,14 @@ interface Props {
   // polls (issue #1331), but only when `statusLive` says they refresh.
   reservation: Pick<
     Reservation,
-    "id" | "user_id" | "status" | "start_time" | "end_time" | "updated_at" | "topology_id"
+    | "id"
+    | "user_id"
+    | "status"
+    | "start_time"
+    | "end_time"
+    | "updated_at"
+    | "topology_id"
+    | "wiring_refusal"
   >;
   // Whether `reservation` is the modal's live by-id read (issue #1331). The
   // read answers only the owner, so for anyone else the modal passes the
@@ -137,9 +146,17 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   // Issue #1331: the newest fork version, read once (not polled), tells whether
   // a save is still being applied. Only an ACTIVE reservation with a topology
   // has a fork whose saves are applied; reading it for any other reservation
-  // would create one (RES-FORK-5), so none is read.
+  // would create one (RES-FORK-5), so none is read. A wiring refusal changes
+  // that (RES-FORK-21): while the server retries it, the fork is not read at
+  // all (each read would only ask cabling again, and be refused with a 503);
+  // once the refusal clears, the read is enabled and loads the new fork, which
+  // starts the rows polling while its first version is applied. While the
+  // server does not retry, the read is the way to try again after the cause
+  // is fixed, so it is made once each time the tab opens (`whileRefused`).
+  const refusal = shownWiringRefusal(reservation);
   const { data: fork } = useReservationFork(
-    mayReadFork && active && reservation.topology_id ? reservationId : null,
+    mayReadFork && active && reservation.topology_id && !refusal?.retrying ? reservationId : null,
+    { whileRefused: refusal !== null },
   );
   const latestVersion = fork?.versions.reduce<ForkVersionSummary | null>(
     (latest, v) => (latest === null || v.version_number > latest.version_number ? v : latest),
@@ -164,6 +181,11 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
     return <p className="text-sm text-red-500 text-center py-8">Failed to load wiring status.</p>;
   }
   const refreshNotice = <LoadErrorNotice what="wiring status" query={wiringQuery} />;
+  // An ACTIVE reservation whose wiring was refused says why, in place of the
+  // empty line (and above any rows an earlier wiring left).
+  const refusalNotice = refusal && (
+    <WiringRefusalNotice refusal={refusal} deviceNames={deviceNames} />
+  );
 
   const connections = data?.connections ?? [];
 
@@ -171,9 +193,11 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
     return (
       <div className="space-y-3">
         {refreshNotice}
-        <p className="text-sm text-gray-400 text-center py-8">
-          No per-connection wiring for this reservation.
-        </p>
+        {refusalNotice || (
+          <p className="text-sm text-gray-400 text-center py-8">
+            No per-connection wiring for this reservation.
+          </p>
+        )}
       </div>
     );
   }
@@ -197,6 +221,7 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   return (
     <div className="space-y-3">
       {refreshNotice}
+      {refusalNotice}
       <div className="flex items-center gap-3 text-xs text-gray-500">
         <span>
           Applied fork version:{" "}

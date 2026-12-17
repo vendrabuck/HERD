@@ -1,0 +1,35 @@
+# The Purpose Review page (admin-purpose-review.html, "The review queue"): the queue
+# grouped by each suggestion's top category, every group open.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
+# purpose-queue): three finished bookings of user8 and user11 with suggestions in two
+# categories, the third with an owner category that disagrees with its suggestion. The
+# suggestions come from the stack's classifier, so the chips' percentages are not
+# quoted in the caption. A used stack's own finished rows may wait here too.
+alt = "The Purpose Review page: the Classify history button, the Category filter on All, and the review queue in two category groups, each row with its purpose, owner, dates, device count, status, suggested category chips, and the Accept, Accept as, and Dismiss actions."
+user = "admin1"
+route = "/admin/purpose-review"
+clip = 'div.px-6:has(> div > h2:text-is("Purpose Review"))'
+viewport = [1280, 1100]
+margin = 0
+
+[[steps]]
+action = "expect"
+selector = 'text="Retest for a customer, qa_regression of ticket 4411"'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Classify history" s]'
+side = "l"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'details >> nth=0 >> summary >> span >> nth=0'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = 'li:has-text("Retest for a customer, qa_regression of ticket 4411")'
+side = "l"

@@ -1,0 +1,49 @@
+# The Add or Remove Devices dialog of a device group (admin-setup.html, "Step 4, Device
+# groups and user groups"), with one available device ticked. Ticking is local state;
+# the figure never clicks an arrow, which would save the move.
+#
+# Needs only `make seed`: its Santa Clara ACL fixtures make the device group "Santa
+# Clara" with three devices, santa-clara-01 to 03.
+alt = "The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, the two arrow buttons in the middle, and the Group Devices list on the right holding the group's three devices, each list with its own search box and count."
+user = "admin1"
+route = "/admin/device-groups"
+clip = 'role=dialog[name="Add or Remove Devices" s]'
+viewport = [1280, 900]
+margin = [28, 64, 28, 64]
+# Chrome only: the page behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Santa Clara" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Add or Remove Devices" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Add or Remove Devices" s] >> text="santa-clara-01"'
+
+# Tick the first available device: local state, so the right arrow turns active.
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Add or Remove Devices" s] >> role=checkbox[name=/^AER-FW - 10\.0\.0\.100(?!\d)/]'
+
+[[pins]]
+n = 1
+selector = 'button[title$=" to group devices"]'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'div.flex-1:has(> div > div > span:text-is("Group Devices"))'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Close dialog" s]'
+side = "l"
+pad = 2

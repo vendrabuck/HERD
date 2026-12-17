@@ -69,6 +69,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     LdapSyncRunStart: ["auth.SyncRunStartResponse"],
     // cabling
     Connection: ["cabling.ConnectionResponse"],
+    SharingChain: ["cabling.SharingChainResponse"],
     PathHop: ["cabling.PathHop"],
     PathfindResponse: ["cabling.PathfindResponse"],
     PathfindBatchResult: ["cabling.PathfindBatchResult"],
@@ -127,6 +128,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
     DeviceTemplate: ["inventory.TemplateResponse"],
     DeviceConfigVersion: ["inventory.DeviceConfigVersionResponse"],
     DeviceConfigVersionDetail: ["inventory.DeviceConfigVersionDetail"],
+    // The list envelope plus the id of the version the device runs (issue #2070).
+    DeviceConfigVersionPage: ["inventory.PaginatedDeviceConfigVersions"],
     DeviceConfigDiff: ["inventory.DeviceConfigDiff"],
     DeviceConfigApplyResponse: ["inventory.DeviceConfigApplyResponse"],
     ApplyJob: ["inventory.ApplyJobResponse"],
@@ -143,6 +146,9 @@ export const API_TYPE_MAP: ApiTypeMap = {
     // reservations
     DynamicRequestResponse: ["reservations.DynamicRequestResponse"],
     Reservation: ["reservations.ReservationResponse"],
+    // The reservation answer's `wiring_refusal` (RES-FORK-21).
+    WiringRefusal: ["reservations.WiringRefusal"],
+    WiringRefusalPort: ["reservations.WiringRefusalPort"],
     PurposeCategoriesResponse: ["reservations.PurposeCategoriesResponse"],
     PurposeReviewItem: ["reservations.PurposeReviewItem"],
     PurposeReviewResponse: ["reservations.PurposeReviewListResponse"],
@@ -199,7 +205,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.PaginatedTopologyResponse",
       "cabling.PaginatedTopologyVersionResponse",
       "inventory.PaginatedApplyJobs",
-      "inventory.PaginatedDeviceConfigVersions",
       "inventory.PaginatedDeviceGroupResponse",
       "inventory.PaginatedDeviceResponse",
       "inventory.PaginatedDriverResponse",
@@ -226,6 +231,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     GroupUpdate: ["auth.GroupUpdateRequest"],
     LdapGroupMappingCreate: ["auth.MappingCreateRequest"],
     ConnectionCreate: ["cabling.ConnectionCreate"],
+    ConnectionUpdate: ["cabling.ConnectionUpdate"],
     TopologyCreate: ["cabling.TopologyCreate"],
     TopologyUpdate: ["cabling.TopologyUpdate"],
     RestoreRequest: ["cabling.TopologyRestoreRequest"],
@@ -255,6 +261,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
   },
 
   notApiShapes: {
+    DeviceConfigHistory: "the walked version list and the first page's current id, built in the hook",
     // Query-string parameter bags: the snapshot keeps no query parameters.
     DeviceFilters: "query-string parameters, not a body",
     UtilizationQuery: "query-string parameters, not a body",
@@ -397,6 +404,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkCreateResponse",
       "cabling.ForkDevicesBatchResponse",
       "cabling.ForkPruneResponse",
+      "cabling.ProtectedPortsEntry",
+      "cabling.ProtectedPortsResponse",
       "execution.DeviceCheckResponse",
       "execution.DynamicInstanceLiveCount",
       "execution.ExecutionRunResponse",

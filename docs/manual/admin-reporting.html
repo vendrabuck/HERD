@@ -65,7 +65,7 @@
         <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/reporting</span></div>
         <div class="shot-stage">
           <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a><a>Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
+            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a>Topology</a><a>Reservations</a><a class="active">Reporting</a><a>Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin1</span></span></div>
             <div class="hd-body">
               <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:16px;">
                 <div><div class="hd-h1" style="margin:0;">Utilization Report</div><div class="hd-help" style="margin-top:4px;">Who used what, for how long, across completed reservations in the selected window.</div></div>
@@ -116,16 +116,17 @@
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>The utilization report.</b> Headline cards, the daily trend, and the Fleet Utilization card; the purpose and activity sections come next (not pictured), then the five breakdown tables, of which By User is shown.</p>
+      <p class="shotcap"><b>The utilization report.</b> Headline cards, the daily trend, and the Fleet Utilization card; the purpose and activity sections come next (not pictured), then the five breakdown tables, of which By User is shown. Drawn, not captured: a freshly seeded stack has almost no booked hours to report, so a captured report would show empty cards and an empty trend.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Window picker.</b> 7 days, 30 days, or Custom (two date pickers, UTC-anchored so the numbers match the backend regardless of your timezone).</li>
-      <li><b>Headline cards.</b> Total reservation-hours, reservation count, and execution runs for the window. A reservation released before its end counts only up to the moment it really ended, not its whole booking, where HERD recorded that moment (see below). The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted.</li>
-      <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days correctly.</li>
-      <li><b>Fleet Utilization.</b> Every inventory device with a utilization rate against the full window, current status, and an "Idle only" filter for zero-booking devices. Unlike the tables below, this section counts active as well as completed reservations by default, so in-flight usage shows up in a window that includes today.</li>
-      <li><b>Download CSV.</b> Per-table export for the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables.</li>
+      <li><b>Window picker.</b> 7 days, 30 days, or Custom, which adds two date pickers. They are anchored to UTC, so the numbers match the backend whatever your timezone.</li>
+      <li><b>Headline cards.</b> Total reservation-hours, reservations counted, and execution runs for the window.</li>
+      <li><b>Daily trend.</b> Reservation-hours per day. A booking spanning midnight is counted on both days.</li>
+      <li><b>Fleet Utilization.</b> Every inventory device with its utilization against the full window, its current status, and an <b>Idle only</b> filter for devices with no booking. Unlike the breakdown tables below, it counts active as well as completed reservations by default.</li>
+      <li><b>Download CSV.</b> A per-table export, here the By User table's.</li>
     </ol>
+    <p>A reservation released before its end counts in the headline cards only up to the moment it really ended, not its whole booking, where HERD recorded that moment (see below). The execution runs card counts driver runs started by people, API tokens, scheduled config applies, retries, wiring, and dynamic instances; HERD's own health checks of your devices are left out. Device check runs are in neither this card nor the report API's separate health check count (<code>health_poll_run_count</code>). Runs recorded before the upgrade that added this split, whose origin HERD cannot tell, are still counted. Because Fleet Utilization counts active reservations, in-flight usage shows up there in a window that includes today. <b>Download CSV</b> is offered for the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables.</p>
 
     <h2 class="sec" id="read">Things to know first</h2>
     <p class="sectitle">Reading the numbers honestly</p>

@@ -194,6 +194,10 @@ class ForkVersion(Base):
     )
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
     canvas_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # BB-PATH-2 (ADR 0019 phase 1, migration 0017): the path each link of this
+    # version's canvas was wired on, as ``fork_save_service.link_paths_to_json``
+    # writes it. NULL on a version written before 0017; never in an API answer.
+    link_paths: Mapped[list | None] = mapped_column(JSON, nullable=True)
     restored_from_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(_fork_version_fk, ondelete="SET NULL"),

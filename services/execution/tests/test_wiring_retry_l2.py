@@ -1204,6 +1204,330 @@ async def test_the_teardown_removes_a_port_that_owes_a_removal():
     assert (await _l2_row(rid)).status == "RELEASED"
 
 
+# --- the terminal teardown keeps a number another membership holds live on the port (#2081) ---
+
+
+TEARDOWN_HOLDERS = [
+    "none",
+    "same_port_other_number",
+    "same_port_same_number",
+    "same_port_same_number_released_allocation",
+    "same_port_same_number_failed_membership",
+    "same_port_same_number_released_membership",
+    "other_port_same_number",
+    "own_reservation_same_port_same_number",
+]
+
+
+async def _teardown_row(kind: str, va: uuid.UUID) -> uuid.UUID:
+    """The row the teardown would remove from `va`'s number on (SW_L2, 0/0/1): one that
+    owes a lost join's removal, or a lost join left FAILED intended ACTIVE on its
+    released allocation (the row an undo skipped for a live holder leaves)."""
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+
+    if kind == "owed":
+        return await _owed_row(va)
+    return await _seed_l2_failed(
+        "0/0/1", "ACTIVE", va, attempts=1, err=JOIN_LOST_ALLOCATION_RELEASED
+    )
+
+
+async def _seed_teardown_holder(holder: str, number: int) -> uuid.UUID | None:
+    """A membership row on SW_L2 for `holder` (TEARDOWN_HOLDERS), on an allocation of its
+    own; None for "none". Every holder but the own-reservation one is OTHER_RES's."""
+    if holder == "none":
+        return None
+    own = holder.startswith("own_reservation")
+    async with TestSessionLocal() as s:
+        alloc = VlanAssignment(
+            reservation_id=uuid.UUID(RES_ID if own else OTHER_RES),
+            fabric_id=uuid.uuid4(),
+            vlan_id=number if "same_number" in holder else OTHER_VLAN,
+            switch_device_ids=[SW_L2],
+            defined_switch_ids=[],
+            created_switch_ids=[],
+            status="RELEASED" if holder.endswith("released_allocation") else "ACTIVE",
+        )
+        s.add(alloc)
+        await s.flush()
+        status = "ACTIVE"
+        if holder.endswith("failed_membership"):
+            status = "FAILED"
+        elif holder.endswith("released_membership"):
+            status = "RELEASED"
+        row = L2PortAssignment(
+            reservation_id=alloc.reservation_id,
+            vlan_assignment_id=alloc.id,
+            switch_device_id=uuid.UUID(SW_L2),
+            port="0/0/2" if holder.startswith("other_port") else "0/0/1",
+            status=status,
+            intended="RELEASED" if status == "RELEASED" else "ACTIVE",
+            attempts=1 if status == "FAILED" else 0,
+            last_error="boom" if status == "FAILED" else None,
+        )
+        s.add(row)
+        await s.commit()
+        return row.id
+
+
+def _row_values(row: L2PortAssignment) -> tuple:
+    return (
+        row.status,
+        row.intended,
+        row.vlan_assignment_id,
+        row.attempts,
+        row.last_error,
+        row.released_at,
+        row.claimed_until,
+    )
+
+
+@pytest.mark.parametrize("kind", ["owed", "lost_join"])
+@pytest.mark.parametrize("holder", TEARDOWN_HOLDERS)
+async def test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port(
+    kind, holder
+):
+    """Issue #2081, through `_teardown_from_ledgers`. A row the teardown would remove
+    from its released allocation's number N on port P (a lost join's owed removal, or a
+    lost join left FAILED intended ACTIVE) is released with no driver call, unparked and
+    unheld, only when another reservation's ACTIVE membership on P sits on an ACTIVE
+    allocation holding N. A holder in another number, on a released allocation, not
+    ACTIVE itself, or on another port leaves the removal of N from P driven. The
+    reservation's own ACTIVE row on P in N is torn down with the rest, so N is removed
+    from P all the same, by that row's removal, once. Every foreign row is untouched."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    holder_id = await _seed_teardown_holder(holder, released_vlan)
+    foreign = holder_id is not None and not holder.startswith("own_reservation")
+    if foreign:
+        before = _row_values(await _l2_row(holder_id))
+    await _seed_state(frozen=True)
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn) as up:
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    if holder == "same_port_same_number":
+        assert _membership_ops(calls) == []
+    else:
+        assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.last_error, row.claimed_until) == (
+        "RELEASED",
+        "RELEASED",
+        None,
+        None,
+    )
+    assert row.vlan_assignment_id == released
+    if foreign:
+        assert _row_values(await _l2_row(holder_id)) == before
+    if holder.startswith("own_reservation"):
+        assert (await _l2_row(holder_id)).status == "RELEASED"
+
+
+async def test_an_owed_row_with_no_resolvable_number_is_removed_as_before():
+    """The own-number rule needs a number: an owed row whose allocation is gone is
+    parked and driven as before #2081 (the removal names the number 0 the teardown
+    falls back to), even with another reservation ACTIVE on the port, and its holder's
+    row is untouched."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    rid = await _owed_row(uuid.uuid4())
+    holder_id = await _seed_teardown_holder("same_port_other_number", 0)
+    before = _row_values(await _l2_row(holder_id))
+    await _seed_state(frozen=True)
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn) as up:
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 0)]
+    assert (await _l2_row(rid)).status == "RELEASED"
+    assert _row_values(await _l2_row(holder_id)) == before
+
+
+def _vlan_recorder_answering(failure: str):
+    """(execute_fn, calls) like _vlan_recorder; every remove_from_vlan fails the way
+    `failure` names: a driver refusal, the sandbox's timeout result, or an exception."""
+    calls = []
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        mk = kwargs.get("method_kwargs") or {}
+        calls.append((action, mk.get("port"), mk.get("vlan_id")))
+        if action != "remove_from_vlan":
+            return SUCCESS_RESULT
+        if failure == "raised":
+            raise RuntimeError("driver crashed")
+        error = "Execution timed out after 30s" if failure == "timed_out" else "boom"
+        return {"success": False, "output": None, "error": error, "duration_ms": 1}
+
+    return execute_fn, calls
+
+
+@pytest.mark.parametrize("failure", ["failed", "timed_out", "raised"])
+@pytest.mark.parametrize("kind", ["owed", "lost_join"])
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_teardown_removal_that_fails_stays_due_and_a_held_one_is_never_driven(
+    failure, kind, held
+):
+    """With no live holder of the number, the removal is driven, and when it fails (a
+    refusal, a timeout, an exception) the row is left FAILED intended RELEASED with its
+    hold cleared, so the release-direction retry finishes it; an owed row keeps its
+    reason. With a live holder no removal is driven at all, so the failing driver is
+    never reached and the row is released."""
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    if held:
+        await _seed_teardown_holder("same_port_same_number", released_vlan)
+    await _seed_state(frozen=True)
+
+    execute_fn, calls = _vlan_recorder_answering(failure)
+    with _patches(execute_fn) as up, no_retry_backoff():
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    row = await _l2_row(rid)
+    if held:
+        assert _membership_ops(calls) == []
+        assert (row.status, row.claimed_until) == ("RELEASED", None)
+        return
+    assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
+    assert (row.status, row.intended, row.claimed_until) == ("FAILED", "RELEASED", None)
+    assert row.vlan_assignment_id == released
+    if kind == "owed":
+        assert row.last_error == JOIN_UNDO_PENDING_REMOVAL
+    else:
+        assert (
+            row.last_error
+            == {
+                "failed": "boom",
+                "timed_out": "Execution timed out after 30s",
+                "raised": "driver raised RuntimeError",
+            }[failure]
+        )
+
+
+def _after_the_teardown_read(step):
+    """Patch the teardown's read of the reservation's FAILED rows to run `step` (an
+    async callable) once that read returned, before any row is locked: a writer that
+    commits between the teardown's read and its check."""
+    from app.services import l2_membership_service
+
+    real = l2_membership_service.failed_memberships_for_reservation
+
+    async def _read_then_step(db, reservation_id):
+        rows = await real(db, reservation_id)
+        await step()
+        return rows
+
+    return patch.object(
+        l2_membership_service, "failed_memberships_for_reservation", new=_read_then_step
+    )
+
+
+@pytest.mark.parametrize("kind", ["owed", "lost_join"])
+async def test_a_holder_committed_after_the_teardown_read_still_keeps_the_port(kind):
+    """The check reads the ledger as it stands under the row's lock, not the teardown's
+    earlier read: another reservation's ACTIVE membership of the number on the port,
+    committed after that read, keeps the removal from being driven."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row(kind, released)
+    await _seed_state(frozen=True)
+    seeded = []
+
+    async def _holder_joins():
+        seeded.append(await _seed_teardown_holder("same_port_same_number", released_vlan))
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn) as up, _after_the_teardown_read(_holder_joins):
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    assert len(seeded) == 1
+    assert _membership_ops(calls) == []
+    assert (await _l2_row(rid)).status == "RELEASED"
+    assert (await _l2_row(seeded[0])).status == "ACTIVE"
+
+
+async def test_an_owed_row_moved_after_the_teardown_read_is_left_as_it_stands():
+    """A row that another writer moved onto another allocation after the teardown read
+    it is not released by the check (only the row on the allocation the teardown read
+    is), and the number the teardown read, held live on the port, is not removed: the
+    row stays FAILED on its new allocation, unheld, for the retry channels."""
+    from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _owed_row(released)
+    await _seed_teardown_holder("same_port_same_number", released_vlan)
+    other = await _seed_alloc(vlan_id=OTHER_VLAN)
+    await _seed_state(frozen=True)
+
+    async def _moved():
+        async with TestSessionLocal() as s:
+            row = await s.get(L2PortAssignment, rid)
+            row.vlan_assignment_id = other
+            await s.commit()
+
+    execute_fn, calls = _vlan_recorder()
+    with _patches(execute_fn) as up, _after_the_teardown_read(_moved):
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+
+    assert _membership_ops(calls) == []
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.vlan_assignment_id) == ("FAILED", "RELEASED", other)
+    assert (row.last_error, row.claimed_until) == (JOIN_UNDO_PENDING_REMOVAL, None)
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_terminal_event_keeps_a_number_another_reservation_holds_on_the_port(held):
+    """Functional, through `handle_reservation_event` with a terminal event: the same
+    seeded state as above (an owed row and a lost join on two ports, each on a released
+    number), with another reservation holding the first port's number live. The driver
+    calls recorded and both reservations' rows afterwards."""
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+    from app.services.nats_consumer import handle_reservation_event
+
+    released, released_vlan = await _seed_released_alloc()
+    owed = await _owed_row(released)
+    lost = await _seed_l2_failed(
+        "0/0/3", "ACTIVE", released, attempts=1, err=JOIN_LOST_ALLOCATION_RELEASED
+    )
+    holder_id = None
+    if held:
+        holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
+        before = _row_values(await _l2_row(holder_id))
+
+    execute_fn, calls = _vlan_recorder()
+    event = {
+        "event": "reservation.cancelled",
+        "reservation_id": RES_ID,
+        "user_id": str(uuid.uuid4()),
+        "device_ids": [DUT],
+    }
+    with (
+        _patches(execute_fn) as up,
+        patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock()),
+        patch("app.services.nats_consumer._execute_dynamic_teardown", new=AsyncMock()),
+    ):
+        await handle_reservation_event(event, _db_session_factory(), reader=up.reader)
+
+    expected = [("remove_from_vlan", "0/0/3", released_vlan)]
+    if not held:
+        expected.insert(0, ("remove_from_vlan", "0/0/1", released_vlan))
+    assert sorted(_membership_ops(calls)) == sorted(expected)
+    for rid in (owed, lost):
+        row = await _l2_row(rid)
+        assert (row.status, row.claimed_until) == ("RELEASED", None)
+    if held:
+        assert _row_values(await _l2_row(holder_id)) == before
+
+
 # --- a landed add's pending removal is superseded only on its own number (issue #1413) ---
 
 

@@ -452,7 +452,10 @@ async def test_an_empty_list_answers_a_total_of_zero(client, kind):
     path, expected = await _seed(kind, 0)
     assert expected == []
     body = await _page(client, path)
-    assert body == {"items": [], "total": 0, "skip": 0, "limit": 50}
+    # The config-version list also answers the device's current version (CFG-VER-17),
+    # null for a device that has none.
+    extra = {"current_config_version_id": None} if kind == "config-versions" else {}
+    assert body == {"items": [], "total": 0, "skip": 0, "limit": 50, **extra}
 
 
 # ---- the unpaginated reads with an order of their own -----------------------------

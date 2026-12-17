@@ -40,6 +40,7 @@ from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from app.config import settings
 from app.services.config_validator import ALLOWED_CONFIG_KEYS
 from app.services.llm_provider import (
+    AICallTimeoutError,
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AI_NOT_CONFIGURED_DETAIL",
     "AI_PROVIDER_UNREACHABLE_DETAIL",
+    "AICallTimeoutError",
     "AIClient",
     "AIError",
     "AIProviderUnavailableError",
@@ -585,10 +587,41 @@ def _sections_for_identity_prompt(sections: list[Any]) -> list[dict[str, Any]]:
     return cleaned
 
 
+# Issue #2034 (AI-PROV-22): the text of the AICallTimeoutError a structured call
+# raises once its route request's deadline has passed. Log text only: no route
+# answers it to a client.
+STRUCTURED_DEADLINE_TEXT = "AI structured-call deadline of {deadline}s reached"
+
+
 class AIClient:
-    def __init__(self, *, provider: LLMProvider, max_tokens: int) -> None:
+    def __init__(
+        self,
+        *,
+        provider: LLMProvider,
+        max_tokens: int,
+        structured_call_timeout_s: float | None = None,
+        structured_deadline_s: float | None = None,
+    ) -> None:
         self._provider = provider
         self._max_tokens = max_tokens
+        # Issue #2034 (AI-PROV-22): each structured request's own bound, and one
+        # deadline over every structured request this client makes. The client lives
+        # one route request, so that is one deadline per route request. Read from the
+        # settings when not given.
+        self._structured_call_timeout_s = (
+            settings.ai_structured_call_timeout_s
+            if structured_call_timeout_s is None
+            else structured_call_timeout_s
+        )
+        self._structured_deadline_s = (
+            settings.ai_structured_deadline_s
+            if structured_deadline_s is None
+            else structured_deadline_s
+        )
+        # The event loop time the deadline falls at, set when the first structured
+        # request is about to be sent, so a route's own work before its first model
+        # request (a generate's inventory summary) is not counted against it.
+        self._structured_deadline_at: float | None = None
         # Set once this client's endpoint refused a forced tool choice and then
         # answered the same call under auto (AI-PROV-21). The client lives for one
         # route request, so the later structured calls of that request (repair
@@ -610,6 +643,35 @@ class AIClient:
             raise
         except Exception as exc:
             raise AIError(f"LLM provider call failed: {type(exc).__name__}: {exc}") from exc
+
+    async def _structured_request(self, **kwargs: Any) -> ProviderResponse:
+        """Send one request of a structured call within its two bounds (AI-PROV-22).
+
+        The first structured request of this client starts the deadline. A request
+        that would start at or after it is not sent: it raises AICallTimeoutError
+        (STRUCTURED_DEADLINE_TEXT). Otherwise the provider is given as `timeout_s`
+        the smaller of the per-request timeout and the time left, so the request
+        ends by the deadline, and the request also runs under `asyncio.timeout_at`
+        of the deadline, so it ends then even from a provider that does not honor
+        `timeout_s`. Running out of either raises AICallTimeoutError; any other
+        outcome is the provider call's own.
+        """
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if self._structured_deadline_at is None:
+            self._structured_deadline_at = now + self._structured_deadline_s
+        deadline_at = self._structured_deadline_at
+        remaining = deadline_at - now
+        deadline_text = STRUCTURED_DEADLINE_TEXT.format(deadline=self._structured_deadline_s)
+        if remaining <= 0:
+            raise AICallTimeoutError(deadline_text)
+        try:
+            async with asyncio.timeout_at(deadline_at):
+                return await self._call_provider(
+                    **kwargs, timeout_s=min(self._structured_call_timeout_s, remaining)
+                )
+        except TimeoutError as exc:
+            raise AICallTimeoutError(deadline_text) from exc
 
     async def _closing_call(
         self,
@@ -691,7 +753,10 @@ class AIClient:
         retry's reply is returned whatever it holds, and the caller's existing handling
         of a reply without the call applies to either. Any other failure of the forced
         request (auth, rate limit, 5xx, timeout, transport) raises as it did; there are
-        at most three requests.
+        at most three requests. Each one is sent through `_structured_request`, which
+        bounds it by AI_STRUCTURED_CALL_TIMEOUT_S and by the client's one deadline
+        (AI-PROV-22), so a stalled endpoint raises AICallTimeoutError instead of
+        holding the call until the SDK's own timeout.
 
         When the first auto request after a refused forced request is refused too, the
         forced request's error is raised, so the log names the first cause; any other
@@ -705,13 +770,12 @@ class AIClient:
         forced_refusal: AIError | None = None
         if not self._forced_choice_refused:
             try:
-                resp = await self._call_provider(
+                resp = await self._structured_request(
                     system=system,
                     messages=[Message(role="user", content=[TextBlock(text=user_content)])],
                     tools=[tool],
                     tool_choice=ToolChoiceTool(name=tool.name),
                     max_tokens=self._max_tokens,
-                    timeout_s=None,
                 )
             except AIError as exc:
                 refusal = exc.__cause__
@@ -736,13 +800,12 @@ class AIClient:
                 logger.warning("ai_structured_call_retry", extra={"tool": tool.name})
                 texts.append(STRUCTURED_CALL_REMINDER.format(tool=tool.name))
             try:
-                resp = await self._call_provider(
+                resp = await self._structured_request(
                     system=system,
                     messages=[Message(role="user", content=[TextBlock(text=t) for t in texts])],
                     tools=[tool],
                     tool_choice=ToolChoiceAuto(),
                     max_tokens=self._max_tokens,
-                    timeout_s=None,
                 )
             except AIError as exc:
                 if (

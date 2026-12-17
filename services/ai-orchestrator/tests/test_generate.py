@@ -42,7 +42,11 @@ from app.services.generator import (
     NO_AVAILABLE_TEMPLATES_DETAIL,
     NO_FREE_TEMPLATES_FOR_WINDOW_DETAIL,
 )
-from app.services.inventory_client import InventorySummary, InventoryUnavailableError
+from app.services.inventory_client import (
+    START_NOW_REVIEW_MARGIN_SECONDS,
+    InventorySummary,
+    InventoryUnavailableError,
+)
 from app.services.llm_provider import ProviderResponse, TextBlock, ToolUseBlock, Usage
 from app.services.providers.anthropic_provider import AnthropicProvider
 from fastapi import HTTPException
@@ -2664,6 +2668,43 @@ async def test_generate_with_a_window_counts_and_resolves_only_devices_free_for_
     assert {(b["start_time"], b["end_time"]) for b in asked} == {
         (start.isoformat(), end.isoformat())
     }
+
+
+@pytest.mark.parametrize(
+    ("past_the_grace", "drawn"),
+    [
+        # Just past the grace: a commit a few minutes later would be a start-now
+        # booking, so the RESERVED device is never offered (issue #2018).
+        (timedelta(seconds=60), 1),
+        # Past the grace plus the review margin: it is offered, first in inventory order.
+        (timedelta(seconds=START_NOW_REVIEW_MARGIN_SECONDS + 120), 0),
+    ],
+    ids=["inside-the-margin", "past-the-margin"],
+)
+async def test_generate_offers_a_reserved_device_only_past_the_review_margin(
+    async_client, monkeypatch, past_the_grace, drawn
+):
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 300)
+    start = (datetime.now(timezone.utc) + timedelta(seconds=300) + past_the_grace).replace(
+        microsecond=0
+    )
+    end = start + timedelta(hours=1)
+    # Device 0 is RESERVED now and free over the window; device 1 is AVAILABLE.
+    up = WindowUpstream(templates={"sw": ["RESERVED", "AVAILABLE"]})
+    up.install(monkeypatch)
+    _override_pathfind(monkeypatch)
+    blocks = _counting_ai(_ONE_SW)
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    async with async_client as client:
+        resp = await client.post(
+            "/generate",
+            data={"prompt": "x", "start_time": start.isoformat(), "end_time": end.isoformat()},
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    assert [d["device"]["id"] for d in resp.json()["devices"]] == [device_id("sw", drawn)]
+    [block] = blocks
+    assert block.splitlines()[1:] == [f"- sw: {2 - drawn} available"]
 
 
 async def test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call(

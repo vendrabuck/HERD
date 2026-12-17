@@ -445,7 +445,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "services/ai-orchestrator/app/services/committer.py",
         "_create_topology",
         'post POST f"{settings.cabling_service_url.rstrip("/")}/topologies"',
-    ): ("bounded", (1300, "a topology name of at most 200 characters")),
+    ): ("bounded", (700, "a topology name of at most 100 characters")),
     (
         "services/ai-orchestrator/app/services/committer.py",
         "_update_topology_canvas",
@@ -506,6 +506,19 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "L3InventoryContext._fetch_device_type_chunk",
         "call_service POST /internal/devices/batch",
     ): ("bounded", (20000, "_INVENTORY_BATCH_CHUNK_SIZE (500) device ids")),
+    (
+        "services/cabling/app/services/device_types.py",
+        "fetch_device_types",
+        "call_service POST /internal/devices/batch",
+    ): ("bounded", (20000, "INVENTORY_BATCH_MAX_IDS (500) device ids")),
+    (
+        "services/cabling/app/services/link_sharing.py",
+        "_unreleased_ports_chunk",
+        "call_service POST /internal/wiring/unreleased-ports",
+    ): (
+        "bounded",
+        (64000, "UNRELEASED_PORTS_CHUNK (40) ports, each a uuid and a name of 255 characters"),
+    ),
     (
         "services/common/herd_common/acl.py",
         "_explicit_acl_manage_internal",

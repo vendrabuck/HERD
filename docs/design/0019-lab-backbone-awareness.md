@@ -3,6 +3,37 @@
 Status: Accepted 2026-12-15. The owner decided D1 to D6 that day: all as recommended except D5,
 where the choice is to warn only. No code in this document.
 
+Built so far: the cabling half of phase 1. `sharing` on connections with its chain and its
+checks (BB-SHARE-1, BB-SHARE-2, BB-SHARE-4, and the data side of BB-SHARE-3), the
+protected-ports read (BB-PROT-1 for shared connections), and path choice (BB-PATH-1 to
+BB-PATH-5, and BB-PATH-6 for shared links). Their rules now live in
+`docs/specs/topology.md`, section 8.23 (TOPO-SHARE, TOPO-PCHOICE), and TOPO-VAL-15. Choices
+the rules below left open were made there:
+
+- the chain of a connection is everything a walk reaches through devices with no driver,
+  because HERD records no pairing between a patch panel's ports, so a server cabled to the
+  same panel as a trunk makes it unshareable and trunks through one panel change together
+  (TOPO-SHARE-2, TOPO-SHARE-3; risk 7);
+- BB-PATH-2 is built by storing each link's path on the fork version a save, an
+  activation, or a device prune writes; a save keeps a link on it while its cables exist,
+  whatever the link's edge id, and a fork saved before that keeps its links by its wires on
+  its first save (TOPO-PCHOICE-3);
+- a link BB-PATH-3 leaves with no path is reported by validation as `layer1_path_taken`,
+  refuses a fork save with 409 before anything is built, and at activation the other links
+  are built and one warning is logged; validation places links in canvas order as such an
+  activation would and stays blind to claims (TOPO-PCHOICE-4, TOPO-VAL-15; risk 9);
+- a save starts again from path choice whenever its own wiring changed under it, not only
+  when the winner wired one of the same links on another path (TOPO-PCHOICE-5);
+- a PATCH names the chain it expects and is refused when the chain is another one; a change
+  to shared is also refused while an active fork wires a port it shares, under the keys a
+  save takes (TOPO-SHARE-7, TOPO-SHARE-11);
+- no create or delete leaves a chain half shared: an exclusive cable that would join a
+  shared chain is refused, and so is the delete of a shared cable in a longer chain
+  (TOPO-SHARE-12, TOPO-SHARE-13); a driver change in inventory is not seen (risk 8).
+
+Not built yet: execution's half (BB-PROT-2 to BB-PROT-5 and the unreleased-ports route
+cabling calls), the Connections page and BB-PROT-6, BB-FAIL-1, and phases 2 to 6.
+
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in
 `docs/specs/` because a document there describes only what the code does today. Each rule
@@ -28,7 +59,7 @@ between.
 | S1 to S2 is recorded as a cable | The path is found. The VLAN is created on both switches, the two device-facing ports join it, and the trunk ports are left alone. This holds only when both ends of the trunk cable are Layer 2 switches. An uplink recorded through a patch panel, or to a Layer 3 switch, is treated as a device port, and HERD adds the VLAN to it. | WIRE-L2-1, WIRE-VLAN-7 |
 | A second reservation needs the same trunk | Refused with 409: a cable belongs to one active reservation at a time. | TOPO-CLAIM-1; run |
 | Four trunks are recorded, one is in use | The second reservation is still refused, with three trunks free. Path choice does not look at claims and picks the same trunk again. | TOPO-FORK-15; run |
-| That refusal happens at activation | The reservation stays `ACTIVE` with no wiring. Cabling is not asked again unless the reservations service restarts. | RES-FORK-2 |
+| That refusal happens at activation | The reservation stays `ACTIVE` with no wiring; its owner is shown why and is notified once. The sweep keeps asking cabling, at most 5 reservations a tick in turn, so the reservation is wired once the trunk is free. | RES-FORK-2, RES-FORK-14, RES-FORK-21, RES-FORK-23 |
 | S1 to S2 is not recorded | Validation reports `no_path`, and no wiring is built for the link. | TOPO-VAL-4, TOPO-FORK-18; run |
 | Choosing the VLAN number | Any number from 2 to 4094 that no live reservation holds among the devices joined by recorded cables. HERD does not know which numbers the trunk carries. | WIRE-VLAN-2, issue #1768 |
 | Learning from a switch | Not possible. The driver contracts have no method that reads neighbors, trunks, or VLANs. | `REQUIRED_METHODS` |
@@ -204,8 +235,8 @@ written.
 | execution | Runs `discover` and its schedule, chooses the VLAN number from the block, refuses to configure a protected port |
 | ai-orchestrator | Turns observations or pasted text into suggested proposals |
 | inventory | Optional row and rack on a device |
-| reservations | Shows an activation whose wiring was refused |
-| notifications | Tells admins about drift |
+| reservations | Shows an activation whose wiring was refused, and stages the event that tells its owner (BB-FAIL-1, built) |
+| notifications | Tells the owner of a refused activation (BB-FAIL-1, built); tells admins about drift |
 | frontend | Backbone pages, proposal review, lab map |
 
 Why no new service: path finding, port claims, and fabric membership already live in
@@ -571,6 +602,19 @@ The SR Linux lab node proves one real driver.
    leaves it. The join check could cover it later.
 6. **Where existing lab records live.** Labs that keep cabling in NetBox or a spreadsheet will
    want an import. The `import` proposal source is reserved for it, and no format is chosen.
+7. **A patch panel is one device to the walk.** HERD records no pairing between a panel's
+   front and rear ports, so phase 1's chain is every cable a walk reaches through driverless
+   devices. On a panel that also carries a server no trunk can be shared, and trunks through
+   one panel change together. Recording a panel's port pairs on its template, used by both
+   pathfinding and the walk, would make a chain a simple path.
+8. **A driver change is not seen.** Inventory owns templates, and cabling is not told when a
+   device gains or loses a driver, so a stored `shared` value is never judged again. The
+   worst case is a panel that gains a Layer 1 driver: its shared cables' ends stay unclaimed
+   and protected, so two reservations may plan through one channel; once execution refuses
+   to cross-connect a protected port (BB-PROT-3), their links fail to wire rather than
+   cross. Making the chain exclusive restores it.
+9. **BB-PATH-3 places links in canvas order.** One link at a time, kept links first, so a
+   link can be left with no path when another order would have given every link one.
 
 ## Alternatives considered
 

@@ -135,6 +135,9 @@ describe("invalidEdgeReasonText", () => {
     expect(invalidEdgeReasonText("missing_device")).toBe("device not found");
     expect(invalidEdgeReasonText("element_to_element")).toBe("cannot connect two elements directly");
     expect(invalidEdgeReasonText("element_edge_no_port")).toBe("element has no available port");
+    expect(invalidEdgeReasonText("layer1_path_taken")).toBe(
+      "its Layer 1 cable is taken by another line",
+    );
     expect(invalidEdgeReasonText("brand_new")).toBe("brand_new");
   });
 });
