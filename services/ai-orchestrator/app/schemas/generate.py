@@ -105,8 +105,13 @@ def _aware(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+# Mirrors cabling's NAME_MAX_LENGTH (services/cabling/app/schemas/_types.py), the bound
+# of the topology the commit creates, so a name accepted here is one cabling accepts.
+TOPOLOGY_NAME_MAX_LENGTH = 100
+
+
 class CommitRequest(BaseModel):
-    topology_name: ColumnText = Field(..., min_length=1, max_length=200)
+    topology_name: ColumnText = Field(..., min_length=1, max_length=TOPOLOGY_NAME_MAX_LENGTH)
     purpose: ColumnText | None = Field(default=None, max_length=500)
     start_time: datetime
     end_time: datetime

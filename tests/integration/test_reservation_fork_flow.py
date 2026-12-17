@@ -1,6 +1,6 @@
 """Integration coverage for the user-facing reservation fork endpoints (#25 P3a phase 3).
 
-Three end-to-end flows over a running HERD stack:
+End-to-end flows over a running HERD stack:
 
 - The lifecycle flow (reservations -> cabling): reserve and activate a topology,
   read its fork through the new user endpoint, draft-edit the canvas, save-reconcile
@@ -17,7 +17,11 @@ Three end-to-end flows over a running HERD stack:
   left); then save again and assert THAT save both advances the version and
   releases the wire that only the intermediate version had.
 
-All three self-seed via the conftest fixtures and clean up in try/finally. They
+- The port claim at activation (RES-FORK-2, RES-FORK-21): two reservations whose
+  paths share one trunk cable; the second is refused at activation, answers why, and
+  is wired by the sweep once the first ends.
+
+All of them self-seed via the conftest fixtures and clean up in try/finally. They
 require a running HERD stack; without one they error at connect time, which is
 expected. The backfill proof drives cabling's X-Internal-Token endpoints directly,
 reading INTERNAL_API_TOKEN from the repo .env (loaded by conftest), because a genuine
@@ -528,3 +532,128 @@ async def test_save_fork_non_member_device_refused_409(
         assert after_body["connections"] == connections_before
     finally:
         await user_client.delete(f"/reservations/{reservation_id}")
+
+
+async def _cable(client, device_a_id: str, port_a: str, device_b_id: str, port_b: str) -> str:
+    resp = await client.post(
+        "/cabling/connections",
+        json={
+            "device_a_id": device_a_id,
+            "port_a": port_a,
+            "device_b_id": device_b_id,
+            "port_b": port_b,
+            "connection_type": "L1",
+        },
+    )
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+
+async def _poll_for_wiring_refused_notification(client, reservation_id: str, timeout: float):
+    """The owner's in-app reservation.wiring_refused notification for the reservation,
+    or None once `timeout` seconds pass."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        resp = await client.get("/notifications/notifications", params={"limit": 50})
+        if resp.status_code == 200:
+            for item in resp.json().get("items", []):
+                if item.get("event_type") != "reservation.wiring_refused":
+                    continue
+                if (item.get("data") or {}).get("reservation_id") == reservation_id:
+                    return item
+        await asyncio.sleep(0.5)
+    return None
+
+
+# The suite's global --timeout=30 covers fixture teardown too, and this test can spend
+# up to 20 s waiting on the sweep and 15 s on the notification, so it gets its own.
+@pytest.mark.timeout(90)
+async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
+    admin_client, fresh_devices
+):
+    """RES-FORK-2, RES-FORK-21, and RES-FORK-23 over the stack. Two pairs of devices
+    are cabled through two transit devices joined by one trunk cable (S1 p9 to S2 p9),
+    so both reservations' wiring needs that cable. The first holds it; the second is
+    refused at activation with a port claim, stays ACTIVE, and answers
+    `wiring_refusal`, naming no port (both trunk ends are on transit gear it does not
+    hold) and counting two. Its owner gets one in-app notification through the outbox
+    and the notifications consumer. Once the first is released, the sweep (5 s on the
+    dev/test stack) asks cabling again, the second's fork is created, and its refusal
+    is cleared.
+    """
+    prefs = await admin_client.get("/notifications/notifications/preferences")
+    assert prefs.status_code == 200, prefs.text
+    if not prefs.json()["channels"]["in_app"] or not prefs.json()["events"].get(
+        "reservation.wiring_refused", True
+    ):
+        pytest.fail(
+            "precondition: the admin account has the in-app channel or the "
+            "reservation.wiring_refused event turned off; restore its notification preferences"
+        )
+    a_id, b_id, c_id, d_id, s1_id, s2_id = [d["id"] for d in await fresh_devices(6)]
+    connections = [
+        await _cable(admin_client, a_id, "eth1", s1_id, "p1"),
+        await _cable(admin_client, s1_id, "p9", s2_id, "p9"),
+        await _cable(admin_client, s2_id, "p2", b_id, "eth1"),
+        await _cable(admin_client, c_id, "eth1", s1_id, "p3"),
+        await _cable(admin_client, s2_id, "p4", d_id, "eth1"),
+    ]
+    topologies = [
+        await _create_topology_with_canvas(admin_client, _canvas_with_edge(a_id, b_id)),
+        await _create_topology_with_canvas(admin_client, _canvas_with_edge(c_id, d_id)),
+    ]
+    reservations: list[str] = []
+    try:
+        holder = await _create_reservation(admin_client, [a_id, b_id], topologies[0])
+        reservations.append(holder)
+        waiting = await _create_reservation(admin_client, [c_id, d_id], topologies[1])
+        reservations.append(waiting)
+
+        held = (await admin_client.get(f"/reservations/{holder}")).json()
+        assert held["wiring_refusal"] is None
+        refused = (await admin_client.get(f"/reservations/{waiting}")).json()
+        assert refused["status"] == "ACTIVE"
+        refusal = refused["wiring_refusal"]
+        assert refusal is not None, refused
+        assert refusal["reason"] == "port_claimed"
+        assert refusal["retrying"] is True
+        assert refusal["ports"] == []
+        assert refusal["other_ports"] == 2
+
+        told = await _poll_for_wiring_refused_notification(admin_client, waiting, 15.0)
+        assert told is not None, "the owner was not notified of the refused wiring"
+        assert told["title"] == "Wiring not set up"
+        assert told["body"] == (
+            f"Reservation {waiting[:8]} is active, but its wiring was not set up: a port it "
+            "needs is in use by another active booking. HERD keeps trying in the background."
+        )
+        assert {k: v for k, v in told["data"].items() if k != "event_id"} == {
+            "event": "reservation.wiring_refused",
+            "reservation_id": waiting,
+            "user_id": refused["user_id"],
+            "reason": "port_claimed",
+            "retrying": True,
+        }
+
+        released = await admin_client.put(f"/reservations/{holder}/release")
+        assert released.status_code == 200, released.text
+
+        body = refused
+        deadline = asyncio.get_event_loop().time() + 20.0
+        while asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(1)
+            body = (await admin_client.get(f"/reservations/{waiting}")).json()
+            if body["wiring_refusal"] is None:
+                break
+        assert body["wiring_refusal"] is None, body
+
+        fork = await admin_client.get(f"/reservations/{waiting}/fork")
+        assert fork.status_code == 200, fork.text
+        assert fork.json()["status"] == "ACTIVE"
+    finally:
+        for reservation_id in reservations:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        for topology_id in topologies:
+            await delete_topology_checked(admin_client, topology_id)
+        for connection_id in connections:
+            await admin_client.delete(f"/cabling/connections/{connection_id}")

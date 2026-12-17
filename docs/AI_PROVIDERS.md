@@ -116,6 +116,10 @@ The provider you pick determines the model identifier format, but the choice of 
 
 For local deployments you can configure two HERD instances pointing at two different model sizes, or accept that the assistant tab will degrade gracefully when the model is too small.
 
+## Time limits for a slow local server
+
+A local server that writes few tokens a second can hit HERD's own time limits before it finishes an honest answer. Two settings bound the structured calls (topology generation, template identity suggestions, recipe drafting, purpose classification): `AI_STRUCTURED_CALL_TIMEOUT_S` (default 300) for one model request, and `AI_STRUCTURED_DEADLINE_S` (default 600) for all the requests of one API request together. The defaults assume about 30 output tokens a second, which was not measured on any particular server. A request that writes N tokens at S tokens a second takes about N / S seconds; if that is over 300, raise both settings together, because each request is given the smaller of the per-request value and the time left. `AI_COMMIT_CONFIG_DEADLINE_S` (default 300) separately bounds an AI commit's device configuration pushes. The arithmetic is in [ENV_VARS.md](ENV_VARS.md).
+
 ## Common backends and example settings
 
 ### vLLM

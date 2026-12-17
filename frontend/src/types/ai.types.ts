@@ -180,7 +180,11 @@ export interface AICommitRequest {
 export interface DeviceConfigResult {
   role: string;
   device_id: string;
-  status: "skipped" | "success" | "failed";
+  // "unknown": the push got no answer, so execution may still be configuring the
+  // device or may have finished (issue #2042, AI-COMMIT-16). A "skipped" device with
+  // an `error` was not attempted because the commit's configuration limit passed
+  // (AI-COMMIT-20); without one it had no config.
+  status: "skipped" | "success" | "failed" | "unknown";
   error?: string | null;
   run_id?: string | null;
 }

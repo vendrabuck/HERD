@@ -472,6 +472,15 @@ A non-admin sees and books a dynamic template only when its hypervisor names a d
 
 The dynamic template's hypervisor has **Enabled** unticked (issue #1033). Re-enable it under **Admin > Hypervisors**, or book a template on another hypervisor. A booking taken before the hypervisor was disabled stays `PENDING_PROVISION` and fails at the provision timeout; execution logs `dynamic_instance_hypervisor_disabled` for it and creates nothing.
 
+### Wiring tab says `Wiring was not set up.`
+
+When the reservation started, cabling refused to set up its wiring, so it is `ACTIVE` with no wiring. The tab says why:
+
+- A port is in use by another active booking. The tab names each such port on the reservation's own devices and only counts any other port the wiring needs. The tab says "HERD keeps trying in the background.": the expiration sweep asks again on its regular check (at most 5 waiting reservations a check, in turn), and the wiring is set up once the port is free (for example when the other booking ends). The owner's detail modal checks on its own.
+- The topology uses a device that is not in this reservation, or the topology could not be wired as drawn. The tab says "HERD does not keep trying by itself.": the sweep asks once more only after the reservations service restarts. Opening the Wiring tab tries again once, with the reservation's current devices and the topology's latest saved version. Add the missing device with **Edit Resources**, or correct the topology and save it, then open the reservation's Wiring tab again. Or release the reservation and book again; a new booking whose topology uses a device it does not include is refused when it is made, so include every device the topology uses.
+
+While the notice shows, **Edit topology** is disabled: the editor cannot load a fork that was never created. The owner also gets one notification titled "Wiring not set up" for each new refusal (unless they turned it off in **Settings**); a retry that hears the same answer sends nothing more.
+
 ### Reservation stuck in `PENDING`
 
 A `PENDING` reservation activates automatically when its start time passes. If it's past start time and still `PENDING`:
@@ -543,6 +552,14 @@ See [AI_GENERATE.md](AI_GENERATE.md#device-configs-the-allowlist).
 The commit toast says how many device configs failed; each failed `config_results` row carries `status: failed`, and a missing grant reads `error: Admin access or device manage grant required`. The `/execute` endpoint requires admin for most actions, but allows a non-admin to run the `configure` action when they hold an ACL `manage` grant on the device. A non-admin commit with `apply_configs=true` that lacks `manage` on a device will see a failed config row for it. This is by design: the topology and reservation are still created successfully; only the config step failed.
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
+
+### `Topology created, but N device configs got no answer in time and may still be applying`
+
+The commit's configuration push for those devices got no answer from execution: each such `config_results` row carries `status: unknown` and an `error` starting `no answer from execution`. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
+
+### `The AI model did not answer in time; no topology was generated. Retry the request.`
+
+`POST /api/ai/generate` answered 504: a model request took longer than `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), or all of the request's model requests together passed `AI_STRUCTURED_DEADLINE_S` (600 seconds). The model endpoint is stalled or slower than those bounds. Check the endpoint; a slow self-hosted model that honestly needs longer needs both values raised together, the deadline to at least the per-request value times the requests that must fit ([ENV_VARS.md](ENV_VARS.md)). Template identity suggestions, recipe drafting, and purpose classification have the same bounds and answer their usual 502 when they run out.
 
 ### AI button is missing from the topology editor
 

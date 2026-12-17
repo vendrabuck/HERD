@@ -11,6 +11,7 @@ from app.config import settings
 from app.schemas.generate import ExtractedFile, GenerateResponse, GenerateWindow
 from app.services.ai_client import (
     AI_PROVIDER_UNREACHABLE_DETAIL,
+    AICallTimeoutError,
     AIClient,
     AIError,
     AIProviderUnavailableError,
@@ -47,6 +48,12 @@ logger = logging.getLogger(__name__)
 AI_NO_USABLE_RESPONSE_DETAIL = "AI returned no usable response"
 AI_CALL_FAILED_DETAIL = "AI call failed"
 AI_SCHEMA_VIOLATION_DETAIL = "AI returned a response that did not match the expected schema"
+# Pinned 504 detail for a model request that ran out of time (issue #2034, AI-GEN-22):
+# one that took longer than AI_STRUCTURED_CALL_TIMEOUT_S, or one cut off or never sent
+# because the request's AI_STRUCTURED_DEADLINE_S had passed.
+AI_TIMED_OUT_DETAIL = (
+    "The AI model did not answer in time; no topology was generated. Retry the request."
+)
 
 
 # Pinned 503 detail for a cabling outage during the feasibility check. The
@@ -293,6 +300,15 @@ async def _propose_until_valid(
             # 502 used for a live provider that returned an unusable response.
             logger.warning("ai_provider_unreachable: %s", e)
             raise GeneratorError(503, AI_PROVIDER_UNREACHABLE_DETAIL) from e
+        except AICallTimeoutError as e:
+            # Issue #2034: a stalled model is answered at the structured call's own
+            # bound, with fixed text, and no further model request is made. The
+            # request that ran out reported no tokens; what earlier attempts spent is
+            # already in total_usage, and any tokens the error carries are added.
+            if e.usage is not None:
+                total_usage.add(e.usage)
+            logger.warning("ai_call_timed_out: %s", e)
+            raise GeneratorError(504, AI_TIMED_OUT_DETAIL) from e
         except AIError as e:
             # Fixed detail (issue #713): the provider's status/body text stays
             # in the server log; a client never sees it (CWE-209). A provider

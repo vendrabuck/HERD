@@ -1,0 +1,35 @@
+# The bell's panel, opened as user2 (user-notifications.html, "The notifications
+# panel"). Opening it sends only reads; the spec clicks no row, Mark all read, or
+# delete, which would write. Needs `make seed-manual`, piece notifications: a
+# "Reservation updated" notification and one read notification about user2's sample
+# bookings. The relative times change between captures; the caption quotes none.
+alt = "The notifications panel under the bell: its header with Mark all read and Settings, then a list of notifications, unread ones tinted blue, each with a title, a sentence, how long ago it arrived, and an x to delete it."
+user = "user2"
+route = "/reservations"
+clip = 'div:has(> div > div > button:text-is("Mark all read"))'
+viewport = [1280, 900]
+margin = [44, 24, 24, 56]
+css = "main { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Notifications" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Delete notification" s] >> nth=0'
+
+[[pins]]
+n = 1
+selector = 'li >> nth=0'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'role=button[name="Mark all read" s]'
+side = "t"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Settings" s]'
+side = "t"

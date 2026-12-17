@@ -981,12 +981,14 @@
     },
     "PaginatedDeviceConfigVersions": {
       "properties": {
+        "current_config_version_id": "anyOf",
         "items": "array",
         "limit": "integer",
         "skip": "integer",
         "total": "integer"
       },
       "required": [
+        "current_config_version_id",
         "items",
         "limit",
         "skip",

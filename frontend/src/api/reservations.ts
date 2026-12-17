@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { CanceledError } from "axios";
 import toast from "react-hot-toast";
@@ -41,6 +41,7 @@ import {
   FirstSeenInFlight,
   newestInFlightSince,
   pollWhileInFlight,
+  reservationDetailInFlightSince,
   reservationInFlightSince,
   wiringInFlightSince,
   wiringRowsInFlight,
@@ -58,6 +59,7 @@ import {
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
+import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import type { ReservationListFilters } from "@/lib/reservationFilters";
 
 export interface ReservationSort {
@@ -168,19 +170,37 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * topology editor does not. The route answers only the owner (an admin gets
  * 404 on anyone else's), so the detail modal passes a null id, and makes no
  * request, for a reservation the caller does not own.
+ *
+ * A wiring refusal the server retries (`wiring_refusal.retrying`) keeps the
+ * polling going too (`reservationDetailInFlightSince`), dated from its
+ * `refused_at`. When an answer no longer shows a refusal the one before it
+ * showed, the fork now exists, so the Wiring tab's rows are read again; the
+ * tab's fork read, held while the refusal showed, starts on its own.
  */
 export function useReservation(
   id: string | null | undefined,
   options?: { pollWhileInFlight?: boolean },
 ) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const query = useQuery({
     queryKey: ["reservations", id ?? ""],
     queryFn: () => fetchReservation(id!),
     enabled: !!id,
     refetchInterval: options?.pollWhileInFlight
-      ? pollWhileInFlight((reservation: Reservation) => reservationInFlightSince(reservation))
+      ? pollWhileInFlight((reservation: Reservation) => reservationDetailInFlightSince(reservation))
       : false,
   });
+  const refused = query.data === undefined ? null : shownWiringRefusal(query.data) !== null;
+  const lastSeen = useRef<{ id: string; refused: boolean } | null>(null);
+  useEffect(() => {
+    if (!id || refused === null) return;
+    const before = lastSeen.current;
+    lastSeen.current = { id, refused };
+    if (before?.id === id && before.refused && !refused) {
+      readAgainWithoutWaiting(queryClient, { queryKey: wiringStatusKey(id) });
+    }
+  }, [id, refused, queryClient]);
+  return query;
 }
 
 async function fetchReservationActivity(id: string): Promise<ReservationActivity> {
@@ -663,12 +683,36 @@ export async function saveReservationFork(
   return resp.data;
 }
 
-export function useReservationFork(reservationId: string | null | undefined) {
-  return useQuery({
+/**
+ * The reservation's fork. The read creates the fork of an ACTIVE reservation
+ * that has none (RES-FORK-5), from its current devices and the topology's
+ * current version. With `whileRefused` (the Wiring tab of a reservation that
+ * shows a wiring refusal the server does not retry, RES-FORK-21) that create
+ * is asked once per mount: no retry and no refetch on focus or reconnect, so
+ * a refusal that still holds costs one request each time the tab opens. A
+ * read that succeeds then means the fork now exists, so the reservation and
+ * its wiring rows are read again and the refusal clears.
+ */
+export function useReservationFork(
+  reservationId: string | null | undefined,
+  options?: { whileRefused?: boolean },
+) {
+  const queryClient = useQueryClient();
+  const whileRefused = !!options?.whileRefused;
+  const query = useQuery({
     queryKey: forkKey(reservationId ?? ""),
     queryFn: () => fetchReservationFork(reservationId!),
     enabled: !!reservationId,
+    ...(whileRefused ? { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } : {}),
   });
+  const { isSuccess, dataUpdatedAt } = query;
+  useEffect(() => {
+    if (!reservationId || !whileRefused || !isSuccess) return;
+    // Exact: the fork's own key sits under the reservation's, and must not be read again.
+    readAgainWithoutWaiting(queryClient, { queryKey: ["reservations", reservationId], exact: true });
+    readAgainWithoutWaiting(queryClient, { queryKey: wiringStatusKey(reservationId) });
+  }, [reservationId, whileRefused, isSuccess, dataUpdatedAt, queryClient]);
+  return query;
 }
 
 export function useSaveReservationFork() {

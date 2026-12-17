@@ -1,0 +1,20 @@
+# The Inventory page of an account no device group grants anything (quickstart.html,
+# "Why everything looks empty"). Needs `make seed-manual` (seedtools/manual.py, piece
+# accounts-and-prefs): it registers `newcomer`, which belongs to no device group and
+# sees no device. No search or filter is set, so the page shows the device-group
+# explanation rather than the no-match line.
+alt = "The Inventory page for a new account: the All Devices heading with a count of zero, the filter panel, and an empty device table whose only row says No devices to show and explains that devices come from the device groups the account belongs to."
+user = "newcomer"
+route = "/inventory"
+clip = 'section:has([data-testid="inventory-no-devices"])'
+viewport = [1280, 900]
+margin = [24, 24, 24, 24]
+
+[[steps]]
+action = "expect"
+selector = '[data-testid="inventory-no-devices"]'
+
+[[pins]]
+n = 1
+selector = '[data-testid="inventory-no-devices"]'
+side = "t"

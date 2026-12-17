@@ -559,6 +559,11 @@ async def test_call_raises_aierror_on_timeout():
             timeout_s=0.05,
         )
     assert "exceeded" in str(exc.value).lower()
+    # Issue #2034: the class a route can answer a stalled model by (AI-PROV-11).
+    from app.services.llm_provider import AICallTimeoutError
+
+    assert type(exc.value) is AICallTimeoutError
+    assert str(exc.value) == "AI call exceeded 0.05s"
 
 
 @pytest.mark.asyncio

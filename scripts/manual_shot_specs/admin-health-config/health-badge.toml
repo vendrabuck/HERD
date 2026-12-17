@@ -1,0 +1,35 @@
+# The Health block of a device page's side panel (admin-health-config.html, "Reading
+# the health badge"): the badge and the polling cadence beside it. The clip is the
+# Health block alone.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, pieces sample-gear and
+# accounts-and-prefs): Manual sample router, polled every 60 s, with three config
+# versions written as admin1 (v1 "Baseline", v2 "Move to the test VLAN", v3 restored
+# from v1), and admin4's saved inventory search naming it, so the first step finds
+# its row.
+alt = "The Health block of a device page: the health badge and, beside it, the polling cadence."
+user = "admin4"
+route = "/inventory"
+clip = 'aside div:has(> h4:text-is("Health"))'
+viewport = [1280, 1000]
+margin = [8, 8, 8, 44]
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Manual sample router" s]'
+
+[[steps]]
+action = "expect"
+selector = 'aside >> text=/^polled every \d+s$/'
+
+[[pins]]
+n = 1
+selector = 'span[title^="Last polled"], span[title="Never polled"]'
+side = "l"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'text=/^polled every \d+s$/'
+side = "r"
+pad = 2

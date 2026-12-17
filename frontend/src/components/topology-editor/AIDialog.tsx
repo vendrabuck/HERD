@@ -156,6 +156,10 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
         } else if (err.response?.status === 502) {
           const detail = errorDetail(err, "Upstream error");
           toast.error(`AI proposal rejected: ${detail}`);
+        } else if (err.response?.status === 504) {
+          // Issue #2034: the model did not answer within the service's bounds
+          // (AI-GEN-22); the service's fixed sentence says so and what to do.
+          toast.error(errorDetail(err, "The AI model did not answer in time. Retry the request."));
         } else if (err.response?.status === 409) {
           // Issue #1948: the service's own sentence (nothing available, or the
           // inventory shifted), as text; it says what to try next.

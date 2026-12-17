@@ -1,5 +1,6 @@
 import type { Reservation, WiringStatusResponse } from "@/types/reservation.types";
 import { ownValue } from "@/lib/ownValue";
+import { shownWiringRefusal } from "@/lib/wiringRefusal";
 
 /**
  * Status polling for a reservation the user is looking at (issue #1331): its
@@ -98,6 +99,39 @@ export function newestInFlightSince(starts: readonly (number | null)[]): number 
     if (Number.isNaN(newest)) return newest;
   }
   return newest;
+}
+
+/**
+ * When a wiring refusal the server is retrying began (its `refused_at`, NaN
+ * when that does not parse, so recent), or null when the reservation shows
+ * none or the server does not retry it. An ACTIVE reservation whose wiring
+ * cabling refused for a held port is retried by the sweep, and the refusal
+ * clears once the fork is created; until then the open reservation is in
+ * flight, so its notice goes and its wiring rows come without a reload.
+ */
+export function wiringRefusalRetryingSince(
+  reservation: Pick<Reservation, "status" | "wiring_refusal">,
+): number | null {
+  const refusal = shownWiringRefusal(reservation);
+  return refusal?.retrying ? refusal.refusedAt : null;
+}
+
+/**
+ * When the reservation detail's work in flight began, or null when none is:
+ * the reservation's own transition (`reservationInFlightSince`) or a wiring
+ * refusal the server is retrying (`wiringRefusalRetryingSince`), the newer.
+ */
+export function reservationDetailInFlightSince(
+  reservation: Pick<
+    Reservation,
+    "status" | "start_time" | "end_time" | "updated_at" | "wiring_refusal"
+  >,
+  now: number = Date.now(),
+): number | null {
+  return newestInFlightSince([
+    reservationInFlightSince(reservation, now),
+    wiringRefusalRetryingSince(reservation),
+  ]);
 }
 
 /** What the Wiring tab knows beside the wiring answer itself. */

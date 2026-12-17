@@ -31,6 +31,7 @@ import httpx
 from openai import APIConnectionError, AsyncOpenAI, BadRequestError, UnprocessableEntityError
 
 from app.services.llm_provider import (
+    AICallTimeoutError,
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
@@ -131,7 +132,7 @@ class OpenAICompatProvider:
         try:
             resp = await (asyncio.wait_for(coro, timeout_s) if timeout_s is not None else coro)
         except asyncio.TimeoutError as exc:
-            raise AIError(f"AI call exceeded {timeout_s}s") from exc
+            raise AICallTimeoutError(f"AI call exceeded {timeout_s}s") from exc
         except (APIConnectionError, httpx.TransportError) as exc:
             # APIConnectionError (base of APITimeoutError) covers connection
             # refused, DNS failure, and TLS/CA verification failure; the bare
