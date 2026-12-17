@@ -869,9 +869,8 @@ async def resolve_canvas_wiring(
     # other edge then gets ``choose_path`` in canvas order, skipping the exclusive
     # ports other active forks hold (BB-PATH-1) and, within the fork, a cable with a
     # Layer 1 switch end that a link between another device pair already uses
-    # (BB-PATH-3). An edge whose link an earlier edge already placed takes the same
-    # path. An edge left with no path that has one when BB-PATH-3 is set aside is
-    # unwireable.
+    # (BB-PATH-3). An edge left with no path that has one when BB-PATH-3 is set
+    # aside is unwireable.
     chosen: list[list[PathHop] | None] = [None] * len(edges)
     pair_of_cable: dict[tuple, set[frozenset]] = {}
     link_paths: dict[tuple, tuple[Hop, ...]] = {}
@@ -920,10 +919,6 @@ async def resolve_canvas_wiring(
         if context is None or info is None or chosen[idx] is not None:
             continue
         source_device, target_device, source_port, target_port, _edge_key = info
-        key = link_identity(source_device, target_device, source_port, target_port)
-        if key in link_paths:
-            chosen[idx] = _edge_path(link_paths[key], info, key)
-            continue
         pair = frozenset((source_device, target_device))
         try:
             chosen[idx] = await context.choose(

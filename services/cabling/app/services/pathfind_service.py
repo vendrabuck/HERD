@@ -321,8 +321,9 @@ def choose_path(
     step, from the source on, the cable taken is the one with the smallest
     ``(port it leaves on, port it enters on, text of the next device id)`` that still
     lies on a shortest path, so one database state always gives one answer whatever
-    order the rows were read in. One breadth-first search back from the target and
-    one walk forward: O(devices + cables).
+    order the rows were read in. One breadth-first search back from the target, which
+    stops when it reaches the source, and one walk forward: O(devices + cables) at
+    most, and only the devices closer to the target than the source is in practice.
     """
     if source_id == target_id:
         return [PathHop(device_id=source_id)]
@@ -340,15 +341,17 @@ def choose_path(
 
     to_target: dict[uuid.UUID, int] = {target_id: 0}
     queue: deque[uuid.UUID] = deque([target_id])
-    while queue:
+    while queue and source_id not in to_target:
         current = queue.popleft()
-        if current == source_id:
-            continue
         for neighbor, local_port, remote_port in graph.get(current, []):
             # The cable leaves `neighbor` on remote_port and enters `current` on local_port.
             if neighbor in to_target or not usable(neighbor, remote_port, current, local_port):
                 continue
             to_target[neighbor] = to_target[current] + 1
+            if neighbor == source_id:
+                # Every device closer to the target than the source was found before
+                # it (breadth first), and the walk below reads only those.
+                break
             queue.append(neighbor)
     if source_id not in to_target:
         return None
