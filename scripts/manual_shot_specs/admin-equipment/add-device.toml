@@ -1,0 +1,65 @@
+# The add-device form (admin-equipment.html, "Add your first device"), opened with Add
+# Device and filled in with a sample name, a seeded template, and the template's
+# Network fields. Nothing is created: the figure never clicks the form's Add Device.
+#
+# Needs only `make seed`: the template "Aerendir FW-2200" and its Network section (IP
+# Address, Login, Password; seedtools/catalog.py).
+alt = "The add-device form: Name, Template set to Aerendir FW-2200, Topology type Physical, Status Available, Health-poll interval empty, the template's Network section with IP Address, Login, and Password, and the Add Device button."
+user = "admin1"
+route = "/admin/add-device"
+clip = 'form:has(#dev-template)'
+viewport = [1280, 1200]
+margin = [32, 64, 32, 64]
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Add Device" s]'
+
+[[steps]]
+action = "fill"
+selector = '#dev-name'
+text = "fw-edge-01"
+
+[[steps]]
+action = "select"
+selector = '#dev-template'
+option = "Aerendir FW-2200"
+
+[[steps]]
+action = "fill"
+selector = 'role=textbox[name=/^IP Address/]'
+text = "10.0.4.11"
+
+[[steps]]
+action = "fill"
+selector = 'role=textbox[name=/^Login/]'
+text = "netops"
+
+# Move the focus off the last field filled, so no focus ring shows.
+[[steps]]
+action = "click"
+selector = 'text=/^Minimum 30\./'
+
+[[pins]]
+n = 1
+selector = '#dev-name'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 2
+selector = '#dev-template'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = '#dev-topo'
+side = "l"
+pad = 4
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Add Device" s] >> nth=-1'
+side = "r"
+pad = 2

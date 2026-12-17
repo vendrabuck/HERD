@@ -132,7 +132,7 @@ This is deliberate: the allowlist prevents an LLM from surfacing arbitrary kwarg
 
 On **Accept**, a modal opens with:
 
-- **Topology name** (defaulted to `AI: <purpose> (<timestamp>)`)
+- **Topology name** (at most 100 characters; defaulted to `AI: <purpose> (<timestamp>)`, with a long purpose shortened to fit)
 - **Start time** (default: now + 1 hour)
 - **End time** (default: now + 5 hours)
 - **Purpose** (defaulted to the AI's proposed purpose, editable)

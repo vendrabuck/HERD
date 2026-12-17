@@ -1,0 +1,62 @@
+# The Upload Driver dialog (admin-setup.html, "Step 1, Upload a driver"), filled in
+# with a sample name, description, and connection type. Nothing is uploaded: the
+# figure never clicks Upload, and no file is chosen.
+#
+# Needs only `make seed`: admin1 opens Administration, Drivers.
+alt = "The Upload Driver dialog with a name, a description, and the Management connection type filled in, the file picker, and the Cancel and Upload buttons."
+user = "admin1"
+route = "/admin/drivers"
+clip = 'role=dialog[name="Upload Driver" s]'
+viewport = [1280, 900]
+margin = [28, 64, 28, 64]
+# Chrome only: the list behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Upload Driver" s]'
+
+[[steps]]
+action = "fill"
+selector = 'role=dialog[name="Upload Driver" s] >> role=textbox[name="Name" s]'
+text = "juniper-fw-mgmt"
+
+[[steps]]
+action = "fill"
+selector = 'role=dialog[name="Upload Driver" s] >> role=textbox[name="Description" s]'
+text = "Juniper firewall management access"
+
+[[steps]]
+action = "select"
+selector = 'role=dialog[name="Upload Driver" s] >> role=combobox[name="Connection Type" s]'
+option = "Management"
+
+# Move the focus off the last field filled, so no focus ring shows.
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Upload Driver" s] >> role=heading[name="Upload Driver" s]'
+
+[[pins]]
+n = 1
+selector = 'role=textbox[name="Name" s]'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 2
+selector = 'role=combobox[name="Connection Type" s]'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = '#driver-file'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Upload" s]'
+side = "t"
+pad = 2

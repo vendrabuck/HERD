@@ -1,0 +1,42 @@
+# The Config diff dialog (admin-health-config.html, "Diff and restore") for v1 ticked
+# first and v2 second. Ticking is local state and Compare reads the diff with a GET.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, pieces sample-gear and
+# accounts-and-prefs): Manual sample router, polled every 60 s, with three config
+# versions written as admin1 (v1 "Baseline", v2 "Move to the test VLAN", v3 restored
+# from v1), and admin4's saved inventory search naming it, so the first step finds
+# its row.
+alt = "The Config diff dialog: unified diff text from v1 to v2, where the description and the VLAN lines change, and a Close button."
+user = "admin4"
+route = "/inventory"
+clip = 'role=dialog[name="Config diff" s]'
+viewport = [1280, 1000]
+margin = [28, 64, 28, 64]
+# Chrome only: the page behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Manual sample router" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Compare v1" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Compare v2" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Compare" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Config diff" s] >> pre'
+
+[[pins]]
+n = 1
+selector = 'pre'
+side = "r"

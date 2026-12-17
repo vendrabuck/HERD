@@ -1,0 +1,87 @@
+# The single Create Connection dialog (admin-equipment.html, "Cabling things up"),
+# with both devices picked and a port chosen on each. The page's Multi and Single
+# toggle is local state; the device searches are the dialog's own, read with GETs.
+# Nothing is created: the figure never clicks Create.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece sample-gear):
+# Manual sample DUT 1, whose eth2 is free, and Manual sample patch switch, whose
+# 0/0/3 is free.
+alt = "The Create Connection dialog: Device A and Device B each picked, with a Change link, Port A and Port B chosen, Connection Type ethernet, a note, and the Cancel and Create buttons."
+user = "admin1"
+route = "/admin/connections"
+clip = 'role=dialog[name="Create Connection" s]'
+viewport = [1280, 1000]
+margin = [28, 64, 28, 64]
+# Chrome only: the page behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Single" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Create Connection" s]'
+
+[[steps]]
+action = "fill"
+selector = 'role=dialog[name="Create Connection" s] >> input[placeholder="Search devices..."] >> nth=0'
+text = "Manual sample DUT"
+
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Create Connection" s] >> role=button[name=/^Manual sample DUT 1/]'
+
+[[steps]]
+action = "select"
+selector = '#conn-port-a'
+option = "eth2"
+
+[[steps]]
+action = "fill"
+selector = 'role=dialog[name="Create Connection" s] >> input[placeholder="Search devices..."]'
+text = "Manual sample patch"
+
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Create Connection" s] >> role=button[name=/^Manual sample patch switch/]'
+
+[[steps]]
+action = "select"
+selector = '#conn-port-b'
+option = "0/0/3"
+
+[[steps]]
+action = "fill"
+selector = '#conn-notes'
+text = "Rack 4, blue cable"
+
+# Move the focus off the last field chosen, so no focus ring shows.
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Create Connection" s] >> role=heading[name="Create Connection" s]'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Change" s] >> nth=0'
+side = "r"
+pad = 2
+
+[[pins]]
+n = 2
+selector = '#conn-port-a'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = '#conn-type'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Create" s]'
+side = "t"
+pad = 2
