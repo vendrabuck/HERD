@@ -84,11 +84,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: DIAG port 443 sampler start (temporary, issue 2039)
+      - name: DIAG port 443 (temporary, issue 2039)
         run: |
-          nohup sh -c 'while true; do sudo ss -Htanup "( sport = :443 or sport = :80 )" | sed "s/^/$(date +%T.%N) /"; sleep 0.1; done' > /tmp/ss443.log 2>&1 &
-          nohup docker events --format '{{.Time}} {{.Type}} {{.Action}} {{.Actor.Attributes.name}}' > /tmp/dockerevents.log 2>&1 &
-          sleep 1; echo started
+          sysctl net.ipv4.ip_local_port_range net.ipv4.ip_local_reserved_ports net.ipv4.ip_unprivileged_port_start || true
+          cat /proc/sys/net/ipv4/ip_local_port_range
+          sudo ss -ltnp || true
+          sudo ss -tanp '( sport = :80 or sport = :443 )' || true
+          cat /etc/docker/daemon.json || true
+          docker version --format '{{.Server.Version}}' || true
+          docker info --format '{{json .}}' | head -c 3000 || true
+          echo
+          sudo iptables -t nat -S 2>/dev/null | head -30 || true
+          systemctl list-units --type=service --state=running --no-pager || true
+          exit 1
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -136,15 +144,7 @@ jobs:
         run: make certs
 
       - name: Start stack
-        run: |
-          docker compose up -d || { echo "UP FAILED at $(date +%T.%N)"; sudo ss -tanup; sudo ss -tanup "( sport = :443 )"; sudo lsof -nP -i :443 || true; exit 1; }
-
-      - name: DIAG port 443 dump (temporary, issue 2039)
-        if: always()
-        run: |
-          echo "=== ss samples with local port 80 or 443 ==="; sort -u -k2 /tmp/ss443.log | head -200
-          echo "=== docker events ==="; cat /tmp/dockerevents.log | head -300
-          exit 1
+        run: docker compose up -d
 
       - name: Wait for stack healthy
         run: make _master-wait-healthy
