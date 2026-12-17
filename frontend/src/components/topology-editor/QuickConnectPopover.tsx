@@ -67,7 +67,13 @@ export function QuickConnectPopover({
   // Never compute selectability/portsCabled against a still-empty connections
   // list (issue #517 review item 6): while either side's cabling fetch is in
   // flight, the whole popover is inert.
-  const canConnect = sourcePortId !== "" && targetPortId !== "" && !connectionsUnknown;
+  // A backbone port (ADR 0019 BB-PROT-6) is never an end, even when a value
+  // reaches the select some other way than its disabled option.
+  const backbonePicked =
+    (!!selectedSourcePort && source.backbone.has(selectedSourcePort.name)) ||
+    (!!selectedTargetPort && target.backbone.has(selectedTargetPort.name));
+  const canConnect =
+    sourcePortId !== "" && targetPortId !== "" && !connectionsUnknown && !backbonePicked;
 
   const handleConfirm = () => {
     onConfirm({
@@ -115,11 +121,18 @@ export function QuickConnectPopover({
               <option value="">Select a port</option>
               {source.ports.map((port) => {
                 const alreadyWired = existingWiredSourcePortIds.has(port.id);
+                const backbone = source.backbone.has(port.name);
                 const cabled = source.cabled.has(port.name);
                 return (
-                  <option key={port.id} value={port.id} disabled={alreadyWired}>
+                  <option key={port.id} value={port.id} disabled={alreadyWired || backbone}>
                     {isolated(port.name)}
-                    {alreadyWired ? " (already connected)" : cabled ? "" : " (no cable)"}
+                    {backbone
+                      ? " (backbone)"
+                      : alreadyWired
+                        ? " (already connected)"
+                        : cabled
+                          ? ""
+                          : " (no cable)"}
                   </option>
                 );
               })}
@@ -157,11 +170,18 @@ export function QuickConnectPopover({
               <option value="">Select a port</option>
               {target.ports.map((port) => {
                 const alreadyWired = existingWiredTargetPortIds.has(port.id);
+                const backbone = target.backbone.has(port.name);
                 const cabled = target.cabled.has(port.name);
                 return (
-                  <option key={port.id} value={port.id} disabled={alreadyWired}>
+                  <option key={port.id} value={port.id} disabled={alreadyWired || backbone}>
                     {isolated(port.name)}
-                    {alreadyWired ? " (already connected)" : cabled ? "" : " (no cable)"}
+                    {backbone
+                      ? " (backbone)"
+                      : alreadyWired
+                        ? " (already connected)"
+                        : cabled
+                          ? ""
+                          : " (no cable)"}
                   </option>
                 );
               })}

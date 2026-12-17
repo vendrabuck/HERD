@@ -1,10 +1,18 @@
-import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueries,
+  useMutation,
+  useQueryClient,
+  keepPreviousData,
+} from "@tanstack/react-query";
 import type {
   PathfindResponse,
   PathfindBatchResponse,
   BulkConnectionResult,
   Connection,
   ConnectionCreate,
+  ConnectionUpdate,
+  SharingChain,
 } from "@/types/connection.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import { readAgainWithoutWaiting } from "./readAgain";
@@ -38,6 +46,27 @@ async function createConnectionsBulk(items: ConnectionCreate[]): Promise<BulkCon
 
 async function deleteConnection(id: string): Promise<void> {
   await apiClient.delete(`/cabling/connections/${id}`);
+}
+
+async function fetchConnection(id: string): Promise<Connection> {
+  const resp = await apiClient.get<Connection>(`/cabling/connections/${id}`);
+  return resp.data;
+}
+
+async function fetchSharingChain(id: string): Promise<SharingChain> {
+  const resp = await apiClient.get<SharingChain>(`/cabling/connections/${id}/sharing-chain`);
+  return resp.data;
+}
+
+async function updateConnectionSharing({
+  id,
+  body,
+}: {
+  id: string;
+  body: ConnectionUpdate;
+}): Promise<Connection> {
+  const resp = await apiClient.patch<Connection>(`/cabling/connections/${id}`, body);
+  return resp.data;
 }
 
 export function usePaginatedConnections(skip = 0, limit = 50, deviceId?: string) {
@@ -95,6 +124,107 @@ export function useDeleteConnection() {
     },
     // Whatever the failure, the list is read again, without making the
     // caller's message wait for it (issue #1782).
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] }),
+  });
+}
+
+/**
+ * The chain a change to this connection's sharing acts on (TOPO-SHARE-9, admin
+ * only). Read fresh each time a dialog opens it: the admin confirms what the
+ * server answers now, not a copy from minutes ago.
+ */
+export function useSharingChain(id: string | null) {
+  return useQuery({
+    queryKey: ["connections", "sharing-chain", id ?? ""],
+    queryFn: () => fetchSharingChain(id!),
+    enabled: !!id,
+    staleTime: 0,
+  });
+}
+
+/**
+ * Every cable of a chain by id, so a confirmation names each one by its
+ * devices and ports. One read per cable; a chain holds at most 100.
+ */
+export function useConnectionsByIds(ids: string[]) {
+  return useQueries({
+    queries: ids.map((id) => ({
+      queryKey: ["connections", "one", id],
+      queryFn: () => fetchConnection(id),
+    })),
+  });
+}
+
+/** One chain the page's scan found, with every one of its cables. */
+export interface ScannedChain {
+  chain: SharingChain;
+  cables: Connection[];
+}
+
+export interface SharingScan {
+  /** Chains that may be shared (or already are), in the order the page lists them. */
+  chains: ScannedChain[];
+  /** Connections of the page whose chain, or a cable of it, could not be read. */
+  failed: number;
+}
+
+/**
+ * Which connections of one page lie on a chain that may be shared: the chain
+ * of each row is read in turn, skipping a row an earlier chain already holds,
+ * so a page asks at most once per chain. A shareable chain's cables that are
+ * not on the page are read by id, so the chain can be named in full.
+ */
+async function scanSharingChains(connections: Connection[]): Promise<SharingScan> {
+  const known = new Map(connections.map((c) => [c.id, c]));
+  const covered = new Set<string>();
+  const chains: ScannedChain[] = [];
+  let failed = 0;
+  for (const row of connections) {
+    if (covered.has(row.id)) continue;
+    let chain: SharingChain;
+    try {
+      chain = await fetchSharingChain(row.id);
+    } catch {
+      failed += 1;
+      continue;
+    }
+    chain.connection_ids.forEach((id) => covered.add(id));
+    covered.add(row.id);
+    if (!chain.shareable) continue;
+    try {
+      const cables: Connection[] = [];
+      for (const id of chain.connection_ids) {
+        cables.push(known.get(id) ?? (await fetchConnection(id)));
+      }
+      chains.push({ chain, cables });
+    } catch {
+      failed += 1;
+    }
+  }
+  return { chains, failed };
+}
+
+/** The scan of one page's connections; runs only while `enabled`. */
+export function useSharingScan(connections: Connection[], enabled: boolean) {
+  return useQuery({
+    queryKey: ["connections", "sharing-scan", connections.map((c) => c.id)],
+    queryFn: () => scanSharingChains(connections),
+    enabled: enabled && connections.length > 0,
+  });
+}
+
+/**
+ * Change the sharing of a connection's whole chain (TOPO-SHARE-7). Whatever
+ * the outcome the connections are read again, a failure included, since a
+ * refusal can mean the chain changed under the admin.
+ */
+export function useUpdateConnectionSharing() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: updateConnectionSharing,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["connections"] });
+    },
     onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] }),
   });
 }

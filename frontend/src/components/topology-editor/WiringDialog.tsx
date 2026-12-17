@@ -94,6 +94,7 @@ const LAYER_TOOLTIP =
 function buildVisuals(
   ports: Port[],
   cabled: Set<string>,
+  backbone: Set<string>,
   sessionByPortId: Map<string, EdgeLayerType>,
   canvasWiredIds: ReadonlySet<string>,
 ): Map<string, PortRowVisual> {
@@ -102,6 +103,8 @@ function buildVisuals(
     const sessionLayer = sessionByPortId.get(port.id);
     if (sessionLayer) {
       map.set(port.id, { status: "session-wired", layer: sessionLayer, cabled: cabled.has(port.name) });
+    } else if (backbone.has(port.name)) {
+      map.set(port.id, { status: "backbone", cabled: cabled.has(port.name) });
     } else if (canvasWiredIds.has(port.id)) {
       map.set(port.id, { status: "canvas-wired", cabled: cabled.has(port.name) });
     } else {
@@ -202,12 +205,14 @@ export function WiringDialog({
   }, [sessionConnections]);
 
   const sourceVisuals = useMemo(
-    () => buildVisuals(source.ports, source.cabled, sourceSessionByPortId, existingWiredSourcePortIds),
-    [source.ports, source.cabled, sourceSessionByPortId, existingWiredSourcePortIds],
+    () =>
+      buildVisuals(source.ports, source.cabled, source.backbone, sourceSessionByPortId, existingWiredSourcePortIds),
+    [source.ports, source.cabled, source.backbone, sourceSessionByPortId, existingWiredSourcePortIds],
   );
   const targetVisuals = useMemo(
-    () => buildVisuals(target.ports, target.cabled, targetSessionByPortId, existingWiredTargetPortIds),
-    [target.ports, target.cabled, targetSessionByPortId, existingWiredTargetPortIds],
+    () =>
+      buildVisuals(target.ports, target.cabled, target.backbone, targetSessionByPortId, existingWiredTargetPortIds),
+    [target.ports, target.cabled, target.backbone, targetSessionByPortId, existingWiredTargetPortIds],
   );
   const visuals: Record<Side, Map<string, PortRowVisual>> = useMemo(
     () => ({ source: sourceVisuals, target: targetVisuals }),
@@ -299,6 +304,15 @@ export function WiringDialog({
       const visual = visuals[side].get(port.id);
       if (visual?.status === "session-wired") {
         setErrorMessage(<><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> already has a line in this session</>);
+        return;
+      }
+      if (visual?.status === "backbone") {
+        setErrorMessage(
+          <>
+            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> is a backbone port: a
+            shared link between switches uses it, so a drawn link cannot end on it
+          </>,
+        );
         return;
       }
       if (visual?.status === "canvas-wired") {
