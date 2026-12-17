@@ -68,8 +68,9 @@ def _stub(path: Path, body: str) -> None:
 
 def _stubs(tmp_path: Path, outcomes: list[tuple[int, str]], ss_output: str = SS_LINE) -> dict:
     """Stub `docker`, `ss`, and `sudo` on PATH. The n-th `docker` call prints the
-    n-th outcome's text and exits with its status (the last one repeats); every
-    call of each stub is appended to its own log."""
+    n-th outcome's text on stderr, where compose prints the daemon's bind error, and
+    exits with its status (the last one repeats); every call of each stub is appended
+    to its own log."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     state = tmp_path / "state"
@@ -84,7 +85,7 @@ def _stubs(tmp_path: Path, outcomes: list[tuple[int, str]], ss_output: str = SS_
 n=$(wc -l < "{state}/docker.calls")
 i=$((n - 1))
 [ "$i" -gt {last} ] && i={last}
-cat "{state}/out$i"
+cat "{state}/out$i" >&2
 exit "$(cat "{state}/rc$i")"
 """,
     )
@@ -387,7 +388,9 @@ def test_no_other_job_sets_the_gateway_ports():
             assert not set(CI_PORTS) & set(job.get("env") or {}), f"{path.name} {job_name}"
             for step in job.get("steps") or []:
                 run = str(step.get("run") or "")
-                assert "_ci-stack-up" not in run, f"{path.name} {job_name} {step.get('name')}"
+                label = f"{path.name} {job_name} {step.get('name')}"
+                assert "_ci-stack-up" not in run, label
+                assert not any(k in (step.get("env") or {}) or k in run for k in CI_PORTS), label
 
 
 def test_the_oidc_lab_registers_the_ci_callback():

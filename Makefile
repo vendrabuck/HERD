@@ -1055,8 +1055,8 @@ COMPOSE_OWN_PROJECT_CMD = docker compose config 2>/dev/null | sed -n 's/^name: /
 # `prod`, and the gate's `_master-stack-up` depend on it, so a fresh clone is
 # served this certificate rather than Traefik's built-in default by
 # construction, and on a checkout that has its files the dependency changes
-# nothing. ci.yml's integration job and nightly.yml start their stacks with a
-# bare `docker compose up`, so each runs `make certs` as a step first. Deliberately $(MAKE)-free, so `make -n certs` stays a dry run.
+# nothing. ci.yml's integration job and nightly.yml start their stacks with
+# `make _ci-stack-up`, not `make up`, so each runs `make certs` as a step first. Deliberately $(MAKE)-free, so `make -n certs` stays a dry run.
 certs:  ## Generate the gateway's self-signed TLS certificate if it has no key (CERT_SANS, CERT_FORCE=1)
 	@HERD_CERT_BIND="$(GATEWAY_BIND)" CERT_SANS="$(CERT_SANS)" CERT_FORCE="$(CERT_FORCE)" sh scripts/make_certs.sh infra/traefik/certs
 
@@ -1324,7 +1324,7 @@ test-contract:  ## Run OpenAPI contract snapshot tests (needs a running stack)
 
 # Locust's --host is the gateway root (the locustfile's paths start with /api),
 # so a trailing `/api` (or `/api/`) on HERD_BASE_URL is dropped: the exported
-# default carries one, while nightly.yml passes the bare `https://localhost`.
+# default carries one, while a caller may pass the bare root.
 LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 
 # Where the load runs leave their stats, kept whether the run passes or fails

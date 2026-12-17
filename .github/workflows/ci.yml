@@ -320,7 +320,7 @@ jobs:
         if: steps.scope.outputs.mode != 'docs-only'
         run: docker compose build
 
-      # The stack starts with a bare `docker compose up`, not `make up`, so the
+      # The stack starts with `make _ci-stack-up`, not `make up`, so the
       # gateway's self-signed certificate is generated here first (issue #1239),
       # as on a fresh clone. Without it Traefik cannot build its default TLS store
       # and answers no TLS handshake at all.

@@ -3229,16 +3229,17 @@ job, the gates' "Building frontend" step, and the frontend image build).
   Enforced in: `docs/ENV_VARS.md` (`Default`) \
   Pinned by: `tests/unit/test_env_vars_default_column.py` (`test_every_default_cell_states_the_settings_default`, `test_no_stale_default_cell_exemptions`, `test_no_stale_no_default_cell_entries`, `test_only_env_vars_md_is_read`, `test_read_default_cell`, `test_a_value_that_states_the_default_matches`, `test_a_value_that_does_not_state_the_default_fails`, `test_table_reader_finds_rows_and_their_default_cells`, `test_a_table_indented_four_spaces_is_not_read_and_the_message_says_to_unindent`, `test_split_cells_keeps_an_escaped_pipe_in_its_cell`, `test_a_variable_cell_that_is_not_exactly_the_name_in_backticks_is_not_a_row`, `test_a_header_near_miss_fails_naming_the_line`, `test_an_exact_header_or_a_table_without_a_variable_column_passes`, `test_an_honest_document_passes`, `test_a_drifted_default_fails_naming_the_line_and_both_values`, `test_text_after_the_leading_code_span_is_ignored_even_when_it_contradicts`, `test_a_field_with_no_row_fails`, `test_an_unreadable_cell_fails`, `test_every_default_row_of_a_variable_is_compared`, `test_a_row_in_a_table_without_a_default_column_is_a_row_but_not_compared`, `test_a_variable_with_rows_only_in_tables_without_a_default_column_fails`, `test_a_no_default_cell_variable_still_needs_a_row`, `test_a_no_default_cell_variable_with_a_default_cell_is_compared`, `test_a_stale_no_default_cell_entry_fails`, `test_a_no_default_cell_entry_still_needed_is_not_stale`, `test_a_default_with_no_written_form_fails_saying_to_exempt_it`, `test_rows_in_an_html_comment_or_a_fenced_block_are_read`, `test_services_that_disagree_fail_unless_exempt`, `test_required_and_several_variable_fields_are_not_compared`, `test_a_renamed_field_is_compared_under_its_operator_variable`, `test_an_exempt_variable_is_skipped`, `test_an_exempt_variable_still_needs_a_row`, `test_an_exemption_for_a_field_that_no_longer_exists_is_stale`, `test_an_exemption_that_is_no_longer_needed_is_stale`, `test_an_exemption_still_needed_is_not_stale`)
 
-- **OPS-GUARD-19.** A port held on a CI runner by something the job did not start
-  does not keep the CI stack from starting, and a held gateway port is named in the
-  log (issue #2039). ci.yml's `integration` job and nightly.yml's `full-stack` job set
+- **OPS-GUARD-19.** On a CI runner the stack's gateway is published on host ports
+  10080 and 10443, so a process that holds 80 or 443 there does not keep the stack
+  from starting, and a held gateway port is named in the log (issue #2039). A process
+  that holds 10080 or 10443 through every attempt still fails the job. ci.yml's `integration` job and nightly.yml's `full-stack` job set
   `HERD_GATEWAY_HTTP_PORT` to `10080` and `HERD_GATEWAY_HTTPS_PORT` to `10443` in their
   job `env`, and no step and no other job of any workflow sets either; the OIDC lab
   registers `https://localhost:10443/api/auth/oidc/callback`. Each of the two jobs has
   exactly one step whose whole `run` is `make _ci-stack-up`, no step that runs
   `docker compose ... up` on the stack's own compose files, no step that names
   `https://localhost`, and every step that runs pytest over `tests/integration` or
-  `tests/e2e` without make takes the address from `$(make -s gateway-url)`.
+  `tests/e2e` without make has `$(make -s gateway-url)` in its `run`.
   `_ci-stack-up` runs `scripts/ci_stack_up.sh` with the gateway ports the Makefile
   derives (environment, then `.env`, then 80 and 443). The script prints every TCP
   listener on the two ports, or `(none)`, through `sudo -n ss` when `CI` is `true` and
