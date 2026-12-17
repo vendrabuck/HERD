@@ -434,10 +434,17 @@ export interface ForkSkippedConstrainedEdge {
 }
 
 // One port already claimed by another ACTIVE reservation, from a save 409.
+// The holder's owner name and booked window come only for a holder the caller
+// may see (an admin sees every one; a non-admin one they own or all of whose
+// devices are visible to them, RES-FORK-24, issue #2068); the three come
+// together or not at all.
 export interface ForkPortConflict {
   reservation_id: string;
   device_id: string;
   port: string;
+  owner_name?: string;
+  start_time?: string;
+  end_time?: string;
 }
 
 // The structured detail of a cross-reservation port-claim 409 (ADR 0006
