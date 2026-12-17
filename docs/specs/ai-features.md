@@ -2128,9 +2128,13 @@ plain sentences.
   Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
-  reports `enabled`. \
+  reports `enabled` and the caller owns the reservation, whatever the caller's role: the
+  assistant's first turn reads the reservation with the caller's token and that read is
+  owner-only (AI-CONV-1), so on anyone else's reservation every question would answer
+  `Reservation not found` (issue #2064). The dialog stays mounted across reservations, so a
+  tab left on the assistant shows Details on a reservation the caller does not own. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`hides the AI assistant tab when the AI status is disabled`, `shows the AI assistant tab and renders it when AI is enabled`)
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`hides the AI assistant tab when the AI status is disabled`, `shows the AI assistant tab and renders it when AI is enabled`, `offers no AI assistant tab to a %s who does not own the reservation (issue #2064)`, `offers the AI assistant tab to its owner who is a %s (issue #2064)`, `shows Details, not an empty pane, when the assistant tab was open on the caller's own reservation and another user's opens (issue #2064)`)
 - **AI-UI-9.** The AI Assistant tab is the multi-turn chat, the only assistant UI in the
   browser (issue #1338 deleted the single-shot form and its build flag); every turn goes
   through the streaming route, and the buffered route has no browser caller. Send stays

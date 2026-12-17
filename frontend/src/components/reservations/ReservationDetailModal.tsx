@@ -253,6 +253,16 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     navigate(`/topology/${reservation.topology_id}?reservationId=${reservation.id}`);
   };
 
+  // The assistant answers only the reservation's owner: its first turn reads
+  // the reservation with the caller's token, and that read is owner-only for
+  // every role (AI-CONV-1, RES-VIEW-2), so anyone else, an admin included,
+  // would get "Reservation not found" on every question. The tab is offered
+  // only where it can answer (AI-UI-8). The dialog stays mounted across
+  // reservations, so a tab left on the assistant shows Details on one the
+  // caller does not own.
+  const assistantAvailable = !!aiStatus?.enabled && isOwner;
+  const shownTab: Tab = activeTab === "assistant" && !assistantAvailable ? "details" : activeTab;
+
   const start = new Date(reservation.start_time).toLocaleString();
   const end = new Date(reservation.end_time).toLocaleString();
 
@@ -262,7 +272,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     { key: "routes", label: "Routes" },
     { key: "wiring", label: "Wiring" },
     { key: "status", label: "Schedule" },
-    ...(aiStatus?.enabled ? [{ key: "assistant" as Tab, label: "AI Assistant" }] : []),
+    ...(assistantAvailable ? [{ key: "assistant" as Tab, label: "AI Assistant" }] : []),
   ];
 
   return (
@@ -275,7 +285,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               key={t.key}
               onClick={() => setActiveTab(t.key)}
               className={`text-sm px-3 py-1.5 rounded ${
-                activeTab === t.key
+                shownTab === t.key
                   ? "bg-gray-900 text-white"
                   : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
               }`}
@@ -283,7 +293,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               {t.label}
             </button>
           ))}
-          {(canEdit || canViewAsBuilt) && activeTab !== "assistant" && (
+          {(canEdit || canViewAsBuilt) && shownTab !== "assistant" && (
             <div className="ml-auto flex items-center gap-2">
               {canEditFork && (
                 <button
@@ -323,7 +333,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* A wiring refusal, on every tab: the Wiring tab says it in full, so
             the others carry one line and a button that opens it. */}
-        {wiringRefusal && activeTab !== "wiring" && (
+        {wiringRefusal && shownTab !== "wiring" && (
           <div className="mb-3">
             <WiringRefusalNotice
               refusal={wiringRefusal}
@@ -333,7 +343,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         )}
 
         {/* Details tab */}
-        {activeTab === "details" && (
+        {shownTab === "details" && (
           <div className="space-y-3 text-sm">
             <div className="flex justify-between">
               <span className="text-gray-500">Owner</span>
@@ -481,23 +491,23 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         )}
 
         {/* Inventory tab */}
-        {activeTab === "inventory" && (
+        {shownTab === "inventory" && (
           <ReservationInventoryTab deviceIds={reservation.device_ids} />
         )}
 
         {/* Routes tab */}
-        {activeTab === "routes" && (
+        {shownTab === "routes" && (
           <ReservationRoutesTab deviceIds={reservation.device_ids} />
         )}
 
         {/* Wiring tab: layered per-connection wiring status + manual retry
             (ADR 0007; layered L1/L2/L3 by ADR 0009 phase 8) */}
-        {activeTab === "wiring" && (
+        {shownTab === "wiring" && (
           <ReservationWiringTab reservation={reservation} statusLive={statusLive} />
         )}
 
         {/* Schedule tab */}
-        {activeTab === "status" && (
+        {shownTab === "status" && (
           <ReservationStatusTab reservation={reservation} onUpdated={onClose} />
         )}
 
@@ -510,12 +520,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             unmounts it: a reopened dialog shows an empty thread on the kept
             conversation id. Keyed on the reservation, so another reservation
             never shows this one's thread. */}
-        {aiStatus?.enabled && (
-          <div hidden={activeTab !== "assistant"} data-testid="assistant-panel">
+        {assistantAvailable && (
+          <div hidden={shownTab !== "assistant"} data-testid="assistant-panel">
             <AIAssistantTab
               key={reservation.id}
               reservationId={reservation.id}
-              active={activeTab === "assistant"}
+              active={shownTab === "assistant"}
               setAnswer={(text) =>
                 setAssistantAnswer({ reservationId: reservation.id, value: text })
               }

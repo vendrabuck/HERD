@@ -1,0 +1,1 @@
+- Fixed: the reservation dialog offers the AI Assistant tab only on a reservation the viewer owns, since the assistant answers no one else; before, an admin or a calendar viewer on someone else's reservation got Reservation not found on every question (#2064).

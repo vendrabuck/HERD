@@ -167,6 +167,53 @@ describe("ReservationDetailModal", () => {
     expect(screen.getByTestId("assistant-tab")).toBeInTheDocument();
   });
 
+  // Issue #2064: the assistant answers only the reservation's owner (AI-CONV-1),
+  // so the tab is offered to the owner alone, whatever the caller's role.
+  it.each(["user", "admin", "superadmin"])(
+    "offers no AI assistant tab to a %s who does not own the reservation (issue #2064)",
+    (role) => {
+      setCallerRole(role);
+      aiStatusMock.mockReturnValue({ data: { enabled: true } });
+      renderModal({ user_id: "someone-else" });
+      expect(
+        screen.queryByRole("button", { name: "AI Assistant", hidden: true }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("assistant-panel")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("assistant-tab")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["user", "admin"])(
+    "offers the AI assistant tab to its owner who is a %s (issue #2064)",
+    (role) => {
+      setCallerRole(role);
+      aiStatusMock.mockReturnValue({ data: { enabled: true } });
+      renderModal();
+      fireEvent.click(screen.getByRole("button", { name: "AI Assistant", hidden: true }));
+      expect(screen.getByTestId("assistant-panel")).not.toHaveAttribute("hidden");
+    },
+  );
+
+  it("shows Details, not an empty pane, when the assistant tab was open on the caller's own reservation and another user's opens (issue #2064)", () => {
+    aiStatusMock.mockReturnValue({ data: { enabled: true } });
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const dialog = (r: Reservation) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ReservationDetailModal reservation={r} deviceNames={DEVICE_NAMES} onClose={vi.fn()} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(RESERVATION));
+    fireEvent.click(screen.getByRole("button", { name: "AI Assistant", hidden: true }));
+    expect(screen.queryByText("Owner")).not.toBeInTheDocument();
+
+    rerender(dialog({ ...RESERVATION, id: "res-2", user_id: "someone-else", owner_name: "bob" }));
+    expect(screen.queryByTestId("assistant-panel")).not.toBeInTheDocument();
+    expect(screen.getByText("Owner")).toBeInTheDocument();
+    expect(screen.getByText("bob")).toBeInTheDocument();
+  });
+
   it("switches to the inventory tab and forwards the device ids", () => {
     renderModal();
     fireEvent.click(screen.getByRole("button", { name: "Inventory", hidden: true }));
