@@ -1280,6 +1280,8 @@ EXPECTED_STATIC_FLAGS = [
     "--entryPoints.web.http.redirections.entryPoint.to=websecure",
     "--entryPoints.web.http.redirections.entryPoint.scheme=https",
     "--entryPoints.websecure.address=:443",
+    # Issue #2040: the request read timeout (tests/unit/test_gateway_read_timeout.py pins it).
+    "--entryPoints.websecure.transport.respondingTimeouts.readTimeout=300s",
     # Issue #1332: the browser security headers on every router of the HTTPS entry
     # point (tests/unit/test_gateway_security_headers.py pins what it attaches).
     "--entryPoints.websecure.http.middlewares=security-headers@file",
@@ -1307,8 +1309,9 @@ def _flag(command: list[str], name: str) -> str:
 def test_traefik_static_flags_are_exactly_the_old_files_settings():
     """Every setting of the deleted traefik.yml, one for one (dashboard on 8080,
     the http to https redirect, TLS through the file provider, access log), plus
-    the security headers middleware on the HTTPS entry point (issue #1332), with the
-    Docker endpoint moved to the socket proxy since issue #1424."""
+    the security headers middleware on the HTTPS entry point (issue #1332) and the
+    request read timeout on it (issue #2040), with the Docker endpoint moved to the
+    socket proxy since issue #1424."""
     command = _traefik(BASE_COMPOSE)["command"]
     static = [c for c in command if not c.startswith(INTERPOLATED_FLAGS)]
     assert static == EXPECTED_STATIC_FLAGS
