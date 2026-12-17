@@ -234,6 +234,12 @@ services:
       - "--entryPoints.web.http.redirections.entryPoint.to=websecure"
       - "--entryPoints.web.http.redirections.entryPoint.scheme=https"
       - "--entryPoints.websecure.address=:443"
+      # Time allowed to read a whole request, body included (issue #2040). Traefik
+      # v3's default is 60 seconds, which cuts a slow upload with a 504. 0 would
+      # disable it, but then a slow client could hold a connection for ever, so it
+      # is finite. It bounds how long a request takes to ARRIVE, not how long an
+      # answer takes: a slow answer is not cut. OPS-GUARD-20 pins it.
+      - "--entryPoints.websecure.transport.respondingTimeouts.readTimeout=900s"
       # Browser security headers on every router of the HTTPS entry point (issue
       # #1332): the middleware is defined in infra/traefik/dynamic.yml, which also
       # says why the frontend router alone adds the Content-Security-Policy.

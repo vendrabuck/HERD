@@ -1280,6 +1280,8 @@ EXPECTED_STATIC_FLAGS = [
     "--entryPoints.web.http.redirections.entryPoint.to=websecure",
     "--entryPoints.web.http.redirections.entryPoint.scheme=https",
     "--entryPoints.websecure.address=:443",
+    # Issue #2040: the request read timeout (tests/unit/test_gateway_read_timeout.py pins it).
+    "--entryPoints.websecure.transport.respondingTimeouts.readTimeout=900s",
     # Issue #1332: the browser security headers on every router of the HTTPS entry
     # point (tests/unit/test_gateway_security_headers.py pins what it attaches).
     "--entryPoints.websecure.http.middlewares=security-headers@file",

@@ -3259,6 +3259,28 @@ job, the gates' "Building frontend" step, and the frontend image build).
   fails as before). \
   Enforced in: `scripts/ci_stack_up.sh` (`list_listeners`, `HERD_CI_STACK_UP_ATTEMPTS`, `HERD_CI_STACK_UP_DELAY`); `Makefile` (`_ci-stack-up`); `.github/workflows/ci.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`); `.github/workflows/nightly.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`, `gateway-url`) \
   Pinned by: `tests/unit/test_ci_stack_up.py` (`test_free_ports_start_the_stack_once_and_list_the_listeners_first`, `test_a_port_held_then_released_is_named_and_the_start_runs_again`, `test_a_port_held_forever_fails_after_the_last_attempt_with_composes_status`, `test_the_attempt_count_is_a_setting`, `test_any_other_failure_is_not_retried_and_keeps_composes_status`, `test_the_default_ports_are_80_and_443`, `test_on_ci_the_listeners_are_listed_through_sudo`, `test_off_ci_sudo_is_never_called`, `test_a_listing_that_fails_is_reported_and_the_start_goes_on`, `test_a_setting_out_of_range_stops_before_compose`, `test_the_make_target_passes_the_derived_ports`, `test_the_make_target_fails_with_the_scripts_failure`, `test_both_stack_jobs_publish_the_gateway_on_the_ci_ports_and_start_it_one_way`, `test_no_other_job_sets_the_gateway_ports`, `test_the_oidc_lab_registers_the_ci_callback`, `test_the_workflow_scan_refuses_a_broken_workflow`, `test_the_workflow_scan_ignores_a_lab_compose_up`)
+- **OPS-GUARD-20.** The gateway reads a whole request, body included, for at most 900
+  seconds (issue #2040). The Traefik command in `docker-compose.yml` sets
+  `--entryPoints.websecure.transport.respondingTimeouts.readTimeout=900s` on the HTTPS
+  entry point, and no later compose file replaces the command. Without the flag
+  Traefik v3 reads under its default of 60 seconds, and a request whose body takes
+  longer than that to arrive is cut at 60 seconds while the client is still sending,
+  with a 504 or a 499 in the access log (a 75 second upload, measured on 2026-12-17
+  over HTTP/1.1 and over HTTP/2: cut without the flag, answered 200 with it). The value
+  bounds how long a request takes to arrive, not how long the service takes to
+  answer: a slow answer is not cut at 60 seconds or at 900 (measured through the
+  gateway up to 320 seconds, GET and POST, HTTP/1.1 and HTTP/2). The value is finite
+  because `0s` disables the bound and a slow client could then hold a connection for
+  ever; it is at least 600 seconds, the longest bound on a HERD route (AI generation).
+  The guard fails on a missing flag, a second readTimeout flag, a flag for another
+  entry point, a value that is not a duration with a unit, zero, a value under 600
+  seconds, and a command set by a later file. Not covered: the `web` entry point
+  (it only redirects), `writeTimeout` and `idleTimeout` (left at Traefik's defaults:
+  `writeTimeout` is 0, no bound, and `idleTimeout` is 180 seconds), a Traefik
+  container created before the flag (it keeps the old value until it is recreated, not
+  restarted), and a request body that stays slow past 900 seconds, which is cut. \
+  Enforced in: `docker-compose.yml` (`traefik`, `readTimeout`) \
+  Pinned by: `tests/unit/test_gateway_read_timeout.py` (`test_the_compose_files_carry_a_finite_generous_read_timeout`, `test_the_base_file_alone_carries_it`, `test_the_value_is_the_one_the_docs_state`, `test_a_missing_zero_short_or_malformed_value_fails`, `test_an_honest_value_passes`, `test_a_later_file_replacing_the_command_fails`, `test_a_string_command_is_read_too`, `test_the_parser_reads_go_durations`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3918,6 +3940,13 @@ at "Start stack": `outbound-proxy` listening on 127.0.0.2:443 (`sudo ss -tanup` 
 `lsof` on the runner). The new ports are exercised by the CI `integration` job and
 the nightly themselves, whose suites (integration, contract, smoke, e2e, OIDC, load)
 all run against them; no separate load or browser test applies.
+OPS-GUARD-20 was added for issue #2040 with its unit tests run. The mechanism was
+measured on a throwaway gateway (`traefik:v3.8.0`, containers named `herd-2040-*`, bound
+to 127.0.0.1): without the flag a 75 second upload is cut at 60 seconds over HTTP/1.1 (a
+499) and over HTTP/2 (a 504), the service behind seeing 12 of 15 bytes; with the flag both
+are answered 200 with all 15 bytes. No stack test exercises it,
+since no HERD route can be made to read a body for over a minute without a fault seam;
+load and browser tests do not apply to one timeout value.
 
 OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
 and a production `vite build` read for the policy's sources. The stack-free browser tests
