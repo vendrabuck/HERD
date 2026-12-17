@@ -1713,20 +1713,24 @@ async def test_the_reconcile_never_removes_a_number_another_membership_holds_liv
 
 
 @pytest.mark.parametrize("held", [True, False])
-async def test_the_reconcile_leaves_a_row_under_a_live_build_claim_when_its_number_is_held(held):
+async def test_the_reconcile_parks_a_row_under_a_live_build_claim_and_drives_nothing_when_held(
+    held,
+):
     """The decision for a stale join another pass holds a live build claim on (issue
-    #2092). With its number held live on the port, the reconcile writes nothing to it,
-    the claim included, and drives nothing: the claim holder settles it. With no such
-    holder it is parked with that claim cleared and removed, as before #2092."""
+    #2092). Either way it is parked FAILED intended RELEASED, attempts 0, under the
+    stale-build reason, with that claim cleared and no hold. With its number held live
+    on the port no removal is driven and the row stays parked for the release retry;
+    with no such holder the removal is driven and the row ends RELEASED, as before
+    #2092."""
+    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
+
     released, released_vlan = await _seed_released_alloc()
     rid = await _teardown_row("lost_join", released)
-    claim = _stamp(3)
-    await _set_stamp(rid, claim)
+    await _set_stamp(rid, _stamp(3))
     holder_id = None
     if held:
         holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
         holder_before = _row_values(await _l2_row(holder_id))
-    before = _row_values(await _l2_row(rid))
 
     execute_fn, calls = _vlan_recorder()
     await _reconcile_stale(execute_fn)
@@ -1734,8 +1738,14 @@ async def test_the_reconcile_leaves_a_row_under_a_live_build_claim_when_its_numb
     row = await _l2_row(rid)
     if held:
         assert _membership_ops(calls) == []
-        assert _row_values(row)[:-1] == before[:-1]
-        assert _same_stamp(row.claimed_until, claim)
+        assert (row.status, row.intended, row.attempts, row.last_error, row.claimed_until) == (
+            "FAILED",
+            "RELEASED",
+            0,
+            WIRING_STALE_BUILD_REASON,
+            None,
+        )
+        assert row.vlan_assignment_id == released
         assert _row_values(await _l2_row(holder_id)) == holder_before
         return
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", released_vlan)]
@@ -1789,6 +1799,105 @@ async def test_a_holder_committed_at_the_rows_own_step_still_keeps_the_port():
     assert [c[0] for c in calls] == ["login", "logout"]
     assert (await _l2_row(rid)).status == "RELEASED"
     assert (await _l2_row(seeded[0])).status == "ACTIVE"
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["number_held", "number_free"])
+async def test_a_build_in_flight_when_the_reconcile_reaches_its_row_ends_undone(held):
+    """Review of #2102, must-fix 1. A lost join's build retry has claimed its row, read
+    the intent before the save, resolved a fresh allocation, and is inside its
+    `add_to_vlan` when the save drops the port and the wiring_changed reconcile reaches
+    the row. The reconcile parks the row with the build claim cleared. With the row's
+    old number held live on the port by another reservation it drives nothing; with no
+    holder it removes that number. Either way the reservation-wide check releases the
+    fresh allocation, the build's success loses to that release and its add is undone,
+    and its failure write is refused. A later retry settles the parked row: with
+    the number held, RELEASED with no driver call (WIRE-LEDGER-16). The held number is
+    never removed from the port, and the holder's row keeps every value."""
+    import asyncio
+
+    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON, _reconcile_l2_memberships
+    from app.services.wiring_retry_service import reattempt_reservation
+
+    released, released_vlan = await _seed_released_alloc()
+    rid = await _teardown_row("lost_join", released)
+    holder_id = None
+    if held:
+        holder_id = await _seed_teardown_holder("same_port_same_number", released_vlan)
+        holder_before = _row_values(await _l2_row(holder_id))
+    loop = asyncio.get_running_loop()
+    calls = []
+    at_add = {}
+
+    async def _device(device_id, client=None):
+        if str(device_id) == SW_L2:
+            return SWITCH_DATA
+        return {"id": str(device_id), "name": "dut", "connection_type": "Server", "field_data": {}}
+
+    async def _save_lands():
+        at_add["claimed"] = (await _l2_row(rid)).claimed_until is not None
+        # The save dropped the port: the reconcile reads no intended wire. Its driver
+        # calls go through the same patched sandbox, so `calls` records them in order.
+        after_save = StubUpstreamReader(
+            devices=_device, templates=always(TEMPLATE_DATA), fork_intents=always([])
+        )
+        await _reconcile_l2_memberships(RES_ID, [], after_save, _db_session_factory())
+        at_add["parked"] = _row_values(await _l2_row(rid))
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        mk = kwargs.get("method_kwargs") or {}
+        calls.append((action, mk.get("port"), mk.get("vlan_id")))
+        if action == "add_to_vlan" and not at_add:
+            # The driver runs in a worker thread: the save lands while it is on the wire.
+            asyncio.run_coroutine_threadsafe(_save_lands(), loop).result(30)
+        return SUCCESS_RESULT
+
+    with (
+        _patches(execute_fn) as up,
+        patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
+    ):
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+
+    assert at_add["claimed"] is True
+    # Parked, the claim cleared and no hold; with no holder the reconcile's removal then
+    # released it.
+    assert at_add["parked"][:5] == (
+        ("FAILED", "RELEASED", released, 0, WIRING_STALE_BUILD_REASON)
+        if held
+        else ("RELEASED", "RELEASED", released, 0, None)
+    )
+    assert at_add["parked"][6] is None
+    reconcile_removal = [] if held else [("remove_from_vlan", "0/0/1", released_vlan)]
+    assert _membership_ops(calls) == [
+        ("add_to_vlan", "0/0/1", PREFERRED_VLAN),
+        *reconcile_removal,
+        ("remove_from_vlan", "0/0/1", PREFERRED_VLAN),
+    ]
+    async with TestSessionLocal() as s:
+        fresh = (
+            (
+                await s.execute(
+                    select(VlanAssignment).where(VlanAssignment.vlan_id == PREFERRED_VLAN)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [a.status for a in fresh] == ["RELEASED"]
+    row = await _l2_row(rid)
+    if not held:
+        assert (row.status, row.claimed_until) == ("RELEASED", None)
+        return
+    # Parked, the failure write of the build refused: the row is as the reconcile left it.
+    assert _row_values(row) == at_add["parked"]
+    assert _row_values(await _l2_row(holder_id)) == holder_before
+
+    later, later_calls = _vlan_recorder()
+    with _patches(later, fork_wires=[]) as up:
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+    assert _membership_ops(later_calls) == []
+    row = await _l2_row(rid)
+    assert (row.status, row.intended, row.claimed_until) == ("RELEASED", "RELEASED", None)
+    assert _row_values(await _l2_row(holder_id)) == holder_before
 
 
 async def test_a_stale_row_moved_after_the_reconcile_read_is_left_as_it_stands():

@@ -1481,9 +1481,18 @@ async def park_stale_l2_build_unless_number_held(
       driver call while it is still FAILED on the allocation the reconcile read (its
       claim cleared), or left as it stands when it moved since, and None is answered;
     - under another pass's live claim, the same check (`port_holds_number_live`) runs,
-      and when it holds nothing is written, the claim included, and None is answered:
-      the claim holder settles the row (a build retry first re-validates the row's
-      intent, and its release-direction retry settles a parked row by WIRE-LEDGER-16).
+      and when it holds the row goes to `park_stale_l2_build` (in the same transaction,
+      which still holds the lock) and None is answered whatever the park answers. A row
+      still intended ACTIVE (a build retry's claim) is then parked FAILED intended
+      RELEASED under WIRING_STALE_BUILD_REASON, attempts 0, its claim cleared and no
+      hold written, exactly as when no membership holds the number, but no removal is
+      driven. The release-direction retry later settles the parked row by
+      WIRE-LEDGER-16 (another reservation's ACTIVE row on the port: released with no
+      driver call). The build in flight finds its failure write refused (the claim it
+      wrote is gone), and its success flip either loses to the reservation-wide release
+      of its allocation, so its add is undone, its live-holder check first, or, when the
+      allocation it used has other members, lands (the #1481 limit). A row already
+      intended RELEASED (a release retry's claim) is left as it is, nothing written.
 
     Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`
     as before #2092 (in the same transaction, which still holds the lock). A None makes
@@ -1500,18 +1509,22 @@ async def park_stale_l2_build_unless_number_held(
     if locked is not None and locked.status == "FAILED":
         if claim_is_live(locked.claimed_until):
             if await port_holds_number_live(db, locked.switch_device_id, locked.port, vlan_id):
-                # Release the row lock: the apply's session drives this switch's other
-                # removals next.
+                # Park a build as the path with no holder does (the claim cleared, no
+                # hold), but drive no removal. The commit ends the transaction whatever
+                # the park wrote, releasing the row lock before the switch walk goes on.
+                build = locked.intended == "ACTIVE"
+                await park_stale_l2_build(db, assignment_id, reason, hold=hold)
                 await db.commit()
                 logger.info(
                     "Left VLAN %s on switch %s port %s: a live membership holds that "
-                    "number there; reservation %s's row %s is held by another pass and "
-                    "left as it stands",
+                    "number there; reservation %s's row %s, under another pass's claim, "
+                    "is %s with no driver call",
                     vlan_id,
                     locked.switch_device_id,
                     locked.port,
                     locked.reservation_id,
                     locked.id,
+                    "parked for the release retry" if build else "left as it stands",
                     extra={"action": "l2_removal_skipped_for_live_holder"},
                 )
                 return None
