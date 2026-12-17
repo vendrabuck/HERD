@@ -1,0 +1,2 @@
+- Manual: the reader pages' figures are real screenshots of a seeded stack: the sign-in card, an empty inventory, and the admin's header on the quick start page; the reservations list, the new-reservation form, and the calendar on the reservations page; and the bell, its panel, and the Settings page on the notifications page.
+- Manual: the legends of those pages say each item in a sentence or two, and the rest of what they said moved into the text under each legend; the two AI assistant figures stay drawn and their captions say why.
