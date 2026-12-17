@@ -264,6 +264,7 @@
       <li><b>Add N connections.</b> Adds every drawn line to the canvas at once, where HERD checks each one against the cabling graph and colours it.</li>
     </ol>
     <p><b>Layers.</b> L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from the pill.</p>
+    <p><b>Backbone ports.</b> A port at an end of a link that an admin has shared between two switches is grayed and tagged <code>BACKBONE</code> (none is pictured). It cannot be the end of a line, and clicking it says why; see <a href="admin-equipment.html#sharing">Share a link between switches</a>.</p>
     <p><b>Wiring straight across.</b> Connect 1:1 in order is the fast path for two devices with the same port layout. On the canvas, two or more connections between the same device pair collapse into one bundled edge with a count badge.</p>
 
     <p class="sectitle">Quick connect</p>
