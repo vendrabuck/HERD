@@ -52,6 +52,10 @@ class PaginatedDeviceConfigVersions(BaseModel):
     total: int
     skip: int
     limit: int
+    # The version the device runs (issue #2070, CFG-VER-17): the device's
+    # current_config_version_id, which only a real apply that succeeded moves, or
+    # null when no version was ever applied. On every page, whatever skip and limit.
+    current_config_version_id: uuid.UUID | None
 
 
 class DeviceConfigDiff(BaseModel):
