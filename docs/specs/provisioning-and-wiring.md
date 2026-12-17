@@ -903,8 +903,9 @@ Events consumed from `HERD_RESERVATIONS` (all produced by reservations, section 
 |---|---|---|---|---|---|
 | GET | `/internal/reservations/{reservation_id}/wiring-status` | `X-Internal-Token` | reservations (wiring status proxy) | `{reservation_id, last_applied_fork_version, frozen, connections: [...]}` | WIRE-STATUS-1 to WIRE-STATUS-6 |
 | POST | `/internal/reservations/{reservation_id}/wiring/retry` | `X-Internal-Token` | reservations (wiring retry proxy) | `{reservation_id, results: [...]}`, each result carrying `outcome` | WIRE-RETRY-1 to WIRE-RETRY-12, WIRE-STATUS-5, WIRE-STATUS-6 |
+| POST | `/internal/wiring/unreleased-ports` | `X-Internal-Token` | cabling (before it makes a connection shared, ADR 0019) | `{held: [{device_id, port, reservation_id, layer}]}` | WIRE-PROT-8, WIRE-PROT-9 |
 
-Neither route is mounted on a replica started with `EXECUTION_POLLER_ONLY=true`
+No route in this table is mounted on a replica started with `EXECUTION_POLLER_ONLY=true`
 (WIRE-STATUS-7).
 
 ## 8. Features
@@ -1357,10 +1358,11 @@ goes, the port leaves it.
 **Rules.**
 
 - **WIRE-L2-1.** A hop endpoint on a `Layer 2 Switch` whose other endpoint is not a
-  `Layer 2 Switch` makes that (switch, port) a member; a hop between two layer 2 switches
-  (a trunk) makes no member; a hop with a missing endpoint makes none. \
+  `Layer 2 Switch` makes that (switch, port) a member, unless the port is protected,
+  which makes no member whatever is at the far end (WIRE-PROT-3); a hop between two
+  layer 2 switches (a trunk) makes no member; a hop with a missing endpoint makes none. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_derive_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_derive_dut_to_l2_joins_switch_port`, `test_derive_l2_to_l2_trunk_contributes_nothing`, `test_derive_through_l1_joins_only_l2_side`, `test_derive_dedups_shared_membership`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_derive_dut_to_l2_joins_switch_port`, `test_derive_l2_to_l2_trunk_contributes_nothing`, `test_derive_through_l1_joins_only_l2_side`, `test_derive_dedups_shared_membership`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_protected_port_is_never_a_member_whatever_is_at_the_far_end`)
 - **WIRE-L2-2.** The reconcile adds the intended members that are not ACTIVE and removes
   the ACTIVE members that are not intended. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`) \
@@ -2678,20 +2680,122 @@ reservations' proxy.
 **Out of scope.** Who may see the tab and the proxy's status gate (`reservations.md`,
 RES-FORK-4, RES-FORK-18, RES-FORK-19).
 
+
+### 8.16 Protected ports
+
+**What it does.** A port at either end of a connection the lab marks `shared` (a trunk
+many reservations use at once) is protected: wiring never adds it to a reservation's
+VLAN, never cross-connects it, and removes HERD's own change from it only when its
+wiring ledger says HERD made that change (ADR 0019 phase 1, BB-PROT-2 to BB-PROT-5).
+Cabling decides which ports are protected; execution asks it before it drives a build.
+Execution also answers cabling, before a connection is made shared, which of its ports
+a wiring row still holds.
+
+**Surfaces.** `clear_port_operation` and `PortClearance` in
+`services/execution/app/services/protected_ports.py`; the read `fetch_protected_ports`
+and `UpstreamReader.get_protected_ports` in
+`services/execution/app/services/wiring/upstream.py`; `_run_driver_with_retry`,
+`_apply_wiring_pairs`, `_apply_l2_memberships`, and `_derive_l2_memberships` in
+`services/execution/app/services/nats_consumer.py`; `unreleased_port_holds` in
+`services/execution/app/services/unreleased_ports.py`. The manual paths (`POST /execute`
+and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
+
+**Rules.**
+
+- **WIRE-PROT-1.** A wiring_changed pass reads the protected ports of every device its
+  wires name (the intended set, and in a carried-delta pass the built wires too) in one
+  `get_protected_ports` call right after the fork read, before any driver call; the
+  layers below find them in the reader's memo, so a pass sends one request per 100
+  devices. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_wire_device_ids`); `services/execution/app/services/wiring/upstream.py` (`get_protected_ports`, `PROTECTED_PORTS_BATCH`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_reads_protected_ports_once_before_any_driver_call`, `test_the_membership_walk_reads_protected_ports_once_for_its_switches`); `services/execution/tests/test_protected_ports.py` (`test_a_large_set_is_read_in_batches_of_one_hundred`, `test_the_reader_reads_each_device_once_and_covers_exactly_the_asked_set`)
+- **WIRE-PROT-2.** The read fails closed: a transport error, any status but 200 (a 404
+  included, so a cabling without the route defers wiring), or a body that does not hold
+  exactly one entry, with a list of string port names, for each device asked raises
+  `ProtectedPortsUnavailable`, a `TransientUpstreamError`. The wiring_changed event is
+  nacked with nothing driven, written, or stamped, and no live row is released: an
+  unanswered read is never taken as "nothing protected" nor as "protected". A failed
+  read is not remembered. \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `_protected_ports_body`, `ProtectedPortsUnavailable`, `get_protected_ports`) \
+  Pinned by: `services/execution/tests/test_protected_ports.py` (`test_any_status_but_200_fails_closed`, `test_a_transport_error_fails_closed`, `test_a_body_that_does_not_match_the_contract_fails_closed`, `test_one_failed_batch_fails_the_whole_read`, `test_the_reader_fails_closed_on_an_answer_missing_a_device`, `test_the_reader_remembers_nothing_from_a_failed_read`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_cabling_outage_defers_the_pass_before_any_driver_call`, `test_a_cabling_outage_releases_nothing_that_is_live`, `test_the_membership_walk_fails_closed_when_cabling_gives_no_answer`)
+- **WIRE-PROT-3.** A protected port is never a VLAN member of a reservation, whatever
+  device is at the far end of its hop (BB-PROT-2): the membership walk leaves it out, so
+  no join is planned for it, while an ordinary port beside it joins as before. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_derive_l2_memberships`, `_wiring_port_decision`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_protected_port_is_never_a_member_whatever_is_at_the_far_end`, `test_the_pass_never_adds_a_protected_port_to_the_vlan`)
+- **WIRE-PROT-4.** In the L1 and L2 applies (the reconcile and both retry channels), a
+  build, `connect_ports` or `add_to_vlan`, that names a protected port is recorded FAILED
+  intended `ACTIVE`, attempts 0, with the reason `recorded hop unresolvable: port <port>
+  of <switch, or L2 switch> <switch id> is protected`, before any switch is read or
+  driver loaded, and is not driven; a switch left with nothing to do loads no driver.
+  The other builds go ahead. The reason starts with `WIRING_UNRESOLVABLE_REASON`, so no
+  retry channel drives the row (WIRE-RETRY-4). In the L2 retry channel a FAILED join on a
+  protected port is no longer an intended member (WIRE-PROT-3), so it is parked stale
+  (WIRE-RETRY-6) and no `add_to_vlan` is driven. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_wiring_port_decision`, `wiring_protected_port_reason`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_refuses_a_cross_connect_on_a_protected_port_and_wires_the_rest`, `test_the_l2_apply_parks_an_add_on_a_protected_port_with_no_driver_call`, `test_the_l2_apply_joins_an_ordinary_port_beside_a_protected_one`, `test_a_retry_refuses_a_cross_connect_on_a_protected_port`, `test_a_retry_drives_a_cross_connect_on_an_ordinary_port`, `test_a_retry_never_adds_a_protected_port_to_a_vlan`)
+- **WIRE-PROT-5.** A retry pass reads the protected ports of a reservation's build rows
+  inside the reservation's build-intent check (WIRE-RETRY-7): when the read fails, no
+  build row of that reservation is driven and each keeps its state, and its release rows
+  are still driven. \
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_retry_with_cabling_down_drives_no_build_and_still_drives_a_release`)
+- **WIRE-PROT-6.** A `disconnect_ports` or `remove_from_vlan` in wiring (the reconcile,
+  the terminal teardown, both retry channels, the undo of a lost join) is driven only
+  after the gate that finds the wiring-ledger row it undoes (`pair_needs_release`,
+  `membership_needs_remove`, or the lost join's own row), with a ledger-undo clearance;
+  it needs no protected-port read, so it is driven on a protected port and during a
+  cabling outage (BB-PROT-4). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_l2_memberships`, `_undo_lost_join`, `_wiring_undo_clearance`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_a_disconnect_undoing_a_ledger_row_is_driven_on_a_protected_port`, `test_a_vlan_removal_undoing_a_ledger_row_is_driven_on_a_protected_port`); `services/execution/tests/test_protected_port_call_sites.py` (`test_only_the_wiring_applies_ask_for_a_ledger_undo_clearance`)
+- **WIRE-PROT-7.** `_run_driver_with_retry` starts no driver child, and installs no
+  dependency, for a port action without a `PortClearance` from `clear_port_operation`
+  that admits that action, that switch, and exactly the ports its `method_kwargs` name:
+  it answers failure with 0 attempts and the reason `recorded hop unresolvable: <action>
+  not cleared by the protected-port check`, and logs one ERROR
+  `wiring_port_action_uncleared`. Only `protected_ports` builds a clearance, and a driver
+  child is started only through this function, the manual path's `run_driver_action`
+  (CFG-EXEC-19), the recipe step, the package validator's dry run, and the config-schema
+  read, the last three with fixed actions that are not port actions. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_driver_with_retry`, `wiring_uncleared_port_action_reason`); `services/execution/app/services/protected_ports.py` (`clear_port_operation`, `PortClearance`, `named_ports`) \
+  Pinned by: `services/execution/tests/test_protected_port_call_sites.py` (`test_the_wiring_choke_starts_no_child_without_the_right_clearance`, `test_the_wiring_choke_starts_the_child_with_the_clearance_the_decision_gave`, `test_the_sandbox_is_reached_only_through_the_known_paths`, `test_run_sandbox_is_called_only_by_the_wiring_choke_and_the_recipe_step`, `test_the_paths_that_bypass_both_chokes_run_only_fixed_non_port_actions`, `test_only_protected_ports_builds_a_clearance`, `test_every_wiring_driver_call_with_a_port_action_passes_a_clearance`); `services/execution/tests/test_protected_ports.py` (`test_a_build_on_a_protected_port_is_refused`, `test_an_ordinary_port_is_cleared_for_exactly_that_call`)
+- **WIRE-PROT-8.** `POST /internal/wiring/unreleased-ports` answers, for 1 to 200
+  ports given as `{device_id, port}`, one `held` entry per port, reservation, and layer
+  with a wiring row in any status other than `RELEASED`: `L1` for a cross-connect row on
+  that switch naming the port as either end, `L2` for a membership row on that switch
+  and port, `L3` for a route pin on that device holding a route whose `interface` is the
+  port. Entries are sorted by device id, port, layer, and reservation id, and the list is
+  empty when nothing holds the ports. It is a read and changes nothing. \
+  Enforced in: `services/execution/app/routers/executions.py` (`internal_unreleased_ports`, `UnreleasedPortsRequest`); `services/execution/app/services/unreleased_ports.py` (`unreleased_port_holds`) \
+  Pinned by: `services/execution/tests/test_unreleased_ports_route.py` (`test_every_layer_holds_a_port_with_a_row_not_released`, `test_released_rows_and_other_ports_and_devices_hold_nothing`, `test_entries_are_sorted_and_each_appears_once`, `test_the_read_changes_nothing`, `test_two_hundred_ports_are_answered`)
+- **WIRE-PROT-9.** The unreleased-ports route takes only `X-Internal-Token` (403
+  `Invalid internal token` without it or with a wrong one) and answers 422 for no ports,
+  more than 200, a `device_id` that is not a UUID, or a `port` that is missing, past 255
+  characters, or holds a NUL. \
+  Enforced in: `services/execution/app/routers/executions.py` (`internal_unreleased_ports`, `_require_internal_token`, `UNRELEASED_PORTS_MAX`, `WiringPortRef`) \
+  Pinned by: `services/execution/tests/test_unreleased_ports_route.py` (`test_no_ports_or_more_than_two_hundred_is_422`, `test_a_malformed_body_is_422`, `test_the_route_takes_only_the_internal_token`)
+
+**Out of scope.** Which ports are protected and the refusal to make a held port shared
+(cabling, `topology.md`); a port's display as "backbone" (BB-PROT-6, a later phase).
+Protection covers the four port actions only: a `configure` that changes a protected
+port's settings, and Layer 3 routes on a protected interface (ADR 0019 phase 6), are not
+checked.
+
 ## 9. Errors
 
-Only the two internal routes and the admin re-drive return HTTP errors. The consumer returns nothing to a
+Only the internal routes and the admin re-drive return HTTP errors. The consumer returns nothing to a
 caller: its outcomes are ack, nack with a delay, or dead-letter (section 8.1). FastAPI
 validation errors (422) carry `detail` as a list.
 
 | Status | Error key or detail | When | Rule |
 |---|---|---|---|
 | 401 | `Not authenticated` or `Could not validate credentials` | no valid bearer token on the admin re-drive | WIRE-RETRY-24 |
-| 403 | `Invalid internal token` | missing or wrong `X-Internal-Token` on either internal route | WIRE-STATUS-5 |
+| 403 | `Invalid internal token` | missing or wrong `X-Internal-Token` on an internal route | WIRE-STATUS-5, WIRE-PROT-9 |
 | 403 | `Admin or superadmin role required` | the admin re-drive called by a user | WIRE-RETRY-24 |
 | 409 | `Reservation wiring is frozen; retry is not allowed` | manual retry on a frozen reservation with no release-direction FAILED row | WIRE-RETRY-2 |
 | 409 | `Reservation wiring is not frozen; pinned release rows are re-driven only after the reservation has ended` | the admin re-drive on a reservation whose wiring is not frozen | WIRE-RETRY-22 |
 | 422 | validation list | `reservation_id` is not a UUID | WIRE-STATUS-1 |
+| 422 | validation list | an unreleased-ports body with no ports, more than 200, a `device_id` that is not a UUID, or a `port` that is missing, past 255 characters, or holds a NUL | WIRE-PROT-9 |
 | 500 | `Internal API token not configured` | `INTERNAL_API_TOKEN` empty in execution | WIRE-STATUS-6 |
 | 503 | `Upstream service unavailable` | an inventory or cabling call failed while a manual retry or the admin re-drive applied rows | WIRE-RETRY-12, WIRE-RETRY-24 |
 
@@ -2705,6 +2809,7 @@ Events are in section 6; the internal routes this area serves are in section 7.
 |---|---|---|---|---|
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | corroborate an event's status | Fail closed: a 404 or a non-corroborating 200 acks without acting (WIRE-GATE-2); any other answer (401, 403, 409, 422, 5xx) or a transport error nacks (WIRE-GATE-3) |
 | Out | cabling | `GET /internal/forks/{id}` (internal token, 10 s) | the intended hops and routing intent | Fail closed: 404 is an empty set; any other non-200 or transport nacks the event (WIRE-ORDER-6), and a retry drives no build row of that reservation (WIRE-RETRY-7) |
+| Out | cabling | `GET /internal/protected-ports?device_id` (internal token, 10 s per phase, 20 s total, at most 100 ids a request) | the protected ports of the devices a pass can touch (ADR 0019) | Fail closed: any non-200 (404 included), transport error, or body that does not answer every device asked nacks the event with nothing driven (WIRE-PROT-2); in a retry the reservation's builds are not driven and its releases are (WIRE-PROT-5) |
 | Out | cabling | `GET /fabric/internal?device_id` (internal token, 10 s) | the current fabric of an L2 switch, the reachability test for VLAN uniqueness | Fail closed: any non-200, transport error, or bad body nacks the event; in a retry the tick logs it and the manual route answers 503 (WIRE-VLAN-6) |
 | Out | inventory | `GET /devices/{id}/internal`, `GET /templates/{id}/internal` (internal token, 10 s) | classify hop endpoints, load switch drivers | any non-200 other than 404, or a transport error, nacks the event (WIRE-ORDER-11); in a retry the tick logs it and the manual route answers 503; a 404 reads as missing (WIRE-PAIR-4, WIRE-L1-3); for an allocation's `delete_vlan` it stops only that allocation's deletes, logged and not re-raised (WIRE-VLAN-12) |
 | Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 10 s) | L3 config routes and the drive gate | 5xx, 401, 403, or transport nacks (WIRE-ORDER-14, WIRE-L3-18); 409 (a stored version past the depth bound) records the switch FAILED `l3_switch_unconfigured`, no attempt, no driver load (WIRE-ORDER-14); 404 or another non-200 below 500 means no config (WIRE-L3-4, WIRE-L3-16) |
@@ -2748,8 +2853,8 @@ of one hour for an unchanged line (WIRE-RETRY-25).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`; `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
-| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py` and `services/execution/tests/test_wiring_pinned_release_redrive.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, and `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
+| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
+| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, and `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
 | Stress and load | None | No load test drives fork saves, wiring retries, or teardown; `tests/load/locustfile.py` covers reservations and topology validation only |
 | Browser end-to-end | `tests/e2e/test_reservation_wiring.py`, `test_wiring_failed_row_playwright.py`, `test_wiring_layered_playwright.py`, `test_l3_routing_playwright.py` | Run nightly and in the gates, not per pull request |

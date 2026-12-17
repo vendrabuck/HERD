@@ -273,11 +273,11 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9 to CFG-RUN-11 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-21, CFG-GATE-4, CFG-RUN-9 to CFG-RUN-11 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11, CFG-EXEC-19 to CFG-EXEC-21 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `initiator` and `exclude_initiator` (each repeatable), `skip`
@@ -1581,6 +1581,38 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   (CFG-RUN-9). \
   Enforced in: `services/execution/app/schemas/execution.py` (`ManualExecuteRequest`); `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `nested_deeper_than`) \
   Pinned by: `services/execution/tests/test_method_kwargs_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_arguments_at_the_bound_are_taken_and_reach_the_driver_whole`, `test_arguments_past_the_bound_are_the_one_422_before_any_device_read_or_run`, `test_a_nul_in_arguments_past_the_bound_is_still_the_nul_refusal`); `tests/integration/test_deep_values.py` (`test_an_execute_with_arguments_past_the_bound_is_refused_and_writes_no_run`)
+- **CFG-EXEC-19.** A port action (`connect_ports`, `disconnect_ports`, `add_to_vlan`,
+  `remove_from_vlan`) run through `POST /execute` or a run retry (`POST /runs/{id}/retry`)
+  that names a protected port, an end of a shared connection as cabling reports it (ADR
+  0019, BB-PROT-3 and BB-PROT-4), is refused 409 before any run row is written or driver
+  loaded: a connect or a VLAN add with
+  `{"error": "port_protected", "message": "A port this action names is protected: it is an end of a shared connection, and HERD never connects it or adds it to a VLAN."}`,
+  a disconnect or a VLAN removal with the same key and the message `A port this action
+  names is protected: it is an end of a shared connection, and HERD removes it from a
+  cross-connect or a VLAN only to undo its own wiring, never from a manual run or a run
+  retry.` The ports judged are every `port`, `port_a`, and `port_b` the driver would
+  receive, the body's `port_a` and `port_b` merged under `method_kwargs`. The answers are
+  fixed text, never a port name or an action the caller sent. A port action naming no
+  protected port runs as before, and an action that is not a port action reads nothing
+  from cabling. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_assert_ports_unprotected`, `PROTECTED_PORT_BUILD_DETAIL`, `PROTECTED_PORT_UNDO_DETAIL`); `services/execution/app/services/protected_ports.py` (`clear_port_operation`, `named_ports`) \
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_a_build_on_a_protected_port_is_refused_409`, `test_a_removal_on_a_protected_port_is_refused_409`, `test_an_ordinary_port_runs_as_before`, `test_an_action_that_is_not_a_port_action_reads_nothing`, `test_a_run_retry_on_a_protected_port_is_refused_409`, `test_a_run_retry_on_an_ordinary_port_runs`); `services/execution/tests/test_protected_port_call_sites.py` (`test_the_manual_choke_writes_no_run_and_loads_no_driver_for_a_protected_port`, `test_run_driver_action_asks_for_the_decision_before_the_run_row`, `test_drive_run_is_reached_only_from_run_driver_action`)
+- **CFG-EXEC-20.** A port action whose arguments name a port other than as a string under
+  `port`, `port_a`, or `port_b`, or hold a key other than those three, `vlan_id`, and
+  `tag`, is refused 422 `A port action names its ports only as port, port_a, or port_b,
+  each a string, beside vlan_id and tag; these arguments cannot be checked for protected
+  ports, so nothing was run` before cabling is read, a run row is written, or a driver is
+  loaded. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL`); `services/execution/app/services/protected_ports.py` (`named_ports`, `OTHER_PORT_ACTION_KEYS`) \
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_arguments_the_check_cannot_read_are_422`); `services/execution/tests/test_protected_ports.py` (`test_named_ports_cannot_judge_a_port_outside_the_contract`)
+- **CFG-EXEC-21.** The protected-port read of CFG-EXEC-19 is one
+  `GET /internal/protected-ports` to cabling for the device and fails closed: a
+  transport error, any status but 200 (a 404 included), or a body that does not hold
+  exactly one entry for the device answers 503 `Could not read the device's protected
+  ports from cabling; nothing was run. Retry the request.`, a removal too, with no run
+  row and no driver load (ADR 0019, BB-PROT-5). \
+  Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PROTECTED_PORTS_UNAVAILABLE_DETAIL`); `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `ProtectedPortsUnavailable`) \
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_no_answer_from_cabling_is_503_with_nothing_run`, `test_a_removal_is_503_too_when_cabling_gives_no_answer`, `test_a_run_retry_is_503_when_cabling_gives_no_answer`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -2761,6 +2793,7 @@ status.
 | 400 | `Only failed or timed-out runs can be retried` | a retry of a run that is not `FAILED` or `TIMEOUT` | CFG-RUN-5 |
 | 409 | `{"error": "driver_cannot_configure", "connection_type", "driver", "message"}` | a push to a device whose driver cannot configure | CFG-GATE-2, CFG-GATE-4 |
 | 409 | `{"error": "device_has_no_driver", "message"}` | any execution action on a device with no driver | CFG-GATE-4 |
+| 409 | `{"error": "port_protected", "message"}` | a port action through `POST /execute` or a run retry that names a protected port | CFG-EXEC-19 |
 | 409 | `{"message": "Device has active reservations; restore blocked", "reservations": [...]}` | a restore while another user's reservation holds the device | CFG-VER-12 |
 | 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, a diff, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
 | 409 | `{"error": "device_field_data_withheld", "message"}` | any execution action on a device inventory answered with `field_data_withheld` true, and the device check | CFG-EXEC-17 |
@@ -2777,6 +2810,7 @@ status.
 | 422 | `reservation_id must reference a reservation you own that includes this device`, `reservation_id must reference a reservation that includes this device` (an admin) | a `POST /execute` naming a reservation that fails CFG-EXEC-3 | CFG-EXEC-3 |
 | 422 | `this driver does not advertise dry-run support; refuse to fire a dry-run that would hit the wire` | a dry-run schedule for a driver without dry-run support | CFG-JOB-6 |
 | 422 | `internal execute is restricted to action='configure'` | `POST /execute/internal` of another action | CFG-EXEC-6 |
+| 422 | `A port action names its ports only as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments cannot be checked for protected ports, so nothing was run` | a port action whose arguments the protected-port check cannot read | CFG-EXEC-20 |
 | 422 | validation list, one item of type `string_too_long` | a `POST /execute` or `POST /execute/internal` whose `action` is past 50 characters or whose `port_a` or `port_b` is past 255 | CFG-EXEC-16 |
 | 422 | validation list, one item of type `json_too_deep` | a `POST /execute` or `POST /execute/internal` whose `method_kwargs` nests deeper than 63 levels | CFG-EXEC-18 |
 | 422 | `Only the Hypervisor connection type is supported for package validation`; `package_b64 is not valid base64`; `package exceeds the <N> byte validation limit`; `package is empty` | a validation request the route refuses | CFG-VAL-1, CFG-VAL-2 |
@@ -2786,6 +2820,7 @@ status.
 | 503 | `Failed to fetch device: <reason>`, `Failed to fetch template: <reason>` (an upstream status, a class name, or a malformed-body note; never upstream text) | execution cannot read the device or template | CFG-EXEC-4 |
 | 503 | the visibility lookup's own detail (`inventory.md`) | a non-admin read whose visibility lookup fails | CFG-AUTH-5 |
 | 503 | `Could not verify the reservation; nothing was run. Retry the request.` | a `POST /execute` whose reservation cannot be checked | CFG-EXEC-3 |
+| 503 | `Could not read the device's protected ports from cabling; nothing was run. Retry the request.` | a port action through `POST /execute` or a run retry whose protected-port read gets no usable answer | CFG-EXEC-21 |
 | 503 | `Could not read the run's config version; nothing was retried. Retry the request.` | a retry whose config version cannot be read | CFG-RUN-7 |
 | 503 | `Could not verify device visibility; nothing was returned. Retry the request.` | a non-admin run list or transcript read whose visibility lookup cannot be answered | CFG-RUN-3, CFG-TX-5 |
 
@@ -2804,6 +2839,7 @@ status.
 | execution to acl | acl | `POST /check` with the caller's token, 5 s | a non-admin `configure` | fail closed: 403 (CFG-EXEC-1) |
 | execution to reservations | reservations | `GET /{id}` with the caller's token, 5 s | run list and transcript ownership | fail closed: 403 (CFG-RUN-1, CFG-TX-5) |
 | execution to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | a `POST /execute` that names a reservation | fail closed: 503 (CFG-EXEC-3) |
+| execution to cabling | cabling | `GET /internal/protected-ports?device_id` (`X-Internal-Token`, 10 s per phase, 20 s total) | the protected ports of a port action's device | fail closed: 503 (CFG-EXEC-21) |
 | execution to inventory | inventory | `GET /devices/{id}/config-versions/{vid}` with the admin's token, 10 s | a retry of a masked run | 404 is 409, anything else unreadable is 503 (CFG-RUN-7) |
 | execution to inventory | inventory | `GET /device-groups/visible-devices?user_id` with the caller's token, 10 s | a non-admin's run list and transcript read | fail closed: 503 (CFG-RUN-3, CFG-TX-5) |
 | execution to inventory | inventory | `GET /devices/{id}/internal`, `GET /templates/{id}/internal` (`X-Internal-Token`, 10 s) | the device and template of an action | 404 is relayed; anything else, a body that is not a JSON object included, 503 (CFG-EXEC-4) |
