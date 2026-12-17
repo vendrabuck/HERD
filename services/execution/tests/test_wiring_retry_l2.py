@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import FirstAttemptFails, failed_attempt_lines, no_retry_backoff
+from tests._port_clearance import cleared
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -890,6 +891,7 @@ async def _first_join(va, execute_fn, *extra):
                 "0/0/1",
                 100,
                 va,
+                clearance=cleared("add_to_vlan", uuid.UUID(SW_L2), "0/0/1"),
             )
 
 
@@ -2221,6 +2223,7 @@ async def test_a_lost_join_rolls_back_its_park_of_a_frozen_holder_before_the_und
                 "0/0/1",
                 100,
                 va,
+                clearance=cleared("add_to_vlan", uuid.UUID(SW_L2), "0/0/1"),
             )
     assert ("remove_from_vlan", "0/0/1", 100) in _membership_ops(calls)
     kept = await _l2_row(foreign)
@@ -2422,6 +2425,7 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
                     "0/0/1",
                     1402,
                     n1,
+                    clearance=cleared("remove_from_vlan", uuid.UUID(SW_L2), "0/0/1"),
                 )
         else:
             await _reattempt_l2_rows(
@@ -2859,6 +2863,7 @@ async def test_a_frozen_join_left_off_an_owed_row_is_undone_at_once(undo, caplog
                 "0/0/1",
                 300,
                 fresh,
+                clearance=cleared("add_to_vlan", uuid.UUID(SW_L2), "0/0/1"),
             )
     expected = [("add_to_vlan", "0/0/1", 300)]
     if undo in ("removed", "failed"):
@@ -3060,6 +3065,7 @@ async def test_a_removal_planned_on_one_number_leaves_a_row_recorded_active_on_a
                 "0/0/1",
                 1402,
                 n1,
+                clearance=cleared("remove_from_vlan", uuid.UUID(SW_L2), "0/0/1"),
             )
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 1402)]
     row = await _l2_row(rid)

@@ -29,14 +29,15 @@ and the upload settings set to values no default has. For each built app:
   setting reaches the middleware in every service (config through
   `app/request_limits.py`, the others through `HerdBaseSettings`);
 - the routes marked with `extends_body_limit` are exactly the routes named in
-  `UPLOAD_ROUTES`, `LARGE_JSON_ROUTES` (issue #1484), and `FORWARD_ROUTES` below, both
-  ways (a mark no table names fails, and so does a row whose route carries no mark),
-  and each one's extra bytes are the sum of its rows: a route that legitimately takes
-  a large JSON body adds `LARGE_JSON_BODY_BYTES`, a forward route
-  `FORWARD_ENVELOPE_BYTES`, and a forward route whose sender admitted the body through
-  a large-JSON route both. Neither JSON table names a form route. Every route that
-  takes a form body (any `File(...)` or `Form(...)` parameter, as FastAPI decides it:
-  `body_field.field_info` is a `params.Form`) is marked, unless it is named in
+  `UPLOAD_ROUTES`, `LARGE_JSON_ROUTES` (issue #1484), `SIZED_JSON_ROUTES`, and
+  `FORWARD_ROUTES` below, both ways (a mark no table names fails, and so does a row
+  whose route carries no mark), and each one's extra bytes are the sum of its rows: a
+  route that legitimately takes a large JSON body adds `LARGE_JSON_BODY_BYTES`, a sized
+  route exactly the `schema_body_estimate` of its own schema (checked against the
+  estimate), a forward route `FORWARD_ENVELOPE_BYTES`, and a forward route whose sender
+  admitted the body through a large-JSON route both. No JSON table names a form route.
+  Every route that takes a form body (any `File(...)` or `Form(...)` parameter, as
+  FastAPI decides it: `body_field.field_info` is a `params.Form`) is marked, unless it is named in
   `FORM_EXEMPT` with a reason (none today: no HERD route takes a small form); a
   marked upload route that takes no form is one of `JSON_UPLOAD_ROUTES` (a JSON body
   that carries a file as base64). The upload bytes follow the settings the routes
@@ -234,6 +235,16 @@ LARGE_JSON_ROUTES = {
     ("reservations", "POST", "/{reservation_id}/fork/save"): LARGE_JSON_BODY_BYTES,
 }
 
+# Every JSON route whose mark adds exactly the largest body its schema admits, by
+# `schema_body_estimate`, so that body passes at any setting and nothing larger is
+# added: a bounded internal route whose largest body is over the default but far
+# under LARGE_JSON_BODY_BYTES. Each value is checked against the route's estimate.
+SIZED_JSON_ROUTES = {
+    # 200 entries of {"device_id":"<uuid>","port":"<255 characters at 6 bytes>"},
+    # 1592 bytes each, plus 199 commas and {"ports":[]}: 200 * 1592 + 199 + 12.
+    ("execution", "POST", "/internal/wiring/unreleased-ports"): 318_611,
+}
+
 # Every route another HERD service forwards a body to, each with the envelope allowance.
 FORWARD_ROUTES = {
     ("cabling", "PUT", "/internal/forks/{reservation_id}/canvas"): FORWARD_ENVELOPE_BYTES,
@@ -362,7 +373,10 @@ UNBOUNDED_AT_THE_DEFAULT = {
 
 def route_extra_bytes(route: tuple[str, str, str]) -> int:
     """What the tables say a route adds to the default: the sum of its rows."""
-    return sum(table.get(route, 0) for table in (UPLOAD_ROUTES, LARGE_JSON_ROUTES, FORWARD_ROUTES))
+    return sum(
+        table.get(route, 0)
+        for table in (UPLOAD_ROUTES, LARGE_JSON_ROUTES, SIZED_JSON_ROUTES, FORWARD_ROUTES)
+    )
 
 
 # A route that takes a form and needs no larger limit (a small form, not an upload):
@@ -843,7 +857,7 @@ def marked_route_problems(service: str, routes: list[dict]) -> list[str]:
     }
     tabled = {
         (m, p)
-        for table in (UPLOAD_ROUTES, LARGE_JSON_ROUTES, FORWARD_ROUTES)
+        for table in (UPLOAD_ROUTES, LARGE_JSON_ROUTES, SIZED_JSON_ROUTES, FORWARD_ROUTES)
         for s, m, p in table
         if s == service
     }
@@ -859,6 +873,7 @@ def marked_route_problems(service: str, routes: list[dict]) -> list[str]:
         problems.append(f"JSON uploads {sorted(uploads - forms)} are not {sorted(json_uploads)}")
     for name, table in (
         ("LARGE_JSON_ROUTES", LARGE_JSON_ROUTES),
+        ("SIZED_JSON_ROUTES", SIZED_JSON_ROUTES),
         ("FORWARD_ROUTES", FORWARD_ROUTES),
     ):
         on_forms = {(m, p) for s, m, p in table if s == service} & forms
@@ -903,6 +918,14 @@ def test_the_route_tables_name_only_existing_services_and_routes():
     assert {s for s, _, _ in UPLOAD_ROUTES} <= set(SERVICES)
     assert {s for s, _, _ in LARGE_JSON_ROUTES} <= set(SERVICES)
     assert {s for s, _, _ in FORWARD_ROUTES} <= set(SERVICES)
+    assert {s for s, _, _ in SIZED_JSON_ROUTES} <= set(SERVICES)
+    assert not set(SIZED_JSON_ROUTES) & (
+        set(UPLOAD_ROUTES) | set(LARGE_JSON_ROUTES) | set(FORWARD_ROUTES)
+    )
+    assert all(
+        DEFAULT_MAX_REQUEST_BODY_BYTES < b < LARGE_JSON_BODY_BYTES
+        for b in SIZED_JSON_ROUTES.values()
+    )
     assert JSON_UPLOAD_ROUTES <= set(UPLOAD_ROUTES)
     assert not set(UPLOAD_ROUTES) & set(FORWARD_ROUTES)
     assert not set(UPLOAD_ROUTES) & set(LARGE_JSON_ROUTES)
@@ -1038,6 +1061,38 @@ def json_body_estimates(service: str) -> dict[tuple[str, str], int | None]:
         tuple(key.split(" ", 1)): schema_body_estimate(schema, built["components"])
         for key, schema in built["json_bodies"].items()
     }
+
+
+def sized_route_problems(estimates: dict[tuple[str, str, str], int | None]) -> list[str]:
+    """Each SIZED_JSON_ROUTES row whose bytes are not exactly the route's schema estimate
+    in `estimates` (a route with no estimate, or none at all, is a problem too)."""
+    return [
+        f"{route} adds {size}, its schema admits {estimates.get(route)}"
+        for route, size in sorted(SIZED_JSON_ROUTES.items())
+        if estimates.get(route) != size
+    ]
+
+
+def test_each_sized_route_adds_exactly_its_largest_body():
+    """A sized route's allowance is the estimate of its own schema, so the largest body
+    passes at any setting (the allowance alone holds it) and nothing more is added."""
+    estimates = {
+        (service, *route): size
+        for service in {s for s, _, _ in SIZED_JSON_ROUTES}
+        for route, size in json_body_estimates(service).items()
+    }
+    assert sized_route_problems(estimates) == []
+
+
+def test_the_sized_route_check_fails_both_ways():
+    (route, size), *_ = SIZED_JSON_ROUTES.items()
+    assert sized_route_problems({route: size}) == []
+    assert sized_route_problems({route: size + 1}) == [
+        f"{route} adds {size}, its schema admits {size + 1}"
+    ]
+    assert sized_route_problems({route: size - 1}) != []
+    assert sized_route_problems({route: None}) != []
+    assert sized_route_problems({}) != []
 
 
 @pytest.mark.parametrize("service", SERVICES)
@@ -1222,7 +1277,12 @@ def test_compose_passes_the_setting_with_the_shared_default(service):
 
 def test_the_specification_names_every_marked_route():
     text = SPEC.read_text(encoding="utf-8")
-    for service, method, path in [*UPLOAD_ROUTES, *LARGE_JSON_ROUTES, *FORWARD_ROUTES]:
+    for service, method, path in [
+        *UPLOAD_ROUTES,
+        *LARGE_JSON_ROUTES,
+        *SIZED_JSON_ROUTES,
+        *FORWARD_ROUTES,
+    ]:
         assert f"`{method} {path}`" in text, (service, method, path)
 
 

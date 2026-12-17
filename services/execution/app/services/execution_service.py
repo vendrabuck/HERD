@@ -38,6 +38,17 @@ from app.services.driver_sandbox import (
     withheld_context_keys,
     written_context_keys,
 )
+from app.services.protected_ports import (
+    PORT_ACTIONS,
+    PORT_BUILD_ACTIONS,
+    REFUSED_PROTECTED,
+    REFUSED_UNJUDGEABLE,
+    PortClearance,
+    ProtectedPorts,
+    clear_port_operation,
+    named_ports,
+)
+from app.services.wiring import upstream
 
 logger = logging.getLogger(__name__)
 
@@ -709,6 +720,97 @@ def _assert_action_permitted(device_data: dict, action: str) -> None:
     )
 
 
+# The answers of a manual port action the protected-port check refuses (BB-PROT-3 to
+# BB-PROT-5). Fixed text: never a port name or an action the caller sent (issue #1458).
+PROTECTED_PORT_BUILD_DETAIL = {
+    "error": "port_protected",
+    "message": (
+        "A port this action names is protected: it is an end of a shared connection, "
+        "and HERD never connects it or adds it to a VLAN."
+    ),
+}
+PROTECTED_PORT_UNDO_DETAIL = {
+    "error": "port_protected",
+    "message": (
+        "A port this action names is protected: it is an end of a shared connection, "
+        "and HERD removes it from a cross-connect or a VLAN only to undo its own "
+        "wiring, never from a manual run or a run retry."
+    ),
+}
+PORT_ARGUMENTS_UNJUDGEABLE_DETAIL = (
+    "This device has a protected port, so a port action on it must name its ports only "
+    "as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments "
+    "cannot be checked for protected ports, so nothing was run"
+)
+PROTECTED_PORTS_UNAVAILABLE_DETAIL = (
+    "Could not read the device's protected ports from cabling; nothing was run. Retry the request."
+)
+
+
+async def _assert_ports_unprotected(
+    device_id: uuid.UUID,
+    action: str,
+    port_a: str | None,
+    port_b: str | None,
+    method_kwargs: dict | None,
+) -> PortClearance | None:
+    """Refuse a manual port action on a protected port before any run row is written or
+    driver loaded (BB-PROT-3 to BB-PROT-5); None for an action that is not a port action.
+
+    `POST /execute` and a run retry reach a driver only through `run_driver_action`,
+    which calls this first. For `connect_ports`, `disconnect_ports`, `add_to_vlan`, and
+    `remove_from_vlan`, the device's protected ports are read from cabling first, once,
+    and the ports the call names (`protected_ports.named_ports`) are judged by
+    `clear_port_operation` against that read, never as a ledger undo, so a removal is
+    refused here too. Names are compared without regard to case or surrounding spaces
+    (`fold_names` True; no other caller asks for it): 503
+    `PROTECTED_PORTS_UNAVAILABLE_DETAIL` when cabling gives no usable answer
+    (`ProtectedPortsUnavailable`, logged by class name); 409
+    `PROTECTED_PORT_BUILD_DETAIL` or `PROTECTED_PORT_UNDO_DETAIL` when it names a
+    protected port; 422 `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL` when its arguments cannot be
+    judged and the device has at least one protected port. On a device with none, any
+    arguments pass, as they did before the check existed. Returns the clearance
+    otherwise.
+    """
+    if action not in PORT_ACTIONS:
+        return None
+    ports = named_ports(port_a, port_b, method_kwargs)
+    try:
+        protected = ProtectedPorts(await upstream.fetch_protected_ports([device_id]))
+    except upstream.TransientUpstreamError as exc:
+        logger.warning(
+            "Protected-port read for a manual %s on device %s failed (%s)",
+            action,
+            device_id,
+            type(exc).__name__,
+            extra={"device_id": str(device_id), "error_class": type(exc).__name__},
+        )
+        raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
+    decision = clear_port_operation(
+        action, device_id, ports, protected=protected, ledger_undo=False, fold_names=True
+    )
+    if isinstance(decision, PortClearance):
+        return decision
+    if decision.cause == REFUSED_UNJUDGEABLE:
+        raise HTTPException(status_code=422, detail=PORT_ARGUMENTS_UNJUDGEABLE_DETAIL)
+    if decision.cause == REFUSED_PROTECTED:
+        logger.warning(
+            "Manual %s on device %s refused: it names a protected port",
+            action,
+            device_id,
+            extra={"action": "manual_port_action_protected", "device_id": str(device_id)},
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                PROTECTED_PORT_BUILD_DETAIL
+                if action in PORT_BUILD_ACTIONS
+                else PROTECTED_PORT_UNDO_DETAIL
+            ),
+        )
+    raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
+
+
 async def run_driver_action(
     db: AsyncSession,
     device_data: dict,
@@ -729,9 +831,13 @@ async def run_driver_action(
 
     `initiator` (required, no default) and `retried_by` are written on the run as
     `create_execution_run` takes them (CFG-RUN-10).
+
+    A port action is checked for protected ports (`_assert_ports_unprotected`) right
+    after the action check, before any run row is written or driver loaded.
     """
     _assert_action_permitted(device_data, action)
     device_id = uuid.UUID(device_data["id"])
+    await _assert_ports_unprotected(device_id, action, port_a, port_b, method_kwargs)
     driver_id = uuid.UUID(device_data["driver_id"])
     driver_sha256 = device_data.get("driver_sha256", "unknown")
     driver_filename = device_data.get("driver_filename", "driver.zip")

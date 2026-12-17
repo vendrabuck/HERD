@@ -88,6 +88,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._port_clearance import cleared
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -1138,6 +1139,12 @@ async def _drive_one(layer, row_id, claims, result, *, build=True):
                     None,
                     retry_row_id=row_id,
                     claims=claims,
+                    clearance=cleared(
+                        "connect_ports" if build else "disconnect_ports",
+                        SWITCH_ID,
+                        "0/0/1",
+                        "0/0/2",
+                    ),
                 )
             else:
                 await _apply_one_vlan_action(
@@ -1155,6 +1162,9 @@ async def _drive_one(layer, row_id, claims, result, *, build=True):
                     va,
                     retry_row_id=row_id,
                     claims=claims,
+                    clearance=cleared(
+                        "add_to_vlan" if build else "remove_from_vlan", SWITCH_ID, "0/0/1"
+                    ),
                 )
 
 

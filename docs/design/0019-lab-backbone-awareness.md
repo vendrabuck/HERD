@@ -421,6 +421,14 @@ cannot discover stays in that state and loses nothing.
 - **BB-PROT-6.** A protected port cannot be chosen as the end of a drawn link, and is shown as
   "backbone" in the port list.
 
+Built in execution (phase 1): BB-PROT-2 to BB-PROT-5 hold for a port cabling reports as an
+end of a `shared` connection. They now live as WIRE-PROT-1 to WIRE-PROT-7 and WIRE-L2-1 in
+`docs/specs/provisioning-and-wiring.md` and as CFG-EXEC-19 to CFG-EXEC-21 in
+`docs/specs/device-configuration.md`. Execution's service-to-service route "Rows not yet
+released on a port" (2.13) is built as `POST /internal/wiring/unreleased-ports`
+(WIRE-PROT-8, WIRE-PROT-9). Not built here: BB-PROT-1 (cabling decides what is protected),
+the attachment half of BB-PROT-1 (phase 2), and BB-PROT-6.
+
 ## 2.8 Rules: discovery (phase 4)
 
 - **BB-DISC-1.** `discover()` is an optional driver method for the three switch connection types.

@@ -3,7 +3,8 @@
 The errors that classify an inventory, cabling, reservations, or secrets answer
 (TransientUpstreamError NAKs the message, PermanentEventError dead-letters it), the
 one internal GET helper and its status judges, the inventory, cabling, hypervisor, and
-secret fetchers, ForkIntent, the UpstreamReader every layer reads through with its
+secret fetchers, cabling's protected-port read (fetch_protected_ports,
+ProtectedPortsUnavailable), ForkIntent, the UpstreamReader every layer reads through with its
 release-pass view ReleasePassReads, and open_reader, which the entry points open a
 reader with. Moved here from `app.services.nats_consumer`, which re-exports the moved
 names for one release; the reader was the private _FetchContext until step 1b. The
@@ -24,10 +25,12 @@ refuses a patch on a module that only re-exports the name.
 import asyncio
 import contextlib
 import copy
+import uuid
 
 import httpx
 
 from app.config import settings
+from app.services.protected_ports import ProtectedPorts
 
 
 class TransientUpstreamError(RuntimeError):
@@ -418,6 +421,89 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
         return data.get("data", {}) if isinstance(data, dict) else {}
 
 
+class ProtectedPortsUnavailable(TransientUpstreamError):
+    """Cabling's protected-port read gave no usable answer (BB-PROT-5).
+
+    Raised by fetch_protected_ports on a transport error, any status but 200 (a 404
+    included: a cabling without the route says nothing about which ports are
+    protected), and a 200 whose body does not hold exactly one entry, with a list of
+    port names, for each device asked. A TransientUpstreamError, so wiring NAKs and is
+    driven again later, a retry tick skips the reservation's builds, and the manual
+    wiring retry answers 503; never read as "nothing protected".
+    """
+
+
+# The most device ids one protected-port read names (cabling refuses more with 422).
+PROTECTED_PORTS_BATCH = 100
+
+
+def _protected_ports_body(resp, asked: list[str], *, what: str) -> dict[str, frozenset[str]]:
+    """Judge cabling's answer to one protected-port read of the ids in `asked`."""
+    if resp.status_code != 200:
+        raise ProtectedPortsUnavailable(f"{what}: upstream {resp.status_code}")
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    devices = body.get("devices") if isinstance(body, dict) else None
+    answer: dict[str, frozenset[str]] = {}
+    malformed = ProtectedPortsUnavailable(f"{what}: upstream answered with a malformed body")
+    if not isinstance(devices, list):
+        raise malformed
+    for entry in devices:
+        if not isinstance(entry, dict):
+            raise malformed
+        device_id, ports = entry.get("device_id"), entry.get("ports")
+        if not isinstance(device_id, str) or not isinstance(ports, list):
+            raise malformed
+        if not all(isinstance(port, str) for port in ports):
+            raise malformed
+        try:
+            key = str(uuid.UUID(device_id))
+        except ValueError:
+            raise malformed from None
+        if key in answer:
+            raise malformed
+        answer[key] = frozenset(ports)
+    if set(answer) != set(asked):
+        raise malformed
+    return answer
+
+
+async def fetch_protected_ports(device_ids, client=None) -> dict[str, frozenset[str]]:
+    """Read the protected ports of `device_ids` from cabling (ADR 0019, BB-PROT-5).
+
+    `GET /internal/protected-ports?device_id=...` with X-Internal-Token, at most
+    PROTECTED_PORTS_BATCH ids per request, so a set of N distinct devices costs
+    ceil(N / 100) requests and an empty set none. Returns each device's canonical id
+    mapped to the names of its protected ports (empty when it has none). Raises
+    ProtectedPortsUnavailable, a TransientUpstreamError, when any request gets no usable
+    answer (`_protected_ports_body`); nothing is returned for part of the set.
+    """
+    asked = list(dict.fromkeys(str(uuid.UUID(str(d))) for d in device_ids))
+    result: dict[str, frozenset[str]] = {}
+    url = f"{settings.cabling_service_url}/internal/protected-ports"
+    async with _client_ctx(client) as c:
+        for start in range(0, len(asked), PROTECTED_PORTS_BATCH):
+            batch = asked[start : start + PROTECTED_PORTS_BATCH]
+            what = f"fetch protected ports of {len(batch)} device(s)"
+            try:
+                resp = await get_internal(
+                    c,
+                    url,
+                    what=what,
+                    params=[("device_id", d) for d in batch],
+                    headers={"X-Internal-Token": settings.internal_api_token},
+                    timeout=10.0,
+                )
+            except ProtectedPortsUnavailable:
+                raise
+            except TransientUpstreamError as exc:
+                raise ProtectedPortsUnavailable(*exc.args) from exc
+            result.update(_protected_ports_body(resp, batch, what=what))
+    return result
+
+
 class ForkIntent(list):
     """A fork's intended L1 wiring, exactly as before (ADR 0014 phase 3, issue #34,
     addendum X1: "a small frozen dataclass ForkIntent(wires, l3_routes) or a
@@ -513,15 +599,17 @@ class UpstreamReader:
     The read_* methods are the one seam where the reader sends a request: each call
     is one read through the fetcher of this module (_fetch_device, _fetch_template,
     _fetch_recipe_hold, _fetch_latest_config, _fetch_hypervisor, _fetch_secret_value,
-    _fetch_fork_intended_wires) over the reader's client, and that fetcher decides
-    what each answer means (a record, None, TransientUpstreamError, or for the latest
-    config StoredConfigRefused); nothing is remembered. The get_* methods memoize on
-    top of read_device, read_latest_config, and read_template: dense topologies
-    resolve many hops to a handful of switches, and without memoization each switch
-    would be read once per hop. The caches map:
+    _fetch_fork_intended_wires, fetch_protected_ports) over the reader's client, and
+    that fetcher decides what each answer means (a record, None,
+    TransientUpstreamError, for the latest config StoredConfigRefused, for protected
+    ports ProtectedPortsUnavailable); nothing is remembered. The get_* methods memoize
+    on top of read_device, read_latest_config, read_template, and read_protected_ports:
+    dense topologies resolve many hops to a handful of switches, and without
+    memoization each switch would be read once per hop. The caches map:
       - device_cache: device_id to device dict | None
       - config_cache: device_id to latest config version dict | None
       - template_cache: template_id to template dict | None
+      - protected_cache: device_id to its protected port names (ADR 0019)
 
     A None entry in a cache is a real cached "not found" (404), so a missing far end,
     config, or template is classified at most once per reader. The client is owned by
@@ -540,6 +628,7 @@ class UpstreamReader:
         self._device_cache: dict[str, dict | None] = {}
         self._config_cache: dict[str, dict | None] = {}
         self._template_cache: dict[str, dict | None] = {}
+        self._protected_cache: dict[str, frozenset[str]] = {}
 
     @property
     def client(self):
@@ -556,6 +645,7 @@ class UpstreamReader:
         other._device_cache = {}
         other._config_cache = {}
         other._template_cache = {}
+        other._protected_cache = {}
         return other
 
     async def _read_once(self, key: str, cache: dict, read) -> dict | None:
@@ -575,6 +665,24 @@ class UpstreamReader:
     async def get_template(self, template_id: str) -> dict | None:
         """Return a switch template, reading it at most once per reader."""
         return await self._read_once(template_id, self._template_cache, self.read_template)
+
+    async def get_protected_ports(self, device_ids) -> ProtectedPorts:
+        """The protected ports of `device_ids` (BB-PROT-5), each device read at most once
+        per reader: the devices not yet answered are read in ONE read_protected_ports
+        call (one request per 100 of them), and an answered device is remembered. A
+        failed read raises ProtectedPortsUnavailable and remembers nothing. The answer
+        covers exactly the devices asked."""
+        asked = list(dict.fromkeys(str(uuid.UUID(str(d))) for d in device_ids))
+        missing = [d for d in asked if d not in self._protected_cache]
+        if missing:
+            answer = await self.read_protected_ports(missing)
+            for device_id in missing:
+                if device_id not in answer:
+                    raise ProtectedPortsUnavailable(
+                        f"fetch protected ports: no entry for device {device_id}"
+                    )
+                self._protected_cache[device_id] = frozenset(answer[device_id])
+        return ProtectedPorts({d: self._protected_cache[d] for d in asked})
 
     async def read_device(self, device_id: str) -> dict | None:
         """One read of a device (_fetch_device), not remembered."""
@@ -603,6 +711,10 @@ class UpstreamReader:
     async def read_fork_intent(self, reservation_id: str) -> ForkIntent:
         """One read of a reservation fork's intended wiring (_fetch_fork_intended_wires)."""
         return await _fetch_fork_intended_wires(reservation_id, self._client)
+
+    async def read_protected_ports(self, device_ids: list[str]) -> dict[str, frozenset[str]]:
+        """One read of the protected ports of `device_ids` (fetch_protected_ports)."""
+        return await fetch_protected_ports(device_ids, self._client)
 
 
 @contextlib.asynccontextmanager

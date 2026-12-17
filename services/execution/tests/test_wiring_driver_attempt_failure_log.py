@@ -38,6 +38,7 @@ from tests._driver_audit import (
     raised_text,
     record_extras,
 )
+from tests._port_clearance import cleared
 
 LOGGER = "app.services.nats_consumer"
 DEVICE_ID = uuid.UUID("5a5a5a5a-1111-4222-8333-444444444444")
@@ -141,6 +142,8 @@ async def _run(
             set(password_keys),
             method_kwargs={"vlan_id": 100},
             device_id=device_id,
+            # The ports these calls name: none, so a port action is cleared for none.
+            clearance=cleared(action, device_id),
         )
 
 
